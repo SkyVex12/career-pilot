@@ -752,7 +752,7 @@ describe("Call", () => {
     expect(resumeNotice.closest(".ui-toast-viewport")).not.toBeNull();
     expect(resumeNotice.closest(".call-design")).toBeNull();
     expect(card).not.toBeNull();
-    expect(card.firstElementChild).toHaveClass("call-design-heading");
+    expect(card.querySelector("header")).toContainElement(screen.getByRole("heading", { level: 1, name: "Start a call" }));
     expect(resumeNotice).toBeVisible();
     const liveLoads = ipc.apiCalls("GET").filter(call => call.path === "/sessions/live").length;
 
