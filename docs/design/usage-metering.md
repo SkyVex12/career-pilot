@@ -130,10 +130,12 @@ including zero for accounts with no assignment. The signed-in desktop reads
 subtracts confirmed lifetime host time across the payer's workspaces, including usage
 before the first assignment. It stops at zero. Calls can continue at zero.
 
-The [desktop title bar](screens/call-minute-balance.png) shows remaining meeting credits in minutes. The call screen and
+The desktop title bar shows remaining meeting credits in minutes. The call screen and
 overlay show current-call usage. Past calls and Settings → Account show lifetime usage.
 The title-bar balance refreshes every 10 seconds during a call and every 30 seconds
-while the main window is visible and idle. It uses the server's confirmed balance. Historical estimates stay separate, and the desktop does not show prices.
+while the main window is visible and idle. It uses the server's confirmed balance.
+Historical estimates stay separate, and the desktop does not show prices.
+[Preview the desktop balance](screens/call-minute-balance.png).
 
 ## Migration and deployment
 
