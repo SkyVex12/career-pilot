@@ -56,7 +56,7 @@ export function RemainingMinutes() {
   const title = [balance, assigned == null ? null : `${assigned.toLocaleString()} minutes assigned to your account.`,
     error && remaining != null ? "Waiting for an update." : null].filter(Boolean).join("\n");
   return <span className="desktop-minutes" data-balance={state} role="group" aria-label={`Meeting credits, ${balance}`} title={title}>
-    <Icon name="clock" size={15} />
+    <Icon name="clock" size={13} />
     <span className="desktop-minutes-label" aria-hidden="true">Credits</span>
     {status && <span className="desktop-minutes-status" aria-hidden="true">{data || error ? "Unavailable" : "Loading…"}</span>}
     <span className="desktop-minutes-copy" aria-hidden="true">

@@ -754,6 +754,11 @@ async fn list_devices() -> Devices {
     .unwrap_or(Devices { inputs: vec![], outputs: vec![] })
 }
 
+#[tauri::command]
+fn open_xruby_website(app: AppHandle) -> Res<()> {
+    app.opener().open_url("https://xruby.tech/", None::<&str>).map_err(|error| error.to_string())
+}
+
 /// One Copilot API call for the UI's screens (documents, jobs, interviews, sessions, usage).
 #[tauri::command]
 fn open_calendar_authorization(app: AppHandle, url: String) -> Res<()> {
@@ -2494,6 +2499,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            open_xruby_website,
             open_calendar_authorization,
             tray_menu::tray_menu_ready,
             tray_menu::tray_menu_action,
