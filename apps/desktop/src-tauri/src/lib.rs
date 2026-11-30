@@ -756,9 +756,7 @@ async fn list_devices() -> Devices {
 
 #[tauri::command]
 fn open_xruby_website(app: AppHandle) -> Res<()> {
-    app.opener()
-        .open_url("https://xruby.tech/", None::<&str>)
-        .map_err(|error| error.to_string())
+    app.opener().open_url("https://xruby.tech/", None::<&str>).map_err(|error| error.to_string())
 }
 
 /// One Copilot API call for the UI's screens (documents, jobs, interviews, sessions, usage).
