@@ -1,7 +1,7 @@
 // Dialogs (Radix: focus trap, Esc, focus returned on close) and toasts (a live region).
 import * as AlertDialog from "@radix-ui/react-alert-dialog";
 import * as RadixDialog from "@radix-ui/react-dialog";
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, cx } from "./Button";
 import { Input } from "./Field";
 import { NotificationScope } from "./NotificationScope";
@@ -31,7 +31,6 @@ export function Dialog({
   children,
   footer,
   size = "md",
-  initialFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -40,19 +39,13 @@ export function Dialog({
   children?: ReactNode;
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
-  initialFocus?: RefObject<HTMLElement | null>;
 }) {
   const returnFocus = useReturnFocus(open);
   return (
     <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
       <RadixDialog.Portal>
         <RadixDialog.Overlay className="ui-scrim" />
-        <RadixDialog.Content className={cx("ui-dialog", "ui-dialog-window", `ui-dialog-${size}`)} onOpenAutoFocus={event => {
-          if (initialFocus?.current) {
-            event.preventDefault();
-            initialFocus.current.focus({ preventScroll: true });
-          }
-        }} onCloseAutoFocus={returnFocus} onEscapeKeyDown={e => { if (document.querySelector('[role="combobox"][aria-expanded="true"]')) e.preventDefault(); }}>
+        <RadixDialog.Content className={cx("ui-dialog", "ui-dialog-window", `ui-dialog-${size}`)} onCloseAutoFocus={returnFocus} onEscapeKeyDown={e => { if (document.querySelector('[role="combobox"][aria-expanded="true"]')) e.preventDefault(); }}>
           <NotificationScope>
           <div className="ui-dialog-head">
             <RadixDialog.Title className="ui-dialog-title">{title}</RadixDialog.Title>

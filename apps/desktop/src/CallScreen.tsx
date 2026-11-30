@@ -8,7 +8,6 @@ import { prepareForRealCall } from "./practiceAudio";
 // - ready: the next interview (or the company, for a standup or meeting) and Start call;
 // - live: the call running, its last question and levels, mode and answer style, End call;
 // - just ended: the call's summary as it is written (SessionDetail).
-import { CallSetupPanel, useCompactCallSetup } from "./CallSetupPanel";
 import { CallLanguage } from "./CallLanguage";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
@@ -278,8 +277,6 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const targetInitialized = useRef(false);
   const [addingApplication, setAddingApplication] = useState(false);
   const [consent, setConsent] = useState(true);
-  const compactSetup = useCompactCallSetup();
-  const [documentsOpen, setDocumentsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
   useWorkspaceCallBusy(busy || joining);
@@ -378,72 +375,69 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining} onClick={start}>Start call<Icon name="arrow" size={16} /></Button>
         <WorkspaceQuickSettings running={running} compact open={mini.menuOpen} onOpenChange={open => { void mini.setMenuOpen(open); }} /></>}
     </header>
-    <NotificationVisibility.Provider value={mini.mode === "full" && !mini.busy}><section className={`call-design${compactSetup ? " is-condensed" : ""}`} hidden={mini.mode !== "full"}>
+    <NotificationVisibility.Provider value={mini.mode === "full" && !mini.busy}><section className="call-design" hidden={mini.mode !== "full"}>
       {editingJd && detail ? <CallJdEditor app={detail} onBack={() => setEditingJd(false)} onSaved={savedDetail} /> : <>
-        <header className="call-design-heading call-setup-heading"><h1>Start a call</h1><div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div></header>
-        <div className="call-design-body">
-          <div className="call-notices" hidden={mini.mode !== "full" || mini.busy}>
-            {mini.error && <Banner tone="danger">{mini.error}</Banner>}
-            {tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
-            {stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other call</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{stopMessage(stopped)}</Banner>}
-            {message && <Banner tone="danger">{message}</Banner>}
-          </div>
-          <div className="call-setup-grid">
-            <CallSetupPanel compact={compactSetup} title="Call context" summary={forWhat}>
-            <section className={`call-setup-fields${atWork ? "" : " call-interview-context"}`} aria-label="Call context">
-              <div className="call-context-top">
-                <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
-                <div className="call-context-selection">
-                  {atWork ? <>
-                    <div className="call-row call-company-row">
-                      <label className="call-row-label" htmlFor="call-company">Company</label>
-                      <div className="call-application-field">
-                        <Select id="call-company" aria-describedby={employerId ? "call-company-context" : undefined} value={employerId} disabled={disabled} onChange={e => setEmployerId(e.target.value)}>
-                          <option value="">Choose a company</option>
-                          {work.employers?.filter(e => e.status === "active").map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
-                        </Select>
-                        {employerId && <span className="call-application-resume" id="call-company-context">Work log · {materials.documents ? plural(materials.documents.length, "document") : "Company documents"}</span>}
-                      </div>
-                      <Button className="call-row-action" size="sm" disabled={!onWork || disabled} onClick={onWork}>Manage</Button>
-                    </div>
-                    {work.error && <ContextLoadError label="Company context" detail={work.error} onSettings={onSettings} />}
-                    {pack && pack.status !== "ready" && <div className="call-row-hint"><PackStateBadge state={pack} /></div>}
-                  </> : <>
-                    <div className="call-row call-application-row">
-                      <label className="call-row-label" htmlFor="call-application">Application</label>
-                      <div className="call-application-field">
-                        <Select id="call-application" aria-describedby="call-application-resume" value={application?.id ?? ""} disabled={disabled} onChange={e => setTarget(e.target.value ? `job:${e.target.value}` : "")}><option value="">General interview · Base resume</option>{catalog.applications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}</Select>
-                        <div className="call-application-resume" id="call-application-resume"><span>{resumeSummary}</span>{!application && baseResume.resume === null && <Button variant="link" size="sm" disabled={disabled} onClick={onResumes}>Add resume</Button>}</div>
-                      </div>
-                      <Button className="call-row-action" size="sm" disabled={disabled} onClick={() => setAddingApplication(true)}>Add</Button>
-                    </div>
-                    {catalog.error && <ContextLoadError label="Applications" detail={catalog.error} onSettings={onSettings} />}
-                  </>}
-                </div>
-              </div>
-              {atWork ? <>
-                <div className="call-row call-agenda-row"><label className="call-row-label" htmlFor="call-agenda">Agenda</label><Textarea id="call-agenda" rows={3} placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} /></div>
-                {employerId && <Button className="call-focus" variant="link" size="sm" aria-haspopup="dialog" onClick={() => setDocumentsOpen(true)}>Focus on documents{materialIds.length ? ` · ${materialIds.length}` : ""}</Button>}
-              </> : <>
-                <div className="call-jd-row"><div className="call-jd-heading"><span className="call-row-label">Job description</span><Button variant="ghost" size="sm" disabled={disabled || !detail} onClick={() => setEditingJd(true)}>{detail?.jd_text ? "Edit" : "Add"}</Button></div><div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview"><span>{detail?.jd_text.trim() ? detail.jd_text.trim() : application ? detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…" : "Choose a role to add a job description."}</span></div></div>
-                {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
-              </>}
-            </section>
-            </CallSetupPanel>
-            <div className="call-optional-settings">
-              <CallLanguage compact={compactSetup} onReady={setLanguageReady} value={spokenLanguage} onChange={setSpokenLanguage} disabled={disabled}
-                answerFormat={<><div className="customize-row"><span className="customize-label">Answers<HelpTip label="Answer format">Choose bullets or paragraphs for suggested answers.</HelpTip></span><div className="customize-control"><SegmentedControl label="Answer format" value={answerStyle} options={[["bullets", "Bullets"], ["paragraph", "Paragraphs"]] as const} disabled={disabled} onChange={changeStyle} /></div></div><div className="customize-row"><span className="customize-label">Response length<HelpTip label="Response length">Default adapts to the question. Concise keeps it brief; Detailed includes more explanation.</HelpTip></span><div className="customize-control"><SegmentedControl label="Response length" value={responseLength} options={RESPONSE_LENGTHS} disabled={disabled} onChange={changeLength} /></div></div></>}
-              >
-                <GuestPicker scope={scope} selected={guests} onChange={setGuests} disabled={disabled} />
-              </CallLanguage>
+        <div className="call-setup-scroll">
+          <header className="call-design-heading call-setup-heading"><h1>Start a call</h1><div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div></header>
+          <div className="call-design-body">
+            <div className="call-notices" hidden={mini.mode !== "full" || mini.busy}>
+              {mini.error && <Banner tone="danger">{mini.error}</Banner>}
+              {tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
+              {stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other call</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{stopMessage(stopped)}</Banner>}
+              {message && <Banner tone="danger">{message}</Banner>}
             </div>
-            {settings && <CallSetupPanel compact={compactSetup} title="Audio devices" summary="Microphone and call audio"><AudioSummary settings={settings} onSaved={onSettingsSaved} /></CallSetupPanel>}
+            <div className="call-setup-grid">
+              <section className={`call-setup-fields${atWork ? "" : " call-interview-context"}`} aria-label="Call context">
+                <div className="call-context-top">
+                  <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
+                  <div className="call-context-selection">
+                    {atWork ? <>
+                      <div className="call-row call-company-row">
+                        <label className="call-row-label" htmlFor="call-company">Company</label>
+                        <div className="call-application-field">
+                          <Select id="call-company" aria-describedby={employerId ? "call-company-context" : undefined} value={employerId} disabled={disabled} onChange={e => setEmployerId(e.target.value)}>
+                            <option value="">Choose a company</option>
+                            {work.employers?.filter(e => e.status === "active").map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+                          </Select>
+                          {employerId && <span className="call-application-resume" id="call-company-context">Work log · {materials.documents ? plural(materials.documents.length, "document") : "Company documents"}</span>}
+                        </div>
+                        <Button className="call-row-action" size="sm" disabled={!onWork || disabled} onClick={onWork}>Manage</Button>
+                      </div>
+                      {work.error && <ContextLoadError label="Company context" detail={work.error} onSettings={onSettings} />}
+                      {pack && pack.status !== "ready" && <div className="call-row-hint"><PackStateBadge state={pack} /></div>}
+                    </> : <>
+                      <div className="call-row call-application-row">
+                        <label className="call-row-label" htmlFor="call-application">Application</label>
+                        <div className="call-application-field">
+                          <Select id="call-application" aria-describedby="call-application-resume" value={application?.id ?? ""} disabled={disabled} onChange={e => setTarget(e.target.value ? `job:${e.target.value}` : "")}><option value="">General interview · Base resume</option>{catalog.applications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}</Select>
+                          <div className="call-application-resume" id="call-application-resume"><span>{resumeSummary}</span>{!application && baseResume.resume === null && <Button variant="link" size="sm" disabled={disabled} onClick={onResumes}>Add resume</Button>}</div>
+                        </div>
+                        <Button className="call-row-action" size="sm" disabled={disabled} onClick={() => setAddingApplication(true)}>Add</Button>
+                      </div>
+                      {catalog.error && <ContextLoadError label="Applications" detail={catalog.error} onSettings={onSettings} />}
+                    </>}
+                  </div>
+                </div>
+                {atWork ? <>
+                  <div className="call-row call-agenda-row"><label className="call-row-label" htmlFor="call-agenda">Agenda</label><Textarea id="call-agenda" rows={3} placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} /></div>
+                  {employerId && <details className="call-focus"><summary>Focus on documents{materialIds.length ? ` · ${materialIds.length}` : ""}</summary><MaterialPicker materials={materials} selected={materialIds} onChange={setMaterialIds} /></details>}
+                </> : <>
+                  <div className="call-jd-row"><div className="call-jd-heading"><span className="call-row-label">Job description</span><Button variant="ghost" size="sm" disabled={disabled || !detail} onClick={() => setEditingJd(true)}>{detail?.jd_text ? "Edit" : "Add"}</Button></div><div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview" tabIndex={0}>{detail?.jd_text.trim() ? detail.jd_text.trim() : application ? detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…" : "Choose a role to add a job description."}</div></div>
+                  {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
+                </>}
+              </section>
+              <div className="call-optional-settings">
+                <CallLanguage onReady={setLanguageReady} value={spokenLanguage} onChange={setSpokenLanguage} disabled={disabled}
+                  answerFormat={<><div className="customize-row"><span className="customize-label">Answers<HelpTip label="Answer format">Choose bullets or paragraphs for suggested answers.</HelpTip></span><div className="customize-control"><SegmentedControl label="Answer format" value={answerStyle} options={[["bullets", "Bullets"], ["paragraph", "Paragraphs"]] as const} disabled={disabled} onChange={changeStyle} /></div></div><div className="customize-row"><span className="customize-label">Response length<HelpTip label="Response length">Default adapts to the question. Concise keeps it brief; Detailed includes more explanation.</HelpTip></span><div className="customize-control"><SegmentedControl label="Response length" value={responseLength} options={RESPONSE_LENGTHS} disabled={disabled} onChange={changeLength} /></div></div></>}
+                >
+                  <GuestPicker scope={scope} selected={guests} onChange={setGuests} disabled={disabled} />
+                </CallLanguage>
+              </div>
+            </div>
+            {settings && <AudioSummary settings={settings} onSaved={onSettingsSaved} />}
           </div>
-          {employerId && <Dialog open={documentsOpen} onOpenChange={setDocumentsOpen} title="Focus on documents" size="sm">
-            <MaterialPicker materials={materials} selected={materialIds} onChange={setMaterialIds} />
-          </Dialog>}
+          <TranscriptConsent saving={consent} onChange={setConsent} disabled={disabled} />
         </div>
-        <TranscriptConsent saving={consent} onChange={setConsent} disabled={disabled} />
         <footer className="call-design-footer call-start-footer"><Button className="session-start" variant="primary" loading={busy} disabled={joining} onClick={start}>Start call<Icon name="arrow" size={16} /></Button></footer>
       </>}
       <AddApplication open={addingApplication} onOpenChange={setAddingApplication} onAdded={app => { catalog.includeApplication(app); setTarget(`job:${app.id}`); void reloadCatalog(); }} />

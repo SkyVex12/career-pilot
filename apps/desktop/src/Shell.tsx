@@ -2,6 +2,7 @@
 // in one stable header. Only an explicit Small or Medium action changes native bounds.
 import { useCardWindow } from "./cardWindow";
 import { inTauri } from "./api";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CoRubyWordmark, RubyMark } from "./ui/RubyMark";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -251,7 +252,14 @@ export function Shell({
           </div>
           <footer className="workspace-version">
             {version && <span className="workspace-version-number" aria-label={`App version ${version}`}>v{version}</span>}
-            <span className="workspace-powered-by">Powered by xruby</span>
+            <span className="workspace-powered-by">
+              Powered by <a href="https://xruby.tech/" target="_blank" rel="noopener noreferrer" onClick={event => {
+                if (!inTauri) return;
+                event.preventDefault();
+                setWindowError(null);
+                void invoke<void>("open_xruby_website").catch(error => setWindowError(String(error)));
+              }}>xruby</a>
+            </span>
           </footer>
         </div>
       </main>

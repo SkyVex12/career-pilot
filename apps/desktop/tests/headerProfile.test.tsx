@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Shell, useWorkspaceCallBusy } from "../src/Shell";
 import { initial } from "../src/session";
 import type { ProfileState } from "../src/profiles";
+import { ipc } from "./ipc";
 
 const profiles: ProfileState = {
   current: null, here: "me",
@@ -49,4 +50,15 @@ describe("header profile switch", () => {
     expect(profile).toBeDisabled();
     expect(profile).toHaveTextContent("?");
   });
+});
+
+it("opens the xRuby website from the workspace footer", async () => {
+  render(view());
+  const credit = screen.getByRole("link", { name: "xruby" });
+  expect(credit.closest("footer")).toHaveTextContent("Powered by xruby");
+  expect(credit).toHaveAttribute("href", "https://xruby.tech/");
+  await userEvent.click(credit);
+  expect(ipc.calls.filter(call => call.cmd === "open_xruby_website")).toEqual([
+    { cmd: "open_xruby_website", args: {} },
+  ]);
 });

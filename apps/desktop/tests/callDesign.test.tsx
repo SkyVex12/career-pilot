@@ -253,35 +253,54 @@ describe("the Call setup design", () => {
     expect(recentGuests(scope)).toEqual([]);
   });
 
-  it("lets a compact setup user search assistants and dismiss each dialog separately", async () => {
-    const matchMedia = window.matchMedia;
-    const media = vi.spyOn(window, "matchMedia").mockImplementation(query => ({ ...matchMedia(query), matches: query.includes("max-width") }));
+  it("keeps call context, Customize and audio inline in a 640px-wide setup window", async () => {
+    const width = 640;
+    const originalMatchMedia = window.matchMedia;
+    vi.stubGlobal("innerWidth", width);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation(query => {
+      const original = originalMatchMedia(query);
+      const maxWidth = query.match(/\(max-width:\s*(\d+)px\)/);
+      return { ...original, matches: maxWidth ? width <= Number(maxWidth[1]) : original.matches };
+    });
     try {
       routes();
+      ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }, { id: "es", name: "Spanish" }] }));
+      ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
       render(tree());
-      const customize = await screen.findByRole("button", { name: "Customize" });
-      await userEvent.click(customize);
-      const settings = screen.getByRole("dialog", { name: "Customize" });
-      const add = within(settings).getByRole("button", { name: "Add assistants" });
-      await userEvent.click(add);
-      const picker = screen.getByRole("dialog", { name: "Add assistants" });
-      const search = within(picker).getByRole("textbox", { name: "Find assistant by name or email" });
-      expect(search).toHaveFocus();
-      await userEvent.tab();
-      expect(within(picker).getByRole("button", { name: "Close" })).toHaveFocus();
-      await userEvent.tab();
-      expect(search).toHaveFocus();
-      await userEvent.keyboard("dana@example.com");
-      await userEvent.click(within(picker).getByRole("checkbox", { name: "dana@example.com" }));
+      expect(await screen.findByText("We build routing.")).toBeVisible();
+      expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
+      await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+      expect(screen.getByRole("combobox", { name: "Company" })).toBeVisible();
+      await userEvent.type(screen.getByRole("textbox", { name: "Agenda" }), "Plan the launch");
+
+      const customize = screen.getByText("Customize").closest("details")!;
+      expect(customize).toHaveAttribute("open");
+      const language = within(customize).getByRole("button", { name: "Language" });
+      await userEvent.click(language);
+      await userEvent.click(screen.getByRole("option", { name: "Spanish" }));
+      expect(language).toHaveTextContent("Spanish");
+      await userEvent.click(within(customize).getByRole("radio", { name: "Paragraphs" }));
+      expect(within(customize).getByRole("button", { name: "Add assistants" })).toBeVisible();
+
+      const audio = within(screen.getByRole("group", { name: "Audio devices" }));
+      await userEvent.click(audio.getByRole("button", { name: "Change or test" }));
+      expect(audio.getAllByRole("button", { name: "Test" })[0]).toBeVisible();
+      await userEvent.click(audio.getByRole("button", { name: "Done" }));
+
+      expect(screen.getByText("Transcript saving on · Get everyone’s consent")).toBeVisible();
+      expect(screen.queryByRole("checkbox", { name: "Save transcript" })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));
+      const transcript = screen.getByRole("dialog", { name: "Transcript" });
+      await userEvent.click(within(transcript).getByRole("checkbox", { name: "Save transcript" }));
       await userEvent.keyboard("{Escape}");
-      expect(screen.queryByRole("dialog", { name: "Add assistants" })).not.toBeInTheDocument();
-      expect(settings).toBeVisible();
-      await waitFor(() => expect(within(settings).getByRole("button", { name: "Change assistants, 1 selected" })).toHaveFocus());
-      await userEvent.keyboard("{Escape}");
-      expect(screen.queryByRole("dialog", { name: "Customize" })).not.toBeInTheDocument();
-      await waitFor(() => expect(customize).toHaveFocus());
+      expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+      expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
+        mode: "meeting", agenda: "Plan the launch", spoken_language: "es", answer_style: "paragraph", store_transcript: false,
+      });
     } finally {
       media.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 
