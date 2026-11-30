@@ -454,6 +454,7 @@ class Session:
         self.disconnected_at: float | None = None
         self.auth_warned = False
         self.flushed_upto = restored.get("flushed_upto", "")
+        self._flush_on_disconnect = asyncio.Event()
         self.ending = False
         self.lost = False
         # Guest seats: runs beside the call, never inside its task group (seathost.py).
@@ -1953,7 +1954,16 @@ class Session:
 
     async def _flush_loop(self) -> None:
         while True:
-            await asyncio.sleep(self.settings.flush_interval_s)
+            try:
+                await asyncio.wait_for(
+                    self._flush_on_disconnect.wait(), self.settings.flush_interval_s
+                )
+            except TimeoutError:
+                pass
+            else:
+                self._flush_on_disconnect.clear()
+                # Include the just-stopped meter's tail in the worker's high water mark.
+                await self.writer.drain(within_s=5)
             await self.flush_job()
 
     async def _usage_loop(self) -> None:
@@ -2444,6 +2454,7 @@ class Session:
                 if not self.ending:
                     self.writer.set_state(status="reconnecting")
                     self.log_entry({"kind": "disconnected"})
+                    self._flush_on_disconnect.set()
 
     async def _sender(
         self, ws: WebSocket, q: HostSendQueue, replay: Sequence[tuple[int, str]] = ()

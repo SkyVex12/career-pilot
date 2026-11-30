@@ -177,7 +177,7 @@ it("leaves the selection unchanged for an empty search and cancels cleanly with 
 it("closes the searchable popup and continues to the next field with Tab", async () => {
   ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }] }));
   ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
-  render(<CallLanguage value="en" onChange={() => {}} answerFormat={<button>Next option</button>} />);
+  render(<><CallLanguage value="en" onChange={() => {}} /><button>Next option</button></>);
   const picker = screen.getByRole("button", { name: "Language" });
   await waitFor(() => expect(picker).toBeEnabled());
   await userEvent.click(picker);

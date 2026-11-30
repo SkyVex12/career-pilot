@@ -10,6 +10,8 @@ from copilot_core.livekit import LiveKit
 
 
 class ApiSettings(DataSettings):
+    # Dedicated credential for server-to-server account minute assignments.
+    usage_admin_token: SecretStr | None = None
     database_url: str = Field(
         default="postgresql://app_api:app_api-local@localhost:5432/copilot",
         validation_alias="COPILOT_API_DATABASE_URL",

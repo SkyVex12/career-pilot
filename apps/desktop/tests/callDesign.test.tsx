@@ -253,6 +253,38 @@ describe("the Call setup design", () => {
     expect(recentGuests(scope)).toEqual([]);
   });
 
+  it("lets a compact setup user search assistants and dismiss each dialog separately", async () => {
+    const matchMedia = window.matchMedia;
+    const media = vi.spyOn(window, "matchMedia").mockImplementation(query => ({ ...matchMedia(query), matches: query.includes("max-width") }));
+    try {
+      routes();
+      render(tree());
+      const customize = await screen.findByRole("button", { name: "Customize" });
+      await userEvent.click(customize);
+      const settings = screen.getByRole("dialog", { name: "Customize" });
+      const add = within(settings).getByRole("button", { name: "Add assistants" });
+      await userEvent.click(add);
+      const picker = screen.getByRole("dialog", { name: "Add assistants" });
+      const search = within(picker).getByRole("textbox", { name: "Find assistant by name or email" });
+      expect(search).toHaveFocus();
+      await userEvent.tab();
+      expect(within(picker).getByRole("button", { name: "Close" })).toHaveFocus();
+      await userEvent.tab();
+      expect(search).toHaveFocus();
+      await userEvent.keyboard("dana@example.com");
+      await userEvent.click(within(picker).getByRole("checkbox", { name: "dana@example.com" }));
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog", { name: "Add assistants" })).not.toBeInTheDocument();
+      expect(settings).toBeVisible();
+      await waitFor(() => expect(within(settings).getByRole("button", { name: "Change assistants, 1 selected" })).toHaveFocus());
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog", { name: "Customize" })).not.toBeInTheDocument();
+      await waitFor(() => expect(customize).toHaveFocus());
+    } finally {
+      media.mockRestore();
+    }
+  });
+
   it("retains selected guests, caps the picker at two, and clears control when screen is removed", async () => {
     routes();
     rememberGuest(scope, { email: "dana@example.com", name: "Dana Singh" });
@@ -288,7 +320,13 @@ describe("the Call setup design", () => {
     await userEvent.type(screen.getByRole("textbox", { name: "Agenda" }), "Discuss routing decisions");
     await userEvent.click(screen.getByText("Focus on documents"));
     await userEvent.click(await screen.findByRole("checkbox", { name: "Architecture (3 facts)" }));
-    await userEvent.click(screen.getByRole("checkbox", { name: "Save transcript" }));
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("checkbox", { name: "Save transcript" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));
+    const transcript = screen.getByRole("dialog", { name: "Transcript" });
+    await userEvent.click(within(transcript).getByRole("checkbox", { name: "Save transcript" }));
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
     await userEvent.click(screen.getByRole("radio", { name: "Paragraphs" }));
     await userEvent.click(screen.getByRole("radio", { name: "Concise" }));
     await userEvent.click(screen.getByRole("button", { name: "Start call" }));

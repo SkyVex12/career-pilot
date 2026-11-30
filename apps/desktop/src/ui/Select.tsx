@@ -95,7 +95,10 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
     if (trigger.current) observer.observe(trigger.current);
     if (popup.current) observer.observe(popup.current);
     window.addEventListener("resize", fit);
-    const onScroll = (event: Event) => { if (!popup.current?.contains(event.target as Node)) close(); };
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      if (target === window || (target instanceof Node && target.contains(trigger.current))) close();
+    };
     const outside = (event: PointerEvent) => {
       if (!trigger.current?.contains(event.target as Node) && !popup.current?.contains(event.target as Node)) close();
     };

@@ -14,19 +14,51 @@
 #root .desktop-workspace:has(.shell-content:not([hidden]) .session-window:not([data-mini="full"])) { border:0;background:transparent;max-width:none;max-height:none; }
 #root .desktop-workspace:has(.shell-content:not([hidden]) .session-window:not([data-mini="full"])) > .workspace-card-header { display:none; }
 #root .desktop-workspace:has(.shell-content:not([hidden]) .session-window:not([data-mini="full"])) > .workspace-card-body { overflow:visible; }
-.workspace-version { display:flex;align-items:center;flex:none;min-height:24px;padding:4px 24px;color:var(--text-3);font-size:11px;line-height:16px; }
+.workspace-version { display:grid;grid-template-columns:1fr auto 1fr;align-items:center;flex:none;min-height:24px;padding:4px 24px;color:var(--text-3);font-size:11px;line-height:16px; }
+.workspace-version-number { grid-column:1;grid-row:1; }
+.workspace-powered-by { grid-column:2;grid-row:1;white-space:nowrap; }
 #root .desktop-workspace:has(.shell-content:not([hidden]) .session-window:not([data-mini="full"])) > .workspace-version { display:none; }
 @media (min-width:521px) {
-  #root .desktop-workspace:has(.shell-content:not([hidden]) .call-start-footer) > .workspace-version { position:absolute;left:24px;bottom:12px;min-height:32px;padding:0; }
+  #root .desktop-workspace:has(.shell-content:not([hidden]) .call-start-footer) > .workspace-version { position:absolute;inset-inline:0;bottom:12px;min-height:32px;padding-block:0;pointer-events:none; }
 }
 @media (max-width:520px) {
   .workspace-version { padding-inline:16px; }
   body:has(.workspace-version):has(.shell-content:not([hidden]) .session-window[data-mini="full"]) .ui-toast-viewport { bottom:100px;max-height:calc(100vh - 116px); }
 }
-.desktop-titlebar { height:32px;display:flex;align-items:center;justify-content:space-between;padding-left:16px;user-select:none; }
+.desktop-titlebar { height:32px;display:flex;align-items:center;gap:12px;padding-left:16px;user-select:none; }
 .desktop-brand { display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;letter-spacing:.1px;color:var(--text);pointer-events:none; }
 .desktop-brand img,.desktop-brand svg { width:16px;height:16px; }
-.desktop-title-actions { display:flex;align-items:center;gap:8px;height:100%; }
+.desktop-title-actions { display:flex;align-items:center;flex:none;gap:8px;height:100%;margin-inline-start:auto; }
+.desktop-minutes {
+  display:inline-flex;align-items:center;gap:6px;flex:none;padding:2px 8px;
+  border:1px solid color-mix(in srgb,currentColor 42%,transparent);border-radius:var(--radius-pill);
+  background:var(--success-soft);color:var(--success);white-space:nowrap;
+}
+.desktop-minutes[data-balance="last-minute"] { color:var(--warning);background:var(--warning-soft); }
+.desktop-minutes[data-balance="empty"] { color:var(--danger);background:var(--danger-soft); }
+.desktop-minutes[data-balance="unknown"] { color:var(--text-2);background:var(--surface-2); }
+.desktop-minutes-label { padding-inline-end:6px;border-inline-end:1px solid color-mix(in srgb,currentColor 45%,transparent);font-size:12px;font-weight:600;line-height:14px; }
+.desktop-minutes-status { font-size:12px;font-weight:600;line-height:20px; }
+.desktop-minutes[data-balance="unknown"] .desktop-minutes-copy { display:none; }
+.desktop-minutes-copy { display:inline-flex;align-items:baseline;gap:4px;font-size:12px;font-weight:600;line-height:16px; }
+.desktop-minutes-copy strong { font-size:16px;font-weight:700;line-height:20px;font-variant-numeric:tabular-nums; }
+.desktop-minutes-short { display:none; }
+@media(max-width:520px) {
+  .desktop-titlebar { gap:6px; }
+  .desktop-minutes { gap:4px;padding-inline:6px; }
+  .desktop-minutes-label,.desktop-minutes-full,.desktop-minutes-status { display:none; }
+  .desktop-minutes[data-balance="unknown"] .desktop-minutes-copy { display:inline-flex; }
+  .desktop-minutes-short { display:inline; }
+}
+@media(max-width:440px) {
+  .desktop-titlebar:has(.desktop-minutes) :is(.desktop-title-actions,.desktop-command-tools) { gap:0; }
+}
+@media(pointer:coarse) and (max-width:480px) {
+  .desktop-titlebar:has(.desktop-minutes) .desktop-brand > span { display:none; }
+  .desktop-titlebar:has(.desktop-minutes) :is(.desktop-title-actions,.desktop-command-tools) { gap:0; }
+  .desktop-minutes-copy { flex-direction:column;align-items:flex-start;gap:0;font-size:11px;line-height:12px; }
+  .desktop-minutes-copy strong { line-height:16px; }
+}
 .desktop-window-actions { display:flex;align-self:stretch; }
 .desktop-window-actions button { display:grid;place-items:center;width:40px;padding:0;border:0;background:transparent;color:var(--text-3); }
 .desktop-window-actions button:hover { background:var(--surface-sunken);color:var(--text); }

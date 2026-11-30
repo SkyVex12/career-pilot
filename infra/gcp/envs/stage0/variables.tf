@@ -208,6 +208,12 @@ variable "career_os_site_url" {
   }
 }
 
+variable "enable_usage_admin" {
+  type        = bool
+  default     = false
+  description = "Enable minute assignments from an external admin service. Populate the usage-admin-token secret before restarting the API."
+}
+
 variable "livekit_url" {
   type        = string
   default     = ""

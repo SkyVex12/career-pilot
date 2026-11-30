@@ -238,6 +238,7 @@ export default function App() {
         profiles={profiles.state}
         onSwitchProfile={switchProfile}
         profileError={profileError}
+        usageAccount={tokenSet ? account : undefined}
         version={view?.version ?? null}
         showDebug={showDebug}
       >

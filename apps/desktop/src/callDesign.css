@@ -1,7 +1,7 @@
 /* Call setup: a 12-column desktop grid and an 8px spacing rhythm. */
 .call-design {
   --call-space: 8px;
-  --call-gap: 16px;
+  --call-gap: 8px;
   --lh-sm: 16px;
   display:flex;flex:1;flex-direction:column;height:100%;min-height:0;width:100%;overflow:hidden;color:var(--text);
 }
@@ -10,6 +10,7 @@
 .call-design-heading,.call-design-footer { display:flex;align-items:center;gap:16px;flex:0 0 auto;padding:16px 24px; }
 .call-design-heading h1 { margin:0;font-size:20px;line-height:28px;font-weight:600;letter-spacing:-.3px; }
 .call-setup-heading,.call-start-footer { display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:var(--call-gap); }
+.call-setup-heading { padding-block:8px; }
 .call-setup-heading > h1 { grid-column:span 7; }
 .call-heading-actions { grid-column:span 5;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:16px;min-width:0; }
 .call-heading-actions:empty { display:none; }
@@ -20,7 +21,7 @@
 .call-context-error { display:flex;align-items:center;gap:4px;min-height:28px;color:var(--warning);font-size:13px; }
 .call-context-error > .ui-btn { color:inherit;margin-left:4px; }
 .call-setup-grid { display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:auto auto;gap:var(--call-gap);flex:0 0 auto;min-height:min-content;align-items:start; }
-.call-setup-fields { grid-column:1 / -1;display:flex;flex-direction:column;gap:16px;min-width:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none; }
+.call-setup-fields { grid-column:1 / -1;display:flex;flex-direction:column;gap:8px;min-width:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none; }
 .call-context-top { display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:16px 24px;align-items:start; }
 .call-type-picker { grid-column:span 4;min-width:0;margin:0;padding:0;border:0; }
 .call-type-picker legend { padding:0;margin:0 0 8px;font-size:13px;font-weight:600;line-height:24px;color:var(--text); }
@@ -57,8 +58,8 @@
 .call-design .ui-checkbox { margin:0; }
 .call-design .ui-help-tip { width:24px;height:24px; }
 .call-design .ui-select { min-height:32px;height:32px;padding:0 32px 0 12px;line-height:20px; }
-.call-design .ui-segmented { min-height:28px;height:28px;padding:0;gap:0;flex-wrap:nowrap; }
-.call-design .ui-segmented .ui-segment { flex:1;min-width:0;min-height:0;justify-content:center;padding:0 8px;font-size:13px;line-height:16px; }
+:is(.call-design,.call-panel-content) .ui-segmented { min-height:28px;height:28px;padding:0;gap:0;flex-wrap:nowrap; }
+:is(.call-design,.call-panel-content) .ui-segmented .ui-segment { flex:1;min-width:0;min-height:0;justify-content:center;padding:0 8px;font-size:13px;line-height:16px; }
 .call-customize .ui-select { min-height:32px;height:32px;font-size:13px;line-height:16px; }
 .call-customize .ui-segmented { width:100%;min-height:32px;height:32px; }
 .call-customize .ui-btn { min-height:32px;padding-inline:8px;font-size:13px; }
@@ -81,25 +82,25 @@
 .call-jd-row { display:flex;align-items:stretch;flex-direction:column;gap:8px;min-height:0; }
 .call-jd-heading { display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:32px; }
 .call-jd-heading > .ui-btn { min-width:56px; }
-/* Reading areas grow with their content, never stretch an empty state to fill the window. */
-.call-jd-preview { min-height:64px;max-height:clamp(80px,calc(100dvh - 616px),200px);white-space:pre-wrap;margin:0;padding:16px;border-radius:8px;background:var(--surface-sunken);color:var(--text-2);font-size:13px;line-height:20px;overflow:auto;scrollbar-width:thin;overflow-wrap:anywhere; }
+/* The editor opens the full description. Keep the preview within the setup card. */
+.call-jd-preview { min-height:44px;white-space:pre-wrap;margin:0;padding:8px 12px;border-radius:8px;background:var(--surface-sunken);color:var(--text-2);font-size:13px;line-height:20px;overflow:hidden;overflow-wrap:anywhere; }
 .call-jd-preview.is-empty { min-height:0;padding:8px 0;background:transparent;color:var(--text-3); }
-.call-jd-preview:focus-visible { outline:2px solid var(--action);outline-offset:2px; }
+.call-jd-preview > span { display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden; }
 .call-agenda-row { display:flex;flex-direction:column;align-items:stretch;gap:8px;min-height:0; }
-.call-agenda-row textarea { min-height:96px;height:96px;padding:8px 12px;line-height:24px; }
+.call-agenda-row textarea { min-height:48px;height:48px;padding:8px 12px;line-height:24px; }
 .call-row-hint { margin:0;color:var(--text-3);font-size:12px;line-height:16px; }
-.call-focus { font-size:13px;line-height:24px; }
-.call-focus summary { min-height:24px;cursor:pointer;color:var(--text-2); }
-.call-focus .material-pick { margin-top:16px; }
+.call-focus.ui-btn { align-self:flex-start;min-height:24px;padding:0; }
 .call-guest-selection { display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0; }
+.call-transcript-consent { display:flex;align-items:center;justify-content:center;flex:none;gap:6px;padding:2px 16px 6px;color:var(--text-3);font-size:12px;line-height:16px;text-align:center; }
+.call-transcript-consent > .ui-btn { min-height:24px;padding:0 4px;font-size:inherit; }
 .call-design-footer { padding-block:12px;border-top:1px solid var(--border); }
 .call-start-footer .session-start { grid-column:9 / -1;justify-self:end;min-width:112px;min-height:32px;padding:0 12px;font-size:13px; }
-.call-design .audio-summary { margin:0;padding:12px 0;border:0;border-top:1px solid var(--border);border-radius:0;background:transparent; }
+.call-design .audio-summary { grid-column:1 / -1;margin:0;padding:8px 0;border:0;border-top:1px solid var(--border);border-radius:0;background:transparent; }
 .call-design .audio-line { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:24px; }
-.call-design .audio-line > .ui-btn { grid-column:2;width:128px;min-width:128px;min-height:32px;margin-top:24px;padding-inline:8px; }
+.call-design .audio-line > .ui-btn { grid-column:2;width:128px;min-width:128px;min-height:32px;margin-top:16px;padding-inline:8px; }
 .call-design .audio-line.is-editing > .ui-btn { min-height:32px; }
 .audio-devices,.devices-inline { grid-column:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;min-width:0; }
-.call-design .audio-device { display:flex;flex-direction:column;align-items:stretch;gap:8px;min-width:0; }
+.call-design .audio-device { display:flex;flex-direction:column;align-items:stretch;gap:2px;min-width:0; }
 .call-design .audio-device > span,.call-design .devices-inline .ui-field-label { color:var(--text-3);font-size:12px;font-weight:500;line-height:16px; }
 .call-design .audio-device strong { display:block;min-height:32px;line-height:32px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;color:var(--text); }
 .devices-inline > .ui-field { min-width:0;margin:0;gap:8px; }
@@ -169,7 +170,7 @@
   .call-context-selection { grid-column:span 7; }
   .call-options > .call-customize { grid-template-columns:minmax(0,352px) minmax(0,256px);gap:24px; }
 }
-@container call-page (max-width:680px) {
+@container call-page (max-width:610px) {
   .call-type-picker,.call-context-selection { grid-column:1 / -1; }
 }
 @container call-page (max-width:600px) {
@@ -202,6 +203,65 @@
   .call-design .audio-device strong { min-height:48px;line-height:48px; }
   .guest-permissions .ui-check,.guest-picker-person > .ui-check { min-height:48px;align-items:center; }
   .guest-permissions .ui-check label,.guest-picker-person > .ui-check label { display:flex;align-items:center;min-height:48px; }
+}
+
+/* Shorter windows show each group on demand. */
+.call-design.is-condensed .call-setup-grid { grid-template-columns:minmax(0,1fr);gap:8px; }
+.call-panel-trigger { width:100%; }
+.call-panel-trigger .ui-btn-label { display:flex;align-items:center;gap:8px;width:100%; }
+.call-panel-trigger .ui-symbol { margin-left:auto;flex:none; }
+.call-panel-summary { min-width:0;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-3);font-size:12px;font-weight:400; }
+.call-panel-summary + .ui-symbol { margin-left:0; }
+.call-design.is-condensed .call-optional-settings { display:contents; }
+.call-design.is-condensed .call-setup-heading { display:flex;align-items:center;justify-content:space-between; }
+.call-panel-content .call-customize { display:grid;gap:12px; }
+.call-panel-content .audio-line { display:grid;gap:8px; }
+.call-panel-content .audio-line > .ui-btn { justify-self:start; }
+.call-panel-content .audio-devices,.call-panel-content .devices-inline { display:grid;grid-template-columns:minmax(0,1fr);gap:8px; }
+.call-panel-content .audio-device { display:flex;justify-content:space-between;gap:12px; }
+.call-panel-content .call-type-picker,.call-panel-content .call-context-selection { grid-column:1/-1; }
+@media (max-height:420px) {
+  .call-design.is-condensed .call-setup-grid { display:flex;gap:6px; }
+  .call-panel-trigger { width:auto; }
+  .call-panel-summary { display:none; }
+}
+@media (max-height:365px) {
+  .call-design.is-condensed .call-setup-heading,.call-design.is-condensed .call-start-footer { padding-block:2px; }
+  .call-design.is-condensed .call-transcript-consent,.call-design.is-condensed .call-design-body { padding-block:0; }
+}
+
+/* On short touch screens, give setup, consent, and Start their own touch rows. */
+@media (pointer: coarse) and (max-height: 305px) {
+  .call-design.is-condensed:not([hidden]):has(.call-start-footer) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(48px, 1fr) auto auto;
+  }
+  .call-design.is-condensed .call-setup-heading { display: contents; }
+  .call-design.is-condensed .call-setup-heading h1 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .call-design.is-condensed .call-design-body { grid-area: 1 / 1 / 2 / -1; }
+  .call-design.is-condensed .call-transcript-consent { grid-area: 2 / 1; padding: 0 8px; }
+  .call-design.is-condensed .call-heading-actions { grid-area: 2 / 2; padding-right: 8px; }
+  .call-design.is-condensed :is(.call-transcript-consent, .call-heading-actions) .ui-btn { min-height: 44px; }
+  .call-design.is-condensed .call-start-footer { grid-area: 3 / 1 / 4 / -1; padding-block: 0; }
+  .call-design.is-condensed .call-start-footer .session-start {
+    grid-column: 8 / -1;
+    justify-self: end;
+    width: auto;
+  }
+  #root .desktop-workspace:has(.shell-content:not([hidden]) .call-start-footer) > .workspace-version {
+    position: absolute;
+    inset: auto 16px 0;
+    min-height: 48px;
+    padding: 0;
+    pointer-events: none;
+  }
 }
 
 /* Calendar prioritizes the upcoming meeting; connections stay in the secondary column. */

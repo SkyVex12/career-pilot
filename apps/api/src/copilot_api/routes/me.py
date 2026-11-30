@@ -269,6 +269,8 @@ async def usage_totals(
         "as_of": datetime.now(UTC).isoformat(),
         "total_seconds": totals.connected_microseconds / 1_000_000,
         "total_minutes": totals.connected_microseconds / 60_000_000,
+        "assigned_minutes": totals.assigned_minutes,
+        "remaining_minutes": totals.remaining_minutes,
         "total_sessions": totals.session_count,
         "session_id": str(session_id) if session_id is not None else None,
         "session_seconds": current_us / 1_000_000 if current_us is not None else None,

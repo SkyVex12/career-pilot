@@ -173,6 +173,40 @@ async def test_live_silence_disconnect_replacement_and_end_are_metered(env) -> N
         assert await intervals(env, c.session_id) == after
 
 
+async def test_transport_abort_flushes_sub_checkpoint_call_without_client_end(
+    env, monkeypatch
+) -> None:
+    flushed = asyncio.Event()
+    enqueue = env.jobs.send
+
+    async def observe_job(message, delay_s=0):
+        await enqueue(message, delay_s)
+        if message["type"] == "session.flush":
+            flushed.set()
+
+    monkeypatch.setattr(env.jobs, "send", observe_job)
+    # Simulate terminating the desktop process during the first checkpoint interval.
+    settings = env.settings(usage_interval_s=60, flush_interval_s=60)
+    async with GatewayServer(env.services(settings)) as gw:
+        c = ProtocolClient(gw.url)
+        await c.start()
+        session = next(iter(gw.manager.sessions.values()))
+        await asyncio.sleep(0.05)
+        await c.drop()
+        await asyncio.wait_for(flushed.wait(), timeout=3)
+        flush = next(job for job in env.jobs.sent if job["type"] == "session.flush")
+        entries = await env.client().xrange(
+            keys.sess_log(c.session_id), max=flush["payload"]["upto_entry_id"]
+        )
+        saved = [e for _, f in entries if (e := json.loads(f[b"e"]))["kind"] == "usage.interval"]
+        assert len(saved) == 1
+        assert saved[0]["duration_ms"] > 0
+        assert not session.usage_meter.active
+        assert not session.ending
+        await asyncio.sleep(0.05)
+        assert await intervals(env, c.session_id) == saved
+
+
 async def test_no_call_has_no_live_usage(env) -> None:
     async with GatewayServer(env.services(env.settings(usage_interval_s=0.02))) as gw:
         c = ProtocolClient(gw.url)

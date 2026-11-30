@@ -616,11 +616,13 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
                            'membership_self','operations_scope','outbox_scope')
                            or (c.relname='xruby_preparation_requests'
                                and p.polname='xruby_preparation_account')
+                           or (c.relname='account_minute_allocations' and p.polname='payer_reads')
+                           or (c.relname='account_minute_defaults' and p.polname='minute_admin')
                            or (c.relname='xruby_preparation_budgets'
                                and p.polname='xruby_budget_account'))) as has_policy
         from pg_class c join pg_namespace n on n.oid = c.relnamespace
         where n.nspname = 'app' and c.relkind = 'r'
-          and (c.relname in ('workspaces','accounts') or exists (
+          and (c.relname in ('workspaces','accounts','account_minute_defaults') or exists (
                 select 1 from pg_attribute a
                 where a.attrelid = c.oid and a.attname in ('user_id','account_id')
                   and not a.attisdropped))
@@ -633,6 +635,8 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
         "accounts",
         "account_keys",
         "account_tombstones",
+        "account_minute_allocations",
+        "account_minute_defaults",
         "workspace_memberships",
         "operations",
         "outbox_events",
@@ -649,7 +653,27 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
             continue
         assert r["relrowsecurity"], f"{r['relname']}: RLS not enabled"
         assert r["relforcerowsecurity"], f"{r['relname']}: RLS not forced"
-        assert r["has_policy"], f"{r['relname']}: no tenant_isolation policy"
+        assert r["has_policy"], f"{r['relname']}: expected access policy missing"
+
+
+@pytest.mark.parametrize("role", [*APP_ROLES, "app_system"])
+async def test_minute_allowances_under_normal_account_roles(db: Db, role: str) -> None:
+    _, balances, read_error = await as_user(
+        db, role, db.a, "select account_id from app.account_minute_allocations"
+    )
+    _, defaults, default_error = await as_user(
+        db, role, db.a, "select assigned_minutes from app.account_minute_defaults"
+    )
+    status, _, write_error = await as_user(
+        db, role, db.a, "update app.account_minute_allocations set assigned_minutes=128"
+    )
+    if role == "app_api":
+        assert read_error is None
+        assert [row["account_id"] for row in balances] == [db.a.user_id]
+        assert (defaults, default_error) == ([], None)
+        assert (status, write_error) == ("UPDATE 0", None)
+    else:
+        assert read_error == default_error == write_error == INSUFFICIENT_PRIVILEGE
 
 
 @pytest.mark.parametrize("role", [*APP_ROLES, "app_system"])

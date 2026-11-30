@@ -8,6 +8,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useRef, useSt
 import { Select, Tooltip } from "./ui";
 import type { ProfileState } from "./profiles";
 import type { SessionView } from "./session";
+import { AccountUsageProvider, RemainingMinutes } from "./Usage";
 import { Icon, type IconName } from "./ui/Icon";
 
 import { WorkspaceQuickSettings } from "./WorkspaceQuickSettings";
@@ -134,6 +135,7 @@ export function Shell({
   profiles,
   onSwitchProfile,
   profileError,
+  usageAccount,
   version,
   showDebug,
   pending,
@@ -146,6 +148,7 @@ export function Shell({
   profiles: ProfileState;
   onSwitchProfile: (id: string | null) => void;
   profileError: string | null;
+  usageAccount?: string;
   version: string | null;
   showDebug: boolean;
   /** Facts waiting for review across companies (Work's count). */
@@ -208,6 +211,7 @@ export function Shell({
         ))}
       </nav>;
   return (
+    <AccountUsageProvider account={usageAccount} running={live && !session.seat}>
     <NavigationContext.Provider value={navigation}>
     <div className="shell">
       <main className="shell-main" id="main">
@@ -215,6 +219,7 @@ export function Shell({
           <div className="workspace-card-header" data-native-drag-region="header">
             <div className="desktop-titlebar" data-native-drag-region="header" onDoubleClick={e => { if (!(e.target as Element).closest("button")) void windowAction("maximize"); }}>
               <span className="desktop-brand" title={version ? `CoRuby ${version}` : "CoRuby"}><RubyMark /><CoRubyWordmark /></span>
+              <RemainingMinutes />
               <div className="desktop-title-actions">
                 <div className="desktop-command-tools">
                   <ProfileSwitch state={profiles} running={live || callBusy} onSwitch={onSwitchProfile} error={profileError} inline avatar />
@@ -244,11 +249,15 @@ export function Shell({
               </CompactWindowRegistration.Provider>
             </ProfileSwitchContext.Provider>
           </div>
-          {version && <footer className="workspace-version" aria-label="App version"><span>v{version}</span></footer>}
+          <footer className="workspace-version">
+            {version && <span className="workspace-version-number" aria-label={`App version ${version}`}>v{version}</span>}
+            <span className="workspace-powered-by">Powered by xruby</span>
+          </footer>
         </div>
       </main>
     </div>
     </NavigationContext.Provider>
+    </AccountUsageProvider>
   );
 }
 

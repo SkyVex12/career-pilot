@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
+from pydantic import SecretStr
 
 from copilot_api.testing import Api
 from copilot_core import keys, profiles, usage
@@ -357,12 +358,85 @@ async def test_usage_totals_start_at_zero_and_require_authentication(api: Api) -
     assert data["tracking_only"] is True
     assert data["measurement"] == "connected-v1"
     assert (data["total_seconds"], data["total_minutes"], data["total_sessions"]) == (0, 0, 0)
+    assert (data["assigned_minutes"], data["remaining_minutes"]) == (0, 0)
     assert data["session_id"] is None
     assert data["session_seconds"] is None
     assert data["session_minutes"] is None
     assert data["last_connected_at"] is None
     assert datetime.fromisoformat(data["as_of"]).tzinfo is not None
     assert (await api.client.get("/v1/usage/totals")).status_code == 401
+
+
+async def test_external_admin_assigns_total_minutes_without_resetting_usage(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account, user_headers = api.user("Assigned minutes")
+    other, other_headers = api.user("Another payer")
+    for headers in (user_headers, other_headers):
+        await api.client.get("/v1/me", headers=headers)
+    url = f"/v1/admin/accounts/{account}/minutes"
+    payload = {"assigned_minutes": 5}
+    admin = {"Authorization": "Bearer test-admin-only"}
+    monkeypatch.setattr(api.svc.settings, "usage_admin_token", None)
+    assert (await api.client.put(url, headers=admin, json=payload)).status_code == 503
+    assert (await api.client.get(url, headers=admin)).status_code == 503
+    monkeypatch.setattr(api.svc.settings, "usage_admin_token", SecretStr("test-admin-only"))
+    for unauthorized in ({}, user_headers, other_headers):
+        assert (await api.client.put(url, headers=unauthorized, json=payload)).status_code == 401
+        assert (await api.client.get(url, headers=unauthorized)).status_code == 401
+    read = await api.client.get(url, headers=admin)
+    assert read.status_code == 200
+    assert read.headers["cache-control"] == "private, no-store"
+    assert read.json() == {
+        "account_id": str(account),
+        "assigned_minutes": 0,
+        "remaining_minutes": 0,
+    }
+    unknown = f"/v1/admin/accounts/{uuid4()}/minutes"
+    assert (await api.client.get(unknown, headers=admin)).status_code == 404
+    assert (await api.client.put(unknown, headers=admin, json=payload)).status_code == 404
+    for invalid in (-1, 1.5, True, 2**31):
+        assert (
+            await api.client.put(url, headers=admin, json={"assigned_minutes": invalid})
+        ).status_code == 422
+    start = datetime(2026, 11, 1, tzinfo=UTC)
+    await measured_interval(api, account, account, start, start + timedelta(seconds=90))
+    for _ in range(2):
+        response = await api.client.put(url, headers=admin, json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "account_id": str(account),
+            "assigned_minutes": 5,
+            "remaining_minutes": 3.5,
+        }
+    read = await api.client.get(url, headers=admin)
+    assert read.json()["assigned_minutes"] == 5
+    assert read.json()["remaining_minutes"] == 3.5
+    for headers, assigned, remaining in ((user_headers, 5, 3.5), (other_headers, 0, 0)):
+        totals = (await api.client.get("/v1/usage/totals", headers=headers)).json()
+        assert (totals["assigned_minutes"], totals["remaining_minutes"]) == (assigned, remaining)
+    exhausted = await api.client.put(url, headers=admin, json={"assigned_minutes": 1})
+    assert exhausted.json()["remaining_minutes"] == 0
+    other_assignment = await api.client.put(
+        f"/v1/admin/accounts/{other}/minutes", headers=admin, json={"assigned_minutes": 20}
+    )
+    assert other_assignment.json()["remaining_minutes"] == 20
+    # The normal payer-scoped database transaction cannot change its own assignment.
+    async with api.svc.tx(Principal(account, "", None)) as conn:
+        assert (
+            await conn.execute(
+                "update app.account_minute_allocations set assigned_minutes=100"
+                " where account_id=$1",
+                account,
+            )
+            == "UPDATE 0"
+        )
+        assert (
+            await conn.fetchval(
+                "select count(*) from app.account_minute_allocations where account_id=$1", other
+            )
+            == 0
+        )
 
 
 async def test_usage_totals_span_workspaces_and_months_without_legacy_or_other_payers(
