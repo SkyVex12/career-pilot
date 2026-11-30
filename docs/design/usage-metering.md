@@ -16,12 +16,13 @@ Each attachment uses a monotonic clock anchored to UTC. Same-process reconnects 
 consistent UTC mapping even if the system clock changes. It emits a stable-ID checkpoint
 every `COPILOT_USAGE_INTERVAL_S` (10 seconds by default), and the remaining confirmed time
 on disconnect, normal completion, replacement, or orderly shutdown. A new attachment starts
-a new clock. A process crash can lose its unconfirmed tail; recovery never invents that time
-or charges the outage interval. Abrupt network loss is recognized when the socket detects
+a new clock. A gateway process crash can lose its unconfirmed tail. Recovery counts only
+previously recorded intervals. Abrupt network loss is recognized when the socket detects
 it; this is server-observed connection time, not proof that a human was actively listening.
 
-The configured session-log flush interval determines when checkpoints reach PostgreSQL
-(currently 30 seconds by default). The usage screen reports committed checkpoints and can
+The gateway requests a worker flush when the host socket disconnects, including when the
+desktop process is force-quit. While connected, it schedules a flush every 30 seconds by
+default. The usage screen reports committed checkpoints and can
 lag the active call. This is not a per-audio-frame database write path.
 At the default interval, an uninterrupted connected hour produces about 360 checkpoints.
 Production storage retention, partitioning, and reporting rollups should be sized from
@@ -74,7 +75,7 @@ COPILOT_USAGE_INTERVAL_S=10
 Change the price version whenever changing its rate/currency. Existing sessions resume at
 their original rate. The database rejects reuse of a price version with a different price.
 The estimate does not include taxes, prepaid pack allocation, payment fees, or subscription
-discounts. No balance is debited and no payment provider is called.
+discounts. The estimate is informational and payment collection is disabled.
 
 `GET /v1/usage?month=YYYY-MM` reports payer-scoped measured time, daily totals, price/currency
 estimates, and the last recorded checkpoint from one consistent database snapshot. Responses
@@ -87,11 +88,52 @@ seconds/minutes from one payer-scoped snapshot. It reads the merged connected ra
 polling does not scan every historical checkpoint. Unknown or another account's session
 returns 404, including in a shared workspace. Totals survive call-history deletion.
 
-The desktop shows current-call minutes in the main call screen and overlay, and lifetime
-minutes in Past calls and Settings → Account. Live counters refresh every 10 seconds;
-visible idle screens continue refreshing every 30 seconds so final worker checkpoints appear.
-The UI does not extrapolate elapsed time or add current-call time to a total that already
-includes it. Historical estimates stay separate, and the desktop does not show prices.
+## Assigning live minutes from an admin site
+
+Store the same high-entropy `COPILOT_USAGE_ADMIN_TOKEN` secret on the API and on the
+trusted admin site's backend. Keep it in a secret store and call the API over HTTPS
+from that backend. On the GCP stage, enable `enable_usage_admin`, then populate the
+secret with `python infra/gcp/scripts/stage.py secrets set usage-admin-token` before
+restarting the API. An empty or missing secret disables minute administration. Apply
+the database migrations through `0039` before deploying the API.
+
+The admin site's backend can read the signup allowance with
+`GET /v1/admin/defaults/minutes`. To change it, send `PUT` to the same URL with the
+service token in `Authorization: Bearer <service token>` and a JSON body such as
+`{"assigned_minutes": 60}`. Both methods return the current default in that same shape.
+The initial default is zero. On account creation, the database copies the current default
+into the payer's lifetime allocation. For example, if you change the default from 60 to
+15, the next new account starts with 15 minutes. A previously created account that
+started with 60 keeps its allocation and usage history. Additional profiles or workspaces
+under an existing account share that account's allowance.
+
+`PUT /v1/admin/accounts/{account_id}/minutes` takes the Career Pilot payer's account UUID
+(the `id` returned by `GET /v1/me`), an `Authorization: Bearer <service token>` header
+and a JSON body with the desired lifetime total. A server-to-server `GET` at the same
+URL takes the same credential and reads the current balance before editing.
+
+```json
+{"assigned_minutes": 120}
+```
+
+The response is HTTP 200 with the account UUID, `assigned_minutes` and `remaining_minutes`.
+For example, a payer with 22.5 measured minutes receives 97.5 remaining minutes after
+the assignment above. Repeating the request sets the same total. An external admin
+can raise or lower the total, including setting it to zero. Usage history is preserved.
+The API returns 401 for a missing or invalid service token, 404 for an unknown or inactive
+account, 422 for an invalid UUID or value, and 503 when administration is disabled.
+The supported assignment is a whole number from 0 through 2,147,483,647.
+
+Accounts created before signup allowances were introduced keep their individual allocations,
+including zero for accounts with no assignment. The signed-in desktop reads
+`assigned_minutes` and `remaining_minutes` from `GET /v1/usage/totals`. The balance
+subtracts confirmed lifetime host time across the payer's workspaces, including usage
+before the first assignment. It stops at zero. Calls can continue at zero.
+
+The [desktop title bar](screens/call-minute-balance.png) shows remaining meeting credits in minutes. The call screen and
+overlay show current-call usage. Past calls and Settings → Account show lifetime usage.
+The title-bar balance refreshes every 10 seconds during a call and every 30 seconds
+while the main window is visible and idle. It uses the server's confirmed balance. Historical estimates stay separate, and the desktop does not show prices.
 
 ## Migration and deployment
 

@@ -1,7 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { UsageTotals } from "../src/api";
-import { AccountUsage, LiveUsage, connectedDuration } from "../src/Usage";
+import { AccountUsage, AccountUsageProvider, LiveUsage, RemainingMinutes, connectedDuration } from "../src/Usage";
 import { initial, type SessionView } from "../src/session";
 import { DataActivity } from "../src/usePolling";
 import { ipc } from "./ipc";
@@ -13,6 +13,45 @@ const tick = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms)
 afterEach(() => vi.useRealTimers());
 
 describe("confirmed consumed minutes", () => {
+  it("shares the confirmed balance across the title bar and account details, including the final partial minute", async () => {
+    vi.useFakeTimers();
+    let remaining = 69.5;
+    ipc.api("GET", /^\/usage\/totals$/, () => ({ ...totals(null), assigned_minutes: 80, remaining_minutes: remaining }));
+    const view = render(<AccountUsageProvider account="payer" running><RemainingMinutes /><AccountUsage /></AccountUsageProvider>);
+    await tick();
+    const balance = screen.getByRole("group", { name: "Meeting credits, 69 min left" });
+    expect(balance).toHaveAttribute("title", "69 min left\n80 minutes assigned to your account.");
+    expect(balance).toHaveAttribute("data-balance", "available");
+    expect(screen.getByRole("group", { name: "Lifetime account usage" })).toHaveTextContent("80 minutes assigned");
+    expect(ipc.apiCalls()).toHaveLength(1);
+    remaining = 0.5;
+    await tick(10_000);
+    expect(screen.getByRole("group", { name: "Meeting credits, Less than one minute left" })).toHaveAttribute("data-balance", "last-minute");
+    remaining = 0;
+    await tick(10_000);
+    expect(screen.getByRole("group", { name: "Meeting credits, 0 min left" })).toHaveAttribute("data-balance", "empty");
+    view.unmount();
+  });
+
+  it("clears the balance when switching accounts and handles older servers without an allocation", async () => {
+    vi.useFakeTimers();
+    let recorded: UsageTotals = { ...totals(null), assigned_minutes: 50, remaining_minutes: 40 };
+    ipc.api("GET", /^\/usage\/totals$/, () => recorded);
+    const view = render(<AccountUsageProvider account="first" running={false}><RemainingMinutes /></AccountUsageProvider>);
+    await tick();
+    expect(screen.getByRole("group", { name: "Meeting credits, 40 min left" })).toBeInTheDocument();
+    recorded = totals(null);
+    view.rerender(<AccountUsageProvider account="second" running={false}><RemainingMinutes /></AccountUsageProvider>);
+    expect(screen.queryByRole("group", { name: "Meeting credits, 40 min left" })).not.toBeInTheDocument();
+    await tick();
+    expect(screen.getByRole("group", { name: "Meeting credits, Minutes unavailable" })).toBeInTheDocument();
+    view.rerender(<AccountUsageProvider running={false}><RemainingMinutes /></AccountUsageProvider>);
+    expect(screen.queryByRole("group", { name: "Meeting credits, Minutes unavailable" })).not.toBeInTheDocument();
+    await tick(30_000);
+    expect(ipc.apiCalls()).toHaveLength(2);
+    view.unmount();
+  });
+
   it("updates during silence, excludes reconnect downtime and never adds the call twice", async () => {
     vi.useFakeTimers();
     let recorded = totals("s1");

@@ -8,6 +8,7 @@ import { prepareForRealCall } from "./practiceAudio";
 // - ready: the next interview (or the company, for a standup or meeting) and Start call;
 // - live: the call running, its last question and levels, mode and answer style, End call;
 // - just ended: the call's summary as it is written (SessionDetail).
+import { CallSetupPanel, useCompactCallSetup } from "./CallSetupPanel";
 import { CallLanguage } from "./CallLanguage";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
@@ -33,7 +34,7 @@ import { clock } from "./postcall";
 import { isMac } from "./platform";
 import { defaultEmployer, packLabel } from "./workday";
 import { plural, useShowCount } from "./shared";
-import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, EmptyState, Field, HelpTip, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
+import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, EmptyState, Field, HelpTip, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
 
 import { GuestPicker } from "./GuestPicker";
 import { guestScope, invitePlannedGuests, type PlannedGuest } from "./guestStorage";
@@ -277,6 +278,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const targetInitialized = useRef(false);
   const [addingApplication, setAddingApplication] = useState(false);
   const [consent, setConsent] = useState(true);
+  const compactSetup = useCompactCallSetup();
+  const [documentsOpen, setDocumentsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
   useWorkspaceCallBusy(busy || joining);
@@ -375,7 +378,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining} onClick={start}>Start call<Icon name="arrow" size={16} /></Button>
         <WorkspaceQuickSettings running={running} compact open={mini.menuOpen} onOpenChange={open => { void mini.setMenuOpen(open); }} /></>}
     </header>
-    <NotificationVisibility.Provider value={mini.mode === "full" && !mini.busy}><section className="call-design" hidden={mini.mode !== "full"}>
+    <NotificationVisibility.Provider value={mini.mode === "full" && !mini.busy}><section className={`call-design${compactSetup ? " is-condensed" : ""}`} hidden={mini.mode !== "full"}>
       {editingJd && detail ? <CallJdEditor app={detail} onBack={() => setEditingJd(false)} onSaved={savedDetail} /> : <>
         <header className="call-design-heading call-setup-heading"><h1>Start a call</h1><div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div></header>
         <div className="call-design-body">
@@ -386,6 +389,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             {message && <Banner tone="danger">{message}</Banner>}
           </div>
           <div className="call-setup-grid">
+            <CallSetupPanel compact={compactSetup} title="Call context" summary={forWhat}>
             <section className={`call-setup-fields${atWork ? "" : " call-interview-context"}`} aria-label="Call context">
               <div className="call-context-top">
                 <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
@@ -419,27 +423,45 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
               </div>
               {atWork ? <>
                 <div className="call-row call-agenda-row"><label className="call-row-label" htmlFor="call-agenda">Agenda</label><Textarea id="call-agenda" rows={3} placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} /></div>
-                {employerId && <details className="call-focus"><summary>Focus on documents{materialIds.length ? ` · ${materialIds.length}` : ""}</summary><MaterialPicker materials={materials} selected={materialIds} onChange={setMaterialIds} /></details>}
+                {employerId && <Button className="call-focus" variant="link" size="sm" aria-haspopup="dialog" onClick={() => setDocumentsOpen(true)}>Focus on documents{materialIds.length ? ` · ${materialIds.length}` : ""}</Button>}
               </> : <>
-                <div className="call-jd-row"><div className="call-jd-heading"><span className="call-row-label">Job description</span><Button variant="ghost" size="sm" disabled={disabled || !detail} onClick={() => setEditingJd(true)}>{detail?.jd_text ? "Edit" : "Add"}</Button></div><div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview" tabIndex={0}>{detail?.jd_text.trim() ? detail.jd_text.trim() : application ? detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…" : "Choose a role to add a job description."}</div></div>
+                <div className="call-jd-row"><div className="call-jd-heading"><span className="call-row-label">Job description</span><Button variant="ghost" size="sm" disabled={disabled || !detail} onClick={() => setEditingJd(true)}>{detail?.jd_text ? "Edit" : "Add"}</Button></div><div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview"><span>{detail?.jd_text.trim() ? detail.jd_text.trim() : application ? detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…" : "Choose a role to add a job description."}</span></div></div>
                 {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
               </>}
             </section>
+            </CallSetupPanel>
             <div className="call-optional-settings">
-              <CallLanguage onReady={setLanguageReady} value={spokenLanguage} onChange={setSpokenLanguage} disabled={disabled}
+              <CallLanguage compact={compactSetup} onReady={setLanguageReady} value={spokenLanguage} onChange={setSpokenLanguage} disabled={disabled}
                 answerFormat={<><div className="customize-row"><span className="customize-label">Answers<HelpTip label="Answer format">Choose bullets or paragraphs for suggested answers.</HelpTip></span><div className="customize-control"><SegmentedControl label="Answer format" value={answerStyle} options={[["bullets", "Bullets"], ["paragraph", "Paragraphs"]] as const} disabled={disabled} onChange={changeStyle} /></div></div><div className="customize-row"><span className="customize-label">Response length<HelpTip label="Response length">Default adapts to the question. Concise keeps it brief; Detailed includes more explanation.</HelpTip></span><div className="customize-control"><SegmentedControl label="Response length" value={responseLength} options={RESPONSE_LENGTHS} disabled={disabled} onChange={changeLength} /></div></div></>}
               >
                 <GuestPicker scope={scope} selected={guests} onChange={setGuests} disabled={disabled} />
-                <div className="customize-row"><span className="customize-label">Transcript<HelpTip label="Transcript">Save a transcript for review after the call, with everyone’s agreement.</HelpTip></span><div className="customize-control"><Checkbox checked={consent} onChange={setConsent} disabled={disabled} label="Save transcript" /></div></div>
               </CallLanguage>
             </div>
+            {settings && <CallSetupPanel compact={compactSetup} title="Audio devices" summary="Microphone and call audio"><AudioSummary settings={settings} onSaved={onSettingsSaved} /></CallSetupPanel>}
           </div>
-          {settings && <AudioSummary settings={settings} onSaved={onSettingsSaved} />}
+          {employerId && <Dialog open={documentsOpen} onOpenChange={setDocumentsOpen} title="Focus on documents" size="sm">
+            <MaterialPicker materials={materials} selected={materialIds} onChange={setMaterialIds} />
+          </Dialog>}
         </div>
+        <TranscriptConsent saving={consent} onChange={setConsent} disabled={disabled} />
         <footer className="call-design-footer call-start-footer"><Button className="session-start" variant="primary" loading={busy} disabled={joining} onClick={start}>Start call<Icon name="arrow" size={16} /></Button></footer>
       </>}
       <AddApplication open={addingApplication} onOpenChange={setAddingApplication} onAdded={app => { catalog.includeApplication(app); setTarget(`job:${app.id}`); void reloadCatalog(); }} />
     </section></NotificationVisibility.Provider>
+  </div>;
+}
+
+function TranscriptConsent({ saving, onChange, disabled }: { saving: boolean; onChange: (saving: boolean) => void; disabled: boolean }) {
+  const [open, setOpen] = useState(false);
+  return <div className="call-transcript-consent">
+    <Icon name="shield" size={14} />
+    <span>{saving ? "Transcript saving on" : "Transcript saving off"} · Get everyone’s consent</span>
+    <Button variant="link" size="sm" disabled={disabled} aria-haspopup="dialog" aria-expanded={open}
+      aria-label="Change transcript settings" onClick={() => setOpen(true)}>Change</Button>
+    <Dialog open={open} onOpenChange={setOpen} title="Transcript" size="sm" description="Get everyone’s consent before transcribing the call.">
+      <Checkbox checked={saving} onChange={onChange} disabled={disabled} label="Save transcript" />
+      <p className="ui-muted">Save a copy to review after the call.</p>
+    </Dialog>
   </div>;
 }
 

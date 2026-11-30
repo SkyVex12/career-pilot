@@ -15,6 +15,7 @@ from uuid import UUID
 from copilot_core.db import Conn
 
 MICROSECONDS_PER_HOUR = 3_600_000_000
+MICROSECONDS_PER_MINUTE = 60_000_000
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,12 @@ class UsageTotals:
     session_count: int
     session_connected_microseconds: int | None
     last_connected_at: datetime | None
+    assigned_minutes: int
+
+    @property
+    def remaining_minutes(self) -> float:
+        remaining_us = self.assigned_minutes * MICROSECONDS_PER_MINUTE - self.connected_microseconds
+        return max(0, remaining_us) / MICROSECONDS_PER_MINUTE
 
 
 @dataclass(frozen=True)
@@ -315,7 +322,9 @@ async def usage_totals(
         " count(*) filter(where t.duration>0) as sessions,"
         " coalesce(sum(t.duration) filter(where s.session_id=$2),0) as session_duration,"
         " coalesce(bool_or(s.session_id=$2),false) as session_found,"
-        " max(t.last_connected_at) as last_connected_at"
+        " max(t.last_connected_at) as last_connected_at,"
+        " coalesce((select assigned_minutes from app.account_minute_allocations"
+        " where account_id=$1),0) as assigned_minutes"
         " from app.live_usage_sessions s left join lateral ("
         " select sum((extract(epoch from upper(r)-lower(r))*1000000)::bigint) as duration,"
         " max(upper(r)) as last_connected_at from unnest(s.covered) as r"
@@ -331,6 +340,7 @@ async def usage_totals(
         row["sessions"],
         int(row["session_duration"]) if session_id is not None else None,
         row["last_connected_at"],
+        row["assigned_minutes"],
     )
 
 

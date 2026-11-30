@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { rest, type UsageTotals } from "./api";
 import type { SessionView } from "./session";
 import { useDataActivity, usePolling } from "./usePolling";
+import { Icon } from "./ui/Icon";
 import "./usage.css";
 
 export function connectedMinutes(seconds: number): string {
@@ -10,8 +11,7 @@ export function connectedMinutes(seconds: number): string {
 
 /** These are server snapshots, never a wall-clock estimate. The lifetime total
  * already includes this call, so no local elapsed time is added to either number. */
-export function useUsageTotals(sessionId: string | null = null, active = true, running = false, refreshKey = "") {
-  const scope = sessionId ?? "account";
+export function useUsageTotals(sessionId: string | null = null, active = true, running = false, refreshKey = "", scope = sessionId ?? "account") {
   const current = useRef(scope);
   current.current = scope;
   const [state, setState] = useState<{ scope: string; data: UsageTotals | null; error: boolean }>({ scope, data: null, error: false });
@@ -30,10 +30,54 @@ export function useUsageTotals(sessionId: string | null = null, active = true, r
   return state.scope === scope ? state : { scope, data: null, error: false };
 }
 
+const AccountTotals = createContext<ReturnType<typeof useUsageTotals> | null>(null);
+
+/** The title bar and account detail pages share one account-scoped poll. */
+export function AccountUsageProvider({ account, running, children }: { account?: string; running: boolean; children: ReactNode }) {
+  const usage = useUsageTotals(null, Boolean(account), running, "", account ?? "signed-out");
+  return <AccountTotals.Provider value={account ? usage : null}>{children}</AccountTotals.Provider>;
+}
+
+const compactBalanceOptions = { notation: "compact", maximumSignificantDigits: 2, roundingMode: "trunc" } as const;
+const compactBalanceFormat = new Intl.NumberFormat(undefined, compactBalanceOptions);
+
+export function RemainingMinutes() {
+  const usage = useContext(AccountTotals);
+  if (!usage) return null;
+  const { data, error } = usage;
+  const remaining = data?.remaining_minutes;
+  const state = remaining == null ? "unknown" : remaining === 0 ? "empty" : remaining < 1 ? "last-minute" : "available";
+  const whole = Math.floor(remaining ?? 0);
+  const minutes = remaining == null ? "—" : state === "last-minute" ? "<1" : whole.toLocaleString();
+  const shortMinutes = whole >= 1000 ? compactBalanceFormat.format(whole) : null;
+  const status = remaining == null ? (data || error ? "Minutes unavailable" : "Loading minutes…") : null;
+  const balance = status ?? (state === "last-minute" ? "Less than one minute left" : `${minutes} min left`);
+  const assigned = data?.assigned_minutes;
+  const title = [balance, assigned == null ? null : `${assigned.toLocaleString()} minutes assigned to your account.`,
+    error && remaining != null ? "Waiting for an update." : null].filter(Boolean).join("\n");
+  return <span className="desktop-minutes" data-balance={state} role="group" aria-label={`Meeting credits, ${balance}`} title={title}>
+    <Icon name="clock" size={15} />
+    <span className="desktop-minutes-label" aria-hidden="true">Credits</span>
+    {status && <span className="desktop-minutes-status" aria-hidden="true">{data || error ? "Unavailable" : "Loading…"}</span>}
+    <span className="desktop-minutes-copy" aria-hidden="true">
+      <strong className={shortMinutes ? "desktop-minutes-full" : undefined}>{minutes}</strong>
+      {shortMinutes && <strong className="desktop-minutes-short">{shortMinutes}</strong>}
+      <span>min left</span>
+    </span>
+  </span>;
+}
+
 export function AccountUsage({ active = true, running = false }: { active?: boolean; running?: boolean }) {
-  const { data, error } = useUsageTotals(null, active, running);
+  const shared = useContext(AccountTotals);
+  const standalone = useUsageTotals(null, active && !shared, running);
+  const { data, error } = shared ?? standalone;
   return <div className="usage-summary" role="group" aria-label="Lifetime account usage">
-    <span className="ui-num">{data ? <><strong>{connectedMinutes(data.total_seconds)}</strong> total minutes used</> : error ? "Usage is temporarily unavailable." : "Loading total usage…"}</span>
+    <span className="ui-num">
+      {data ? <>
+        <strong>{connectedMinutes(data.total_seconds)}</strong> total minutes used
+        {data.assigned_minutes != null && <> · <strong>{data.assigned_minutes.toLocaleString()}</strong> minutes assigned</>}
+      </> : error ? "Usage is temporarily unavailable." : "Loading total usage…"}
+    </span>
     <span className="usage-note">Connected live time across all your workspaces. {error && data ? "Waiting for an update." : "Updates periodically."}</span>
   </div>;
 }

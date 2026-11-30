@@ -49,6 +49,7 @@ locals {
     local.own_tokens ? local.token_key_secrets : {},
     var.email_from == "" ? {} : local.smtp_secret,
     var.livekit_url == "" ? {} : local.livekit_secret,
+    var.enable_usage_admin ? { usage-admin-token = "API credential for the external minute-assignment service" } : {},
   )
   secret = { for k, _ in local.secrets : k => "{{secret:${local.prefix}-${k}}}" }
 
@@ -138,7 +139,9 @@ locals {
       PORT                         = "8080"
       COPILOT_API_DATABASE_URL     = local.db_url["app_api"]
       COPILOT_GOOGLE_CLIENT_SECRET = local.secret["google-oauth-client-secret"]
-      }, local.own_tokens ? {
+      }, var.enable_usage_admin ? {
+      COPILOT_USAGE_ADMIN_TOKEN = "{{secret:${local.prefix}-usage-admin-token}}"
+      } : {}, local.own_tokens ? {
       COPILOT_EMAIL_SIGNING_KEY = "{{secret:${local.prefix}-email-signing-key}}"
       } : {}, var.email_from == "" ? {} : {
       # Resend's free tier (ARCHITECTURE.md, "Email sign-in"). The password is the API key.

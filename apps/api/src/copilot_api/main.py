@@ -20,6 +20,7 @@ from copilot_api.deps import Services, require_link
 from copilot_api.emailauth import EmailSignIn
 from copilot_api.mailer import make_mailer
 from copilot_api.routes import (
+    admin_minutes,
     applications,
     ask,
     auth,
@@ -223,6 +224,7 @@ def create_app(services: Services | None = None) -> FastAPI:
 
     app.include_router(xruby_preparation.router)
     app.include_router(personal_ai.mcp_router, prefix="/v1")
+    app.include_router(admin_minutes.router, prefix="/v1")
 
     # Open without a Career-OS link: sign-in, settings, profiles and the link itself.
     for module in (

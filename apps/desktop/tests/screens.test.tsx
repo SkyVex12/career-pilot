@@ -487,8 +487,9 @@ describe("Call", () => {
     ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
     ipc.api("POST", /^\/applications$/, () => { saved = true; return detail(added); });
     wrap(<CallScreen {...callProps()} />);
-    const transcript = await screen.findByRole("checkbox", { name: "Save transcript" });
-    await userEvent.click(transcript);
+    await userEvent.click(await screen.findByRole("button", { name: "Change transcript settings" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: "Save transcript" }));
+    await userEvent.keyboard("{Escape}");
     await userEvent.click(within(screen.getByRole("combobox", { name: "Application" }).closest(".call-row")!).getByRole("button", { name: "Add" }));
     const dialog = screen.getByRole("dialog", { name: "Add application" });
     await userEvent.type(within(dialog).getByLabelText("Company"), "Cedar");
@@ -497,7 +498,7 @@ describe("Call", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Add application" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add application" })).not.toBeInTheDocument());
     expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("new-job");
-    expect(transcript).not.toBeChecked();
+    expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Start call" }));
     await waitFor(() => expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(true));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args).toMatchObject({ request: { job_id: "new-job", store_transcript: false } });

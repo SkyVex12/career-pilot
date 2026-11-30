@@ -50,8 +50,8 @@ export function useOverlayPopover(
     };
     const scroll = (event: Event) => {
       const target = event.target;
-      if (target instanceof Element && (panel.current?.contains(target) || target.closest(".ui-select-menu"))) return;
-      close();
+      // Transcript and answer panes scroll independently of the header button.
+      if (target instanceof Node && target.contains(trigger.current)) close();
     };
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape);

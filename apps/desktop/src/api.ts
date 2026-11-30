@@ -812,6 +812,9 @@ export interface UsageTotals {
   as_of: string;
   total_seconds: number;
   total_minutes: number;
+  /** Older servers report usage before supporting minute assignments. */
+  assigned_minutes?: number;
+  remaining_minutes?: number;
   total_sessions: number;
   session_id: string | null;
   session_seconds: number | null;
