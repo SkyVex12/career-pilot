@@ -368,6 +368,40 @@ async def test_the_same_address_is_the_same_account_every_time(api: Api) -> None
     assert other["id"] != a["id"]
 
 
+async def test_central_registration_preserves_existing_signins_and_refuses_new_native_accounts(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing_email = address()
+    old_tokens = await sign_in(api, existing_email)
+    existing_account = (await api.client.get("/v1/me", headers=bearer(old_tokens))).json()["id"]
+    old_google = await google_principal(address())
+    google_token = f"google-{old_google.subject}"
+    api.verifier.principals[google_token] = old_google
+    google_headers = {"Authorization": f"Bearer {google_token}"}
+    assert (await api.client.get("/v1/me", headers=google_headers)).status_code == 200
+
+    monkeypatch.setattr(api.svc.settings, "require_career_os", True)
+    monkeypatch.setattr(api.svc.settings, "career_os_sign_in", True)
+    before = await api.admin.fetchval("select count(*) from app.accounts")
+    again = await sign_in(api, existing_email)
+    assert (await api.client.get("/v1/me", headers=bearer(again))).json()["id"] == existing_account
+    assert (await api.client.get("/v1/me", headers=google_headers)).json()["id"] == str(
+        old_google.user_id
+    )
+
+    email = address()
+    denied = await post(api, "verify", {"email": email, "code": await code_for(api, email)})
+    new_google = await google_principal(address())
+    api.verifier.principals["new-central-google"] = new_google
+    google_denied = await api.client.get(
+        "/v1/me", headers={"Authorization": "Bearer new-central-google"}
+    )
+    for response in (denied, google_denied):
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "hubruby_signup_required"
+    assert await api.admin.fetchval("select count(*) from app.accounts") == before
+
+
 async def google_principal(email: str, sub: str | None = None) -> Principal:
     sub = sub or str(uuid.uuid4().int)[:21]
     return Principal(

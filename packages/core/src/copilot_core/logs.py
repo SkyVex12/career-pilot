@@ -68,6 +68,17 @@ class ContextFilter(logging.Filter):
     """Copies the bound ids onto every record, so formatters and handlers see them."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        # The ASGI access logger includes the whole request target. OAuth callbacks carry
+        # single-use codes and state; keep only their path, as the public proxy already does.
+        args = record.args
+        if (
+            record.name == "uvicorn.access"
+            and isinstance(args, tuple)
+            and len(args) == 5
+            and isinstance(args[2], str)
+            and args[2].startswith("/v1/xruby/oauth/")
+        ):
+            record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
         ids = current()
         for key in FIELDS:
             if not hasattr(record, key):

@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from copilot_api.careeros_signin import SignInError
 from copilot_api.deps import AccountDep, Services, SvcDep, require_link
 from copilot_api.routes import personal_ai_oauth as oauth
 from copilot_core.auth import Principal, bearer_token
@@ -41,6 +42,8 @@ SCOPES = frozenset(
 )
 HEADERS = oauth.HEADERS
 PREPARE_SCOPE = "xruby:interviews:prepare"
+BROWSER_COOKIE = "__Host-coruby-xruby-browser"
+HANDLE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def supported_scopes(svc: Services) -> frozenset[str]:
@@ -188,8 +191,10 @@ async def authorize(request: Request, svc: SvcDep) -> HTMLResponse:
         or len(params.get("state", "")) > 1024
     ):
         raise oauth.oauth_error("invalid_request")
-    if svc.email is None:
-        raise HTTPException(503, "Email sign-in must be enabled for XRuby consent")
+    hubruby = getattr(svc, "cos_sign_in", None) is not None
+    email = svc.email is not None and not getattr(svc.settings, "hubruby_accounts", False)
+    if not email and not hubruby:
+        raise HTTPException(503, "This CoRuby server has no browser sign-in method configured.")
     handle = secrets.token_urlsafe(32)
     grant = {
         "client_id": client,
@@ -200,7 +205,35 @@ async def authorize(request: Request, svc: SvcDep) -> HTMLResponse:
         "challenge": params["code_challenge"],
         "issuer": issuer(svc),
     }
+    browser = request.cookies.get(BROWSER_COOKIE, "")
+    if hubruby:
+        if not HANDLE.fullmatch(browser):
+            browser = secrets.token_urlsafe(32)
+        grant["browser"] = key("browser", browser)
     await svc.valkey.set(key("pending", handle), json.dumps(grant), ex=600)
+    response = consent_page(grant, handle, email=email, hubruby=hubruby)
+    if hubruby:
+        response.set_cookie(
+            BROWSER_COOKIE,
+            browser,
+            max_age=600,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+    return response
+
+
+def consent_page(
+    grant: dict[str, Any],
+    handle: str,
+    *,
+    email: bool = False,
+    hubruby: bool = False,
+    account_name: str | None = None,
+) -> HTMLResponse:
+    scopes = grant["scope"].split()
     nonce = secrets.token_urlsafe(24)
     page = Path(__file__).with_name("xruby_consent.html").read_text("utf-8")
     page = page.replace("{{HANDLE}}", handle).replace("{{NONCE}}", nonce)
@@ -213,7 +246,14 @@ async def authorize(request: Request, svc: SvcDep) -> HTMLResponse:
         if EVIDENCE_SCOPE in scopes
         else ""
     )
-    page = page.replace('<fieldset id="signin">', evidence + '<fieldset id="signin">')
+    page = page.replace("{{EVIDENCE}}", evidence)
+    page = page.replace(
+        "{{HUBRUBY}}", '<button id="hubruby">Continue with HubRuby</button>' if hubruby else ""
+    )
+    page = page.replace("{{EMAIL_HIDDEN}}", "" if email else "hidden")
+    page = page.replace("{{SIGNIN_HIDDEN}}", "hidden" if account_name is not None else "")
+    page = page.replace("{{REVIEW}}", "true" if account_name is not None else "false")
+    page = page.replace("{{IDENTITY}}", html.escape(account_name or ""))
     if PREPARE_SCOPE in scopes:
         page = page.replace("read-only", "read and confirmed preparation")
         page = page.replace("Read-only", "Read and confirmed preparation")
@@ -224,7 +264,7 @@ async def authorize(request: Request, svc: SvcDep) -> HTMLResponse:
             "This consumes the CoRuby account preparation budget and may incur provider charges. "
             "It does not schedule interviews, send messages, or attach a draft to a live session.",
         )
-    page = page.replace("{{CLIENT}}", html.escape(client)).replace(
+    page = page.replace("{{CLIENT}}", html.escape(grant["client_id"])).replace(
         "{{SCOPE}}", html.escape(grant["scope"])
     )
     return HTMLResponse(
@@ -282,6 +322,17 @@ class Consent(BaseModel):
 async def consent(
     body: Consent, request: Request, svc: SvcDep, account: AccountDep
 ) -> JSONResponse:
+    return await decide(body, request, svc, account)
+
+
+async def decide(
+    body: Consent,
+    request: Request,
+    svc: Services,
+    account: Principal,
+    *,
+    hubruby_subject: str | None = None,
+) -> JSONResponse:
     if request.headers.get("origin") != origin(svc):
         raise HTTPException(403, "Consent requires the same-origin page")
     await oauth.bounded(svc, request, "xruby-consent", 20)
@@ -314,6 +365,9 @@ async def consent(
             employer_id=str(body.employer_id) if body.employer_id else None,
             binding=binding,
         )
+        if hubruby_subject is not None:
+            grant["hubruby_subject"] = hubruby_subject
+    grant.pop("browser", None)
     if not await svc.valkey.eval(oauth.CONSUME, 1, key("pending", body.handle), raw):
         raise oauth.oauth_error("invalid_request")
     if body.approve:
@@ -365,6 +419,7 @@ async def token(request: Request, svc: SvcDep) -> JSONResponse:
     ):
         raise oauth.oauth_error("invalid_grant")
     account = Principal(UUID(grant["account_id"]), "XRuby client", None)
+    await check_browser_identity(svc, grant)
     binding = await authorize_selection(
         svc,
         account,
@@ -391,6 +446,8 @@ async def token(request: Request, svc: SvcDep) -> JSONResponse:
         )
     }
     record.update(id=secrets.token_urlsafe(16), expires_at=int(time.time()) + ttl)
+    if "hubruby_subject" in grant:
+        record["hubruby_subject"] = grant["hubruby_subject"]
     if not await svc.valkey.eval(
         ISSUE,
         2,
@@ -501,6 +558,7 @@ async def live_reference(svc: Services, ref: str) -> dict[str, Any]:
         UUID(record["profile_id"])
         if record["employer_id"] is not None:
             UUID(record["employer_id"])
+        await check_browser_identity(svc, record)
         return record
     except (ValueError, TypeError, KeyError):
         raise HTTPException(
@@ -513,6 +571,20 @@ async def live_reference(svc: Services, ref: str) -> dict[str, Any]:
                 + '/.well-known/oauth-protected-resource/v1/xruby", error="invalid_token"',
             },
         ) from None
+
+
+async def check_browser_identity(svc: Services, record: dict[str, Any]) -> None:
+    subject = record.get("hubruby_subject")
+    if subject is None:
+        return
+    if svc.cos_sign_in is None:
+        raise HTTPException(403, "HubRuby sign-in is unavailable")
+    try:
+        current = await svc.cos_sign_in.consent_account(subject)
+    except SignInError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+    if str(current.user_id) != record["account_id"]:
+        raise HTTPException(403, "The HubRuby account link has changed. Reconnect.")
 
 
 async def delegated(request: Request, svc: SvcDep) -> Delegation:

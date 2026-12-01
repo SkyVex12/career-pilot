@@ -111,6 +111,9 @@ MESSAGES = {
     "ticket_expired": (400, "That took too long. Start the HubRuby sign-in again."),
     "not_a_choice": (400, "That is not one of the choices for this sign-in."),
     "account_gone": (409, "That CoRuby account no longer exists."),
+    "consent_link_required": (
+        403, "Sign in to your CoRuby app and check its HubRuby connection in Settings. "
+        "This HubRuby account must have one active, unambiguous CoRuby account link."),
 }  # fmt: skip
 
 
@@ -204,12 +207,17 @@ class CareerOsSignIn:
 
     # --- Career-OS ----------------------------------------------------------------------------
 
-    async def _exchange(
-        self, code: str, code_verifier: str, redirect_uri: str
-    ) -> tuple[CareerOsPerson, str]:
+    async def _verified_exchange(
+        self, code: str, code_verifier: str, redirect_uri: str, *, identity_only: bool = False
+    ) -> tuple[CareerOsPerson, dict[str, Any]]:
         """The authorization code for who signed in and their link code."""
         try:
-            data = await self.client.sign_in_token(code, code_verifier, redirect_uri)
+            if identity_only:
+                data = await self.client.sign_in_token(
+                    code, code_verifier, redirect_uri, identity_only=True
+                )
+            else:
+                data = await self.client.sign_in_token(code, code_verifier, redirect_uri)
             person = await self.assertions.verify(str(data["assertion"]))
         except CareerOsError as e:
             if e.status in (400, 401, 404, 410, 422):
@@ -231,7 +239,15 @@ class CareerOsSignIn:
         if not fresh:
             log.warning("career-os sign-in: assertion replayed (principal %s)", person.subject)
             raise SignInError("invalid_assertion")
-        return person, str(data["link_code"])
+        return person, data
+
+    async def exchange_consent_identity(
+        self, code: str, code_verifier: str, redirect_uri: str
+    ) -> CareerOsPerson:
+        person, _ = await self._verified_exchange(
+            code, code_verifier, redirect_uri, identity_only=True
+        )
+        return person
 
     async def _link(self, link_code: str, label: str, person: CareerOsPerson) -> dict[str, Any]:
         """Exchange the link code: today's link, for the Career-OS account that signed in."""
@@ -281,18 +297,43 @@ class CareerOsSignIn:
                 CAREER_OS, subject,
             )  # fmt: skip
 
-    async def _linked(self, person: CareerOsPerson) -> list[UUID]:
+    async def _linked(self, kind: str, identifier: str) -> list[UUID]:
         """The accounts with an active link to this Career-OS account, oldest link first."""
-        async with sign_in_tx(self.pool, f"career_os_link:{person.subject}") as conn:
+        async with sign_in_tx(self.pool, f"career_os_link:{kind}:{identifier}") as conn:
             rows = await conn.fetch(
                 "select user_id from app.integrations"
                 " where provider = $1 and status = 'active' and external_id = $2"
                 "   and (case when external_kind in ('admin', 'super_admin') then 'admin'"
                 "        else 'user' end) = $3"
                 " order by connected_at nulls first, user_id",
-                links.PROVIDER, person.id, person.kind,
+                links.PROVIDER, identifier, kind,
             )  # fmt: skip
         return [r["user_id"] for r in rows]
+
+    async def consent_account(self, subject: str) -> Principal:
+        """Resolve one existing link without creating an account, identity or access token."""
+        kind, _, identifier = subject.partition(":")
+        linked = await self._linked(kind, identifier)
+        if len(linked) != 1 or (await self._identity(subject)) not in (None, linked[0]):
+            raise SignInError("consent_link_required")
+        async with user_tx(self.pool, linked[0], actor_account_id=linked[0]) as conn:
+            row = await conn.fetchrow(
+                "select a.display_name from app.accounts a"
+                " join app.integrations i on i.user_id=a.id"
+                " where a.id=$1 and a.status='active' and i.provider=$2 and i.status='active'"
+                " and i.external_id=$3 and (case when i.external_kind in ('admin','super_admin')"
+                " then 'admin' else 'user' end)=$4 and not exists (select 1 from app.identities id"
+                " where id.user_id=a.id and id.provider=$5 and id.subject<>$6)",
+                linked[0],
+                links.PROVIDER,
+                identifier,
+                kind,
+                CAREER_OS,
+                subject,
+            )
+        if row is None:
+            raise SignInError("consent_link_required")
+        return Principal(linked[0], str(row["display_name"] or "CoRuby account"), None)
 
     async def _by_email(self, email: str) -> list[UUID]:
         """The accounts whose Google or email sign-in verified this address."""
@@ -476,7 +517,8 @@ class CareerOsSignIn:
         `account`: the caller is signed in another way and adds Career-OS sign-in to that
         account, which is the same as linking it."""
         await hit(self.valkey, "cos:client", client, self.limit)
-        person, link_code = await self._exchange(code, code_verifier, redirect_uri)
+        person, data = await self._verified_exchange(code, code_verifier, redirect_uri)
+        link_code = str(data["link_code"])
         if account is not None:
             await self._attach(account.user_id, person, link_code)
             log.info(
@@ -491,7 +533,7 @@ class CareerOsSignIn:
             log.info("career-os sign-in: case 1, user %s (principal %s)", known, person.subject)
             return await self._signed_in(known, name, person, "existing")
 
-        linked = await self._linked(person)
+        linked = await self._linked(person.kind, person.id)
         if len(linked) == 1:
             name = await self._attach(linked[0], person, link_code)
             log.info(

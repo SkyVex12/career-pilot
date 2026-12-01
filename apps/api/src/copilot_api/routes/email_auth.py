@@ -20,7 +20,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from valkey.exceptions import ValkeyError
 
-from copilot_api.deps import SvcDep
+from copilot_api.deps import SvcDep, hubruby_signup_required
 from copilot_api.emailauth import (
     CODE_DIGITS,
     CodeError,
@@ -29,7 +29,7 @@ from copilot_api.emailauth import (
     RefreshError,
     Tokens,
 )
-from copilot_core.identities import MAX_EMAIL, EmailTaken, normalize_email
+from copilot_core.identities import MAX_EMAIL, EmailTaken, ExistingAccountRequired, normalize_email
 
 log = logging.getLogger(__name__)
 
@@ -141,6 +141,8 @@ async def verify(body: VerifyBody, request: Request, svc: SvcDep) -> dict[str, A
         raise problem(400, *CODE_MESSAGES[e.reason]) from e
     except EmailTaken as e:
         raise problem(409, "email_taken", "This email belongs to another account.") from e
+    except ExistingAccountRequired as e:
+        raise hubruby_signup_required() from e
     except UNAVAILABLE as e:
         raise unavailable(e) from e
     return tokens_out(tokens)

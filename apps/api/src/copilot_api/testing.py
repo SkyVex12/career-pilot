@@ -121,6 +121,7 @@ class FakeCareerOs:
         self.disabled: set[str] = set()
         self.sign_in_key = Ed25519PrivateKey.generate()
         self.sign_in_codes: dict[str, tuple[str, str, str]] = {}
+        self.consent_redirect: str | None = None
         self.assert_with: Callable[[str], str] | None = None
 
     # --- Sign-in ------------------------------------------------------------------------------
@@ -190,8 +191,12 @@ class FakeCareerOs:
             return httpx2.Response(400, json={"detail": "invalid_grant"})
         if account in self.disabled:
             return httpx2.Response(403, json={"detail": "account_disabled"})
-        out = copy.deepcopy(self.contract["sign_in"]["token"]["response"])
         make = self.assert_with or self.assertion
+        if redirect == self.consent_redirect:
+            return httpx2.Response(
+                200, json={"assertion": make(account), "token_type": "assertion", "expires_in": 60}
+            )
+        out = copy.deepcopy(self.contract["sign_in"]["token"]["response"])
         out.update(assertion=make(account), link_code=self.code_for(account))
         return httpx2.Response(200, json=out)
 

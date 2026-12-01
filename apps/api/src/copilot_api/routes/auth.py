@@ -44,6 +44,7 @@ class CareerOsOption(BaseModel):
 
 class AuthConfig(BaseModel):
     provider: Literal["cognito", "google", "dev"]
+    account_authority: Literal["hubruby"] | None = None
     # Cognito: the user pool's OAuth domain (https://<prefix>.auth.<region>.amazoncognito
     # .com), with /oauth2/authorize, /oauth2/token and /oauth2/revoke under it.
     domain: str | None = None
@@ -73,6 +74,8 @@ async def auth_config(svc: SvcDep) -> AuthConfig:
     config = provider_config(svc)
     if svc.cos_sign_in is not None:
         config.career_os = CareerOsOption(**svc.cos_sign_in.option())
+        if svc.settings.hubruby_accounts:
+            config.account_authority = "hubruby"
     if svc.email is not None:
         s = svc.settings
         config.email = EmailOption(

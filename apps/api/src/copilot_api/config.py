@@ -65,6 +65,11 @@ class ApiSettings(DataSettings):
     livekit_api_key: str | None = None
     livekit_api_secret: SecretStr | None = None
 
+    @property
+    def hubruby_accounts(self) -> bool:
+        """On a HubRuby-linked deployment, HubRuby owns account registration."""
+        return self.require_career_os and self.career_os_sign_in
+
     def livekit(self) -> "LiveKit | None":
         if not (self.livekit_url and self.livekit_api_key and self.livekit_api_secret):
             return None
