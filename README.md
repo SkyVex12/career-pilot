@@ -387,7 +387,7 @@ Without it, queries on user tables raise an error rather than return rows.
 
 ## Deploying Stage 0
 
-CoRuby can send committed account changes to the HubRuby directory. Stage 0 operators can configure the worker credential and enable delivery independently of customer sign-in. [HubRuby account registration](infra/gcp/README.md#hubruby-account-registration)
+The production Stage 0 worker uses its Google workload identity to migrate the existing CoRuby accounts to HubRuby once and deliver subsequent account changes. The release checks HubRuby’s migration receipt. [Deployment and recovery](infra/gcp/README.md#hubruby-account-registration)
 
 Stage 0 runs on Google Cloud, in project `career-pilot-512115` (us-central1), on a single
 Compute Engine VM: gateway, API, worker, an nginx proxy, Postgres with pgvector, Valkey and

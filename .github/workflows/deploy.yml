@@ -234,6 +234,11 @@ jobs:
         run: >-
           uv run --no-project python infra/gcp/scripts/stage.py deploy
           --tag "${{ needs.commit.outputs.sha }}" --start --check --coordinated
+      - name: Verify HubRuby account migration receipt
+        run: |
+          if test -f apps/worker/src/copilot_worker/hubruby_bootstrap.py; then
+            uv run --no-project python infra/gcp/scripts/stage.py registry-status
+          fi
 
   # --- The desktop app (release-desktop.yml) ---------------------------------------------------
   # After the backend is deployed and healthy, so a new app never meets an old backend; when

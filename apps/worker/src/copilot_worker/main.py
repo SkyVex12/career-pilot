@@ -14,6 +14,7 @@ from copilot_core import __version__, logs, operations
 from copilot_core.dotenv import load_dotenv
 from copilot_worker import (
     documents,
+    hubruby_bootstrap,
     hubruby_registry,
     knowledge,
     packs,
@@ -97,12 +98,22 @@ async def main() -> None:
         ).run(stop, settings.outbox_interval_s)
     )
     registry = None
-    if settings.hubruby_registry_url and settings.hubruby_registry_token:
+    paired = hubruby_bootstrap.is_production_pair(settings) and (
+        not settings.hubruby_registry_url
+        or settings.hubruby_registry_url.rstrip("/") == hubruby_bootstrap.HUB
+    )
+    if not settings.hubruby_registry_paused and (paired or settings.hubruby_registry_token):
         registry = asyncio.create_task(
             hubruby_registry.run(
                 settings.system_database_url,
-                hubruby_registry.endpoint(settings.hubruby_registry_url),
-                settings.hubruby_registry_token.get_secret_value(),
+                hubruby_registry.endpoint(
+                    hubruby_bootstrap.HUB if paired else settings.hubruby_registry_url
+                ),
+                settings.hubruby_registry_token.get_secret_value()
+                if settings.hubruby_registry_token
+                else None,
+                workload=paired,
+                confirm_empty=settings.hubruby_confirm_empty,
             )
         )
     try:

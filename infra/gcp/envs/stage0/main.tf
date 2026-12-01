@@ -167,7 +167,7 @@ locals {
       }, var.hubruby_account_registry_url != "" && !var.hubruby_account_registry_paused ? {
       HUBRUBY_ACCOUNT_REGISTRY_URL   = var.hubruby_account_registry_url
       HUBRUBY_ACCOUNT_REGISTRY_TOKEN = "{{secret:${local.prefix}-hubruby-account-registry-token}}"
-    } : {})
+    } : {}, var.hubruby_account_registry_paused ? { HUBRUBY_ACCOUNT_REGISTRY_PAUSED = "true" } : {})
     # One-off before every deploy: migrations, then the app roles' logins.
     migrate = {
       COPILOT_DATABASE_URL            = local.db_url["postgres"]

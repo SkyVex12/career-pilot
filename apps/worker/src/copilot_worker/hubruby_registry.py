@@ -12,13 +12,15 @@ from uuid import UUID, uuid4
 import asyncpg
 import httpx2
 
+from copilot_worker import hubruby_bootstrap as bootstrap
+
 log = logging.getLogger(__name__)
 CHANNEL = "hubruby_account_changed"
 DEADLINE = 15
 
 # The payer, all of its verified typed sign-ins, and its current grants are
 # projected locally. No link secret, account key or session is selected.
-PAYER = """
+PROJECTION = """
 select a.id, a.display_name,
   case when lower(split_part(a.email,'@',2)) in ('career-os.invalid','profiles.invalid')
        then null else a.email end as email,
@@ -36,8 +38,9 @@ from app.accounts a left join lateral (
     from app.integrations i where i.user_id=a.id and i.provider='career_os'
       and i.status='active' and nullif(i.external_id,'') is not null
       and (i.external_kind in ('admin','super_admin','user') or i.external_kind is null)
-) claims on true where a.id=$1 order by claims.via,claims.principal_kind,claims.career_os_id
+) claims on true
 """
+PAYER = PROJECTION + " where a.id=$1 order by claims.via,claims.principal_kind,claims.career_os_id"
 
 
 def endpoint(origin: str) -> str:
@@ -70,6 +73,17 @@ class Delivery:
     rows: list[dict[str, Any]]
 
 
+def reporting_row(record, payer):
+    item = {
+        key: record[key]
+        for key in ("display_name", "email", "status", "principal_kind", "career_os_id", "via")
+    }
+    item["account_id"] = str(payer)
+    if record["hub_link_id"] is not None:
+        item["hub_link_id"] = record["hub_link_id"]
+    return item
+
+
 async def claim(conn: asyncpg.Connection) -> Delivery | None:
     lease = uuid4()
     async with conn.transaction():
@@ -88,25 +102,9 @@ async def claim(conn: asyncpg.Connection) -> Delivery | None:
         if row is None:
             return None
         payer = row["account_id"]
-        rows: list[dict[str, Any]] = []
         # Holding the per-payer revision lock during this single read prevents
         # a source transaction from committing a newer payload under this revision.
-        for record in await conn.fetch(PAYER, payer):
-            item = {
-                key: record[key]
-                for key in (
-                    "display_name",
-                    "email",
-                    "status",
-                    "principal_kind",
-                    "career_os_id",
-                    "via",
-                )
-            }
-            item["account_id"] = str(payer)
-            if record["hub_link_id"] is not None:
-                item["hub_link_id"] = record["hub_link_id"]
-            rows.append(item)
+        rows = [reporting_row(record, payer) for record in await conn.fetch(PAYER, payer)]
         return Delivery(payer, row["revision"], lease, row["attempts"], rows)
 
 
@@ -133,7 +131,7 @@ async def deliver(
                         parsed = int(header)
                         if parsed <= 2**63 - 1:
                             accepted = parsed
-    except (httpx2.HTTPError, TimeoutError):
+    except (httpx2.HTTPError, TimeoutError, bootstrap.BootstrapError):
         pass
     # A stale response or an expired lease cannot acknowledge a newer change.
     where = " where account_id=$1 and revision=$2 and lease_id=$3"
@@ -186,13 +184,21 @@ async def listen(conn: asyncpg.Connection, client: httpx2.AsyncClient, url: str)
             await asyncio.wait_for(wake.wait(), timeout=delay)
 
 
-async def run(dsn: str, url: str, token: str) -> None:
-    async with httpx2.AsyncClient(
-        headers={"Authorization": "Bearer " + token},
-        follow_redirects=False,
-        trust_env=False,
-        timeout=DEADLINE,
-    ) as client:
+async def run(
+    dsn: str, url: str, token: str | None, *, workload=False, confirm_empty=False
+) -> None:
+    async with (
+        httpx2.AsyncClient(
+            headers={"Authorization": "Bearer " + token} if token and not workload else {},
+            event_hooks={"request": [bootstrap.WorkloadIdentity().attach]} if workload else {},
+            follow_redirects=False,
+            trust_env=False,
+            timeout=DEADLINE,
+        ) as client,
+        asyncio.TaskGroup() as group,
+    ):
+        if workload:
+            group.create_task(bootstrap.ensure_baseline(dsn, client, confirm_empty=confirm_empty))
         delay = 1
         while True:
             conn = None
