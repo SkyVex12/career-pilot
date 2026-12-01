@@ -1934,9 +1934,10 @@ class AnswerEngine:
                     return None
                 for line in call.recent.splitlines():
                     line = re.sub(r"^\[\d+:\d+\]\s*", "", line.strip())
+                    remote = re.fullmatch(r"Them(?: \(Speaker [1-9]\d*\))?: (.*)", line)
                     if line and (
-                        not line.startswith("Them: ")
-                        or normalize_question(line[6:]) != normalize_question(q.text)
+                        remote is None
+                        or normalize_question(remote[1]) != normalize_question(q.text)
                     ):
                         return None
             text = "\n".join(f"- {p}" for p in answer.talking_points)

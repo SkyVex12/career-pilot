@@ -3,7 +3,7 @@ import { createContext, useContext, useEffect, useRef, useState } from "react";
 /** Kept-mounted screens must not continue their background reads while hidden. */
 export const DataActivity = createContext(true);
 
-export function useDataActivity(active = true): boolean {
+export function useDataActivity(active = true, whileHidden = false): boolean {
   const screenActive = useContext(DataActivity);
   const [visible, setVisible] = useState(() => document.visibilityState !== "hidden");
   useEffect(() => {
@@ -11,12 +11,14 @@ export function useDataActivity(active = true): boolean {
     document.addEventListener("visibilitychange", update);
     return () => document.removeEventListener("visibilitychange", update);
   }, []);
-  return active && screenActive && visible;
+  return active && screenActive && (visible || whileHidden);
 }
 
 type PollOptions = {
   timeoutMs?: number;
   immediate?: boolean;
+  /** A live overlay can still be visible when its workspace window is hidden. */
+  whileHidden?: boolean;
   /** A different operation gets its own deadline. */
   key?: string;
   onTimeout?: () => void;
@@ -26,7 +28,7 @@ type PollOptions = {
  * failure to back off. Callback identity never resets the deadline, and a request still
  * settling cannot overlap one after hide/show. */
 export function usePolling(f: () => unknown, ms: number, active: boolean, options: PollOptions = {}) {
-  const enabled = useDataActivity(active);
+  const enabled = useDataActivity(active, options.whileHidden);
   const latest = useRef(f); latest.current = f;
   const timeout = useRef(options.onTimeout); timeout.current = options.onTimeout;
   const inFlight = useRef(false);

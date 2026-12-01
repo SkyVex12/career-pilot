@@ -3,7 +3,8 @@
 // conversation comes back (the core keeps the session's events, compacted; see
 // src-tauri/src/history.rs).
 import { useEffect, useReducer } from "react";
-import type { Capability, MemoryRef, Mode, QuestionType, ScreenReading, SeatInfo, ServerMessage } from "@copilot/protocol";
+import type { Capability, MemoryRef, Mode, QuestionType, ScreenReading, SeatInfo, ServerMessage, TranscriptPartial } from "@copilot/protocol";
+import { speakerNumber, transcriptTurns } from "./transcript";
 import { api, inTauri, onEvent, type ConnectionState, type Numbered, type QuestionLatency, type Replay, type ReplayPass, type StopReason, type UiEvent } from "./api";
 
 export interface PassView {
@@ -40,6 +41,8 @@ export function isScreenQuestion(q: QuestionView): boolean {
 export interface TranscriptLine {
   key: string;
   channel: string;
+  speakerId?: number;
+  speakerRuns?: TranscriptPartial["speaker_runs"];
   text: string;
   final: boolean;
   /** From the call's start, once the final says (a partial has no times yet). */
@@ -278,6 +281,13 @@ export function reduce(s: SessionView, a: Action): SessionView {
         m.type === "transcript.final"
           ? { key, channel: m.channel, text: m.text, final: true, startMs: m.start_ms, endMs: m.end_ms }
           : { key, channel: m.channel, text: m.text, final: false };
+      if (m.channel === "them") {
+        line.speakerId = speakerNumber(m.speaker_id);
+        if (m.type === "transcript.partial" && m.speaker_runs?.length
+            && m.speaker_runs.map(run => run.text).join("") === m.text) {
+          line.speakerRuns = m.speaker_runs;
+        }
+      }
       const i = s.transcript.findIndex((t) => t.key === key);
       if (i >= 0 && s.transcript[i].final && !line.final) return s;
       if (i >= 0) return { ...s, transcript: s.transcript.map((t, j) => (j === i ? line : t)) };
@@ -383,8 +393,7 @@ export function reduce(s: SessionView, a: Action): SessionView {
 /// What the overlay shows, in order: the other side's lines, the user's own lines, and each
 /// question with its answers. A speculative question that was cancelled is left out.
 export type ConversationItem =
-  | { kind: "them"; key: string; text: string; final: boolean }
-  | { kind: "me"; key: string; text: string; final: boolean }
+  | { kind: "them" | "me"; key: string; text: string; final: boolean; speakerId?: number }
   | { kind: "question"; key: string; question: QuestionView };
 
 export function conversation(s: SessionView): ConversationItem[] {
@@ -395,7 +404,9 @@ export function conversation(s: SessionView): ConversationItem[] {
     if (ref.kind === "line") {
       const t = lines.get(ref.key);
       if (!t || !t.text) continue;
-      out.push({ kind: t.channel === "me" ? "me" : "them", key: t.key, text: t.text, final: t.final });
+      for (const turn of transcriptTurns(t)) {
+        out.push({ kind: t.channel === "me" ? "me" : "them", key: turn.key, text: turn.text, final: t.final, speakerId: turn.speakerId });
+      }
     } else {
       const q = questions.get(ref.id);
       if (q && !q.cancelled) out.push({ kind: "question", key: q.id, question: q });
@@ -414,7 +425,8 @@ export function fromReplay(r: Replay): SessionView {
     p ? { text: p.text, done: true, error: null, source: p.source, refs: p.refs } : { ...emptyPass(), done: missingDone };
   const transcript: TranscriptLine[] = r.segments
     .filter((seg) => seg.text)
-    .map((seg) => ({ key: `${seg.channel}:${seg.seg_id}`, channel: seg.channel, text: seg.text, final: true, startMs: seg.start_ms, endMs: seg.end_ms }));
+    .map((seg) => ({ key: `${seg.channel}:${seg.seg_id}`, channel: seg.channel, text: seg.text, final: true, startMs: seg.start_ms, endMs: seg.end_ms,
+      speakerId: seg.channel === "them" ? speakerNumber(seg.speaker_id) : undefined }));
   const questions: QuestionView[] = r.questions.map((q) => ({
     id: q.id,
     text: q.text,

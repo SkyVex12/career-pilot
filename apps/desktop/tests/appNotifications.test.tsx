@@ -1,9 +1,68 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { emit } from "@tauri-apps/api/event";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { ServerNotification, UpdateNotification } from "../src/AppNotifications";
-import { ToastProvider } from "../src/ui";
+import { GuestInvitationProvider } from "../src/GuestInvitations";
+import { ASSIST_INVITATION_CHANNEL, type AssistInvitationMessage } from "../src/assistInvitationChannel";
+import { GuestInvites } from "../src/seats";
+import { Dialog, ToastProvider } from "../src/ui";
 import { ipc } from "./ipc";
+
+it("keeps one invitation poll for the live overlay while the workspace is hidden", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  const send = vi.fn();
+  let port!: { onmessage: (event: { data: AssistInvitationMessage }) => void };
+  vi.stubGlobal("BroadcastChannel", class {
+    onmessage = () => {};
+    constructor(name: string) { expect(name).toBe(ASSIST_INVITATION_CHANNEL); port = this; }
+    postMessage = send;
+    close() {}
+  });
+  try {
+    const requests = [{ seatId: "seat-8", hostName: "Riley" }];
+    ipc.api("GET", /^\/seats$/, () => ({ seats: [{ seat_id: "seat-8", session_id: "call-8", host_name: "Riley", mode: "meeting", status: "admitted", expires_at: null }] }));
+    render(<GuestInvitationProvider enabled running><GuestInvites running /></GuestInvitationProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(send).toHaveBeenLastCalledWith({ type: "snapshot", requests });
+    send.mockClear();
+    port.onmessage({ data: { type: "request" } });
+    expect(send).toHaveBeenCalledWith({ type: "snapshot", requests });
+    act(() => port.onmessage({ data: { type: "dismiss", seatId: "seat-8" } }));
+    expect(send).toHaveBeenLastCalledWith({ type: "snapshot", requests: [] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(ipc.apiCalls("GET").filter(call => call.path === "/seats")).toHaveLength(2);
+    expect(send).toHaveBeenLastCalledWith({ type: "snapshot", requests: [] });
+  } finally { hidden.mockRestore(); vi.unstubAllGlobals(); vi.useRealTimers(); }
+});
+
+it("shows other incoming requests inside a dialog during a call and never switches the active seat", async () => {
+  vi.useFakeTimers();
+  try {
+    const seat = (id: string) => ({ seat_id: id, session_id: id, host_name: id, mode: "meeting", status: "admitted", expires_at: null });
+    let seats = [seat("Current host"), seat("Morgan")];
+    ipc.api("GET", /^\/seats$/, () => ({ seats }));
+    render(<ToastProvider><GuestInvitationProvider enabled running currentSeat="Current host"><Dialog open onOpenChange={() => {}} title="Edit draft"><input aria-label="Draft" /></Dialog></GuestInvitationProvider></ToastProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const dialog = within(screen.getByRole("dialog", { name: "Edit draft" }));
+    const notice = dialog.getByRole("region", { name: "Invitation to assist" });
+    expect(notice).toHaveTextContent("Morgan");
+    expect(notice).toHaveTextContent("after your current call ends");
+    expect(dialog.queryByText("Current host")).toBeNull();
+    const join = within(notice).getByRole("button", { name: "Assist" });
+    expect(join).toBeDisabled();
+    fireEvent.click(join);
+    expect(ipc.calls.some(call => call.cmd === "seat_join")).toBe(false);
+    fireEvent.click(within(notice).getByRole("button", { name: /Dismiss/ }));
+    seats = [...seats, seat("Taylor")];
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(dialog.getAllByRole("region", { name: "Invitation to assist" })).toHaveLength(1);
+    expect(dialog.getByRole("region", { name: "Invitation to assist" })).toHaveTextContent("Taylor");
+    seats = [];
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(dialog.queryByRole("region", { name: "Invitation to assist" })).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
 
 it("keeps a dismissed startup quiet until a new state or startup cycle", async () => {
   render(<ToastProvider persistent={<ServerNotification />}><h1>Call setup</h1></ToastProvider>);

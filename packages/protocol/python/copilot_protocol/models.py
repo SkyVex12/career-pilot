@@ -470,6 +470,21 @@ class SessionReady(BaseModel):
     """
 
 
+class SpeakerRun(BaseModel):
+    """
+    Consecutive words from one remote voice. An absent speaker_id means the voice is unknown.
+    """
+
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    speaker_id: Annotated[int | None, Field(ge=1)] = None
+    """
+    Number assigned to a detected remote voice in this session, starting at 1. A new recognition stream assigns fresh numbers.
+    """
+    text: str
+
+
 class TranscriptPartial(BaseModel):
     """
     Interim STT text, replaced by later partials for the same segment.
@@ -489,6 +504,14 @@ class TranscriptPartial(BaseModel):
     """
     seg_id: Annotated[int, Field(ge=0)]
     text: str
+    speaker_id: Annotated[int | None, Field(ge=1)] = None
+    """
+    Number assigned to a detected remote voice in this session, starting at 1. A new recognition stream assigns fresh numbers.
+    """
+    speaker_runs: list[SpeakerRun] | None = None
+    """
+    Ordered runs for a mixed-speaker interim result on the them channel. Their text concatenates exactly to the full text. Each revision replaces all previous runs.
+    """
 
 
 class TranscriptFinal(BaseModel):
@@ -510,6 +533,10 @@ class TranscriptFinal(BaseModel):
     """
     seg_id: Annotated[int, Field(ge=0)]
     text: str
+    speaker_id: Annotated[int | None, Field(ge=1)] = None
+    """
+    Number assigned to a detected remote voice in this session, starting at 1. A new recognition stream assigns fresh numbers.
+    """
     start_ms: Annotated[int, Field(ge=0)]
     end_ms: Annotated[int, Field(ge=0)]
     echo: bool | None = None

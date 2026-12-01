@@ -13,6 +13,7 @@ import { Applications, CatalogProvider } from "./Applications";
 import { DataActivity, useDataActivity } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
 import { CallScreen } from "./CallScreen";
+import { GuestInvitationProvider } from "./GuestInvitations";
 import { useSession } from "./session";
 import { startVoice } from "./voice";
 import { startScreenHost } from "./screen";
@@ -242,6 +243,7 @@ export default function App() {
         version={view?.version ?? null}
         showDebug={showDebug}
       >
+        <GuestInvitationProvider key={account} enabled={tokenSet && !locked} running={session.running} currentSeat={session.running ? session.seat?.seatId : undefined} onJoined={() => setTab("start")}>
         {/* A profile switch or another account remounts every screen, so each one loads its data. */}
         <ProfileContext.Provider value={profiles.state} key={`${account}/${profiles.state.here ?? "me"}`}>
           <SessionNoteDrafts>
@@ -327,6 +329,7 @@ export default function App() {
             </Suspense>
           </div>
         )}
+        </GuestInvitationProvider>
       </Shell>
     </ToastProvider>
   );

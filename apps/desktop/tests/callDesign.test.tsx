@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { CallScreen, type CallProps } from "../src/CallScreen";
 import { GuestInvites } from "../src/seats";
+import { GuestInvitationProvider } from "../src/GuestInvitations";
 import { guestCapabilities, guestScope, invitePlannedGuests, inviteProgress, recentGuests, rememberGuest } from "../src/guestStorage";
 import { initial, reduce } from "../src/session";
 import { ToastProvider } from "../src/ui";
@@ -26,6 +27,7 @@ function routes() {
   ipc.api("GET", /^\/sessions\/s1\/seats$/, () => ({ seats: [], voice: true, screen: true }));
 }
 const tree = (over: Partial<CallProps> = {}) => <ToastProvider><CallScreen {...props(over)} /></ToastProvider>;
+const inviteMenu = (props: Parameters<typeof GuestInvites>[0]) => <GuestInvitationProvider enabled running={props.running}><GuestInvites {...props} /></GuestInvitationProvider>;
 async function chooseGuest(email: string) {
   if (!screen.getByText("Customize").closest("details")?.open) await userEvent.click(screen.getByText("Customize"));
   await userEvent.click(screen.getByRole("button", { name: /Add assistants|Change assistants/ }));
@@ -402,7 +404,7 @@ describe("guest contact privacy and delivery", () => {
     let finish!: () => void;
     ipc.handle("seat_join", () => new Promise<void>(resolve => { finish = resolve; }));
     const busy = vi.fn();
-    const view = render(<GuestInvites running={false} onBusyChange={busy} />);
+    const view = render(inviteMenu({ running: false, onBusyChange: busy }));
     await userEvent.click(await screen.findByRole("button", { name: "Assist a call 1" }));
     await userEvent.click(screen.getByRole("button", { name: "Assist" }));
     expect(busy).toHaveBeenLastCalledWith(true);
@@ -416,7 +418,7 @@ describe("guest contact privacy and delivery", () => {
       let seats: object[] = [];
       ipc.api("GET", /^\/seats$/, () => ({ seats: [...seats] }));
       const count = vi.fn();
-      await act(async () => { render(<GuestInvites running={false} onCountChange={count} />); });
+      await act(async () => { render(inviteMenu({ running: false, onCountChange: count })); });
       expect(screen.queryByRole("button", { name: /Assist a call/ })).not.toBeInTheDocument();
       seats = [{ seat_id: "seat2", session_id: "session2", host_name: "Dana Singh", mode: "meeting", title: "Design review", status: "admitted", capabilities: ["view", "note"], expires_at: new Date(Date.now() + 6000).toISOString() }];
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
@@ -429,13 +431,10 @@ describe("guest contact privacy and delivery", () => {
       expect(count).toHaveBeenLastCalledWith(0);
     } finally { vi.useRealTimers(); }
   });
-  it("hides the action without invitations and assists the exact invitation from its dropdown", async () => {
-    let seats: object[] = [];
+  it("assists the exact invitation from its dropdown", async () => {
+    const seats = [{ seat_id: "seat2", session_id: "session2", host_name: "Dana Singh", mode: "meeting", title: "Design review", status: "admitted", capabilities: ["view", "note"], expires_at: null }];
     ipc.api("GET", /^\/seats$/, () => ({ seats }));
-    const view = render(<GuestInvites running={false} />);
-    expect(screen.queryByRole("button", { name: /Assist a call/ })).not.toBeInTheDocument();
-    seats = [{ seat_id: "seat2", session_id: "session2", host_name: "Dana Singh", mode: "meeting", title: "Design review", status: "admitted", capabilities: ["view", "note"], expires_at: null }];
-    view.rerender(<GuestInvites running />); view.rerender(<GuestInvites running={false} />);
+    render(inviteMenu({ running: false }));
     await userEvent.click(await screen.findByRole("button", { name: "Assist a call 1" }));
     expect(screen.getByRole("dialog", { name: "Invitations to assist" })).toBeVisible();
     await userEvent.keyboard("{Escape}");

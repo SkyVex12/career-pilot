@@ -24,7 +24,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
-from copilot_gateway.stt.base import STTFactory, STTResult, STTStream
+from copilot_gateway.stt.base import SpeakerRun, STTFactory, STTResult, STTStream
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +43,9 @@ class TimedResult:
     start_ms: int  # capture ms
     end_ms: int
     provider: str
+    speaker_runs: tuple[SpeakerRun, ...] = ()
+    # Provider speaker IDs are meaningful only within one recognition connection.
+    speaker_stream: object | None = None
 
 
 class StallError(Exception):
@@ -60,11 +63,19 @@ class _Timeline:
         self.capture_starts.append(capture_ms)
         self.stream_ms += nbytes // BYTES_PER_MS
 
-    def to_capture(self, stream_ms: int) -> int:
-        i = bisect.bisect_right(self.stream_starts, stream_ms) - 1
+    def to_capture(self, stream_ms: int, *, end: bool = False) -> int:
+        # At a silence gap, the preceding word ends on the left, the next starts on the right.
+        search = bisect.bisect_left if end else bisect.bisect_right
+        i = search(self.stream_starts, stream_ms) - 1
         if i < 0:
             return self.capture_starts[0] if self.capture_starts else 0
         return self.capture_starts[i] + (stream_ms - self.stream_starts[i])
+
+    def speaker_run(self, run: SpeakerRun) -> SpeakerRun:
+        start = self.to_capture(run.start_ms)
+        end = self.to_capture(run.end_ms, end=run.end_ms > run.start_ms)
+        # Capture clocks can reverse at a device switch; a displayed interval cannot.
+        return SpeakerRun(run.speaker_id, run.text, start, max(start, end))
 
 
 type ResultHook = Callable[[TimedResult], Awaitable[None]]
@@ -318,13 +329,14 @@ class ResilientSTT:
         if self._send_failed.is_set():
             return  # Failed replay is not ready; the supervisor will replay on a new socket.
         self._connected.set()
+        speaker_stream = object()
         try:
             async for result in stream.results():
-                await self._handle(stream, result)
+                await self._handle(stream, result, speaker_stream)
         finally:
             self._connected.clear()
 
-    async def _handle(self, stream: STTStream, r: STTResult) -> None:
+    async def _handle(self, stream: STTStream, r: STTResult, speaker_stream: object) -> None:
         now = time.monotonic()
         self.awaiting_since = None
         self.last_result_at = now
@@ -359,6 +371,8 @@ class ResilientSTT:
             start_ms=self.timeline.to_capture(r.start_ms),
             end_ms=self.timeline.to_capture(r.end_ms),
             provider=stream.name,
+            speaker_runs=tuple(self.timeline.speaker_run(run) for run in r.speaker_runs),
+            speaker_stream=speaker_stream if r.speaker_runs else None,
         )
         await self.on_result(timed)
 

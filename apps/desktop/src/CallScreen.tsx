@@ -28,6 +28,7 @@ import { useWorkspaceCallBusy, useWorkspaceCompactWindow } from "./Shell";
 import { CareerOsConnect } from "./CareerOs";
 import { LiveNow, MODE_LABEL } from "./calls";
 import { GuestInvites, GuestPanel, Watching } from "./seats";
+import { useGuestInvitations } from "./GuestInvitations";
 import { STOPPED, stopMessage, postCallFor, type SessionView } from "./session";
 import { clock } from "./postcall";
 import { isMac } from "./platform";
@@ -278,6 +279,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const [addingApplication, setAddingApplication] = useState(false);
   const [consent, setConsent] = useState(true);
   const [busy, setBusy] = useState(false);
+  const setStarting = useGuestInvitations()?.setStarting;
+  useEffect(() => { setStarting?.(busy); return () => setStarting?.(false); }, [setStarting, busy]);
   const [joining, setJoining] = useState(false);
   useWorkspaceCallBusy(busy || joining);
   const [joinOpen, setJoinOpen] = useState(false);

@@ -1,3 +1,5 @@
+import { speakerNumber } from "../shared/speaker.ts";
+
 export type Call = {
   id: string;
   title: string;
@@ -11,6 +13,7 @@ export type Call = {
 export type Segment = {
   seg_id: number;
   channel: "me" | "them";
+  speaker_id?: number;
   text: string;
   start_ms: number;
 };
@@ -125,9 +128,11 @@ export function parseTranscript(value: unknown): {
         s.start_ms < 0
       )
         throw new Error("The saved transcript contains an invalid segment.");
+      const speaker = s.channel === "them" ? speakerNumber(s.speaker_id) : undefined;
       return {
         seg_id: s.seg_id as number,
         channel: s.channel as Segment["channel"],
+        ...(speaker !== undefined ? { speaker_id: speaker } : {}),
         text: text(s.text),
         start_ms: s.start_ms,
       };

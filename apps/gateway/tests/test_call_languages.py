@@ -87,10 +87,12 @@ async def test_snapshot_reused_for_every_recognition_factory(env, language):
             for _ in range(2):  # original connection, reconnect and each failover
                 dg = make(["Acme"])
                 assert isinstance(dg, DeepgramSTT)
-                assert parse_qs(urlsplit(dg.url).query)["language"] == [
-                    CALL_LANGUAGES[language].deepgram_code
-                ]
-                assert parse_qs(urlsplit(dg.url).query)["keyterm"] == ["Acme"]
+                params = parse_qs(urlsplit(dg.url).query)
+                assert params["language"] == [CALL_LANGUAGES[language].deepgram_code]
+                assert params["keyterm"] == ["Acme"]
+                assert params.get("diarize_model") == (
+                    ["latest"] if stream is session.stt else None
+                )
 
 
 async def test_unverified_language_rejected_before_claim_or_model(env):

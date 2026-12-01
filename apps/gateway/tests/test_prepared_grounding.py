@@ -173,6 +173,10 @@ async def test_legacy_prepared_eligibility_does_not_require_new_metadata(setting
         prompts.CallContext(
             recent=f"[00:01] Them: We changed the location to Austin.\nThem: {QUESTION}"
         ),
+        prompts.CallContext(
+            recent="[00:01] Them (Speaker 2): We moved to Austin.\n"
+            f"[00:02] Them (Speaker 1): {QUESTION}"
+        ),
         prompts.CallContext(summary="Alex now lives in Austin.", recent=f"Them: {QUESTION}"),
         prompts.CallContext(answers="Earlier answer: Austin.", recent=f"Them: {QUESTION}"),
     ],
@@ -204,6 +208,13 @@ async def test_generated_suggestions_are_not_conversational_evidence(settings_fa
     engine, _, _, _ = engine_for(
         settings_factory,
         call=prompts.CallContext(recent=f"Them: {QUESTION}", suggestions="An old AI suggestion."),
+    )
+    assert engine._prepared(await matched(prepared())) is not None
+
+
+async def test_prepared_question_accepts_a_numbered_remote_speaker(settings_factory):
+    engine, _, _, _ = engine_for(
+        settings_factory, call=prompts.CallContext(recent=f"[00:01] Them (Speaker 2): {QUESTION}")
     )
     assert engine._prepared(await matched(prepared())) is not None
 

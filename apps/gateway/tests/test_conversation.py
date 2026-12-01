@@ -191,14 +191,19 @@ async def test_lines_from_two_streams_are_kept_in_time_order() -> None:
 
 async def test_state_round_trip_for_a_resume() -> None:
     conv = Conversation("Alex", Budget())
-    conv.add(Line("them", 0, 1000, "Why Go?"))
+    conv.add(Line("them", 0, 1000, "Why Go?", speaker_id=3))
     conv.question("q1", "Why Go?", 1000)
     conv.add(Line("me", 1200, 3000, "Mostly the team knew it."))
     conv.summary = "- intro done"
     other = Conversation("Alex", Budget())
-    other.restore(conv.to_state())
+    state = conv.to_state()
+    assert set(state["lines"][0]) == {"channel", "start_ms", "end_ms", "text"}
+    other.restore(state)
     assert other.context() == conv.context()
     assert other.asked[0].said == ["Mostly the team knew it."]
+    del state["line_speakers"]  # a session from before diarization
+    other.restore(state)
+    assert "Them: Why Go?" in other.context().recent
 
 
 def test_echo_share() -> None:

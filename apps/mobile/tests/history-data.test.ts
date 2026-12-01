@@ -110,6 +110,15 @@ test("saved transcript retains exact segment identity used by practice imports",
     parseTranscript({ stored: true, segments: [segment] }).segments[0],
     segment,
   );
+  const numbered = { ...segment, speaker_id: 3 };
+  assert.deepEqual(
+    parseTranscript({ stored: true, segments: [numbered] }).segments[0],
+    numbered,
+  );
+  assert.deepEqual(
+    parseTranscript({ stored: true, segments: [{ ...segment, speaker_id: null }] }).segments[0],
+    segment,
+  );
   assert.deepEqual(parseTranscript({ stored: false, segments: [] }), {
     stored: false,
     segments: [],

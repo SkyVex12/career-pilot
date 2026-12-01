@@ -18,6 +18,26 @@ const detected = (id: string) => server({ type: "question.detected", question_id
 const shape = (s: SessionView) => transcriptBlocks(s).map((b) => `${b.who}: ${blockText(b)}`);
 
 describe("transcript blocks", () => {
+  it("groups remote turns by speaker, including a returning speaker and an unattributed turn", () => {
+    const s = run([
+      final("them", 0, "One.", 0, 300, { speaker_id: 1 }),
+      final("them", 1, "More.", 300, 500, { speaker_id: 1 }),
+      final("them", 2, "Two?", 500, 800, { speaker_id: 2 }),
+      detected("two"),
+      final("them", 3, "Unknown.", 800, 1100),
+      final("them", 4, "Again.", 1100, 1300, { speaker_id: 1 }),
+    ]);
+    expect(transcriptBlocks(s).map(b => [b.speakerId, blockText(b), b.asked])).toEqual([
+      [1, "One. More.", []], [2, "Two?", ["two"]], [undefined, "Unknown.", []], [1, "Again.", []],
+    ]);
+  });
+
+  it("drops mismatched run metadata without losing canonical text", () => {
+    const s = run([server({ type: "transcript.partial", channel: "them", seg_id: 0, text: "All the words.",
+      speaker_runs: [{ speaker_id: 1, text: "Missing words." }] })]);
+    expect(transcriptBlocks(s).map(b => [b.speakerId, blockText(b)])).toEqual([[undefined, "All the words."]]);
+  });
+
   it("joins one side's short lines until the other side speaks", () => {
     const s = run([
       final("them", 0, "So,", 0, 400),

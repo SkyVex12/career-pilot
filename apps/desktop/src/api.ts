@@ -754,6 +754,7 @@ export interface LiveSession {
 
 export interface Segment {
   channel: "them" | "me";
+  speaker_id?: number | null;
   seg_id: number;
   start_ms: number;
   end_ms: number;

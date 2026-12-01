@@ -1,0 +1,111 @@
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { api, inTauri, rest, type MySeat } from "./api";
+import { Notification } from "./AppNotifications";
+import { ASSIST_INVITATION_CHANNEL, type AssistInvitationMessage, type AssistInvitationNotice } from "./assistInvitationChannel";
+import { MODE_LABEL } from "./calls";
+import { Button } from "./ui";
+import { ActiveNotificationOutlet } from "./ui/NotificationScope";
+import { usePolling } from "./usePolling";
+
+interface Invitations {
+  seats: MySeat[];
+  joining: string | null;
+  error: { seatId: string; message: string } | null;
+  join: (seat: MySeat) => Promise<boolean>;
+  hide: (seatId: string) => void;
+  setStarting: (busy: boolean) => void;
+}
+
+const InvitationContext = createContext<Invitations | null>(null);
+export const useGuestInvitations = () => useContext(InvitationContext);
+
+/** One account-scoped, non-waking read serves the workspace notices and Call's invitation menu. */
+export function GuestInvitationProvider({ enabled, running, currentSeat, onJoined, children }: {
+  enabled: boolean; running: boolean; currentSeat?: string; onJoined?: () => void; children: ReactNode;
+}) {
+  const [seats, setSeats] = useState<MySeat[]>([]);
+  const [hidden, setHidden] = useState<Set<string>>(() => new Set());
+  const [quiet, setQuiet] = useState<Set<string>>(() => new Set());
+  const [starting, setStarting] = useState(false);
+  const [joining, setJoining] = useState<string | null>(null);
+  const [error, setError] = useState<Invitations["error"]>(null);
+  const joiningNow = useRef(false);
+  const active = useRef(false);
+  const revision = useRef(0);
+  const outlet = useContext(ActiveNotificationOutlet);
+  useEffect(() => {
+    active.current = enabled;
+    if (!enabled) { setSeats([]); setJoining(null); setError(null); }
+    return () => { active.current = false; revision.current++; };
+  }, [enabled]);
+  const load = useCallback(async () => {
+    const version = revision.current;
+    try {
+      const response = await rest.mySeats();
+      if (active.current && revision.current === version) setSeats(response.seats);
+    } catch {
+      if (active.current && revision.current === version) setSeats([]);
+      return false;
+    }
+  }, []);
+  usePolling(load, 5000, inTauri && enabled, { immediate: true, timeoutMs: Infinity, whileHidden: running });
+  const shown = enabled ? seats.filter(seat => seat.status === "admitted" && !hidden.has(seat.seat_id)
+    && (!seat.expires_at || Date.parse(seat.expires_at) > Date.now())) : [];
+  const silence = useCallback((id: string) => setQuiet(ids => ids.has(id) ? ids : new Set(ids).add(id)), []);
+  useEffect(() => { if (running && currentSeat) silence(currentSeat); }, [running, currentSeat, silence]);
+  const join = async (seat: MySeat) => {
+    if (!enabled || running || starting || joiningNow.current || !shown.some(s => s.seat_id === seat.seat_id)) return false;
+    joiningNow.current = true;
+    const version = revision.current;
+    setJoining(seat.seat_id);
+    setError(null);
+    try {
+      await api.seatJoin(seat.session_id, seat.seat_id);
+      if (active.current && revision.current === version) { silence(seat.seat_id); onJoined?.(); }
+      return true;
+    } catch (err) {
+      if (active.current && revision.current === version) setError({ seatId: seat.seat_id, message: String(err) });
+      return false;
+    } finally {
+      joiningNow.current = false;
+      if (active.current) setJoining(null);
+    }
+  };
+  const hide = (id: string) => setHidden(ids => new Set(ids).add(id));
+  const notices = shown.filter(seat => seat.seat_id !== currentSeat && !quiet.has(seat.seat_id));
+  const channel = useRef<BroadcastChannel | null>(null);
+  const lastShared = useRef<AssistInvitationNotice[]>([]);
+  useEffect(() => {
+    if (!enabled || typeof BroadcastChannel === "undefined") return;
+    const port = new BroadcastChannel(ASSIST_INVITATION_CHANNEL);
+    channel.current = port;
+    port.onmessage = ({ data }: MessageEvent<AssistInvitationMessage>) => {
+      if (data?.type === "request") port.postMessage({ type: "snapshot", requests: lastShared.current } satisfies AssistInvitationMessage);
+      if (data?.type === "dismiss" && typeof data.seatId === "string") silence(data.seatId);
+    };
+    return () => {
+      port.postMessage({ type: "snapshot", requests: [] } satisfies AssistInvitationMessage);
+      port.close();
+      channel.current = null;
+    };
+  }, [enabled, silence]);
+  useEffect(() => {
+    const previous = lastShared.current;
+    if (notices.length === previous.length && notices.every((seat, i) => seat.seat_id === previous[i].seatId && seat.host_name === previous[i].hostName)) return;
+    const requests = notices.map(seat => ({ seatId: seat.seat_id, hostName: seat.host_name }));
+    lastShared.current = requests;
+    channel.current?.postMessage({ type: "snapshot", requests } satisfies AssistInvitationMessage);
+  }, [notices]);
+  return <InvitationContext.Provider value={{ seats: shown, joining, error, join, hide, setStarting }}>
+    {children}
+    {outlet && createPortal(notices.map(seat => (
+      <Notification key={seat.seat_id} title="Invitation to assist" onDismiss={() => silence(seat.seat_id)}
+        actions={<Button size="sm" variant="primary" disabled={running || starting || joining !== null} loading={joining === seat.seat_id} onClick={() => void join(seat)}>Assist</Button>}>
+        <p><strong>{seat.host_name}</strong> invited you to assist with {seat.title || MODE_LABEL[seat.mode] || "a call"}.</p>
+        {running && <p>You can join after your current call ends.</p>}
+        {error?.seatId === seat.seat_id && <p role="alert" className="ui-field-error">{error.message}</p>}
+      </Notification>
+    )), outlet)}
+  </InvitationContext.Provider>;
+}

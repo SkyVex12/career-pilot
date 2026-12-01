@@ -11,6 +11,7 @@ import {
 } from "livekit-client";
 import type { Api } from "./api";
 import { updateAssistantPermissions } from "./hostAssistantPermissions";
+import { AssistRequestOutlet } from "./useAssistInbox";
 import {
   Button,
   Card,
@@ -329,6 +330,7 @@ export function HostAssistants({
         onRequestClose={() => setExpanded(false)}
       >
         <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
+          {expanded && visible ? <AssistRequestOutlet onJoin={() => setExpanded(false)} /> : null}
           <Screen>
             <ScreenTitle
               title="Assistants"

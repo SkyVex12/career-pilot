@@ -39,7 +39,7 @@ Connected companion displays can change the spoken language under **Display sett
 
 ### Assistance and workspaces
 
-For another person's call, sign in to the account they invited and open **Call → Assist a call**. Accept the invitation and join its guest seat. Transcript, guidance, notes, voice and screen controls follow the host's current permissions. Voice starts only after an explicit tap. Leaving, backgrounding or losing the authorized seat stops media and releases control.
+Sign in to the account the host invited. An incoming assist request appears across tabs and shows who invited you. You can also find it under **Call → Assist a call**. Join when you’re ready. Transcript, guidance, notes, voice and screen controls follow the host's current permissions. Voice starts only after an explicit tap. Leaving, backgrounding or losing the authorized seat stops media and releases control.
 
 The host starts screen sharing from desktop. The assistant can choose 720p, 1080p, 1440p or 4K detail and zoom the received screen; the host reports the actual capture dimensions, which may be lower than the requested size for a smaller display. **Request control** opens a named approval prompt on the host's desktop. Permission alone does not start control: the host must approve that particular request. Decline, revoke, timeout, disconnect and ending the share retire the grant. Mobile text input currently maps US physical keys and reports unsupported characters.
 

@@ -9,13 +9,14 @@ from typing import Any
 
 import anthropic
 import httpx2
+import pytest
 from websockets.asyncio.server import ServerConnection, serve
 
 from copilot_core import prompts
 from copilot_core.llm import AnthropicProvider, LLMDone, Route
 from copilot_gateway.config import Settings
 from copilot_gateway.router import build_routes, job_params
-from copilot_gateway.stt import ResilientSTT, TimedResult
+from copilot_gateway.stt import ResilientSTT, SpeakerRun, TimedResult
 from copilot_gateway.stt.deepgram import DeepgramSTT, parse_message
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -135,6 +136,102 @@ def test_deepgram_parse_message() -> None:
     assert final is not None
     assert final.is_final
     assert final.flushed
+
+
+@pytest.mark.parametrize("is_final", [True, False])
+def test_deepgram_preserves_canonical_text_across_speaker_changes(is_final):
+    transcript = "It's $50.  你好。谢谢。"
+    result = parse_message(
+        {
+            "type": "Results",
+            "duration": 1.0,
+            "is_final": is_final,
+            "channel": {
+                "alternatives": [
+                    {
+                        "transcript": transcript,
+                        "words": [
+                            {"word": "it's", "start": 0, "end": 0.1, "speaker": 0},
+                            {
+                                "word": "fifty",
+                                "punctuated_word": "$50.",
+                                "start": 0.1,
+                                "end": 0.2,
+                                "speaker": 0,
+                            },
+                            {"word": "你好", "start": 0.2, "end": 0.25, "speaker": 1},
+                            {"word": "谢谢", "start": 0.3, "end": 0.4, "speaker": 0},
+                        ],
+                    }
+                ]
+            },
+        }
+    )
+    assert result is not None
+    assert result.is_final == is_final
+    assert "".join(run.text for run in result.speaker_runs) == result.text == transcript
+    assert result.speaker_runs == (
+        SpeakerRun(0, "It's $50.", 0, 200),
+        SpeakerRun(1, "  你好。", 200, 250),
+        SpeakerRun(0, "谢谢。", 300, 400),
+    )
+
+
+def test_deepgram_single_voice_keeps_smart_formatted_numbers():
+    result = parse_message(
+        {
+            "type": "Results",
+            "channel": {
+                "alternatives": [
+                    {
+                        "transcript": "$52.00",
+                        "words": [
+                            {"word": "fifty", "start": 0, "end": 0.1, "speaker": 2},
+                            {"word": "two", "start": 0.1, "end": 0.2, "speaker": 2},
+                            {"word": "dollars", "start": 0.2, "end": 0.3, "speaker": 2},
+                        ],
+                    }
+                ]
+            },
+        }
+    )
+    assert result is not None
+    assert result.speaker_runs == (SpeakerRun(2, "$52.00", 0, 300),)
+
+
+@pytest.mark.parametrize(
+    ("middle", "ids"),
+    [
+        ({"word": "right", "start": 0.2, "end": 0.3}, [0, None, 1]),
+        ({"word": "right", "start": 0.2, "end": 0.3, "speaker": False}, [0, None, 1]),
+        ({"word": "wrong", "start": 0.2, "end": 0.3, "speaker": 0}, []),
+        ({"word": "right", "start": None, "end": 0.3, "speaker": 0}, []),
+        ({"word": "right", "start": 0.2, "end": float("nan"), "speaker": 0}, []),
+    ],
+)
+def test_deepgram_preserves_words_with_unknown_or_incomplete_attribution(middle, ids):
+    result = parse_message(
+        {
+            "type": "Results",
+            "channel": {
+                "alternatives": [
+                    {
+                        "transcript": "Yes, right. Bye!",
+                        "words": [
+                            {"word": "yes", "start": 0, "end": 0.1, "speaker": 0},
+                            middle,
+                            {"word": "bye", "start": 0.4, "end": 0.5, "speaker": 1},
+                        ],
+                    }
+                ]
+            },
+        }
+    )
+    assert result is not None
+    assert result.text == "Yes, right. Bye!"
+    assert [run.speaker_id for run in result.speaker_runs] == ids
+    if ids:
+        assert "".join(run.text for run in result.speaker_runs) == result.text
 
 
 async def test_deepgram_stream_against_replayed_server() -> None:

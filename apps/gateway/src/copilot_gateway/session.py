@@ -379,6 +379,10 @@ class Session:
         )
         self.seg_id = int(restored.get("seg_them", "0"))
         self.seg_me = int(restored.get("seg_me", "0"))
+        self._last_speaker_id = int(restored.get("last_speaker_id", "0"))
+        self._speaker_stream: object | None = None
+        self._speaker_numbers: dict[int, int] = {}
+        self._partial_them_end_ms: int | None = None
         s = self.settings
         self.conv = Conversation(
             principal.display_name,
@@ -576,7 +580,7 @@ class Session:
             def create(keyterms: Sequence[str]):
                 stream = factory(keyterms)
                 if isinstance(stream, DeepgramSTT):
-                    stream.set_language(selected)
+                    stream.set_language(selected, diarize=label == "them")
                 elif selected != "en":
                     raise ValueError("Recognition provider does not support this call language")
                 return stream
@@ -1317,37 +1321,74 @@ class Session:
 
     # STT callbacks.
 
+    def _remote_lines(self, r: TimedResult) -> list[Line]:
+        if not r.speaker_runs:
+            return [Line("them", r.start_ms, r.end_ms, r.text)]
+        # Provider IDs start over on each recognition socket, including after a
+        # language change. Only the session-wide counter travels to a new gateway.
+        if self._speaker_stream is not r.speaker_stream:
+            self._speaker_stream = r.speaker_stream
+            self._speaker_numbers.clear()
+        lines: list[Line] = []
+        for run in r.speaker_runs:
+            number = None
+            if run.speaker_id is not None:
+                if run.speaker_id not in self._speaker_numbers:
+                    self._last_speaker_id += 1
+                    self._speaker_numbers[run.speaker_id] = self._last_speaker_id
+                    self.writer.set_state(last_speaker_id=str(self._last_speaker_id))
+                number = self._speaker_numbers[run.speaker_id]
+            lines.append(Line("them", run.start_ms, run.end_ms, run.text, number))
+        return lines
+
     async def _on_stt(self, r: TimedResult) -> None:
         if self.ending or self.lost:
             return
         self._latest_them_result_ms = max(self._latest_them_result_ms, r.end_ms)
         if r.text:
+            lines = self._remote_lines(r)
             if r.is_final:
+                self._partial_them_end_ms = None
+                for line in lines:
+                    # Keep interim separators verbatim; each final is its own row.
+                    if len(lines) > 1:
+                        line.text = line.text.strip()
+                    segment = {
+                        "channel": "them",
+                        "seg_id": self.seg_id,
+                        "text": line.text,
+                        "start_ms": line.start_ms,
+                        "end_ms": line.end_ms,
+                    }
+                    if line.speaker_id is not None:
+                        segment["speaker_id"] = line.speaker_id
+                    self.emit(models.TranscriptFinal, **segment)
+                    self.conv.add(line)
+                    if self.info.store_transcript:
+                        self.log_entry({"kind": "segment", **segment})
+                    self.seg_id += 1
+                self.them_closing = is_closing(r.text)
+                self.writer.set_state(seg_them=str(self.seg_id))
+            else:
+                self._partial_them_end_ms = r.end_ms
                 self.emit(
-                    models.TranscriptFinal,
+                    models.TranscriptPartial,
                     channel="them",
                     seg_id=self.seg_id,
                     text=r.text,
-                    start_ms=r.start_ms,
-                    end_ms=r.end_ms,
+                    speaker_id=lines[0].speaker_id if len(lines) == 1 else None,
+                    speaker_runs=[
+                        {"speaker_id": line.speaker_id, "text": line.text} for line in lines
+                    ]
+                    if len(lines) > 1
+                    else None,
                 )
-                self.conv.add(Line("them", r.start_ms, r.end_ms, r.text))
-                self.them_closing = is_closing(r.text)
-                if self.info.store_transcript:
-                    self.log_entry(
-                        {
-                            "kind": "segment",
-                            "channel": "them",
-                            "seg_id": self.seg_id,
-                            "start_ms": r.start_ms,
-                            "end_ms": r.end_ms,
-                            "text": r.text,
-                        }
-                    )
-                self.seg_id += 1
-                self.writer.set_state(seg_them=str(self.seg_id))
-            else:
-                self.emit(models.TranscriptPartial, channel="them", seg_id=self.seg_id, text=r.text)
+        elif self._partial_them_end_ms is not None and r.end_ms >= self._partial_them_end_ms:
+            # Recognition withdrew a provisional transcript. Leave this segment ID
+            # available for the next words and remove its provisional speakers.
+            self.emit(models.TranscriptPartial, channel="them", seg_id=self.seg_id, text="")
+            self._partial_them_end_ms = None
+        # One recognition result still represents one update to the speech turn.
         self.turns.on_result(r)
 
     def _on_stt_status(self, state: str, message: str) -> None:

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Numbered, UiEvent } from "../src/api";
 import Overlay from "../src/Overlay";
 import { GuestInvites, openSeats, savedInviteCaps, voiceIdentities, watchingText } from "../src/seats";
+import { GuestInvitationProvider } from "../src/GuestInvitations";
 import { badge, initial, postCallFor, reduce, type SessionView } from "../src/session";
 import { VOICE_OFF, type VoiceCmd, type VoiceStatus } from "../src/voice";
 import { SCREEN_OFF } from "../src/screen";
@@ -265,7 +266,7 @@ describe("the host's overlay", () => {
     expect(ipc.apiCalls("POST")).toEqual([
       { method: "POST", path: "/sessions/s1/seats", body: { email: "dana@example.com", capabilities: ["view", "note", "voice", "device.view", "device.control"] } },
     ]);
-    expect(await screen.findByText(/They can assist from their Call screen/)).toBeInTheDocument();
+    expect(await screen.findByText("Invitation sent.")).toBeInTheDocument();
     expect(JSON.parse(window.localStorage.getItem("seats.invite-caps") ?? "[]")).toEqual(["note", "voice", "device.view", "device.control"]);
     // Escape closes it.
     await userEvent.keyboard("{Escape}");
@@ -281,7 +282,7 @@ describe("a guest's invites", () => {
 
   it("shows Assist for an available invitation without a separate acceptance step", async () => {
     invited();
-    render(<GuestInvites running={false} />);
+    render(<GuestInvitationProvider enabled running={false}><GuestInvites running={false} /></GuestInvitationProvider>);
     await userEvent.click(await screen.findByRole("button", { name: "Assist a call 1" }));
     expect(await screen.findByText("Alex")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
@@ -291,7 +292,7 @@ describe("a guest's invites", () => {
 
   it("Not now hides the invite here", async () => {
     invited();
-    render(<GuestInvites running={false} />);
+    render(<GuestInvitationProvider enabled running={false}><GuestInvites running={false} /></GuestInvitationProvider>);
     await userEvent.click(await screen.findByRole("button", { name: "Assist a call 1" }));
     await userEvent.click(await screen.findByRole("button", { name: "Not now" }));
     expect(screen.queryByRole("button", { name: /Assist a call/ })).not.toBeInTheDocument();

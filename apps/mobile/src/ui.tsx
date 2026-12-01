@@ -26,6 +26,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import Svg, { Path } from "react-native-svg";
 import { filterChoices, type Choice } from "./choiceState";
+import { AssistRequestOutlet } from "./useAssistInbox";
 export type { Choice } from "./choiceState";
 
 export function colors(dark: boolean) {
@@ -710,6 +711,7 @@ export function Select({
               alignSelf: "center",
             }}
           >
+            {open ? <AssistRequestOutlet onJoin={() => setOpen(false)} /> : null}
             <View
               style={{
                 paddingHorizontal: compact ? 12 : 20,

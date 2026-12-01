@@ -1,4 +1,6 @@
-import { QuitNotification } from "./AppNotifications";
+import { Notification, QuitNotification } from "./AppNotifications";
+import { ASSIST_INVITATION_CHANNEL, type AssistInvitationMessage, type AssistInvitationNotice } from "./assistInvitationChannel";
+import { ActiveNotificationOutlet } from "./ui/NotificationScope";
 import { ToastProvider } from "./ui/Overlays";
 // The always-on-top overlay (docs/design/ui-proposal.md, "Overlay rules"). It is read
 // mid-sentence, so:
@@ -13,7 +15,8 @@ import { ToastProvider } from "./ui/Overlays";
 // The transcript pane (split) keeps following its newest line. Text size steps with A-/A+ or
 // Ctrl+plus/minus/0; compact shows the answers only. Window comfort settings are shared with
 // the main workspace; Ask and Answer remain available below the conversation.
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, inTauri, onOverlayPrefs, rest, type OverlayPrefs, type SessionDetail } from "./api";
 import { Icon } from "./ui/Icon";
@@ -27,10 +30,10 @@ import { startScreenHost } from "./screen";
 import { GuestScreenView, ScreenChip } from "./screenui";
 import { useSentShots } from "./sentShots";
 import { badge, conversation, isScreenQuestion, useSession, type ConversationItem, type PassView, type QuestionView, type SessionView } from "./session";
-import { blockText, transcriptBlocks, type OverlayLayout, type TranscriptBlock } from "./transcript";
+import { blockText, remoteSpeakerLabel, transcriptBlocks, type OverlayLayout, type TranscriptBlock } from "./transcript";
 import { useTextScaleKeys, useViewPrefs, type ViewPrefs } from "./viewPreferences";
 export { textKeyStep, useViewPrefs, type ViewPrefs } from "./viewPreferences";
-import { Banner, ConfirmDialog, IconButton, Kbd, cx } from "./ui";
+import { Banner, Button, ConfirmDialog, IconButton, Kbd, cx } from "./ui";
 import { RubyMark } from "./ui/RubyMark";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { OverlayAudio } from "./OverlayAudio";
@@ -135,7 +138,43 @@ export function StatusBadge({ s }: { s: SessionView }) {
 }
 
 export default function Overlay() {
-  return <ToastProvider persistent={<QuitNotification />}><OverlayContent /></ToastProvider>;
+  return <ToastProvider persistent={<QuitNotification />}><OverlayContent /><OverlayInvitationNotices /></ToastProvider>;
+}
+
+function OverlayInvitationNotices() {
+  const outlet = useContext(ActiveNotificationOutlet);
+  const [requests, setRequests] = useState<AssistInvitationNotice[]>([]);
+  const [error, setError] = useState<{ seatId: string; message: string } | null>(null);
+  const channel = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    if (!inTauri || typeof BroadcastChannel === "undefined") return;
+    const source = new BroadcastChannel(ASSIST_INVITATION_CHANNEL);
+    channel.current = source;
+    source.onmessage = ({ data }: MessageEvent<AssistInvitationMessage>) => {
+      if (data.type === "snapshot") setRequests(data.requests);
+    };
+    const request = () => {
+      if (!document.hidden) source.postMessage({ type: "request" } satisfies AssistInvitationMessage);
+    };
+    request();
+    document.addEventListener("visibilitychange", request);
+    return () => {
+      document.removeEventListener("visibilitychange", request);
+      channel.current = null;
+      source.close();
+    };
+  }, []);
+  return outlet && createPortal(requests.map(({ seatId, hostName }) => (
+    <Notification key={seatId} title="Invitation to assist"
+      onDismiss={() => channel.current?.postMessage({ type: "dismiss", seatId } satisfies AssistInvitationMessage)}
+      actions={<Button size="sm" onClick={() => {
+        setError(null);
+        void api.openMainCall().catch(err => setError({ seatId, message: String(err) }));
+      }}>Open workspace</Button>}>
+      <p><strong>{hostName}</strong> invited you to assist.</p>
+      {error?.seatId === seatId && <p className="ui-field-error" role="alert">{error.message}</p>}
+    </Notification>
+  )), outlet);
 }
 
 function OverlayContent() {
@@ -523,7 +562,7 @@ function Transcript({ blocks, onAsked, meLabel }: { blocks: TranscriptBlock[]; o
     <ol className="tx">
       {blocks.map((b) => (
         <li key={b.key} className={`line ${b.who}`}>
-          <span className="who">{b.who === "me" ? (meLabel ?? "You") : "Them"}</span>
+          <span className="who">{b.who === "me" ? (meLabel ?? "You") : remoteSpeakerLabel(b.speakerId)}</span>
           <p>
             {b.parts.map((p, i) => (
               <span key={p.key} className={p.final ? undefined : "partial"}>
@@ -551,7 +590,7 @@ function Flow({ items, card, meLabel }: { items: ConversationItem[]; card: (q: Q
         if (it.kind === "question") return <li key={it.key}>{card(it.question)}</li>;
         return (
           <li key={it.key} className={`msg ${it.kind}`}>
-            <span className="who">{it.kind === "me" ? (meLabel ?? "You said") : "Them"}</span>
+            <span className="who">{it.kind === "me" ? (meLabel ?? "You said") : remoteSpeakerLabel(it.speakerId)}</span>
             <p className={it.final ? "" : "partial"}>{it.kind === "me" ? `“${it.text}”` : it.text}</p>
           </li>
         );

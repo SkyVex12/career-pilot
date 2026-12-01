@@ -69,7 +69,8 @@ async def test_full_interview_log_to_postcall(stack: Stack) -> None:
     uid = await stack.new_user()
     log = GatewayLog(stack, uid)
     await log.start()
-    await log.segment("Tell me about a migration you led.", 1000)
+    await log.segment("Tell me about a migration you led.", 1000, speaker_id=1)
+    await log.segment("I'd like to hear about the rollout.", 3100, speaker_id=2)
     q1 = uuid7()
     # The fast pass of a speculative question finishes before the question is confirmed
     # and logged: its answer arrives first.
@@ -148,6 +149,8 @@ async def test_full_interview_log_to_postcall(stack: Stack) -> None:
     content = body["messages"][0]["content"]
     assert "<transcript>" in content
     assert "<session_log>" in content
+    assert "Speaker 1: Tell me about a migration you led." in content
+    assert "Speaker 2: I'd like to hear about the rollout." in content
     assert "me: Sure. At Acme" in content
 
     # Post-call again (a retried job) replaces the outputs instead of adding to them.
@@ -216,7 +219,7 @@ async def test_without_transcript_consent_no_text_is_stored(stack: Stack) -> Non
     log = GatewayLog(stack, uid, store_transcript=False)
     await log.start()
     # A gateway bug that leaked text into the log must still not reach Aurora.
-    await log.segment("Private words from the other side", 1000)
+    await log.segment("Private words from the other side", 1000, speaker_id=1)
     q = uuid7()
     await log.question(q, "A question in their words?")
     upto = await log.answer(q, "fast", "- an answer")

@@ -1,6 +1,7 @@
 import { emptyLive, event, type Event, type LiveState } from "./liveState.ts";
 import { gatewayURL } from "./liveState.ts";
 import { withDeadline } from "./requestScope.ts";
+import { remoteSpeakerLabel } from "../shared/speaker.ts";
 
 export type AssistantSeat = {
   seat_id: string;
@@ -144,7 +145,7 @@ export function assistantEvent(
   const line = {
     id,
     text: message.text,
-    speaker: message.channel === "me" ? "Host" : "Other speaker",
+    speaker: message.channel === "me" ? "Host" : remoteSpeakerLabel(message.speaker_id, "Other speaker"),
   };
   return {
     ...state,

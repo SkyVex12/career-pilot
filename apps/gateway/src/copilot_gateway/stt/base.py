@@ -6,6 +6,16 @@ from typing import Protocol
 
 
 @dataclass(frozen=True)
+class SpeakerRun:
+    """Consecutive words from one speaker on the containing result's audio timeline."""
+
+    speaker_id: int | None
+    text: str
+    start_ms: int
+    end_ms: int
+
+
+@dataclass(frozen=True)
 class STTResult:
     text: str
     is_final: bool
@@ -14,6 +24,7 @@ class STTResult:
     end_ms: int
     # True on the final that answers finalize(): the provider has flushed everything sent.
     flushed: bool = False
+    speaker_runs: tuple[SpeakerRun, ...] = ()
 
 
 class STTStream(Protocol):

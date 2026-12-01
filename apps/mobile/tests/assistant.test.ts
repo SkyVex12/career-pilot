@@ -11,6 +11,7 @@ import {
   type SeatSocket,
 } from "../src/assistantState.ts";
 import { controlReply, screenPoint, textKeys } from "../src/assistantScreen.ts";
+import { assistSwitchWarning, incomingRequests, requestKey, watchAssistSeats } from "../src/assistInvitations.ts";
 const seat: AssistantSeat = {
   seat_id: "seat-a",
   session_id: "call-a",
@@ -31,6 +32,58 @@ const ready = {
   sharing: true,
 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("global requests include newly admitted guests and legacy invites, and keep dismissal scoped to that invitation", () => {
+  const invited: AssistantSeat = { ...seat, seat_id: "legacy", status: "invited" };
+  const accepted: AssistantSeat = { ...invited, status: "accepted" };
+  const admitted: AssistantSeat = { ...invited, status: "admitted" };
+  const expired = { ...seat, seat_id: "expired", expires_at: "2020-01-01T00:00:00Z" };
+  assert.deepEqual(incomingRequests([seat, invited, expired], new Set(), null), [invited, seat]);
+  const dismissed = new Set([requestKey(invited)]);
+  assert.deepEqual(incomingRequests([seat, invited], dismissed, seat), []);
+  assert.deepEqual(incomingRequests([seat, accepted], dismissed, seat), []);
+  assert.deepEqual(incomingRequests([seat, admitted], dismissed, seat), [admitted]);
+  assert.deepEqual(incomingRequests([], dismissed, seat), []);
+});
+
+test("joining from a call warns about every session affected by switching", () => {
+  assert.equal(assistSwitchWarning(false, null), "");
+  assert.match(assistSwitchWarning(true, null), /in-person/);
+  assert.match(assistSwitchWarning(false, seat), /Host/);
+  assert.match(assistSwitchWarning(true, seat), /in-person.*Host/);
+});
+
+test("one foreground invitation poll discovers a new request, withdraws it and ignores a late response after stopping", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const published: AssistantSeat[][] = [];
+  let calls = 0;
+  let finish!: (value: unknown) => void;
+  let signal!: AbortSignal;
+  const stop = watchAssistSeats(s => {
+    calls++;
+    signal = s;
+    return new Promise(resolve => { finish = resolve; });
+  }, seats => published.push(seats), error => assert.fail(error));
+  finish({ seats: [] });
+  await tick();
+  t.mock.timers.tick(10_000);
+  assert.equal(calls, 2);
+  t.mock.timers.tick(10_000);
+  assert.equal(calls, 2, "a slow read cannot start a second poll");
+  finish({ seats: [seat] });
+  await tick();
+  t.mock.timers.tick(10_000);
+  finish({ seats: [] });
+  await tick();
+  t.mock.timers.tick(10_000);
+  stop();
+  assert(signal.aborted);
+  finish({ seats: [seat] });
+  await tick();
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(published, [[], [seat], []]);
+  assert.equal(calls, 4);
+});
 class Socket implements SeatSocket {
   readyState = 0;
   sent: Record<string, unknown>[] = [];
@@ -151,6 +204,20 @@ test("snapshot refuses nested/private messages and bad sequence", () => {
   assert.throws(() =>
     parseSeats({ seats: [{ ...seat, capabilities: [false] }] }),
   );
+});
+
+test("the shared transcript keeps numbered speakers across live turns and snapshots", () => {
+  const turns = [
+    { channel: "them", speaker_id: 1, text: "First" },
+    { channel: "them", speaker_id: 2, text: "Second" },
+    { channel: "me", text: "Reply" },
+    { channel: "them", speaker_id: 1, text: "First again" },
+    { channel: "them", text: "Unknown" },
+  ].map((turn, index) => ({ ...turn, type: "transcript.final", seg_id: index, seq: index + 1 }));
+  const live = turns.reduce(assistantEvent, emptyAssistant());
+  assert.deepEqual(live.transcript.map(t => t.speaker), ["Speaker 1", "Speaker 2", "Host", "Speaker 1", "Other speaker"]);
+  const snapshot = assistantEvent(emptyAssistant(), { type: "seat.snapshot", messages: turns, seq: 6 });
+  assert.deepEqual(snapshot.transcript, live.transcript);
 });
 test("native guest gateway derives endpoint without leaking auth or allowing cleartext release", () => {
   assert.equal(
