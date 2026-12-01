@@ -20,6 +20,12 @@ def accepted(request):
     return httpx2.Response(204, headers={"X-HubRuby-Payer-Revision": str(revision)})
 
 
+async def claim_required(conn: asyncpg.Connection) -> registry.Delivery:
+    item = await registry.claim(conn)
+    assert item is not None, "expected a pending CoRuby registry delivery"
+    return item
+
+
 @pytest.fixture
 async def database():
     # Use the real migration runner and production table/view/RLS structure.
@@ -68,7 +74,7 @@ async def test_production_roles_can_capture_and_deliver_only_as_authorized(datab
         with pytest.raises(asyncpg.InsufficientPrivilegeError):
             await actor.fetch("select * from app.hubruby_account_delivery")
         assert await system.fetchval("select rolbypassrls from pg_roles where rolname=current_user")
-        item = await registry.claim(system)
+        item = await claim_required(system)
         assert item.revision == 3
         assert len(item.rows) == 2
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(accepted)) as client:
@@ -89,7 +95,7 @@ async def test_revision_and_payload_follow_real_mutation_commit_and_deletion(dat
     assert await registry.claim(conn) is None
     async with conn.transaction():
         await record(conn, payer)
-    first = await registry.claim(conn)
+    first = await claim_required(conn)
     assert first.revision == 3
     assert [r["via"] for r in first.rows] == ["integration", "sign_in"]
     assert [r["principal_kind"] for r in first.rows] == ["admin", "user"]
@@ -102,7 +108,7 @@ async def test_revision_and_payload_follow_real_mutation_commit_and_deletion(dat
     )
     await conn.execute("update app.accounts set email='current@example.test'")
     await conn.execute("update app.integrations set status='revoked'")
-    second = await registry.claim(conn)
+    second = await claim_required(conn)
     assert second.revision == first.revision + 2
     assert [r["via"] for r in second.rows] == ["sign_in"]
     assert second.rows[0]["email"] == "current@example.test"
@@ -114,10 +120,10 @@ async def test_revision_and_payload_follow_real_mutation_commit_and_deletion(dat
             payer,
         )
         await conn.execute("update app.accounts set status='deleting' where id=$1", payer)
-    marked = await registry.claim(conn)
+    marked = await claim_required(conn)
     assert marked.rows[0]["status"] == "deleting"
     await conn.execute("delete from app.accounts where id=$1", payer)
-    deletion = await registry.claim(conn)
+    deletion = await claim_required(conn)
     assert deletion.revision > second.revision
     assert deletion.rows == []
     arrivals = []
@@ -148,7 +154,7 @@ async def test_pending_retry_conflict_and_recovery_on_new_change(database, respo
     conn, _ = database
     uid = uuid4()
     await record(conn, uid)
-    first = await registry.claim(conn)
+    first = await claim_required(conn)
     async with httpx2.AsyncClient(
         transport=httpx2.MockTransport(
             lambda _: httpx2.Response(response_status, text="not accepted")
@@ -159,7 +165,7 @@ async def test_pending_retry_conflict_and_recovery_on_new_change(database, respo
         "select available_at > now() and lease_id is null from app.hubruby_account_delivery"
     )
     await conn.execute("update app.hubruby_account_delivery set available_at=now()")
-    retry = await registry.claim(conn)
+    retry = await claim_required(conn)
     assert retry.revision == first.revision
     assert retry.lease != first.lease
     async with httpx2.AsyncClient(
@@ -177,12 +183,12 @@ async def test_pending_retry_conflict_and_recovery_on_new_change(database, respo
             uid,
         )
         await conn.execute("update app.accounts set status='disabled' where id=$1", uid)
-    changed = await registry.claim(conn)
+    changed = await claim_required(conn)
     assert changed.revision > retry.revision
     assert changed.rows[0]["status"] == "disabled"
     # A legacy link can acquire a public ID before its user/admin type is verified.
     await conn.execute("update app.integrations set external_kind=null")
-    legacy = await registry.claim(conn)
+    legacy = await claim_required(conn)
     delegated = next(row for row in legacy.rows if row["via"] == "integration")
     assert delegated["principal_kind"] is None
     assert "hub_link_id" not in delegated
@@ -219,9 +225,9 @@ async def test_only_exact_current_revision_acknowledges_and_ahead_on_current_lea
     conn, _ = database
     uid = uuid4()
     await record(conn, uid)
-    old = await registry.claim(conn)
+    old = await claim_required(conn)
     await conn.execute("update app.accounts set display_name='Changed' where id=$1", uid)
-    current = await registry.claim(conn)
+    current = await claim_required(conn)
     for ack in ("", "oops", "-1", "0", str(2**63), str(current.revision - 1)):
         async with httpx2.AsyncClient(
             transport=httpx2.MockTransport(
@@ -233,7 +239,7 @@ async def test_only_exact_current_revision_acknowledges_and_ahead_on_current_lea
             "select available_at is not null and not conflict from app.hubruby_account_delivery"
         )
         await conn.execute("update app.hubruby_account_delivery set available_at=now()")
-        current = await registry.claim(conn)
+        current = await claim_required(conn)
     async with httpx2.AsyncClient(
         transport=httpx2.MockTransport(
             lambda _: httpx2.Response(

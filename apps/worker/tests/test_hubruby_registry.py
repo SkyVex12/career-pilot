@@ -26,16 +26,15 @@ def test_delivery_requires_a_fixed_origin():
 @pytest.mark.parametrize(
     "origin", ["", "https://hub.example.test/bad", "https://hub.example.test:{token}"]
 )
-def test_invalid_registry_settings_hide_inputs_from_startup_errors(origin):
+def test_invalid_registry_settings_hide_inputs_from_startup_errors(origin, monkeypatch, tmp_path):
     token = "synthetic-registry-secret-for-redaction"
     other_secret = "synthetic-unrelated-secret-for-redaction"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HUBRUBY_ACCOUNT_REGISTRY_URL", origin.format(token=token))
+    monkeypatch.setenv("HUBRUBY_ACCOUNT_REGISTRY_TOKEN", token)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", other_secret)
     with pytest.raises(ValidationError, match="origin") as error:
-        WorkerSettings(
-            _env_file=None,
-            HUBRUBY_ACCOUNT_REGISTRY_URL=origin.format(token=token),
-            HUBRUBY_ACCOUNT_REGISTRY_TOKEN=token,
-            ANTHROPIC_API_KEY=other_secret,
-        )
+        WorkerSettings()
     for rendered in (str(error.value), repr(error.value)):
         assert token not in rendered
         assert other_secret not in rendered
