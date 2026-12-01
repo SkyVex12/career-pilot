@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -11,7 +12,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, HTTPException
 
-from copilot_api.deps import services
+from copilot_api.deps import Services, services
 from copilot_api.routes import employers
 from copilot_api.routes import xruby_work_evidence as evidence
 from copilot_api.routes.xruby_oauth import EVIDENCE_SCOPE, Delegation, delegated
@@ -46,11 +47,12 @@ async def test_owned_speech_and_log_authorship(monkeypatch):
             encrypt=AsyncMock(side_effect=lambda *args: (args[-1].encode(), 1)),
             decrypt=AsyncMock(side_effect=lambda *args: args[-2].decode()),
         )
-        svc = SimpleNamespace(
+        service_stub = SimpleNamespace(
             crypto=crypto,
             enqueue=AsyncMock(),
             tx=lambda _: user_tx(pool, uid, actor_account_id=uid),
         )
+        svc = cast(Services, service_stub)
         try:
             for identity in (uid, editor):
                 await admin.execute(
@@ -85,6 +87,13 @@ async def test_owned_speech_and_log_authorship(monkeypatch):
                     uid,
                     speech,
                 )
+            await admin.execute(
+                "insert into app.transcript_segments(session_id,channel,seg_id,user_id,start_ms,"
+                "end_ms,text_enc,key_version,speaker_id) values($1,'them',2,$2,7000,7400,$3,1,2)",
+                sid,
+                uid,
+                b"A numbered speaker's unexportable response",
+            )
             await admin.execute(
                 "insert into app.session_writer_claims(session_id,generation,writer_id,"
                 "actor_account_id)"
@@ -165,7 +174,7 @@ async def test_owned_speech_and_log_authorship(monkeypatch):
                 old = await evidence.source(conn, svc, grant, "work_log", historical, "UTC")
                 assert old["content"]["provenance"] == "profile_log_author_unrecorded"
                 assert old["source_hash"] != value["source_hash"]
-            svc.tx = lambda _: user_tx(pool, uid, actor_account_id=editor)
+            service_stub.tx = lambda _: user_tx(pool, uid, actor_account_id=editor)
             await employers.put_log(
                 employer, day, employers.LogIn(text="The editor wrote another log."), svc, owner
             )

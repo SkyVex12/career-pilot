@@ -6,7 +6,7 @@ Implemented in the isolated `codex/db-redesign` checkout based on `ba8f3416b0cfb
 
 ### Work Evidence export
 
-Apply migration `0040_work_evidence_speech.sql` with the provider release. A new OAuth scope,
+Apply migration `0041_work_evidence_speech.sql` with the provider release. A new OAuth scope,
 `xruby:work-evidence:export`, authorizes the signed-in person to copy selected sources from
 their own CoRuby profile and an explicitly selected employer into HubRuby. Existing grants
 require fresh consent. The recipient also needs `xruby:sources:read`. Daily logs require
