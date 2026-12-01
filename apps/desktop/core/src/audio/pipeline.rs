@@ -6,7 +6,7 @@
 //! of both channels (silence is never sent). [`AudioThread`] drives it on the wall clock from an [`AudioSource`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -121,18 +121,50 @@ pub struct Levels {
 pub struct AudioThread {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    source: Option<RunningSource>,
+    changes: SyncSender<AudioChange>,
     pub levels: Arc<Mutex<Levels>>,
+}
+
+const PACKET_QUEUE: usize = 256;
+
+pub(crate) struct RunningSource {
+    source: Box<dyn AudioSource>,
+    // Device removal can drop every native callback. The ticker must keep time and accept a
+    // new route while the old endpoint is unplugged.
+    _keepalive: SyncSender<Packet>,
+}
+
+impl RunningSource {
+    pub(crate) fn start(source: Box<dyn AudioSource>) -> Result<(Self, Receiver<Packet>), CaptureError> {
+        let (tx, rx) = sync_channel(PACKET_QUEUE);
+        let mut source = Self { source, _keepalive: tx.clone() };
+        source.source.start(tx)?;
+        Ok((source, rx))
+    }
+}
+
+impl Drop for RunningSource {
+    fn drop(&mut self) {
+        self.source.stop();
+    }
+}
+
+struct AudioChange {
+    packets: Option<Receiver<Packet>>,
+    aec: Option<Box<dyn EchoCanceller>>,
+    applied: SyncSender<()>,
 }
 
 impl AudioThread {
     /// `on_tick` runs on the audio thread for every tick with output.
     pub fn start(
-        mut source: Box<dyn AudioSource>,
+        source: Box<dyn AudioSource>,
         mut pipeline: Pipeline,
         mut on_tick: impl FnMut(TickOutput) + Send + 'static,
     ) -> Result<Self, CaptureError> {
-        let (tx, rx) = sync_channel::<Packet>(256);
-        source.start(tx)?;
+        let (source, rx) = RunningSource::start(source)?;
+        let (changes, incoming_changes) = sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let levels = Arc::new(Mutex::new(Levels::default()));
         let started_at = Instant::now();
@@ -142,12 +174,26 @@ impl AudioThread {
             std::thread::Builder::new()
                 .name("copilot-audio".into())
                 .spawn(move || {
-                    run(rx, &mut pipeline, &mut on_tick, &stop, &levels, started_at);
-                    source.stop();
+                    run(rx, incoming_changes, &mut pipeline, &mut on_tick, &stop, &levels, started_at);
                 })
                 .map_err(|e| CaptureError::Other(e.to_string()))?
         };
-        Ok(Self { stop, handle: Some(handle), levels })
+        Ok(Self { stop, handle: Some(handle), source: Some(source), changes, levels })
+    }
+
+    /// Switch queues at a tick boundary. The caller releases the old source after unlocking
+    /// the engine, so even a slow driver shutdown doesn't hold up other session operations.
+    pub(crate) fn reconfigure(
+        &mut self,
+        replacement: Option<(RunningSource, Receiver<Packet>)>,
+        aec: Option<Box<dyn EchoCanceller>>,
+    ) -> Result<Option<RunningSource>, CaptureError> {
+        let (replacement, packets) = replacement.unzip();
+        let stopped = || CaptureError::Other("Audio capture has stopped.".into());
+        let (applied, ack) = sync_channel(1);
+        self.changes.send(AudioChange { packets, aec, applied }).map_err(|_| stopped())?;
+        ack.recv().map_err(|_| stopped())?;
+        Ok(replacement.and_then(|source| self.source.replace(source)))
     }
 
     pub fn stop(&mut self) {
@@ -155,6 +201,7 @@ impl AudioThread {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.source.take();
     }
 }
 
@@ -169,7 +216,8 @@ fn rms(x: &[f32]) -> f32 {
 }
 
 fn run(
-    rx: Receiver<Packet>,
+    mut rx: Receiver<Packet>,
+    changes: Receiver<AudioChange>,
     pipeline: &mut Pipeline,
     on_tick: &mut impl FnMut(TickOutput),
     stop: &AtomicBool,
@@ -184,6 +232,21 @@ fn run(
     let delay = Duration::from_millis(PRIME_MS as u64);
     let mut level_acc = (0.0f32, 0.0f32, 0u32);
     while !stop.load(Ordering::SeqCst) {
+        if let Ok(change) = changes.try_recv() {
+            if let Some(packets) = change.packets {
+                // Samples queued during startup overlap the old route in wall-clock time.
+                // Discard them along with the old FIFO; keep the session's ticker and framers.
+                for _ in packets.try_iter().take(PACKET_QUEUE) {}
+                rx = packets;
+                them.clear();
+                me.clear();
+                level_acc = (0.0, 0.0, 0);
+            }
+            if let Some(aec) = change.aec {
+                pipeline.aec = aec;
+            }
+            let _ = change.applied.send(());
+        }
         let elapsed = started_at.elapsed().saturating_sub(delay).as_millis() as u64;
         let wait =
             Duration::from_millis(ticker.next_due_ms().saturating_sub(elapsed)).max(Duration::from_millis(1));
@@ -225,3 +288,7 @@ fn run(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pipeline_switch_tests.rs"]
+mod switch_tests;

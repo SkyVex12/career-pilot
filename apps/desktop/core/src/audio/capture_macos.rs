@@ -111,11 +111,15 @@ mod native {
         devices(true)
     }
 
-    fn find(id: Option<&str>, output: bool) -> Result<DeviceInfo, CaptureError> {
+    fn find(id: Option<&str>, output: bool, strict: bool) -> Result<DeviceInfo, CaptureError> {
         let devices = devices(output);
         if let Some(id) = id.filter(|id| !id.is_empty()) {
             if let Some(device) = devices.iter().find(|device| device.id == id) {
                 return Ok(device.clone());
+            }
+            if strict {
+                let what = if output { "output" } else { "microphone" };
+                return Err(CaptureError::Device(format!("The selected {what} is no longer available.")));
             }
             tracing::warn!("audio device {id} not found; using the default");
         }
@@ -127,7 +131,7 @@ mod native {
     }
 
     pub fn resolve(id: Option<&str>, output: bool) -> Option<String> {
-        find(id, output).ok().map(|device| device.id)
+        find(id, output, false).ok().map(|device| device.id)
     }
 
     fn uid(device: &DeviceInfo) -> Result<CString, CaptureError> {
@@ -232,18 +236,27 @@ mod native {
     pub struct DeviceSource {
         mic_id: Option<String>,
         output_id: Option<String>,
+        changed_output: Option<bool>,
         handle: Option<(JoinHandle<()>, SyncSender<()>)>,
         pub errors: Arc<Mutex<Option<String>>>,
     }
     impl DeviceSource {
         pub fn new(mic_id: Option<String>, output_id: Option<String>) -> Self {
-            Self { mic_id, output_id, handle: None, errors: Arc::new(Mutex::new(None)) }
+            Self { mic_id, output_id, changed_output: None, handle: None, errors: Arc::new(Mutex::new(None)) }
+        }
+
+        /// The endpoint the user just chose must still be available at handoff.
+        pub fn for_switch(mic_id: Option<String>, output_id: Option<String>, changed_output: bool) -> Self {
+            let mut source = Self::new(mic_id, output_id);
+            source.changed_output = Some(changed_output);
+            source
         }
     }
     impl AudioSource for DeviceSource {
         fn start(&mut self, tx: SyncSender<Packet>) -> Result<(), CaptureError> {
             self.stop();
             let (mic, output, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
+            let changed_output = self.changed_output;
             if let Ok(mut slot) = errors.lock() {
                 *slot = None;
             }
@@ -255,8 +268,12 @@ mod native {
                     let capture = (|| {
                         // Output still identifies playback/tone routing. SCK captures the
                         // system mix rather than a single physical output's loopback.
-                        find(output.as_deref(), true)?;
-                        NativeCapture::start(&find(mic.as_deref(), false)?, tx, errors)
+                        find(output.as_deref(), true, changed_output == Some(true))?;
+                        NativeCapture::start(
+                            &find(mic.as_deref(), false, changed_output == Some(false))?,
+                            tx,
+                            errors,
+                        )
                     })();
                     match capture {
                         Ok(capture) => {
@@ -300,7 +317,7 @@ mod native {
     }
 
     pub fn play_tone(output_id: Option<&str>) -> Result<(), CaptureError> {
-        let device = uid(&find(output_id, true)?)?;
+        let device = uid(&find(output_id, true, false)?)?;
         let samples = super::super::check::tone(super::super::check::TONE_MS, super::super::SAMPLE_RATE);
         let mut failure = std::ptr::null_mut();
         // SAFETY: the blocking bridge copies these samples into its own output buffer.

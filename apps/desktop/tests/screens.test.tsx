@@ -369,14 +369,14 @@ describe("Settings", () => {
     check: { busy: false, error: null, start: () => {} },
   });
 
-  it("a switch saves at once", async () => {
+  it("saves echo cancellation as an audio preference", async () => {
     ipc.handle("list_devices", () => ({ inputs: [], outputs: [] }));
     wrap(<SettingsScreen {...props()} />);
     await userEvent.click(screen.getByRole("button", { name: "Audio" }));
     await userEvent.click(screen.getByRole("switch", { name: "Echo cancellation" }));
-    const saves = ipc.calls.filter((c) => c.cmd === "save_settings");
+    const saves = ipc.calls.filter((c) => c.cmd === "set_audio_preference");
     expect(saves).toHaveLength(1);
-    expect((saves[0].args.settings as typeof SETTINGS).echo_cancellation).toBe(false);
+    expect(saves[0].args.preference).toEqual({ key: "echo_cancellation", value: false });
     expect(await screen.findByText("Saved.")).toBeInTheDocument();
   });
 
@@ -390,9 +390,59 @@ describe("Settings", () => {
       expect(screen.queryByRole("combobox", { name: "Call audio from" })).not.toBeInTheDocument();
       await userEvent.click(screen.getByRole("combobox", { name: "Playback output" }));
       await userEvent.click(await screen.findByRole("option", { name: "USB headset (default)" }));
-      const save = ipc.calls.find(call => call.cmd === "save_settings");
-      expect((save?.args.settings as typeof SETTINGS).output_device).toBe("headset");
+      const save = ipc.calls.find(call => call.cmd === "set_audio_preference");
+      expect(save?.args.preference).toEqual({ key: "output_device", value: "headset" });
     } finally { platform.mockRestore(); }
+  });
+
+  it("switches a live input only after the device opens and retains it if the next switch fails", async () => {
+    ipc.handle("live_status", () => ({ running: true, captures_audio: true }));
+    ipc.handle("list_devices", () => ({ inputs: [{ id: "usb", name: "USB mic" }], outputs: [] }));
+    let finish!: () => void;
+    ipc.handle("set_audio_preference", () => new Promise<void>(resolve => { finish = resolve; }));
+    const onSaved = vi.fn();
+    wrap(<SettingsScreen {...props()} running onSaved={onSaved} section="audio" />);
+    const mic = screen.getByRole("combobox", { name: "Microphone" });
+    await waitFor(() => expect(mic).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Test" })).not.toBeInTheDocument();
+    await userEvent.click(mic);
+    await userEvent.click(await screen.findByRole("option", { name: "USB mic" }));
+    expect(mic).toHaveTextContent("System default");
+    expect(mic).toBeDisabled();
+    expect(screen.getByRole("switch", { name: "Echo cancellation" })).toBeDisabled();
+    expect(ipc.calls).toContainEqual({ cmd: "set_audio_preference", args: { preference: { key: "mic_device", value: "usb" } } });
+    await act(async () => finish());
+    expect(mic).toHaveTextContent("USB mic");
+    expect(onSaved).toHaveBeenCalledOnce();
+
+    ipc.handle("set_audio_preference", () => { throw "The default microphone is unavailable."; });
+    await userEvent.click(mic);
+    await userEvent.click(screen.getByRole("option", { name: "System default" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The default microphone is unavailable.");
+    expect(mic).toHaveTextContent("USB mic");
+    expect(mic).toBeEnabled();
+    expect(onSaved).toHaveBeenCalledOnce();
+  });
+
+  it("enables the open audio controls once the new host capture is ready", async () => {
+    let checks = 0;
+    ipc.handle("live_status", () => ({ running: true, captures_audio: ++checks === 1 ? null : true }));
+    await act(async () => { wrap(<SettingsScreen {...props()} running section="audio" />); });
+    const mic = screen.getByRole("combobox", { name: "Microphone" });
+    expect(checks).toBe(1);
+    expect(mic).toBeDisabled();
+    expect(screen.queryByText("This session does not capture audio on this computer.")).not.toBeInTheDocument();
+    await waitFor(() => expect(mic).toBeEnabled());
+    expect(checks).toBe(2);
+  });
+
+  it("keeps capture settings unavailable in a session without local audio capture", async () => {
+    ipc.handle("live_status", () => ({ running: true, captures_audio: false }));
+    wrap(<SettingsScreen {...props()} running section="audio" />);
+    expect(await screen.findByText("This session does not capture audio on this computer.")).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Microphone" })).toBeDisabled();
+    expect(screen.getByRole("switch", { name: "Echo cancellation" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Test" })).not.toBeInTheDocument();
   });
 
   it("the theme switches at once and is kept", async () => {

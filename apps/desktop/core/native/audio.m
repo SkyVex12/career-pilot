@@ -165,7 +165,7 @@ static BOOL MonitorMicrophone(CopilotAudio *owner, AudioDeviceID device) {
         UInt32 alive = 0, size = sizeof(alive);
         OSStatus status = AudioObjectGetPropertyData(device, &property, 0, NULL, &size, &alive);
         if (status != noErr || !alive) {
-            problem = @"The selected microphone disconnected. Reconnect it or choose another microphone, then restart the call.";
+            problem = @"The selected microphone disconnected. Choose an available microphone in Live audio.";
         } else {
             OSStatus conversion = noErr;
             size = sizeof(conversion);
@@ -178,7 +178,7 @@ static BOOL MonitorMicrophone(CopilotAudio *owner, AudioDeviceID device) {
                 if (status != noErr) problem = Status(@"Could not check the microphone", status);
                 else if (running) stoppedTicks = 0;
                 // Allow delayed device startup, but never leave a stopped queue silent.
-                else if (++stoppedTicks >= 6) problem = @"The microphone stopped capturing audio. Check the device and restart the call.";
+                else if (++stoppedTicks >= 6) problem = @"The microphone stopped capturing audio. Check the device or choose another microphone in Live audio.";
             }
         }
         if (problem) { reported = YES; [capture fail:problem]; }

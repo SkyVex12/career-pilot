@@ -6,6 +6,7 @@
 //! current session so a window opened or reloaded mid-call (the overlay) rebuilds the whole
 //! conversation with `snapshot` (see `history`).
 
+mod audio_preferences;
 mod background;
 mod call_window;
 mod compact_window;
@@ -37,7 +38,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use copilot_client::api::{ApiClient, ApiError};
-use copilot_client::audio::aec::{EchoCanceller, NoEchoCancellation, WebRtcAec};
 use copilot_client::audio::capture::{self, DeviceInfo, DeviceSource};
 use copilot_client::audio::check;
 use copilot_client::audio::pipeline::Levels;
@@ -123,6 +123,8 @@ struct AppState {
     /// For the email sign-in's calls to the API, which may have to wake the server first.
     handle: AppHandle,
     engine: Mutex<Option<Arc<Engine>>>,
+    /// Serialize live audio edits with each other and installation of a new session's capture.
+    audio_preferences: Mutex<()>,
     /// A guest seat on someone else's call (net/seat.rs); never at the same time as `engine`.
     seat: Mutex<Option<SeatHandle>>,
     history: Arc<Mutex<History>>,
@@ -635,6 +637,10 @@ fn save_settings(
             window_opacity: s.window_opacity,
             coding_mode: kept.coding_mode,
             coding_language: kept.coding_language,
+            // Audio is edited one preference at a time. Other windows may send older copies.
+            mic_device: s.mic_device.clone(),
+            output_device: s.output_device.clone(),
+            echo_cancellation: s.echo_cancellation,
             ..settings.clone()
         }
     });
@@ -1332,15 +1338,7 @@ async fn launch(
     let vad = || -> Res<ChannelVad> {
         Ok(ChannelVad::new(Box::new(Silero::new().map_err(|e| e.to_string())?), VadParams::default()))
     };
-    let aec: Box<dyn EchoCanceller> =
-        if settings.echo_cancellation { Box::new(WebRtcAec::new()) } else { Box::new(NoEchoCancellation) };
-    // An online test has no call: nothing is opened, nothing is sent.
-    let source: Box<dyn AudioSource> = if request.no_call {
-        Box::new(SilentSource)
-    } else {
-        Box::new(DeviceSource::new(settings.mic_device.clone(), settings.output_device.clone()))
-    };
-    let parts = AudioParts { source, aec, them_vad: vad()?, me_vad: vad()? };
+    let (them_vad, me_vad) = (vad()?, vad()?);
     let session_url = state.fill_url(&app, &settings.session_url(), true).await?;
     let mut config = ClientConfig::new(
         session_url,
@@ -1393,8 +1391,23 @@ async fn launch(
             emit(&app, &history, &delivery, epoch, &event);
         })
     };
-    let engine = Engine::start(config, tokens, parts, sink).map_err(|e| e.to_string())?;
-    *state.engine.lock().unwrap() = Some(engine.clone());
+    let engine = {
+        let _audio = state.audio_preferences.lock().unwrap();
+        // Devices can change while sign-in or the server is waking. Read them at capture startup.
+        let (source, aec) = {
+            let settings = state.settings.lock().unwrap();
+            let source: Box<dyn AudioSource> = if request.no_call {
+                Box::new(SilentSource)
+            } else {
+                Box::new(DeviceSource::new(settings.mic_device.clone(), settings.output_device.clone()))
+            };
+            (source, audio_preferences::echo_canceller(settings.echo_cancellation))
+        };
+        let parts = AudioParts { source, aec, them_vad, me_vad };
+        let engine = Engine::start(config, tokens, parts, sink).map_err(|e| e.to_string())?;
+        *state.engine.lock().unwrap() = Some(engine.clone());
+        engine
+    };
 
     let showing = engine.clone();
     let show_app = app.clone();
@@ -1788,6 +1801,8 @@ async fn set_sharing(state: State<'_, AppState>, on: bool) -> Res<()> {
 #[derive(Serialize)]
 struct Live {
     running: bool,
+    /// Unknown while a new call's capture is opening.
+    captures_audio: Option<bool>,
     session_id: Option<Uuid>,
     levels: Option<Levels>,
     stats: Option<ClientStats>,
@@ -1796,10 +1811,20 @@ struct Live {
 #[tauri::command]
 fn live_status(state: State<'_, AppState>) -> Live {
     match state.engine.lock().unwrap().as_ref() {
-        Some(e) => {
-            Live { running: true, session_id: e.session_id(), levels: e.levels(), stats: Some(e.stats()) }
-        }
-        None => Live { running: false, session_id: None, levels: None, stats: None },
+        Some(e) => Live {
+            running: true,
+            captures_audio: Some(e.captures_audio()),
+            session_id: e.session_id(),
+            levels: e.levels(),
+            stats: Some(e.stats()),
+        },
+        None => Live {
+            running: false,
+            captures_audio: (!state.gate.starting()).then_some(false),
+            session_id: None,
+            levels: None,
+            stats: None,
+        },
     }
 }
 
@@ -2377,6 +2402,7 @@ pub fn run() {
                 secrets,
                 data_cache,
                 engine: Mutex::new(None),
+                audio_preferences: Mutex::new(()),
                 seat: Mutex::new(None),
                 history: Arc::new(Mutex::new(History::default())),
                 event_delivery: Arc::new(OrderedDelivery::default()),
@@ -2524,6 +2550,7 @@ pub fn run() {
             workspace_window::screen_control_prompt,
             get_settings,
             save_settings,
+            audio_preferences::set_audio_preference,
             stealth::capture_exclusion_status,
             list_devices,
             audio_check,

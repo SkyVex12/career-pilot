@@ -29,10 +29,10 @@ async fn speech_from_the_fake_source_reaches_the_gateway() {
     let gw = Gateway::start(0, &[TOKEN], None);
     let them = load("them.wav");
     // No headphones: the mic hears the far end 60 ms late.
-    let source = FakeSource::with_echo(them.clone(), vec![], 60, 0.5);
+    let headset = FakeSource::with_echo(them.clone(), vec![], 60, 0.5);
     let vad = || ChannelVad::new(Box::new(Silero::new().unwrap()), VadParams::default());
     let parts = AudioParts {
-        source: Box::new(source),
+        source: Box::new(FakeSource::new(vec![], vec![])),
         aec: Box::new(WebRtcAec::new()),
         them_vad: vad(),
         me_vad: vad(),
@@ -63,6 +63,20 @@ async fn speech_from_the_fake_source_reaches_the_gateway() {
     );
     let engine = Engine::start(config, Arc::new(StaticTokens::one(TOKEN)), parts, sink).unwrap();
 
+    // Start on a quiet device, then move to a headset during the live session. Only the
+    // replacement supplies speech, so the transcript below must have come through the switch.
+    let session_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = engine.session_id() {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("gateway accepted the live session");
+    engine.reconfigure_audio(Some(Box::new(headset)), None).unwrap();
+
     // The desktop already waits for completion before Quit asks to end this call.
     let cleanup_engine = engine.clone();
     let cleanup = tokio::spawn(async move { cleanup_engine.finish().await });
@@ -72,6 +86,8 @@ async fn speech_from_the_fake_source_reaches_the_gateway() {
     engine.force_question(Some("How would you shard the ledger table?".into())).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let stats = engine.stats();
+    assert_eq!(engine.session_id(), Some(session_id));
+    assert_eq!((stats.connects, stats.new_sessions, stats.resumes), (1, 1, 0));
     assert_eq!(engine.end().await, Some(StopReason::Ended));
     assert_eq!(cleanup.await.unwrap(), Some(StopReason::Ended));
     assert_eq!(

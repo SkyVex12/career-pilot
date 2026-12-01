@@ -25,6 +25,12 @@ pub struct Fifo {
 }
 
 impl Fifo {
+    /// Drop audio buffered from a previous device and let the replacement prime normally.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.primed = false;
+    }
+
     pub fn push(&mut self, samples: &[f32]) {
         self.buf.extend(samples);
         let max = MAX_MS * PER_MS;

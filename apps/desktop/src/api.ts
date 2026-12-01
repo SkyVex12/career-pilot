@@ -107,6 +107,11 @@ export interface Settings {
   pending_update: string | null;
 }
 
+/** A single audio edit, applied to the current capture and remembered for future calls. */
+export type AudioPreference =
+  | { key: "mic_device" | "output_device"; value: string | null }
+  | { key: "echo_cancellation"; value: boolean };
+
 export interface MonitorLayout {
   x: number;
   y: number;
@@ -232,6 +237,7 @@ export interface ClientStats {
 
 export interface LiveStatus {
   running: boolean;
+  captures_audio?: boolean | null;
   session_id: string | null;
   levels: Levels | null;
   stats: ClientStats | null;
@@ -340,8 +346,10 @@ export const api = {
   signOut: () => invoke<void>("sign_out"),
   /** The profile switch: every API call and the next session act for it (null: "Me"). */
   setProfile: (profile: string | null) => invoke<void>("set_profile", { profile }),
+  /** Save general settings. Device and echo changes go through setAudioPreference. */
   saveSettings: (settings: Settings, devToken: string | null) =>
     invoke<void>("save_settings", { settings, devToken }),
+  setAudioPreference: (preference: AudioPreference) => invoke<void>("set_audio_preference", { preference }),
   listDevices: () => invoke<{ inputs: DeviceInfo[]; outputs: DeviceInfo[] }>("list_devices"),
   /** About five seconds: speak for three, then a test sound plays on the output. */
   /** "mic" listens only, "call" plays the test tone only; without a part, both in turn. */

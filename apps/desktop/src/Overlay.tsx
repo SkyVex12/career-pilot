@@ -13,7 +13,7 @@ import { ToastProvider } from "./ui/Overlays";
 // The transcript pane (split) keeps following its newest line. Text size steps with A-/A+ or
 // Ctrl+plus/minus/0; compact shows the answers only. Window comfort settings are shared with
 // the main workspace; Ask and Answer remain available below the conversation.
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, inTauri, onOverlayPrefs, rest, type OverlayPrefs, type SessionDetail } from "./api";
 import { Icon } from "./ui/Icon";
@@ -33,6 +33,7 @@ export { textKeyStep, useViewPrefs, type ViewPrefs } from "./viewPreferences";
 import { Banner, ConfirmDialog, IconButton, Kbd, cx } from "./ui";
 import { RubyMark } from "./ui/RubyMark";
 import { LiveCallLanguage } from "./LiveCallLanguage";
+import { OverlayAudio } from "./OverlayAudio";
 import { LiveUsage } from "./Usage";
 import { OverlayQuickSettings } from "./OverlayQuickSettings";
 import { startWindowResize } from "./windowDrag";
@@ -165,7 +166,13 @@ function OverlayContent() {
           {guest ? <span className="ov-host-name" data-native-drag-region>{host}’s call <span>Assisting</span></span> : <StatusBadge s={s} />}
           {!guest && <LiveUsage session={s} compact />}
         </div>
-        {!guest && <div className="ov-call-tools">{s.running && <LiveCallLanguage key={s.sessionId} session={s} compact />}<GuestsButton s={s} /></div>}
+        {!guest && <div className="ov-call-tools">
+          {s.running && <Fragment key={s.sessionId}>
+            <LiveCallLanguage session={s} compact />
+            <OverlayAudio />
+          </Fragment>}
+          <GuestsButton s={s} />
+        </div>}
         <div className="ov-window-actions">
           <IconButton label={compact ? "Expand overlay" : "Compact: answers only"} icon={<Icon name={compact ? "expand" : "compact"} size={15} />} size="sm" pressed={compact} onClick={() => setCompact(!compact)} />
           <OverlayQuickSettings

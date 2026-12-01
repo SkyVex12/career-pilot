@@ -90,6 +90,30 @@ describe("the Call setup design", () => {
     expect(onSettings).toHaveBeenCalledOnce();
   });
 
+  it("changes call output from live levels and discovers a newly connected headset", async () => {
+    routes();
+    let outputs: { id: string; name: string }[] = [];
+    ipc.handle("list_devices", () => ({ inputs: [], outputs }));
+    ipc.handle("live_status", () => ({ running: true, captures_audio: true, levels: null }));
+    const onSettingsSaved = vi.fn();
+    render(tree({ session: { ...initial, running: true, sessionId: "s1" }, onSettingsSaved }));
+    await userEvent.click(screen.getByRole("button", { name: "Change audio" }));
+    const output = screen.getByRole("combobox", { name: "Call audio from" });
+    await waitFor(() => expect(output).toBeEnabled());
+    outputs = [{ id: "headset", name: "USB headset" }];
+    fireEvent.focus(window);
+    await userEvent.click(output);
+    await userEvent.click(await screen.findByRole("option", { name: "USB headset" }));
+    expect(output).toHaveTextContent("USB headset");
+    await userEvent.click(screen.getByRole("switch", { name: "Echo cancellation" }));
+    expect(ipc.calls.filter(call => call.cmd === "set_audio_preference").map(call => call.args.preference)).toEqual([
+      { key: "output_device", value: "headset" }, { key: "echo_cancellation", value: false },
+    ]);
+    expect(onSettingsSaved).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("meter", { name: "Them level" })).toBeVisible();
+    expect(ipc.calls.some(call => ["end_session", "start_session", "audio_check"].includes(call.cmd))).toBe(false);
+  });
+
   it("announces audio progress and exposes full results without adding feedback rows", async () => {
     routes();
     let fail!: (error: string) => void;

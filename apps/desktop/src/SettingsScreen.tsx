@@ -10,7 +10,7 @@ import { cloudUrlsFor } from "./urls";
 import { ago, settingsLine } from "./updates";
 import { CareerOsSettings } from "./CareerOs";
 import { AccountUsage } from "./Usage";
-import { DevicePickers } from "./CallScreen";
+import { DevicePickers } from "./AudioDevices";
 import { HOTKEYS, clashWith } from "./hotkeys";
 import { accountOf } from "./profiles";
 import { SignIn, signInWays } from "./SignIn";
@@ -93,16 +93,7 @@ export function SettingsScreen({
           {section === "account" && <Account view={view} onSaved={onSaved} profileScope={profileScope} />}
           {section === "audio" && (
             <Card title="Audio">
-              <div className="ui-stack">
-                <DevicePickers settings={settings} disabled={running} onSaved={onSaved} />
-                {running && <p className="ui-field-hint">Devices change between calls.</p>}
-                <Switch
-                  label="Echo cancellation"
-                  hint="Removes the call's sound from the microphone. Needed without headphones."
-                  checked={settings.echo_cancellation}
-                  onChange={(on) => save({ echo_cancellation: on }, running ? "Saved. It applies to the next call." : "Saved.").catch(() => undefined)}
-                />
-              </div>
+              <DevicePickers settings={settings} running={running} onSaved={onSaved} showEcho />
             </Card>
           )}
           {section === "overlay" && <Hotkeys view={view} save={save} />}

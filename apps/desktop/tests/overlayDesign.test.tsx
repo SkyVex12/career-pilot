@@ -17,19 +17,79 @@ const event = (value: UiEvent): Numbered => ({ n: n++, event: value });
 const server = (value: Record<string, unknown>) => event({ kind: "server", message: { seq: n, ...value } as never });
 const live = () => event({ kind: "connection", state: { state: "live", session_id: "s1", resumed: false } });
 const shot = (id: number): ShotView => ({ id, url: "data:image/webp;base64,UklGRg==", title: `Problem ${id}`, width: 500, height: 400, bytes: 100, source: "window", capture_ms: 2, encode_ms: 2 });
-function start(guest = false) {
+function start(guest = false, { compact = false, running = true } = {}) {
   n = 0;
   const events = [live()];
   if (guest) events.push(server({ type: "seat.ready", session_id: "s1", seat_id: "guest1", host_name: "Alex", mode: "interview", title: "Interview", capabilities: ["view", "note"], host_connected: true, sharing: true }));
   events.push(server({ type: "question.detected", question_id: "q1", text: "How did you recover?", question_type: "other", confidence: 1, speculative: false }), server({ type: "answer.delta", question_id: "q1", pass: "fast", text: "- Rolled back" }));
-  ipc.handle("snapshot", () => [events, true, n]);
-  ipc.handle("overlay_prefs", () => ({ opacity: 1, compact: false, click_through: false, on_top: true, hotkeys: {} }));
+  ipc.handle("snapshot", () => [running ? events : [], running, n]);
+  ipc.handle("overlay_prefs", () => ({ opacity: 1, compact, click_through: false, on_top: true, hotkeys: {} }));
   ipc.handle("get_settings", () => ({ settings: SETTINGS }));
   mockWindows("overlay");
   return render(<Overlay />);
 }
 
 describe("the approved overlay interactions", () => {
+  it.each([false, true])("switches both devices from the host header (compact: %s)", async compact => {
+    start(false, { compact });
+    ipc.handle("live_status", () => ({ running: true, captures_audio: true }));
+    ipc.handle("list_devices", () => ({
+      inputs: [{ id: "usb-mic", name: "USB microphone" }],
+      outputs: [{ id: "headset", name: "Headset speakers" }],
+    }));
+    const trigger = await screen.findByRole("button", { name: "Live audio" });
+    const language = screen.getByRole("button", { name: "Call language" });
+    const guests = screen.getByRole("button", { name: "Assistants" });
+    expect(trigger).toHaveTextContent("");
+    expect(trigger.closest(".ov")).toHaveClass(compact ? "is-compact" : "ov");
+    expect(language.compareDocumentPosition(trigger) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(trigger.compareDocumentPosition(guests) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await userEvent.click(trigger);
+    const panel = screen.getByRole("dialog", { name: "Live audio" });
+    const mic = await within(panel).findByRole("combobox", { name: "Microphone" });
+    const output = within(panel).getByRole("combobox", { name: "Call audio from" });
+    await waitFor(() => expect(mic).toBeEnabled());
+    expect(within(panel).getAllByRole("combobox")).toHaveLength(2);
+    expect(within(panel).queryByRole("switch")).toBeNull();
+    expect(within(panel).queryByRole("button")).toBeNull();
+    await userEvent.click(mic);
+    expect(screen.queryByRole("option", { name: "Headset speakers" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expect(panel).toBeVisible();
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await userEvent.click(mic);
+    await userEvent.click(await screen.findByRole("option", { name: "USB microphone" }));
+    expect(mic).toHaveValue("usb-mic");
+    await userEvent.click(output);
+    expect(screen.queryByRole("option", { name: "USB microphone" })).toBeNull();
+    await userEvent.click(await screen.findByRole("option", { name: "Headset speakers" }));
+    expect(output).toHaveValue("headset");
+    expect(ipc.calls.filter(c => c.cmd === "set_audio_preference").map(c => c.args.preference)).toEqual([
+      { key: "mic_device", value: "usb-mic" }, { key: "output_device", value: "headset" },
+    ]);
+
+    ipc.handle("set_audio_preference", () => { throw "Cannot open this output"; });
+    await userEvent.click(output);
+    await userEvent.click(await screen.findByRole("option", { name: "System default" }));
+    expect(await screen.findByText("Cannot open this output")).toBeVisible();
+    expect(output).toHaveValue("headset");
+    expect(panel).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("dialog", { name: "Live audio" })).toBeNull();
+    expect(ipc.calls.some(c => ["audio_check", "start_session", "end_session", "open_main_settings"].includes(c.cmd))).toBe(false);
+  });
+
+  it("shows the device picker only while hosting a live call", async () => {
+    const guest = start(true);
+    await screen.findByText("Assisting");
+    expect(screen.queryByRole("button", { name: "Live audio" })).toBeNull();
+    guest.unmount();
+    start(false, { running: false });
+    await screen.findByText("No call running. Start one in the main window.");
+    expect(screen.queryByRole("button", { name: "Live audio" })).toBeNull();
+  });
+
   it("opens settings on hover and keeps the panel usable until the pointer leaves", async () => {
     start();
     const gear = screen.getByRole("button", { name: "Quick settings" });
@@ -131,7 +191,6 @@ describe("the approved overlay interactions", () => {
     start();
     const answer = await screen.findByRole("article");
     expect(screen.queryByRole("tab", {name:"Screen tools"})).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", {name:"Live audio"})).not.toBeInTheDocument();
     await act(() => emit("copilot://coding-shots", [shot(7)]));
     const tray = await screen.findByRole("list", {name:"Screenshots ready to answer"});
     expect(tray).toBeVisible();
