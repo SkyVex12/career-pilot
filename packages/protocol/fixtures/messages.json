@@ -88,6 +88,9 @@
       "deep_auto_types": ["behavioral", "technical", "system_design", "coding", "standup_status", "other"]
     },
     { "type": "transcript.partial", "seq": 2, "channel": "them", "seg_id": 0, "text": "Tell me about a time" },
+    { "type": "transcript.partial", "seq": 2, "channel": "them", "seg_id": 0, "text": "Ready?", "speaker_id": 1 },
+    { "type": "transcript.partial", "seq": 2, "channel": "them", "seg_id": 0, "text": "Ready? Yes.", "speaker_runs": [{ "speaker_id": 1, "text": "Ready?" }, { "speaker_id": 2, "text": " Yes." }] },
+    { "type": "transcript.final", "seq": 3, "channel": "them", "seg_id": 1, "text": "Yes.", "start_ms": 300, "end_ms": 800, "speaker_id": 2 },
     {
       "type": "transcript.final",
       "seq": 3,
@@ -222,6 +225,7 @@
     {"type": "session.language", "seq": 82, "spoken_language": "ja"}
   ],
   "invalid": [
+    { "side": "server", "why": "remote speaker numbers start at one", "message": { "type": "transcript.partial", "seq": 2, "channel": "them", "seg_id": 0, "text": "Ready?", "speaker_runs": [{ "speaker_id": 0, "text": "Ready?" }] } },
     { "side": "client", "why": "unknown type", "message": { "type": "session.pause" } },
     { "side": "client", "why": "missing type", "message": { "mode": "meeting" } },
     { "side": "client", "why": "screenshot without images", "message": { "type": "screenshot", "images": [] } },

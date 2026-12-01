@@ -152,6 +152,20 @@ test("snapshot refuses nested/private messages and bad sequence", () => {
     parseSeats({ seats: [{ ...seat, capabilities: [false] }] }),
   );
 });
+
+test("the shared transcript keeps numbered speakers across live turns and snapshots", () => {
+  const turns = [
+    { channel: "them", speaker_id: 1, text: "First" },
+    { channel: "them", speaker_id: 2, text: "Second" },
+    { channel: "me", text: "Reply" },
+    { channel: "them", speaker_id: 1, text: "First again" },
+    { channel: "them", text: "Unknown" },
+  ].map((turn, index) => ({ ...turn, type: "transcript.final", seg_id: index, seq: index + 1 }));
+  const live = turns.reduce(assistantEvent, emptyAssistant());
+  assert.deepEqual(live.transcript.map(t => t.speaker), ["Speaker 1", "Speaker 2", "Host", "Speaker 1", "Other speaker"]);
+  const snapshot = assistantEvent(emptyAssistant(), { type: "seat.snapshot", messages: turns, seq: 6 });
+  assert.deepEqual(snapshot.transcript, live.transcript);
+});
 test("native guest gateway derives endpoint without leaking auth or allowing cleartext release", () => {
   assert.equal(
     seatGateway("wss://server.example/v1/companion"),

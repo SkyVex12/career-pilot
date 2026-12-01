@@ -318,6 +318,7 @@ async def test_sessions_list_detail_transcript_and_delete(api: Api) -> None:
     assert [(s["channel"], s["text"]) for s in transcript["segments"]] == [
         ("them", "Why Globex?"), ("me", "Payments."),
     ]  # fmt: skip
+    assert all("speaker_id" not in s for s in transcript["segments"])  # legacy rows
     _, other = api.user()
     assert (await api.client.get(f"/v1/sessions/{ready}", headers=other)).status_code == 404
     assert (await api.client.delete(f"/v1/sessions/{ready}", headers=other)).status_code == 404
@@ -339,6 +340,11 @@ async def test_a_replay_is_what_the_overlay_showed(api: Api, strategy: str | Non
     started = await api.admin.fetchval("select started_at from app.sessions where id = $1", sid)
     kept, dropped = uuid.uuid4(), uuid.uuid4()
     async with api.svc.tx(Principal(uid, "x", None)) as conn:
+        await conn.execute(
+            "update app.transcript_segments set speaker_id = 2 where session_id = $1"
+            " and channel = 'them'",
+            sid,
+        )
         for qid, keep, text in ((kept, True, "Why Globex?"), (dropped, False, "Why?")):
             enc, v = await api.svc.crypto.encrypt(conn, uid, "questions", str(qid), text)
             await conn.execute(
@@ -360,6 +366,8 @@ async def test_a_replay_is_what_the_overlay_showed(api: Api, strategy: str | Non
     r = await api.client.get(f"/v1/sessions/{sid}/replay", headers=h)
     assert r.status_code == 200, r.text
     replay = r.json()
+    assert replay["segments"][0]["speaker_id"] == 2
+    assert "speaker_id" not in replay["segments"][1]
     assert [(s["channel"], s["text"], s["start_ms"]) for s in replay["segments"]] == [
         ("them", "Why Globex?", 0), ("me", "Payments.", 1000),
     ]  # fmt: skip

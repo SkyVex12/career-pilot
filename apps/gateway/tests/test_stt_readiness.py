@@ -5,8 +5,8 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from copilot_gateway.stt.base import STTResult
-from copilot_gateway.stt.resilient import ResilientSTT
+from copilot_gateway.stt.base import SpeakerRun, STTResult
+from copilot_gateway.stt.resilient import BYTES_PER_MS, ResilientSTT, TimedResult, _Timeline
 
 
 class Stream:
@@ -96,6 +96,64 @@ def supervisor(*streams: Stream) -> tuple[ResilientSTT, list[Stream]]:
 async def stop(task: asyncio.Task[None]) -> None:
     task.cancel()
     await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+
+
+async def test_diarization_times_cross_silence_and_ids_are_scoped_to_the_connection():
+    class ResultStream(Stream):
+        def __init__(self, *, fail: str | None = None) -> None:
+            super().__init__(fail=fail)
+            self.results_queue: asyncio.Queue[STTResult] = asyncio.Queue()
+
+        async def results(self) -> AsyncIterator[STTResult]:
+            self.reading.set()
+            while True:
+                yield await self.results_queue.get()
+
+    first, second = ResultStream(fail="finalize"), ResultStream()
+    stt, _ = supervisor(first, second)
+    results: asyncio.Queue[TimedResult] = asyncio.Queue()
+    stt.on_result = results.put
+    task = asyncio.create_task(stt.run())
+    result = STTResult(
+        "Yes! Hi.",
+        False,
+        0,
+        200,
+        speaker_runs=(
+            SpeakerRun(0, "Yes!", 0, 100),
+            SpeakerRun(1, " Hi.", 100, 200),
+        ),
+    )
+    try:
+        assert await stt.await_ready(1)
+        await stt.send(b"a" * 3200, 1000)
+        await stt.send(b"b" * 3200, 8000)
+        await first.results_queue.put(result)
+        before = await asyncio.wait_for(results.get(), 1)
+        assert before.speaker_runs == (
+            SpeakerRun(0, "Yes!", 1000, 1100),
+            SpeakerRun(1, " Hi.", 8000, 8100),
+        )
+        await first.results_queue.put(result)
+        same = await asyncio.wait_for(results.get(), 1)
+        assert same.speaker_stream is before.speaker_stream is not None
+        await stt.finalize()
+        await asyncio.wait_for(second.reading.wait(), 1)
+        await second.results_queue.put(result)
+        after = await asyncio.wait_for(results.get(), 1)
+        assert after.speaker_runs == before.speaker_runs
+        assert after.speaker_stream is not None
+        assert after.speaker_stream is not before.speaker_stream
+    finally:
+        await stop(task)
+
+
+def test_speaker_interval_handles_capture_clock_reversal_and_zero_length_word():
+    timeline = _Timeline()
+    timeline.add(5000, 100 * BYTES_PER_MS)
+    timeline.add(1000, 100 * BYTES_PER_MS)
+    assert timeline.speaker_run(SpeakerRun(0, "one", 0, 125)) == SpeakerRun(0, "one", 5000, 5000)
+    assert timeline.speaker_run(SpeakerRun(0, "two", 100, 100)) == SpeakerRun(0, "two", 1000, 1000)
 
 
 @pytest.mark.parametrize("operation", ["audio", "finalize", "keepalive"])

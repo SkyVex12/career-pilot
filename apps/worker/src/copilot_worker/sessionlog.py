@@ -479,11 +479,14 @@ async def write_question(
 async def write_segment(ctx: Ctx, conn: Conn, uid: UUID, sid: UUID, d: dict[str, Any]) -> None:
     channel = "me" if d.get("channel") == "me" else "them"
     seg_id = int(d.get("seg_id", 0))
+    speaker_id = d.get("speaker_id") if d.get("channel") == "them" else None
+    if type(speaker_id) is not int or not 1 <= speaker_id <= 2_147_483_647:
+        speaker_id = None
     row_id = segment_row_id(sid, channel, seg_id)
     enc, version = await ctx.crypto.encrypt(conn, uid, "transcript_segments", row_id, d["text"])
     await conn.execute(
         "insert into app.transcript_segments (session_id, channel, seg_id, user_id, start_ms,"
-        " end_ms, text_enc, key_version) values ($1, $2, $3, $4, $5, $6, $7, $8)"
+        " end_ms, text_enc, key_version, speaker_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
         " on conflict do nothing",
         sid,
         channel,
@@ -493,6 +496,7 @@ async def write_segment(ctx: Ctx, conn: Conn, uid: UUID, sid: UUID, d: dict[str,
         int(d.get("end_ms", 0)),
         enc,
         version,
+        speaker_id,
     )
 
 
@@ -662,7 +666,7 @@ async def me_audio_transcribe(job: Job, ctx: Ctx) -> None:
 
 @dataclass
 class Transcript:
-    segments: list[tuple[int, str, str]]  # (start_ms, channel, text)
+    segments: list[tuple[int, str, str]]  # (start_ms, speaker label, text)
     questions: list[dict[str, Any]]
 
 
@@ -670,7 +674,8 @@ async def load_transcript(ctx: Ctx, conn: Conn, uid: UUID, sid: UUID) -> Transcr
     """Decrypted in memory only."""
     segs: list[tuple[int, str, str]] = []
     for r in await conn.fetch(
-        "select channel, seg_id, start_ms, text_enc, key_version from app.transcript_segments"
+        "select channel, speaker_id, seg_id, start_ms, text_enc, key_version"
+        " from app.transcript_segments"
         " where session_id = $1 order by start_ms, channel, seg_id",
         sid,
     ):
@@ -678,7 +683,8 @@ async def load_transcript(ctx: Ctx, conn: Conn, uid: UUID, sid: UUID) -> Transcr
         t = await ctx.crypto.decrypt(
             conn, uid, "transcript_segments", row_id, r["text_enc"], r["key_version"]
         )
-        segs.append((r["start_ms"], r["channel"], t))
+        speaker = r["channel"] if r["speaker_id"] is None else f"Speaker {r['speaker_id']}"
+        segs.append((r["start_ms"], speaker, t))
     questions: list[dict[str, Any]] = []
     for q in await conn.fetch(
         "select id, type, text_enc, key_version, forced_by_hotkey, detected_at"
@@ -709,7 +715,7 @@ def _clock(ms: int) -> str:
 
 
 def transcript_text(t: Transcript) -> str:
-    return "\n".join(f"[{_clock(ms)}] {ch}: {txt}" for ms, ch, txt in t.segments)
+    return "\n".join(f"[{_clock(ms)}] {speaker}: {txt}" for ms, speaker, txt in t.segments)
 
 
 def questions_text(t: Transcript) -> str:

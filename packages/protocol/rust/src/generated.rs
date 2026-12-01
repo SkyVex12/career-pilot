@@ -1213,6 +1213,25 @@ impl Validate for SessionReady {
     }
 }
 
+/// Consecutive words from one remote voice. An absent speaker_id means the voice is unknown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerRun {
+    /// Number assigned to a detected remote voice in this session, starting at 1. A new recognition
+    /// stream assigns fresh numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<u64>,
+    pub text: String,
+}
+
+impl Validate for SpeakerRun {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(v) = &self.speaker_id {
+            check::min_int("speaker_id", u64::from(*v), 1)?;
+        }
+        Ok(())
+    }
+}
+
 /// Interim STT text, replaced by later partials for the same segment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptPartial {
@@ -1222,6 +1241,14 @@ pub struct TranscriptPartial {
     pub channel: Channel,
     pub seg_id: u64,
     pub text: String,
+    /// Number assigned to a detected remote voice in this session, starting at 1. A new recognition
+    /// stream assigns fresh numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<u64>,
+    /// Ordered runs for a mixed-speaker interim result on the them channel. Their text concatenates
+    /// exactly to the full text. Each revision replaces all previous runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_runs: Option<Vec<SpeakerRun>>,
 }
 
 impl Validate for TranscriptPartial {
@@ -1229,6 +1256,14 @@ impl Validate for TranscriptPartial {
         {
             let v = &self.seq;
             check::min_int("seq", u64::from(*v), 1)?;
+        }
+        if let Some(v) = &self.speaker_id {
+            check::min_int("speaker_id", u64::from(*v), 1)?;
+        }
+        if let Some(v) = &self.speaker_runs {
+            for item in v {
+                item.validate()?;
+            }
         }
         Ok(())
     }
@@ -1244,6 +1279,10 @@ pub struct TranscriptFinal {
     pub channel: Channel,
     pub seg_id: u64,
     pub text: String,
+    /// Number assigned to a detected remote voice in this session, starting at 1. A new recognition
+    /// stream assigns fresh numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<u64>,
     pub start_ms: u64,
     pub end_ms: u64,
     /// Only on the me channel: true when the gateway took the segment for the other side's voice
@@ -1257,6 +1296,9 @@ impl Validate for TranscriptFinal {
         {
             let v = &self.seq;
             check::min_int("seq", u64::from(*v), 1)?;
+        }
+        if let Some(v) = &self.speaker_id {
+            check::min_int("speaker_id", u64::from(*v), 1)?;
         }
         Ok(())
     }

@@ -362,7 +362,7 @@ async def get_transcript(
             raise HTTPException(404, "no such session")
         segments: list[dict[str, Any]] = []
         for s in await conn.fetch(
-            "select channel, seg_id, start_ms, end_ms, text_enc, key_version"
+            "select channel, speaker_id, seg_id, start_ms, end_ms, text_enc, key_version"
             " from app.transcript_segments where session_id = $1"
             " order by start_ms, channel, seg_id",
             session_id,
@@ -371,9 +371,16 @@ async def get_transcript(
             segment_text = await svc.crypto.decrypt(
                 conn, user.user_id, "transcript_segments", row_id, s["text_enc"], s["key_version"]
             )
-            segments.append({"channel": s["channel"], "seg_id": s["seg_id"],
-                             "start_ms": s["start_ms"], "end_ms": s["end_ms"],
-                             "text": segment_text})  # fmt: skip
+            segment = {
+                "channel": s["channel"],
+                "seg_id": s["seg_id"],
+                "start_ms": s["start_ms"],
+                "end_ms": s["end_ms"],
+                "text": segment_text,
+            }
+            if s["speaker_id"] is not None:
+                segment["speaker_id"] = s["speaker_id"]
+            segments.append(segment)
     return {"session_id": str(session_id), "stored": row["store_transcript"], "segments": segments}
 
 

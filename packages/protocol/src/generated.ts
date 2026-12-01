@@ -84,6 +84,10 @@ export type QuestionType =
  */
 export type Channel = "them" | "me";
 /**
+ * Number assigned to a detected remote voice in this session, starting at 1. A new recognition stream assigns fresh numbers.
+ */
+export type SpeakerId = number;
+/**
  * What a task on the screen asks for. code: write a solution; choice: pick the option(s); short: a short or conceptual answer; output: what the code prints; fix: find and fix the bug; sql: write a query; complete: complete or refactor given code; design: system design.
  */
 export type TaskKind =
@@ -387,6 +391,18 @@ export interface TranscriptPartial {
   channel: Channel;
   seg_id: number;
   text: string;
+  speaker_id?: SpeakerId;
+  /**
+   * Ordered runs for a mixed-speaker interim result on the them channel. Their text concatenates exactly to the full text. Each revision replaces all previous runs.
+   */
+  speaker_runs?: SpeakerRun[];
+}
+/**
+ * Consecutive words from one remote voice. An absent speaker_id means the voice is unknown.
+ */
+export interface SpeakerRun {
+  speaker_id?: SpeakerId;
+  text: string;
 }
 /**
  * Final text for a segment, on either channel (the me channel only when session.ready said me_audio).
@@ -397,6 +413,7 @@ export interface TranscriptFinal {
   channel: Channel;
   seg_id: number;
   text: string;
+  speaker_id?: SpeakerId;
   start_ms: number;
   end_ms: number;
   /**

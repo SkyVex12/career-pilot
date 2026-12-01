@@ -166,8 +166,9 @@ PACK_SCHEMA: dict[str, Any] = obj(
 POSTCALL_RULES = f"""Rules:
 - Use only what the transcript and the session log show. Never invent what was said.
 - Write to the user in the second person, plainly and briefly.
-- The "them" side is the other people in the call; "me" is the user. Without "me" segments,
-  judge the user's answers only from the suggestions they were shown, and say so.
+- "me" is the user. "Speaker 1", "Speaker 2" and other numbered speakers are people on the
+  other side of this call. "them" is remote speech without a speaker label. Without "me"
+  segments, judge the user's answers only from the suggestions they were shown, and say so.
 
 {DATA_RULE}"""
 

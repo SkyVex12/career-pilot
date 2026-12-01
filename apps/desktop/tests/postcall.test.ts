@@ -88,9 +88,9 @@ describe("post-call formatting", () => {
     const rows = transcriptRows([
       { channel: "me", seg_id: 0, start_ms: 4_000, end_ms: 6_000, text: "I led it." },
       { channel: "them", seg_id: 0, start_ms: 1_000, end_ms: 3_000, text: "Tell me about the migration?" },
-      { channel: "them", seg_id: 1, start_ms: 3_725_000, end_ms: 3_726_000, text: "Thanks." },
+      { channel: "them", seg_id: 1, start_ms: 3_725_000, end_ms: 3_726_000, text: "Thanks.", speaker_id: 2 },
     ]);
-    expect(rows.map((r) => `${r.at} ${r.who}`)).toEqual(["0:01 Them", "0:04 You", "1:02:05 Them"]);
+    expect(rows.map((r) => `${r.at} ${r.who}`)).toEqual(["0:01 Them", "0:04 You", "1:02:05 Speaker 2"]);
     expect(clock(65_000)).toBe("1:05");
   });
 

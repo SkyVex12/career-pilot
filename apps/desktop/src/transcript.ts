@@ -1,8 +1,9 @@
 // The transcript as the split overlay shows it: the speech-to-text sends a line for every short
-// stretch of speech, often a few words, so each side's consecutive lines are joined into one
-// block until the other side speaks, a long pause, or the block gets long. Also the overlay's
+// stretch of speech, often a few words, so one speaker's consecutive lines are joined into
+// a block until the speaker changes, a long pause, or the block gets long. Also the overlay's
 // view prefs (split or one column, text size), kept per computer in localStorage.
-import type { SessionView } from "./session";
+import type { SessionView, TranscriptLine } from "./session";
+import { speakerNumber } from "../../mobile/shared/speaker.ts";
 
 /// A pause longer than this starts a new block, even from the same speaker.
 export const BLOCK_GAP_MS = 8_000;
@@ -19,6 +20,7 @@ export interface TranscriptBlock {
   /** The first line's key: stable while the block grows. */
   key: string;
   who: "them" | "me";
+  speakerId?: number;
   parts: BlockPart[];
   /** Questions detected right after this block's lines, so the block can point at its card. */
   asked: string[];
@@ -26,6 +28,16 @@ export interface TranscriptBlock {
 
 export function blockText(b: TranscriptBlock): string {
   return b.parts.map((p) => p.text).join(" ");
+}
+
+/** A mixed interim result keeps a single segment key until the gateway finalizes its turns. */
+export function transcriptTurns(line: TranscriptLine): Pick<TranscriptLine, "key" | "text" | "speakerId">[] {
+  if (!line.speakerRuns?.length) return [line];
+  return line.speakerRuns.map((run, index) => ({
+    key: index === 0 ? line.key : `${line.key}:run:${index}`,
+    text: run.text.trim(),
+    speakerId: speakerNumber(run.speaker_id),
+  })).filter(turn => turn.text.length > 0);
 }
 
 /// `showMe: false` leaves the user's own blocks out (the live overlay); they still end the
@@ -43,13 +55,15 @@ export function transcriptBlocks(s: SessionView, { showMe = true }: { showMe?: b
     const t = lines.get(ref.key);
     if (!t || !t.text) continue;
     const who = t.channel === "me" ? "me" : "them";
-    const prev = out[out.length - 1];
     const paused = lastEnd !== undefined && t.startMs !== undefined && t.startMs - lastEnd > BLOCK_GAP_MS;
-    const part = { key: t.key, text: t.text, final: t.final };
-    if (prev && prev.who === who && !paused && blockText(prev).length < BLOCK_MAX_CHARS) {
-      prev.parts.push(part);
-    } else {
-      out.push({ key: t.key, who, parts: [part], asked: [] });
+    for (const turn of transcriptTurns(t)) {
+      const prev = out[out.length - 1];
+      const part = { key: turn.key, text: turn.text, final: t.final };
+      if (prev && prev.who === who && prev.speakerId === turn.speakerId && !paused && blockText(prev).length < BLOCK_MAX_CHARS) {
+        prev.parts.push(part);
+      } else {
+        out.push({ key: turn.key, who, speakerId: turn.speakerId, parts: [part], asked: [] });
+      }
     }
     if (t.endMs !== undefined) lastEnd = t.endMs;
   }

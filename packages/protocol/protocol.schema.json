@@ -485,6 +485,20 @@
       },
       "required": ["type", "seq", "session_id", "server_time", "limits"]
     },
+    "SpeakerId": {
+      "description": "Number assigned to a detected remote voice in this session, starting at 1. A new recognition stream assigns fresh numbers.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "SpeakerRun": {
+      "description": "Consecutive words from one remote voice. An absent speaker_id means the voice is unknown.",
+      "type": "object",
+      "properties": {
+        "speaker_id": { "$ref": "#/$defs/SpeakerId" },
+        "text": { "type": "string" }
+      },
+      "required": ["text"]
+    },
     "TranscriptPartial": {
       "description": "Interim STT text, replaced by later partials for the same segment.",
       "type": "object",
@@ -493,7 +507,13 @@
         "seq": { "$ref": "#/$defs/Seq" },
         "channel": { "$ref": "#/$defs/Channel" },
         "seg_id": { "type": "integer", "minimum": 0 },
-        "text": { "type": "string" }
+        "text": { "type": "string" },
+        "speaker_id": { "$ref": "#/$defs/SpeakerId" },
+        "speaker_runs": {
+          "description": "Ordered runs for a mixed-speaker interim result on the them channel. Their text concatenates exactly to the full text. Each revision replaces all previous runs.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/SpeakerRun" }
+        }
       },
       "required": ["type", "seq", "channel", "seg_id", "text"]
     },
@@ -506,6 +526,7 @@
         "channel": { "$ref": "#/$defs/Channel" },
         "seg_id": { "type": "integer", "minimum": 0 },
         "text": { "type": "string" },
+        "speaker_id": { "$ref": "#/$defs/SpeakerId" },
         "start_ms": { "type": "integer", "minimum": 0 },
         "end_ms": { "type": "integer", "minimum": 0 },
         "echo": {

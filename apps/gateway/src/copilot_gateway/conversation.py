@@ -181,6 +181,7 @@ class Line:
     start_ms: int
     end_ms: int
     text: str  # "" on the me channel without live STT: only the timing is known
+    speaker_id: int | None = None  # session-local number on the remote channel
 
 
 @dataclass
@@ -322,7 +323,8 @@ class Conversation:
     def render(self, line: Line) -> str:
         at = stamp(line.start_ms)
         if line.channel == "them":
-            return f"{at} Them: {line.text}"
+            who = "Them" if line.speaker_id is None else f"Them (Speaker {line.speaker_id})"
+            return f"{at} {who}: {line.text}"
         if line.text:
             return f"{at} {self.user_name}: {line.text}"
         secs = max(1, (line.end_ms - line.start_ms) // 1000)
@@ -460,14 +462,33 @@ class Conversation:
     # Session state, for a resume on another gateway task.
 
     def to_state(self) -> dict[str, Any]:
+        # During a rolling update an older gateway may resume this call. It
+        # unpacks each line into its four original fields and ignores new top-level keys.
         return {
-            "lines": [asdict(ln) for ln in self.lines],
+            "lines": [
+                {
+                    "channel": ln.channel,
+                    "start_ms": ln.start_ms,
+                    "end_ms": ln.end_ms,
+                    "text": ln.text,
+                }
+                for ln in self.lines
+            ],
+            "line_speakers": {
+                str(i): ln.speaker_id
+                for i, ln in enumerate(self.lines)
+                if ln.speaker_id is not None
+            },
             "summary": self.summary,
             "asked": [asdict(a) for a in self.asked[-20:]],
         }
 
     def restore(self, state: Mapping[str, Any]) -> None:
         with contextlib.suppress(TypeError, ValueError, KeyError):
-            self.lines = [Line(**ln) for ln in state.get("lines", [])]
+            speakers = state.get("line_speakers", {})
+            self.lines = [
+                Line(**ln, speaker_id=speakers.get(str(i)))
+                for i, ln in enumerate(state.get("lines", []))
+            ]
             self.summary = str(state.get("summary", ""))
             self.asked = [Asked(**a) for a in state.get("asked", [])]

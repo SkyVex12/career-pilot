@@ -44,6 +44,27 @@ const twoQuestions = () => {
 };
 
 describe("the overlay's answers", () => {
+  it.each(["split", "stacked"])("revises mixed-speaker captions in the %s layout", async layout => {
+    localStorage.setItem("overlay.layout", layout);
+    const shared = { type: "transcript.partial", channel: "them", seg_id: 0 };
+    const final = { ...shared, type: "transcript.final", start_ms: 0, end_ms: 500 };
+    start([live(), srv({ ...shared, text: "Hello!你好", speaker_runs: [
+      { speaker_id: 1, text: "Hello!" }, { speaker_id: 2, text: "你好" },
+    ] })]);
+    const rows = () => within(screen.getByRole("region", { name: layout === "split" ? "Transcript" : "Conversation" }))
+      .getAllByRole("listitem").map(row => [row.querySelector(".who")?.textContent, row.querySelector("p")?.textContent]);
+    await screen.findByText("你好");
+    expect(rows()).toEqual([["Speaker 1", "Hello!"], ["Speaker 2", "你好"]]);
+    await act(() => emit("copilot://event", srv({ ...shared, text: "Hello!你好", speaker_runs: [
+      { speaker_id: 2, text: "Hello!" }, { speaker_id: 1, text: "你好" },
+    ] })));
+    expect(rows()).toEqual([["Speaker 2", "Hello!"], ["Speaker 1", "你好"]]);
+    await act(() => emit("copilot://event", srv({ ...final, text: "Hello!", speaker_id: 1 })));
+    await act(() => emit("copilot://event", srv({ ...final, seg_id: 1, start_ms: 500, end_ms: 900, text: "你好。", speaker_id: 2 })));
+    await act(() => emit("copilot://event", srv({ ...shared, text: "Stale." })));
+    expect(rows()).toEqual([["Speaker 1", "Hello!"], ["Speaker 2", "你好。"]]);
+  });
+
   it("keeps the live transcript and answers visible together, without a separate screen-tools tab", async () => {
     start([...twoQuestions(), srv({ type: "transcript.partial", channel: "them", seg_id: 0, text: "What would you monitor?" })]);
     const answers = await screen.findByRole("region", { name: "Suggestions" });

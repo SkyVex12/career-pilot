@@ -36,6 +36,7 @@ import type { ImportedQuestion } from "./Practice";
 import { CalendarConnections } from "./CalendarConnections";
 import { clearCalendarPreparation, type CalendarChange } from "./calendarData";
 import { FloatingNotice } from "./FloatingNotice";
+import { remoteSpeakerLabel } from "../shared/speaker";
 const when = (date: string) =>
   new Date(date).toLocaleString(undefined, {
     month: "short",
@@ -403,7 +404,7 @@ export function History({
                 <Card key={`${s.channel}:${s.seg_id}`}>
                   <Row>
                     <Badge
-                      label={s.channel === "them" ? "Other speaker" : "You"}
+                      label={s.channel === "them" ? remoteSpeakerLabel(s.speaker_id, "Other speaker") : "You"}
                     />
                     <Txt muted>
                       {Math.floor(s.start_ms / 60000)}:

@@ -4,15 +4,20 @@ deep pass and its cancellation, and resume. No network, no stack."""
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import Any
+
+import pytest
 
 from copilot_core import keys
 from copilot_core.llm import LLMRequest
+from copilot_gateway.stt import SpeakerRun, STTResult
 from copilot_gateway.testing import (
     GatewayServer,
     ProtocolClient,
     Reply,
     ScriptedProvider,
+    TextSTT,
     default_reply,
 )
 
@@ -28,6 +33,94 @@ def requests_for(provider: ScriptedProvider, job: str) -> list[LLMRequest]:
 
 def finals(c: ProtocolClient, channel: str) -> list[dict[str, Any]]:
     return [m for m in c.of_type("transcript.final") if m["channel"] == channel]
+
+
+@pytest.mark.parametrize("retain", [True, False])
+async def test_remote_speaker_changes_flow_from_recognition_to_the_live_call(env, retain):
+    env.stt.quiet = True
+    async with GatewayServer(env.services()) as gw:
+        c = ProtocolClient(gw.url)
+        await c.start(consent={"store_transcript": retain})
+        session = next(iter(gw.manager.sessions.values()))
+        stt = session.stt
+        assert stt is not None
+        assert await stt.await_ready(3)
+        assert isinstance(stt.stream, TextSTT)
+        await stt.send(bytes(16_000), 1000)  # 500 ms of remote audio at 1 s into the call
+        result = STTResult(
+            "Ready? Yes. Here. Good.",
+            False,
+            0,
+            500,
+            speaker_runs=(
+                SpeakerRun(7, "Ready?", 0, 100),
+                SpeakerRun(3, " Yes.", 150, 250),
+                SpeakerRun(9, " Here.", 275, 350),
+                SpeakerRun(7, " Good.", 400, 500),
+            ),
+        )
+        stt.stream.queue.put_nowait(result)
+        partial = await c.wait_type("transcript.partial", text=result.text)
+        assert partial["seg_id"] == 0
+        assert "speaker_id" not in partial
+        assert partial["speaker_runs"] == [
+            {"text": "Ready?", "speaker_id": 1},
+            {"text": " Yes.", "speaker_id": 2},
+            {"text": " Here.", "speaker_id": 3},
+            {"text": " Good.", "speaker_id": 1},
+        ]
+        stt.stream.queue.put_nowait(replace(result, is_final=True))
+        await c.wait_type("transcript.final", seg_id=3)
+        rows = finals(c, "them")
+        assert [
+            (r["seg_id"], r["speaker_id"], r["text"], r["start_ms"], r["end_ms"]) for r in rows
+        ] == [
+            (0, 1, "Ready?", 1000, 1100),
+            (1, 2, "Yes.", 1150, 1250),
+            (2, 3, "Here.", 1275, 1350),
+            (3, 1, "Good.", 1400, 1500),
+        ]
+        assert session.turns.finals == [result.text]
+        assert "Them (Speaker 3): Here." in session.conv.recent()
+        shared = [m for m in session.seatdesk.fold.messages() if m["type"] == "transcript.final"]
+        assert shared == rows
+        await c.send({"type": "session.end"})
+        await c.closed()
+    stored = [e for e in await session_log(env, c.session_id) if e["kind"] == "segment"]
+    assert [e["speaker_id"] for e in stored] == ([1, 2, 3, 1] if retain else [])
+
+
+async def test_recognition_ids_start_a_new_group_after_gateway_resume(env):
+    result = STTResult("Yes.", False, 0, 100, speaker_runs=(SpeakerRun(0, "Yes.", 0, 100),))
+    async with GatewayServer(env.services()) as first:
+        c = ProtocolClient(first.url)
+        await c.start()
+        session = next(iter(first.manager.sessions.values()))
+        stt = session.stt
+        assert stt is not None
+        assert await stt.await_ready(3)
+        assert isinstance(stt.stream, TextSTT)
+        stt.stream.queue.put_nowait(result)
+        await c.wait_type("transcript.partial", speaker_id=1)
+        # An interim can be withdrawn. Its number still belongs to the first socket.
+        stt.stream.queue.put_nowait(STTResult("", True, 0, 100))
+        await c.wait_type("transcript.partial", text="", seg_id=0)
+        assert await session.writer.drain(3)
+        await c.drop()
+        await first.manager.shutdown()
+    async with GatewayServer(env.services()) as second:
+        c.url = second.url
+        await c.resume()
+        # Let the first host frame confirm the new session has attached.
+        await c.say_me("Hello", capture_ms=500)
+        await c.wait_type("transcript.final", channel="me", text="Hello")
+        stt = next(iter(second.manager.sessions.values())).stt
+        assert stt is not None
+        assert await stt.await_ready(3)
+        assert isinstance(stt.stream, TextSTT)
+        stt.stream.queue.put_nowait(replace(result, is_final=True))
+        row = await c.wait_type("transcript.final", channel="them")
+        assert (row["seg_id"], row["speaker_id"]) == (0, 2)
 
 
 async def test_ready_tells_the_client_to_send_mic_audio(env) -> None:

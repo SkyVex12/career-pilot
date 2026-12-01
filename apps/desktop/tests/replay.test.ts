@@ -26,6 +26,12 @@ const replay: Replay = {
 };
 
 describe("fromReplay", () => {
+  it("keeps saved speaker identities alongside the original segment keys", () => {
+    const segments = replay.segments.map((seg, index) => ({ ...seg, speaker_id: index === 0 ? 2 : 1 }));
+    const lines = conversation(fromReplay({ ...replay, segments })).filter(item => item.kind !== "question");
+    expect(lines.map(line => [line.key, line.speakerId])).toEqual([["them:0", 2], ["me:0", undefined], ["them:1", 1]]);
+  });
+
   it("orders lines and questions by when they appeared", () => {
     const items = conversation(fromReplay(replay));
     expect(items.map((i) => i.key)).toEqual(["them:0", "q1", "me:0", "them:1", "q2"]);
