@@ -2,12 +2,16 @@
 
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import SettingsConfigDict
 
 from copilot_core.config import DataSettings
 
 
 class WorkerSettings(DataSettings):
+    # Model-level failures receive the raw inputs, before SecretStr redaction.
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
     # app_worker for user jobs (under row-level security); app_system (BYPASSRLS) only for
     # the system jobs: usage.report, user.delete and the session sweeper.
     database_url: str = Field(
@@ -18,6 +22,29 @@ class WorkerSettings(DataSettings):
         default="postgresql://app_system:app_system-local@localhost:5432/copilot",
         validation_alias="COPILOT_SYSTEM_DATABASE_URL",
     )
+    hubruby_registry_url: str = Field(default="", validation_alias="HUBRUBY_ACCOUNT_REGISTRY_URL")
+    hubruby_registry_token: SecretStr | None = Field(
+        default=None, validation_alias="HUBRUBY_ACCOUNT_REGISTRY_TOKEN"
+    )
+
+    @model_validator(mode="after")
+    def registry_destination(self) -> "WorkerSettings":
+        from copilot_worker.hubruby_registry import endpoint
+
+        token = (
+            self.hubruby_registry_token.get_secret_value() if self.hubruby_registry_token else ""
+        )
+        if bool(self.hubruby_registry_url) != bool(token):
+            raise ValueError(
+                "Set both HubRuby registry origin and service token to enable delivery"
+            )
+        if self.hubruby_registry_url:
+            endpoint(self.hubruby_registry_url)
+            if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
+                raise ValueError(
+                    "Configure a dedicated high-entropy HubRuby registry service token"
+                )
+        return self
 
     # Consumer.
     concurrency: int = Field(default=10, ge=1)

@@ -76,6 +76,7 @@ SECRETS = (
     "email-smtp-password",
     "livekit-api-secret",
     "usage-admin-token",
+    "hubruby-account-registry-token",
 )
 GENERATED_DB = ("db-postgres", "db-app-api", "db-app-gateway", "db-app-worker", "db-app-system")
 IMAGES = ("gateway", "api", "worker", "proxy")
