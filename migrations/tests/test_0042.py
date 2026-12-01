@@ -10,6 +10,7 @@ import pytest
 
 from copilot_core.devroles import role_url
 from copilot_core.teststack import temp_database
+from copilot_worker import hubruby_bootstrap as bootstrap
 from copilot_worker import hubruby_registry as registry
 
 pytestmark = pytest.mark.stack
@@ -258,3 +259,27 @@ async def test_only_exact_current_revision_acknowledges_and_ahead_on_current_lea
         "select conflict and available_at is null from app.hubruby_account_delivery"
     )
     assert "revision conflict" in caplog.text
+
+
+async def test_attested_baseline_requires_capture_and_projects_all_accounts(database):
+    owner, dsn = database
+    system_dsn = role_url(dsn, "app_system")
+    with pytest.raises(bootstrap.BootstrapError, match="primary account database"):
+        await bootstrap.source_manifest(role_url(dsn, "app_api"), confirm_empty=True)
+    with pytest.raises(bootstrap.BootstrapError, match="count"):
+        await bootstrap.source_manifest(system_dsn, confirm_empty=False)
+    empty = await bootstrap.source_manifest(system_dsn, confirm_empty=True)
+    assert empty["account_count"] == empty["row_count"] == 0
+    async with owner.transaction():
+        await record(owner, uuid4())
+    manifest = await bootstrap.source_manifest(system_dsn, confirm_empty=False)
+    assert manifest["account_count"] == 1
+    assert manifest["row_count"] == 2
+    assert manifest["digest"] == bootstrap.manifest_digest(manifest["rows"])
+    claims = {row["via"]: row for row in manifest["rows"]}
+    assert claims["integration"]["hub_link_id"] == "cpl_123456789abcdef0"
+    assert claims["sign_in"]["principal_kind"] == "user"
+    assert all(row["email"] is None for row in manifest["rows"])
+    await owner.execute("alter table app.accounts disable trigger xruby_account_registry_change")
+    with pytest.raises(bootstrap.BootstrapError, match="capture triggers"):
+        await bootstrap.source_manifest(system_dsn, confirm_empty=False)
