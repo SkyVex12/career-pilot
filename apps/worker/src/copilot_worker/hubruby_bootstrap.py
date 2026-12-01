@@ -5,10 +5,14 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Iterable, Mapping
 from time import monotonic
+from typing import Any, TypedDict, TypeGuard, cast
 
 import asyncpg
 import httpx2
+
+from copilot_worker.config import WorkerSettings
 
 log = logging.getLogger(__name__)
 HUB = "https://career-os-backend-27mjonenmq-ue.a.run.app"
@@ -35,13 +39,29 @@ class BootstrapError(RuntimeError):
     """Operator-safe error text, without request contents."""
 
 
+class Manifest(TypedDict):
+    observed_at: str
+    account_count: int
+    row_count: int
+    digest: str
+    confirm_empty: bool
+    rows: list[dict[str, Any]]
+
+
+class Receipt(TypedDict):
+    state: str
+    accounts: int
+    generation: int
+    sha256: str
+
+
 class WorkloadIdentity:
-    def __init__(self):
+    def __init__(self) -> None:
         self._token = ""
         self._expires = 0.0
         self._lock = asyncio.Lock()
 
-    async def attach(self, request):
+    async def attach(self, request: httpx2.Request) -> None:
         if not str(request.url).startswith(AUDIENCE + "/"):
             raise BootstrapError("Invalid HubRuby registry destination.")
         async with self._lock:
@@ -68,7 +88,7 @@ class WorkloadIdentity:
             request.headers["X-CoRuby-Workload-Identity"] = self._token
 
 
-def is_production_pair(settings):
+def is_production_pair(settings: WorkerSettings) -> bool:
     return (
         settings.env in ("staging", "prod")
         and settings.key_provider == "gcp_kms"
@@ -76,8 +96,9 @@ def is_production_pair(settings):
     )
 
 
-def manifest_digest(rows):
-    accounts, claims = {}, set()
+def manifest_digest(rows: Iterable[Mapping[str, Any]]) -> str:
+    accounts: dict[str, tuple[str | None, str | None, str]] = {}
+    claims: set[tuple[str, ...]] = set()
     for row in rows:
         key = row["account_id"]
         accounts[key] = (row["display_name"], row["email"], row["status"])
@@ -90,7 +111,7 @@ def manifest_digest(rows):
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
-async def source_manifest(dsn, *, confirm_empty):
+async def source_manifest(dsn: str, *, confirm_empty: bool) -> Manifest:
     from copilot_worker.hubruby_registry import PROJECTION, reporting_row
 
     conn = await asyncpg.connect(dsn, timeout=8)
@@ -123,20 +144,26 @@ async def source_manifest(dsn, *, confirm_empty):
     }
 
 
-def completed(receipt):
+def completed(value: object) -> TypeGuard[Receipt]:
+    if not isinstance(value, dict):
+        return False
+    receipt = cast(dict[str, object], value)
+    accounts = receipt.get("accounts")
+    digest = receipt.get("sha256")
     return (
-        isinstance(receipt, dict)
-        and receipt.get("state") == "completed"
+        receipt.get("state") == "completed"
         and type(receipt.get("generation")) is int
         and receipt.get("generation") == 1
-        and type(receipt.get("accounts")) is int
-        and receipt["accounts"] >= 0
-        and isinstance(receipt.get("sha256"), str)
-        and re.fullmatch("[a-f0-9]{64}", receipt["sha256"]) is not None
+        and type(accounts) is int
+        and accounts >= 0
+        and isinstance(digest, str)
+        and re.fullmatch("[a-f0-9]{64}", digest) is not None
     )
 
 
-async def bootstrap_once(dsn, client, *, confirm_empty=False):
+async def bootstrap_once(
+    dsn: str, client: httpx2.AsyncClient, *, confirm_empty: bool = False
+) -> Receipt:
     url = AUDIENCE + "/bootstrap"
     status = await client.get(url)
     if status.status_code != 200:
@@ -165,7 +192,9 @@ async def bootstrap_once(dsn, client, *, confirm_empty=False):
     return receipt
 
 
-async def ensure_baseline(dsn, client, *, confirm_empty=False):
+async def ensure_baseline(
+    dsn: str, client: httpx2.AsyncClient, *, confirm_empty: bool = False
+) -> None:
     delay = 5
     while True:
         try:
@@ -180,10 +209,8 @@ async def ensure_baseline(dsn, client, *, confirm_empty=False):
         delay = min(delay * 2, 300)
 
 
-async def release_status():
+async def release_status() -> int:
     """Read the receipt through the worker's normal workload identity after a deployment."""
-    from copilot_worker.config import WorkerSettings
-
     settings = WorkerSettings()
     if settings.hubruby_registry_paused:
         print("CoRuby directory delivery is explicitly paused.")

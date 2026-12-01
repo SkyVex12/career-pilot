@@ -73,7 +73,7 @@ class Delivery:
     rows: list[dict[str, Any]]
 
 
-def reporting_row(record, payer):
+def reporting_row(record: asyncpg.Record, payer: UUID) -> dict[str, Any]:
     item = {
         key: record[key]
         for key in ("display_name", "email", "status", "principal_kind", "career_os_id", "via")
@@ -185,7 +185,7 @@ async def listen(conn: asyncpg.Connection, client: httpx2.AsyncClient, url: str)
 
 
 async def run(
-    dsn: str, url: str, token: str | None, *, workload=False, confirm_empty=False
+    dsn: str, url: str, token: str | None, *, workload: bool = False, confirm_empty: bool = False
 ) -> None:
     async with (
         httpx2.AsyncClient(

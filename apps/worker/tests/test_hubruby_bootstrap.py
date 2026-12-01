@@ -1,23 +1,25 @@
 import json
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
 
 from copilot_worker import hubruby_bootstrap as bootstrap
+from copilot_worker.config import WorkerSettings
 
 
 def test_automatic_mode_only_for_the_deployed_google_pair():
-    good = {"env": "staging", "key_provider": "gcp_kms", "career_os_url": bootstrap.HUB}
-    assert bootstrap.is_production_pair(SimpleNamespace(**good))
+    good = WorkerSettings.model_construct(
+        env="staging", key_provider="gcp_kms", career_os_url=bootstrap.HUB
+    )
+    assert bootstrap.is_production_pair(good)
     for changed in (
         {"env": "dev"},
         {"key_provider": "dev"},
         {"career_os_url": "https://other.example"},
     ):
-        assert not bootstrap.is_production_pair(SimpleNamespace(**(good | changed)))
+        assert not bootstrap.is_production_pair(good.model_copy(update=changed))
 
 
 async def test_bootstrap_confirms_exact_receipt_and_never_scans_again(monkeypatch):
@@ -41,7 +43,7 @@ async def test_bootstrap_confirms_exact_receipt_and_never_scans_again(monkeypatc
     }
     source = AsyncMock(return_value=snapshot)
     monkeypatch.setattr(bootstrap, "source_manifest", source)
-    saved = {"state": "pending"}
+    saved: dict[str, object] = {"state": "pending"}
 
     def hub(request):
         assert str(request.url) == bootstrap.AUDIENCE + "/bootstrap"
