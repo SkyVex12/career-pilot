@@ -3,18 +3,21 @@ a sign-in lands in (the five cases), the two conflicts, codes and assertions tha
 refused, the tokens and their rotation, the unlink guard, and row-level security on what the
 sign-in reads before it knows the user. Career-OS is the fake (copilot_api.testing)."""
 
+import hashlib
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import pytest_asyncio
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from copilot_api import main
-from copilot_api.careeros_signin import CareerOsSignIn, mask_email
+from copilot_api.careeros_signin import CareerOsSignIn, SignInError, mask_email
 from copilot_api.emailauth import Limit
 from copilot_api.testing import Api, FakeCareerOs, api_settings
 from copilot_api.tokens import TokenService
@@ -137,6 +140,180 @@ def code_of(r: Any) -> tuple[int, str]:
 
 
 # --- Which account ------------------------------------------------------------------------------
+
+
+async def test_browser_consent_uses_verified_existing_account_without_email_or_app_tokens(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    public = "https://api.test"
+    oauth = public + "/v1/xruby/oauth"
+    browser = oauth + "/hubruby"
+    callback = browser + "/callback"
+    redirect = "https://hubruby.test/xruby/coruby/callback"
+    origin = {"Origin": public}
+    fake.consent_redirect = callback
+    monkeypatch.setattr(api.svc, "email", None)
+    monkeypatch.setattr(api.svc.settings, "xruby_oauth_issuer", public)
+    monkeypatch.setattr(api.svc.settings, "xruby_oauth_clients", {"hubruby": [redirect]})
+    uid, native_headers = await google_account(api, fake.emails["u1"])
+    await link_by_code(api, fake, native_headers, "u1")
+    employer = await api.client.post(
+        "/v1/employers", headers=native_headers, json={"name": "Synthetic employer"}
+    )
+    assert employer.status_code == 201
+    verifier = "A" * 43
+    authorize = await api.client.get(
+        oauth + "/authorize",
+        params={
+            "client_id": "hubruby",
+            "redirect_uri": redirect,
+            "response_type": "code",
+            "scope": "xruby:work-evidence:export",
+            "resource": public + "/v1/xruby",
+            "state": "outer-hubruby-state",
+            "code_challenge": fake._b64(hashlib.sha256(verifier.encode()).digest()),
+            "code_challenge_method": "S256",
+        },
+    )
+    assert authorize.status_code == 200
+    assert "Continue with HubRuby" in authorize.text
+    assert 'id="send"' not in authorize.text
+    cookie = authorize.headers["set-cookie"]
+    assert all(
+        flag in cookie for flag in ("__Host-", "HttpOnly", "Secure", "SameSite=lax", "Path=/")
+    )
+    match = re.search(r"handle:'([A-Za-z0-9_-]{43})'", authorize.text)
+    assert match
+    handle = match.group(1)
+    assert (await api.client.post(browser + "/start", json={"handle": handle})).status_code == 403
+    start = await api.client.post(browser + "/start", json={"handle": handle}, headers=origin)
+    assert start.status_code == 200, start.text
+    target = urlsplit(start.json()["authorize_url"])
+    params = parse_qs(target.query)
+    assert target.hostname == "career-os.test"
+    assert target.path == "/career-pilot/authorize"
+    assert params["redirect_uri"] == [callback]
+    assert params["client_id"] == ["career-pilot"]
+    assert params["state"] != ["outer-hubruby-state"]
+    assert params["code_challenge_method"] == ["S256"]
+    query = {"code": "synthetic-code", "state": params["state"][0]}
+    fake.sign_in_codes["synthetic-code"] = ("u1", params["code_challenge"][0], callback)
+    assert (
+        await api.client.get(
+            callback, params=query, headers={"Cookie": "__Host-coruby-xruby-browser=" + "B" * 43}
+        )
+    ).status_code == 403
+    before = await accounts(api)
+    finish = await api.client.get(callback, params=query)
+    assert finish.status_code == 303, finish.text
+    assert finish.headers["location"] == browser + "/review?handle=" + handle
+    assert "synthetic-code" not in finish.headers["location"]
+    assert (await api.client.get(callback, params=query)).status_code == 400
+    page = await api.client.get(finish.headers["location"])
+    assert page.status_code == 200
+    assert "Signed in as" in page.text
+    assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+    choices = await api.client.get(browser + "/choices", params={"handle": handle})
+    assert choices.status_code == 200
+    assert any(r["id"] == str(uid) for r in choices.json()["items"])
+    employer_id = employer.json()["id"]
+    company = await api.client.get(
+        browser + "/choices", params={"handle": handle, "profile_id": str(uid)}
+    )
+    assert company.status_code == 200
+    assert company.json()["items"][0]["id"] == employer_id
+    assert (await api.client.get(public + "/v1/me")).status_code == 401
+    assert (await api.client.get(oauth + "/connections")).status_code == 401
+    assert (
+        await api.client.get(public + "/v1/xruby/work-evidence", params={"kind": "work_item"})
+    ).status_code == 401
+    decision = {
+        "handle": handle,
+        "approve": True,
+        "profile_id": str(uid),
+        "employer_id": employer_id,
+    }
+    assert (
+        await api.client.post(
+            browser + "/consent", json=decision, headers={"Origin": "https://other.test"}
+        )
+    ).status_code == 403
+    assert (
+        await api.client.post(
+            browser + "/consent", json={**decision, "profile_id": str(uuid.uuid4())}, headers=origin
+        )
+    ).status_code == 403
+    approved = await api.client.post(browser + "/consent", json=decision, headers=origin)
+    assert approved.status_code == 200, approved.text
+    result = parse_qs(urlsplit(approved.json()["redirect_uri"]).query)
+    assert result["state"] == ["outer-hubruby-state"]
+    assert result["iss"] == [oauth]
+    assert (
+        await api.client.post(browser + "/consent", json=decision, headers=origin)
+    ).status_code == 400
+    issued = await api.client.post(
+        oauth + "/token",
+        data={
+            "client_id": "hubruby",
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect,
+            "code": result["code"][0],
+            "code_verifier": verifier,
+            "resource": public + "/v1/xruby",
+        },
+    )
+    assert issued.status_code == 200, issued.text
+    assert issued.json()["connection"]["account_id"] == str(uid)
+    assert issued.json()["scope"] == "xruby:work-evidence:export"
+    delegated = {"Authorization": "Bearer " + issued.json()["access_token"]}
+    assert (
+        await api.client.get(public + "/v1/xruby/connection", headers=delegated)
+    ).status_code == 200
+    assert await accounts(api) == before
+    assert await identity_of(api, "user:u1") is None
+    assert len(fake.codes) == 0
+    await api.admin.execute("update app.integrations set status='revoked' where user_id=$1", uid)
+    assert (
+        await api.client.get(public + "/v1/xruby/connection", headers=delegated)
+    ).status_code == 403
+
+
+async def test_browser_consent_fails_closed_for_absent_conflicting_or_ambiguous_links(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    service = api.svc.cos_sign_in
+    assert service is not None
+    uid, native = await google_account(api, fake.emails["u1"])
+    before = await accounts(api)
+    with pytest.raises(SignInError, match="one active"):
+        await service.consent_account("user:u1")
+    await link_by_code(api, fake, native, "u1")
+    assert (await service.consent_account("user:u1")).user_id == uid
+    with pytest.raises(SignInError):
+        await service.consent_account("admin:u1")
+    _, another = await google_account(api)
+    await link_by_code(api, fake, another, "u1")
+    with pytest.raises(SignInError):
+        await service.consent_account("user:u1")
+    assert await accounts(api) == before + 1
+    assert await identity_of(api, "user:u1") is None
+
+
+async def test_shared_hubruby_registration_and_returning_signin(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api.svc.settings, "require_career_os", True)
+    monkeypatch.setattr(api.svc.settings, "career_os_sign_in", True)
+    config = (await api.client.get("/v1/auth/config")).json()
+    assert config["account_authority"] == "hubruby"
+    assert config["career_os"]["authorize_url"] == "https://career-os.test/career-pilot/authorize"
+    before = await accounts(api)
+    first = await signed_in(api, fake, "u1")
+    returning = await signed_in(api, fake, "u1")
+    assert (first["account"], returning["account"]) == ("new", "existing")
+    assert (await me(api, bearer(first)))["id"] == (await me(api, bearer(returning)))["id"]
+    assert await accounts(api) == before + 1
 
 
 async def test_case_5_a_new_person_lands_signed_in_and_connected(

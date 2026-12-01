@@ -41,6 +41,7 @@ from copilot_api.routes import (
     seats,
     sessions,
     sync,
+    xruby_browser,
     xruby_oauth,
     xruby_reads,
     xruby_work_evidence,
@@ -220,6 +221,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     app.add_exception_handler(personal_ai_oauth.OAuthError, personal_ai_oauth.oauth_exception)
     app.include_router(personal_ai_oauth.router)
     app.include_router(xruby_oauth.router)
+    app.include_router(xruby_browser.router)
     app.include_router(xruby_reads.router)
     app.include_router(xruby_work_evidence.router)
     from copilot_api.routes import xruby_preparation

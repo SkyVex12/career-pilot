@@ -79,6 +79,18 @@ def test_unknown_fields_are_refused() -> None:
         pass
 
 
+def test_browser_consent_query_is_never_in_access_logs() -> None:
+    path = "/v1/xruby/oauth/hubruby/callback"
+    args = ("peer", "GET", path + "?code=example&state=private", "1.1", 303)
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d', args, None
+    )
+    assert logs.ContextFilter().filter(record)
+    assert path in record.getMessage()
+    assert "example" not in record.getMessage()
+    assert "private" not in record.getMessage()
+
+
 def test_configure_json_inside_aws_and_a_file_per_run(tmp_path: Path) -> None:
     root = logging.getLogger()
     saved = (list(root.handlers), root.level)

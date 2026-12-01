@@ -150,6 +150,16 @@ async def userinfo_email(settings: ApiSettings, token: str) -> str | None:
     return str(email) if email else None
 
 
+def hubruby_signup_required() -> HTTPException:
+    return HTTPException(
+        403,
+        {
+            "code": "hubruby_signup_required",
+            "message": "Create your account or sign in with HubRuby to start using CoRuby.",
+        },
+    )
+
+
 async def current_account(
     svc: Annotated[Services, Depends(services)],
     authorization: Annotated[str | None, Header()] = None,
@@ -192,6 +202,8 @@ async def current_account(
                 401, "this account no longer exists; sign in again",
                 headers={"WWW-Authenticate": "Bearer"},
             )  # fmt: skip
+        if svc.settings.hubruby_accounts:
+            raise hubruby_signup_required()
         email = principal.email or await userinfo_email(svc.settings, token)
         if not email:
             raise HTTPException(403, "the token carries no email for the new account")

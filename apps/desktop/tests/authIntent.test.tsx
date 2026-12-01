@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { SettingsScreen } from "../src/SettingsScreen";
+import { SignIn } from "../src/SignIn";
 import { ToastProvider } from "../src/ui";
 import { SETTINGS, settingsView } from "./fixtures";
 import { ipc, pending } from "./ipc";
@@ -18,6 +19,32 @@ const screenProps = {
 };
 
 describe("HubRuby sign-in intent", () => {
+  it("opens shared HubRuby accounts and keeps existing account recovery separate", async () => {
+    const signedIn = vi.fn();
+    ipc.handle("career_os_sign_in", () => ({ status: "signed_in", name: "Signed-in user", account: "existing" }));
+    render(<ToastProvider><SignIn browserName="Google" emailOffered careerOsOffered hubrubyAccounts onSignedIn={signedIn} /></ToastProvider>);
+    expect(screen.queryByRole("button", { name: "Continue with Google" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Continue with email" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Recover an existing CoRuby account" }));
+    expect(screen.getByRole("button", { name: "Continue with Google" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Continue with email" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Back to HubRuby sign-in" }));
+    await userEvent.click(screen.getByRole("button", { name: "Continue with HubRuby" }));
+    expect(signedIn).toHaveBeenCalledWith("Signed-in user");
+    expect(ipc.calls.filter(c => c.cmd === "career_os_sign_in")).toEqual([{ cmd: "career_os_sign_in", args: { linkAccount: false } }]);
+  });
+
+  it("discovers the workspace on first use before opening HubRuby", async () => {
+    const signedIn = vi.fn();
+    ipc.handle("discover_sign_in", () => ({ hubruby_accounts: true, email_sign_in: false, career_os_sign_in: true }));
+    ipc.handle("career_os_sign_in", () => ({ status: "signed_in", name: "New user", account: "new" }));
+    render(<ToastProvider><SignIn browserName="Google" emailOffered={null} hubrubyAccounts={null} onSignedIn={signedIn} /></ToastProvider>);
+    expect(screen.queryByRole("button", { name: /Google/ })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Continue to sign in" }));
+    expect(signedIn).toHaveBeenCalledWith("New user");
+    expect(ipc.calls.map(c => c.cmd)).toEqual(["discover_sign_in", "career_os_sign_in"]);
+  });
+
   it("signs out of Google and starts a separate HubRuby sign-in for another email", async () => {
     let current = settingsView({ settings, signed_in_as: googleEmail, signed_in_with: "browser" });
     ipc.api("GET", /.*/, () => pending());

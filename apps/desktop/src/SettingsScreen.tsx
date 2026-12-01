@@ -247,12 +247,15 @@ function Account({ view, onSaved, profileScope }: { view: SettingsView; onSaved:
                   settings.email_sign_in,
                   settings.career_os_sign_in,
                   "The sign-in is kept in the Windows Credential Manager and renews itself, also during a call.",
+                  settings.hubruby_accounts ?? null,
                 )}
               </p>
               <SignIn
+                key={settings.cloud_api_url}
                 browserName={settings.oauth?.provider === "cognito" ? null : "Google"}
                 emailOffered={settings.email_sign_in}
                 careerOsOffered={settings.career_os_sign_in}
+                hubrubyAccounts={settings.hubruby_accounts ?? null}
                 disabled={!settings.cloud_api_url}
                 disabledHint={<span className="ui-field-hint">Set the cloud URLs under Advanced first.</span>}
                 onSignedIn={signedIn}

@@ -48,6 +48,8 @@ pub struct Settings {
     pub email_sign_in: Option<bool>,
     /// Whether the stage also signs in with a Career-OS account; None until the app has asked.
     pub career_os_sign_in: Option<bool>,
+    /// The account authority learned from this workspace. None until discovery succeeds.
+    pub hubruby_accounts: Option<bool>,
     /// cpal device ids; None is the system default.
     pub mic_device: Option<String>,
     pub output_device: Option<String>,
@@ -113,6 +115,7 @@ impl Default for Settings {
             oauth: None,
             email_sign_in: None,
             career_os_sign_in: None,
+            hubruby_accounts: None,
             mic_device: None,
             output_device: None,
             echo_cancellation: true,
@@ -179,6 +182,7 @@ impl Settings {
             self.oauth = None;
             self.email_sign_in = None;
             self.career_os_sign_in = None;
+            self.hubruby_accounts = None;
         }
         self.environment = Environment::Cloud;
         self.cloud_api_url = release.api_url.clone();

@@ -153,7 +153,7 @@ class CareerOsClient:
         return data
 
     async def sign_in_token(
-        self, code: str, code_verifier: str, redirect_uri: str
+        self, code: str, code_verifier: str, redirect_uri: str, *, identity_only: bool = False
     ) -> dict[str, Any]:
         """Exchange a sign-in's authorization code: `{assertion, link_code, ...}`. Career-OS
         answers 400 for a code that is unknown, used or expired (or the wrong verifier), and
@@ -162,8 +162,16 @@ class CareerOsClient:
             "grant_type": "authorization_code", "code": code, "code_verifier": code_verifier,
             "redirect_uri": redirect_uri, "client_id": SIGN_IN_CLIENT_ID,
         })  # fmt: skip
-        if not isinstance(data.get("assertion"), str) or not isinstance(data.get("link_code"), str):
+        if not isinstance(data.get("assertion"), str):
             raise CareerOsError(502, "HubRuby answered the sign-in without an assertion")
+        if identity_only:
+            if (
+                set(data) != {"assertion", "token_type", "expires_in"}
+                or data["token_type"] != "assertion"
+            ):
+                raise CareerOsError(502, "HubRuby did not return an identity-only response")
+        elif not isinstance(data.get("link_code"), str):
+            raise CareerOsError(502, "HubRuby answered the sign-in without a link code")
         return data
 
     async def sign_in_keys(self) -> dict[str, Any]:

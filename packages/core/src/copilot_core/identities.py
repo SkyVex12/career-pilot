@@ -110,7 +110,13 @@ class EmailTaken(Exception):
     """The address is another account's `accounts.email`, and no identity permits sign-in."""
 
 
-async def account_for_email(pool: asyncpg.Pool, email: str) -> tuple[UUID, str]:
+class ExistingAccountRequired(Exception):
+    """This deployment delegates registration to an external identity provider."""
+
+
+async def account_for_email(
+    pool: asyncpg.Pool, email: str, *, allow_create: bool = True
+) -> tuple[UUID, str]:
     """The account an email sign-in with this (normalized, code-verified) address signs in to,
     made when there is none: its id and display name."""
     async with sign_in_tx(pool, f"email:{email}") as conn:
@@ -131,6 +137,8 @@ async def account_for_email(pool: asyncpg.Pool, email: str) -> tuple[UUID, str]:
                 "select display_name from app.accounts where id = $1", user_id
             )
         return user_id, str(name or name_of(email))
+    if not allow_create:
+        raise ExistingAccountRequired
     user_id = uuid7()
     try:
         async with user_tx(pool, user_id) as conn:

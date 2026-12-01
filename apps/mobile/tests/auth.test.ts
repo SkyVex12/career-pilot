@@ -38,6 +38,11 @@ test("current stage configuration offers HubRuby and does not invent email avail
     client_secret: "not-retained",
   });
   assert.equal(config.email, null);
+  assert.equal(config.account_authority, null);
+  const central = parseAuthConfig({ provider: "google", career_os: option, account_authority: "hubruby" });
+  assert.equal(central.account_authority, "hubruby");
+  assert.equal(central.career_os?.authorize_url, option.authorize_url);
+  assert.throws(() => parseAuthConfig({ provider: "google", account_authority: "unknown" }));
   assert.deepEqual(config.career_os, option);
   assert.equal("client_secret" in config, false);
   assert.throws(() =>

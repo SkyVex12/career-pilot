@@ -62,6 +62,14 @@ pub struct AuthConfig {
     pub email: Option<EmailOption>,
     /// Present when the stage also signs in with a Career-OS account ([`crate::careerossignin`]).
     pub career_os: Option<CareerOsOption>,
+    /// The service that handles ordinary sign-in and registration on this workspace.
+    pub account_authority: Option<AccountAuthority>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AccountAuthority {
+    #[serde(rename = "hubruby")]
+    HubRuby,
 }
 
 /// The stage's Career-OS sign-in, from `GET /v1/auth/config`: the page the browser opens.
@@ -588,6 +596,10 @@ mod tests {
 
     #[test]
     fn auth_config_must_be_cognito_or_google_over_https() {
+        let hosted: AuthConfig =
+            serde_json::from_str(r#"{"provider":"google","account_authority":"hubruby"}"#).unwrap();
+        assert_eq!(hosted.account_authority, Some(AccountAuthority::HubRuby));
+        assert!(serde_json::from_str::<AuthConfig>(r#"{"account_authority":"unknown"}"#).is_err());
         let ok = AuthConfig {
             provider: "cognito".into(),
             domain: Some("https://d.auth.us-east-1.amazoncognito.com/".into()),

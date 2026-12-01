@@ -82,6 +82,8 @@ export default function App() {
   const authAbort = useRef<AbortController | null>(null);
   const careerAttempt = useRef<CareerOsAttempt | null>(null);
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const [recoveringAccount, setRecoveringAccount] = useState(false);
+  const hubrubyAccounts = authConfig?.account_authority === "hubruby";
   const [browserPending, setBrowserPending] = useState(false);
   const [callback, setCallback] = useState("");
   const [accountChoice, setAccountChoice] = useState<CareerOsOutcome | null>(
@@ -141,6 +143,7 @@ export default function App() {
     }
   }
   async function connect(preference?: ConnectionPreference) {
+    setRecoveringAccount(false);
     const ticket = ++authScope.current;
     cancelBrowser();
     setServerNotice(null);
@@ -299,6 +302,7 @@ export default function App() {
     }
   }
   async function signout() {
+    setRecoveringAccount(false);
     if (!api) return;
     cancelBrowser();
     const ticket = ++authScope.current;
@@ -361,7 +365,11 @@ export default function App() {
                     <Txt muted>
                       {!api
                         ? "Follow a live call, practice an interview, and keep your work context close."
-                        : "Sign in to the same account you use on your computer."}
+                        : hubrubyAccounts && recoveringAccount
+                          ? "Use your existing CoRuby account’s original sign-in method."
+                          : hubrubyAccounts
+                          ? "Sign in or create your account on HubRuby."
+                          : "Sign in to the same account you use on your computer."}
                     </Txt>
                   </View>
                 </View>
@@ -519,7 +527,7 @@ export default function App() {
                     </>
                   ) : (
                     <>
-                      {authConfig?.career_os ? (
+                      {authConfig?.career_os && (!hubrubyAccounts || !recoveringAccount) ? (
                         <>
                           <Button
                             label={
@@ -567,6 +575,9 @@ export default function App() {
                           ) : null}
                         </>
                       ) : null}
+                      {hubrubyAccounts && !authConfig?.career_os && !recoveringAccount ? (
+                        <Notice>HubRuby sign-in is unavailable on this workspace. Contact your workspace administrator.</Notice>
+                      ) : null}
                       {accountChoice ? (
                         <Notice>
                           To use your existing desktop account, add HubRuby
@@ -575,9 +586,16 @@ export default function App() {
                           until you link them.
                         </Notice>
                       ) : null}
-                      {authConfig?.email ? (
+                      {hubrubyAccounts && !browserPending ? (
+                        <Button
+                          label={recoveringAccount ? "Back to HubRuby sign-in" : "Recover an existing CoRuby account"}
+                          secondary disabled={busy}
+                          onPress={() => { setRecoveringAccount(!recoveringAccount); setError(""); }}
+                        />
+                      ) : null}
+                      {authConfig?.email && (!hubrubyAccounts || recoveringAccount) ? (
                         <>
-                          {authConfig.career_os ? (
+                          {authConfig.career_os && !hubrubyAccounts ? (
                             <Txt
                               muted
                               style={{ textAlign: "center", fontSize: 12 }}
@@ -629,7 +647,7 @@ export default function App() {
                             </>
                           ) : null}
                         </>
-                      ) : !browserPending ? (
+                      ) : !browserPending && (!hubrubyAccounts || recoveringAccount) ? (
                         <Txt muted style={{ fontSize: 12, lineHeight: 19 }}>
                           {authConfig?.career_os
                             ? "Use Google on desktop? First add HubRuby to that same account in desktop Settings → Account → Sign-in."

@@ -470,8 +470,14 @@ Done once, by hand, in this order.
    uv run infra/gcp/scripts/stage.py secrets status
    ```
 
-   Email sign-in stays off until `email_from` is set in `terraform.tfvars` (a sender on a
-   domain verified at Resend: SPF, DKIM, and DMARC) and that change is applied. The apply
+   Stage 0 uses HubRuby for registration and sign-in. When HubRuby sign-in and the required
+   account link are both enabled, `/v1/auth/config` advertises `account_authority: "hubruby"`.
+   Users create their account or sign in on HubRuby. A verified HubRuby sign-in opens their
+   CoRuby workspace. Returning users can prove ownership of an existing Google or email account
+   to connect it. HubRuby handles signup verification mail.
+
+   A standalone deployment can offer its own email sign-in. Set `email_from` in
+   `terraform.tfvars` to a sender on a domain verified at Resend, then apply the change. The apply
    creates three empty secrets and nothing else billed beyond Secret Manager (about $0.06
    each per month once they hold a version). Then, before the next deploy or restart:
 
