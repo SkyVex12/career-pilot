@@ -4,6 +4,7 @@ answering with the contract fixture's shapes (copilot_api.testing.FakeCareerOs).
 
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -122,7 +123,8 @@ async def test_search_and_pull_then_pull_again(api: Api, fake: FakeCareerOs) -> 
     base = (await api.client.get("/v1/resumes", headers=h)).json()["base"]
     await api.client.patch(f"/v1/applications/{app['id']}", headers=h,
                            json={"resume_version_id": base["id"]})  # fmt: skip
-    interview = {"job_id": app["id"], "round": "technical", "starts_at": "2026-12-01T10:00:00Z"}
+    starts = (datetime.now(UTC) + timedelta(days=2)).isoformat()
+    interview = {"job_id": app["id"], "round": "technical", "starts_at": starts}
     r = await api.client.post("/v1/interviews", headers=h, json=interview)
     assert r.status_code == 201
     api.jobs.sent.clear()

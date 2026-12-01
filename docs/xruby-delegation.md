@@ -4,6 +4,28 @@ Implemented in the isolated `codex/db-redesign` checkout based on `ba8f3416b0cfb
 
 ## Consent and authority
 
+### Work Evidence export
+
+Apply migration `0041_work_evidence_speech.sql` with the provider release. A new OAuth scope,
+`xruby:work-evidence:export`, authorizes the signed-in person to copy selected sources from
+their own CoRuby profile and an explicitly selected employer into HubRuby. Existing grants
+require fresh consent. The recipient also needs `xruby:sources:read`. Daily logs require
+`xruby:retrospective:read` and work context requires `xruby:work:read`.
+
+`GET /v1/xruby/work-evidence` lists up to eight records by kind, with a short preview,
+revision, content hash, coverage and cursor. Meeting and log dates use the grant account’s
+timezone and an exclusive end, with a maximum of 31 days. Active work context includes
+completed items. `GET /v1/xruby/work-evidence/{kind}/{id}` checks the selected revision and
+hash again before returning a copy. Disconnecting blocks future reads. HubRuby owns its
+saved copies and provides their deletion.
+
+Meeting exports contain the consenting account’s microphone statements from retained,
+completed meetings or standups with verifiable writer history. Another participant’s
+transcript is excluded. Longer recordings are marked as excerpts. Unknown historical log
+authorship is marked explicitly. New text revisions record whether the personal profile
+owner wrote the text. Attachment-only revisions preserve that attribution and another
+editor’s known text is excluded. Work context keeps its recorded state and provenance.
+
 `COPILOT_XRUBY_OAUTH_ISSUER` is an exact HTTPS origin. The OAuth issuer is that origin plus `/v1/xruby/oauth`; the resource is the origin plus `/v1/xruby`. `COPILOT_XRUBY_OAUTH_CLIENTS` maps fixed client IDs to exact allowlisted callback URLs. These settings are independent of the existing MCP OAuth registry. Empty issuer/clients leave this integration unavailable. Loopback HTTP is accepted only in local/test/dev environments.
 
 The consent page uses the existing email sign-in, then requires an explicit profile and, for company reads, an explicit company. It pages at 50 choices and identifies requested scopes. It does not match accounts by email or reuse broad application/MCP tokens. Authorization-code PKCE uses S256, a single-use 120-second code and exact client/redirect/resource binding. Callback `iss` identifies the independent issuer. Access tokens are opaque `xruby_` tokens whose server-side lookup keys are SHA256 hashes. Default lifetime is 1,200 seconds, configurable between 60 and 3,600 seconds. There is no refresh token; reconnect when the delegation expires. Each account can retain at most 20 active grants.
