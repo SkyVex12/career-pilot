@@ -103,6 +103,17 @@ reach the containers only through their env files. On AWS each task had its own 
 API and the workers share the VM's, which may use the KMS key, read the stage's secrets and the
 registry, write logs and use the backups bucket.
 
+## HubRuby account registration
+
+Use the coordinated image deployment above to install migration 0042 and the corresponding API and worker code. The migration queues committed account, sign-in, and integration changes. A one-time baseline on the HubRuby side supplies the pre-existing roster. Normal operation then delivers changed accounts from the CoRuby worker.
+
+1. Configure `hubruby_account_registry_url` with the trusted HubRuby API HTTPS origin in the Stage 0 operator tfvars. Set `hubruby_account_registry_paused = true` for initial provisioning. Review the Terraform plan against the deployed revision and apply the intended changes. This creates `<name>-hubruby-account-registry-token` and grants the VM service account access.
+2. Put the same dedicated, randomly generated service credential in both projects' secret managers. Use at least 32 printable ASCII characters without spaces. On CoRuby, run `uv run infra/gcp/scripts/stage.py secrets set hubruby-account-registry-token` and enter the value at the hidden prompt. Deploy the HubRuby API with its matching secret version and the private registry schema.
+3. Set `hubruby_account_registry_paused = false`, apply the reviewed Terraform change, then run `uv run infra/gcp/scripts/stage.py restart worker`. The worker receives `HUBRUBY_ACCOUNT_REGISTRY_URL` and `HUBRUBY_ACCOUNT_REGISTRY_TOKEN`. The VM reads the latest Secret Manager version into its root-only worker environment file at startup. Only the worker environment includes this token. The API and worker share the VM service account as described above.
+4. Complete the one-time HubRuby migration with the typed CoRuby reporting view and the change triggers installed. Verify the migration receipt and inspect pending and blocked delivery counts in the HubRuby migration runbook.
+
+For rotation, keep the origin configured, pause delivery, apply, and restart only the worker. Add a matching new secret version on both sides, deploy the HubRuby API with the new version, then unpause, apply and restart the worker. Pending changes remain in PostgreSQL while paused. Leave the origin configured for a temporary pause. Clearing the origin on the next apply schedules removal of the CoRuby secret and its access grant.
+
 ## The uploads HMAC key
 
 The API and the workers use Cloud Storage through its S3-compatible XML API (presigned uploads

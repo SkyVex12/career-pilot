@@ -618,6 +618,8 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
                                and p.polname='xruby_preparation_account')
                            or (c.relname='account_minute_allocations' and p.polname='payer_reads')
                            or (c.relname='account_minute_defaults' and p.polname='minute_admin')
+                           or (c.relname='hubruby_account_delivery' and p.polname='migration_owner'
+                               and p.polroles=array['app_owner'::regrole::oid])
                            or (c.relname='xruby_preparation_budgets'
                                and p.polname='xruby_budget_account'))) as has_policy
         from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -640,6 +642,7 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
         "workspace_memberships",
         "operations",
         "outbox_events",
+        "hubruby_account_delivery",
         *PREPARATION_ROWS,
     }
     found = {

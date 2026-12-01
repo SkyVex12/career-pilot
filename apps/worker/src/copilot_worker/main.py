@@ -12,7 +12,15 @@ import signal
 
 from copilot_core import __version__, logs, operations
 from copilot_core.dotenv import load_dotenv
-from copilot_worker import documents, knowledge, packs, sessionlog, system, workplace
+from copilot_worker import (
+    documents,
+    hubruby_registry,
+    knowledge,
+    packs,
+    sessionlog,
+    system,
+    workplace,
+)
 from copilot_worker.config import WorkerSettings
 from copilot_worker.context import build_ctx, close_ctx
 from copilot_worker.runtime import Consumer, JobRuns, SqsQueue
@@ -88,10 +96,23 @@ async def main() -> None:
             publish_concurrency=settings.outbox_publish_concurrency,
         ).run(stop, settings.outbox_interval_s)
     )
+    registry = None
+    if settings.hubruby_registry_url and settings.hubruby_registry_token:
+        registry = asyncio.create_task(
+            hubruby_registry.run(
+                settings.system_database_url,
+                hubruby_registry.endpoint(settings.hubruby_registry_url),
+                settings.hubruby_registry_token.get_secret_value(),
+            )
+        )
     try:
         await consumer.run(stop)
     finally:
         stop.set()
+        if registry is not None:
+            registry.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await registry
         await health
         await dispatch
         await close_ctx(ctx)

@@ -19,7 +19,6 @@ Career-OS since they were pulled; pulling again replaces the pulled fields, JD a
 """
 
 import hashlib
-import json
 import logging
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -31,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from copilot_api import links
 from copilot_api.careeros_signin import CareerOsSignIn
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
-from copilot_api.links import ACCOUNT_TYPES, integration_row_id
+from copilot_api.links import ACCOUNT_TYPES
 from copilot_api.routes.applications import application_out, enqueue_packs
 from copilot_core import careeros, profiles, resumes
 from copilot_core.auth import CAREER_OS, Principal
@@ -78,18 +77,15 @@ def client_of(svc: Services) -> CareerOsClient:
 
 async def token_of(svc: Services, conn: Conn, uid: UUID) -> str:
     row = await conn.fetchrow(
-        "select token_enc, key_version, status from app.integrations where provider = $1",
+        "select token_enc, key_version, status, hub_link_id "
+        "from app.integrations where provider = $1",
         PROVIDER,
     )
     if row is None:
         raise HTTPException(409, "HubRuby is not connected")
     if row["status"] != "active":
         raise HTTPException(409, "HubRuby no longer accepts this link; connect again")
-    sealed = await svc.crypto.decrypt(
-        conn, uid, "integrations", integration_row_id(uid), bytes(row["token_enc"]),
-        int(row["key_version"]),
-    )  # fmt: skip
-    return str(json.loads(sealed)["token"])
+    return await links.open_active_link(svc.crypto, conn, uid, row)
 
 
 async def remote_failed(svc: Services, user: Principal, e: CareerOsError) -> HTTPException:

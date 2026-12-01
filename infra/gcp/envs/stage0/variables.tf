@@ -214,6 +214,25 @@ variable "enable_usage_admin" {
   description = "Enable minute assignments from an external admin service. Populate the usage-admin-token secret before restarting the API."
 }
 
+variable "hubruby_account_registry_url" {
+  type        = string
+  default     = ""
+  description = "HTTPS origin of the HubRuby API that receives account changes. Empty leaves delivery off and creates no registry secret."
+  validation {
+    condition = var.hubruby_account_registry_url == "" || (
+      can(regex("^https://[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[0-9]{1,5})?/?$", var.hubruby_account_registry_url)) &&
+      try(tonumber(regex(":([0-9]+)/?$", var.hubruby_account_registry_url)[0]) >= 1 && tonumber(regex(":([0-9]+)/?$", var.hubruby_account_registry_url)[0]) <= 65535, true)
+    )
+    error_message = "Use an HTTPS API origin with an optional valid port and no credentials, path, query or fragment."
+  }
+}
+
+variable "hubruby_account_registry_paused" {
+  type        = bool
+  default     = false
+  description = "Pause native account delivery while retaining the configured registry secret and durable pending changes."
+}
+
 variable "livekit_url" {
   type        = string
   default     = ""

@@ -50,6 +50,7 @@ locals {
     var.email_from == "" ? {} : local.smtp_secret,
     var.livekit_url == "" ? {} : local.livekit_secret,
     var.enable_usage_admin ? { usage-admin-token = "API credential for the external minute-assignment service" } : {},
+    var.hubruby_account_registry_url == "" ? {} : { hubruby-account-registry-token = "Worker credential for HubRuby account registration" },
   )
   secret = { for k, _ in local.secrets : k => "{{secret:${local.prefix}-${k}}}" }
 
@@ -163,7 +164,10 @@ locals {
       COPILOT_SHUTDOWN_GRACE_S    = "100"
       COPILOT_WORKER_DATABASE_URL = local.db_url["app_worker"]
       COPILOT_SYSTEM_DATABASE_URL = local.db_url["app_system"]
-    })
+      }, var.hubruby_account_registry_url != "" && !var.hubruby_account_registry_paused ? {
+      HUBRUBY_ACCOUNT_REGISTRY_URL   = var.hubruby_account_registry_url
+      HUBRUBY_ACCOUNT_REGISTRY_TOKEN = "{{secret:${local.prefix}-hubruby-account-registry-token}}"
+    } : {})
     # One-off before every deploy: migrations, then the app roles' logins.
     migrate = {
       COPILOT_DATABASE_URL            = local.db_url["postgres"]
