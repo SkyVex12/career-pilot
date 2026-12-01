@@ -1,5 +1,6 @@
-import React, { useContext, useEffect, useState } from "react";
+import React, { useContext, useEffect, useRef, useState } from "react";
 import {
+  Alert,
   Keyboard,
   Modal,
   Pressable,
@@ -22,6 +23,10 @@ import {
   type IconName,
 } from "./ui";
 import { HTTP_TEST_BUILD } from "./transport";
+import type { Api } from "./api";
+import type { AssistantSeat } from "./assistantState";
+import { assistSwitchWarning } from "./assistInvitations";
+import { AssistInbox, useAssistInbox } from "./useAssistInbox";
 export type Profile = { id: string; name: string; me: boolean };
 const navigation: {
   label: string;
@@ -100,6 +105,8 @@ function Brand({ compact = false }: { compact?: boolean }) {
 }
 export { Brand };
 export function AppShell({
+  api,
+  foreground,
   profiles,
   profile,
   email,
@@ -112,6 +119,8 @@ export function AppShell({
   onSignout,
   children,
 }: {
+  api: Api;
+  foreground: boolean;
   profiles: Profile[];
   profile: string;
   email: string;
@@ -148,6 +157,99 @@ export function AppShell({
           ]
         : null;
   const [sheet, setSheet] = useState<"profiles" | "account" | null>(null);
+  const inbox = useAssistInbox(api, foreground);
+  const inboxRef = useRef<typeof inbox | null>(inbox);
+  useEffect(() => {
+    inboxRef.current = inbox;
+    return () => {
+      inboxRef.current = null;
+    };
+  }, [inbox]);
+  function joinRequest(request: AssistantSeat) {
+    const join = () => {
+      const current = inboxRef.current;
+      const seat = current?.requests.find(
+        (item) =>
+          item.seat_id === request.seat_id && item.status === "admitted",
+      );
+      if (!current?.foreground || !seat) return;
+      current.join(seat);
+      setSheet(null);
+      onTab("Assist");
+    };
+    const detail = assistSwitchWarning(tab === "In-person", inbox.joined);
+    if (detail) {
+      Alert.alert("Switch to this assist request?", detail, [
+        { text: "Stay here", style: "cancel" },
+        { text: "Join call", onPress: join },
+      ]);
+    } else {
+      join();
+    }
+  }
+  const request = inbox.requests[0];
+  const requestBanner =
+    foreground && request ? (
+      <View
+        style={{
+          paddingHorizontal: 14,
+          paddingVertical: 6,
+          gap: 4,
+          borderBottomWidth: 1,
+          borderColor: c.ruby,
+          backgroundColor: c.tint,
+        }}
+      >
+        <Row style={{ flexWrap: "nowrap" }}>
+          <Icon name="headphones" color={c.ruby} size={20} />
+          <View style={{ flex: 1 }} accessibilityLiveRegion="polite">
+            <Txt accessibilityRole="alert" style={{ fontWeight: "700" }}>
+              {request.host_name} requested your help
+            </Txt>
+            <Txt muted numberOfLines={1} style={{ fontSize: 13 }}>
+              {request.title || `${request.mode} call`}
+              {inbox.requests.length > 1
+                ? ` · +${inbox.requests.length - 1} more`
+                : ""}
+            </Txt>
+          </View>
+          <IconButton
+            icon="close"
+            label="Dismiss this assist request"
+            onPress={() => inbox.dismiss(request)}
+          />
+        </Row>
+        <Row>
+          {request.status === "admitted" ? (
+            <Button
+              compact
+              label="Join call"
+              icon="headphones"
+              onPress={() => joinRequest(request)}
+            />
+          ) : (
+            <>
+              <Button
+                compact
+                label="Accept invitation"
+                loading={inbox.busy}
+                onPress={() => void inbox.answer(request, "accept")}
+              />
+              <Button
+                compact
+                secondary
+                label="Decline"
+                disabled={inbox.busy}
+                onPress={() => void inbox.answer(request, "decline")}
+              />
+            </>
+          )}
+        </Row>
+        {inbox.error ? (
+          <Txt style={{ color: c.danger }}>{inbox.error}</Txt>
+        ) : null}
+      </View>
+    ) : null;
   const [dismissedNotice, setDismissedNotice] = useState<string | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   useEffect(() => {
@@ -373,6 +475,7 @@ export function AppShell({
             <Notice tone="error">{error}</Notice>
           </View>
         ) : null}
+        {!sheet && (tab !== "Assist" || inbox.joined) ? requestBanner : null}
         {serverNotice && serverNotice !== dismissedNotice ? (
           <View style={{ paddingHorizontal: 20, paddingTop: 10 }}>
             <View
@@ -402,7 +505,9 @@ export function AppShell({
             <Segments value={tab} options={secondaryOptions} onChange={onTab} />
           </View>
         ) : null}
-        <View style={{ flex: 1, minHeight: 0 }}>{children}</View>
+        <AssistInbox.Provider value={{ ...inbox, banner: requestBanner }}>
+          <View style={{ flex: 1, minHeight: 0 }}>{children}</View>
+        </AssistInbox.Provider>
         {!wide && !keyboardVisible ? nav(false) : null}
       </View>
       <Modal
@@ -437,6 +542,7 @@ export function AppShell({
               backgroundColor: c.card,
             }}
           >
+            {sheet ? requestBanner : null}
             <ScrollView contentContainerStyle={{ padding: 24, gap: 16 }}>
               <Row style={{ justifyContent: "space-between" }}>
                 <Txt style={{ fontSize: 21, fontWeight: "700", flex: 1 }}>

@@ -1,13 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
-import { AppState, FlatList, View } from "react-native";
+import React, { useContext, useEffect, useRef, useState } from "react";
+import { FlatList, View } from "react-native";
 import { randomUUID } from "expo-crypto";
 import type { Api } from "./api";
 import {
   AssistantConnection,
   emptyAssistant,
-  parseSeats,
   seatGateway,
-  type AssistantSeat,
   type SeatSocket,
 } from "./assistantState";
 import { AssistantScreen, AssistantVoice } from "./AssistantMedia";
@@ -26,7 +24,7 @@ import {
   page,
 } from "./ui";
 import { DEVELOPMENT_BUILD, HTTP_TEST_BUILD } from "./transport";
-import { withDeadline } from "./requestScope";
+import { AssistInbox, type useAssistInbox } from "./useAssistInbox";
 
 const results: Record<string, string> = {
   pending: "Sending…",
@@ -38,76 +36,45 @@ const results: Record<string, string> = {
   unconfirmed: "Delivery unconfirmed after disconnect",
 };
 
-export function Assist({
-  api,
-  url,
-  visible,
-}: {
+type AssistProps = {
   api: Api;
   url: string;
   visible: boolean;
-}) {
-  const [foreground, setForeground] = useState(
-      AppState.currentState === "active",
-    ),
-    [seats, setSeats] = useState<AssistantSeat[]>([]),
-    [seat, setSeat] = useState<AssistantSeat | null>(null);
+};
+export function Assist(props: AssistProps) {
+  const inbox = useContext(AssistInbox);
+  if (!inbox) throw new Error("Assist requires a signed-in workspace.");
+  return (
+    <AssistView
+      key={inbox.joined?.seat_id ?? "inbox"}
+      {...props}
+      inbox={inbox}
+    />
+  );
+}
+function AssistView({
+  api,
+  url,
+  visible,
+  inbox,
+}: AssistProps & { inbox: ReturnType<typeof useAssistInbox> }) {
+  const { foreground, seats, joined: seat } = inbox;
   const [state, setState] = useState(emptyAssistant),
-    [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
-    [refresh, setRefresh] = useState(0),
     [note, setNote] = useState("");
   const [panel, setPanel] = useState("guidance"),
     [unread, setUnread] = useState(false);
   const connection = useRef<AssistantConnection | null>(null),
-    operation = useRef(0),
     mounted = useRef(true);
   const list = useRef<FlatList>(null),
     atBottom = useRef(true);
   const active = visible && foreground;
   useEffect(() => {
-    const sub = AppState.addEventListener("change", (value) =>
-      setForeground(value === "active"),
-    );
-    return () => sub.remove();
-  }, []);
-  useEffect(
-    () => () => {
-      mounted.current = false;
-      operation.current++;
-    },
-    [],
-  );
-  useEffect(() => {
-    if (!active || seat) return;
-    let live = true,
-      timer: ReturnType<typeof setTimeout> | null = null;
-    const controller = new AbortController();
-    async function poll() {
-      if (!live) return;
-      try {
-        const result = await withDeadline(
-          (signal) => api.request("/seats", undefined, "GET", true, signal),
-          15000,
-          controller.signal,
-        );
-        if (live) {
-          setSeats(parseSeats(result));
-          setError("");
-        }
-      } catch (e) {
-        if (live) setError(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (live) timer = setTimeout(() => void poll(), 10000);
-      }
-    }
-    void poll();
+    mounted.current = true;
     return () => {
-      live = false;
-      controller.abort();
-      if (timer) clearTimeout(timer);
+      mounted.current = false;
     };
-  }, [api, active, seat, refresh]);
+  }, []);
   useEffect(() => {
     if (!seat) return;
     const profile = api.profile;
@@ -149,45 +116,6 @@ export function Assist({
     if (active) connection.current?.resume();
     else connection.current?.pause();
   }, [active, seat]);
-  async function invitation(
-    selected: AssistantSeat,
-    action: "accept" | "decline",
-  ) {
-    const ticket = ++operation.current;
-    setBusy(true);
-    setError("");
-    try {
-      await withDeadline(
-        (signal) =>
-          api.request(
-            `/seats/${selected.seat_id}/${action}`,
-            {},
-            "POST",
-            true,
-            signal,
-          ),
-        15000,
-      );
-      if (mounted.current && ticket === operation.current)
-        setRefresh((x) => x + 1);
-    } catch (e) {
-      if (mounted.current && ticket === operation.current)
-        setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (mounted.current && ticket === operation.current) setBusy(false);
-    }
-  }
-  function leave() {
-    operation.current++;
-    connection.current?.close();
-    connection.current = null;
-    setSeat(null);
-    setState(emptyAssistant());
-    setNote("");
-    setError("");
-    setBusy(false);
-    setRefresh((x) => x + 1);
-  }
   const mediaActive = active && state.connected && !state.terminal;
   if (!seat)
     return (
@@ -196,15 +124,9 @@ export function Assist({
           eyebrow="CALL"
           title="Assist a call"
           subtitle="Join an invitation from another CoRuby user. Follow their call and help privately, with the access they choose."
-          action={
-            <Button
-              label="Refresh"
-              secondary
-              onPress={() => setRefresh((x) => x + 1)}
-            />
-          }
+          action={<Button label="Refresh" secondary onPress={inbox.refresh} />}
         />
-        {error ? <Notice tone="error">{error}</Notice> : null}
+        {inbox.error ? <Notice tone="error">{inbox.error}</Notice> : null}
         {seats.length ? (
           seats.map((invite) => (
             <Card key={invite.seat_id}>
@@ -239,16 +161,13 @@ export function Assist({
                   <Button
                     label="Join as assistant"
                     icon="arrow"
-                    onPress={() => {
-                      setSeat(invite);
-                      setPanel("guidance");
-                    }}
+                    onPress={() => inbox.join(invite)}
                   />
                 ) : invite.status === "invited" ? (
                   <Button
                     label="Accept invitation"
-                    loading={busy}
-                    onPress={() => void invitation(invite, "accept")}
+                    loading={inbox.busy}
+                    onPress={() => void inbox.answer(invite, "accept")}
                   />
                 ) : (
                   <Txt muted>
@@ -259,14 +178,14 @@ export function Assist({
                   <Button
                     label="Decline"
                     secondary
-                    disabled={busy}
-                    onPress={() => void invitation(invite, "decline")}
+                    disabled={inbox.busy}
+                    onPress={() => void inbox.answer(invite, "decline")}
                   />
                 ) : null}
               </Row>
             </Card>
           ))
-        ) : !error ? (
+        ) : !inbox.error ? (
           <EmptyState
             icon="call"
             title="No invitations yet"
@@ -288,7 +207,7 @@ export function Assist({
               {seat.title || `${seat.mode} call`}
             </Txt>
           </View>
-          <Button label="Leave" secondary onPress={leave} />
+          <Button label="Leave" secondary onPress={inbox.leave} />
         </Row>
         <Badge
           label={

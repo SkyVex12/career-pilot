@@ -16,12 +16,12 @@ import { GUESTS_CHANGED, guestScope, invitePlannedGuests, inviteProgress, learnG
 import { Icon } from "./ui/Icon";
 import "./callDesign.css";
 import type { SeatInfo } from "@copilot/protocol";
-import { api, inTauri, rest, type MySeat } from "./api";
+import { api, inTauri, rest } from "./api";
+import { useGuestInvitations } from "./GuestInvitations";
 import { VOICE_OFF, onVoiceStatus, voiceCommand, type VoiceStatus } from "./voice";
 import { MODE_LABEL } from "./calls";
 import { GuestScreenView, HostScreenSection, STOP_CONTROL_KEY } from "./screenui";
 import type { SentNote, SessionView } from "./session";
-import { usePolling } from "./usePolling";
 import { Banner, Button, IconButton, Input, Select, Switch, cx } from "./ui";
 
 type Dispatcher = Dispatch<{ type: "note_sent"; id: string; text: string } | { type: "note_asked"; id: string }>;
@@ -307,7 +307,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
         // Shown again next time; harmless.
       }
       setEmail("");
-    }, "Invitation sent. They can assist from their Call screen.");
+    }, "Invitation sent.");
   const seats = s.seats.filter((x) => x.status !== "removed");
   const toggle = (x: SeatInfo, cap: string, on: boolean) =>
     forSeat(x.seat_id, () => rest.setGuestCapabilities(sid, x.seat_id, withCapability(x.capabilities, cap, on)));
@@ -479,46 +479,28 @@ export function Watching({ s, dispatch }: { s: SessionView; dispatch: Dispatcher
   </div>;
 }
 
-/** Invites to someone else's live call, on the Call screen when no call runs here: Join opens
- * the call at once (the host's invite is the permission; there is nothing to accept). Not now
- * hides it here; the host can remove it. Polled every 5 s; the poll never wakes the server,
- * since an invite only exists during a call. */
+/** The Call menu keeps available invitations accessible after their notices are dismissed. */
 export function GuestInvites({ running, disabled, onJoined, open: controlledOpen, onOpenChange, onCountChange, onBusyChange }: {
   running: boolean; disabled?: boolean; onJoined?: () => void; open?: boolean; onOpenChange?: (open: boolean) => void; onCountChange?: (count: number) => void; onBusyChange?: (busy: boolean) => void;
 }) {
-  const [seats, setSeats] = useState<MySeat[]>([]);
-  const [hidden, setHidden] = useState<Set<string>>(() => new Set());
-  const [error, setError] = useState<string | null>(null);
-  const [joining, setJoining] = useState<string | null>(null);
+  const invitations = useGuestInvitations();
+  const shown = invitations?.seats ?? [];
+  const joining = invitations?.joining ?? null;
   const [ownOpen, setOwnOpen] = useState(false);
   const open = controlledOpen ?? ownOpen;
   const setOpen = useCallback((value: boolean) => { setOwnOpen(value); onOpenChange?.(value); }, [onOpenChange]);
   const close = useCallback(() => setOpen(false), [setOpen]);
   const button = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null);
   const position = useOverlayPopover(open, close, button, panel);
-  const load = useCallback(() => {
-    if (!inTauri) return;
-    return rest.mySeats().then(value => setSeats(value.seats), () => { setSeats([]); return false; });
-  }, []);
-  useEffect(() => { if (!running) load(); }, [running, load]);
-  usePolling(load, 5000, !running, { timeoutMs: Infinity });
-  const shown = seats.filter(seat => seat.status === "admitted" && !hidden.has(seat.seat_id) && (!seat.expires_at || new Date(seat.expires_at).getTime() > Date.now()));
   useEffect(() => { onCountChange?.(running ? 0 : shown.length); if (running || !shown.length) setOpen(false); }, [shown.length, running, onCountChange, setOpen]);
   useEffect(() => { onBusyChange?.(joining !== null); }, [joining, onBusyChange]);
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
-  if (running || shown.length === 0) return null;
-  const join = async (seat: MySeat) => {
-    if (joining || disabled) return;
-    setJoining(seat.seat_id); setError(null);
-    try { await api.seatJoin(seat.session_id, seat.seat_id); setOpen(false); onJoined?.(); }
-    catch (err) { setError(String(err)); load(); }
-    finally { setJoining(null); }
-  };
+  if (!invitations || running || shown.length === 0) return null;
   return <span className="call-join">
     <Button ref={button} size="sm" disabled={disabled || joining !== null} aria-haspopup="dialog" aria-expanded={open} title="Invitations to assist" onClick={() => setOpen(!open)}>Assist a call<span className="call-count">{shown.length}</span><Icon name="chevronDown" size={14} /></Button>
     {open && createPortal(<div ref={panel} className="call-popover call-join-menu" role="dialog" aria-label="Invitations to assist" style={position}>
-      {shown.map(seat => <section key={seat.seat_id} className="call-invitation"><strong>{seat.host_name}</strong><p>{seat.title || MODE_LABEL[seat.mode] || seat.mode}</p><div className="ui-row-inline"><Button size="sm" variant="primary" loading={joining === seat.seat_id} disabled={joining !== null} onClick={() => void join(seat)}>Assist</Button><Button size="sm" variant="ghost" disabled={joining !== null} onClick={() => setHidden(old => new Set(old).add(seat.seat_id))}>Not now</Button></div></section>)}
-      {error && <Banner tone="danger">{error}</Banner>}
+      {shown.map(seat => <section key={seat.seat_id} className="call-invitation"><strong>{seat.host_name}</strong><p>{seat.title || MODE_LABEL[seat.mode] || seat.mode}</p><div className="ui-row-inline"><Button size="sm" variant="primary" loading={joining === seat.seat_id} disabled={disabled || joining !== null} onClick={async () => { if (await invitations.join(seat)) { setOpen(false); onJoined?.(); } }}>Assist</Button><Button size="sm" variant="ghost" disabled={joining !== null} onClick={() => invitations.hide(seat.seat_id)}>Not now</Button></div></section>)}
+      {invitations.error && <Banner tone="danger">{invitations.error.message}</Banner>}
     </div>, document.body)}
   </span>;
 }

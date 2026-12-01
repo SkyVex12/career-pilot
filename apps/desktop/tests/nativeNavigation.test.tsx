@@ -54,6 +54,26 @@ async function compact(mode: "toolbar" | "dot") {
   return ruby.closest(".session-window")!;
 }
 
+it("receives an assist invitation on Settings, keeps it on Debug, and joins the requested call", async () => {
+  const seat = { seat_id: "guest-17", session_id: "live-34", host_name: "Jamie Lee", title: "Design review", mode: "meeting", status: "admitted", expires_at: null };
+  let deliver!: () => void;
+  const incoming = new Promise(resolve => { deliver = () => resolve({ seats: [seat] }); });
+  ipc.api("GET", /^\/seats$/, () => incoming);
+  await setup();
+  await act(() => emit("copilot://open-settings"));
+  await screen.findByRole("heading", { name: "Settings" });
+  await act(async () => { deliver(); });
+  const notice = await screen.findByRole("region", { name: "Invitation to assist" });
+  expect(notice).toHaveTextContent("Jamie Lee invited you to assist with Design review");
+  expect(screen.getByRole("heading", { name: "Settings" })).toBeVisible();
+  fireEvent.keyDown(window, { key: "D", ctrlKey: true, shiftKey: true });
+  await screen.findByRole("heading", { name: "Debug" });
+  expect(screen.getAllByRole("region", { name: "Invitation to assist" })).toHaveLength(1);
+  await userEvent.click(within(notice).getByRole("button", { name: "Assist" }));
+  expect(ipc.calls.filter(call => call.cmd === "seat_join").map(call => call.args)).toEqual([{ request: { session_id: "live-34", seat_id: "guest-17" } }]);
+  expect(screen.queryByRole("region", { name: "Invitation to assist" })).not.toBeInTheDocument();
+});
+
 function holdRestore() {
   let complete!: () => void;
   let started = false;

@@ -69,7 +69,9 @@ export default function App() {
     [profile, setProfile] = useState(""),
     [tab, setTab] = useState("Companion"),
     [imported, setImported] = useState<ImportedQuestion | undefined>(),
-    [foreground, setForeground] = useState(true);
+    [foreground, setForeground] = useState(
+      AppState.currentState !== "background" && AppState.currentState !== "inactive",
+    );
   useEffect(() => {
     const sub = AppState.addEventListener("change", (s) =>
       setForeground(s === "active"),
@@ -683,6 +685,9 @@ export default function App() {
               </ScrollView>
             ) : (
               <AppShell
+                key={`${api.base}:${profile}`}
+                api={api}
+                foreground={foreground}
                 profiles={profiles}
                 profile={profile}
                 email={api.email}
@@ -697,7 +702,6 @@ export default function App() {
                 }
               >
                 <Workspace
-                  key={`${api.base}:${profile}`}
                   api={api}
                   url={gateway}
                   tab={tab}

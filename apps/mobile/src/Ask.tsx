@@ -12,6 +12,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { randomUUID } from "expo-crypto";
 import { Api } from "./api";
 import { RequestScope } from "./requestScope";
+import { AssistRequestOutlet } from "./useAssistInbox";
 import {
   Button,
   Card,
@@ -710,6 +711,7 @@ export function Ask({ api, visible = true, entry }: { api: Api; visible?: boolea
         }}
       >
         <SafeAreaView style={{ flex: 1, backgroundColor: c.bg }}>
+          {panel ? <AssistRequestOutlet onJoin={() => setPanel(null)} /> : null}
           <ScrollView
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={page}
@@ -909,6 +911,7 @@ export function Ask({ api, visible = true, entry }: { api: Api; visible?: boolea
         onRequestClose={closeSource}
       >
         <SafeAreaView style={{ flex: 1, backgroundColor: c.bg }}>
+          {source || sourceLoading ? <AssistRequestOutlet onJoin={closeSource} /> : null}
           <ScrollView contentContainerStyle={page}>
             <ScreenTitle
               title={source?.label ?? "Opening source"}

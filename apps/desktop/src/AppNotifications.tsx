@@ -6,7 +6,7 @@ import { Button, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 
 /** Persistent system notices share the toast stack, outside page layout and scrolling. */
-function Notification({ title, children, tone = "info", actions, onDismiss }: {
+export function Notification({ title, children, tone = "info", actions, onDismiss }: {
   title: string; children: ReactNode; tone?: "info" | "success" | "danger";
   actions?: ReactNode; onDismiss: () => void;
 }) {

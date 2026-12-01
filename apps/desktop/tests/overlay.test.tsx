@@ -8,6 +8,7 @@ import { emit } from "@tauri-apps/api/event";
 import { mockWindows } from "@tauri-apps/api/mocks";
 import { describe, expect, it, vi } from "vitest";
 import type { Numbered, UiEvent } from "../src/api";
+import { ASSIST_INVITATION_CHANNEL, type AssistInvitationMessage } from "../src/assistInvitationChannel";
 import { answerLines } from "../src/AnswerText";
 import Overlay, { ConversationView, passState } from "../src/Overlay";
 import { fromReplay } from "../src/session";
@@ -44,6 +45,34 @@ const twoQuestions = () => {
 };
 
 describe("the overlay's answers", () => {
+  it("shows assist requests in the live overlay and its open dialog without switching calls", async () => {
+    const main = new BroadcastChannel(ASSIST_INVITATION_CHANNEL);
+    const requests = [{ seatId: "incoming", hostName: "Jordan" }];
+    const received: AssistInvitationMessage[] = [];
+    main.onmessage = ({ data }: MessageEvent<AssistInvitationMessage>) => {
+      if (data.type === "snapshot") return;
+      received.push(data);
+      main.postMessage({ type: "snapshot", requests: data.type === "dismiss" ? [] : requests } satisfies AssistInvitationMessage);
+    };
+    try {
+      start(twoQuestions());
+      const notice = await screen.findByRole("region", { name: "Invitation to assist" });
+      expect(received).toContainEqual({ type: "request" });
+      expect(notice).toHaveTextContent("Jordan invited you to assist.");
+      await userEvent.click(screen.getByRole("button", { name: "End call" }));
+      const dialog = await screen.findByRole("alertdialog");
+      const inDialog = await within(dialog).findByRole("region", { name: "Invitation to assist" });
+      await userEvent.click(within(inDialog).getByRole("button", { name: "Open workspace" }));
+      expect(ipc.calls.some(call => call.cmd === "open_main_call")).toBe(true);
+      await userEvent.click(within(inDialog).getByRole("button", { name: "Dismiss invitation to assist notification" }));
+      await waitFor(() => expect(within(dialog).queryByRole("region", { name: "Invitation to assist" })).toBeNull());
+      expect(received).toContainEqual({ type: "dismiss", seatId: "incoming" });
+      expect(ipc.calls.some(call => ["end_session", "seat_join", "seat_leave"].includes(call.cmd))).toBe(false);
+    } finally {
+      main.close();
+    }
+  });
+
   it.each(["split", "stacked"])("revises mixed-speaker captions in the %s layout", async layout => {
     localStorage.setItem("overlay.layout", layout);
     const shared = { type: "transcript.partial", channel: "them", seg_id: 0 };
@@ -69,14 +98,14 @@ describe("the overlay's answers", () => {
     start([...twoQuestions(), srv({ type: "transcript.partial", channel: "them", seg_id: 0, text: "What would you monitor?" })]);
     const answers = await screen.findByRole("region", { name: "Suggestions" });
     const transcript = screen.getByRole("region", { name: "Transcript" });
-    expect(within(transcript).getByText("What would you monitor?")).toBeVisible();
+    expect(await within(transcript).findByText("What would you monitor?")).toBeVisible();
     expect(within(answers).getAllByRole("article")).toHaveLength(2);
     expect(screen.queryByRole("button", { name: /^(Answers|Transcript)$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Solve" })).not.toBeInTheDocument();
     await act(() => emit("copilot://event", srv({ type: "transcript.final", channel: "them", seg_id: 0, text: "What would you monitor first?", start_ms: 0, end_ms: 1500 })));
     await act(() => emit("copilot://event", delta("q2", "fast", " Track latency")));
-    expect(within(transcript).getByText("What would you monitor first?")).toBeVisible();
-    expect(within(answers).getByText("Track latency")).toBeVisible();
+    expect(await within(transcript).findByText("What would you monitor first?")).toBeVisible();
+    expect(await within(answers).findByText("Track latency")).toBeVisible();
     expect(screen.queryByRole("tab", { name: "Screen tools" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Capture screenshot" })).toBeVisible();
   });
