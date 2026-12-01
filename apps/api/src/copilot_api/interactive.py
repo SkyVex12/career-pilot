@@ -164,6 +164,7 @@ async def main() -> None:
     try:
         await runner.run()
     finally:
+        await svc.close_model_providers()
         await svc.pool.close()
         await svc.valkey.aclose()
 

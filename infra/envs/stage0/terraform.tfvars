@@ -20,25 +20,25 @@ valkey_image   = "public.ecr.aws/valkey/valkey:8.1-alpine"
 
 cognito_domain_prefix = "career-os-copilot-stage0"
 
-# The same models as the 2026-10-07 live test (.env.example).
+# Deep answers, job descriptions, packs, and post-call feedback use Terra Fast with reasoning off.
 openai_models = {
   detector = "gpt-6-luna"
   fast     = "gpt-6-luna"
-  deep     = "gpt-6.1-sol"
+  deep     = "gpt-6.1-terra"
   extract  = "gpt-6-astra"
-  job      = "gpt-6.1-sol"
-  pack     = "gpt-6.1-sol"
-  postcall = "gpt-6.1-sol"
+  job      = "gpt-6.1-terra"
+  pack     = "gpt-6.1-terra"
+  postcall = "gpt-6.1-terra"
   embed    = "text-embedding-3-large"
 }
 openai_reasoning = {
   detector = "none"
   fast     = "none"
-  deep     = "low"
+  deep     = "none"
   extract  = "medium"
-  job      = "low"
-  pack     = "medium"
-  postcall = "medium"
+  job      = "none"
+  pack     = "none"
+  postcall = "none"
 }
 openai_first_token_timeout_ms      = 3000
 openai_deep_first_token_timeout_ms = 6000

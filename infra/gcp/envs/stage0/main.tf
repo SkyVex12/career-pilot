@@ -136,6 +136,11 @@ locals {
       COPILOT_GATEWAY_DATABASE_URL = local.db_url["app_gateway"]
     })
     api = merge(local.data_env, {
+      COPILOT_MODEL_ROUTE_DEPLOYMENT = jsonencode({
+        models   = var.openai_models, reasoning = var.openai_reasoning
+        profiles = { expert = "terra-fast" }
+        inherits = merge({ screen_code = "deep" }, contains(keys(var.openai_models), "summary") ? {} : { summary = "detector" })
+      })
       HOST                         = "127.0.0.1"
       PORT                         = "8080"
       COPILOT_API_DATABASE_URL     = local.db_url["app_api"]

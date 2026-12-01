@@ -43,6 +43,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from copilot_evals.answer_eval import (
+    DEFAULT_GRADER,
     GRADE_SCHEMA,
     _pass_summary,  # pyright: ignore[reportPrivateUsage]
     add_cost,
@@ -50,6 +51,7 @@ from copilot_evals.answer_eval import (
     cell,
     format_cost,
     grade_cell,
+    grader_params,
     summarize_costs,
     summary_table,
     text_metrics,
@@ -62,7 +64,6 @@ QUESTIONS = COMPANY_DIR / "questions.toml"
 MEMORY = COMPANY_DIR / "memory.json"
 RESULTS = COMPANY_DIR / "results"
 MIGRATIONS = Path(__file__).resolve().parents[3] / "migrations"
-DEFAULT_GRADER = "gpt-6.1-sol"
 EVAL_USER = uuid.UUID("01a00000-be0c-7000-8000-0000000000c1")
 EVAL_EMPLOYER = uuid.UUID("01a00000-be0c-7000-8000-0000000000c2")
 EXAMPLES = ("su_update", "su_outbox_plan", "mt_why_sqs", "mt_outbox_how", "mt_sla", "mt_backfill")
@@ -465,7 +466,7 @@ async def grade(provider: Any, model: str, text: str) -> tuple[dict[str, Any], A
     req = LLMRequest(
         system=[SystemBlock(GRADER_SYSTEM)], content=text, max_tokens=500, json_schema=GRADE_SCHEMA
     )
-    params = {"reasoning": {"effort": "low"}, "max_output_tokens_extra": 2048}
+    params = grader_params(model)
     out: list[str] = []
     done: LLMDone | None = None
     async for chunk in provider.stream(model, req, params):

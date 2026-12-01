@@ -123,7 +123,7 @@ gateway's `prepared_answer_thresholds` default for that model id.
 Three of the benchmark's questions (process vs thread, database index, typing a URL) are
 general knowledge too; with the 14 they form the "not covered" group, summarized apart. The
 fast pass gets no question type, as a held pass does; the deep pass gets the labeled type and
-no memory block, as in Stage 0. A model (`--grader`, default gpt-6.1-sol) grades each answer
+no memory block, as in Stage 0. A model (`--grader`, default gpt-6.1-terra, Fast tier with reasoning off) grades each answer
 without knowing which prompt wrote it:
 
 | Criterion | Meaning |
@@ -283,7 +283,7 @@ that private directory. Unknown or cancelled usage retains conservative reservat
 Do not run concurrent phases against one private directory. A 45-minute interview takes
 45 minutes to replay. `--speed` changes timing and therefore makes a different experiment.
 The live run uses the configured gateway routes; preparation currently uses the priced
-`gpt-6.1-sol` extraction route. The independent judge is `gpt-6-astra`.
+`gpt-6.1-terra` Fast extraction route with reasoning off. The independent judge is `gpt-6-astra`.
 
 Phases can be resumed with `--phase prepare|replay|judge|report`. An incomplete replay
 restarts from the beginning to rebuild conversation state; partial judgments are resumed.

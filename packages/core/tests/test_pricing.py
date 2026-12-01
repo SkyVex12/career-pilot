@@ -228,8 +228,16 @@ def test_verified_new_model_fast_prices(model: str, tier: str) -> None:
     ) == Decimal("0.030500")
 
 
-def test_selected_expert_is_priced_and_account_rates_override_it(
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [("gpt-6.2-sol", "0.002500"), ("gpt-6.1-terra", "0.001250")],
+)
+@pytest.mark.parametrize("tier", ["fast", "priority"])
+def test_live_expert_rates_and_account_overrides(
     monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    tier: str,
+    expected: str,
 ) -> None:
     monkeypatch.delenv("COPILOT_MODEL_PRICES", raising=False)
     monkeypatch.delenv("COPILOT_TIER_PRICE_MULTIPLIERS", raising=False)
@@ -238,8 +246,8 @@ def test_selected_expert_is_priced_and_account_rates_override_it(
     def estimate(s: CoreSettings) -> Decimal | None:
         # 100 ordinary input, 100 30m writes, 4,000 reads, 40 output, Fast tier.
         return cost_usd(
-            "gpt-6.2-sol",
-            "fast",
+            model,
+            tier,
             4200,
             4000,
             40,
@@ -250,17 +258,17 @@ def test_selected_expert_is_priced_and_account_rates_override_it(
             cache_write_12h_tokens=0,
         )
 
-    assert estimate(settings) == Decimal("0.002500")
+    assert estimate(settings) == Decimal(expected)
     monkeypatch.setenv(
         "COPILOT_MODEL_PRICES",
-        '{"gpt-6.2-sol": {"input": 3, "cached": 0.15, "output": 15}}',
+        '{"' + model + '": {"input": 3, "cached": 0.15, "output": 15}}',
     )
     custom = CoreSettings(_env_file=None)  # pyright: ignore[reportCallIssue]
     assert estimate(custom) == Decimal("0.003750")
     assert (
         cost_usd(
-            "gpt-6.2-sol",
-            "fast",
+            model,
+            tier,
             4200,
             4000,
             40,

@@ -766,7 +766,7 @@ async def test_role_attributes_and_privileges(db: Db) -> None:
     )
     assert {o["owner"] for o in owners} == {"app_owner"}
 
-    # Gateway: SELECT on exactly its five tables, and no writes anywhere.
+    # The gateway has table-level SELECT only on these relations.
     grants = await db.conn.fetch(
         "select table_name, privilege_type from information_schema.role_table_grants"
         " where grantee = 'app_gateway' and table_schema = 'app'"
@@ -776,6 +776,7 @@ async def test_role_attributes_and_privileges(db: Db) -> None:
         for t in GATEWAY_TABLE_GRANTS
         | {
             "career_os_people",
+            "model_route_policy",
             "workspaces",
             "account_identities",
             "workspace_memberships",

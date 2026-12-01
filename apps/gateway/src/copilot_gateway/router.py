@@ -20,14 +20,13 @@ from dataclasses import replace
 from typing import Any, Literal
 
 from copilot_core.llm import (
-    REASONING_HEADROOM,
     AttemptHook,
     FallbackHook,
     LLMProvider,
     ModelRouter,
     Route,
 )
-from copilot_core.providers import make_providers, openai_params
+from copilot_core.providers import make_providers, openai_generation_params
 from copilot_gateway.config import Settings, fastest_deep_tier
 from copilot_gateway.detector import DecisionsRoute
 
@@ -69,24 +68,27 @@ def _model_ids(settings: Settings, provider: str, job: str, family: Family) -> t
     return model, model
 
 
+def _managed_tier(settings: Settings, job: str) -> str | None:
+    if job in ("screen", "deep_light"):
+        job = "fast"
+    elif job == "screen_code" and not settings.screen_code_model:
+        job = "deep"
+    elif job == "summary" and not settings.openai_summary_model:
+        job = "detector"
+    return settings.managed_openai_tiers.get(job)
+
+
 def job_params(settings: Settings, provider: str, job: str) -> dict[str, Any]:
     if job == "adaptive_expert":
         expert = settings.adaptive_expert_route
         if expert is None:
             raise ValueError("The adaptive expert route is not configured")
         if provider == "openai":
-            expert_params: dict[str, Any] = {}
-            if expert.reasoning is not None:
-                expert_params["reasoning"] = {"effort": expert.reasoning}
-                if expert.reasoning != "none":
-                    expert_params[REASONING_HEADROOM] = settings.openai_reasoning_headroom_tokens
-            if expert.service_tier is not None:
-                expert_params["service_tier"] = expert.service_tier
-            return expert_params
+            return openai_generation_params(settings, expert.reasoning, expert.service_tier)
         # Non-OpenAI fallback providers retain the existing deep-family policy.
         job = "deep"
     if provider == "openai":
-        params = openai_params(settings, OPENAI_JOB.get(job, job))
+        model, effort = settings.openai_route(OPENAI_JOB.get(job, job))
         tier = {
             "fast": settings.openai_fast_service_tier,
             "deep_light": settings.openai_fast_service_tier,
@@ -94,16 +96,19 @@ def job_params(settings: Settings, provider: str, job: str) -> dict[str, Any]:
         }.get(job)
         if job == "screen_code":
             # Resolve the actual screen model; an explicit deep-tier override still wins.
+            model = settings.screen_code_model or model
             tier = (
                 settings.openai_deep_service_tier
                 if "openai_deep_service_tier" in settings.model_fields_set
-                else fastest_deep_tier(settings.screen_code_model or settings.openai_deep_model)
+                else fastest_deep_tier(model)
             )
-        if tier is not None:
-            params = {**params, "service_tier": tier}
-        if job == "screen_code" and settings.screen_code_reasoning is not None:
-            params = {**params, "reasoning": {"effort": settings.screen_code_reasoning}}
-        return params
+            if settings.screen_code_reasoning is not None:
+                effort = settings.screen_code_reasoning
+            elif settings.managed_screen_code_inherit_no_effort:
+                effort = None
+            elif settings.screen_code_model and fastest_deep_tier(model) == "fast":
+                effort = "none"
+        return openai_generation_params(settings, effort, _managed_tier(settings, job) or tier)
     params: dict[str, Any] = {}
     if job == "deep":
         # Sonnet 5.5 rejects thinking {type: "disabled"}; `between_tools` is its lowest
@@ -159,7 +164,7 @@ def build_routes(settings: Settings, providers: Sequence[LLMProvider]) -> dict[s
             job_routes.append(Route(provider, primary, params, first_token_timeout_s=timeout))
             if i == 0:
                 retry_params = params
-                tier = retry_tiers.get(job)
+                tier = _managed_tier(settings, job) or retry_tiers.get(job)
                 if provider.name == "openai" and tier:
                     retry_params = {**params, "service_tier": tier}
                 job_routes.append(

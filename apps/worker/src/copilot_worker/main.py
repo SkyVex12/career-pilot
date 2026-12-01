@@ -79,6 +79,7 @@ async def main() -> None:
         ),
         runs=JobRuns(ctx.pool),
         ctx=ctx,
+        job_context=ctx.for_job,
         concurrency=settings.concurrency,
         receive_wait_s=settings.receive_wait_s,
         heartbeat_s=settings.heartbeat_s,

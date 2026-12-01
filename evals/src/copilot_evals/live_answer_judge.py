@@ -134,11 +134,16 @@ class Judge:
     def id(self) -> str:
         return fingerprint(asdict(self))[:16]
 
+    def service_tier(self, override: str | None) -> str:
+        if override is not None:
+            return override
+        return "fast" if model_key(self.model) == "gpt-6.1-terra" else "standard"
+
 
 def judge_spec(value: str) -> Judge:
     model, sep, effort = value.rpartition(":")
     if not sep or not model or effort not in ("none", "minimal", "low", "medium", "high"):
-        raise argparse.ArgumentTypeError("Use MODEL:REASONING, e.g. gpt-6.2-sol:low")
+        raise argparse.ArgumentTypeError("Use MODEL:REASONING, e.g. gpt-6.1-terra:none")
     return Judge(model, effort)
 
 
@@ -568,8 +573,9 @@ async def judge_pair(
     provider: Any, judge: Judge, payload: dict[str, Any], args: argparse.Namespace
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"reasoning": {"effort": judge.reasoning}}
-    if args.tier != "standard":
-        params["service_tier"] = args.tier
+    tier = judge.service_tier(args.tier)
+    if tier != "standard":
+        params["service_tier"] = tier
     text: list[str] = []
     done: LLMDone | None = None
     async with asyncio.timeout(args.timeout):
@@ -584,6 +590,8 @@ async def judge_pair(
                 text.append(chunk)
     if done is None or done.stop_reason not in (None, "end_turn", "stop"):
         raise ValueError("Judge response did not complete normally")
+    if tier == "fast" and done.service_tier not in ("fast", "priority"):
+        raise ValueError("Judge did not serve the requested Fast tier")
     return validate_judgment(json.loads("".join(text)), payload)
 
 
@@ -777,7 +785,8 @@ async def execute(
         },
         "timeout": args.timeout,
         "max_output_tokens": args.max_output_tokens,
-        "tier": args.tier,
+        "tier": args.tier or "model_default",
+        "judge_tiers": {judge.id: judge.service_tier(args.tier) for judge in args.judge},
         "budget_limit_usd": args.max_cost,
         "currency_cutoff_disabled": args.max_cost is None,
         "model_prices": {
@@ -1007,7 +1016,11 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument(
         "--max-output-tokens", type=int, default=6000, help="Total output INCLUDING reasoning"
     )
-    cli.add_argument("--tier", choices=("standard", "fast"), default="standard")
+    cli.add_argument(
+        "--tier",
+        choices=("standard", "fast"),
+        help="Override all judge tiers. By default Terra uses Fast and other models use Standard.",
+    )
     cli.add_argument(
         "--prices", type=Path, help="Verified model-to-ModelPrice JSON; no guessed rates"
     )

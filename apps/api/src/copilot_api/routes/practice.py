@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from copilot_api.deps import AccountDep, Services, SvcDep, UserDep, require_link
+from copilot_api.deps import AccountDep, Services, SvcDep, UserDep, interactive_router, require_link
 from copilot_api.routes import ask
 from copilot_core import jobs, operations, practice
 from copilot_core.ask import Scope, semantic_window
@@ -21,8 +21,7 @@ from copilot_core.languages import (
     recognition_supported,
     validate_language,
 )
-from copilot_core.llm import LLMRequest, ModelRouter, Route
-from copilot_core.providers import make_providers, openai_params
+from copilot_core.llm import LLMRequest
 
 router = APIRouter(prefix="/practice", tags=["practice"], dependencies=[Depends(require_link)])
 _running: dict[UUID, asyncio.Task[Any]] = {}
@@ -393,22 +392,7 @@ async def delete_session(sid: UUID, svc: SvcDep, user: UserDep, account: Account
 
 
 async def complete(svc: Services, request: LLMRequest) -> dict[str, Any]:
-    providers = make_providers(svc.settings, timeout_s=120)
-    try:
-        routes: list[Route] = []
-        for provider in providers:
-            if provider.name == "openai":
-                model, _ = svc.settings.openai_route("pack")
-                params = openai_params(svc.settings, "pack")
-            else:
-                model = (
-                    svc.settings.bedrock_sonnet_model
-                    if provider.name == "bedrock"
-                    else svc.settings.sonnet_model
-                )
-                params = {"thinking": {"type": "adaptive"}}
-            routes.append(Route(provider, model, params))
-        model_router = ModelRouter({"practice": routes}, first_token_timeout_s=60)
+    async with interactive_router(svc, "practice") as model_router:
         text, done = await model_router.complete("practice", request)
         if done.stop_reason == "max_tokens":
             raise practice.PracticeError("Provider response exceeded its limit")
@@ -416,11 +400,6 @@ async def complete(svc: Services, request: LLMRequest) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise practice.PracticeError("Provider response was not an object")
         return cast(dict[str, Any], data)
-    finally:
-        for provider in providers:
-            client = getattr(provider, "client", None)
-            if client is not None:
-                await client.close()
 
 
 async def generate(

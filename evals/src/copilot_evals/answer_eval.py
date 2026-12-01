@@ -43,13 +43,14 @@ import tomllib
 from dataclasses import dataclass
 from typing import Any, cast
 
+from copilot_core.pricing import model_key
 from copilot_evals.benchdata import BENCH_DIR, load_profile, load_script
 from copilot_evals.detector_eval import cases
 
 ANSWERS_DIR = BENCH_DIR.parent / "answers"
 RESULTS = ANSWERS_DIR / "results"
 QUESTIONS = ANSWERS_DIR / "questions.toml"
-DEFAULT_GRADER = "gpt-6.1-sol"
+DEFAULT_GRADER = "gpt-6.1-terra"
 EXAMPLES = ("incident", "rate_limiter", "idempotency", "learn_fast", "salary", "why_company")
 # Benchmark questions the profile has no story or fact for: general knowledge only.
 UNCOVERED_BENCH = frozenset({"process_thread", "index", "url"})
@@ -283,6 +284,12 @@ def grader_input(digest: str, pack: str, item: Item, pass_: str, answer: str) ->
     return "\n\n".join(parts)
 
 
+def grader_params(model: str) -> dict[str, Any]:
+    if model_key(model) == DEFAULT_GRADER:
+        return {"reasoning": {"effort": "none"}, "service_tier": "fast"}
+    return {"reasoning": {"effort": "low"}, "max_output_tokens_extra": 2048}
+
+
 async def grade(
     provider: Any, model: str, digest: str, pack: str, item: Item, pass_: str, answer: str
 ) -> tuple[dict[str, Any], Any]:
@@ -294,7 +301,7 @@ async def grade(
         max_tokens=500,
         json_schema=GRADE_SCHEMA,
     )
-    params = {"reasoning": {"effort": "low"}, "max_output_tokens_extra": 2048}
+    params = grader_params(model)
     out: list[str] = []
     done: LLMDone | None = None
     async for chunk in provider.stream(model, req, params):

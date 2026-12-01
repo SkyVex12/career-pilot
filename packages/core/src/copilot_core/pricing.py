@@ -9,7 +9,7 @@ snapshot like `gpt-6-luna-2026-09-01` uses the `gpt-6-luna` price. The tier mult
 whole price. Model-specific keys such as `gpt-6-luna:fast` override generic tiers;
 there is no universal Priority/Fast multiplier. Flex and Batch default to half.
 
-Claude prices and the selected adaptive expert model are built in. Other OpenAI models
+Claude prices and the current and previous adaptive expert rates are built in. Other OpenAI models
 use COPILOT_MODEL_PRICES in .env (.env.example lists its suggested models). Configuration
 overrides the built-in rates. Unknown models stay unpriced and are logged at startup.
 
@@ -42,8 +42,9 @@ DEFAULT_PRICES: dict[str, ModelPrice] = {
     "claude-sonnet-5-5": ModelPrice(input=2.0, cached=0.20, output=10.0),
     "claude-sonnet-5": ModelPrice(input=2.0, cached=0.20, output=10.0),
     "claude-opus-5-5": ModelPrice(input=4.0, cached=0.20, output=20.0),
-    # Selected live expert, short-context Standard rates verified 2026-11-26:
-    # https://developers.openai.com/api/docs/pricing.md
+    # Standard list rates for the current expert and historical Sol receipts.
+    # https://developers.openai.com/api/docs/models/gpt-6.1-terra
+    "gpt-6.1-terra": ModelPrice(input=1.0, cached=0.05, output=5.0),
     "gpt-6.2-sol": ModelPrice(input=2.0, cached=0.10, output=10.0),
 }
 
@@ -65,6 +66,7 @@ DEFAULT_TIERS: dict[str, float] = {
         f"{model}:{tier}": 2.0
         for model in (
             "gpt-6-luna",
+            "gpt-6.1-terra",
             "gpt-6-sol",
             "gpt-6.1-sol",
             "gpt-6-astra",

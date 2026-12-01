@@ -21,8 +21,9 @@ Three parts, each a score:
 - answers (live): the lines with a `check` get a short answer (and with --deep the detailed
   one) from the gateway's own prompt builders and routes; each pattern is a check.
 
-Live parts cost about $0.0001 a detector call and $0.0003 a short answer on gpt-6-luna; a
-detailed answer on gpt-6.1-sol about $0.006. Each run adds its cost up.
+Live parts cost about $0.0001 per detector call and $0.0003 per short answer on gpt-6-luna.
+The cost of a detailed answer depends on the configured route and output length.
+Each run totals its cost.
 """
 
 import argparse

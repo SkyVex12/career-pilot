@@ -303,11 +303,18 @@ module "api" {
   log_retention_days = var.log_retention_days
   memory_reservation = 128
   memory             = 384
-  environment        = merge(local.common_env, local.data_env, { HOST = "127.0.0.1", PORT = "8080" })
-  secrets            = { COPILOT_API_DATABASE_URL = "${local.db}:api_url::" }
-  secret_arns        = [local.db]
-  task_policy_json   = data.aws_iam_policy_document.api.json
-  health_check       = local.python_health["api"]
+  environment = merge(local.common_env, local.data_env, {
+    HOST = "127.0.0.1", PORT = "8080"
+    COPILOT_MODEL_ROUTE_DEPLOYMENT = jsonencode({
+      models   = var.openai_models, reasoning = var.openai_reasoning
+      profiles = { expert = "terra-fast" }
+      inherits = merge({ screen_code = "deep" }, contains(keys(var.openai_models), "summary") ? {} : { summary = "detector" })
+    })
+  })
+  secrets          = { COPILOT_API_DATABASE_URL = "${local.db}:api_url::" }
+  secret_arns      = [local.db]
+  task_policy_json = data.aws_iam_policy_document.api.json
+  health_check     = local.python_health["api"]
 }
 
 module "worker" {

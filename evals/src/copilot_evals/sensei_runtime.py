@@ -205,7 +205,9 @@ class MeteredProvider:
     async def prewarm(
         self, model: str, req: LLMRequest, params: Mapping[str, Any]
     ) -> LLMDone | None:
-        ticket = self.budget.reserve(model, asdict(req), 0)
+        ticket = self.budget.reserve(
+            model, asdict(req), 0, str(params.get("service_tier", "standard"))
+        )
         try:
             done: LLMDone | None = await self.inner.prewarm(model, req, params)
         except Exception as error:
@@ -313,9 +315,11 @@ async def prepare(directory: Path, resume: str, jd: str) -> None:
     from copilot_worker.memory import render_digest, replace_resume_nodes
     from copilot_worker.packs import build_interview_pack
 
-    # The local extract route has no published price in the configured price table.
-    # Use the priced pack model for this newly created benchmark profile only.
-    settings = WorkerSettings(openai_extract_model="gpt-6.1-sol", llm_first_token_timeout_s=120)
+    settings = WorkerSettings(
+        openai_extract_model="gpt-6.1-terra",
+        openai_extract_reasoning="none",
+        llm_first_token_timeout_s=120,
+    )
     budget = Budget(directory, settings)
     providers = [MeteredProvider(p, budget) for p in make_providers(settings, timeout_s=120)]
     router = build_router(settings, providers)
