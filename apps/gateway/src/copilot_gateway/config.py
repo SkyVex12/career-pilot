@@ -14,8 +14,10 @@ from copilot_core.config import CoreSettings, ReasoningEffort, split_list
 from copilot_core.pricing import model_key
 
 
-def fastest_deep_tier(model: str | None) -> Literal["ultrafast"] | None:
-    """Only opt documented models into Ultrafast; unknown models keep their default."""
+def fastest_deep_tier(model: str | None) -> Literal["fast", "ultrafast"] | None:
+    """Use the supported fast tier for a configured deep model."""
+    if model and model_key(model) == "gpt-6.1-terra":
+        return "fast"
     # Verified 2026-11-26: https://developers.openai.com/api/docs/guides/ultrafast-mode
     if model and model_key(model) in {
         "gpt-6.2-sol",
@@ -99,9 +101,9 @@ def _default_adaptive_expert(values: dict[str, Any]) -> AdaptiveExpertRoute | No
     if not _openai_only(values):
         return None
     return AdaptiveExpertRoute(
-        model="gpt-6.2-sol",
-        reasoning="low",
-        service_tier="ultrafast",
+        model="gpt-6.1-terra",
+        reasoning="none",
+        service_tier="fast",
         retry_tier="fast",
         first_token_timeout_ms=20000,
         hedge_ms=None,
@@ -205,7 +207,11 @@ class Settings(CoreSettings):
     # token normally comes within 4.2 s. A hedge costs one more deep call, 1.75x on Priority,
     # on the few that stall. None: retry only after the timeout, on the same tier.
     deep_hedge_ms: int | None = 4500
-    openai_deep_retry_tier: str | None = "priority"
+    openai_deep_retry_tier: str | None = Field(
+        default_factory=lambda data: (
+            "fast" if fastest_deep_tier(data.get("openai_deep_model")) == "fast" else "priority"
+        )
+    )
     # In standups and meetings, a question that addresses the user by name waits this long
     # for the detector, then shows as `respond` (detector.named_or_model). None: off.
     name_address_grace_ms: int | None = 1000

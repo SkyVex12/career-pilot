@@ -37,26 +37,25 @@ google_oauth_client_id = "869820620165-h5j6m5ietjjb2d3ipfvfj7kft4mkei14.apps.goo
 # (ARCHITECTURE.md, "Email sign-in"), apply, then fill the new secrets before the next deploy.
 # email_from = "Copilot <sign-in@example.com>"
 
-# The models of the team's local .env (October 2026): the 2026-10-07 live test's, with memory
-# extraction on gpt-6-sol and low reasoning for the background jobs.
+# The gateway and worker use Terra Fast with reasoning off for deep and background calls.
 openai_models = {
   detector = "gpt-6-luna"
   fast     = "gpt-6-luna"
-  deep     = "gpt-6.1-sol"
-  extract  = "gpt-6-sol"
-  job      = "gpt-6.1-sol"
-  pack     = "gpt-6.1-sol"
-  postcall = "gpt-6.1-sol"
+  deep     = "gpt-6.1-terra"
+  extract  = "gpt-6.1-terra"
+  job      = "gpt-6.1-terra"
+  pack     = "gpt-6.1-terra"
+  postcall = "gpt-6.1-terra"
   embed    = "text-embedding-3-large"
 }
 openai_reasoning = {
   detector = "none"
   fast     = "none"
-  deep     = "low"
-  extract  = "low"
-  job      = "low"
-  pack     = "low"
-  postcall = "low"
+  deep     = "none"
+  extract  = "none"
+  job      = "none"
+  pack     = "none"
+  postcall = "none"
 }
 openai_first_token_timeout_ms      = 3000
 openai_deep_first_token_timeout_ms = 6000

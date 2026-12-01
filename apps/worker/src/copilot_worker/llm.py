@@ -4,9 +4,8 @@ Opus for memory extraction; Sonnet for job descriptions, session packs and post-
 On Bedrock each job tries the Flex tier first and then Standard; the direct API, which has no
 Flex tier, comes last on Standard. Thinking is adaptive (neither model accepts it off).
 
-OpenAI routes take their model and reasoning effort per job from settings
-(`COPILOT_OPENAI_<JOB>_MODEL`, `..._REASONING`), on the default tier; the Claude-only
-settings (adaptive thinking, effort, Flex) never reach them.
+OpenAI routes use the configured model and reasoning effort for each job.
+The shared OpenAI request settings select Fast for Terra.
 """
 
 import json

@@ -11,6 +11,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from pydantic import ValidationError
 
+from copilot_api import deps
 from copilot_api.deps import current_account, current_user, require_link, services
 from copilot_api.routes import ask as routes
 from copilot_core import ask
@@ -74,6 +75,7 @@ def ask_api():
     conn.fetch = AsyncMock(return_value=[])
     conn.execute = AsyncMock()
     svc = MagicMock()
+    svc.model_policy = None
     svc.crypto.decrypt = AsyncMock(return_value="decrypted")
     svc.crypto.encrypt = AsyncMock(return_value=(b"sealed", 1))
 
@@ -237,8 +239,8 @@ async def test_answer_stream_reports_provisional_text_and_closes_provider(ask_ap
     provider.name = "openai"
     provider.client.close = AsyncMock()
     svc.settings.openai_route.return_value = ("model", {})
-    monkeypatch.setattr(routes, "make_providers", lambda *a, **kw: [provider])
-    monkeypatch.setattr(routes, "openai_params", lambda *a: {})
+    monkeypatch.setattr(deps, "make_providers", lambda *a, **kw: [provider])
+    monkeypatch.setattr(deps, "openai_params", lambda *a: {})
 
     async def stream(*args):
         yield "First part [S1]"
@@ -247,7 +249,7 @@ async def test_answer_stream_reports_provisional_text_and_closes_provider(ask_ap
 
     router = MagicMock()
     router.stream = stream
-    monkeypatch.setattr(routes, "ModelRouter", lambda *a, **kw: router)
+    monkeypatch.setattr(deps, "ModelRouter", lambda *a, **kw: router)
     progress = AsyncMock()
     result = await routes.answer(svc, "question", [], [], progress)
     assert result == "First part [S1] and the rest."
@@ -300,7 +302,43 @@ async def test_no_model_provider_has_actionable_configuration_guidance(ask_api, 
     from copilot_core.llm import AllRoutesFailedError
 
     _, svc, _, _ = ask_api
-    monkeypatch.setattr(routes, "make_providers", lambda *args, **kwargs: [])
+    monkeypatch.setattr(deps, "make_providers", lambda *args, **kwargs: [])
     with pytest.raises(AllRoutesFailedError) as failure:
         await routes.answer(svc, "Explain DNS", [], [])
     assert "model configuration" in routes.generation_error(failure.value, "answer")
+
+
+async def test_ask_and_practice_resolve_pack_per_response_and_share_provider(ask_api, monkeypatch):
+    from copilot_api.config import ApiSettings
+    from copilot_core.model_routes import apply_model_routes
+
+    _, svc, _, _ = ask_api
+    base = ApiSettings(env="test", openai_pack_model="gpt-6.1-terra")
+    svc.settings = base
+    svc.model_policy = MagicMock()
+    svc.model_policy.settings_for = AsyncMock(
+        side_effect=[
+            apply_model_routes(base, {"pack": "sol-ultrafast"}),
+            apply_model_routes(base, {"pack": "terra-standard"}),
+        ]
+    )
+    svc.model_providers = None
+    provider = MagicMock()
+    provider.name = "openai"
+    provider.client.close = AsyncMock()
+    factory = MagicMock(return_value=[provider])
+    monkeypatch.setattr(deps, "make_providers", factory)
+    async with (
+        deps.interactive_router(svc, "ask") as first,
+        deps.interactive_router(svc, "practice") as second,
+    ):
+        assert second.routes["practice"][0].model == "gpt-6.1-terra"
+        assert second.routes["practice"][0].params["service_tier"] == "default"
+        assert first.routes["ask"][0].model == "gpt-6.2-sol"
+        assert first.routes["ask"][0].params["service_tier"] == "ultrafast"
+        assert first.routes["ask"][0].provider is second.routes["practice"][0].provider
+    factory.assert_called_once_with(base, timeout_s=120)
+    svc.model_policy.settings_for.assert_awaited_with(base, svc.pool)
+    provider.client.close.assert_not_awaited()
+    await deps.Services.close_model_providers(svc)
+    provider.client.close.assert_awaited_once()

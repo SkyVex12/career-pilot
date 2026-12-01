@@ -15,8 +15,9 @@ import httpx2
 import openai
 from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
 
-from copilot_core.config import CoreSettings
+from copilot_core.config import CoreSettings, ReasoningEffort
 from copilot_core.llm import REASONING_HEADROOM, AnthropicProvider, LLMProvider, OpenAIProvider
+from copilot_core.pricing import model_key
 
 log = logging.getLogger(__name__)
 
@@ -54,16 +55,27 @@ def openai_client(settings: CoreSettings, timeout_s: float = 30.0) -> openai.Asy
     )
 
 
-def openai_params(settings: CoreSettings, job: str) -> dict[str, Any]:
-    """An OpenAI route's request fields: the job's reasoning effort, if set, and output-token
-    headroom for the reasoning."""
-    _, effort = settings.openai_route(job)
-    if effort is None:
-        return {}
-    params: dict[str, Any] = {"reasoning": {"effort": effort}}
-    if effort != "none":
-        params[REASONING_HEADROOM] = settings.openai_reasoning_headroom_tokens
+def openai_generation_params(
+    settings: CoreSettings, effort: ReasoningEffort | None, service_tier: str | None
+) -> dict[str, Any]:
+    """Serialize a route's resolved settings and reserve output headroom only for reasoning."""
+    params: dict[str, Any] = {}
+    if service_tier is not None:
+        params["service_tier"] = service_tier
+    if effort is not None:
+        params["reasoning"] = {"effort": effort}
+        if effort != "none":
+            params[REASONING_HEADROOM] = settings.openai_reasoning_headroom_tokens
     return params
+
+
+def openai_params(settings: CoreSettings, job: str) -> dict[str, Any]:
+    """Default request settings for API and worker jobs."""
+    model, effort = settings.openai_route(job)
+    tier = settings.managed_openai_tiers.get(job)
+    if tier is None and model_key(model) == "gpt-6.1-terra":
+        tier = "fast"
+    return openai_generation_params(settings, effort, tier)
 
 
 def make_providers(settings: CoreSettings, timeout_s: float = 30.0) -> list[LLMProvider]:

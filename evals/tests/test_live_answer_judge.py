@@ -675,3 +675,55 @@ def test_nested_configuration_exception_keeps_only_safe_failure_metadata() -> No
     assert record["exception"]["type"] == "RuntimeError"
     assert record["exception"]["cause"]["type"] == "MockAPIStatusError"
     assert "SECRET" not in json.dumps(record)
+
+
+@pytest.mark.parametrize(
+    ("model", "override", "expected", "served"),
+    [
+        ("gpt-6.1-terra", None, "fast", "fast"),
+        ("gpt-6.1-terra-2026-08-01", None, "fast", "priority"),
+        ("gpt-6.1-terra", "standard", "standard", "standard"),
+        ("gpt-6.1-terra", None, "fast", "standard"),
+    ],
+)
+async def test_terra_judge_reserves_and_prices_its_actual_tier(
+    tmp_path, model, override, expected, served
+):
+    args = arguments(tmp_path, count=1)
+    args.judge = [judge.judge_spec(model + ":none")]
+    if override is None:
+        assert args.tier is None
+    else:
+        args.tier = override
+    args.reps = 1
+    settings = fixture_settings()
+    settings.model_prices["gpt-6.1-terra"] = ModelPrice(input=1, cached=0.05, output=5)
+    settings.tier_price_multipliers = {"standard": 1, "fast": 2, "priority": 2}
+
+    class Provider:
+        name = "openai"
+
+        async def stream(self, name, req, params):
+            assert name == model
+            assert params.get("service_tier", "standard") == expected
+            assert params["reasoning"] == {"effort": "none"}
+            pending = json.loads((args.out / "cost.json").read_text("utf-8"))[0]
+            assert pending["status"] == "reserved"
+            tokens = pending["reservation_input_tokens"]
+            rate = 2 if expected == "fast" else 1
+            bound = rate * (2.5 * tokens + 5 * req.max_tokens) / 1_000_000
+            assert pending["charged_usd"] == pytest.approx(bound, abs=0.000001)
+            yield json.dumps(valid_response(json.loads(req.content)))
+            usage = LLMUsage(input_tokens=1000, output_tokens=100, cache_write_tokens=0)
+            yield LLMDone(usage, "stop", provider="openai", model=name, service_tier=served)
+
+    await judge.execute(args, provider=Provider(), settings=settings)
+    identity = json.loads((args.out / "identity.json").read_text("utf-8"))
+    assert identity["judge_tiers"] == {args.judge[0].id: expected}
+    receipt = json.loads((args.out / "cost.json").read_text("utf-8"))[0]
+    assert receipt["status"] == "usage"
+    assert receipt["tier"] == served
+    cost = 0.0015 if served == "standard" else 0.003
+    assert receipt["charged_usd"] == pytest.approx(cost)
+    summary = json.loads((args.out / "progress.json").read_text("utf-8"))
+    assert summary["validated_jobs"] == int(served == expected or served == "priority")

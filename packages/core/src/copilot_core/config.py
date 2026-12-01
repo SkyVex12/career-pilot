@@ -145,6 +145,12 @@ class CoreSettings(BaseSettings):
     openai_job_model: str | None = None  # job description to company, title, summary
     openai_pack_model: str | None = None
     openai_postcall_model: str | None = None  # post-call summary and feedback
+    # Display-only defaults for the staff API. Provider credentials stay on inference services.
+    model_route_deployment: dict[str, dict[str, str]] = Field(default_factory=dict)
+    # Populated on a copy at the beginning of a session, job, or interactive request.
+    managed_openai_routes: dict[str, str] = Field(default_factory=dict, exclude=True)
+    managed_openai_tiers: dict[str, str] = Field(default_factory=dict, exclude=True)
+    managed_screen_code_inherit_no_effort: bool = Field(default=False, exclude=True)
     openai_detector_reasoning: ReasoningEffort | None = None
     openai_fast_reasoning: ReasoningEffort | None = None
     openai_deep_reasoning: ReasoningEffort | None = None
@@ -292,7 +298,10 @@ class CoreSettings(BaseSettings):
                 f"COPILOT_OPENAI_{job.upper()}_MODEL is not set; it is needed when openai is "
                 "in COPILOT_LLM_PROVIDERS (see .env.example)"
             )
-        return str(model), getattr(self, f"openai_{job}_reasoning")
+        effort = getattr(self, f"openai_{job}_reasoning")
+        if effort is None and model_key(model) == "gpt-6.1-terra":
+            effort = "none"
+        return str(model), effort
 
     @property
     def cognito_issuer(self) -> str | None:

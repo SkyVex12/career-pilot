@@ -19,7 +19,7 @@ the app can still link the account.
 """
 
 import logging
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -49,7 +49,10 @@ from copilot_core.auth import CAREER_OS, AuthError, Principal, TokenVerifier, be
 from copilot_core.careeros import CareerOsClient
 from copilot_core.crypto import UserCrypto
 from copilot_core.db import Conn, actor_account, user_tx
+from copilot_core.llm import LLMProvider, ModelRouter, Route
+from copilot_core.model_routes import ModelRoutePolicy
 from copilot_core.packs import Digest
+from copilot_core.providers import make_providers, openai_params
 from copilot_core.storage import ObjectStore
 from copilot_core.valkey_client import Valkey
 
@@ -69,10 +72,16 @@ class Services:
     email: EmailSignIn | None = None  # None: COPILOT_EMAIL_SIGN_IN is off
     cos_sign_in: CareerOsSignIn | None = None  # None: the stage has no Career-OS sign-in
     tokens: TokenService | None = None  # the API's own tokens, when either of the two is on
+    model_policy: ModelRoutePolicy | None = None
+    model_providers: Sequence[LLMProvider] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.queue, pack_operations.ObservedQueue):
             self.queue = pack_operations.ObservedQueue(self.queue, self.valkey)
+
+    async def close_model_providers(self) -> None:
+        await _close_providers(self.model_providers or ())
+        self.model_providers = None
 
     @asynccontextmanager
     async def tx(
@@ -131,6 +140,44 @@ class Services:
             "select current_revision_id from app.resume_versions where id=$1", version
         )
         await self.accept(conn, jobs.resume_extract(uid, version, sha, resume_revision_id=revision))
+
+
+async def _close_providers(providers: Sequence[LLMProvider]) -> None:
+    for provider in providers:
+        client = getattr(provider, "client", None)
+        if client is not None:
+            await client.close()
+
+
+@asynccontextmanager
+async def interactive_router(svc: Services, job: str) -> AsyncGenerator[ModelRouter]:
+    """Pin the pack model for one Ask or practice response, including its fallbacks."""
+    if svc.model_policy is None:
+        settings = svc.settings
+        providers = make_providers(settings, timeout_s=120)
+    else:
+        settings = await svc.model_policy.settings_for(svc.settings, svc.pool)
+        if svc.model_providers is None:
+            svc.model_providers = make_providers(svc.settings, timeout_s=120)
+        providers = svc.model_providers
+    try:
+        routes: list[Route] = []
+        for provider in providers:
+            if provider.name == "openai":
+                model, _ = settings.openai_route("pack")
+                params = openai_params(settings, "pack")
+            else:
+                model = (
+                    settings.bedrock_sonnet_model
+                    if provider.name == "bedrock"
+                    else settings.sonnet_model
+                )
+                params = {"thinking": {"type": "adaptive"}}
+            routes.append(Route(provider, model, params))
+        yield ModelRouter({job: routes}, first_token_timeout_s=60)
+    finally:
+        if svc.model_policy is None:
+            await _close_providers(providers)
 
 
 def services(request: Request) -> Services:

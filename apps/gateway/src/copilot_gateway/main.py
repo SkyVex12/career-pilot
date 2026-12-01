@@ -18,7 +18,9 @@ from copilot_core.embed import Embedder
 from copilot_core.identities import Identities
 from copilot_core.jobs import SqsJobQueue
 from copilot_core.llm import ModelRouter
+from copilot_core.model_routes import ModelRoutePolicy
 from copilot_core.pricing import missing_prices
+from copilot_core.providers import make_providers
 from copilot_gateway.auth import make_verifier
 from copilot_gateway.companionrelay import CompanionRelay
 from copilot_gateway.config import Settings
@@ -94,7 +96,8 @@ async def open_pool(settings: Settings) -> asyncpg.Pool | None:
 
 def build_services(settings: Settings) -> Services:
     embedder = make_embedder(settings)
-    router = build_router(settings)
+    providers = make_providers(settings)
+    router = build_router(settings, providers)
     warn_missing_prices(router, settings)
     # Its pool is set once the database is open (create_app).
     identities = Identities()
@@ -106,6 +109,8 @@ def build_services(settings: Settings) -> Services:
             settings.sqs_queue_url, settings.aws_region, endpoint_url=settings.sqs_endpoint or None
         ),
         router=router,
+        model_policy=ModelRoutePolicy(),
+        model_providers=providers,
         verifier=make_verifier(settings, identities),
         stt_providers=stt_providers(settings),
         embedder=embedder,

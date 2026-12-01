@@ -340,13 +340,11 @@ def report(directory: Path, output: Path, fixtures: Path) -> None:
         "Sergio was not present in the copilot. The supplied three-page resume and TurnCare "
         "Full Stack Developer JD were used to create a fresh, isolated benchmark pairing. "
         "The actual worker extraction, node validation, digest renderer and interview pack "
-        "builder were used with in-memory storage. Preparation used gpt-6.1-sol instead of "
-        "the locally configured, unpriced gpt-6-sol extraction route, and a longer provider "
-        "timeout after a pack timeout. This is not a historical reconstruction "
-        "of an existing pack.",
+        "builder were used with in-memory storage. Preparation reused the frozen profile "
+        "when supplied and allowed up to 120 seconds per provider request.",
         "",
-        "Replay used the actual gateway with its configured detector, gpt-6-luna fast model, "
-        "gpt-6.1-sol deep model and light-deep routing, prepared-answer embeddings, cancellation "
+        "Replay used the actual gateway with its configured detector, fast and deep routes, "
+        "prepared-answer embeddings, cancellation "
         "and conversation memory. Local storage and text STT replaced infrastructure and audio. "
         "Only interviewer turns entered the gateway; it never received Sensei suggestions or "
         "candidate speech. Consequently memory builds from interviewer turns and app answers, "

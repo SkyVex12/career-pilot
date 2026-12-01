@@ -21,6 +21,7 @@ from copilot_api.emailauth import EmailSignIn
 from copilot_api.mailer import make_mailer
 from copilot_api.routes import (
     admin_minutes,
+    admin_model_routes,
     applications,
     ask,
     auth,
@@ -55,6 +56,7 @@ from copilot_core.db import actor_account, create_pool
 from copilot_core.dotenv import load_dotenv
 from copilot_core.identities import Identities
 from copilot_core.jobs import SqsJobQueue
+from copilot_core.model_routes import ModelRoutePolicy
 from copilot_core.storage import S3Store
 from copilot_core.valkey_client import make_valkey
 from copilot_protocol.models import ClientOutdated
@@ -157,6 +159,7 @@ async def build_services(settings: ApiSettings) -> Services:
         else None,
         cos_sign_in=career_os_sign_in(settings, pool, valkey, career_os, crypto, tokens),
         tokens=tokens,
+        model_policy=ModelRoutePolicy(),
     )
 
 
@@ -207,6 +210,7 @@ def create_app(services: Services | None = None) -> FastAPI:
             if app.state.services.email is not None:
                 await app.state.services.email.drain()  # a code's mail on its way out
             if owned:
+                await app.state.services.close_model_providers()
                 await app.state.services.pool.close()
                 await app.state.services.valkey.aclose()
 
@@ -229,6 +233,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     app.include_router(xruby_preparation.router)
     app.include_router(personal_ai.mcp_router, prefix="/v1")
     app.include_router(admin_minutes.router, prefix="/v1")
+    app.include_router(admin_model_routes.router, prefix="/v1")
 
     # Open without a Career-OS link: sign-in, settings, profiles and the link itself.
     for module in (

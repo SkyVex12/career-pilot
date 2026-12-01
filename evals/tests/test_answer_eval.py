@@ -128,3 +128,25 @@ def test_fast_grader_accepts_brief_exchanges_without_shortening_substantive_answ
         assert "short factual or yes-or-no question" in text
         assert "fewer lines or reward padding" in text
         assert "3 or 4 short talking points for a substantive question" in text
+
+
+async def test_interview_and_company_graders_use_terra_fast_with_reasoning_off():
+    from copilot_evals import answer_eval, company_eval
+
+    from copilot_core.llm import LLMDone, LLMUsage, OpenAIProvider
+
+    calls = []
+
+    class Provider:
+        async def stream(self, model, request, params):
+            wire = object.__new__(OpenAIProvider).request(model, request, params)
+            calls.append(
+                (model, wire["service_tier"], wire["reasoning"], wire["max_output_tokens"])
+            )
+            yield "{}"
+            yield LLMDone(LLMUsage(), "stop", model=model, service_tier="fast")
+
+    provider = Provider()
+    await answer_eval.grade(provider, answer_eval.DEFAULT_GRADER, "", "", items()[0], "deep", "")
+    await company_eval.grade(provider, answer_eval.DEFAULT_GRADER, "Evaluate the answer")
+    assert calls == [("gpt-6.1-terra", "fast", {"effort": "none"}, 500)] * 2

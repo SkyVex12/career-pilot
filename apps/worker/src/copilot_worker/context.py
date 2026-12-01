@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,7 +21,8 @@ from copilot_core.crypto import UserCrypto, make_key_provider
 from copilot_core.db import Conn, create_pool, system_tx, user_tx
 from copilot_core.embed import Embedder, make_embedder
 from copilot_core.identity import CognitoUsers, UserDirectory
-from copilot_core.llm import ModelRouter
+from copilot_core.llm import LLMProvider, ModelRouter
+from copilot_core.model_routes import ModelRoutePolicy
 from copilot_core.providers import make_providers
 from copilot_core.storage import ObjectStore, S3Store
 from copilot_core.valkey_client import Valkey, make_valkey
@@ -66,6 +68,8 @@ class Ctx:
     users: UserDirectory | None = None
     # Career-OS, to revoke an account's link when the account is deleted.
     career_os: CareerOsClient | None = None
+    model_policy: ModelRoutePolicy | None = None
+    model_providers: Sequence[LLMProvider] = ()
     transport: jobs.JobQueue = field(init=False)
     dispatcher: operations.OutboxDispatcher = field(init=False)
 
@@ -81,6 +85,18 @@ class Ctx:
             publish_concurrency=self.settings.outbox_publish_concurrency,
         )
         self.queue = DurableQueue(self)
+
+    async def for_job(self) -> "Ctx":
+        if self.model_policy is None:
+            return self
+        settings = await self.model_policy.settings_for(self.settings, self.pool)
+        if settings is self.settings:
+            return self
+        # Retain the existing dispatcher, durable queue and clients across concurrent jobs.
+        scoped = copy(self)
+        scoped.settings = settings
+        scoped.router = build_router(settings, self.model_providers)
+        return scoped
 
     @asynccontextmanager
     async def user(self, user_id: UUID) -> AsyncGenerator[Conn]:
@@ -147,10 +163,10 @@ async def build_ctx(settings: WorkerSettings) -> Ctx:
         # The first configured provider's recordings: openai/ for OpenAI, claude/ otherwise.
         wire = "openai" if settings.llm_providers[:1] == ["openai"] else "claude"
         fixtures = model_fixtures(directory, JOB_PROMPTS, wire)
-        router = build_router(settings, [fixture_provider(fixtures)])
+        providers: Sequence[LLMProvider] = [fixture_provider(fixtures)]
         log.warning("offline: %s answers from fixtures in %s", wire, directory)
     else:
-        router = build_router(settings, make_providers(settings, settings.llm_timeout_s))
+        providers = make_providers(settings, settings.llm_timeout_s)
     embedder: Embedder | None = None
     if not settings.fixtures_dir:
         embedder = make_embedder(settings)
@@ -173,7 +189,9 @@ async def build_ctx(settings: WorkerSettings) -> Ctx:
         ),
         store=store,
         crypto=UserCrypto(make_key_provider(settings), settings.dek_cache_ttl_s),
-        router=router,
+        router=build_router(settings, providers),
+        model_providers=providers,
+        model_policy=None if settings.fixtures_dir else ModelRoutePolicy(),
         embedder=embedder,
         users=users,
         career_os=make_career_os(settings.career_os_url, settings.career_os_timeout_s),

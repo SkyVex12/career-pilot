@@ -12,13 +12,12 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from copilot_api.deps import AccountDep, Services, SvcDep, UserDep, require_link
+from copilot_api.deps import AccountDep, Services, SvcDep, UserDep, interactive_router, require_link
 from copilot_core import ask, embed, jobs, operations, personal_ai
 from copilot_core.auth import Principal
 from copilot_core.crypto import segment_row_id
 from copilot_core.db import Conn
-from copilot_core.llm import AllRoutesFailedError, ModelRouter, RefusedError, Route
-from copilot_core.providers import make_providers, openai_params
+from copilot_core.llm import AllRoutesFailedError, RefusedError
 
 router = APIRouter(prefix="/ask", tags=["ask"], dependencies=[Depends(require_link)])
 # Local cancellation is an optimization. The database attempt/status guard is authoritative
@@ -769,22 +768,7 @@ async def answer(
     sources: list[dict[str, Any]],
     progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
-    providers = make_providers(svc.settings, timeout_s=120)
-    try:
-        routes: list[Route] = []
-        for provider in providers:
-            if provider.name == "openai":
-                model, _ = svc.settings.openai_route("pack")
-                params = openai_params(svc.settings, "pack")
-            else:
-                model = (
-                    svc.settings.bedrock_sonnet_model
-                    if provider.name == "bedrock"
-                    else svc.settings.sonnet_model
-                )
-                params = {"thinking": {"type": "adaptive"}}
-            routes.append(Route(provider, model, params))
-        model_router = ModelRouter({"ask": routes}, first_token_timeout_s=60)
+    async with interactive_router(svc, "ask") as model_router:
         text = ""
         done = None
         last_write = 0.0
@@ -804,11 +788,6 @@ async def answer(
         if done.stop_reason == "max_tokens":
             text += "\n\n[Answer reached its length limit; ask a follow-up to continue.]"
         return text
-    finally:
-        for provider in providers:
-            client = getattr(provider, "client", None)
-            if client is not None:
-                await client.close()
 
 
 def generation_error(exc: Exception, stage: str) -> str:

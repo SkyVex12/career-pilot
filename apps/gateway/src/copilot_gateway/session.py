@@ -18,14 +18,14 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, cast, get_args
 from uuid import UUID
 
 import asyncpg
 import httpx2
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from starlette.websockets import WebSocket, WebSocketState
 
 from copilot_core import (
@@ -47,7 +47,8 @@ from copilot_core.db import actor_account, user_tx
 from copilot_core.embed import Embedder
 from copilot_core.identities import Identities
 from copilot_core.ids import uuid7
-from copilot_core.llm import LLMDone, LLMRequest, ModelRouter, prompt_cache_key
+from copilot_core.llm import LLMDone, LLMProvider, LLMRequest, ModelRouter, prompt_cache_key
+from copilot_core.model_routes import ModelRoutePolicy, apply_model_routes
 from copilot_core.packs import (
     PREPARED_DIGEST_POLICY,
     PREPARED_STANDUP_POLICY,
@@ -81,7 +82,7 @@ from copilot_gateway.conversation import Budget, Conversation, Line, echo_share
 from copilot_gateway.detector import Detector, named_or_model
 from copilot_gateway.metering import METERING_VERSION, ConnectedLiveMeter, LivePrice
 from copilot_gateway.retrieval import CompanyMemory
-from copilot_gateway.router import decisions_route
+from copilot_gateway.router import build_router, decisions_route
 from copilot_gateway.seathost import SeatDesk
 from copilot_gateway.store import UNAVAILABLE, GatewayStore, RetainedLogOverflowError, SessionWriter
 from copilot_gateway.stt import ResilientSTT, STTFactory, TimedResult
@@ -118,6 +119,7 @@ CLOSE_REPLACED = 4410  # a newer connection took this session; the client must n
 CLOSE_CLIENT_OUTDATED = 4426  # older than min_client_version: update, do not reconnect
 CLOSE_RATE_LIMITED = 4429
 CLOSE_INTERNAL = 4500
+MODEL_ROUTE_SNAPSHOT = TypeAdapter(dict[str, str])
 
 
 @dataclass
@@ -139,6 +141,28 @@ class Services:
     pool: asyncpg.Pool | None = None
     # Which account a Google sign-in belongs to (app.identities), read through `pool`.
     identities: Identities | None = None
+    model_policy: ModelRoutePolicy | None = None
+    model_providers: Sequence[LLMProvider] = ()
+
+    async def for_session(self, restored: Mapping[str, str] | None = None) -> "Services":
+        if self.model_policy is None:
+            return self
+        if restored is None:
+            settings = await self.model_policy.settings_for(self.settings, self.pool)
+        else:
+            # Sessions created before route snapshots used the deployment's settings.
+            try:
+                profiles = MODEL_ROUTE_SNAPSHOT.validate_json(restored.get("model_routes", "{}"))
+                settings = apply_model_routes(self.settings, profiles)
+            except (ValueError, TypeError, KeyError):
+                log.warning("Invalid saved model routes; using deployment settings")
+                return self
+        if settings is self.settings:
+            return self
+        router = build_router(
+            settings, self.model_providers, self.router.on_fallback, self.router.on_attempt
+        )
+        return replace(self, settings=settings, router=router)
 
 
 @dataclass
@@ -1772,6 +1796,7 @@ class Session:
             "user_id": str(self.principal.user_id),
             "mode": self.info.mode,
             "status": "active",
+            "model_routes": json.dumps(self.settings.managed_openai_routes, sort_keys=True),
             "job_id": str(self.info.job_id) if self.info.job_id else "",
             "interview_id": str(self.info.interview_id) if self.info.interview_id else "",
             "title": self.info.title or "",
@@ -3516,7 +3541,7 @@ class SessionManager:
             no_call=bool(msg.no_call),
             spoken_language=spoken_language,
         )
-        session = Session(self.svc, self, sid, principal, info, digest, pack)
+        session = Session(await self.svc.for_session(), self, sid, principal, info, digest, pack)
         session.account_id = (account or principal).user_id
         session.usage_payer_account_id = session.account_id
         session.account_token = account_token
@@ -3811,8 +3836,18 @@ class SessionManager:
             no_call=state.get("no_call") == "1",
             spoken_language=state.get("spoken_language") or "en",
         )
+        session_svc = await self.svc.for_session(restored=state)
         session = Session(
-            self.svc, self, sid, principal, info, digest, pack, seq=seq, ring=replay, restored=state
+            session_svc,
+            self,
+            sid,
+            principal,
+            info,
+            digest,
+            pack,
+            seq=seq,
+            ring=replay,
+            restored=state,
         )
         session.account_id = actor
         session.account_token = account_token

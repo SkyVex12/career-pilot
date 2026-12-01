@@ -46,7 +46,7 @@ def config(monkeypatch):
 )
 def test_supported_models_request_ultrafast_without_reducing_reasoning(config, model):
     router = build_router(config(openai_deep_model=model), [ScriptedProvider("openai")])
-    for job in ("deep", "screen_code", "adaptive_expert"):
+    for job in ("deep", "screen_code"):
         route = router.routes[job][0]
         assert route.params["service_tier"] == "ultrafast"
         assert route.params["reasoning"] == {"effort": "low"}
@@ -65,6 +65,23 @@ def test_unknown_or_unsupported_models_are_not_opted_into_ultrafast(model):
     assert fastest_deep_tier(model) is None
 
 
+@pytest.mark.parametrize("effort", [None, "none"])
+def test_terra_live_and_screen_jobs_send_fast_without_reasoning_on_every_attempt(config, effort):
+    model = "gpt-6.1-terra"
+    settings = config(openai_deep_model=model, openai_deep_reasoning=effort)
+    router = build_router(settings, [ScriptedProvider("openai")])
+    adapter = OpenAIProvider("openai", cast(Any, None))
+    request = LLMRequest(system=[], content="Explain transaction isolation.", max_tokens=200)
+    for job in ("adaptive_expert", "deep", "screen_code"):
+        assert len(router.routes[job]) == 2
+        for route in router.routes[job]:
+            wire = adapter.request(route.model, request, route.params)
+            assert wire["model"] == model
+            assert wire["reasoning"] == {"effort": "none"}
+            assert wire["service_tier"] == "fast"
+            assert wire["max_output_tokens"] == 200
+
+
 @pytest.mark.parametrize("tier", [None, "default", "fast", "ultrafast"])
 def test_explicit_deep_tier_overrides_and_rollback(config, tier):
     settings = config(answer_architecture="legacy_dual", openai_deep_service_tier=tier)
@@ -79,6 +96,7 @@ def test_explicit_deep_tier_overrides_and_rollback(config, tier):
     [
         ("gpt-6-luna", None),
         ("custom-screen", None),
+        ("gpt-6.1-terra", "fast"),
         ("gpt-6.2-sol", "ultrafast"),
     ],
 )
@@ -118,7 +136,15 @@ async def test_ultrafast_failure_has_only_one_fallback_and_records_served_tier(
             yield "A complete answer."
             yield LLMDone(LLMUsage(), "end_turn", model=model, service_tier=tier)
 
-    router = build_router(config(), [CapacityProvider()])
+    settings = config(
+        adaptive_expert_route={
+            "model": "gpt-6.2-astra",
+            "reasoning": "low",
+            "service_tier": "ultrafast",
+            "retry_tier": "fast",
+        }
+    )
+    router = build_router(settings, [CapacityProvider()])
     request = LLMRequest(system=[], content="Explain transaction isolation.", max_tokens=200)
     chunks = []
 

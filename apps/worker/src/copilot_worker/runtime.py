@@ -202,6 +202,7 @@ class Consumer:
     handlers: Mapping[str, Handler] = field(default_factory=lambda: HANDLERS)
     running: set["asyncio.Task[None]"] = field(default_factory=set["asyncio.Task[None]"])
     processed: int = 0
+    job_context: Callable[[], Awaitable[Any]] | None = None
     _background_budget: asyncio.Semaphore = field(init=False)
     _persistence_budget: asyncio.Semaphore = field(init=False)
 
@@ -306,7 +307,10 @@ class Consumer:
         token = operations.current_lease.set(lease)
 
         async def execute() -> None:
-            await fn(job, self.ctx)
+            ctx = self.ctx
+            if self.job_context is not None and job.type not in operations.PERSISTENCE_TYPES:
+                ctx = await self.job_context()
+            await fn(job, ctx)
 
         work = asyncio.create_task(execute())
         beat = asyncio.create_task(self._heartbeat(message.receipt, visibility, lease, work, lost))
