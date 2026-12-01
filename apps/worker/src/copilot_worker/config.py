@@ -3,11 +3,15 @@
 from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import SettingsConfigDict
 
 from copilot_core.config import DataSettings
 
 
 class WorkerSettings(DataSettings):
+    # Model-level failures receive the raw inputs, before SecretStr redaction.
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
     # app_worker for user jobs (under row-level security); app_system (BYPASSRLS) only for
     # the system jobs: usage.report, user.delete and the session sweeper.
     database_url: str = Field(

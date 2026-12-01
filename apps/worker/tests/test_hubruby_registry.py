@@ -1,5 +1,7 @@
 import pytest
+from pydantic import ValidationError
 
+from copilot_worker.config import WorkerSettings
 from copilot_worker.hubruby_registry import endpoint
 
 
@@ -19,3 +21,22 @@ def test_delivery_requires_a_fixed_origin():
     ):
         with pytest.raises(ValueError, match="origin"):
             endpoint(value)
+
+
+@pytest.mark.parametrize(
+    "origin", ["", "https://hub.example.test/bad", "https://hub.example.test:{token}"]
+)
+def test_invalid_registry_settings_hide_inputs_from_startup_errors(origin):
+    token = "synthetic-registry-secret-for-redaction"
+    other_secret = "synthetic-unrelated-secret-for-redaction"
+    with pytest.raises(ValidationError, match="origin") as error:
+        WorkerSettings(
+            _env_file=None,
+            HUBRUBY_ACCOUNT_REGISTRY_URL=origin.format(token=token),
+            HUBRUBY_ACCOUNT_REGISTRY_TOKEN=token,
+            ANTHROPIC_API_KEY=other_secret,
+        )
+    for rendered in (str(error.value), repr(error.value)):
+        assert token not in rendered
+        assert other_secret not in rendered
+        assert "input_value=" not in rendered

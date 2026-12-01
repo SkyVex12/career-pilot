@@ -41,7 +41,11 @@ from app.accounts a left join lateral (
 
 
 def endpoint(origin: str) -> str:
-    target = urlsplit(origin)
+    try:
+        target = urlsplit(origin)
+        _ = target.port
+    except ValueError:
+        raise ValueError("Configure a valid HubRuby registry origin") from None
     if (
         not target.hostname
         or target.username is not None
@@ -54,7 +58,6 @@ def endpoint(origin: str) -> str:
         or (target.scheme == "http" and target.hostname not in ("127.0.0.1", "::1", "localhost"))
     ):
         raise ValueError("Configure a trusted HTTPS HubRuby origin or loopback test origin")
-    _ = target.port
     return origin.rstrip("/") + "/v1/internal/coruby/account-registry/"
 
 

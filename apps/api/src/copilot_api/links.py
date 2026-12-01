@@ -85,6 +85,10 @@ async def open_active_link(crypto: UserCrypto, conn: Conn, uid: UUID, row: Any) 
         await conn.execute(
             "update app.integrations set hub_link_id=$3 where user_id=$1 and provider=$2 "
             "and status='active' and hub_link_id is null and key_version=$4 and token_enc=$5",
-            uid, PROVIDER, grant, int(row["key_version"]), bytes(row["token_enc"]),
+            uid,
+            PROVIDER,
+            grant,
+            int(row["key_version"]),
+            bytes(row["token_enc"]),
         )
     return str(envelope["token"])
