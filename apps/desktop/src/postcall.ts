@@ -3,7 +3,7 @@
 // with a fake clock.
 import type { Mode } from "@copilot/protocol";
 import type { OutputKind, Segment, SessionDetail } from "./api";
-import { remoteSpeakerLabel } from "../../mobile/shared/speaker";
+import { remoteSpeakerLabel } from "./transcript";
 
 export const POLL_INTERVAL_MS = 3_000;
 export const POLL_TIMEOUT_MS = 5 * 60_000;
@@ -117,7 +117,7 @@ export interface TranscriptRow {
 export function transcriptRows(segments: Segment[]): TranscriptRow[] {
   return [...segments]
     .sort((a, b) => a.start_ms - b.start_ms || a.channel.localeCompare(b.channel) || a.seg_id - b.seg_id)
-    .map((s) => ({ key: `${s.channel}:${s.seg_id}`, at: clock(s.start_ms), who: s.channel === "me" ? "You" : remoteSpeakerLabel(s.speaker_id, "Them"), text: s.text }));
+    .map((s) => ({ key: `${s.channel}:${s.seg_id}`, at: clock(s.start_ms), who: s.channel === "me" ? "You" : remoteSpeakerLabel(s.speaker_id), text: s.text }));
 }
 
 /// What the post-call screen says while it waits.

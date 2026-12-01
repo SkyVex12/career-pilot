@@ -26,9 +26,8 @@ import { GuestLeaveButton, GuestNoteBox, GuestNotice, GuestTalk, GuestsButton, N
 import { startScreenHost } from "./screen";
 import { GuestScreenView, ScreenChip } from "./screenui";
 import { useSentShots } from "./sentShots";
-import { remoteSpeakerLabel } from "../../mobile/shared/speaker";
 import { badge, conversation, isScreenQuestion, useSession, type ConversationItem, type PassView, type QuestionView, type SessionView } from "./session";
-import { blockText, transcriptBlocks, type OverlayLayout, type TranscriptBlock } from "./transcript";
+import { blockText, remoteSpeakerLabel, transcriptBlocks, type OverlayLayout, type TranscriptBlock } from "./transcript";
 import { useTextScaleKeys, useViewPrefs, type ViewPrefs } from "./viewPreferences";
 export { textKeyStep, useViewPrefs, type ViewPrefs } from "./viewPreferences";
 import { Banner, ConfirmDialog, IconButton, Kbd, cx } from "./ui";
@@ -524,7 +523,7 @@ function Transcript({ blocks, onAsked, meLabel }: { blocks: TranscriptBlock[]; o
     <ol className="tx">
       {blocks.map((b) => (
         <li key={b.key} className={`line ${b.who}`}>
-          <span className="who">{b.who === "me" ? (meLabel ?? "You") : remoteSpeakerLabel(b.speakerId, "Them")}</span>
+          <span className="who">{b.who === "me" ? (meLabel ?? "You") : remoteSpeakerLabel(b.speakerId)}</span>
           <p>
             {b.parts.map((p, i) => (
               <span key={p.key} className={p.final ? undefined : "partial"}>
@@ -552,7 +551,7 @@ function Flow({ items, card, meLabel }: { items: ConversationItem[]; card: (q: Q
         if (it.kind === "question") return <li key={it.key}>{card(it.question)}</li>;
         return (
           <li key={it.key} className={`msg ${it.kind}`}>
-            <span className="who">{it.kind === "me" ? (meLabel ?? "You said") : remoteSpeakerLabel(it.speakerId, "Them")}</span>
+            <span className="who">{it.kind === "me" ? (meLabel ?? "You said") : remoteSpeakerLabel(it.speakerId)}</span>
             <p className={it.final ? "" : "partial"}>{it.kind === "me" ? `“${it.text}”` : it.text}</p>
           </li>
         );

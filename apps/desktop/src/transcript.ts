@@ -3,7 +3,15 @@
 // a block until the speaker changes, a long pause, or the block gets long. Also the overlay's
 // view prefs (split or one column, text size), kept per computer in localStorage.
 import type { SessionView, TranscriptLine } from "./session";
-import { speakerNumber } from "../../mobile/shared/speaker.ts";
+
+export function speakerNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+export function remoteSpeakerLabel(value: unknown): string {
+  const id = speakerNumber(value);
+  return id === undefined ? "Them" : `Speaker ${id}`;
+}
 
 /// A pause longer than this starts a new block, even from the same speaker.
 export const BLOCK_GAP_MS = 8_000;

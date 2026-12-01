@@ -4,8 +4,7 @@
 // src-tauri/src/history.rs).
 import { useEffect, useReducer } from "react";
 import type { Capability, MemoryRef, Mode, QuestionType, ScreenReading, SeatInfo, ServerMessage, TranscriptPartial } from "@copilot/protocol";
-import { speakerNumber } from "../../mobile/shared/speaker";
-import { transcriptTurns } from "./transcript";
+import { speakerNumber, transcriptTurns } from "./transcript";
 import { api, inTauri, onEvent, type ConnectionState, type Numbered, type QuestionLatency, type Replay, type ReplayPass, type StopReason, type UiEvent } from "./api";
 
 export interface PassView {
