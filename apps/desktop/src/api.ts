@@ -66,6 +66,7 @@ export interface Settings {
   email_sign_in: boolean | null;
   /** Whether the stage also signs in with a Career-OS account; null until the app has asked it. */
   career_os_sign_in: boolean | null;
+  hubruby_accounts: boolean | null;
   mic_device: string | null;
   output_device: string | null;
   echo_cancellation: boolean;
@@ -334,6 +335,7 @@ export const api = {
   /** A click, key or scroll (throttled): an automatic update waits for a quiet moment. */
   noteActivity: () => invoke<void>("note_activity"),
   signIn: () => invoke<string>("sign_in"),
+  discoverSignIn: () => invoke<Pick<Settings, "hubruby_accounts" | "email_sign_in" | "career_os_sign_in">>("discover_sign_in"),
   /** Email sign-in: mail a code to the address. Rejects with an EmailFailure (emailCode.ts). */
   emailSignInStart: (email: string) => invoke<CodeSent>("email_sign_in_start", { email }),
   /** Email sign-in: the code for the sign-in. Resolves to the address; rejects like the above. */

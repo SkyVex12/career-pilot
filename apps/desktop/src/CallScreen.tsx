@@ -183,11 +183,13 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
         <Step n={1} done={tokenSet} title="Sign in" doneText={signedInAs ?? (browserSignIn ? "Signed in" : "Dev token set")}>
           {browserSignIn ? (
             <>
-              <p className="ui-text-2">{signInWays(settings?.email_sign_in ?? null, settings?.career_os_sign_in ?? null)}</p>
+              <p className="ui-text-2">{signInWays(settings?.email_sign_in ?? null, settings?.career_os_sign_in ?? null, undefined, settings?.hubruby_accounts ?? null)}</p>
               <SignIn
+                key={settings?.cloud_api_url}
                 browserName={settings?.oauth?.provider === "cognito" ? null : "Google"}
                 emailOffered={settings?.email_sign_in ?? null}
                 careerOsOffered={settings?.career_os_sign_in ?? null}
+                hubrubyAccounts={settings?.hubruby_accounts ?? null}
                 disabled={!release && !settings?.cloud_api_url}
                 disabledHint={
                   <Button variant="link" onClick={onSettings}>

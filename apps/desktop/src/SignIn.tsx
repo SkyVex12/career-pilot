@@ -13,7 +13,7 @@ function careerText(e: unknown): string {
   const f = failureOf(e);
   switch (f.code) {
     case "career_os_unavailable":
-      return "HubRuby isn't answering. Google and email still work.";
+      return "HubRuby isn't answering. Try again in a moment.";
     case "access_denied":
       return "You cancelled sign-in on HubRuby.";
     case "account_disabled":
@@ -49,7 +49,10 @@ export function signInWays(
   email: boolean | null,
   career: boolean | null,
   ending = "You stay signed in on this computer.",
+  hubrubyAccounts: boolean | null = false,
 ): string {
+  if (hubrubyAccounts === null) return "Continue to your workspace’s sign-in page.";
+  if (hubrubyAccounts) return `Sign in or create your account on HubRuby. ${ending}`;
   const ways = ["your Google account"];
   if (email !== false) ways.push("a code we email you");
   if (career !== false) ways.push("your HubRuby account");
@@ -59,8 +62,9 @@ export function signInWays(
 
 export function SignIn({
   browserName,
-  emailOffered,
-  careerOsOffered,
+  emailOffered: cachedEmail,
+  careerOsOffered: cachedCareer,
+  hubrubyAccounts: cachedAuthority = false,
   disabled,
   disabledHint,
   onSignedIn,
@@ -71,18 +75,24 @@ export function SignIn({
   emailOffered: boolean | null;
   /** Whether the stage signs in with Career-OS; null while the app has not asked it yet. */
   careerOsOffered?: boolean | null;
+  hubrubyAccounts?: boolean | null;
   /** No stage to sign in to yet (a development build without its cloud URLs). */
   disabled?: boolean;
   disabledHint?: React.ReactNode;
   onSignedIn: (email: string) => void;
 }) {
   const [step, setStep] = useState<Step>("choose");
-  const [busy, setBusy] = useState<"browser" | "send" | "verify" | "career" | null>(null);
+  const [busy, setBusy] = useState<"discover" | "browser" | "send" | "verify" | "career" | null>(null);
+  const [discovered, setDiscovered] = useState<Awaited<ReturnType<typeof api.discoverSignIn>> | null>(null);
+  const hubrubyAccounts = cachedAuthority ?? discovered?.hubruby_accounts ?? null;
+  const emailOffered = cachedEmail ?? discovered?.email_sign_in ?? null;
+  const careerOsOffered = cachedCareer ?? discovered?.career_os_sign_in ?? null;
   /** A Career-OS sign-in that is waiting for the person to choose. */
   const [pending, setPending] = useState<Extract<CareerOsOutcome, { status: "choose_account" | "existing_or_new" }> | null>(null);
   const [chosenId, setChosenId] = useState<string | null>(null);
   /** The email steps are proving a chosen account, not starting a fresh email sign-in. */
   const [proving, setProving] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
@@ -221,6 +231,21 @@ export function SignIn({
     setCode("");
   };
 
+  if (hubrubyAccounts === null) {
+    return <div className="ui-stack-tight sign-in">
+      <Button variant="primary" disabled={disabled || busy !== null} loading={busy === "discover"} onClick={async () => {
+        setBusy("discover"); setError(null);
+        try {
+          const options = await api.discoverSignIn();
+          setDiscovered(options);
+          if (options.hubruby_accounts && options.career_os_sign_in) await withCareerOs();
+        } catch (e) { setError(failureText(failureOf(e))); }
+        finally { setBusy(null); }
+      }}>Continue to sign in</Button>
+      {disabled && disabledHint}
+      {error && <p className="ui-field-error" role="alert">{error}</p>}
+    </div>;
+  }
   if (step === "address") {
     return (
       <form className="ui-stack-tight sign-in" onSubmit={send} noValidate>
@@ -324,7 +349,11 @@ export function SignIn({
   if (step === "prove") {
     return (
       <div className="ui-stack-tight sign-in">
-        <p className="ui-text-2">Sign in to that account with Google or email. That proves it is yours, and then HubRuby is added to it.</p>
+        <p className="ui-text-2">
+          {emailOffered === false
+            ? "Use that account's original sign-in method to confirm ownership and add HubRuby."
+            : "Sign in to that account with Google or email. That proves it is yours, and then HubRuby is added to it."}
+        </p>
         <div className="ui-row-inline">
           <Button variant="primary" loading={busy === "browser"} disabled={busy !== null} onClick={proveWithBrowser}>
             {busy === "browser" ? "Waiting for the browser…" : browserName ? `Continue with ${browserName}` : "Continue with your browser"}
@@ -342,21 +371,31 @@ export function SignIn({
   return (
     <div className="ui-stack-tight sign-in">
       <div className="ui-row-inline">
-        <Button variant="primary" loading={busy === "browser"} disabled={disabled} onClick={withBrowser}>
+        {hubrubyAccounts && !recovering && (
+          <>
+            <Button variant="primary" loading={busy === "career"} disabled={disabled || busy !== null || careerOsOffered === false} onClick={withCareerOs}>
+              {busy === "career" ? "Waiting for HubRuby…" : "Continue with HubRuby"}
+            </Button>
+            <Button variant="link" disabled={disabled || busy !== null} onClick={() => { setRecovering(true); setError(null); }}>Recover an existing CoRuby account</Button>
+          </>
+        )}
+        {(!hubrubyAccounts || recovering) && <Button variant="primary" loading={busy === "browser"} disabled={disabled || busy !== null} onClick={withBrowser}>
           {busy === "browser" ? "Waiting for the browser…" : browserName ? `Continue with ${browserName}` : "Continue with your browser"}
-        </Button>
-        {emailOffered !== false && (
+        </Button>}
+        {(!hubrubyAccounts || recovering) && emailOffered !== false && (
           <Button disabled={disabled || busy !== null} onClick={() => { setProving(false); back("address"); }}>
             Continue with email
           </Button>
         )}
-        {careerOsOffered !== false && (
+        {!hubrubyAccounts && careerOsOffered !== false && (
           <Button loading={busy === "career"} disabled={disabled || busy !== null} onClick={withCareerOs}>
             {busy === "career" ? "Waiting for HubRuby…" : "Continue with HubRuby"}
           </Button>
         )}
+        {hubrubyAccounts && recovering && <Button variant="link" disabled={busy !== null} onClick={() => { setRecovering(false); setError(null); }}>Back to HubRuby sign-in</Button>}
         {disabled && disabledHint}
       </div>
+      {hubrubyAccounts && !recovering && careerOsOffered === false && <p className="ui-field-error" role="alert">HubRuby sign-in is unavailable on this workspace. Contact your workspace administrator.</p>}
       {error && (
         <p className="ui-field-error" role="alert">
           {error}

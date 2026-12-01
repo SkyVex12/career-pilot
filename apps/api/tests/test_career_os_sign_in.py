@@ -177,6 +177,7 @@ async def test_browser_consent_uses_verified_existing_account_without_email_or_a
     )
     assert authorize.status_code == 200
     assert "Continue with HubRuby" in authorize.text
+    assert 'id="send"' not in authorize.text
     cookie = authorize.headers["set-cookie"]
     assert all(
         flag in cookie for flag in ("__Host-", "HttpOnly", "Secure", "SameSite=lax", "Path=/")

@@ -2,6 +2,7 @@ import type { Api } from "./api";
 export type CareerOsOption = { authorize_url: string; client_id: string };
 export type AuthConfig = {
   provider: "google" | "cognito" | "dev";
+  account_authority: "hubruby" | null;
   email: {
     code_length: number;
     code_ttl_s: number;
@@ -13,6 +14,8 @@ export function parseAuthConfig(raw: unknown): AuthConfig {
   if (!raw || typeof raw !== "object")
     throw new Error("Invalid server sign-in configuration.");
   const data = raw as Record<string, unknown>;
+  if (data.account_authority != null && data.account_authority !== "hubruby")
+    throw new Error("This workspace uses an account service unavailable in this app version.");
   if (!["google", "cognito", "dev"].includes(String(data.provider)))
     throw new Error("Unsupported server sign-in provider.");
   let email: AuthConfig["email"] = null;
@@ -52,6 +55,7 @@ export function parseAuthConfig(raw: unknown): AuthConfig {
   }
   return {
     provider: data.provider as AuthConfig["provider"],
+    account_authority: data.account_authority === "hubruby" ? "hubruby" : null,
     email,
     career_os,
   };

@@ -250,7 +250,8 @@ def consent_page(
     page = page.replace(
         "{{HUBRUBY}}", '<button id="hubruby">Continue with HubRuby</button>' if hubruby else ""
     )
-    page = page.replace("{{EMAIL_HIDDEN}}", "" if email else "hidden")
+    if not email:
+        page = re.sub(r"<!--email-start-->.*?<!--email-end-->", "", page, flags=re.DOTALL)
     page = page.replace("{{SIGNIN_HIDDEN}}", "hidden" if account_name is not None else "")
     page = page.replace("{{REVIEW}}", "true" if account_name is not None else "false")
     page = page.replace("{{IDENTITY}}", html.escape(account_name or ""))

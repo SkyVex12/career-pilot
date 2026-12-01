@@ -263,6 +263,28 @@ async def connect(
     return response.json(), {"Authorization": "Bearer " + response.json()["access_token"]}
 
 
+@pytest.mark.parametrize("central", [True, False])
+async def test_visible_consent_methods_follow_workspace_authority(fixture, central):
+    fixture.svc.settings.hubruby_accounts = central
+    fixture.svc.cos_sign_in = object()
+    response = await fixture.client.get(
+        auth.PREFIX + "/authorize",
+        params={
+            "client_id": "hubruby",
+            "redirect_uri": REDIRECT,
+            "scope": "xruby:interviews:read",
+            "response_type": "code",
+            "resource": ORIGIN + auth.RESOURCE,
+            "code_challenge": CHALLENGE,
+            "code_challenge_method": "S256",
+            "state": "request",
+        },
+    )
+    assert response.status_code == 200
+    assert 'id="hubruby"' in response.text
+    assert ('id="send"' in response.text) is (not central)
+
+
 async def test_pkce_single_use_exact_resource_hash_only_storage_and_revoke(fixture):
     f = fixture
     value = await code(f)

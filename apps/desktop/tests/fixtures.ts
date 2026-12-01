@@ -58,6 +58,7 @@ export const SETTINGS: Settings = {
   oauth: null,
   email_sign_in: null,
   career_os_sign_in: null,
+  hubruby_accounts: false,
   mic_device: null,
   output_device: null,
   echo_cancellation: true,

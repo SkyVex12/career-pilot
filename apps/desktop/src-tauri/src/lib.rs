@@ -367,6 +367,7 @@ impl AppState {
             }
             s.email_sign_in = Some(email);
             s.career_os_sign_in = Some(career_os);
+            s.hubruby_accounts = Some(cfg.account_authority.is_some());
         });
     }
 
@@ -620,6 +621,7 @@ fn save_settings(
     let oauth = if same_stage { kept.oauth } else { None };
     let email_sign_in = if same_stage { kept.email_sign_in } else { None };
     let career_os_sign_in = if same_stage { kept.career_os_sign_in } else { None };
+    let hubruby_accounts = if same_stage { kept.hubruby_accounts } else { None };
     // What the app keeps for itself, whatever the screen sent (the per-monitor overlay layouts
     // and the monitor it was last on are the app's, not the screen's).
     state.update_settings(|s| {
@@ -629,6 +631,7 @@ fn save_settings(
             oauth,
             email_sign_in,
             career_os_sign_in,
+            hubruby_accounts,
             last_version: kept.last_version,
             pending_update: kept.pending_update,
             layouts: kept.layouts,
@@ -923,8 +926,31 @@ async fn wake_server(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
     state.fill_url(&app, &api_url, true).await.map(|_| ())
 }
 
-/// The cloud environment's browser sign-in: the stage's sign-in settings from
-/// `GET /v1/auth/config`, then OAuth with PKCE in the default browser. Returns the email.
+#[derive(Serialize)]
+struct SignInOptions {
+    hubruby_accounts: bool,
+    email_sign_in: bool,
+    career_os_sign_in: bool,
+}
+
+#[tauri::command]
+async fn discover_sign_in(app: AppHandle, state: State<'_, AppState>) -> Res<SignInOptions> {
+    let configured = state.settings.lock().unwrap().cloud_api_url.clone();
+    let api_url = state.fill_url(&app, configured.trim(), true).await?;
+    let cfg = oauth::fetch_auth_config(&api_url).await.map_err(|e| e.to_string())?;
+    if state.settings.lock().unwrap().cloud_api_url != configured {
+        return Err("The workspace changed. Start sign-in again.".into());
+    }
+    state.keep_auth_config(&cfg);
+    let _ = app.emit(SETTINGS_EVENT, ());
+    Ok(SignInOptions {
+        hubruby_accounts: cfg.account_authority.is_some(),
+        email_sign_in: cfg.email.is_some(),
+        career_os_sign_in: cfg.career_os.is_some(),
+    })
+}
+
+/// Open the configured native browser provider, including existing account recovery.
 #[tauri::command]
 async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
     let api_url = state.settings.lock().unwrap().cloud_api_url.trim().to_string();
@@ -2375,11 +2401,7 @@ pub fn run() {
             if let Err(e) = settings.save(&settings_path) {
                 tracing::warn!("could not save settings: {e}");
             }
-            // Also once after an update from a version without email sign-in.
-            let needs_auth_config = release::config().is_some()
-                && (settings.oauth.is_none()
-                    || settings.email_sign_in.is_none()
-                    || settings.career_os_sign_in.is_none());
+            let needs_auth_config = release::config().is_some();
             let overlay_on_top = settings.overlay_on_top;
             let secrets: Arc<dyn SecretStore> = Arc::new(OsSecretStore::new(CREDENTIAL_SERVICE));
             // Versions before live transcription recorded the user's audio for an upload after
@@ -2559,6 +2581,7 @@ pub fn run() {
             upload_document,
             upload_company_file,
             delete_account,
+            discover_sign_in,
             sign_in,
             email_sign_in_start,
             email_sign_in_verify,

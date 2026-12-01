@@ -5,10 +5,10 @@
 {{EVIDENCE}}
 <fieldset id="signin" {{SIGNIN_HIDDEN}}>
 {{HUBRUBY}}
-<fieldset {{EMAIL_HIDDEN}}>
+<!--email-start--><fieldset>
 <label>Email<input id="email" type="email" autocomplete="email" maxlength="254"></label><button id="send">Send sign-in code</button>
 <label>Code<input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label><button id="verify">Verify email</button>
-</fieldset></fieldset>
+</fieldset><!--email-end--></fieldset>
 <fieldset id="consent" hidden>
 <p id="identity">{{IDENTITY}}</p>
 <label>Profile<select id="profile"><option value="">Select a profile</option></select></label><button id="moreProfiles" hidden>More profiles</button>
@@ -65,8 +65,8 @@ async function connections(){
     el('connections').append(b);
   }
 }
-el('send').onclick=()=>run(async()=>{await call('/v1/auth/email/start',{email:el('email').value.trim()});el('error').textContent='Check your email for the sign-in code.';});
-el('verify').onclick=()=>run(async()=>{
+if(el('send'))el('send').onclick=()=>run(async()=>{await call('/v1/auth/email/start',{email:el('email').value.trim()});el('error').textContent='Check your email for the sign-in code.';});
+if(el('verify'))el('verify').onclick=()=>run(async()=>{
   credentials=await call('/v1/auth/email/verify',{email:el('email').value.trim(),code:el('code').value.trim()});
   el('code').value='';el('identity').textContent='Signed in as '+credentials.email;el('signin').hidden=true;
   el('consent').hidden=false;await profiles();await connections();el('management').hidden=false;
