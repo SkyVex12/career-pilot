@@ -22,7 +22,7 @@ import { MODE_LABEL } from "./calls";
 import { GuestScreenView, HostScreenSection, STOP_CONTROL_KEY } from "./screenui";
 import type { SentNote, SessionView } from "./session";
 import { usePolling } from "./usePolling";
-import { Banner, Button, Input, Select, Switch, cx } from "./ui";
+import { Banner, Button, IconButton, Input, Select, Switch, cx } from "./ui";
 
 type Dispatcher = Dispatch<{ type: "note_sent"; id: string; text: string } | { type: "note_asked"; id: string }>;
 
@@ -67,9 +67,7 @@ const STATUS_TEXT: Record<SeatInfo["status"], string> = {
 
 // --- The host ------------------------------------------------------------------------------
 
-/** The overlay header's Guests button: who is watching at a glance (or "Guests"), and the guest
- * panel in a popover. It also keeps guests' voice on while a guest may talk, so it runs whether
- * or not the panel is open. */
+/** The host's assistant controls and live connection indicator. Voice stays active when the panel closes. */
 export function GuestsButton({ s }: { s: SessionView }) {
   useGuestVoice(s);
   const [open, setOpen] = useState(false);
@@ -85,10 +83,20 @@ export function GuestsButton({ s }: { s: SessionView }) {
   cancelHover.current = hover.cancel;
   const position = useOverlayPopover(open, close, button, panel);
   if (!s.running || s.seat) return null;
-  const count = openSeats(s.seats).length;
-  const paused = !s.sharing && count > 0;
+  const connected = s.connection?.state === "live" && !s.socketClosed
+    ? s.seats.filter(seat => seat.status === "admitted" && seat.connected === true).length
+    : 0;
+  const presence = connected > 0 ? `${connected} assistant${connected === 1 ? "" : "s"} connected` : undefined;
+  const paused = !s.sharing && openSeats(s.seats).length > 0;
   return <span className="ov-menu-wrap">
-    <button ref={button} onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} type="button" className={cx("ov-watching", paused && "is-paused")} aria-expanded={open} aria-haspopup="dialog" title={paused ? "Sharing paused · Manage assistants" : "Manage assistants"} onClick={() => { hover.cancel(); hoverOpened.current = false; setOpen(value => !value); }}><Icon name="users" size={15} /> Assistants{count > 0 && <span className="call-count">{count}</span>}</button>
+    <IconButton ref={button} label="Assistants" size="sm"
+      className={cx("ov-assistants-button", paused && "is-paused")}
+      icon={<><Icon name="users" size={16} />{connected > 0 && <span className="ov-assistant-presence" />}</>}
+      aria-description={presence} aria-expanded={open} aria-haspopup="dialog"
+      title={["Manage assistants", presence, paused && "Sharing paused"].filter(Boolean).join(" · ")}
+      onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave}
+      onClick={() => { hover.cancel(); hoverOpened.current = false; setOpen(value => !value); }}
+    />
     {open && createPortal(<div ref={panel} onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} className="ov-menu ov-guests call-popover" role="dialog" aria-label="Assistants" style={position}><GuestPanel s={s} /></div>, document.body)}
   </span>;
 }

@@ -677,29 +677,36 @@ html[data-window="overlay"] #root {
 /* Guest seats (seats.tsx). The host: who is watching, and the guests' notes in their own
    lane, set apart from the answers by a dashed edge and a label that says only the host sees
    them. The guest: the notice that this is someone else's private call. */
-.ov-watching {
-  padding: 0 var(--space-3);
-  border: 1px solid rgb(255 155 130 / 0.4);
-  border-radius: 999px;
-  color: var(--ov-fast);
-  font-size: var(--fs-meta);
-  font-weight: 600;
-  white-space: nowrap;
+.ov-assistants-button {
+  position: relative;
 }
-.ov-watching.is-paused {
-  border-color: rgb(242 184 75 / 0.5);
+.ov-assistants-button.is-paused {
   color: var(--ov-warn);
 }
-/* The Guests button opens the guest panel under it, from its left edge. */
-button.ov-watching {
-  background: transparent;
-  font-family: inherit;
-  line-height: inherit;
-  cursor: pointer;
+.ov-assistant-presence {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ov-live);
+  box-shadow: 0 0 0 1px rgb(var(--ov-panel));
+  pointer-events: none;
 }
-button.ov-watching:hover,
-button.ov-watching[aria-expanded="true"] {
-  background: rgb(255 155 130 / 0.12);
+@media (prefers-reduced-motion: no-preference) {
+  .ov-assistant-presence::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border: 1px solid var(--ov-live);
+    border-radius: inherit;
+    animation: ov-assistant-ripple 2s ease-out infinite;
+  }
+}
+@keyframes ov-assistant-ripple {
+  from { transform: scale(1); opacity: 0.8; }
+  75%, to { transform: scale(2.4); opacity: 0; }
 }
 .ov-menu.ov-guests {
   left: 0;
@@ -1182,8 +1189,6 @@ button.ov-watching[aria-expanded="true"] {
 .ov-sharing-status:empty { display: none; }
 .ov-sharing-status { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 12px; border-bottom: 1px solid var(--ov-line); }
 .ov .ov-screen-chip { display: inline-flex; gap: 8px; align-items: center; border-radius: 4px; font-weight: 400; background: var(--surface-2); }
-.ov .ov-watching { display: inline-flex; align-items: center; gap: 8px; min-height: 28px; border: 1px solid transparent; border-radius: 4px; padding: 0 8px; color: var(--ov-text-2); font-weight: 400; font-size: 12px; }
-.ov .ov-watching:hover, .ov .ov-watching[aria-expanded=true] { color: var(--ov-text); background: var(--ov-raise); }
 .ov-guest-footer { flex: none; min-width: 0; padding: 8px 16px; border-top: 1px solid var(--ov-line); }
 .ov-guest-footer .ov-talk, .ov-guest-footer .ov-note-box { padding: 0; border: 0; }
 .ov-guest-footer .ov-talk { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
