@@ -189,9 +189,47 @@ describe("the host's overlay", () => {
     ];
   };
 
+  it("shows presence only for assistants connected to the live host session", async () => {
+    n = 0;
+    const pavlo = { seat_id: SEAT, name: "Pavlo", status: "admitted", capabilities: ["view"] } satisfies SessionView["seats"][number];
+    const dana = { ...pavlo, seat_id: "dana", name: "Dana", connected: true };
+    const list = (seats: SessionView["seats"]) => srv({ type: "seats.update", seats });
+    const send = (value: Numbered) => act(() => emit("copilot://event", value));
+    start([live(), list([
+      { ...pavlo, seat_id: "invited", status: "invited" },
+      { ...pavlo, seat_id: "accepted", status: "accepted" },
+      { ...pavlo, seat_id: "offline", connected: false },
+      pavlo, // An older gateway can omit presence for an admitted seat.
+    ])]);
+    const button = await screen.findByRole("button", { name: "Assistants" });
+    const dot = () => button.querySelector(".ov-assistant-presence");
+    expect(button).toHaveTextContent(/^$/);
+    expect(dot()).toBeNull();
+
+    await send(list([{ ...pavlo, connected: true }, dana]));
+    expect(button).toHaveAttribute("aria-description", "2 assistants connected");
+    expect(dot()).toBeVisible();
+    await send(list([{ ...pavlo, connected: false }, dana]));
+    expect(button).toHaveAttribute("aria-description", "1 assistant connected");
+    expect(dot()).toBeVisible();
+    await send(srv({ type: "sharing", on: false }));
+    expect(dot()).toBeVisible();
+
+    await send(ev({ kind: "closed", code: null, reason: "Connection lost" }));
+    expect(dot()).toBeNull();
+    await send(ev({ kind: "connection", state: { state: "reconnecting", attempt: 1, in_ms: 50, close_code: null } }));
+    expect(dot()).toBeNull();
+    await send(ev({ kind: "connection", state: { state: "live", session_id: "s1", resumed: true } }));
+    await send(list([dana]));
+    expect(dot()).toBeVisible();
+    await send(list([{ ...dana, connected: false }]));
+    expect(dot()).toBeNull();
+    expect(button).not.toHaveAttribute("aria-description", "1 assistant connected");
+  });
+
   it("shows who is watching, and notes as a chat apart from the answers, with Ask AI", async () => {
     start(hostEvents());
-    expect(await screen.findByRole("button", { name: "Assistants 1" })).toHaveAttribute("aria-haspopup", "dialog"); // the Guests button
+    expect(await screen.findByRole("button", { name: "Assistants" })).toHaveAttribute("aria-haspopup", "dialog");
     const lane = await screen.findByRole("region", { name: "Notes from assistants" });
     expect(within(lane).getByRole("heading", { name: "Notes from assistants · only you see them" })).toBeInTheDocument();
     expect(within(lane).getByText("Ask about on-call")).toBeInTheDocument();
@@ -211,7 +249,7 @@ describe("the host's overlay", () => {
     ipc.api("POST", /^\/sessions\/s1\/seats$/, () => ({ status: "sent" }));
     start(hostEvents());
     expect(screen.queryByText("Assistants", { selector: ".ov-menu-label" })).toBeNull(); // not in the gear any more
-    await userEvent.click(await screen.findByRole("button", { name: "Assistants 1" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Assistants" }));
     const dialog = await screen.findByRole("dialog", { name: "Assistants" });
     const chips = within(dialog).getByRole("group", { name: "What a new assistant may do" });
     // Notes and voice are included; only optional screen permissions need controls.
@@ -328,7 +366,7 @@ describe("guests' voice", () => {
       { deviceId: "d-hp", label: "Headphones (USB)" },
       { deviceId: "d-logi", label: "Speakers (Logi USB Headset) (046d:0a64)" }, // Chromium adds the USB id
     ];
-    await userEvent.click(await screen.findByRole("button", { name: "Assistants 1" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Assistants" }));
     await voiceStatus({ host: "on", device: "d-hp", outputs });
     expect(screen.queryByRole("combobox", { name: "Headphones for assistants' voice" })).not.toBeInTheDocument();
     expect(screen.queryByText("Assistants' voice on")).not.toBeInTheDocument();
@@ -415,7 +453,7 @@ describe("the guest panel", () => {
       live(),
       srv({ type: "seats.update", seats: [{ seat_id: SEAT, name: "Blue Angel", status: "admitted", capabilities: ["view", "device.view", "device.control"], connected: true }] }),
     ]);
-    await screen.findByRole("button", { name: "Assistants 1" });
+    await screen.findByRole("button", { name: "Assistants" });
     await act(() => emit("screen:status", { ...SCREEN_OFF, host: "on", surface: "monitor", stopped: [{ identity: `seat:${SEAT}`, name: "Blue Angel" }] }));
     await waitFor(() =>
       expect(ipc.apiCalls("PATCH")).toEqual([{ method: "PATCH", path: `/sessions/s1/seats/${SEAT}`, body: { capabilities: ["view", "device.view"] } }]),

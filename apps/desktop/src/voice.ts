@@ -12,7 +12,7 @@
 // browser's echo cancellation, noise suppression and gain control.
 import { Room, RoomEvent, Track, type RemoteParticipant, type RemoteTrack, type RemoteAudioTrack } from "livekit-client";
 import { emit, listen } from "@tauri-apps/api/event";
-import { api, rest, type VoiceDevice } from "./api";
+import { api, onSettingsChanged, rest, type VoiceDevice } from "./api";
 
 export type VoiceCmd =
   | { cmd: "outputs" }
@@ -96,11 +96,13 @@ export const browserDeps: VoiceDeps = {
   guestToken: (seatId) => rest.guestVoice(seatId),
   onDeviceChange: (f, followDefault = false) => {
     navigator.mediaDevices.addEventListener("devicechange", f);
+    const offSettings = onSettingsChanged(f);
     // Older WebKit does not expose output devices and may not report an output-only change.
     const timer = followDefault ? setInterval(f, 1000) : undefined;
     if (followDefault) window.addEventListener("focus", f);
     return () => {
       navigator.mediaDevices.removeEventListener("devicechange", f);
+      void offSettings.then(off => off());
       clearInterval(timer);
       window.removeEventListener("focus", f);
     };
@@ -122,8 +124,9 @@ export class VoiceController {
   private room: Room | null = null;
   private role: "host" | "guest" | null = null;
   private deviceId = "";
-  private defaultOutputId: string | null = null;
+  private callOutputId: string | null = null;
   private checkingDevice = false;
+  private checkAgain = false;
   private allowed = new Set<string>();
   private elements = new Map<RemoteTrack, { identity: string; element: HTMLAudioElement | null }>();
   private hostSessionId: string | null = null;
@@ -222,7 +225,7 @@ export class VoiceController {
     this.room = room;
     this.role = "host";
     this.deviceId = deviceId;
-    this.defaultOutputId = canRoute ? null : call!.id;
+    this.callOutputId = call!.id;
     this.allowed = new Set(allowed);
     room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: unknown, who: RemoteParticipant) => {
       if (this.room !== room || !current() || track.kind !== Track.Kind.Audio) return;
@@ -232,10 +235,10 @@ export class VoiceController {
       if (this.room === room && current()) this.drop(track);
     });
     room.on(RoomEvent.Disconnected, () => { if (this.room === room && current()) void this.stop("Voice was disconnected."); });
-    this.stopWatching = this.deps.onDeviceChange(() => void this.watchDevice(), !canRoute);
+    this.stopWatching = this.deps.onDeviceChange(() => { if (current()) void this.watchDevice(); }, !canRoute);
     await room.connect(grant.url, grant.token, { autoSubscribe: true });
     if (this.room !== room || !current()) { await room.disconnect(); return; }
-    const outputReady = await this.hasDefaultOutput();
+    const outputReady = await this.hasCallOutput();
     if (this.room !== room) return;
     if (!outputReady) {
       await this.stop("The call's sound output changed. Check Call audio and try assistant audio again.");
@@ -245,11 +248,11 @@ export class VoiceController {
     this.applyMutes();
   }
 
-  private async hasDefaultOutput(): Promise<boolean> {
-    if (this.defaultOutputId === null) return true;
-    const id = this.defaultOutputId;
+  private async hasCallOutput(): Promise<boolean> {
+    const id = this.callOutputId;
+    const usesDefault = this.deviceId === "";
     const current = await this.deps.callOutput();
-    return current?.system_default === true && current.id === id;
+    return current !== null && current.id === id && (!usesDefault || current.system_default === true);
   }
 
   /** A binding is tracked before routing starts, so unsubscribe/stop can cancel it. */
@@ -260,7 +263,7 @@ export class VoiceController {
     this.elements.set(track, binding);
     const current = () => !!room && this.room === room && this.elements.get(track) === binding;
     try {
-      if (!(await this.hasDefaultOutput())) throw new Error("Call output changed");
+      if (!(await this.hasCallOutput())) throw new Error("Call output changed");
       if (!current()) return;
       const el = this.deps.newAudio();
       binding.element = el;
@@ -302,16 +305,27 @@ export class VoiceController {
   }
 
   private async watchDevice(): Promise<void> {
-    if (this.checkingDevice || !this.room) return;
+    if (this.role !== "host" || !this.room) return;
+    if (this.checkingDevice) {
+      this.checkAgain = true;
+      return;
+    }
     this.checkingDevice = true;
     const room = this.room;
     try {
-      const present = this.defaultOutputId !== null ? await this.hasDefaultOutput() :
-        (await this.deps.devices()).some((d) => d.kind === "audiooutput" && d.deviceId === this.deviceId);
-      if (!present && this.room === room) await this.stop("The call's audio output changed or disconnected, so assistant audio stopped.");
+      const selected = await this.hasCallOutput();
+      const available = selected && (this.deviceId === "" ||
+        (await this.deps.devices()).some((d) => d.kind === "audiooutput" && d.deviceId === this.deviceId));
+      if (!available && this.room === room) await this.stop("The call's audio output changed or disconnected. Try again to hear assistants on the selected output.");
     } catch {
       if (this.room === room) await this.stop("Assistant audio could not check the call's output, so it stopped. Try again.");
-    } finally { this.checkingDevice = false; }
+    } finally {
+      this.checkingDevice = false;
+      if (this.checkAgain) {
+        this.checkAgain = false;
+        void this.watchDevice();
+      }
+    }
   }
 
   private async guestOn(seatId: string): Promise<void> {
@@ -351,7 +365,7 @@ export class VoiceController {
     this.epoch += 1;
     this.room = null;
     this.role = null;
-    this.defaultOutputId = null;
+    this.callOutputId = null;
     this.stopWatching?.();
     this.stopWatching = null;
     for (const track of [...this.elements.keys()]) this.drop(track);

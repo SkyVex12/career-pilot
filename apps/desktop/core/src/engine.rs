@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::audio::FrameDuration;
 use crate::audio::aec::EchoCanceller;
-use crate::audio::pipeline::{AudioThread, Levels, Pipeline, VadChange};
+use crate::audio::pipeline::{AudioThread, Levels, Pipeline, RunningSource, VadChange};
 use crate::audio::source::{AudioSource, CaptureError};
 use crate::audio::vad::ChannelVad;
 use crate::auth::TokenProvider;
@@ -73,8 +73,9 @@ pub struct AudioParts {
 pub struct Engine {
     client: ClientHandle,
     audio: Mutex<Option<AudioThread>>,
+    captures_audio: bool,
     latency: Arc<Mutex<LatencyTracker>>,
-    levels: Option<Arc<Mutex<Levels>>>,
+    levels: Arc<Mutex<Levels>>,
     completion: watch::Receiver<Option<StopReason>>,
     session_id: Arc<Mutex<Option<Uuid>>>,
 }
@@ -99,19 +100,20 @@ impl Engine {
         sink: EventSink,
         duration: FrameDuration,
     ) -> Result<Arc<Self>, CaptureError> {
+        let captures_audio = !config.start.no_call;
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let (client, task) = client::spawn(config, tokens, events_tx);
         let latency = Arc::new(Mutex::new(LatencyTracker::default()));
         let session_id = Arc::new(Mutex::new(None));
         // Audio thread: frames to the client, speech edges to the UI and the latency tracker.
-        let pipeline = Pipeline::with_frame_duration(audio.aec, audio.them_vad, audio.me_vad, duration);
-        let audio_thread = {
-            let client = client.clone();
+        let audio_thread = if captures_audio {
+            let pipeline = Pipeline::with_frame_duration(audio.aec, audio.them_vad, audio.me_vad, duration);
+            let audio_client = client.clone();
             let latency = latency.clone();
             let sink = sink.clone();
-            AudioThread::start(audio.source, pipeline, move |out| {
+            let thread = AudioThread::start(audio.source, pipeline, move |out| {
                 for frame in out.frames {
-                    client.send_frame(frame);
+                    audio_client.send_frame(frame);
                 }
                 for VadChange { channel, speaking, edge_ms, decided_ms } in out.vad {
                     if channel == Channel::Them && !speaking {
@@ -121,16 +123,18 @@ impl Engine {
                     }
                     sink(UiEvent::Vad { channel, speaking, edge_ms });
                 }
-            })
-        };
-        let audio_thread = match audio_thread {
-            Ok(a) => a,
-            Err(e) => {
-                client.try_send(Command::Shutdown);
-                return Err(e);
+            });
+            match thread {
+                Ok(thread) => Some(thread),
+                Err(e) => {
+                    client.try_send(Command::Shutdown);
+                    return Err(e);
+                }
             }
+        } else {
+            None
         };
-        let levels = Some(audio_thread.levels.clone());
+        let levels = audio_thread.as_ref().map(|audio| audio.levels.clone()).unwrap_or_default();
 
         // Client events to UI events.
         {
@@ -180,7 +184,8 @@ impl Engine {
         let completion = completion_of(task);
         Ok(Arc::new(Self {
             client,
-            audio: Mutex::new(Some(audio_thread)),
+            audio: Mutex::new(audio_thread),
+            captures_audio,
             latency,
             levels,
             completion,
@@ -197,7 +202,33 @@ impl Engine {
     }
 
     pub fn levels(&self) -> Option<Levels> {
-        self.levels.as_ref().and_then(|l| l.lock().ok().map(|l| *l))
+        self.levels.lock().ok().map(|l| *l)
+    }
+
+    pub fn captures_audio(&self) -> bool {
+        self.captures_audio
+    }
+
+    /// A blocking local device operation. The existing gateway connection, capture clock,
+    /// voice-activity detectors and frame sequencing continue throughout the switch.
+    pub fn reconfigure_audio(
+        &self,
+        source: Option<Box<dyn AudioSource>>,
+        aec: Option<Box<dyn EchoCanceller>>,
+    ) -> Result<(), CaptureError> {
+        if !self.captures_audio {
+            return Err(CaptureError::Other("This session was started without call audio.".into()));
+        }
+        let stopped = || CaptureError::Other("Audio capture has stopped.".into());
+        if self.audio.lock().unwrap().is_none() {
+            return Err(stopped());
+        }
+        // Opening a device may wait on the OS. End/Quit can stop the current source while
+        // this runs. The stopped worker can never receive the prepared replacement.
+        let replacement = source.map(RunningSource::start).transpose()?;
+        let old = self.audio.lock().unwrap().as_mut().ok_or_else(stopped)?.reconfigure(replacement, aec)?;
+        drop(old);
+        Ok(())
     }
 
     pub async fn send(&self, message: ClientMessage) {

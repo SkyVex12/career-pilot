@@ -2,7 +2,8 @@
 // selected for the call, routed before anything plays; a guest's microphone opens
 // only while they talk. LiveKit and the audio elements are faked.
 import { describe, expect, it, vi } from "vitest";
-import { VoiceController, startVoice, voiceCommand, windowsName, type VoiceCmd, type VoiceDeps, type VoiceStatus } from "../src/voice";
+import { emit } from "@tauri-apps/api/event";
+import { browserDeps, VoiceController, startVoice, voiceCommand, windowsName, type VoiceCmd, type VoiceDeps, type VoiceStatus } from "../src/voice";
 
 type Handler = (...args: unknown[]) => void;
 
@@ -139,6 +140,35 @@ describe("the host's voice", () => {
     await flush();
     expect(t.c.status).toMatchObject({ host: "off", error: expect.stringContaining("disconnected") });
     expect(t.room.disconnect).toHaveBeenCalled();
+  });
+
+  it("stops assistants when settings switch to another connected output and retries there", async () => {
+    vi.stubGlobal("navigator", { mediaDevices: new EventTarget() });
+    const t = setup({ onDeviceChange: browserDeps.onDeviceChange });
+    const speaker = { ...HP, deviceId: "d-speakers", label: "Speakers" } as MediaDeviceInfo;
+    t.setDevices([HP, speaker]);
+    try {
+      await t.c.handle(host);
+      const a = track();
+      t.room.emit("trackSubscribed", a, {}, { identity: "seat:a" });
+      await flush();
+      const headphoneElement = t.audios[t.audios.length - 1];
+      await emit("copilot://settings");
+      await flush();
+      expect(t.c.status.host).toBe("on");
+      expect(headphoneElement.pause).not.toHaveBeenCalled();
+
+      vi.mocked(t.deps.callOutput).mockResolvedValue({ id: "wasapi:speakers", name: speaker.label, form_factor: "speakers", private: false, call: true });
+      await emit("copilot://settings");
+      await vi.waitFor(() => expect(t.c.status).toMatchObject({ host: "off", error: expect.stringContaining("Try again") }));
+      expect(headphoneElement.pause).toHaveBeenCalledOnce();
+      expect(a.detach).toHaveBeenCalledOnce();
+      await t.c.handle(host);
+      expect(t.c.status).toMatchObject({ host: "on", device: speaker.deviceId });
+    } finally {
+      await t.c.handle({ cmd: "host_off" });
+      vi.unstubAllGlobals();
+    }
   });
 
   it("routes to the call's USB headset even when Windows calls it speakers", async () => {

@@ -50,13 +50,21 @@ pub fn output_devices() -> Vec<DeviceInfo> {
         .unwrap_or_default()
 }
 
-fn find(id: Option<&str>, output: bool) -> Result<Device, CaptureError> {
+fn find(id: Option<&str>, output: bool, strict: bool) -> Result<Device, CaptureError> {
     let host = cpal::default_host();
     let what = if output { "output" } else { "microphone" };
     if let Some(id) = id.filter(|s| !s.is_empty()) {
         let parsed = id.parse().map_err(|e: cpal::Error| CaptureError::Device(e.to_string()))?;
         if let Some(d) = host.device_by_id(&parsed) {
+            if strict && !(if output { d.supports_output() } else { d.supports_input() }) {
+                return Err(CaptureError::Device(format!(
+                    "The selected device cannot be used as the {what}."
+                )));
+            }
             return Ok(d);
+        }
+        if strict {
+            return Err(CaptureError::Device(format!("The selected {what} is no longer available.")));
         }
         tracing::warn!("{what} device {id} not found; using the default");
     }
@@ -67,7 +75,7 @@ fn find(id: Option<&str>, output: bool) -> Result<Device, CaptureError> {
 /// The id of the device `id` names, or of the default one when it names none (guest seats'
 /// voice compares it with the call's own output: voice/isolation.rs).
 pub fn resolve(id: Option<&str>, output: bool) -> Option<String> {
-    find(id, output).ok().and_then(|d| d.id().ok()).map(|i| i.to_string())
+    find(id, output, false).ok().and_then(|d| d.id().ok()).map(|i| i.to_string())
 }
 
 fn open(
@@ -139,27 +147,34 @@ fn open(
 pub struct DeviceSource {
     mic_id: Option<String>,
     output_id: Option<String>,
+    changed_output: Option<bool>,
     handle: Option<(JoinHandle<()>, SyncSender<()>)>,
     pub errors: Arc<Mutex<Option<String>>>,
 }
 
 impl DeviceSource {
     pub fn new(mic_id: Option<String>, output_id: Option<String>) -> Self {
-        Self { mic_id, output_id, handle: None, errors: Arc::new(Mutex::new(None)) }
+        Self { mic_id, output_id, changed_output: None, handle: None, errors: Arc::new(Mutex::new(None)) }
+    }
+
+    /// A live selection must open the chosen endpoint or leave the current capture in place.
+    pub fn for_switch(mic_id: Option<String>, output_id: Option<String>, changed_output: bool) -> Self {
+        Self { changed_output: Some(changed_output), ..Self::new(mic_id, output_id) }
     }
 }
 
 impl AudioSource for DeviceSource {
     fn start(&mut self, tx: SyncSender<Packet>) -> Result<(), CaptureError> {
         let (mic_id, output_id, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
+        let changed_output = self.changed_output;
         let (ready_tx, ready_rx) = sync_channel::<Result<(), CaptureError>>(1);
         let (stop_tx, stop_rx) = sync_channel::<()>(1);
         let handle = std::thread::Builder::new()
             .name("copilot-capture".into())
             .spawn(move || {
                 let streams = (|| {
-                    let output = find(output_id.as_deref(), true)?;
-                    let mic = find(mic_id.as_deref(), false)?;
+                    let output = find(output_id.as_deref(), true, changed_output == Some(true))?;
+                    let mic = find(mic_id.as_deref(), false, changed_output == Some(false))?;
                     let them = open(&output, true, tx.clone(), errors.clone())?;
                     let me = open(&mic, false, tx, errors)?;
                     Ok::<_, CaptureError>((them, me))
@@ -192,7 +207,7 @@ impl AudioSource for DeviceSource {
 /// Plays the audio test's tone ([`super::check::tone`]) once on an output device, on the
 /// calling thread, and returns when it has played.
 pub fn play_tone(output_id: Option<&str>) -> Result<(), CaptureError> {
-    let device = find(output_id, true)?;
+    let device = find(output_id, true, false)?;
     let dev_err = |e: cpal::Error| CaptureError::Device(e.to_string());
     let supported = device.default_output_config().map_err(dev_err)?;
     let config = supported.config();

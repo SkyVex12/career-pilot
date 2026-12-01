@@ -19,7 +19,7 @@ import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
 import { isTextFile, resumeStatusLabel } from "./pairing";
-import { DeviceTest } from "./AudioCheck";
+import { DevicePickers, useDevices } from "./AudioDevices";
 import { useWindowMode } from "./windowMode";
 import { Icon } from "./ui/Icon";
 import { WorkspaceQuickSettings } from "./WorkspaceQuickSettings";
@@ -227,7 +227,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
           </div>
         </Step>
         <Step n={num("audio")} done={false} title="Check your audio" doneText="">
-          {settings ? <DevicePickers settings={settings} disabled={false} onSaved={onSettingsSaved} /> : <Spinner label="Loading devices" />}
+          {settings ? <DevicePickers settings={settings} onSaved={onSettingsSaved} /> : <Spinner label="Loading devices" />}
         </Step>
       </ol>
       <div className="setup-start">
@@ -361,7 +361,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const forWhat = atWork ? employer?.name ?? "No company" : application ? `${application.company} · ${application.role}` : "Base resume";
   const stopped = session.stopped && ["unauthorized", "session_active", "no_minutes", "retention_failed", "end_unconfirmed"].includes(session.stopped) && !running ? session.stopped : null;
   if (session.seat && running) return <Watching s={session} dispatch={dispatch ?? (() => undefined)} />;
-  if (running) return <Live session={session} mode={mode} onMode={changeMode} answerStyle={answerStyle} onAnswerStyle={changeStyle} responseLength={responseLength} onResponseLength={changeLength} forWhat={forWhat} consent={consent} message={message} onMessage={setMessage} />;
+  if (running) return <Live session={session} settings={settings} onSettingsSaved={onSettingsSaved} mode={mode} onMode={changeMode} answerStyle={answerStyle} onAnswerStyle={changeStyle} responseLength={responseLength} onResponseLength={changeLength} forWhat={forWhat} consent={consent} message={message} onMessage={setMessage} />;
   const disabled = busy || joining;
   const selectedResume = application ? (detail?.id === application.id ? detail : application).resume : baseResume.resume;
   const resumeSummary = selectedResume ? `Resume · ${selectedResume.label} · ${resumeStatusLabel(selectedResume.status)}`
@@ -488,6 +488,8 @@ function CallJdEditor({ app, onBack, onSaved }: { app: ApplicationDetail; onBack
 }
 function Live({
   session,
+  settings,
+  onSettingsSaved,
   mode,
   onMode,
   answerStyle,
@@ -500,6 +502,8 @@ function Live({
   onMessage,
 }: {
   session: SessionView;
+  settings: Settings | null;
+  onSettingsSaved: () => void;
   mode: Mode;
   onMode: (m: Mode) => void;
   answerStyle: AnswerStyle;
@@ -512,6 +516,7 @@ function Live({
   onMessage: (m: string | null) => void;
 }) {
   const [ending, setEnding] = useState(false);
+  const [editingAudio, setEditingAudio] = useState(false);
   useEffect(() => { const review = () => setEnding(true); window.addEventListener("copilot:review-end-call", review); return () => window.removeEventListener("copilot:review-end-call", review); }, []);
   const elapsed = useElapsed(session);
   const last = [...session.questions].reverse().find((q) => !q.cancelled);
@@ -558,12 +563,16 @@ function Live({
             <span className="ui-clamp ui-clamp-2">{last ? `"${last.text}"` : "None yet. Press the hotkey to answer the last thing said."}</span>
           </div>
           <div className="live-row">
-            <span className="ui-muted">Levels</span>
+            <div className="ui-stack">
+              <span className="ui-muted">Levels</span>
+              {settings && <Button size="sm" aria-expanded={editingAudio} onClick={() => setEditingAudio(open => !open)}>{editingAudio ? "Done" : "Change audio"}</Button>}
+            </div>
             <div className="live-levels">
               <Level label="Them" value={levels?.them_rms ?? 0} speaking={session.speaking.them} />
               <Level label="You" value={levels?.me_rms ?? 0} speaking={session.speaking.me} />
             </div>
           </div>
+          {editingAudio && settings && <DevicePickers settings={settings} onSaved={onSettingsSaved} running showEcho />}
           <div className="live-row">
             <span className="ui-muted">Status</span>
             <Badge tone={b.tone}>{b.text}</Badge>
@@ -678,70 +687,12 @@ function AudioSummary({ settings, onSaved }: { settings: Settings; onSaved: () =
   return (
     <div className="audio-summary" role="group" aria-label="Audio devices">
       <div className={`ui-row-inline audio-line${open ? " is-editing" : ""}`}>
-        {open ? <DevicePickers settings={settings} disabled={false} onSaved={onSaved} inline /> : <div className="audio-devices">
+        {open ? <DevicePickers settings={settings} onSaved={onSaved} layout="inline" /> : <div className="audio-devices">
           <div className="audio-device"><span>Microphone</span><strong>{name(devices?.inputs, settings.mic_device)}</strong></div>
           <div className="audio-device"><span>{isMac() ? "System audio" : "Call audio from"}</span><strong>{isMac() ? "All apps" : name(devices?.outputs, settings.output_device)}</strong></div>
         </div>}
         <Button size="sm" aria-expanded={open} onClick={() => setOpen(o => !o)}>{open ? "Done" : "Change or test"}</Button>
       </div>
-    </div>
-  );
-}
-
-function useDevices() {
-  const [devices, setDevices] = useState<{ inputs: DeviceInfo[]; outputs: DeviceInfo[] } | null>(null);
-  useEffect(() => {
-    api.listDevices().then(setDevices, () => setDevices({ inputs: [], outputs: [] }));
-  }, []);
-  return devices;
-}
-
-/** The microphone and call-audio pickers, each with its Test; saved the moment one is picked. */
-export function DevicePickers({ settings, disabled, onSaved, inline = false }: { settings: Settings; disabled: boolean; onSaved: () => void; inline?: boolean }) {
-  const devices = useDevices();
-  const outputLabel = isMac() ? "Playback output" : "Call audio from";
-  const [mic, setMic] = useState(settings.mic_device);
-  const [output, setOutput] = useState(settings.output_device);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => setMic(settings.mic_device), [settings.mic_device]);
-  useEffect(() => setOutput(settings.output_device), [settings.output_device]);
-  const pick = async (key: "mic_device" | "output_device", value: string | null) => {
-    (key === "mic_device" ? setMic : setOutput)(value);
-    setError(null);
-    try {
-      await api.saveSettings({ ...settings, [key]: value }, null);
-      onSaved();
-    } catch (e) {
-      setError(String(e));
-    }
-  };
-  const select = (list: DeviceInfo[] | undefined, value: string | null, key: "mic_device" | "output_device", label: string) => (
-    <Select aria-label={label} value={value ?? ""} disabled={disabled} onChange={(e) => pick(key, e.target.value || null)}>
-      <option value="">System default</option>
-      {list?.map((d) => (
-        <option key={d.id} value={d.id}>
-          {d.name}
-          {d.is_default ? " (default)" : ""}
-        </option>
-      ))}
-    </Select>
-  );
-  return (
-    <div className={inline ? "devices devices-inline" : "ui-stack devices"}>
-      <div className="ui-field">
-        <span className="ui-field-label">Microphone</span>
-        <DeviceTest part="mic" micDevice={mic} outputDevice={output} disabled={disabled} stableLayout>
-          {select(devices?.inputs, mic, "mic_device", "Microphone")}
-        </DeviceTest>
-      </div>
-      <div className="ui-field">
-        <span className="ui-field-label">{outputLabel}</span>
-        <DeviceTest part="call" micDevice={mic} outputDevice={output} disabled={disabled} stableLayout>
-          {select(devices?.outputs, output, "output_device", outputLabel)}
-        </DeviceTest>
-        {!inline && <p className="ui-field-hint">{isMac() ? "Assistant audio and test tone. Transcription captures system audio from all apps." : "The speakers or headset the call plays on; captured in loopback."}</p>}
-      </div>
-      {error && <Banner tone="danger">{error}</Banner>}
     </div>
   );
 }

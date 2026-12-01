@@ -13,7 +13,7 @@ import { productionCommand } from "./production";
 // window.__harness.play() streams a new question's answers into a running call (call=stream).
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { Numbered, ServerState, SettingsView, UiEvent, UpdateState } from "../../../apps/desktop/src/api";
+import type { AudioPreference, Numbered, ServerState, SettingsView, UiEvent, UpdateState } from "../../../apps/desktop/src/api";
 import type { ServerMessage } from "../../../packages/protocol/src/generated";
 import * as fx from "./fixtures";
 
@@ -151,6 +151,10 @@ async function play(wordMs = 45): Promise<void> {
 
 // --- Settings and the REST API -----------------------------------------------------------------
 
+const audioSettings: Pick<SettingsView["settings"], AudioPreference["key"]> = {
+  mic_device: null, output_device: null, echo_cancellation: true,
+};
+
 function settingsView(): SettingsView {
   const ready = data !== "signedout";
   const dev = q.get("dev") === "1";
@@ -162,9 +166,7 @@ function settingsView(): SettingsView {
       cloud_gateway_url: "ws://stage.example.com/v1/session",
       cloud_api_url: "http://stage.example.com/v1",
       oauth: null,
-      mic_device: null,
-      output_device: null,
-      echo_cancellation: true,
+      ...audioSettings,
       hotkey: "CommandOrControl+Shift+Space",
       toggle_overlay_hotkey: "CommandOrControl+Shift+O",
   toggle_stealth_hotkey: "CommandOrControl+Shift+S",
@@ -276,6 +278,12 @@ mockIPC(
         return emit("copilot://open-settings");
       case "get_settings":
         return settingsView();
+      case "set_audio_preference": {
+        const preference = a.preference as AudioPreference;
+        if (preference.key === "echo_cancellation") audioSettings.echo_cancellation = preference.value;
+        else audioSettings[preference.key] = preference.value;
+        return emit("copilot://settings");
+      }
       case "update_status":
         if (update === "downloading") return { state: "downloading", version: "0.1.17", percent: 42 };
         if (update === "ready") return { state: "ready", version: "0.1.17", notes: null, auto: true, install_in_s: 110 };
@@ -295,7 +303,7 @@ mockIPC(
         }, 250);
         return null;
       case "live_status":
-        return { running: call !== "none" && call !== "ended", session_id: "live-1", levels: { them_rms: 0.08, me_rms: 0.02, them_speech: 0.9, me_speech: 0.1, them_underruns: 0, me_underruns: 0 }, stats: null };
+        return { running: call !== "none" && call !== "ended", captures_audio: ["midcall", "stream", "degraded", "reconnecting"].includes(call), session_id: "live-1", levels: { them_rms: 0.08, me_rms: 0.02, them_speech: 0.9, me_speech: 0.1, them_underruns: 0, me_underruns: 0 }, stats: null };
       case "window_prefs":
       case "overlay_prefs": return { ...windowPrefs };
       case "set_window_opacity":
