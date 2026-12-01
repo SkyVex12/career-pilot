@@ -23,6 +23,12 @@ class WorkerSettings(DataSettings):
         validation_alias="COPILOT_SYSTEM_DATABASE_URL",
     )
     hubruby_registry_url: str = Field(default="", validation_alias="HUBRUBY_ACCOUNT_REGISTRY_URL")
+    hubruby_registry_paused: bool = Field(
+        default=False, validation_alias="HUBRUBY_ACCOUNT_REGISTRY_PAUSED"
+    )
+    hubruby_confirm_empty: bool = Field(
+        default=False, validation_alias="HUBRUBY_ACCOUNT_REGISTRY_CONFIRM_EMPTY"
+    )
     hubruby_registry_token: SecretStr | None = Field(
         default=None, validation_alias="HUBRUBY_ACCOUNT_REGISTRY_TOKEN"
     )

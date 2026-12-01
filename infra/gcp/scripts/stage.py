@@ -749,7 +749,7 @@ def main() -> None:
     p.add_argument("--coordinated", action="store_true", help="allow verified schema cutover")
     for name in (
         "rollback", "status", "start", "stop", "backup", "backups", "ssh", "latency", "health",
-        "desktop-config", "prepare-host",
+        "desktop-config", "prepare-host", "registry-status",
     ):  # fmt: skip
         sub.add_parser(name)
     p = sub.add_parser("restart")
@@ -781,6 +781,8 @@ def main() -> None:
     a = parser.parse_args()
 
     match a.cmd:
+        case "registry-status":
+            on_vm("sudo docker exec copilot-worker python -m copilot_worker.hubruby_bootstrap")
         case "deploy":
             deploy(a.tag, a.start, a.check, a.coordinated)
         case "prepare-host":

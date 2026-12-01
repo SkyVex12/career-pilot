@@ -39,7 +39,7 @@ run "pause_retains_secret" {
     hubruby_account_registry_paused = true
   }
   assert {
-    condition = contains(keys(local.secrets), "hubruby-account-registry-token") && (
+    condition = try(local.env.worker.HUBRUBY_ACCOUNT_REGISTRY_PAUSED, "") == "true" && contains(keys(local.secrets), "hubruby-account-registry-token") && (
       !contains(keys(local.env.worker), "HUBRUBY_ACCOUNT_REGISTRY_TOKEN") && !contains(keys(local.env.worker), "HUBRUBY_ACCOUNT_REGISTRY_URL")
     )
     error_message = "Pausing should retain the secret and omit both worker settings."
