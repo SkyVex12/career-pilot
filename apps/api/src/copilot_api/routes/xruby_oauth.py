@@ -29,8 +29,15 @@ router = APIRouter(tags=["xruby-delegation"])
 PREFIX = "/v1/xruby/oauth"
 RESOURCE = "/v1/xruby"
 CONTRACT = "xruby-delegation-v1"
+EVIDENCE_SCOPE = "xruby:work-evidence:export"
 SCOPES = frozenset(
-    {"xruby:interviews:read", "xruby:work:read", "xruby:retrospective:read", "xruby:sources:read"}
+    {
+        "xruby:interviews:read",
+        "xruby:work:read",
+        "xruby:retrospective:read",
+        "xruby:sources:read",
+        EVIDENCE_SCOPE,
+    }
 )
 HEADERS = oauth.HEADERS
 PREPARE_SCOPE = "xruby:interviews:prepare"
@@ -197,6 +204,16 @@ async def authorize(request: Request, svc: SvcDep) -> HTMLResponse:
     nonce = secrets.token_urlsafe(24)
     page = Path(__file__).with_name("xruby_consent.html").read_text("utf-8")
     page = page.replace("{{HANDLE}}", handle).replace("{{NONCE}}", nonce)
+    evidence = (
+        "<p>Work Evidence lets you select records from your personal profile and this employer "
+        "to copy into HubRuby. Eligible records include your own microphone speech from saved "
+        "work meetings, and any daily logs or work context you also grant. "
+        "HubRuby keeps each selected copy for evidence review, resumes and reports. "
+        "Disconnecting stops future reads. You can delete saved copies in HubRuby.</p>"
+        if EVIDENCE_SCOPE in scopes
+        else ""
+    )
+    page = page.replace('<fieldset id="signin">', evidence + '<fieldset id="signin">')
     if PREPARE_SCOPE in scopes:
         page = page.replace("read-only", "read and confirmed preparation")
         page = page.replace("Read-only", "Read and confirmed preparation")
@@ -279,10 +296,13 @@ async def consent(
     response = {"state": grant["state"], "iss": issuer(svc)}
     if body.approve:
         if body.profile_id is None or (
-            set(grant["scope"].split()) & {"xruby:work:read", "xruby:retrospective:read"}
+            set(grant["scope"].split())
+            & {"xruby:work:read", "xruby:retrospective:read", EVIDENCE_SCOPE}
             and body.employer_id is None
         ):
             raise HTTPException(422, "Select one profile and a company for company permissions")
+        if EVIDENCE_SCOPE in grant["scope"].split() and body.profile_id != account.user_id:
+            raise HTTPException(403, "Work Evidence requires your own personal CoRuby profile")
         binding = await authorize_selection(svc, account, body.profile_id, body.employer_id)
         if PREPARE_SCOPE in grant["scope"].split():
             async with user_tx(svc.pool, body.profile_id, actor_account_id=account.user_id) as conn:

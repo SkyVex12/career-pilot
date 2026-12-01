@@ -43,6 +43,7 @@ from copilot_api.routes import (
     sync,
     xruby_oauth,
     xruby_reads,
+    xruby_work_evidence,
 )
 from copilot_api.tokens import TokenService
 from copilot_core import __version__, logs, operations, versions
@@ -220,6 +221,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     app.include_router(personal_ai_oauth.router)
     app.include_router(xruby_oauth.router)
     app.include_router(xruby_reads.router)
+    app.include_router(xruby_work_evidence.router)
     from copilot_api.routes import xruby_preparation
 
     app.include_router(xruby_preparation.router)
