@@ -1,6 +1,7 @@
 """Non-stack tests for one-use consent and local disconnect/rate-limit semantics."""
 
 import json
+import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, cast
@@ -10,6 +11,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from copilot_api.calendar_page import calendar_connected_page
 from copilot_api.deps import Services
 from copilot_api.routes import calendar
 from copilot_core import calendars, profiles
@@ -110,7 +112,13 @@ async def test_sync_rate_limit_never_calls_provider(monkeypatch) -> None:
         yield conn
 
     svc = cast(
-        Services, SimpleNamespace(tx=tx, valkey=SimpleNamespace(set=AsyncMock(return_value=None)))
+        Services,
+        SimpleNamespace(
+            tx=tx,
+            valkey=SimpleNamespace(
+                set=AsyncMock(return_value=None), ttl=AsyncMock(return_value=47)
+            ),
+        ),
     )
     owner = Principal(uuid4(), "owner", None)
     monkeypatch.setattr(
@@ -123,9 +131,27 @@ async def test_sync_rate_limit_never_calls_provider(monkeypatch) -> None:
     with pytest.raises(HTTPException) as failure:
         await calendar.sync("google", svc, owner, owner)
     assert failure.value.status_code == 429
+    assert failure.value.headers == {"Retry-After": "47"}
     provider.assert_not_called()
 
 
 def test_oauth_cache_key_does_not_contain_state() -> None:
     assert "secret-state" not in state_key("secret-state")
     assert state_key("secret-state") != state_key("other-state")
+
+
+@pytest.mark.parametrize(
+    ("provider", "label"), [("google", "Google Calendar"), ("outlook", "Outlook Calendar")]
+)
+def test_calendar_confirmation_identifies_the_provider_and_app(
+    provider: calendars.Provider, label: str
+) -> None:
+    response = calendar_connected_page(provider)
+    page = bytes(response.body).decode()
+    title = re.search(r"<title>(.*?)</title>", page, re.DOTALL | re.IGNORECASE)
+    assert title
+    assert label in title[1]
+    assert "CoRuby" in title[1]
+    assert label in page[title.end() :]
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"

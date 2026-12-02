@@ -1010,7 +1010,7 @@ async def calendar_sources(
     async with svc.tx(account) as conn:
         rows = await conn.fetch(
             "select * from app.calendar_connections where profile_id=$1 "
-            "and token_enc is not null and status='active' order by updated_at desc limit 2",
+            "and token_enc is not null and status='active' order by updated_at desc",
             user.user_id,
         )
         for row in rows:

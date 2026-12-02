@@ -234,9 +234,10 @@ it("places Calendar immediately after Call and loads calendar preparation", asyn
   const call = screen.getByRole("button", { name: "Call" });
   const calendar = screen.getByRole("button", { name: "Calendar" });
   expect(call.compareDocumentPosition(calendar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [] }));
   await userEvent.click(calendar);
   expect(await screen.findByRole("heading", { name: "Calendar" })).toBeVisible();
-  expect(await screen.findByText("Calendar is optional. You can start a call whenever you’re ready.")).toBeVisible();
+  expect(await screen.findByText("No synced events for this day.")).toBeVisible();
 });
 
 it("opens the shared resume editor within Interview prep from an unpaired general call", async () => {

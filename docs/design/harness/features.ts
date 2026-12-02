@@ -3,6 +3,9 @@ import languages from "./languages.json";
 const q = { id:"question-1",text:"Tell me about a time you traded latency for consistency.",kind:"experience",attempts:[],assistance:[],saved_for_later:false };
 const practice = { id:"practice-1",status:"answering",setup:{topic:"Backend engineering"},questions:[q],current_question_id:q.id,elapsed_seconds:95,sources:[{id:"resume",label:"Current resume"}],spoken_language:"en",voice_available:false,speech_available:false,retention_notice:"Practice transcripts remain until deleted. Raw audio is never retained." };
 const conversation = {id:"conversation-1",title:"Prepare for Acme",scope:{kind:"auto"},messages:[{id:"m1",request_id:"r1",question:"Which project best fits this role?",answer:"Your queue migration is relevant to the reliability requirements [S1]. Explain the delivery tradeoff and provide the measured outcome if available.",status:"done",sources:[{id:"source-1",kind:"document",label:"Queue migration notes",date:"2026-11-18"}]}]};
+const calendarSyncTimes = new Map<string, number>();
+const interviewStart = new Date(Date.now() + 15 * 60000).toISOString();
+const interviewEnd = new Date(Date.now() + 60 * 60000).toISOString();
 export function featureRest(method:string,path:string,_body?:unknown):unknown {
  const [p]=path.split("?");
  if(p==="/call-languages")return {items:languages};
@@ -17,8 +20,47 @@ export function featureRest(method:string,path:string,_body?:unknown):unknown {
  if(p==="/personal-ai/requests")return {requests:[]};
  if(p==="/personal-ai/oauth/connections")return {connections:[]};
  const calendarState = new URLSearchParams(location.search).get("calendar");
- const connected = calendarState === "connected" || calendarState === "reauth";
- if(p==="/calendars")return {items:[{provider:"google",available:connected,connected,status:calendarState === "reauth" ? "reauth_required" : connected ? "connected" : "disconnected",last_error:calendarState === "reauth" ? "Calendar permission expired. Sign in again." : undefined,calendars:connected?[{id:"calendar-1",name:"Interviews and work"}]:[],selected_calendars:connected?["calendar-1"]:[],last_sync_at:connected?new Date().toISOString():undefined},{provider:"outlook",available:connected,connected:false,status:"disconnected",calendars:[],selected_calendars:[]}]};
- if(p==="/meeting-preparation")return connected?{items:[{meeting:{account_id:"calendar-account-1",calendar_id:"calendar-1",instance_id:"meeting-1",title:"Northwind · Backend engineering interview",start:new Date(Date.now()+15*60000).toISOString(),end:new Date(Date.now()+60*60000).toISOString()},candidates:[{application_id:"app-1",company:"Northwind",job_title:"Senior backend engineer"}],selected_application_id:"app-1",requires_confirmation:true,overlaps:false,previous:[{notes:"Discuss the incident response ownership and request the team's reliability goals.",unfinished_actions:["Prepare the migration tradeoff example."]}],linked_session_id:"session-1"}],connections:[{connection_id:"calendar-account-1",provider:"google"}],saved_sessions:[{id:"session-1",title:"Northwind recruiter conversation",started_at:new Date(Date.now()-7*86400000).toISOString()}]}:{items:[],connections:[]};
+ const multiple = calendarState === "accounts";
+ const connected = multiple || calendarState === "connected" || calendarState === "reauth";
+ const google = { provider: "google", connection_id: "calendar-account-1", account_label: "Personal", calendar_id: "calendar-1", calendar_name: "Interviews and work" };
+ const work = { provider: "google", connection_id: "calendar-account-2", account_label: "Studio", calendar_id: "calendar-2", calendar_name: "Studio team" };
+ const outlook = { provider: "outlook", connection_id: "calendar-account-3", account_label: "Northwind", calendar_id: "calendar-3", calendar_name: "Product team" };
+ if (p === "/calendars") {
+   const connection = (account: typeof google, active: boolean, reauth = false) => ({
+     provider: account.provider, connection_id: active ? account.connection_id : null, account_label: active ? account.account_label : null,
+     available: connected, connected: active, status: reauth ? "reauth_required" : active ? "active" : "disconnected",
+     calendars: active ? [{ id: account.calendar_id, name: account.calendar_name }] : [], selected_calendars: active ? [account.calendar_id] : [],
+     last_sync_at: active ? new Date(calendarSyncTimes.get(account.connection_id) ?? Date.now() - 10 * 60000).toISOString() : null,
+     next_sync_at: calendarSyncTimes.has(account.connection_id) ? new Date(calendarSyncTimes.get(account.connection_id)! + 5 * 60000).toISOString() : null,
+     last_error: reauth ? "Calendar permission expired. Sign in again." : undefined,
+   });
+   return { items: [connection(google, connected, calendarState === "reauth"), ...(multiple ? [connection(work, true)] : []), connection(outlook, multiple)] };
+ }
+ if (p === "/calendars/events") {
+   if (!connected || calendarState === "reauth") return { items: [] };
+   const today = new Date();
+   const at = (day: number, hour: number, minute = 0) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + day, hour, minute);
+   const date = (day: number) => {
+     const value = at(day, 12);
+     return [value.getFullYear(), String(value.getMonth() + 1).padStart(2, "0"), String(value.getDate()).padStart(2, "0")].join("-");
+   };
+   return { items: [
+     { ...google, instance_id: "meeting-1", title: "Northwind — Backend engineering interview", start: interviewStart, end: interviewEnd, all_day: false },
+     { ...google, instance_id: "portfolio-review", title: "Portfolio review", start: at(2, 10).toISOString(), end: at(2, 11).toISOString(), all_day: false },
+     { ...google, instance_id: "interview-debrief", title: "Interview debrief", start: at(7, 15).toISOString(), end: at(7, 15, 30).toISOString(), all_day: false },
+     ...(multiple ? [
+       { ...work, instance_id: "design-week", title: "Design week", start: date(0), end: date(2), all_day: true },
+       { ...outlook, instance_id: "product-sync", title: "Product sync", start: at(0, 15, 30).toISOString(), end: at(0, 16).toISOString(), all_day: false },
+       { ...outlook, instance_id: "release-review", title: "Release review", start: at(5, 11).toISOString(), end: at(5, 12).toISOString(), all_day: false },
+     ] : []),
+   ] };
+ }
+ if (method === "POST" && /^\/calendars\/(google|outlook)\/sync$/.test(p)) {
+   const key = new URL(path, location.origin).searchParams.get("connection_id") ?? (p.includes("outlook") ? outlook.connection_id : google.connection_id);
+   const synced = Date.now();
+   calendarSyncTimes.set(key, synced);
+   return { next_sync_at: new Date(synced + 5 * 60000).toISOString(), event_count: key === work.connection_id ? 1 : key === outlook.connection_id ? 2 : 3 };
+ }
+ if(p==="/meeting-preparation")return connected?{items:[{meeting:{account_id:"calendar-account-1",calendar_id:"calendar-1",instance_id:"meeting-1",title:"Northwind · Backend engineering interview",start:interviewStart,end:interviewEnd},candidates:[{application_id:"app-1",company:"Northwind",job_title:"Senior backend engineer"}],selected_application_id:"app-1",requires_confirmation:true,overlaps:false,previous:[{notes:"Discuss the incident response ownership and request the team's reliability goals.",unfinished_actions:["Prepare the migration tradeoff example."]}],linked_session_id:"session-1"}],connections:[{connection_id:"calendar-account-1",provider:"google"}],saved_sessions:[{id:"session-1",title:"Northwind recruiter conversation",started_at:new Date(Date.now()-7*86400000).toISOString()}]}:{items:[],connections:[]};
  return undefined;
 }

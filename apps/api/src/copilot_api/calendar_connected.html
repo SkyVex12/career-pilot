@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>$title · CoRuby</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: #fffcf9; --canvas: #f7f3ef; --ink: #292321; --muted: #605852;
+      --rule: #e8ded6; --ruby: #b53d29; --dot: #d9c8ba; --wash: #f7e6d9;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #252325; --canvas: #19191c; --ink: #fcf6f2; --muted: #c2b7b2;
+        --rule: #463c39; --ruby: #ff9b82; --dot: #51413c; --wash: #3a2b27;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; min-height: 100svh; padding: 24px;
+      display: grid; place-items: center; background: var(--canvas); color: var(--ink);
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    }
+    main {
+      width: min(100%, 760px); display: grid; grid-template-columns: 34% 1fr;
+      overflow: hidden; border: 1px solid var(--rule); border-radius: 24px;
+      background: var(--paper); box-shadow: 0 22px 70px -38px #35231960;
+    }
+    .art {
+      position: relative; display: grid; place-items: center; isolation: isolate;
+      background-color: var(--wash);
+      background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+      background-size: 12px 12px; border-inline-end: 1px solid var(--rule);
+    }
+    .pages {
+      position: relative; width: 132px; height: 133px; transform: rotate(-9deg);
+      border-radius: 14px; background: #fffaf4;
+      box-shadow: 0 4px 0 #e9dacf, 0 6px 0 #bda69a, 1px 16px 24px #50241430;
+    }
+    .pages::before {
+      content: ""; display: block; height: 36px; border-radius: 14px 14px 0 0;
+      background: linear-gradient(110deg, #ff906e, #e04b36 80%);
+      border-bottom: 2px solid #cb4935;
+    }
+    .rings, .rings::after {
+      display: block; position: absolute; width: 8px; height: 27px; border-radius: 6px;
+      background: linear-gradient(to right, #514845, #796c65 45%, #463c39);
+      box-shadow: 0 2px 1px #6c352b50;
+    }
+    .rings { top: -10px; left: 25px; }
+    .rings::after { content: ""; left: 74px; }
+    .squares {
+      margin: 17px 16px; height: 62px;
+      background-image: radial-gradient(circle, #d8c9bb 3px, transparent 3.5px);
+      background-size: 20px 20px;
+    }
+    .seal {
+      position: absolute; inset: auto -17px -10px auto; width: 48px; height: 48px;
+      display: grid; place-items: center; border-radius: 50%; color: #fff;
+      border: 3px solid #fbf5ef; background: #347355; box-shadow: 0 3px 7px #33271732;
+    }
+    .seal::after {
+      content: ""; width: 17px; height: 9px; border-left: 3px solid;
+      border-bottom: 3px solid; transform: translateY(-2px) rotate(-38deg);
+    }
+    .attention .seal { background: #984422; }
+    .attention .seal::before, .attention .seal::after {
+      content: ""; position: absolute; width: 4px; border: 0; border-radius: 2px;
+      background: currentColor; transform: none;
+    }
+    .attention .seal::before { top: 10px; height: 14px; }
+    .attention .seal::after { top: 27px; height: 4px; }
+    .message { padding: clamp(28px, 5vw, 54px); }
+    .brand { display: inline-flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 700; }
+    .brand svg { width: 24px; height: 24px; }
+    .brand b { color: var(--ruby); }
+    h1 {
+      margin: 31px 0 12px; font-size: clamp(32px, 4vw, 44px); line-height: 1.05;
+      font-weight: 650; letter-spacing: -.045em; text-wrap: balance;
+    }
+    p { margin: 0; max-width: 37ch; color: var(--muted); font-size: 16px; line-height: 1.55; }
+    strong { color: var(--ink); font-weight: 600; }
+    footer { margin-top: 26px; padding-top: 16px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 13px; }
+    @media (max-width: 570px) {
+      body { padding: 16px; }
+      main { grid-template-columns: 1fr; max-width: 420px; }
+      .art { min-height: 166px; border-inline-end: 0; border-bottom: 1px solid var(--rule); }
+      .pages { transform: rotate(-9deg) scale(.78); }
+      h1 { margin-top: 22px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="$state" aria-labelledby="calendar-title">
+    <div class="art" aria-hidden="true">
+      <div class="pages"><span class="rings"></span><div class="squares"></div><span class="seal"></span></div>
+    </div>
+    <div class="message">
+      <div class="brand">
+        <svg aria-hidden="true" viewBox="0 0 32 32" fill="none">
+          <polygon fill="#f05a3c" points="9,3 23,3 15,11 1,11"/>
+          <polygon fill="#ff7a5c" points="9,3 15,11 1,11"/>
+          <polygon fill="#e44832" points="1,12.2 15,12.2 15,28.2"/>
+          <polygon fill="#cf3b2e" points="9,12.2 15,12.2 15,28.2"/>
+          <polygon fill="#bd352b" points="23.8485,3.8485 31,12 16.2,29.5 16.2,11.4971"/>
+          <polygon fill="#d84b35" points="23.8485,3.8485 31,12 16.2,11.4971"/>
+        </svg>
+        <span>Co<b>Ruby</b></span>
+      </div>
+      <h1 id="calendar-title">$title.</h1>
+      <p>$message</p>
+      <footer>$footer</footer>
+    </div>
+  </main>
+</body>
+</html>
