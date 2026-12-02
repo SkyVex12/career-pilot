@@ -6,15 +6,16 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
+from html.parser import HTMLParser
 from typing import Any, Literal, cast
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx2
 
 Provider = Literal["google", "outlook"]
-Stage = Literal["code_exchange", "token_refresh", "calendar_list", "event_list"]
+Stage = Literal["code_exchange", "token_refresh", "calendar_list", "event_list", "event_detail"]
 log = logging.getLogger(__name__)
 _MAILBOX_ERRORS = {
     "MailboxNotEnabledForRESTAPI",
@@ -193,13 +194,10 @@ def _timestamp(value: dict[str, Any], *, outlook: bool = False) -> str:
     return parsed.astimezone(UTC).isoformat()
 
 
-def normalize_event(
-    provider: Provider, event: dict[str, Any], calendar_id: str
-) -> dict[str, Any] | None:
-    """Provider-expanded recurrence instances; cancelled/deleted rows never survive snapshots."""
+def _unavailable_event(provider: Provider, event: dict[str, Any]) -> bool:
     if event.get("status") == "cancelled" or event.get("isCancelled") or "@removed" in event:
-        return None
-    declined = (
+        return True
+    return (
         any(
             cast(dict[str, Any], item).get("self")
             and cast(dict[str, Any], item).get("responseStatus") == "declined"
@@ -209,7 +207,13 @@ def normalize_event(
         if provider == "google"
         else event.get("responseStatus", {}).get("response") == "declined"
     )
-    if declined:
+
+
+def normalize_event(
+    provider: Provider, event: dict[str, Any], calendar_id: str
+) -> dict[str, Any] | None:
+    """Provider-expanded recurrence instances; cancelled/deleted rows never survive snapshots."""
+    if _unavailable_event(provider, event):
         return None
     start = event.get("start")
     end = event.get("end")
@@ -293,6 +297,8 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
         aadsts,
         reason,
     )
+    if stage == "event_detail" and status in (404, 410):
+        return CalendarError("This event is no longer available in the calendar.", status=404)
     if stage in ("code_exchange", "token_refresh"):
         if code in _SETUP_ERRORS or aadsts in _SETUP_CODES:
             name = "Outlook" if provider == "outlook" else "Google"
@@ -335,6 +341,153 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
         "Calendar provider request failed; try again later",
         temporary=status == 408 or status >= 500,
     )
+
+
+class _DescriptionText(HTMLParser):
+    """Read visible provider text and preserve paragraph breaks."""
+
+    _hidden = frozenset({"head", "script", "style", "template"})
+    _blocks = frozenset({"br", "div", "li", "p", "tr", "h1", "h2", "h3", "h4", "blockquote"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.links: list[str] = []
+        self.hidden_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._hidden:
+            self.hidden_depth += 1
+        elif not self.hidden_depth and tag in self._blocks:
+            self.parts.append("\n")
+        elif not self.hidden_depth and tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.links.append(href)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._hidden:
+            self.hidden_depth = max(0, self.hidden_depth - 1)
+        elif not self.hidden_depth and tag in self._blocks:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self.hidden_depth:
+            self.parts.append(data)
+
+
+def _text_links(text: str) -> list[str]:
+    links: list[str] = []
+    for match in re.finditer(r"""https://[^\s<>"'`]+""", text, re.IGNORECASE):
+        value = match.group().rstrip(".,;!")
+        # Closing prose punctuation is common; retain balanced delimiters in an actual URL.
+        for opening, closing in (("(", ")"), ("[", "]")):
+            trailing = len(value) - len(value.rstrip(closing))
+            excess = min(trailing, value.count(closing) - value.count(opening))
+            if excess > 0:
+                value = value[:-excess]
+        links.append(value)
+    return links
+
+
+def _detail_text(
+    raw: object, *, html: bool = False, limit: int = 500, links: list[str] | None = None
+) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw[:65536]
+    if html:
+        parser = _DescriptionText()
+        try:
+            parser.feed(text)
+            parser.close()
+        except (AssertionError, ValueError):
+            return None
+        if links is not None:
+            links.extend(parser.links)
+        text = "".join(parser.parts)
+    if links is not None:
+        links.extend(_text_links(text))
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)[:limit].strip() or None
+
+
+def _detail_url(raw: object, hosts: set[str] | None = None) -> str | None:
+    if not isinstance(raw, str) or len(raw) > 4096 or re.search(r"[\s\\\x00-\x1f\x7f]", raw):
+        return None
+    try:
+        url = urlsplit(raw)
+        if url.scheme != "https" or not url.hostname or url.username is not None:
+            return None
+        port = url.port  # Validate the port even when a meeting provider uses a custom one.
+        if hosts is not None and (url.hostname not in hosts or port not in (None, 443)):
+            return None
+    except ValueError:
+        return None
+    return raw
+
+
+def _invitation_join_url(raw: str) -> str | None:
+    # Free-form invitations also contain agendas, tracking and attachments. Infer only a
+    # recognized room URL, never an arbitrary link, and do not follow redirects over the network.
+    for _ in range(3):
+        if not _detail_url(raw):
+            return None
+        url = urlsplit(raw)
+        host, path = url.hostname or "", url.path
+        if url.port not in (None, 443) or any(part in (".", "..") for part in path.split("/")):
+            return None
+        if host in {"google.com", "www.google.com"} and path == "/url":
+            keys = ("q", "url")
+        elif (
+            host == "safelinks.protection.outlook.com"
+            or host.endswith(".safelinks.protection.outlook.com")
+        ) and path == "/":
+            keys = ("url",)
+        else:
+            break
+        query = parse_qs(url.query)
+        target = next((query[key][0] for key in keys if len(query.get(key, [])) == 1), "")
+        raw = target
+    else:
+        return None
+
+    if host == "meet.google.com":
+        valid = re.fullmatch(r"/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[\w.-]+)/?", path, re.I)
+    elif host in {
+        "teams.microsoft.com",
+        "teams.live.com",
+        "teams.microsoft.us",
+        "gov.teams.microsoft.us",
+        "dod.teams.microsoft.us",
+    }:
+        valid = re.fullmatch(r"/(?:l/meetup-join/[^/]+(?:/0)?|meet/\d+)/?", path, re.I)
+    elif any(
+        host == domain or host.endswith("." + domain)
+        for domain in ("zoom.us", "zoom.com", "zoomgov.com")
+    ):
+        valid = re.fullmatch(r"/(?:(?:j|wc/join)/\d+|my/[\w.-]+)/?", path, re.I)
+    elif host == "webex.com" or host.endswith(".webex.com"):
+        if re.fullmatch(r"/[^/]+/j\.php", path, re.I):
+            return raw if parse_qs(url.query).get("MTID") else None
+        valid = re.fullmatch(r"/(?:meet|join)/[\w.-]+/?", path, re.I)
+    elif host == "meet.goto.com":
+        valid = re.fullmatch(r"/[\w.-]+/?", path)
+    elif host == "global.gotomeeting.com":
+        valid = re.fullmatch(r"/join/\d+/?", path)
+    else:
+        return None
+    return raw if valid else None
+
+
+def _object(raw: object) -> dict[str, Any]:
+    return cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+
+
+def _contact_label(raw: object, google: bool) -> str | None:
+    contact = _object(raw) if google else _object(_object(raw).get("emailAddress"))
+    name = _detail_text(contact.get("displayName" if google else "name"))
+    return name or _detail_text(contact.get("email" if google else "address"))
 
 
 class CalendarClient:
@@ -400,11 +553,28 @@ class CalendarClient:
             lifetime = min(max(int(body.get("expires_in", 3600)), 1), 86400)
         except (TypeError, ValueError) as error:
             raise CalendarError("Calendar returned an invalid token lifetime") from error
-        return {
+        tokens: dict[str, Any] = {
             "access_token": access,
             "refresh_token": refresh,
             "expires_at": datetime.now(UTC).timestamp() + lifetime,
         }
+        if self.config.provider == "outlook":
+            granted = body.get("scope")
+            if isinstance(granted, str) and granted.strip():
+                scopes = {scope.lower().rsplit("/", 1)[-1] for scope in granted.split()}
+                tokens["event_details_granted"] = bool(
+                    scopes
+                    & {
+                        "calendars.read",
+                        "calendars.readwrite",
+                        "calendars.read.shared",
+                        "calendars.readwrite.shared",
+                    }
+                )
+            elif not refresh_token:
+                # OAuth omits the scope response when the grant matches the requested scopes.
+                tokens["event_details_granted"] = outlook_read
+        return tokens
 
     async def _pages(
         self, url: str, token: str, params: dict[str, str], *, timezone: str | None = None
@@ -447,6 +617,21 @@ class CalendarClient:
                     raise CalendarError("Calendar returned an unsafe pagination URL")
                 url, params = str(next_page), {}
         raise CalendarError("Calendar pagination exceeds the synchronization limit")
+
+    async def outlook_default_calendar(self, token: str) -> str:
+        default = await self._json(
+            "calendar_list",
+            "GET",
+            "https://graph.microsoft.com/v1.0/me/calendar",
+            params={"$select": "id"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        identifier = default.get("id")
+        if not isinstance(identifier, str) or not identifier:
+            raise CalendarError(
+                "Microsoft could not verify the original Outlook calendar.", status=409
+            )
+        return identifier
 
     async def calendars(self, token: str) -> list[dict[str, str]]:
         google = self.config.provider == "google"
@@ -493,6 +678,10 @@ class CalendarClient:
         )
         params = (
             {
+                "fields": (
+                    "nextPageToken,items(id,status,summary,start,end,recurringEventId,"
+                    "attendees(self,responseStatus))"
+                ),
                 "timeMin": start.isoformat(),
                 "timeMax": end.isoformat(),
                 "singleEvents": "true",
@@ -546,6 +735,190 @@ class CalendarClient:
             if ids:
                 raise CalendarError("Calendar events changed while syncing; refresh again")
         return list(normalized.values())
+
+    async def event_details(
+        self,
+        token: str,
+        calendar_id: str,
+        instance_id: str,
+        *,
+        event_details_granted: bool | None = None,
+    ) -> dict[str, str | bool | list[str] | None]:
+        """Read one selected occurrence for display. Sync never fetches this projection."""
+        if any(value in ("", ".", "..") for value in (calendar_id, instance_id)):
+            raise CalendarError("This event is no longer available in the calendar.", status=404)
+        google = self.config.provider == "google"
+        calendar = quote(calendar_id, safe="")
+        occurrence = quote(instance_id, safe="")
+        headers = {"Authorization": f"Bearer {token}"}
+        include_body = google or event_details_granted is not False
+        if google:
+            url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar}/events/{occurrence}"
+            params = {
+                "fields": (
+                    "id,status,summary,start,end,attendees(self,responseStatus,displayName,email),"
+                    "description,location,"
+                    "organizer(displayName,email),htmlLink,hangoutLink,"
+                    "conferenceData(entryPoints(entryPointType,uri))"
+                ),
+            }
+        else:
+            url = f"https://graph.microsoft.com/v1.0/me/calendars/{calendar}/events/{occurrence}"
+            fields = (
+                "id,subject,start,end,isAllDay,originalStartTimeZone,isCancelled,responseStatus,"
+                "location,organizer,attendees,webLink,onlineMeeting,onlineMeetingUrl"
+            )
+            headers["Prefer"] = 'outlook.timezone="UTC", outlook.body-content-type="html"'
+            params = {"$select": fields + (",body" if include_body else "")}
+        try:
+            row = await self._json("event_detail", "GET", url, params=params, headers=headers)
+        except CalendarError as failure:
+            if google or not include_body or failure.status != 403:
+                raise
+            # Graph can reject the body projection for basic grants instead of omitting it.
+            include_body = False
+            row = await self._json(
+                "event_detail",
+                "GET",
+                url,
+                params={"$select": params["$select"].removesuffix(",body")},
+                headers=headers,
+            )
+        if row.get("id") != instance_id or _unavailable_event(self.config.provider, row):
+            raise CalendarError("This event is no longer available in the calendar.", status=404)
+
+        location_links: list[str] = []
+        body_links: list[str] = []
+        if google:
+            description = _detail_text(
+                row.get("description"), html=True, limit=8000, links=body_links
+            )
+            location = _detail_text(row.get("location"), links=location_links)
+            provider_url = _detail_url(
+                row.get("htmlLink"), {"calendar.google.com", "www.google.com"}
+            )
+            meeting_url = _detail_url(row.get("hangoutLink"))
+            entries = _object(row.get("conferenceData")).get("entryPoints")
+            if not meeting_url and isinstance(entries, list):
+                for entry in cast(list[object], entries):
+                    point = _object(entry)
+                    if point.get("entryPointType") == "video" and (
+                        link := _detail_url(point.get("uri"))
+                    ):
+                        meeting_url = link
+                        break
+        else:
+            body = _object(row.get("body")) if include_body else {}
+            description = _detail_text(
+                body.get("content"),
+                html=str(body.get("contentType")).lower() == "html",
+                limit=8000,
+                links=body_links,
+            )
+            venue = _object(row.get("location"))
+            location = _detail_text(venue.get("displayName"), links=location_links)
+            if isinstance(venue.get("locationUri"), str):
+                location_links.append(venue["locationUri"])
+            provider_url = _detail_url(
+                row.get("webLink"),
+                {
+                    "outlook.live.com",
+                    "outlook.office.com",
+                    "outlook.office365.com",
+                    "outlook.cloud.microsoft",
+                },
+            )
+            meeting_url = _detail_url(
+                _object(row.get("onlineMeeting")).get("joinUrl")
+            ) or _detail_url(row.get("onlineMeetingUrl"))
+        if not meeting_url:
+            for candidate in (*location_links, *body_links):
+                meeting_url = _invitation_join_url(candidate)
+                if meeting_url:
+                    break
+        people: list[str] = []
+        attendees = row.get("attendees")
+        if isinstance(attendees, list):
+            for person in cast(list[object], attendees):
+                name = _contact_label(person, google)
+                if name and name not in people:
+                    people.append(name)
+                    if len(people) == 50:
+                        break
+
+        start = end = None
+        all_day = None
+        zone = row.get("originalStartTimeZone")
+        if not google and row.get("isAllDay") and zone not in ("UTC", "Etc/UTC"):
+            # A moved occurrence can have different source dates from the last sync. Ask Graph
+            # for this exact occurrence in its native zone; never infer dates from a UTC view.
+            if isinstance(zone, str) and re.fullmatch(r"[A-Za-z0-9 /_.()+:-]{1,128}", zone):
+                local = await self._json(
+                    "event_detail",
+                    "GET",
+                    url,
+                    params={
+                        "$select": (
+                            "id,start,end,isAllDay,originalStartTimeZone,isCancelled,responseStatus"
+                        )
+                    },
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Prefer": f'outlook.timezone="{zone}"',
+                    },
+                )
+                if local.get("id") != instance_id or _unavailable_event("outlook", local):
+                    raise CalendarError(
+                        "This event is no longer available in the calendar.", status=404
+                    )
+                if not local.get("isAllDay") or local.get("originalStartTimeZone", zone) != zone:
+                    raise CalendarError("The event changed while loading; reopen it.", status=409)
+                version = row.get("@odata.etag")
+                if version and local.get("@odata.etag", version) != version:
+                    raise CalendarError("The event changed while loading; reopen it.", status=409)
+                try:
+                    local_start = datetime.fromisoformat(local["start"]["dateTime"])
+                    local_end = datetime.fromisoformat(local["end"]["dateTime"])
+                    if (
+                        local_start.time() == local_end.time() == time.min
+                        and local_end > local_start
+                    ):
+                        start, end = local_start.date().isoformat(), local_end.date().isoformat()
+                        all_day = True
+                except (KeyError, ValueError, TypeError):
+                    pass  # The synced date remains available if Graph did not return native dates.
+        elif isinstance(row.get("start"), dict) and isinstance(row.get("end"), dict):
+            try:
+                item = normalize_event(self.config.provider, row, calendar_id)
+            except CalendarError:
+                item = None
+            if item:
+                all_day = bool(item["all_day"])
+                start = item["start_date" if all_day else "start"]
+                end = item["end_date" if all_day else "end"]
+        return {
+            "title": _detail_text(row.get("summary" if google else "subject")),
+            "start": start,
+            "end": end,
+            "all_day": all_day,
+            "attendees": people,
+            "description": description,
+            "location": location,
+            "organizer": _contact_label(row.get("organizer"), google),
+            "needs_detail_consent": not google
+            and (
+                event_details_granted is False
+                or (
+                    event_details_granted is None
+                    and (
+                        not include_body
+                        or not isinstance(_object(row.get("body")).get("content"), str)
+                    )
+                )
+            ),
+            "provider_url": provider_url,
+            "meeting_url": meeting_url,
+        }
 
     async def revoke(self, token: str) -> bool:
         if self.config.provider == "outlook":

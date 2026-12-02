@@ -12,7 +12,7 @@ import { ReadingSettings, TransparencyControl } from "./WindowSettingControls";
 import { useHoverMenu } from "./ui/useHoverMenu";
 
 /** Shared preferences, edited from the live overlay. */
-export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop, clickThrough, hotkeys, running, guest }: {
+export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop, clickThrough, hotkeys, running, guest, sessionId }: {
   opacity: number; onOpacity: (value: number) => void | Promise<void>;
   onTop: boolean; onToggleOnTop: (on: boolean) => void | Promise<void>;
   clickThrough: boolean; hotkeys: OverlayPrefs["hotkeys"]; running: boolean; guest: boolean; sessionId: string | null;
@@ -58,7 +58,7 @@ export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop,
       })} />
       <div className="ov-menu-sep" />
       <CaptureProtectionStatus active={open} enabled={stealth} />
-      <ReadingSettings running={running} guest={guest} busy={busy} run={action => void run(action)} />
+      <ReadingSettings running={running} sessionId={sessionId} guest={guest} busy={busy} run={action => void run(action)} />
       <div className="ov-menu-sep" />
       {!guest && <Button variant="ghost" size="sm" className="ov-menu-item" onClick={() => { void api.openMainSettings().then(close, e => setError(String(e))); }}>All settings…</Button>}
       <Button variant="danger-ghost" size="sm" className="ov-menu-item" disabled={busy} onClick={() => { if (running) { close(); setQuitting(true); } else void run(quit); }}>Quit CoRuby</Button>

@@ -21,14 +21,15 @@ export interface WorkspaceWindowActions {
   expand: () => Promise<boolean>;
 }
 const CompactWindowRegistration = createContext<((actions: WorkspaceWindowActions | null) => void) | null>(null);
-export function useWorkspaceCompactWindow(compact: (mode?: "toolbar" | "dot") => void, expand: () => Promise<boolean>) {
+export function useWorkspaceCompactWindow(enabled: boolean, compact: (mode?: "toolbar" | "dot") => void, expand: () => Promise<boolean>) {
   const register = useContext(CompactWindowRegistration);
   const latest = useRef({ compact, expand });
   latest.current = { compact, expand };
   useEffect(() => {
+    if (!enabled) return;
     register?.({ compact: mode => latest.current.compact(mode), expand: () => latest.current.expand() });
     return () => register?.(null);
-  }, [register]);
+  }, [enabled, register]);
 }
 
 const WorkspaceQuickSettingsContext = createContext<(() => void) | null>(null);
@@ -224,7 +225,7 @@ export function Shell({
               <div className="desktop-title-actions">
                 <div className="desktop-command-tools">
                   <ProfileSwitch state={profiles} running={live || callBusy} onSwitch={onSwitchProfile} error={profileError} inline avatar />
-                  <WorkspaceQuickSettings running={live} guest={Boolean(session.seat)} open={quickSettingsOpen} onOpenChange={setQuickSettingsOpen} />
+                  <WorkspaceQuickSettings running={live} sessionId={session.sessionId} guest={Boolean(session.seat)} open={quickSettingsOpen} onOpenChange={setQuickSettingsOpen} />
                 </div>
                 <div className="desktop-window-actions">
                   <button type="button" aria-label="Medium window" title="Medium window" disabled={!windowActions || live || callBusy} onClick={() => { onTab("start"); windowActions?.compact("toolbar"); }}><Icon name="chevronUp" size={16} /></button>

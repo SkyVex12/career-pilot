@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, timedelta
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx2
 import pytest
@@ -140,8 +140,350 @@ async def test_pagination_expands_recurrence_deduplicates_cancellation_and_escap
         )
     assert [row["instance_id"] for row in result] == ["another"]
     assert calls[0].url.params["singleEvents"] == "true"
+    fields = calls[0].url.params["fields"]
+    assert "nextPageToken" in fields
+    assert "attendees(self,responseStatus)" in fields
+    assert not any(field in fields for field in ("description", "organizer", "conferenceData"))
     assert b"a%2Fb%40example" in calls[0].url.raw_path
     assert all(request.method == "GET" for request in calls)
+
+
+async def test_single_google_event_plain_text_details_and_video_entry() -> None:
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "instance/?1",
+                "location": " Studio 3 ",
+                "summary": "New date",
+                "recurringEventId": "series-master",
+                "originalStartTime": {"date": "2026-12-01"},
+                "start": {"date": "2026-12-04"},
+                "end": {"date": "2026-12-05"},
+                "attendees": [
+                    {"displayName": "Sam"},
+                    {"email": "team@example.com"},
+                    {"displayName": "Sam"},
+                ],
+                "organizer": {"displayName": "Sam Rivera", "email": "private@example.com"},
+                "description": "<p>Kickoff &amp; scope</p><style>x</style><div>Next steps</div>",
+                "htmlLink": "https://calendar.google.com/calendar/event?eid=fictional",
+                "hangoutLink": "javascript:bad",
+                "conferenceData": {
+                    "entryPoints": [
+                        {"entryPointType": "phone", "uri": "tel:555"},
+                        {"entryPointType": "video", "uri": "https://meet.example.com/fictional"},
+                    ]
+                },
+                "attachments": [{"title": "private draft"}],
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        result = await CalendarClient(config(), http).event_details(
+            "existing", "a/b", "instance/?1"
+        )
+    assert result == {
+        "title": "New date",
+        "needs_detail_consent": False,
+        "start": "2026-12-04",
+        "end": "2026-12-05",
+        "all_day": True,
+        "attendees": ["Sam", "team@example.com"],
+        "description": "Kickoff & scope\nNext steps",
+        "location": "Studio 3",
+        "organizer": "Sam Rivera",
+        "provider_url": "https://calendar.google.com/calendar/event?eid=fictional",
+        "meeting_url": "https://meet.example.com/fictional",
+    }
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.method == "GET"
+    assert b"/calendars/a%2Fb/events/instance%2F%3F1?" in request.url.raw_path
+    assert request.headers["Authorization"] == "Bearer existing"
+    assert "organizer(displayName,email)" in request.url.params["fields"]
+    assert "attachments" not in request.url.params["fields"]
+
+
+@pytest.mark.parametrize("basic", [False, True])
+async def test_event_details_respect_existing_graph_grant(basic: bool) -> None:
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        fields = request.url.params["$select"].split(",")
+        if basic and "body" in fields:
+            return httpx2.Response(403, json={"error": {"code": "ErrorAccessDenied"}})
+        return httpx2.Response(
+            200,
+            json={
+                "id": "meeting",
+                "subject": "New slot",
+                "organizer": {"emailAddress": {"name": "Sam Rivera"}},
+                "start": {"dateTime": "2026-12-06T10:15:00", "timeZone": "UTC"},
+                "end": {"dateTime": "2026-12-06T11:00:00", "timeZone": "UTC"},
+                "attendees": [{"emailAddress": {"name": f"Person {i}"}} for i in range(52)],
+                "location": {"displayName": "Studio 3"},
+                "body": {
+                    "contentType": "html",
+                    "content": "<p>Meet at noon</p><script>hidden()</script>",
+                },
+                "webLink": "https://outlook.live.com/calendar/item/fictional",
+                "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/fictional"},
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        result = await CalendarClient(config("outlook"), http).event_details(
+            "existing", "c", "meeting"
+        )
+    assert len(requests) == (2 if basic else 1)
+    assert result == {
+        "title": "New slot",
+        "needs_detail_consent": basic,
+        "start": "2026-12-06T10:15:00+00:00",
+        "end": "2026-12-06T11:00:00+00:00",
+        "all_day": False,
+        "attendees": [f"Person {i}" for i in range(50)],
+        "description": None if basic else "Meet at noon",
+        "location": "Studio 3",
+        "organizer": "Sam Rivera",
+        "provider_url": "https://outlook.live.com/calendar/item/fictional",
+        "meeting_url": "https://teams.microsoft.com/fictional",
+    }
+    assert all(request.url.path == "/v1.0/me/calendars/c/events/meeting" for request in requests)
+    assert all(request.headers["Authorization"] == "Bearer existing" for request in requests)
+    assert 'outlook.body-content-type="html"' in requests[0].headers["Prefer"]
+    assert "onlineMeetingUrl" in requests[0].url.params["$select"].split(",")
+    assert all("attachments" not in request.url.params["$select"] for request in requests)
+    if basic:
+        assert "body" not in requests[-1].url.params["$select"].split(",")
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_graph_all_day_exception_details_read_current_source_dates_and_organizer(
+    cancelled: bool,
+) -> None:
+    requests = []
+    occurrence = "a/moved-instance"
+    zone = "Tokyo Standard Time"
+
+    def handle(request):
+        requests.append(request)
+        if request.headers["Prefer"] == f'outlook.timezone="{zone}"':
+            return httpx2.Response(
+                200,
+                json={
+                    "id": occurrence,
+                    "isAllDay": True,
+                    "isCancelled": cancelled,
+                    "originalStartTimeZone": zone,
+                    "start": {"dateTime": "2026-12-09T00:00:00", "timeZone": zone},
+                    "end": {"dateTime": "2026-12-11T00:00:00", "timeZone": zone},
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "id": occurrence,
+                "seriesMasterId": "series-only",
+                "type": "exception",
+                "subject": "Rescheduled offsite",
+                "location": {"displayName": "https://meet.google.com/abc-defg-hij"},
+                "isAllDay": True,
+                "originalStartTimeZone": zone,
+                "organizer": {"emailAddress": {"name": " ", "address": "organizer@example.test"}},
+                "start": {"dateTime": "2026-12-08T15:00:00", "timeZone": "UTC"},
+                "end": {"dateTime": "2026-12-10T15:00:00", "timeZone": "UTC"},
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = CalendarClient(config("outlook"), http)
+        if cancelled:
+            with pytest.raises(CalendarError) as failure:
+                await client.event_details("granted", "shared", occurrence)
+            assert failure.value.status == 404
+        else:
+            result = await client.event_details("granted", "shared", occurrence)
+            assert result["title"] == "Rescheduled offsite"
+            assert result["organizer"] == "organizer@example.test"
+            assert result["all_day"] is True
+            assert (result["start"], result["end"]) == ("2026-12-09", "2026-12-11")
+    assert len(requests) == 2
+    assert all(r.url.host == "graph.microsoft.com" for r in requests)
+    assert all(b"/calendars/shared/events/a%2Fmoved-instance?" in r.url.raw_path for r in requests)
+    assert "body" not in requests[1].url.params["$select"].split(",")
+
+
+@pytest.mark.parametrize(
+    ("provider", "field", "value", "expected"),
+    [
+        (
+            "google",
+            "location",
+            "Room 2 or (https://us02web.zoom.us/j/123456789?pwd=a%2Bb).",
+            "https://us02web.zoom.us/j/123456789?pwd=a%2Bb",
+        ),
+        (
+            "outlook",
+            "location",
+            {"displayName": "Online", "locationUri": "https://teams.live.com/meet/98765?p=code"},
+            "https://teams.live.com/meet/98765?p=code",
+        ),
+        (
+            "outlook",
+            "onlineMeetingUrl",
+            "https://legacy.example.test/room/abc",
+            "https://legacy.example.test/room/abc",
+        ),
+        (
+            "google",
+            "description",
+            '<a href="https://docs.google.com/document/d/notes">Agenda</a>'
+            '<a href="https://www.google.com/url?q=https%3A%2F%2Fmeet.google.com'
+            '%2Fabc-defg-hij%3Fauthuser%3D1&amp;sa=D"><b>Join now</b></a>',
+            "https://meet.google.com/abc-defg-hij?authuser=1",
+        ),
+        (
+            "outlook",
+            "body",
+            {
+                "contentType": "html",
+                "content": '<a href="https://nam10.safelinks.protection.outlook.com/?url='
+                + quote(
+                    "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7B%7D",
+                    safe="",
+                )
+                + '&amp;data=value">Join the meeting</a>',
+            },
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7B%7D",
+        ),
+        (
+            "outlook",
+            "body",
+            {
+                "contentType": "text",
+                "content": "Notes https://docs.example.test/meeting\nJoin https://tenant.webex.com/tenant/j.php?MTID=m123",
+            },
+            "https://tenant.webex.com/tenant/j.php?MTID=m123",
+        ),
+    ],
+)
+async def test_invitation_detail_recovers_the_join_link(provider, field, value, expected):
+    def handle(req):
+        return httpx2.Response(200, json={"id": "occurrence", field: value})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        detail = await CalendarClient(config(provider), http).event_details(
+            "grant", "cal", "occurrence"
+        )
+    assert detail["meeting_url"] == expected
+
+
+async def test_invitation_prefers_provider_join_then_location_and_ignores_unrelated_links():
+    official = "https://video.example.test/room"
+    location = "https://tenant.zoom.us/j/123456789"
+    other = "https://meet.google.com/abc-defg-hij"
+    rows = [
+        {"hangoutLink": official, "location": location, "description": other},
+        {"location": location, "description": other},
+        {
+            "onlineMeeting": {"joinUrl": official},
+            "onlineMeetingUrl": "https://legacy.example.test/join",
+            "body": {"contentType": "text", "content": other},
+        },
+        {
+            "location": "https://meet.google.com.attacker.example/abc-defg-hij",
+            "description": "<script>https://meet.google.com/abc-defg-hij</script>"
+            '<a href="https://docs.google.com/document/d/brief">Join meeting</a>'
+            '<a href="https://tenant.zoom.us/rec/share/123">Recording</a>'
+            '<a href="https://www.google.com/url?q=https%3A%2F%2Fmaps.google.com%2F">Map</a>'
+            '<a href="https://bad@teams.microsoft.com/meet/123">Join</a>'
+            '<a href="http://meet.google.com/abc-defg-hij">Insecure link</a>',
+            "attachments": [{"fileUrl": other}],
+        },
+    ]
+
+    def handle(req):
+        return httpx2.Response(200, json={"id": "same", **rows.pop(0)})
+
+    cases: list[tuple[Provider, str | None]] = [
+        ("google", official),
+        ("google", location),
+        ("outlook", official),
+        ("google", None),
+    ]
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        for provider, expected in cases:
+            result = await CalendarClient(config(provider), http).event_details(
+                "grant", "cal", "same"
+            )
+            assert result["meeting_url"] == expected
+
+
+async def test_detail_projection_rejects_unavailable_occurrences_and_unsafe_links() -> None:
+    responses = [
+        {"id": "x", "status": "cancelled"},
+        {"id": "different"},
+        {"id": "x", "attendees": [{"self": True, "responseStatus": "declined"}]},
+        {
+            "id": "x",
+            "description": "s" * 9000,
+            "organizer": {"email": "organizer@example.test"},
+            "htmlLink": "https://calendar.google.com.attacker.example/event",
+            "hangoutLink": "https://account:secret@meeting.example/x",
+        },
+    ]
+
+    def handle(request):
+        return httpx2.Response(200, json=responses.pop(0))
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = CalendarClient(config(), http)
+        for _ in range(3):
+            with pytest.raises(CalendarError) as failure:
+                await client.event_details("grant", "cal", "x")
+            assert failure.value.status == 404
+        details = await client.event_details("grant", "cal", "x")
+    assert details == {
+        "description": "s" * 8000,
+        "needs_detail_consent": False,
+        "location": None,
+        "organizer": "organizer@example.test",
+        "provider_url": None,
+        "meeting_url": None,
+        "title": None,
+        "start": None,
+        "end": None,
+        "all_day": None,
+        "attendees": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("grant", "body", "expected"),
+    [
+        (False, {"content": ""}, True),
+        (None, None, True),
+        (None, {"content": "", "contentType": "text"}, False),
+        (None, {"content": "Agenda"}, False),
+        (True, None, False),
+    ],
+)
+async def test_outlook_invitation_consent_uses_actual_grant_and_body(grant, body, expected):
+    def handle(req):
+        assert ("body" in req.url.params["$select"].split(",")) == (grant is not False)
+        return httpx2.Response(200, json={"id": "item", **({"body": body} if body else {})})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        detail = await CalendarClient(config("outlook"), http).event_details(
+            "grant", "cal", "item", event_details_granted=grant
+        )
+    assert detail["needs_detail_consent"] is expected
 
 
 async def test_graph_nextlink_cannot_exfiltrate_tokens() -> None:
@@ -205,6 +547,9 @@ async def test_graph_all_day_dates_use_the_source_calendar_zone() -> None:
     def handle(request):
         zone = request.headers["Prefer"]
         seen.append(zone)
+        assert not {"body", "location", "onlineMeeting", "onlineMeetingUrl"} & set(
+            request.url.params["$select"].split(",")
+        )
         if zone == 'outlook.timezone="Tokyo Standard Time"':
             return httpx2.Response(
                 200,

@@ -1,6 +1,15 @@
 import type { ReactNode } from "react";
 
 const paths = {
+  plus: <path d="M12 5v14M5 12h14" />,
+  edit: <path d="m14 6 4 4M4 20l4.6-1.1L20 7.5a2.8 2.8 0 0 0-4-4L4.9 15.1Z" />,
+  phone: <path d="M8.3 3H5.4A2.4 2.4 0 0 0 3 5.7c.9 8 7.3 14.4 15.3 15.3a2.4 2.4 0 0 0 2.7-2.4v-2.9l-4.9-1.4-1.8 2a14.2 14.2 0 0 1-6.6-6.6l2-1.8Z" />,
+  trash: <path d="M3 6h18M9 6V4h6v2M5.5 6l1 14h11l1-14M10 10v6M14 10v6" />,
+  save: <path d="M4 3h13l4 4v14H3V4Zm3 0v6h9V3M7 21v-8h10v8" />,
+  copy: <><rect x="8" y="8" width="12" height="13" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></>,
+  externalLink: <path d="M13 4h7v7m0-7L10 14M10 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4" />,
+  link: <path d="m10 14 4-4m-5.5.5L6 13a3.5 3.5 0 0 0 5 5l2.5-2.5m-3-7L13 6a3.5 3.5 0 0 1 5 5l-2.5 2.5" />,
+  unlink: <path d="m9 14-2 2a2.8 2.8 0 0 0 4 4l2-2m-2-12 2-2a2.8 2.8 0 0 1 4 4l-2 2M3 3l18 18" />,
   refresh: <><path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v6h-6" /></>,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 6v6l4 2" /></>,
   calendar: <><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M7 3v4M17 3v4M3 11h18M7 15h3m4 0h3M7 18h3" /></>,

@@ -1,109 +1,207 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { CalendarEventActions, type CalendarCallContext } from "../src/CalendarEventActions";
 import { CallScreen, type CallProps } from "../src/CallScreen";
 import { initial } from "../src/session";
 import { ToastProvider } from "../src/ui";
-import { app, employer, SETTINGS, settingsView } from "./fixtures";
+import { app, detail, employer, SETTINGS, settingsView } from "./fixtures";
 import { ipc } from "./ipc";
 
 const event = { provider: "outlook" as const, connection_id: "account-2", calendar_id: "cal/#", instance_id: "id?x", title: "Design review" };
 const company = employer("work-2", "CoRuby");
-const application = app("role-2", "Northwind", "Engineer");
+const application = detail(app("role-2", "Northwind", "Engineer"));
+const readPath = "/calendars/outlook/context?connection_id=account-2&calendar_id=cal%2F%23&instance_id=id%3Fx";
+const writePath = "/calendars/outlook/context?connection_id=account-2";
+const guest = { email: "sam@example.com", name: "Sam Rivera", screen: true, control: false };
+const options = { answer_style: "paragraph" as const, response_length: "concise" as const,
+  spoken_language: "es", store_transcript: false, guests: [guest] };
+const standup: CalendarCallContext = { mode: "standup", employer_id: company.id, agenda: "Team updates", material_ids: ["plan"], ...options };
 
-it("opens this account's event, saves Standup without changing its meeting notes, then enables explicit Start", async () => {
-  let stored: CalendarCallContext | null = null;
-  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: stored }));
-  ipc.api("PUT", /^\/calendars\/outlook\/context$/, (_path, body) => {
-    stored = (body as { call_context: CalendarCallContext }).call_context;
-    return { saved: true };
-  });
-  ipc.api("GET", /^\/applications$/, () => ({ applications: [application] }));
-  ipc.api("GET", /^\/employers$/, () => ({ employers: [company] }));
-  const start = vi.fn(), saved = vi.fn();
-  render(<CalendarEventActions event={event} onSaved={saved} onStart={start} />);
-  expect(screen.queryByRole("button", { name: "Start call" })).toBeNull();
-  expect(ipc.apiCalls()).toHaveLength(0);
-  await userEvent.click(screen.getByRole("button", { name: "Add call context" }));
-  const dialog = await screen.findByRole("dialog", { name: "Add call context" });
-  await userEvent.click(await within(dialog).findByRole("radio", { name: "Standup" }));
-  const select = await within(dialog).findByRole("combobox", { name: "Company" });
-  await waitFor(() => expect(select).toBeEnabled());
-  await userEvent.click(select);
-  await userEvent.click(screen.getByRole("option", { name: "CoRuby" }));
-  await userEvent.click(within(dialog).getByRole("button", { name: "Save context" }));
-  const context = { mode: "standup", employer_id: company.id };
-  expect(ipc.apiCalls("GET")[0].path).toBe("/calendars/outlook/context?connection_id=account-2&calendar_id=cal%2F%23&instance_id=id%3Fx");
-  expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: "/calendars/outlook/context?connection_id=account-2",
-    body: { calendar_id: event.calendar_id, instance_id: event.instance_id, call_context: context } }]);
-  expect(saved).toHaveBeenCalledOnce();
-  expect(start).not.toHaveBeenCalled();
-  expect(screen.getByRole("button", { name: "Edit call context" })).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
-  expect(start).toHaveBeenCalledWith(event.title, context);
-});
-
-it("skips a native start when another device removed the saved context", async () => {
-  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: null }));
-  const start = vi.fn();
-  render(<CalendarEventActions event={{ ...event, call_context: { mode: "meeting", employer_id: company.id } }} onStart={start} />);
-  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
-  expect(await screen.findByRole("button", { name: "Add call context" })).toBeVisible();
-  expect(start).not.toHaveBeenCalled();
-});
-
-it("retains saved context after a rejected edit, and removing it hides Start", async () => {
-  const context = { mode: "interview" as const, application_id: application.id };
-  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: context }));
-  ipc.api("GET", /^\/applications$/, () => ({ applications: [application] }));
-  let reject = true;
-  ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => {
-    if (reject) throw "Server unavailable";
-    return { saved: true };
-  });
-  const start = vi.fn();
-  render(<CalendarEventActions event={{ ...event, call_context: context }} onStart={start} />);
-  await userEvent.click(screen.getByRole("button", { name: "Edit call context" }));
-  const remove = await screen.findByRole("button", { name: "Remove context" });
-  await userEvent.click(remove);
-  expect(await screen.findByText(/Couldn’t save this context/)).toBeVisible();
-  reject = false;
-  await userEvent.click(remove);
-  expect(await screen.findByRole("button", { name: "Add call context" })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Start call" })).toBeNull();
-  expect(start).not.toHaveBeenCalled();
-});
-
-it.each<CalendarCallContext>([
-  { mode: "interview", application_id: "role-2" },
-  { mode: "meeting", employer_id: "work-2" },
-  { mode: "standup", employer_id: "work-2" },
-])("uses the normal native call start once with the saved $mode context", async context => {
+function routes() {
   ipc.handle("get_settings", () => settingsView());
   ipc.handle("list_devices", () => ({ inputs: [], outputs: [] }));
   ipc.api("GET", /^\/applications$/, () => ({ applications: [application] }));
+  ipc.api("GET", /^\/applications\/role-2$/, () => application);
   ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
   ipc.api("GET", /^\/resumes$/, () => ({ base: null, versions: [] }));
   ipc.api("GET", /^\/employers$/, () => ({ employers: [company] }));
+  ipc.api("GET", /^\/employers\/work-2\/documents$/, () => ({ documents: [{ id: "plan", name: "Release plan", status: "ingested", approved_proposals: 2 }] }));
+  ipc.api("POST", /^\/employers\/work-2\/packs$/, () => ({ status: "ready" }));
   ipc.api("GET", /^\/sessions\/live$/, () => ({ sessions: [] }));
   ipc.api("GET", /^\/seats$/, () => ({ seats: [] }));
+  ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }, { id: "es", name: "Spanish" }] }));
+  ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
+}
+
+const callProps: CallProps = { session: initial, tokenSet: true, environment: "cloud", release: true,
+  signedInAs: "me", settings: SETTINGS, careerOs: { connected: true, available: true }, locked: false,
+  onCareerOsChanged() {}, onSettingsSaved() {}, onSettings() {}, onResumes() {}, onOpenLive: async () => {}, active: true };
+const call = (props: Partial<CallProps>) => <ToastProvider><CallScreen {...callProps} {...props} /></ToastProvider>;
+const edit = (context: CalendarCallContext | null, done = vi.fn()) => render(call({
+  preset: { n: 1, target: "", calendarEdit: { ...event, context } }, onCalendarEditDone: done,
+}));
+const starts = () => ipc.calls.filter(c => c.cmd === "start_session");
+const invites = () => ipc.apiCalls("POST").filter(c => c.path.endsWith("/seats"));
+
+it("loads only the selected account and occurrence when Add opens its call setup", async () => {
+  const onEdit = vi.fn(), onStart = vi.fn();
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: standup }));
+  render(<CalendarEventActions event={event} onEdit={onEdit} onStart={onStart} />);
+  expect(screen.queryByRole("button", { name: "Start call" })).toBeNull();
+  expect(ipc.apiCalls()).toHaveLength(0);
+  const add = screen.getByRole("button", { name: "Add call context" });
+  expect(add).toHaveAttribute("title", "Add call context");
+  expect(add.textContent).toBe("");
+  await userEvent.tab();
+  expect(add).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await waitFor(() => expect(onEdit).toHaveBeenCalledWith({ ...event, context: standup }));
+  expect(ipc.apiCalls("GET").map(c => c.path)).toEqual([readPath]);
+  expect(ipc.apiCalls("PUT")).toHaveLength(0);
+  expect(onStart).not.toHaveBeenCalled();
+});
+
+it("edits a standup with its documents, language, transcript and planned assistants", async () => {
+  routes();
+  ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
+  const done = vi.fn();
+  edit(standup, done);
+  expect(await screen.findByRole("heading", { name: event.title })).toBeVisible();
+  expect(screen.getByRole("radio", { name: "Work" })).toBeChecked();
+  expect(screen.getByRole("radio", { name: "Paragraphs" })).toBeChecked();
+  expect(screen.getByRole("radio", { name: "Concise" })).toBeChecked();
+  expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Change assistants, 1 selected" })).toBeVisible();
+  for (const name of ["Remove context", "Cancel", "Save context"]) {
+    const button = screen.getByRole("button", { name });
+    expect(button).toHaveAttribute("title", name);
+    expect(button.textContent).toBe("");
+    expect(button.querySelector("svg[aria-hidden='true']")).not.toBeNull();
+  }
+  expect(screen.queryByRole("button", { name: "Start call" })).toBeNull();
+  const agenda = screen.getByRole("textbox", { name: "Agenda" });
+  expect(agenda).toHaveValue("Team updates");
+  await userEvent.clear(agenda);
+  await userEvent.type(agenda, "Review open work");
+  await userEvent.click(screen.getByText(/^Focus on documents/, { selector: "summary" }));
+  expect(await screen.findByRole("checkbox", { name: /Release plan/ })).toBeChecked();
+  await userEvent.click(screen.getByRole("radio", { name: "Detailed" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save context" }));
+  await waitFor(() => expect(done).toHaveBeenCalledWith(true));
+  expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: writePath,
+    body: { calendar_id: event.calendar_id, instance_id: event.instance_id,
+      call_context: { ...standup, agenda: "Review open work", response_length: "detailed" } } }]);
+  expect(starts()).toHaveLength(0);
+  expect(invites()).toHaveLength(0);
+  expect(ipc.calls.some(c => c.cmd === "set_answer_style" || c.cmd === "set_response_length")).toBe(false);
+  expect(ipc.apiCalls("POST").some(c => c.path.endsWith("/packs"))).toBe(false);
+});
+
+it.each([true, false])("saves the native interview setup with an explicit base resume or specific application (general=%s)", async general => {
+  routes();
+  ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
+  edit({ mode: "interview", application_id: null });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save context" })).toBeEnabled());
+  if (!general) {
+    await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
+    await userEvent.click(screen.getByRole("option", { name: "Northwind · Engineer" }));
+  }
+  await userEvent.click(screen.getByRole("button", { name: "Save context" }));
+  expect(ipc.apiCalls("PUT")[0].body).toMatchObject({ call_context: { mode: "interview", application_id: general ? null : application.id } });
+  expect(starts()).toHaveLength(0);
+});
+
+it("can cancel without saving and remove only this event after retrying a rejected edit", async () => {
+  routes();
+  let reject = true;
+  ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => { if (reject) throw "Server unavailable"; return { saved: true }; });
+  const done = vi.fn();
+  const first = edit(standup, done);
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(done).toHaveBeenCalledWith(false);
+  expect(ipc.apiCalls("PUT")).toHaveLength(0);
+  first.unmount();
+  done.mockClear();
+  edit(standup, done);
+  await userEvent.click(screen.getByRole("button", { name: "Remove context" }));
+  expect(await screen.findByText(/Couldn’t save this event’s call context/)).toBeVisible();
+  expect(done).not.toHaveBeenCalled();
+  reject = false;
+  await userEvent.click(screen.getByRole("button", { name: "Remove context" }));
+  await waitFor(() => expect(done).toHaveBeenCalledWith(true));
+  expect(ipc.apiCalls("PUT")[1]).toMatchObject({ path: writePath,
+    body: { calendar_id: event.calendar_id, instance_id: event.instance_id, call_context: null } });
+  expect(starts()).toHaveLength(0);
+  expect(invites()).toHaveLength(0);
+});
+
+it("rechecks the complete setup before starting, including changed guest permissions and removal", async () => {
+  let fresh: CalendarCallContext | null = { ...standup, guests: [{ ...guest, control: true }] };
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: fresh }));
+  const onStart = vi.fn();
+  render(<CalendarEventActions event={{ ...event, call_context: standup }} onStart={onStart} onEdit={vi.fn()} />);
+  const editAction = screen.getByRole("button", { name: "Edit call context" });
+  const startAction = screen.getByRole("button", { name: "Start call" });
+  expect(editAction).toHaveAttribute("title", "Edit call context");
+  expect(startAction).toHaveAttribute("title", "Start call");
+  expect(startAction.textContent).toBe("");
+  expect(startAction).toHaveClass("calendar-start-call");
+  await userEvent.tab();
+  expect(editAction).toHaveFocus();
+  await userEvent.tab();
+  expect(startAction).toHaveFocus();
+  await userEvent.keyboard(" ");
+  expect(await screen.findByText(/saved context changed/)).toBeVisible();
+  expect(onStart).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  expect(onStart).toHaveBeenCalledWith(event.title, fresh);
+  fresh = null;
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  expect(await screen.findByRole("button", { name: "Add call context" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Start call" })).toBeNull();
+  expect(onStart).toHaveBeenCalledTimes(1);
+});
+
+it.each<CalendarCallContext>([
+  { mode: "interview", application_id: application.id },
+  { mode: "interview", application_id: null },
+  { mode: "meeting", employer_id: null },
+  standup,
+])("uses the saved $mode setup for exactly one native launch", async context => {
+  routes();
+  ipc.api("GET", /^\/sessions\/live-session\/seats$/, () => ({ voice: false, screen: true, seats: [] }));
+  ipc.api("POST", /^\/sessions\/live-session\/seats$/, () => ({ status: "sent" }));
   let finish!: () => void;
   ipc.handle("start_session", () => new Promise<void>(resolve => { finish = resolve; }));
   const claim = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
-  const props: CallProps = { session: initial, tokenSet: true, environment: "cloud", release: true, signedInAs: "me", settings: SETTINGS,
-    careerOs: { connected: true, available: true }, locked: false, onCareerOsChanged() {}, onSettingsSaved() {}, onSettings() {}, onResumes() {},
-    onOpenLive: async () => {}, claimCalendarStart: claim, active: true,
-    preset: { n: 41, target: context.mode === "interview" ? "job:role-2" : "", mode: context.mode, calendarContext: context, meetingTitle: event.title } };
-  const view = render(<ToastProvider><CallScreen {...props} /></ToastProvider>);
-  await waitFor(() => expect(ipc.calls.filter(c => c.cmd === "start_session")).toHaveLength(1));
-  expect(ipc.calls.find(c => c.cmd === "start_session")?.args.request).toMatchObject({
-    mode: context.mode, job_id: context.mode === "interview" ? "role-2" : null, employer_id: context.mode === "interview" ? null : "work-2",
-    meeting_title: event.title, no_call: false, agenda: null, material_ids: [],
+  const props = { claimCalendarStart: claim,
+    preset: { n: 41, target: "", mode: context.mode, calendarContext: context, meetingTitle: event.title } };
+  const view = render(call(props));
+  await waitFor(() => expect(starts()).toHaveLength(1));
+  expect(starts()[0].args.request).toMatchObject({
+    mode: context.mode, job_id: context.mode === "interview" ? context.application_id : null,
+    employer_id: context.mode === "interview" ? null : context.employer_id,
+    meeting_title: event.title, no_call: false, agenda: context.agenda ?? null, material_ids: context.material_ids ?? [],
+    ...(context.spoken_language && { spoken_language: context.spoken_language }),
+    ...(context.answer_style && { answer_style: context.answer_style }),
+    ...(context.response_length && { response_length: context.response_length }),
+    ...(context.store_transcript !== undefined && { store_transcript: context.store_transcript }),
   });
   expect(claim).toHaveBeenCalledWith(41);
-  view.rerender(<ToastProvider><CallScreen {...props} active={false} /></ToastProvider>);
+  expect(invites()).toHaveLength(0);
   await act(async () => finish());
-  view.rerender(<ToastProvider><CallScreen {...props} /></ToastProvider>);
-  expect(ipc.calls.filter(c => c.cmd === "start_session")).toHaveLength(1);
+  view.rerender(call({ ...props, session: { ...initial, running: true, sessionId: "live-session" } }));
+  if (context.guests?.length) {
+    await waitFor(() => expect(invites()).toHaveLength(1));
+    expect(invites()[0].body).toMatchObject({ email: guest.email, capabilities: ["view", "note", "device.view"] });
+  } else expect(invites()).toHaveLength(0);
+  if (context.answer_style && context.response_length) {
+    expect(screen.getByRole("radio", { name: "Paragraph" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Concise" })).toBeChecked();
+    await userEvent.click(screen.getByRole("radio", { name: "Bulleted" }));
+    await waitFor(() => expect(ipc.calls.filter(c => c.cmd === "set_answer_style").slice(-1)[0]?.args)
+      .toEqual({ style: "bullets", responseLength: "concise" }));
+  }
+  expect(starts()).toHaveLength(1);
 });

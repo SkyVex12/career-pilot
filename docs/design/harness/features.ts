@@ -4,7 +4,7 @@ const q = { id:"question-1",text:"Tell me about a time you traded latency for co
 const practice = { id:"practice-1",status:"answering",setup:{topic:"Backend engineering"},questions:[q],current_question_id:q.id,elapsed_seconds:95,sources:[{id:"resume",label:"Current resume"}],spoken_language:"en",voice_available:false,speech_available:false,retention_notice:"Practice transcripts remain until deleted. Raw audio is never retained." };
 const conversation = {id:"conversation-1",title:"Prepare for Acme",scope:{kind:"auto"},messages:[{id:"m1",request_id:"r1",question:"Which project best fits this role?",answer:"Your queue migration is relevant to the reliability requirements [S1]. Explain the delivery tradeoff and provide the measured outcome if available.",status:"done",sources:[{id:"source-1",kind:"document",label:"Queue migration notes",date:"2026-11-18"}]}]};
 const calendarSyncTimes = new Map<string, number>();
-type CalendarCallContext = {mode: "interview"; application_id: string} | {mode: "meeting" | "standup"; employer_id: string};
+import type { CalendarCallContext } from "../../../apps/desktop/src/CalendarEventActions";
 const eventKey = (connection: string, calendar: string, instance: string) => JSON.stringify([connection, calendar, instance]);
 const calendarContexts = new Map<string, CalendarCallContext>([
   [eventKey("calendar-account-1", "calendar-1", "meeting-1"), { mode: "interview", application_id: "a1" }],
@@ -64,6 +64,19 @@ export function featureRest(method:string,path:string,_body?:unknown):unknown {
      ] : []),
    ].map(event => ({ ...event, call_context: calendarContexts.get(eventKey(event.connection_id, event.calendar_id, event.instance_id)) ?? null })) };
  }
+ if (/^\/calendars\/(google|outlook)\/event-details$/.test(p) && method === "GET") {
+   const query = new URL(path, location.origin).searchParams;
+   const outlookEvent = p.includes("/outlook/");
+   const event = query.get("instance_id");
+   return {
+     description: event === "team-standup" ? "Check the release milestones and confirm owners for this week."
+       : "Review the updated designs and agree on next steps.",
+     location: outlookEvent ? "Northwind · Cedar room" : "Studio · Workshop room",
+     organizer: outlookEvent ? "Alex Rivers" : "Sam Taylor", attendees: ["Alex Rivers", "Sam Taylor"],
+     meeting_url: outlookEvent ? "https://teams.microsoft.com/l/meetup-join/example" : "https://meet.google.com/example",
+     provider_url: outlookEvent ? "https://outlook.live.com/calendar/" : "https://calendar.google.com/calendar/",
+   };
+ }
  if (/^\/calendars\/(google|outlook)\/context$/.test(p) && (method === "GET" || method === "PUT")) {
    const query = new URL(path, location.origin).searchParams;
    const body = _body as {calendar_id: string; instance_id: string; call_context?: CalendarCallContext | null} | undefined;
@@ -76,7 +89,7 @@ export function featureRest(method:string,path:string,_body?:unknown):unknown {
      return { saved: true };
    }
    const call_context = calendarContexts.get(key) ?? null;
-   return { calendar_id, instance_id, call_context, application_id: call_context?.mode === "interview" ? call_context.application_id : null, session_id: null, unfinished_actions: [] };
+   return { calendar_id, instance_id, call_context, target_label: call_context?.mode === "interview" && call_context.application_id ? "Northwind · Senior backend engineer" : call_context?.mode !== "interview" && call_context?.employer_id ? "Fernhill Logistics" : null, material_labels: [], application_id: call_context?.mode === "interview" ? call_context.application_id : null, session_id: null, unfinished_actions: [] };
  }
  if (method === "POST" && /^\/calendars\/(google|outlook)\/sync$/.test(p)) {
    const key = new URL(path, location.origin).searchParams.get("connection_id") ?? (p.includes("outlook") ? outlook.connection_id : google.connection_id);

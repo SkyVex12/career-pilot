@@ -1,0 +1,32 @@
+{
+  "identifier": "calendar-links",
+  "description": "Open original Google and Outlook events from the main calendar window.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        {
+          "url": "https://calendar.google.com/*"
+        },
+        {
+          "url": "https://www.google.com/calendar/*"
+        },
+        {
+          "url": "https://outlook.live.com/*"
+        },
+        {
+          "url": "https://outlook.office.com/*"
+        },
+        {
+          "url": "https://outlook.office365.com/*"
+        },
+        {
+          "url": "https://outlook.cloud.microsoft/*"
+        }
+      ]
+    }
+  ]
+}
