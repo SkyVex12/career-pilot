@@ -1,5 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { request } from "./api";
+import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { inTauri, request } from "./api";
 import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarProviderIcon } from "./CalendarProviderIcon";
 import { dateKey, eventKey, type CalendarEvent } from "./calendarEvents";
@@ -71,6 +72,11 @@ function httpsUrl(raw?: string | null, provider?: CalendarEvent["provider"]): UR
   } catch { return; }
 }
 
+function meetingUrl(raw: string | null) {
+  if (!raw || raw.length > 4096 || !/^https:\/\/[^/?#@]+(?:[/?#]|$)/i.test(raw) || /[\x00-\x1f\x7f]/.test(raw)) return;
+  return httpsUrl(raw);
+}
+
 function DetailField({ label, children }: { label: string; children: ReactNode }) {
   return <div className="event-detail-field"><dt>{label}</dt><dd>{children}</dd></div>;
 }
@@ -106,9 +112,18 @@ function SetupFields({ context, targetLabel, materials }: {
 }
 
 function Invitation({ original, provider }: { original: OriginalEvent; provider: CalendarEvent["provider"] }) {
-  const [copyNotice, setCopyNotice] = useState("");
+  const [notice, setNotice] = useState("");
   const source = httpsUrl(original.provider_url, provider);
-  const join = httpsUrl(original.meeting_url);
+  const join = meetingUrl(original.meeting_url);
+  const openMeeting = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!inTauri || !join) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setNotice("");
+    void invoke("open_calendar_meeting_url", { url: join.href }).catch(() => {
+      setNotice("Couldn’t open the meeting. Use Copy link to open it in your browser.");
+    });
+  };
   const hasFields = original.location || original.organizer || original.attendees?.length || join;
   return <>
     {original.description && <p className="event-detail-description event-detail-prose">{original.description}</p>}
@@ -118,9 +133,10 @@ function Invitation({ original, provider }: { original: OriginalEvent; provider:
       {Boolean(original.attendees?.length) && <DetailField label="Attendees">
         <ul>{original.attendees.map((name, index) => <li key={index}>{name}</li>)}</ul></DetailField>}
       {join && <DetailField label="Meeting link"><div className="event-detail-join">
-        <span className="event-detail-url">{join.href}</span>
-        <Button variant="ghost" size="sm" aria-label="Copy meeting link" onClick={async () => setCopyNotice(await copyText(join.href) ? "Copied" : "Select and copy the link above.")}>Copy link</Button>
-        {copyNotice && <span role="status">{copyNotice}</span>}
+        <a className="event-detail-url" href={join.href} target="_blank" rel="noopener noreferrer"
+          onClick={openMeeting} onAuxClick={event => { if (event.button === 1) openMeeting(event); }}>{join.href}</a>
+        <Button variant="ghost" size="sm" aria-label="Copy meeting link" onClick={async () => setNotice(await copyText(join.href) ? "Copied" : "Select and copy the link above.")}>Copy link</Button>
+        {notice && <span role="status">{notice}</span>}
       </div></DetailField>}
     </dl> : !original.description && !source ? <p className="event-detail-muted">No additional invitation details.</p> : null}
     {source && <a className="event-detail-source-link" href={source.href} target="_blank" rel="noopener noreferrer">

@@ -8,6 +8,7 @@
 
 mod audio_preferences;
 mod background;
+mod calendar_meeting;
 mod call_window;
 mod compact_window;
 mod event_delivery;
@@ -2549,6 +2550,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_xruby_website,
             open_calendar_authorization,
+            calendar_meeting::open_calendar_meeting_url,
             tray_menu::tray_menu_ready,
             tray_menu::tray_menu_action,
             background::background_status,

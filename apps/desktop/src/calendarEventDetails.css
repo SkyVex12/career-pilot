@@ -17,7 +17,8 @@
 .event-detail-source-link { display: inline-flex; align-items: center; gap: 5px; margin-top: 12px; color: var(--accent); font-weight: 600; font-size: var(--text-sm); }
 .event-detail-setup { min-width: 0; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); padding: 13px 15px; }
 .event-detail-join, .event-detail-retry { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.event-detail-url { min-width: 0; overflow-wrap: anywhere; user-select: all; }
+.event-detail-url { min-width: 0; overflow-wrap: anywhere; color: var(--accent); text-decoration: underline; }
+.event-detail-url:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .event-detail-retry { margin-top: 9px; }
 .ui-dialog:has(.calendar-event-detail) .ui-dialog-title { overflow-wrap: anywhere; }
 .ui-dialog:has(.calendar-event-detail) .calendar-event-actions { margin: 0; }
