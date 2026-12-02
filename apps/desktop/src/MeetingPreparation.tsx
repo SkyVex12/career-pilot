@@ -96,11 +96,9 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
   const revision = useRef(0), alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; revision.current++; }; }, []);
   const saveSelection = useCallback(async (c: Connection, selected?: string[]) => {
-    const path = calendarPath(c.provider, "/selection", c.connection_id);
-    const retry = selected === undefined;
-    const result = await api<SelectionResult>("PATCH", retry ? path + (c.connection_id ? "&retry=true" : "?retry=true") : path, {
-      calendar_ids: selected ?? [],
-    });
+    const result = selected === undefined
+      ? await api<SelectionResult>("POST", calendarPath(c.provider, "/selection/retry", c.connection_id))
+      : await api<SelectionResult>("PATCH", calendarPath(c.provider, "/selection", c.connection_id), { calendar_ids: selected });
     if (alive.current) {
       const needsConsent = result?.outlook_shared_consent_required === true;
       setSelectionIssue(accountKey(c), result?.sync_warning || (needsConsent ? "Microsoft needs permission to read this shared calendar." : undefined), needsConsent);
@@ -361,8 +359,8 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       ) : <div className="ui-stack-tight">
         <p className="ui-field-hint">{c.last_sync_at ? `Last synced ${new Date(c.last_sync_at).toLocaleString()}` : "Choose calendars to prepare upcoming meetings."}</p>
         {c.last_error && c.last_error !== feedback?.message && <Banner tone="warning" title="Calendar needs attention">{c.last_error}</Banner>}
-        <div className="calendar-selection">{c.calendars.map(calendar => <Checkbox key={calendar.id} label={calendar.name}
-          checked={c.selected_calendars.includes(calendar.id)} disabled={busy || loading}
+        <div className="calendar-selection">{c.calendars.map(calendar => <Checkbox key={calendar.id} label={calendar.unavailable ? calendar.name + " (unavailable)" : calendar.name}
+          checked={c.selected_calendars.includes(calendar.id)} disabled={busy || loading || (calendar.unavailable && !c.selected_calendars.includes(calendar.id))}
           onChange={on => void run(() => saveSelection(c, on
             ? [...c.selected_calendars, calendar.id]
             : c.selected_calendars.filter(id => id !== calendar.id)))} />)}

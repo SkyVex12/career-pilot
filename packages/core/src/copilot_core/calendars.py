@@ -25,17 +25,22 @@ _MAILBOX_ERRORS = {
 }
 _SETUP_ERRORS = {"invalid_client", "unauthorized_client", "invalid_scope"}
 _SETUP_CODES = {50011, 700016, 7000215, 7000218, 7000222, 700025, 70011}
+_EVENT_ACCESS_ERRORS = {
+    "ErrorAccessDenied",
+    "AccessDenied",
+    "accessDenied",
+    "Authorization_RequestDenied",
+    "access_denied",
+    "insufficient_scope",
+}
 _PROVIDER_CODES = (
-    _MAILBOX_ERRORS
+    _EVENT_ACCESS_ERRORS
+    | _MAILBOX_ERRORS
     | _SETUP_ERRORS
     | {
         "invalid_grant",
-        "access_denied",
         "InvalidAuthenticationToken",
-        "ErrorAccessDenied",
-        "Authorization_RequestDenied",
         "insufficient_claims",
-        "insufficient_scope",
         "invalid_token",
         "interaction_required",
         "consent_required",
@@ -62,6 +67,7 @@ GOOGLE_SCOPES = (
 )
 OUTLOOK_SCOPES = ("https://graph.microsoft.com/Calendars.ReadBasic", "offline_access")
 OUTLOOK_READ_SCOPES = ("https://graph.microsoft.com/Calendars.Read", "offline_access")
+OUTLOOK_SHARED_SCOPES = (*OUTLOOK_READ_SCOPES, "https://graph.microsoft.com/Calendars.Read.Shared")
 MAX_PAGES = 5
 MAX_EVENTS = 2000
 
@@ -75,9 +81,11 @@ class CalendarError(Exception):
         status: int = 502,
         temporary: bool = False,
         calendar_list_denied: bool = False,
+        event_access_denied: bool = False,
     ) -> None:
         super().__init__(message)
         self.calendar_list_denied = calendar_list_denied
+        self.event_access_denied = event_access_denied
         self.temporary = temporary
         self.reauthorize = reauthorize
         self.status = status
@@ -124,9 +132,13 @@ class ProviderConfig:
     def scopes(self) -> tuple[str, ...]:
         return self.requested_scopes()
 
-    def requested_scopes(self, outlook_read: bool = False) -> tuple[str, ...]:
+    def requested_scopes(
+        self, outlook_read: bool = False, shared_calendars: bool = False
+    ) -> tuple[str, ...]:
         if self.provider == "google":
             return GOOGLE_SCOPES
+        if shared_calendars:
+            return OUTLOOK_SHARED_SCOPES
         return OUTLOOK_READ_SCOPES if outlook_read else OUTLOOK_SCOPES
 
 
@@ -151,13 +163,14 @@ def authorization_url(
     *,
     choose_account: bool = False,
     outlook_read: bool = False,
+    shared_calendars: bool = False,
 ) -> str:
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=")
     query = {
         "client_id": config.client_id,
         "redirect_uri": config.redirect_uri,
         "response_type": "code",
-        "scope": " ".join(config.requested_scopes(outlook_read)),
+        "scope": " ".join(config.requested_scopes(outlook_read, shared_calendars)),
         "state": state,
         "code_challenge": challenge.decode(),
         "code_challenge_method": "S256",
@@ -167,7 +180,10 @@ def authorization_url(
             access_type="offline", prompt="select_account consent" if choose_account else "consent"
         )
     else:
-        query.update(response_mode="query", prompt="consent" if outlook_read else "select_account")
+        query.update(
+            response_mode="query",
+            prompt="consent" if outlook_read or shared_calendars else "select_account",
+        )
     return config.authorize_endpoint + "?" + urlencode(query)
 
 
@@ -249,6 +265,60 @@ def normalize_event(
     return result
 
 
+def _google_event_list_error(
+    status: int, body: dict[str, Any], challenge: str
+) -> CalendarError | None:
+    # Google returns calendar ACL failures and quota or OAuth failures under the same HTTP 403.
+    if status == 404:
+        return CalendarError(
+            "Google could not find this calendar or no longer allows access to it.",
+            status=404,
+            event_access_denied=True,
+        )
+    if status != 403:
+        return None
+    error = _object(body.get("error"))
+    reasons: set[str] = set()
+    for key in ("errors", "details"):
+        entries = error.get(key)
+        if isinstance(entries, list):
+            for entry in cast(list[object], entries)[:20]:
+                reason = _object(entry).get("reason")
+                if isinstance(reason, str):
+                    reasons.add(reason)
+    if challenge == "invalid_token" or "authError" in reasons:
+        return CalendarError(LEGACY_REVOKED, status=409, reauthorize=True)
+    if challenge == "insufficient_scope" or reasons & {
+        "insufficientPermissions",
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+    }:
+        return CalendarError(
+            "Google did not grant calendar read access. Reconnect this Google account.",
+            status=409,
+            reauthorize=True,
+        )
+    if error.get("status") == "RESOURCE_EXHAUSTED" or reasons & {
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+        "quotaExceeded",
+        "dailyLimitExceeded",
+        "RATE_LIMIT_EXCEEDED",
+        "QUOTA_EXCEEDED",
+    }:
+        return CalendarError(
+            "Google Calendar reached its request limit. Try again later.",
+            status=429,
+            temporary=True,
+        )
+    if "forbidden" in reasons:
+        return CalendarError(
+            "Google denied access to this calendar. Check its sharing settings in Google Calendar.",
+            status=403,
+            event_access_denied=True,
+        )
+    return None
+
+
 def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response) -> CalendarError:
     # Provider descriptions and authentication headers may contain private data.
     try:
@@ -257,8 +327,8 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
         payload = None
     code = "unknown"
     aadsts = None
-    if isinstance(payload, dict):
-        body = cast(dict[str, Any], payload)
+    body = _object(payload)
+    if body:
         error = body.get("error")
         if isinstance(error, dict):
             error = cast(dict[str, Any], error).get("code")
@@ -297,6 +367,10 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
         aadsts,
         reason,
     )
+    if provider == "google" and stage == "event_list":
+        google_error = _google_event_list_error(status, body, reason)
+        if google_error is not None:
+            return google_error
     if stage == "event_detail" and status in (404, 410):
         return CalendarError("This event is no longer available in the calendar.", status=404)
     if stage in ("code_exchange", "token_refresh"):
@@ -330,6 +404,12 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
                 status=403 if status == 403 else 409,
                 reauthorize=True,
                 calendar_list_denied=stage == "calendar_list",
+                event_access_denied=(
+                    stage == "event_list"
+                    and status == 403
+                    and reason not in {"invalid_token", "insufficient_claims"}
+                    and (code in _EVENT_ACCESS_ERRORS or reason == "insufficient_scope")
+                ),
             )
     if status in (401, 403) or code == "invalid_grant":
         return CalendarError(LEGACY_REVOKED, status=409, reauthorize=True)
@@ -522,6 +602,7 @@ class CalendarClient:
         verifier: str | None = None,
         refresh_token: str | None = None,
         outlook_read: bool = False,
+        shared_calendars: bool = False,
     ) -> dict[str, Any]:
         data = {"client_id": self.config.client_id, "client_secret": self.config.client_secret}
         if refresh_token:
@@ -536,7 +617,7 @@ class CalendarClient:
         else:
             raise ValueError("Authorization code and verifier or refresh token required")
         if self.config.provider == "outlook" and not refresh_token:
-            data["scope"] = " ".join(self.config.requested_scopes(outlook_read))
+            data["scope"] = " ".join(self.config.requested_scopes(outlook_read, shared_calendars))
         body = await self._json(
             "token_refresh" if refresh_token else "code_exchange",
             "POST",
@@ -562,6 +643,9 @@ class CalendarClient:
             granted = body.get("scope")
             if isinstance(granted, str) and granted.strip():
                 scopes = {scope.lower().rsplit("/", 1)[-1] for scope in granted.split()}
+                tokens["shared_calendars_granted"] = bool(
+                    scopes & {"calendars.read.shared", "calendars.readwrite.shared"}
+                )
                 tokens["event_details_granted"] = bool(
                     scopes
                     & {
@@ -573,7 +657,8 @@ class CalendarClient:
                 )
             elif not refresh_token:
                 # OAuth omits the scope response when the grant matches the requested scopes.
-                tokens["event_details_granted"] = outlook_read
+                tokens["event_details_granted"] = outlook_read or shared_calendars
+                tokens["shared_calendars_granted"] = shared_calendars
         return tokens
 
     async def _pages(
@@ -633,7 +718,7 @@ class CalendarClient:
             )
         return identifier
 
-    async def calendars(self, token: str) -> list[dict[str, str]]:
+    async def calendars(self, token: str) -> list[dict[str, Any]]:
         google = self.config.provider == "google"
         url = (
             "https://www.googleapis.com/calendar/v3/users/me/calendarList"
@@ -647,22 +732,37 @@ class CalendarClient:
             if google
             else {"$top": "100", "$select": "id,name,isDefaultCalendar,owner"},
         )
-        result: list[dict[str, str]] = []
+        mailbox_owner = next(
+            (
+                address.casefold()
+                for row in rows
+                if not google
+                and row.get("isDefaultCalendar")
+                and not row.get("deleted")
+                and isinstance(address := _object(row.get("owner")).get("address"), str)
+                and address
+            ),
+            None,
+        )
+        result: list[dict[str, Any]] = []
         for row in rows:
             if not row.get("id") or row.get("deleted"):
                 continue
-            item = {
+            item: dict[str, Any] = {
                 "id": str(row["id"]),
                 "name": str(row.get("summary" if google else "name") or "Calendar")[:500],
             }
             if google and row.get("primary"):
                 item["account_label"] = str(row["id"])[:500]
-            if not google and row.get("isDefaultCalendar"):
-                owner = row.get("owner")
-                if isinstance(owner, dict):
-                    address = cast(dict[str, Any], owner).get("address")
-                    if isinstance(address, str) and address:
+            if not google:
+                address = _object(row.get("owner")).get("address")
+                if isinstance(address, str) and address:
+                    if row.get("isDefaultCalendar"):
                         item["account_label"] = address[:500]
+                    if mailbox_owner:
+                        item["is_shared"] = address.casefold() != mailbox_owner
+                elif row.get("isDefaultCalendar"):
+                    item["is_shared"] = False
             result.append(item)
         return result
 

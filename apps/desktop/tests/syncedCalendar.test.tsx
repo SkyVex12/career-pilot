@@ -145,11 +145,11 @@ it("keeps a shared-calendar selection after consent is declined and imports it w
   }] }));
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
   ipc.api("GET", /^\/calendars\/events$/, () => ({ items: imported ? [primary, shared] : [primary] }));
-  ipc.api("PATCH", /^\/calendars\/outlook\/selection$/, path => {
-    if (path.endsWith("&retry=true")) {
-      imported = granted;
-      return { selected_calendars: selected, selection_synced: true };
-    }
+  ipc.api("POST", /^\/calendars\/outlook\/selection\/retry$/, () => {
+    imported = granted;
+    return { selected_calendars: selected, selection_synced: true };
+  });
+  ipc.api("PATCH", /^\/calendars\/outlook\/selection$/, () => {
     selected = ["primary", "shared"];
     return { selected_calendars: selected, selection_synced: true, outlook_shared_consent_required: true,
       sync_warning: "Calendar selection saved. Allow access to load events from shared Outlook calendars." };
@@ -186,13 +186,13 @@ it("keeps a shared-calendar selection after consent is declined and imports it w
   expect(agenda.queryByText(shared.title)).toBeNull();
 
   await respondToConsent(true);
-  const path = "/calendars/outlook/selection?connection_id=office";
-  await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
-    { method: "PATCH", path, body: { calendar_ids: ["primary", "shared"] } },
-    { method: "PATCH", path: path + "&retry=true", body: { calendar_ids: [] } },
-  ]));
+  const retry = "/calendars/outlook/selection/retry?connection_id=office";
+  await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toContain(retry));
+  expect(ipc.apiCalls("PATCH")).toEqual([{
+    method: "PATCH", path: "/calendars/outlook/selection?connection_id=office", body: { calendar_ids: ["primary", "shared"] },
+  }]);
   const connect = "/calendars/outlook/connect?connection_id=office&shared_calendars=true";
-  expect(ipc.apiCalls("POST").map(call => call.path)).toEqual([connect, connect]);
+  expect(ipc.apiCalls("POST").map(call => call.path)).toEqual([connect, connect, retry]);
   expect(ipc.calls.filter(call => call.cmd === "open_calendar_authorization").map(call => call.args.url))
     .toEqual([authorizationUrl, authorizationUrl]);
   expect(sharedCheckbox).toBeChecked();

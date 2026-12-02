@@ -139,8 +139,9 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-async def test_explicit_outlook_invitation_consent_preserves_original_mailbox(
-    api: Api, monkeypatch, legacy: bool
+@pytest.mark.parametrize("upgrade_type", ["event_details", "shared_calendars"])
+async def test_explicit_outlook_consent_preserves_original_mailbox(
+    api: Api, monkeypatch, legacy: bool, upgrade_type: str
 ) -> None:
     import json
 
@@ -163,7 +164,16 @@ async def test_explicit_outlook_invitation_consent_preserves_original_mailbox(
             if code == "broken":
                 return httpx2.Response(400, json={"error": "invalid_grant"})
             scope = "Calendars.ReadBasic" if code in ("original", "limited") else "Calendars.Read"
+            if upgrade_type == "shared_calendars" and code != "original":
+                scope = (
+                    "Calendars.Read"
+                    if code == "limited"
+                    else "Calendars.Read Calendars.Read.Shared"
+                )
             asked = data["scope"][0].split()
+            assert any(x.endswith(".Shared") for x in asked) == (
+                code != "original" and upgrade_type == "shared_calendars"
+            )
             assert any(
                 x.endswith("Calendars.ReadBasic" if code == "original" else "Calendars.Read")
                 for x in asked
@@ -196,7 +206,18 @@ async def test_explicit_outlook_invitation_consent_preserves_original_mailbox(
                                 if legacy
                                 else {"owner": {"address": "same-display@example.test"}}
                             ),
-                        }
+                        },
+                        *(
+                            [
+                                {
+                                    "id": "newly-visible",
+                                    "name": "Shared team calendar",
+                                    "owner": {"address": "team@example.test"},
+                                }
+                            ]
+                            if token == "upgraded" and upgrade_type == "shared_calendars"
+                            else []
+                        ),
                     ]
                 },
             )
@@ -260,6 +281,7 @@ async def test_explicit_outlook_invitation_consent_preserves_original_mailbox(
             )
             tokens = await calendar.token_of(api.svc, conn, uid, row)
             tokens.pop("event_details_granted")
+            tokens.pop("shared_calendars_granted")
             cipher, version = await api.svc.crypto.encrypt(
                 conn, uid, "calendar_connections:tokens", row_id, json.dumps(tokens)
             )
@@ -311,11 +333,22 @@ async def test_explicit_outlook_invitation_consent_preserves_original_mailbox(
     baseline = await snapshot()
     initial_grant = None if legacy else False
     assert (await status())["event_details_granted"] is initial_grant
+    assert (await status())["shared_calendars_granted"] is initial_grant
     original_event = await api.client.get(
         path + "/event-details", headers=headers, params=event_params
     )
     assert original_event.json()["needs_detail_consent"] is True
-    upgrade = {**params, "event_details": "true"}
+    prior_status = "active"
+    if upgrade_type == "shared_calendars":
+        # Older clients could mark the whole mailbox as revoked after one shared calendar failed.
+        prior_status = "reauth_required" if legacy else "error"
+        await api.admin.execute(
+            "update app.calendar_connections set status=$2,last_error='Previous sync failed'"
+            " where id=$1",
+            UUID(row_id),
+            prior_status,
+        )
+    upgrade = {**params, upgrade_type: "true"}
     for args, expected in [
         ({"error": "access_denied"}, 400),
         ({"code": "broken"}, 409),
@@ -329,7 +362,10 @@ async def test_explicit_outlook_invitation_consent_preserves_original_mailbox(
         result = await callback(auth, **args)
         assert result.status_code == expected, result.text
         after = await status()
-        assert after["status"] == "active"
+        assert after["status"] == prior_status
+        if prior_status != "active":
+            assert after["last_error"] == "Previous sync failed"
+        assert after["shared_calendars_granted"] is initial_grant
         assert not after["authorization_pending"]
         assert after["event_details_granted"] is initial_grant
         assert await snapshot() == baseline
@@ -338,11 +374,19 @@ async def test_explicit_outlook_invitation_consent_preserves_original_mailbox(
     assert (await callback(auth, code="upgraded")).status_code == 200
     after = await status()
     assert after["event_details_granted"] is True
+    assert after["shared_calendars_granted"] is (upgrade_type == "shared_calendars")
+    assert after["status"] == "active"
     assert not after["authorization_pending"]
     saved = await snapshot()
     assert saved["token_enc"] != baseline["token_enc"]
-    for key in ("cache_enc", "selected_calendars", "last_sync_at"):
-        assert saved[key] == baseline[key]
+    assert saved["selected_calendars"] == baseline["selected_calendars"]
+    assert saved["last_sync_at"] == baseline["last_sync_at"]
+    if upgrade_type == "shared_calendars":
+        assert {c["id"] for c in after["calendars"]} == {"original-mailbox", "newly-visible"}
+        items = (await api.client.get("/v1/calendars/events", headers=headers)).json()["items"]
+        assert any(e["instance_id"] == "same" and e["call_context"] == setup for e in items)
+    else:
+        assert saved["cache_enc"] == baseline["cache_enc"]
     exact = await api.client.get(path + "/context", headers=headers, params=event_params)
     assert exact.json()["call_context"] == setup
     assert exact.json()["unfinished_actions"] == ["Keep this note"]
@@ -1411,3 +1455,201 @@ async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, m
     )
     _, auth = await connect({"connection_id": other})
     assert auth["scope"] == [read]
+
+
+@pytest.mark.parametrize("provider", ["google", "outlook"])
+async def test_shared_calendar_selection_fetches_only_missing_folders(
+    api: Api, monkeypatch, provider: str
+):
+    import hashlib
+    import json
+
+    from copilot_core import calendars
+    from copilot_core.auth import Principal
+    from copilot_core.calendars import CalendarClient, CalendarError
+
+    owner, headers = api.user()
+    _, foreign = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    principal = Principal(owner, "", None)
+    cid = uuid4()
+    params = {"connection_id": str(cid)}
+    path = f"/v1/calendars/{provider}"
+    now = datetime.now(UTC)
+    reads = []
+    calendars_list = [
+        {"id": "own", "name": "Personal", "account_label": "me@example.test"},
+        {"id": "shared", "name": "Team", "is_shared": True},
+    ]
+
+    def event(folder):
+        return {
+            "calendar_id": folder,
+            "instance_id": "same",
+            "title": folder,
+            "start": now.isoformat(),
+            "end": (now + timedelta(hours=1)).isoformat(),
+            "all_day": False,
+            "series_id": None,
+        }
+
+    async def set_token(grant):
+        async with api.svc.tx(principal) as conn:
+            values = {
+                "access_token": "shared" if grant else "basic",
+                "refresh_token": "refresh",
+                "expires_at": now.timestamp() + 3600,
+                "shared_calendars_granted": grant,
+            }
+            cipher, version = await api.svc.crypto.encrypt(
+                conn, owner, "calendar_connections:tokens", str(cid), json.dumps(values)
+            )
+            await conn.execute(
+                "update app.calendar_connections set token_enc=$2,token_key_version=$3 where id=$1",
+                cid,
+                cipher,
+                version,
+            )
+
+    # The old release could save both selections with only the first folder's events.
+    selected = ["own", "shared"] if provider == "google" else ["own"]
+    cache = {"calendars": calendars_list, "events": [event("own")]}
+    async with api.svc.tx(principal) as conn:
+        cipher, version = await api.svc.crypto.encrypt(
+            conn, owner, "calendar_connections:cache", str(cid), json.dumps(cache)
+        )
+        await conn.execute(
+            "insert into app.calendar_connections(id,user_id,profile_id,provider,status,"
+            "selected_calendars,cache_enc,cache_key_version,last_sync_at)"
+            " values ($1,$2,$2,$3,'active',$4,$5,$6,$7)",
+            cid,
+            owner,
+            provider,
+            selected,
+            cipher,
+            version,
+            now,
+        )
+    await set_token(False)
+    await api.svc.valkey.set("calendar:sync:" + str(cid), "1", ex=300)
+    monkeypatch.setattr(
+        calendar,
+        "config_of",
+        lambda p: ProviderConfig(p, "id", "secret", "https://example.test/callback"),
+    )
+    list_calendars = AsyncMock(return_value=calendars_list)
+    monkeypatch.setattr(CalendarClient, "calendars", list_calendars)
+
+    folder_outage = False
+
+    async def fetch(self, token, calendar_id, start, end):
+        reads.append(calendar_id)
+        if folder_outage and calendar_id == "own":
+            raise CalendarError("Temporary outage", temporary=True)
+        if calendar_id == "shared" and (
+            folder_outage or (provider == "outlook" and token == "basic")
+        ):
+            raise CalendarError(
+                "Microsoft denied access", event_access_denied=True, reauthorize=True, status=403
+            )
+        return [event(calendar_id)]
+
+    monkeypatch.setattr(CalendarClient, "events", fetch)
+
+    async def select(ids, retry=False):
+        if retry:
+            response = await api.client.post(
+                path + "/selection/retry", headers=headers, params=params
+            )
+        else:
+            response = await api.client.patch(
+                path + "/selection", headers=headers, params=params, json={"calendar_ids": ids}
+            )
+        assert response.status_code == 200, response.text
+        assert response.json()["selection_synced"]
+        return response.json()
+
+    async def visible():
+        events = (await api.client.get("/v1/calendars/events", headers=headers)).json()["items"]
+        return {e["calendar_id"] for e in events}
+
+    if provider == "google":
+        with monkeypatch.context() as scoped:
+            scoped.setattr(calendars, "MAX_EVENTS", 1)
+            limited = await select([], retry=True)
+            assert "limit" in limited["sync_warning"]
+            assert await visible() == {"own"}
+        digest = hashlib.sha256(b"shared").hexdigest()
+        await api.svc.valkey.delete(f"calendar:fill:{cid}:False:{digest}")
+        reads.clear()
+    response = (
+        await select([], retry=True) if provider == "google" else await select(["own", "shared"])
+    )
+    assert response["selected_calendars"] == ["own", "shared"]
+    assert reads == ["shared"]
+    assert list_calendars.await_count == 0
+    assert (
+        await api.client.post(path + "/sync", headers=headers, params=params)
+    ).status_code == 429
+    assert (
+        await api.client.post(path + "/selection/retry", headers=foreign, params=params)
+    ).status_code == 404
+    if provider == "outlook":
+        assert response["sync_warning"]
+        assert response["outlook_shared_consent_required"]
+        assert await visible() == {"own"}
+        # Existing clients use ordinary full refresh. A denied folder must not hide their mailbox.
+        await api.svc.valkey.delete("calendar:sync:" + str(cid))
+        refresh = await api.client.post(path + "/sync", headers=headers, params=params)
+        assert refresh.status_code == 200, refresh.text
+        assert refresh.json()["outlook_shared_consent_required"]
+        assert await visible() == {"own"}
+        rows = (await api.client.get("/v1/calendars", headers=headers)).json()["items"]
+        row = next(r for r in rows if r["connection_id"] == str(cid))
+        assert row["status"] == "active"
+        assert row["last_error"]
+        assert row["outlook_shared_consent_required"]
+        # A newly granted scope can fill immediately, even within the original folder's cooldown.
+        await set_token(True)
+        reads.clear()
+        assert "sync_warning" not in await select([], retry=True)
+        assert reads == ["shared"]
+    assert await visible() == {"own", "shared"}
+    assert (await api.client.get("/v1/calendars/events", headers=foreign)).json()["items"] == []
+    # A confirmed loss of folder access must survive another folder's transient failure.
+    folder_outage = True
+    await api.svc.valkey.delete("calendar:sync:" + str(cid))
+    partial = await api.client.post(path + "/sync", headers=headers, params=params)
+    assert partial.status_code == 200, partial.text
+    assert partial.json()["synced_at"]
+    assert "outlook_shared_consent_required" not in partial.json()
+    assert await visible() == {"own"}
+    folder_outage = False
+    await api.svc.valkey.delete("calendar:sync:" + str(cid))
+    recovered = await api.client.post(path + "/sync", headers=headers, params=params)
+    assert recovered.status_code == 200, recovered.text
+    assert await visible() == {"own", "shared"}
+    reads.clear()
+    await select(["shared", "own"])
+    assert not reads
+    await select(["own"])
+    assert (await select([], retry=True))["selected_calendars"] == ["own"]
+    rapid = await select(["own", "shared"])
+    assert rapid["sync_warning"]
+    assert not reads
+    assert await visible() == {"own"}
+
+    # Lost provider access removes the events but keeps the selected folder removable.
+    list_calendars.return_value = calendars_list[:1]
+    await api.svc.valkey.delete("calendar:sync:" + str(cid))
+    refresh = await api.client.post(path + "/sync", headers=headers, params=params)
+    assert refresh.status_code == 200
+    assert refresh.json()["sync_warning"]
+    assert await visible() == {"own"}
+    rows = (await api.client.get("/v1/calendars", headers=headers)).json()["items"]
+    row = next(r for r in rows if r["connection_id"] == str(cid))
+    assert any(item["id"] == "shared" for item in row["calendars"])
+    await select(["own"])
+    rows = (await api.client.get("/v1/calendars", headers=headers)).json()["items"]
+    row = next(r for r in rows if r["connection_id"] == str(cid))
+    assert [item["id"] for item in row["calendars"]] == ["own"]

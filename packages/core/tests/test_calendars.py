@@ -676,3 +676,145 @@ async def test_outlook_refresh_retains_original_scope() -> None:
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(token)) as http:
         result = await CalendarClient(config("outlook"), http).tokens(refresh_token="refresh")
     assert result["access_token"] == "refreshed-token"
+
+
+@pytest.mark.parametrize(
+    ("response_scope", "shared", "details"),
+    [
+        ("Calendars.ReadBasic", False, False),
+        ("Calendars.Read", False, True),
+        ("https://graph.microsoft.com/Calendars.Read.Shared", True, True),
+        ("Calendars.ReadWrite.Shared", True, True),
+        (None, True, True),
+    ],
+)
+async def test_outlook_shared_consent_checks_returned_scope(response_scope, shared, details):
+    cfg = config("outlook")
+    request_scopes = parse_qs(
+        urlsplit(authorization_url(cfg, "state", "verifier", shared_calendars=True)).query
+    )
+    assert request_scopes["prompt"] == ["consent"]
+    assert set(request_scopes["scope"][0].split()) == {
+        "https://graph.microsoft.com/Calendars.Read.Shared",
+        "https://graph.microsoft.com/Calendars.Read",
+        "offline_access",
+    }
+    assert not any(scope.endswith(".Shared") for scope in cfg.requested_scopes())
+
+    def exchange(request):
+        assert parse_qs(request.content.decode())["scope"] == request_scopes["scope"]
+        body = {"access_token": "access", "refresh_token": "refresh"}
+        if response_scope is not None:
+            body["scope"] = response_scope
+        return httpx2.Response(200, json=body)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(exchange)) as http:
+        tokens = await CalendarClient(cfg, http).tokens(
+            code="code", verifier="verifier", shared_calendars=True
+        )
+    assert tokens["shared_calendars_granted"] is shared
+    assert tokens["event_details_granted"] is details
+
+
+@pytest.mark.parametrize(
+    ("stage", "status", "code", "challenge", "denied"),
+    [
+        ("events", 403, "ErrorAccessDenied", "", True),
+        ("events", 403, "Authorization_RequestDenied", "", True),
+        ("events", 403, "", "insufficient_scope", True),
+        ("events", 403, "ErrorAccessDenied", "insufficient_claims", False),
+        ("events", 403, "ErrorAccessDenied", "invalid_token", False),
+        ("events", 403, "InvalidAuthenticationToken", "", False),
+        ("events", 403, "MailboxNotEnabledForRESTAPI", "", False),
+        ("events", 401, "ErrorAccessDenied", "", False),
+        ("events", 500, "ErrorAccessDenied", "", False),
+        ("list", 403, "ErrorAccessDenied", "", False),
+    ],
+)
+async def test_shared_event_read_denial_excludes_other_graph_failures(
+    stage, status, code, challenge, denied
+):
+    response = httpx2.Response(
+        status,
+        json={"error": {"code": code}},
+        headers={"WWW-Authenticate": f'Bearer error="{challenge}"'} if challenge else {},
+    )
+    now = datetime.now(UTC)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as http:
+        client = CalendarClient(config("outlook"), http)
+        call = (
+            client.calendars("token")
+            if stage == "list"
+            else client.events("token", "calendar", now, now + timedelta(days=1))
+        )
+        with pytest.raises(CalendarError) as failure:
+            await call
+    assert failure.value.event_access_denied is denied
+
+
+async def test_outlook_calendar_ownership_uses_default_mailbox_owner():
+    rows = [
+        {"id": "team", "owner": {"address": "team@example.test"}},
+        {"id": "own", "owner": {"address": "mE@example.test"}},
+        {"id": "unknown"},
+        {"id": "main", "owner": {"address": "Me@example.test"}, "isDefaultCalendar": True},
+    ]
+    response = httpx2.Response(200, json={"value": rows})
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as http:
+        items = await CalendarClient(config("outlook"), http).calendars("token")
+    assert [c.get("is_shared") for c in items] == [True, False, None, False]
+    assert [c.get("account_label") for c in items] == [None, None, None, "Me@example.test"]
+
+
+@pytest.mark.parametrize(
+    ("http_status", "legacy_reason", "detail_reason", "challenge", "expected"),
+    [
+        (404, "notFound", None, None, (404, True, False, False)),
+        (404, None, None, None, (404, True, False, False)),
+        (403, "forbidden", None, None, (403, True, False, False)),
+        (403, "userRateLimitExceeded", None, None, (429, False, True, False)),
+        (403, "rateLimitExceeded", None, None, (429, False, True, False)),
+        (403, "quotaExceeded", None, None, (429, False, True, False)),
+        (403, "dailyLimitExceeded", None, None, (429, False, True, False)),
+        (429, "rateLimitExceeded", None, None, (429, False, True, False)),
+        (401, "authError", None, "invalid_token", (409, False, False, True)),
+        (403, "insufficientPermissions", None, None, (409, False, False, True)),
+        (403, "forbidden", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", None, (409, False, False, True)),
+        (403, "forbidden", None, "insufficient_scope", (409, False, False, True)),
+        (403, "forbidden", None, "invalid_token", (409, False, False, True)),
+        (403, "forbidden", "RATE_LIMIT_EXCEEDED", None, (429, False, True, False)),
+    ],
+)
+async def test_google_event_list_distinguishes_lost_calendar_from_quota_and_oauth(
+    http_status, legacy_reason, detail_reason, challenge, expected
+):
+    body = {"code": http_status, "message": "private-provider-text"}
+    if legacy_reason:
+        body["errors"] = [{"domain": "global", "reason": legacy_reason}]
+    if detail_reason:
+        body["details"] = [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": detail_reason}
+        ]
+    response = httpx2.Response(
+        http_status,
+        json={"error": body},
+        headers={"WWW-Authenticate": f'Bearer error="{challenge}"'} if challenge else {},
+    )
+    now = datetime.now(UTC)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as http:
+        with pytest.raises(CalendarError) as failure:
+            await CalendarClient(config("google"), http).events(
+                "private-token", "private-calendar", now, now + timedelta(days=1)
+            )
+    error = failure.value
+    assert (error.status, error.event_access_denied, error.temporary, error.reauthorize) == expected
+    assert "private" not in str(error)
+
+
+async def test_google_calendar_list_error_does_not_invalidate_a_single_folder():
+    response = httpx2.Response(403, json={"error": {"errors": [{"reason": "forbidden"}]}})
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as http:
+        with pytest.raises(CalendarError) as failure:
+            await CalendarClient(config("google"), http).calendars("token")
+    assert failure.value.reauthorize
+    assert not failure.value.event_access_denied

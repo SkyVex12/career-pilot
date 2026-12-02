@@ -7,7 +7,7 @@ import "./calendarConnectionMenu.css";
 
 export type CalendarConnection = {
   provider: "google" | "outlook"; connection_id?: string | null; account_label?: string | null;
-  available: boolean; connected: boolean; status: string; calendars: { id: string; name: string }[];
+  available: boolean; connected: boolean; status: string; calendars: { id: string; name: string; unavailable?: boolean }[];
   selected_calendars: string[]; last_sync_at?: string | null; next_sync_at?: string | null;
   last_error?: string | null; authorization_pending?: boolean; outlook_read_consent_required?: boolean;
   event_details_granted?: boolean | null; shared_calendars_granted?: boolean | null; outlook_shared_consent_required?: boolean;
