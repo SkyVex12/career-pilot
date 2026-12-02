@@ -10,10 +10,11 @@ import type { CalendarCallContext } from "./CalendarEventActions";
 // - live: the call running, its last question and levels, mode and answer style, End call;
 // - just ended: the call's summary as it is written (SessionDetail).
 import { CallLanguage } from "./CallLanguage";
+import { CallTypePicker } from "./CallTypePicker";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
 import { SignIn, signInWays } from "./SignIn";
-import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
 import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type CompanyDocument, type DeviceInfo, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
@@ -48,21 +49,6 @@ const MODES = [
   ["interview", "For interviews"],
   ["meeting", "For work"],
 ] as const;
-
-function CallTypePicker({ value, onChange, disabled }: { value: "interview" | "meeting"; onChange: (value: Mode) => void; disabled: boolean }) {
-  const name = useId();
-  return <fieldset className="call-type-picker" role="radiogroup" disabled={disabled}>
-    <legend>Call type</legend>
-    <div className="call-type-options">
-      {([["interview", "Interview", "briefcase"], ["meeting", "Work", "work"]] as const).map(([mode, label, icon]) => (
-        <label key={mode} className="call-type-option">
-          <Icon name={icon} size={16} /><span>{label}</span>
-          <input type="radio" name={name} value={mode} checked={value === mode} onChange={() => onChange(mode)} />
-        </label>
-      ))}
-    </div>
-  </fieldset>;
-}
 
 const ANSWER_STYLES = [
   ["bullets", "Bulleted"],

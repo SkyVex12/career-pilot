@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { request, rest } from "./api";
+import { CallTypePicker } from "./CallTypePicker";
 import { useDataActivity } from "./usePolling";
-import { Banner, Button, Dialog, Field, SegmentedControl, Select, Spinner } from "./ui";
+import { Banner, Button, Dialog, Field, Select, Spinner } from "./ui";
 
 export type CalendarCallContext =
   | { mode: "interview"; application_id: string }
@@ -13,7 +14,6 @@ type Event = {
 };
 type Choice = { id: string; label: string };
 type Mode = CalendarCallContext["mode"];
-const modes = [["interview", "Interview"], ["meeting", "Work meeting"], ["standup", "Standup"]] as const;
 
 function eventContextPath(event: Event, includeEvent = false) {
   const query = new URLSearchParams({ connection_id: event.connection_id });
@@ -134,7 +134,7 @@ function ContextEditor({ event, title, onClose, onSave }: {
         ? { mode, application_id: application } : { mode, employer_id: employer })}>{saving ? "Saving…" : "Save context"}</Button>
     </>}>
     {ready && <div className="ui-stack">
-      <SegmentedControl label="Call type" value={mode} options={modes} onChange={setMode} disabled={saving} equal />
+      <CallTypePicker value={mode === "standup" ? "meeting" : mode} onChange={setMode} disabled={saving} />
       <Field label={kind === "application" ? "Application" : "Company"}>
         <Select aria-label={kind === "application" ? "Application" : "Company"} disabled={saving || !rows?.length}
           value={canSave ? selected : ""} onChange={e => kind === "application" ? setApplication(e.target.value) : setEmployer(e.target.value)}>

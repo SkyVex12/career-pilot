@@ -12,7 +12,7 @@ const event = { provider: "outlook" as const, connection_id: "account-2", calend
 const company = employer("work-2", "CoRuby");
 const application = app("role-2", "Northwind", "Engineer");
 
-it("opens this account's event, saves Standup without changing its meeting notes, then enables explicit Start", async () => {
+it("opens this account's event, saves Work as a meeting without changing its notes, then enables explicit Start", async () => {
   let stored: CalendarCallContext | null = null;
   ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: stored }));
   ipc.api("PUT", /^\/calendars\/outlook\/context$/, (_path, body) => {
@@ -27,13 +27,16 @@ it("opens this account's event, saves Standup without changing its meeting notes
   expect(ipc.apiCalls()).toHaveLength(0);
   await userEvent.click(screen.getByRole("button", { name: "Add call context" }));
   const dialog = await screen.findByRole("dialog", { name: "Add call context" });
-  await userEvent.click(await within(dialog).findByRole("radio", { name: "Standup" }));
+  const callType = await within(dialog).findByRole("radiogroup", { name: "Call type" });
+  expect(within(callType).getAllByRole("radio")).toHaveLength(2);
+  expect(within(callType).getByRole("radio", { name: "Interview" })).toBeChecked();
+  await userEvent.click(within(callType).getByRole("radio", { name: "Work" }));
   const select = await within(dialog).findByRole("combobox", { name: "Company" });
   await waitFor(() => expect(select).toBeEnabled());
   await userEvent.click(select);
   await userEvent.click(screen.getByRole("option", { name: "CoRuby" }));
   await userEvent.click(within(dialog).getByRole("button", { name: "Save context" }));
-  const context = { mode: "standup", employer_id: company.id };
+  const context = { mode: "meeting", employer_id: company.id };
   expect(ipc.apiCalls("GET")[0].path).toBe("/calendars/outlook/context?connection_id=account-2&calendar_id=cal%2F%23&instance_id=id%3Fx");
   expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: "/calendars/outlook/context?connection_id=account-2",
     body: { calendar_id: event.calendar_id, instance_id: event.instance_id, call_context: context } }]);
@@ -42,6 +45,45 @@ it("opens this account's event, saves Standup without changing its meeting notes
   expect(screen.getByRole("button", { name: "Edit call context" })).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Start call" }));
   expect(start).toHaveBeenCalledWith(event.title, context);
+});
+
+it("displays a saved standup as Work and retains its mode when the company changes", async () => {
+  const original = employer("work-original", "Old employer");
+  const context = { mode: "standup" as const, employer_id: original.id };
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: context }));
+  ipc.api("GET", /^\/employers$/, () => ({ employers: [original, company] }));
+  ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
+  render(<CalendarEventActions event={{ ...event, call_context: context }} />);
+  await userEvent.click(screen.getByRole("button", { name: "Edit call context" }));
+  const dialog = await screen.findByRole("dialog");
+  const type = await within(dialog).findByRole("radiogroup", { name: "Call type" });
+  expect(within(type).getByRole("radio", { name: "Work" })).toBeChecked();
+  expect(within(type).getByRole("radio", { name: "Interview" })).not.toBeChecked();
+  expect(within(dialog).getAllByRole("radio")).toHaveLength(2);
+  const select = within(dialog).getByRole("combobox", { name: "Company" });
+  await waitFor(() => expect(select).toBeEnabled());
+  await userEvent.click(select);
+  await userEvent.click(screen.getByRole("option", { name: company.name }));
+  await userEvent.click(within(dialog).getByRole("button", { name: "Save context" }));
+  expect(ipc.apiCalls("PUT")[0].body).toMatchObject({ call_context: { mode: "standup", employer_id: company.id } });
+});
+
+it("saves the selected application as Interview after switching away from Work", async () => {
+  const context = { mode: "meeting" as const, employer_id: company.id };
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: context }));
+  ipc.api("GET", /^\/employers$/, () => ({ employers: [company] }));
+  ipc.api("GET", /^\/applications$/, () => ({ applications: [application] }));
+  ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
+  render(<CalendarEventActions event={{ ...event, call_context: context }} />);
+  await userEvent.click(screen.getByRole("button", { name: "Edit call context" }));
+  const dialog = await screen.findByRole("dialog");
+  await userEvent.click(await within(dialog).findByRole("radio", { name: "Interview" }));
+  const select = within(dialog).getByRole("combobox", { name: "Application" });
+  await waitFor(() => expect(select).toBeEnabled());
+  await userEvent.click(select);
+  await userEvent.click(screen.getByRole("option", { name: "Northwind · Engineer" }));
+  await userEvent.click(within(dialog).getByRole("button", { name: "Save context" }));
+  expect(ipc.apiCalls("PUT")[0].body).toMatchObject({ call_context: { mode: "interview", application_id: application.id } });
 });
 
 it("skips a native start when another device removed the saved context", async () => {
