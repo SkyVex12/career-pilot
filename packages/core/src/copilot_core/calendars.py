@@ -8,7 +8,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time
 from html.parser import HTMLParser
-from typing import Any, Literal, cast
+from itertools import groupby
+from typing import Any, Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -423,73 +424,212 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
     )
 
 
+class InvitationRun(TypedDict):
+    text: str
+    href: NotRequired[str]
+
+
+_MAX_INVITATION_INPUT = 65536
+_WEB_LINK = re.compile(r"""(?<![\w@./:+%?#=&-])(?:https?://|www\.)[^\s<>"'`]+""", re.I)
+_LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _invitation_web_url(raw: object) -> str | None:
+    if not isinstance(raw, str) or re.search(r'[\s\\\x00-\x1f\x7f-\x9f<>"]', raw):
+        return None
+    try:
+        if len(raw.encode("utf-8")) > _MAX_INVITATION_INPUT:
+            return None
+        url = urlsplit(raw)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+            return None
+        _ = url.port  # Validate the port without rewriting the provider's URL.
+    except ValueError:
+        return None
+    return raw
+
+
 class _DescriptionText(HTMLParser):
-    """Read visible provider text and preserve paragraph breaks."""
+    """Keep visible text and its source anchor together, including inline formatting."""
 
     _hidden = frozenset({"head", "script", "style", "template"})
     _blocks = frozenset({"br", "div", "li", "p", "tr", "h1", "h2", "h3", "h4", "blockquote"})
 
     def __init__(self) -> None:
         super().__init__()
-        self.parts: list[str] = []
+        self.parts: list[tuple[str, str | None]] = []
         self.links: list[str] = []
         self.hidden_depth = 0
+        self.href: str | None = None
+        self.anchor_label = ""
+        self.anchor_has_text = False
+
+    def _finish_anchor(self) -> None:
+        if self.href and not self.anchor_has_text:
+            self.parts.append((self.anchor_label or self.href, self.href))
+        self.href = None
+        self.anchor_label = ""
+        self.anchor_has_text = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in self._hidden:
             self.hidden_depth += 1
-        elif not self.hidden_depth and tag in self._blocks:
-            self.parts.append("\n")
-        elif not self.hidden_depth and tag == "a":
-            href = dict(attrs).get("href")
-            if href:
-                self.links.append(href)
+        elif not self.hidden_depth:
+            if tag in self._blocks:
+                self.parts.append(("\n", self.href))
+            elif tag == "a":
+                self._finish_anchor()
+                attributes = dict(attrs)
+                if href := attributes.get("href"):
+                    self.links.append(href)
+                    # An empty string keeps an invalid anchor's visible label inert.
+                    self.href = _invitation_web_url(href) or ""
+                    self.anchor_label = (
+                        attributes.get("aria-label") or attributes.get("title") or ""
+                    )
+            elif tag == "img" and self.href and (label := dict(attrs).get("alt")):
+                self.handle_data(label)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._hidden:
             self.hidden_depth = max(0, self.hidden_depth - 1)
-        elif not self.hidden_depth and tag in self._blocks:
-            self.parts.append("\n")
+        elif not self.hidden_depth:
+            if tag in self._blocks:
+                self.parts.append(("\n", self.href))
+            elif tag == "a":
+                self._finish_anchor()
 
     def handle_data(self, data: str) -> None:
         if not self.hidden_depth:
-            self.parts.append(data)
+            self.parts.append((data, self.href))
+            if self.href and data.strip():
+                self.anchor_has_text = True
+
+    def close(self) -> None:
+        super().close()
+        self._finish_anchor()
 
 
-def _text_links(text: str) -> list[str]:
-    links: list[str] = []
-    for match in re.finditer(r"""https://[^\s<>"'`]+""", text, re.IGNORECASE):
-        value = match.group().rstrip(".,;!")
-        # Closing prose punctuation is common; retain balanced delimiters in an actual URL.
-        for opening, closing in (("(", ")"), ("[", "]")):
-            trailing = len(value) - len(value.rstrip(closing))
-            excess = min(trailing, value.count(closing) - value.count(opening))
-            if excess > 0:
-                value = value[:-excess]
-        links.append(value)
-    return links
+def _strip_prose_punctuation(value: str) -> str:
+    value = value.rstrip(".,;!?")
+    for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
+        trailing = len(value) - len(value.rstrip(closing))
+        excess = min(trailing, value.count(closing) - value.count(opening))
+        if excess > 0:
+            value = value[:-excess]
+    return value
 
 
-def _detail_text(
-    raw: object, *, html: bool = False, limit: int = 500, links: list[str] | None = None
-) -> str | None:
+def _prose_href(label: str) -> str | None:
+    if not label.lower().startswith("www."):
+        return _invitation_web_url(label)
+    address = _invitation_web_url("https://" + label)
+    if address:
+        hostname = urlsplit(address).hostname or ""
+        if re.fullmatch(r"www\.(?:[^.\W_](?:[\w-]*[^.\W_])?\.)+[^.\W_]{2,}", hostname, re.I):
+            return address
+    return None
+
+
+def _detail_text(raw: object, *, limit: int = 500) -> str | None:
     if not isinstance(raw, str):
         return None
-    text = raw[:65536]
+    lines = [" ".join(line.split()) for line in raw[:_MAX_INVITATION_INPUT].splitlines()]
+    return "\n".join(line for line in lines if line)[:limit].strip() or None
+
+
+def _normalized_runs(fragments: list[tuple[str, str | None]], limit: int) -> list[InvitationRun]:
+    runs: list[InvitationRun] = []
+    separator = ""
+    for fragment, href in fragments:
+        for word in re.findall(r"\S+|\s+", fragment):
+            if word.isspace():
+                if _LINE_BREAK.search(word):
+                    separator = "\n"
+                elif not separator:
+                    separator = " "
+                continue
+            if runs and separator:
+                if runs[-1].get("href") == (href or None):
+                    runs[-1]["text"] += separator
+                else:
+                    runs.append({"text": separator})
+                limit -= 1
+            separator = ""
+            if not limit:
+                break
+            piece = word[:limit]
+            if runs and runs[-1].get("href") == (href or None):
+                runs[-1]["text"] += piece
+            elif href:
+                runs.append({"text": piece, "href": href})
+            else:
+                runs.append({"text": piece})
+            limit -= len(piece)
+            if not limit:
+                break
+        if not limit:
+            break
+    if runs:
+        runs[-1]["text"] = runs[-1]["text"].rstrip()
+        if not runs[-1]["text"]:
+            runs.pop()
+    return runs
+
+
+def _invitation_prose(
+    raw: object, *, html: bool = False, limit: int = 500, location_uri: object = None
+) -> tuple[str | None, list[InvitationRun], list[str]]:
+    venue = _invitation_web_url(location_uri)
+    source = raw if isinstance(raw, str) and raw.strip() else venue
+    if not source:
+        return None, [], []
+    text = source[:_MAX_INVITATION_INPUT]
+    # A truncated provider input can end mid-URL. Keep its label without inventing a destination.
+    cut_url = (
+        len(source) > len(text)
+        and not re.match(r"""[\s<>"'`]""", source[len(text)])
+        and any(match.end() == len(text) for match in _WEB_LINK.finditer(text))
+    )
+    parts: list[tuple[str, str | None]] = [(text, None)]
+    links: list[str] = []
     if html:
         parser = _DescriptionText()
         try:
             parser.feed(text)
             parser.close()
         except (AssertionError, ValueError):
-            return None
-        if links is not None:
-            links.extend(parser.links)
-        text = "".join(parser.parts)
-    if links is not None:
-        links.extend(_text_links(text))
-    lines = [" ".join(line.split()) for line in text.splitlines()]
-    return "\n".join(line for line in lines if line)[:limit].strip() or None
+            return None, [], []
+        parts, links = parser.parts, parser.links
+    fragments: list[tuple[str, str | None]] = []
+    has_links = bool(links)
+    groups = [
+        (href, "".join(part[0] for part in group))
+        for href, group in groupby(parts, key=lambda p: p[1])
+    ]
+    for index, (href, chunk) in enumerate(groups):
+        if href is not None:
+            fragments.append((chunk, href))
+            continue
+        start = 0
+        for match in _WEB_LINK.finditer(chunk):
+            has_links = True
+            label = _strip_prose_punctuation(match[0])
+            fragments.append((chunk[start : match.start()], None))
+            incomplete = cut_url and index == len(groups) - 1 and match.end() == len(chunk)
+            address = None if incomplete else _prose_href(label)
+            fragments.append((label, address))
+            if address:
+                links.append(address)
+            start = match.start() + len(label)
+        fragments.append((chunk[start:], None))
+    if venue:
+        links.append(venue)
+        if not has_links:
+            fragments = [(text, venue)]
+            has_links = True
+    runs = _normalized_runs(fragments, limit)
+    return "".join(run["text"] for run in runs) or None, runs if has_links else [], links
 
 
 def _detail_url(raw: object, hosts: set[str] | None = None) -> str | None:
@@ -843,7 +983,7 @@ class CalendarClient:
         instance_id: str,
         *,
         event_details_granted: bool | None = None,
-    ) -> dict[str, str | bool | list[str] | None]:
+    ) -> dict[str, str | bool | list[str] | list[InvitationRun] | None]:
         """Read one selected occurrence for display. Sync never fetches this projection."""
         if any(value in ("", ".", "..") for value in (calendar_id, instance_id)):
             raise CalendarError("This event is no longer available in the calendar.", status=404)
@@ -887,13 +1027,11 @@ class CalendarClient:
         if row.get("id") != instance_id or _unavailable_event(self.config.provider, row):
             raise CalendarError("This event is no longer available in the calendar.", status=404)
 
-        location_links: list[str] = []
-        body_links: list[str] = []
         if google:
-            description = _detail_text(
-                row.get("description"), html=True, limit=8000, links=body_links
+            description, description_runs, body_links = _invitation_prose(
+                row.get("description"), html=True, limit=8000
             )
-            location = _detail_text(row.get("location"), links=location_links)
+            location, location_runs, location_links = _invitation_prose(row.get("location"))
             provider_url = _detail_url(
                 row.get("htmlLink"), {"calendar.google.com", "www.google.com"}
             )
@@ -909,16 +1047,13 @@ class CalendarClient:
                         break
         else:
             body = _object(row.get("body")) if include_body else {}
-            description = _detail_text(
-                body.get("content"),
-                html=str(body.get("contentType")).lower() == "html",
-                limit=8000,
-                links=body_links,
+            description, description_runs, body_links = _invitation_prose(
+                body.get("content"), html=str(body.get("contentType")).lower() == "html", limit=8000
             )
             venue = _object(row.get("location"))
-            location = _detail_text(venue.get("displayName"), links=location_links)
-            if isinstance(venue.get("locationUri"), str):
-                location_links.append(venue["locationUri"])
+            location, location_runs, location_links = _invitation_prose(
+                venue.get("displayName"), location_uri=venue.get("locationUri")
+            )
             provider_url = _detail_url(
                 row.get("webLink"),
                 {
@@ -1003,7 +1138,9 @@ class CalendarClient:
             "all_day": all_day,
             "attendees": people,
             "description": description,
+            **({"description_runs": description_runs} if description_runs else {}),
             "location": location,
+            **({"location_runs": location_runs} if location_runs else {}),
             "organizer": _contact_label(row.get("organizer"), google),
             "needs_detail_consent": not google
             and (

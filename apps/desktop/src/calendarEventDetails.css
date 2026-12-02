@@ -25,7 +25,23 @@
 .event-detail-consent, .event-detail-retry { display: flex; align-items: center; gap: 6px; }
 .event-detail-consent p { margin: 0; }
 .event-detail-consent .ui-icon-btn, .event-detail-retry .ui-icon-btn { flex-shrink: 0; }
-.event-detail-url { min-width: 0; overflow-wrap: anywhere; color: var(--accent); text-decoration: underline; }
+.event-detail-url {
+  display: inline-block;
+  vertical-align: bottom;
+  min-width: 0;
+  max-width: min(100%, 40ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--accent);
+  text-decoration: underline;
+}
+.event-detail-location { display: flex; align-items: baseline; gap: 2px; max-width: 100%; overflow-x: auto; scrollbar-width: thin; }
+.event-detail-location > * { flex: 0 0 auto; min-width: 0; max-width: min(44%, 26ch); }
+.event-detail-location > span { overflow: hidden; white-space: pre; text-overflow: ellipsis; }
+.event-detail-location > a[data-address] { flex-shrink: 1; min-width: min(7ch, 100%); max-width: 100%; }
+.event-detail-location > :only-child { max-width: 100%; }
+.event-detail-location > a:focus-visible { outline-offset: -2px; }
 .event-detail-url:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .event-detail-retry { margin-top: 9px; }
 .ui-dialog:has(.calendar-event-detail) .ui-dialog-title { overflow-wrap: anywhere; }

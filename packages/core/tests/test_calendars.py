@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx2
@@ -7,6 +8,7 @@ import pytest
 from copilot_core.calendars import (
     CalendarClient,
     CalendarError,
+    InvitationRun,
     Provider,
     ProviderConfig,
     authorization_url,
@@ -423,6 +425,80 @@ async def test_invitation_prefers_provider_join_then_location_and_ignores_unrela
                 "grant", "cal", "same"
             )
             assert result["meeting_url"] == expected
+
+
+@pytest.mark.parametrize("provider", ["google", "outlook"])
+async def test_event_details_preserve_original_links_behind_invitation_labels(provider: Provider):
+    safe = (
+        "https://nam01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.org%2Fjoin&data="
+        + "a" * 1600
+        + "%2B%3D#room"
+    )
+    body = (
+        '<p>Read <a href="http://docs.example.test/a?one=1&amp;two=2"><b>the brief</b></a>'
+        " then visit www.example.test/a_(b)."
+        '<a href="javascript:ignore"> https://unlinked.example.test/</a>'
+        "<script>https://hidden.example.test/</script></p>"
+    )
+    row = (
+        {"description": body, "location": safe}
+        if provider == "google"
+        else {"body": {"contentType": "html", "content": body}, "location": {"displayName": safe}}
+    )
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json={"id": "event", **row}))
+    ) as http:
+        details = await CalendarClient(config(provider), http).event_details(
+            "grant", "cal", "event"
+        )
+    assert (
+        details["description"]
+        == "Read the brief then visit www.example.test/a_(b). https://unlinked.example.test/"
+    )
+    runs = cast(list[InvitationRun], details["description_runs"])
+    assert "".join(run["text"] for run in runs) == details["description"]
+    assert [(run["text"], run["href"]) for run in runs if "href" in run] == [
+        ("the brief", "http://docs.example.test/a?one=1&two=2"),
+        ("www.example.test/a_(b)", "https://www.example.test/a_(b)"),
+    ]
+    assert details["location"] == safe[:500]
+    assert details["location_runs"] == [{"text": safe[:500], "href": safe}]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["https://links.example.test/" + "a" * 66000, "https://links.example.test/" + "é" * 33000],
+    ids=["incomplete-input", "over-byte-limit"],
+)
+async def test_clipped_or_oversized_location_never_links_a_partial_destination(value):
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda _: httpx2.Response(200, json={"id": "event", "location": value})
+        )
+    ) as http:
+        details = await CalendarClient(config(), http).event_details("grant", "cal", "event")
+    assert details["location"] == value[:500]
+    assert details["location_runs"] == [{"text": value[:500]}]
+
+
+async def test_named_outlook_venue_preserves_the_web_address_and_ignores_embedded_url_substrings():
+    address = "https://maps.example.test/venue?room=A%2FB"
+    content = "Write ops@www.example.test or read http://valid.example.test. Custom protocol x:https://inert.example.test."
+    row = {
+        "id": "event",
+        "location": {"displayName": "Studio A", "locationUri": address},
+        "body": {"contentType": "text", "content": content},
+    }
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=row))
+    ) as http:
+        details = await CalendarClient(config("outlook"), http).event_details(
+            "grant", "cal", "event"
+        )
+    assert details["location_runs"] == [{"text": "Studio A", "href": address}]
+    assert details["description"] == content
+    runs = cast(list[InvitationRun], details["description_runs"])
+    assert [run["href"] for run in runs if "href" in run] == ["http://valid.example.test"]
 
 
 async def test_detail_projection_rejects_unavailable_occurrences_and_unsafe_links() -> None:

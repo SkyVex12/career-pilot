@@ -46,6 +46,7 @@ it("shows the original invitation alongside the exact saved call setup and reval
   for (const value of ["Team · Work account", original.description, "Atlas room", "Jordan", "Ada", "Ali"]) {
     expect(invite.getByText(value)).toBeVisible();
   }
+  expect(invite.getByText("Atlas room").closest("a")).toBeNull();
   const header = invite.getByRole("heading", { name: "Google Calendar" }).closest("header")!;
   const source = within(header).getByRole("link", { name: "Open in Google Calendar" });
   expect(source).toHaveAttribute("title", "Open in Google Calendar");
@@ -94,6 +95,67 @@ it("shows the original invitation alongside the exact saved call setup and reval
   await user.click(start);
   expect(props.onStart).toHaveBeenCalledWith("Quarterly planning", context);
   expect(props.onClose).toHaveBeenCalledTimes(1);
+});
+
+it("opens embedded description and location links and copies the whole meeting URL", async () => {
+  const user = userEvent.setup();
+  const meetingUrl = "https://teams.microsoft.com/l/meetup-join/" + "a".repeat(180) + "?context=%7B%22Tid%22%3A%22test%22%7D#join";
+  const safeLink = "https://nam12.safelinks.protection.outlook.com/?url=" + encodeURIComponent(meetingUrl) + "&data=original%2Fvalue";
+  const notes = "http://docs.example.test/Weekly_(notes)";
+  const directions = "https://office.example.test/map?floor=3&room=Atlas#north";
+  const shortHost = "www.example.test/schedule";
+  const description = `Read (${notes}), then join ${safeLink}.
+Questions? mailto:team@example.test or file:///public/notes.txt
+Schedule: ${shortHost}. Contact user@www.example.test or refer to sub.www.example.test.`;
+  ipc.api("GET", /^\/calendars\/outlook\/event-details$/, () => ({
+    ...original, description, location: "Atlas room · " + directions, provider_url: null, meeting_url: meetingUrl,
+  }));
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => none);
+  render(<CalendarEventDetails event={{ ...event, provider: "outlook" }} {...callbacks()} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  const invite = within(within(dialog).getByRole("region", { name: "Calendar invitation" }));
+  const invitationUrls = [notes, safeLink, "https://" + shortHost, directions];
+  const destinations = [...invitationUrls, meetingUrl];
+  const links = invite.getAllByRole("link");
+  expect(links.map(link => link.getAttribute("href"))).toEqual(destinations);
+  const prose = links[0].closest("p")!;
+  expect(prose).toHaveTextContent("Read (");
+  expect(prose).toHaveTextContent("), then join ");
+  expect(prose).toHaveTextContent(". Questions? mailto:team@example.test or file:///public/notes.txt");
+  expect(prose).toHaveTextContent("Contact user@www.example.test or refer to sub.www.example.test.");
+  expect(links[3].closest("dd")).toHaveTextContent("Atlas room ·");
+  for (const link of links) {
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    await user.click(link);
+  }
+  expect(ipc.calls.filter(call => call.cmd === "open_calendar_invitation_url").map(call => call.args.url))
+    .toEqual(invitationUrls);
+  expect(ipc.calls.filter(call => call.cmd === "open_calendar_meeting_url").map(call => call.args.url)).toEqual([meetingUrl]);
+  const clipboard = vi.spyOn(navigator.clipboard, "writeText");
+  await user.click(invite.getByRole("button", { name: "Copy meeting link" }));
+  expect(clipboard).toHaveBeenCalledWith(meetingUrl);
+});
+
+it("uses the full provider destination behind short description and location labels", async () => {
+  const documentUrl = "https://docs.example.test/report?document=" + "d".repeat(220);
+  const venue = "https://venue.example.test/directions?reservation=" + "r".repeat(510);
+  const plain = "Read the agenda, then call reception. Displayed as text: https://example.test/incomplete";
+  ipc.api("GET", apiEvent, () => ({
+    ...original, provider_url: null, meeting_url: null, description: plain, location: "Atlas boardroom",
+    description_runs: [{ text: "Read " }, { text: "the agenda", href: documentUrl }, { text: ", then " },
+      { text: "call reception", href: "tel:+15555550100" }, { text: ". Displayed as text: https://example.test/incomplete" }],
+    location_runs: [{ text: "Atlas boardroom", href: venue }],
+  }));
+  ipc.api("GET", apiSetup, () => none);
+  render(<CalendarEventDetails event={event} {...callbacks()} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  const invite = within(within(dialog).getByRole("region", { name: "Calendar invitation" }));
+  expect(invite.getAllByRole("link")).toHaveLength(2);
+  const agenda = invite.getByRole("link", { name: "the agenda" });
+  expect(agenda).toHaveAttribute("href", documentUrl);
+  expect(agenda.closest("p")).toHaveTextContent(plain);
+  expect(invite.getByRole("link", { name: "Atlas boardroom" })).toHaveAttribute("href", venue);
 });
 
 it("offers call setup above an unconfigured invitation and opens the editor for that event", async () => {

@@ -2551,6 +2551,7 @@ pub fn run() {
             open_xruby_website,
             open_calendar_authorization,
             calendar_meeting::open_calendar_meeting_url,
+            calendar_meeting::open_calendar_invitation_url,
             tray_menu::tray_menu_ready,
             tray_menu::tray_menu_action,
             background::background_status,

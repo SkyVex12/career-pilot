@@ -3,17 +3,17 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::Res;
 
-/// Conferencing vendors may use a customer's own HTTPS domain. Keep this opener separate from
-/// the fixed calendar sign-in providers and pass a parsed URL directly to the system browser.
-fn meeting_url(raw: &str) -> Option<Url> {
-    if raw.len() > 4096 || raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+/// Parse a web link only after checking its literal authority. Both commands below pass the
+/// resulting URL directly to the system browser from an explicit click in the main window.
+fn web_url(raw: &str, max_bytes: usize) -> Option<Url> {
+    if raw.len() > max_bytes || raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
         return None;
     }
-    let prefix = raw.get(..8)?;
-    if !prefix.eq_ignore_ascii_case("https://") {
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let authority = raw[8..].split(['/', '?', '#']).next()?;
+    let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
@@ -21,22 +21,55 @@ fn meeting_url(raw: &str) -> Option<Url> {
     url.has_host().then_some(url)
 }
 
-#[tauri::command]
-pub(crate) fn open_calendar_meeting_url(window: WebviewWindow, url: String) -> Res<()> {
+fn meeting_url(raw: &str) -> Option<Url> {
+    web_url(raw, 4096).filter(|url| url.scheme() == "https")
+}
+
+fn open_in_browser(window: WebviewWindow, url: Option<Url>, invalid: &str) -> Res<()> {
     if window.label() != "main" {
-        return Err("Open calendar meetings from the main workspace.".into());
+        return Err("Open calendar links from the main workspace.".into());
     }
-    let meeting = meeting_url(&url).ok_or("This meeting link needs a valid HTTPS address.")?;
+    let address = url.ok_or(invalid)?;
     window
         .app_handle()
         .opener()
-        .open_url(meeting.as_str(), None::<&str>)
-        .map_err(|_| "Couldn’t open the meeting link in your browser.".into())
+        .open_url(address.as_str(), None::<&str>)
+        .map_err(|_| "Couldn’t open the calendar link in your browser.".into())
+}
+
+#[tauri::command]
+pub(crate) fn open_calendar_meeting_url(window: WebviewWindow, url: String) -> Res<()> {
+    open_in_browser(window, meeting_url(&url), "This meeting link needs a valid HTTPS address.")
+}
+
+#[tauri::command]
+pub(crate) fn open_calendar_invitation_url(window: WebviewWindow, url: String) -> Res<()> {
+    open_in_browser(window, web_url(&url, 65_536), "This invitation link needs a valid web address.")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::meeting_url;
+    use super::{meeting_url, web_url};
+
+    #[test]
+    fn invitation_links_preserve_full_web_destinations() {
+        let safe_link = format!(
+            "https://nam01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.org%2Fm&data={}#join",
+            "a".repeat(6000)
+        );
+        assert_eq!(web_url(&safe_link, 65_536).unwrap().as_str(), safe_link);
+        let room = "http://calendar.example.test/building?room=4";
+        assert_eq!(web_url(room, 65_536).unwrap().as_str(), room);
+        for invalid in [
+            "file:///calendar",
+            "http:///missing-authority",
+            "http://user@calendar.example.test",
+            "mailto:someone@example.test",
+        ] {
+            assert!(web_url(invalid, 65_536).is_none());
+        }
+        assert!(web_url(&safe_link, 500).is_none());
+    }
 
     #[test]
     fn keeps_join_parameters_for_internet_and_corporate_https_meetings() {

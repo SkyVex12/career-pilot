@@ -9,9 +9,12 @@ import { Dialog, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./calendarEventDetails.css";
 
+type InvitationRun = { text: string; href?: string };
+
 type OriginalEvent = {
   title: string | null; start: string | null; end: string | null; all_day: boolean | null;
   description: string | null; location: string | null; organizer: string | null; attendees: string[];
+  description_runs?: InvitationRun[]; location_runs?: InvitationRun[];
   meeting_url: string | null; provider_url: string | null; needs_detail_consent?: boolean;
 };
 type SavedSetup = { call_context: CalendarCallContext | null; target_label?: string | null; material_labels?: string[] };
@@ -78,6 +81,68 @@ function meetingUrl(raw: string | null) {
   return httpsUrl(raw);
 }
 
+function invitationUrl(raw: string): boolean {
+  if (!/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(raw) || /[\s\\\x00-\x1f\x7f-\x9f]/.test(raw)) return false;
+  if (new TextEncoder().encode(raw).length > 65_536) return false;
+  try {
+    const parsed = new URL(raw);
+    return Boolean(parsed.hostname) && !parsed.username && !parsed.password;
+  } catch { return false; }
+}
+
+// Keep balanced punctuation inside an address, while leaving surrounding prose punctuation in place.
+function plainInvitationRuns(text: string): InvitationRun[] {
+  const runs: InvitationRun[] = [];
+  let end = 0;
+  for (const match of text.matchAll(/(?<![\w@./:+%?#=&-])(?:https?:\/\/|www\.)[^\s<>"'\x60]+/gi)) {
+    let address = match[0].replace(/[.,;!?]+$/, "");
+    for (const [open, close] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
+      let excess = address.split(close).length - address.split(open).length;
+      while (excess > 0 && address.endsWith(close)) {
+        address = address.slice(0, -1);
+        excess--;
+      }
+    }
+    if (match.index > end) runs.push({ text: text.slice(end, match.index) });
+    const bare = /^www\./i.test(address);
+    const href = bare ? "https://" + address : address;
+    // A bare www address needs a full domain; keep email addresses and incomplete hostnames as text.
+    const matchesHost = !bare || /^www\.(?:[\w-]+\.)+[a-z][a-z0-9-]*(?=[:/?#]|$)/i.test(address);
+    runs.push(matchesHost ? { text: address, href } : { text: address });
+    end = match.index + address.length;
+  }
+  if (end < text.length) runs.push({ text: text.slice(end) });
+  return runs;
+}
+
+type OpenLink = (event: MouseEvent<HTMLAnchorElement>, href: string) => void;
+
+function openCalendarLink(event: MouseEvent<HTMLAnchorElement>, url: string, meeting = false) {
+  if (!inTauri) return;
+  event.preventDefault();
+  event.stopPropagation();
+  return invoke<void>(meeting ? "open_calendar_meeting_url" : "open_calendar_invitation_url", { url });
+}
+
+function InvitationLink({ href, text, onOpen }: { href: string; text: string; onOpen: OpenLink }) {
+  return <a className="event-detail-url" data-address={/^(?:https?:\/\/|www\.)/i.test(text) || undefined} href={href} title={href} target="_blank" rel="noopener noreferrer"
+    onClick={event => onOpen(event, href)} onAuxClick={event => { if (event.button === 1) onOpen(event, href); }}>
+    {text}
+  </a>;
+}
+
+function InvitationText({ text, runs, onOpen, singleLine = false }: {
+  text: string; runs?: InvitationRun[]; onOpen: OpenLink; singleLine?: boolean;
+}) {
+  const parts = runs ?? plainInvitationRuns(text);
+  return <>{parts.map((part, index) => {
+    const label = singleLine ? part.text.replace(/\s+/g, " ") : part.text;
+    return part.href && invitationUrl(part.href)
+      ? <InvitationLink key={index} href={part.href} text={label || part.href} onOpen={onOpen} />
+      : <span key={index}>{label}</span>;
+  })}</>;
+}
+
 function DetailField({ label, children }: { label: string; children: ReactNode }) {
   return <div className="event-detail-field"><dt>{label}</dt><dd>{children}</dd></div>;
 }
@@ -90,6 +155,11 @@ function languageName(code: string) {
 function SetupFields({ context, targetLabel, materials }: {
   context: CalendarCallContext; targetLabel?: string | null; materials?: string[];
 }) {
+  const [linkFailed, setLinkFailed] = useState(false);
+  const openLink: OpenLink = (event, href) => {
+    setLinkFailed(false);
+    void openCalendarLink(event, href)?.catch(() => setLinkFailed(true));
+  };
   const interview = context.mode === "interview";
   const selected = interview ? context.application_id : context.employer_id;
   const target = targetLabel || (interview ? (selected ? "Selected application" : "General interview · Base resume")
@@ -97,7 +167,10 @@ function SetupFields({ context, targetLabel, materials }: {
   return <dl className="event-detail-fields">
     <DetailField label="Call type">{interview ? "Interview" : "Work"}</DetailField>
     <DetailField label={interview ? "Application" : "Company"}>{target}</DetailField>
-    {!interview && context.agenda && <DetailField label="Agenda"><span className="event-detail-prose">{context.agenda}</span></DetailField>}
+    {!interview && context.agenda && <DetailField label="Agenda">
+      <span className="event-detail-prose"><InvitationText text={context.agenda} onOpen={openLink} /></span>
+      {linkFailed && <p role="status" className="event-detail-muted">Couldn’t open this link in your browser. Try again.</p>}
+    </DetailField>}
     {!interview && context.material_ids !== undefined && <DetailField label="Focused documents">
       {materials?.length ? <ul>{materials.map((name, index) => <li key={index}>{name}</li>)}</ul>
         : context.material_ids.length ? `${context.material_ids.length} selected` : "None"}
@@ -113,38 +186,39 @@ function SetupFields({ context, targetLabel, materials }: {
 }
 
 function Invitation({ original, hasSource }: { original: OriginalEvent; hasSource: boolean }) {
-  const [feedback, setFeedback] = useState<"idle" | "copied" | "copy-error" | "open-error">("idle");
-  const join = meetingUrl(original.meeting_url);
-  const openMeeting = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (!inTauri || !join) return;
-    event.preventDefault();
-    event.stopPropagation();
+  const [feedback, setFeedback] = useState<"idle" | "copied" | "copy-error" | "open-error" | "link-error">("idle");
+  const join = meetingUrl(original.meeting_url) ? original.meeting_url : null;
+  const openLink = (event: MouseEvent<HTMLAnchorElement>, url: string, meeting = false) => {
     setFeedback("idle");
-    void invoke("open_calendar_meeting_url", { url: join.href }).catch(() => {
-      setFeedback("open-error");
+    void openCalendarLink(event, url, meeting)?.catch(() => {
+      setFeedback(meeting ? "open-error" : "link-error");
     });
   };
   const hasFields = original.location || original.organizer || original.attendees?.length || join;
   return <>
-    {original.description && <p className="event-detail-description event-detail-prose">{original.description}</p>}
+    {original.description && <p className="event-detail-description event-detail-prose">
+      <InvitationText text={original.description} runs={original.description_runs} onOpen={openLink} />
+    </p>}
     {hasFields ? <dl className="event-detail-fields">
-      {original.location && <DetailField label="Location">{original.location}</DetailField>}
-      {original.organizer && <DetailField label="Organizer">{original.organizer}</DetailField>}
+      {original.location && <DetailField label="Location"><span className="event-detail-location" title={original.location}>
+        <InvitationText text={original.location} runs={original.location_runs} onOpen={openLink} singleLine />
+      </span></DetailField>}
+      {original.organizer && <DetailField label="Organizer"><InvitationText text={original.organizer} onOpen={openLink} /></DetailField>}
       {Boolean(original.attendees?.length) && <DetailField label="Attendees">
-        <ul>{original.attendees.map((name, index) => <li key={index}>{name}</li>)}</ul></DetailField>}
+        <ul>{original.attendees.map((name, index) => <li key={index}><InvitationText text={name} onOpen={openLink} /></li>)}</ul></DetailField>}
       {join && <DetailField label="Meeting link"><div className="event-detail-join">
-        <a className="event-detail-url" href={join.href} target="_blank" rel="noopener noreferrer"
-          onClick={openMeeting} onAuxClick={event => { if (event.button === 1) openMeeting(event); }}>{join.href}</a>
+        <InvitationLink href={join} text={join} onOpen={(event, url) => openLink(event, url, true)} />
         <IconButton label="Copy meeting link" size="sm" className={feedback === "copied" ? "event-detail-copied" : undefined}
           icon={<Icon name={feedback === "copied" ? "check" : "copy"} size={16} />}
-          onClick={async () => setFeedback(await copyText(join.href) ? "copied" : "copy-error")} />
-        <span role="status" className={feedback === "idle" || feedback === "copied" ? "ui-visually-hidden" : "event-detail-link-notice"}>
+          onClick={async () => setFeedback(await copyText(join) ? "copied" : "copy-error")} />
+        <span role="status" className={feedback === "idle" || feedback === "copied" || feedback === "link-error" ? "ui-visually-hidden" : "event-detail-link-notice"}>
           {feedback === "copied" && "Meeting link copied."}
           {feedback === "copy-error" && "Select the meeting link and copy it manually."}
           {feedback === "open-error" && "Couldn’t open the meeting. Copy the link and open it in your browser."}
         </span>
       </div></DetailField>}
     </dl> : !original.description && !hasSource ? <p className="event-detail-muted">No additional invitation details.</p> : null}
+    {feedback === "link-error" && <p role="status" className="event-detail-muted">Couldn’t open this link in your browser. Try again.</p>}
   </>;
 }
 
