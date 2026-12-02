@@ -22,12 +22,17 @@
     const recipient = document.getElementById('recipient');
     const status = document.getElementById('status');
     async function requestCode(address) {
-      await call('/v1/auth/email/start', {email: address});
-      recipient.textContent = address;
-      emailForm.hidden = true;
-      codeForm.hidden = false;
-      code.value = '';
-      status.textContent = 'Check your email for the sign-in code.';
+      code.disabled = true;
+      try {
+        await call('/v1/auth/email/start', {email: address});
+        recipient.textContent = address;
+        emailForm.hidden = true;
+        codeForm.hidden = false;
+        code.value = '';
+        status.textContent = 'Check your email for the sign-in code.';
+      } finally {
+        code.disabled = false;
+      }
       code.focus();
     }
     emailForm.onsubmit = event => {
