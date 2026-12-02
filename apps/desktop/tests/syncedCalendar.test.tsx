@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { SyncedCalendar } from "../src/SyncedCalendar";
 import { ipc } from "./ipc";
@@ -66,22 +67,44 @@ it("refreshes the events after sync while retaining the selected month", async (
   expect(within(screen.getByRole("region", { name: "Day agenda" })).getByText("Synced planning day")).toBeVisible();
 });
 
-it("keeps the selected date across views and focuses the exact agenda entry opened from a crowded week", async () => {
+it("opens the exact original event from Month and Week, restoring focus and preserving the day agenda", async () => {
   // Pick a day inside the current month so the month cell always exists, including on month boundaries.
   const day = localDay();
   day.setDate(day.getDate() === 15 ? 16 : 15);
-  const at = (hour: number) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).toISOString();
-  const work = { ...event, instance_id: "overlap", title: "Parallel review", start: at(9), end: at(10), all_day: false };
-  const personal = { ...work, connection_id: "second", account_label: "Personal account" };
-  const third = { ...work, instance_id: "lunch", title: "Lunch", start: at(12), end: at(13) };
-  const fourth = { ...work, instance_id: "wrap", title: "Wrap-up", start: at(16), end: at(17) };
+  const at = (hour: number, minute = 0) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute).toISOString();
+  const work = { ...event, calendar_id: "cal/#", instance_id: "overlap?", title: "Parallel review", start: at(9), end: at(10), all_day: false };
+  const personal = { ...work, provider: "outlook", connection_id: "second", account_label: "Personal account" };
+  const third = { ...work, instance_id: "team", title: "Team planning", start: at(9, 15) };
+  const fourth = { ...work, instance_id: "wrap", title: "Wrap-up", start: at(9, 30) };
   ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [work, personal, third, fourth] }));
+  ipc.api("GET", /^\/calendars\/outlook\/event-details$/, () => ({
+    title: "Updated personal review", description: "Decide on the new schedule.", attendees: [],
+  }));
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: null, target_label: null, material_labels: [] }));
+  const openPersonal = async (button: HTMLElement) => {
+    await userEvent.click(button);
+    const details = await screen.findByRole("dialog", { name: "Updated personal review" });
+    expect(within(details).getByText("Decide on the new schedule.")).toBeVisible();
+    const query = "?connection_id=second&calendar_id=cal%2F%23&instance_id=overlap%3F";
+    const reads = ipc.apiCalls("GET").filter(call => call.path !== "/calendars/events").slice(-2);
+    expect(reads.map(call => call.path).sort()).toEqual([
+      "/calendars/outlook/context" + query, "/calendars/outlook/event-details" + query,
+    ]);
+    await userEvent.click(within(details).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(button).toHaveFocus());
+  };
   render(<SyncedCalendar refreshKey={0} onRefresh={vi.fn()} refreshing={false} />);
   const date = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
   const label = date.format(day);
   const dayCell = await screen.findByRole("button", { name: label + ", 4 events" });
-  expect(dayCell).toHaveTextContent("+2 more");
-  fireEvent.click(within(dayCell).getByText(/\+2/));
+  const monthCell = within(dayCell.parentElement!);
+  const personalChip = monthCell.getByRole("button", { name: /Parallel review.*Personal account/ });
+  expect(personalChip).toHaveAttribute("aria-haspopup", "dialog");
+  expect(dayCell).not.toContainElement(personalChip);
+  expect(ipc.apiCalls("GET").map(c => c.path)).toEqual(["/calendars/events"]);
+  await openPersonal(personalChip);
+  expect(personalChip).toHaveAttribute("tabindex", "0");
+  await userEvent.click(monthCell.getByRole("button", { name: `Show 2 more events for ${label}` }));
   const agenda = within(screen.getByRole("region", { name: "Day agenda" }));
   expect(agenda.getByRole("heading", { name: label })).toHaveFocus();
   expect(agenda.getAllByRole("listitem")).toHaveLength(4);
@@ -96,10 +119,14 @@ it("keeps the selected date across views and focuses the exact agenda entry open
   fireEvent.click(screen.getByRole("button", { name: "Previous week" }));
   expect(agenda.getByRole("heading", { name: label })).toBeVisible();
 
-  fireEvent.click(week.getByRole("button", { name: /Parallel review.*Personal account/ }));
-  const personalRow = agenda.getByText("Work · Personal account").closest("li");
-  expect(personalRow).toHaveFocus();
-  expect(personalRow).toHaveTextContent("Parallel review");
+  const selectedColumn = within(week.getByRole("group", { name: label }));
+  expect(selectedColumn.getAllByRole("button", { name: /Parallel review/ })).toHaveLength(2);
+  expect(selectedColumn.queryByRole("button", { name: /Wrap-up/ })).toBeNull();
+  fireEvent.click(week.getByRole("button", { name: `Show 2 more events for ${label}` }));
+  expect(agenda.getByRole("heading", { name: label })).toHaveFocus();
+  expect(agenda.getAllByRole("listitem")).toHaveLength(4);
+  expect(agenda.getByText("Wrap-up")).toBeVisible();
+  await openPersonal(selectedColumn.getByRole("button", { name: /Parallel review.*Personal account/ }));
   fireEvent.click(screen.getByRole("button", { name: "Month" }));
   expect(screen.getByRole("button", { name: label + ", 4 events" })).toHaveAttribute("aria-pressed", "true");
 });

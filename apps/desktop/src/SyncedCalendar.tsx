@@ -4,7 +4,8 @@ import { request as api } from "./api";
 import { useDataActivity } from "./usePolling";
 import "./syncedCalendar.css";
 
-import { CalendarEventActions, type CalendarCallContext } from "./CalendarEventActions";
+import { CalendarEventDetails, type InvitationAccess } from "./CalendarEventDetails";
+import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarWeek } from "./CalendarWeek";
 import { Icon } from "./ui/Icon";
 import {
@@ -15,7 +16,9 @@ import {
 const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 const weekFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
 
-export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onContextSaved }: {
+export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onEdit, onContextSaved, invitationAccess, onAllowDetails }: {
+  invitationAccess?: Record<string, InvitationAccess>; onAllowDetails?: (connectionId: string) => void;
+  onEdit?: (event: CalendarEditTarget) => void;
   refreshKey: number; onRefresh: () => void; refreshing: boolean;
   onStart?: (title: string, context: CalendarCallContext) => void; onContextSaved?: () => void;
 }) {
@@ -24,8 +27,8 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onC
   const [selected, setSelected] = useState(() => offsetDay(new Date(), 0));
   const [view, setView] = useState<"month" | "week">("month");
   const agendaTitle = useRef<HTMLHeadingElement>(null);
-  const agendaRows = useRef(new Map<string, HTMLLIElement>());
-  const [agendaFocus, setAgendaFocus] = useState<{ event?: string } | null>(null);
+  const [agendaFocus, setAgendaFocus] = useState(false);
+  const [detailKey, setDetailKey] = useState<string | null>(null);
   const selectedButton = useRef<HTMLButtonElement>(null);
   const followFocus = useRef(false);
   const [events, setEvents] = useState<CalendarEvent[]>([]);
@@ -69,14 +72,16 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onC
     : firstDate.format(days[0]) + " – " + weekFormat.format(days[6]);
   useEffect(() => {
     if (!agendaFocus) return;
-    const row = agendaFocus.event ? agendaRows.current.get(agendaFocus.event) : undefined;
-    (row ?? agendaTitle.current)?.focus();
-    setAgendaFocus(null);
+    agendaTitle.current?.focus();
+    setAgendaFocus(false);
   }, [agendaFocus]);
   function openAgenda(day: Date, event?: CalendarEvent) {
     setSelected(day);
-    setAgendaFocus({ event: event && eventKey(event) });
+    if (event) setDetailKey(eventKey(event));
+    else setAgendaFocus(true);
   }
+  const detailEvent = detailKey ? events.find(event => eventKey(event) === detailKey) : undefined;
+  const refreshContext = () => { setRetry(n => n + 1); onContextSaved?.(); };
   function changePeriod(delta: number) {
     if (view === "week") { setSelected(offsetDay(selected, delta * 7)); return; }
     const limit = new Date(year, month + delta + 1, 0).getDate();
@@ -110,25 +115,36 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onC
       </div>
     </div>
     <div className={"synced-content synced-content-" + view}>
-      {view === "week" ? <CalendarWeek days={days} byDay={byDay} selectedKey={selectedKey} onSelectDay={openAgenda} /> :
+      {view === "week" ? <CalendarWeek days={days} byDay={byDay} colors={colors} selectedKey={selectedKey} onSelectDay={openAgenda} /> :
       <div className="synced-grid" role="group" aria-label={period}>
         {days.slice(0, 7).map(day => <div className="synced-weekday" key={day.getDay()}>{weekdayFormat.format(day)}</div>)}
         {days.map(day => {
           const key = dateKey(day), items = byDay.get(key) ?? [];
           const count = items.length;
-          return <button type="button" className="synced-cell" key={key}
-            aria-label={`${dayFormat.format(day)}, ${count} ${count === 1 ? "event" : "events"}`}
-            aria-current={key === today ? "date" : undefined} aria-pressed={key === selectedKey}
-            ref={key === selectedKey ? selectedButton : undefined} tabIndex={key === selectedKey ? 0 : -1}
-            aria-controls={titleId + "-agenda"} data-outside={day.getMonth() !== month || undefined}
-            onClick={() => count > 2 ? openAgenda(day) : setSelected(day)}
-            onKeyDown={event => navigateDay(event, day)}>
-            <span className="synced-date">{day.getDate()}</span>
-            <span className="synced-chips" aria-hidden="true">
-              {items.slice(0, 2).map(event => <span key={eventKey(event)} className="synced-chip" data-color={colors.get(sourceKey(event))}>{event.title || "Untitled event"}</span>)}
-              {count > 2 && <span className="synced-more">+{count - 2}<span> more</span></span>}
-            </span>
-          </button>;
+          const selectedDay = key === selectedKey;
+          const label = dayFormat.format(day);
+          return <div className="synced-cell" key={key} data-selected={selectedDay || undefined}
+            data-outside={day.getMonth() !== month || undefined}>
+            <button className="synced-day" type="button" aria-label={`${label}, ${count} ${count === 1 ? "event" : "events"}`}
+              aria-current={key === today ? "date" : undefined} aria-pressed={selectedDay}
+              ref={selectedDay ? selectedButton : undefined} tabIndex={selectedDay ? 0 : -1}
+              aria-controls={titleId + "-agenda"} onClick={() => count > 2 ? openAgenda(day) : setSelected(day)}
+              onKeyDown={event => navigateDay(event, day)}>
+              <span className="synced-date">{day.getDate()}</span>
+            </button>
+            <div className="synced-chips">
+              {items.slice(0, 2).map(event => {
+                const title = event.title || "Untitled event";
+                const name = [title, eventTime(event, day), label, event.calendar_name, event.account_label].filter(Boolean).join(" · ");
+                return <button type="button" key={eventKey(event)} className="synced-chip"
+                  data-color={colors.get(sourceKey(event))} title={name} aria-label={name} aria-haspopup="dialog"
+                  tabIndex={selectedDay ? 0 : -1} onClick={() => openAgenda(day, event)}>{title}</button>;
+              })}
+              {count > 2 && <button className="synced-more" type="button" tabIndex={selectedDay ? 0 : -1}
+                aria-label={`Show ${count - 2} more ${count === 3 ? "event" : "events"} for ${label}`}
+                aria-controls={titleId + "-agenda"} onClick={() => openAgenda(day)}>+{count - 2}<span> more</span></button>}
+            </div>
+          </div>;
         })}
       </div>}
       <section id={titleId + "-agenda"} className="synced-agenda" aria-label="Day agenda">
@@ -136,15 +152,17 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onC
         {failed && <p role="status">Couldn’t refresh synced events. <button className="synced-retry" type="button" onClick={() => setRetry(v => v + 1)}>Try again</button></p>}
         {!failed && !loaded && <p role="status">Loading calendar…</p>}
         {loaded && !agenda.length && <p>No synced events for this day.</p>}
-        {agenda.length > 0 && <ul>{agenda.map(event => <li key={eventKey(event)} data-color={colors.get(sourceKey(event))} tabIndex={-1}
-          ref={row => { const key = eventKey(event); if (row) agendaRows.current.set(key, row); else agendaRows.current.delete(key); }}>
+        {agenda.length > 0 && <ul>{agenda.map(event => <li key={eventKey(event)} data-color={colors.get(sourceKey(event))}>
           <time dateTime={event.start}>{eventTime(event, selected)}</time>
-          <div className="synced-event-copy"><strong>{event.title || "Untitled event"}</strong>
+          <div className="synced-event-copy"><button type="button" className="synced-event-title" aria-haspopup="dialog" onClick={() => setDetailKey(eventKey(event))}><strong>{event.title || "Untitled event"}</strong></button>
             <span className="synced-source">{event.calendar_name} · {event.account_label || (event.provider === "google" ? "Google" : "Outlook")}</span>
           </div>
-          <CalendarEventActions event={event} onStart={onStart} onSaved={() => { setRetry(n => n + 1); onContextSaved?.(); }} />
+          <CalendarEventActions event={event} onStart={onStart} onEdit={onEdit} onSaved={refreshContext} />
         </li>)}</ul>}
       </section>
     </div>
+    {active && detailEvent && <CalendarEventDetails key={detailKey} event={detailEvent}
+      invitationAccess={invitationAccess?.[detailEvent.connection_id]} onAllowDetails={onAllowDetails} authorizingDisabled={refreshing}
+      onClose={() => setDetailKey(null)} onEdit={onEdit} onStart={onStart} onSaved={refreshContext} />}
   </section>;
 }

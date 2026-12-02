@@ -1,0 +1,184 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+import { CalendarEventDetails } from "../src/CalendarEventDetails";
+import { MeetingPreparation } from "../src/MeetingPreparation";
+import type { CalendarCallContext } from "../src/CalendarEventActions";
+import type { CalendarEvent } from "../src/calendarEvents";
+import { ipc } from "./ipc";
+
+const event: CalendarEvent = {
+  provider: "google", connection_id: "account/a", calendar_id: "team#calendar", instance_id: "meeting?one",
+  calendar_name: "Team", account_label: "Work account", title: "Synced event",
+  start: "2026-06-01T14:00:00Z", end: "2026-06-01T15:00:00Z", all_day: false,
+};
+const apiEvent = /^\/calendars\/google\/event-details$/;
+const apiSetup = /^\/calendars\/google\/context$/;
+const query = "?connection_id=account%2Fa&calendar_id=team%23calendar&instance_id=meeting%3Fone";
+const original = {
+  title: "Quarterly planning", start: "2026-06-01", end: "2026-06-03", all_day: true,
+  description: "Bring <strong>this</strong> plan.", location: "Atlas room", organizer: "Jordan", attendees: ["Ada", "Ali"],
+  provider_url: "https://calendar.google.com/calendar/event?eid=abc", meeting_url: "https://meet.example.test/room",
+};
+const context: CalendarCallContext = {
+  mode: "meeting", employer_id: "company-1", agenda: "Budget sign-off", material_ids: ["doc-1"],
+  spoken_language: "es", answer_style: "paragraph", response_length: "concise", store_transcript: false,
+  guests: [{ email: "assistant@example.test", name: "Riley", screen: true, control: false }],
+};
+const none = { call_context: null, target_label: null, material_labels: [] };
+const saved = { call_context: context, target_label: "Acme Studio", material_labels: ["Budget brief"] };
+const callbacks = () => ({ onClose: vi.fn(), onEdit: vi.fn(), onStart: vi.fn(), onSaved: vi.fn() });
+
+it("shows the original invitation alongside the exact saved call setup and revalidates before Start", async () => {
+  const user = userEvent.setup();
+  const props = callbacks();
+  ipc.api("GET", apiEvent, () => original);
+  ipc.api("GET", apiSetup, () => saved);
+  render(<CalendarEventDetails event={event} {...props} />);
+  const dialog = await screen.findByRole("dialog", { name: "Quarterly planning" });
+  const date = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+  expect(dialog).toHaveAccessibleDescription(`${date.format(new Date(2026, 5, 1))} – ${date.format(new Date(2026, 5, 2))} · All day`);
+  expect(ipc.apiCalls().map(call => call.path).sort()).toEqual([
+    "/calendars/google/context" + query, "/calendars/google/event-details" + query,
+  ]);
+  const invite = within(within(dialog).getByRole("region", { name: "Calendar invitation" }));
+  for (const value of ["Team · Work account", original.description, "Atlas room", "Jordan", "Ada", "Ali"]) {
+    expect(invite.getByText(value)).toBeVisible();
+  }
+  expect(invite.getByRole("link", { name: "Open in Google Calendar" })).toHaveAttribute("href", original.provider_url);
+  const clipboard = vi.spyOn(navigator.clipboard, "writeText");
+  await user.click(invite.getByRole("button", { name: "Copy meeting link" }));
+  expect(clipboard).toHaveBeenCalledWith(original.meeting_url);
+  expect(invite.getByText("Copied")).toBeVisible();
+  expect(invite.queryByRole("link", { name: original.meeting_url })).toBeNull();
+  const setup = within(within(dialog).getByRole("region", { name: "CoRuby call setup" }));
+  for (const value of ["Work", "Acme Studio", "Budget sign-off", "Budget brief", "Paragraphs", "Concise", "Off"]) {
+    expect(setup.getByText(value)).toBeVisible();
+  }
+  expect(setup.getByText(/Riley.*Screen view/)).toBeVisible();
+  expect(setup.getByText(new Intl.DisplayNames(undefined, { type: "language" }).of("es")!)).toBeVisible();
+  await user.click(within(dialog).getByRole("button", { name: "Start call" }));
+  expect(props.onStart).toHaveBeenCalledWith("Quarterly planning", context);
+  expect(props.onClose).toHaveBeenCalledTimes(1);
+});
+
+it("retries the two sources independently, keeping the synced title and cached setup available offline", async () => {
+  const user = userEvent.setup();
+  let eventReads = 0, setupReads = 0;
+  ipc.api("GET", apiEvent, () => { if (++eventReads === 1) throw Error("offline"); return original; });
+  ipc.api("GET", apiSetup, () => { if (++setupReads === 1) throw Error("offline"); return none; });
+  render(<CalendarEventDetails event={{ ...event, call_context: context }} {...callbacks()} />);
+  const dialog = screen.getByRole("dialog", { name: "Synced event" });
+  expect(await within(dialog).findByText("Showing the last synced setup.")).toBeVisible();
+  expect(within(dialog).getByText("Budget sign-off")).toBeVisible();
+  await user.click(within(dialog).getByRole("button", { name: "Retry saved setup" }));
+  expect(await within(dialog).findByText("No call context saved for this event.")).toBeVisible();
+  expect(eventReads).toBe(1);
+  expect(within(dialog).queryByRole("button", { name: "Start call" })).toBeNull();
+  await user.click(within(dialog).getByRole("button", { name: "Retry invitation" }));
+  expect(await screen.findByRole("dialog", { name: original.title })).toBeVisible();
+  expect(setupReads).toBe(2);
+});
+
+it("ignores older responses after switching accounts and closes without starting or saving", async () => {
+  const user = userEvent.setup();
+  let previousInvitation!: (value: typeof original) => void, previousSetup!: (value: typeof saved) => void;
+  ipc.api("GET", apiEvent, path => path.includes("account%2Fa")
+    ? new Promise(resolve => { previousInvitation = resolve; }) : { ...original, title: "Current event" });
+  ipc.api("GET", apiSetup, path => path.includes("account%2Fa")
+    ? new Promise(resolve => { previousSetup = resolve; }) : none);
+  const props = callbacks();
+  const { rerender, unmount } = render(<CalendarEventDetails event={event} {...props} />);
+  await waitFor(() => expect(ipc.apiCalls("GET")).toHaveLength(2));
+  rerender(<CalendarEventDetails event={{ ...event, connection_id: "second" }} {...props} />);
+  expect(await screen.findByRole("dialog", { name: "Current event" })).toBeVisible();
+  await act(async () => { previousSetup(saved); previousInvitation(original); });
+  expect(screen.getByRole("dialog", { name: "Current event" })).toBeVisible();
+  expect(screen.queryByText("Budget sign-off")).toBeNull();
+  await user.keyboard("{Escape}");
+  expect(props.onClose).toHaveBeenCalledTimes(1);
+  unmount();
+  expect(props.onStart).not.toHaveBeenCalled();
+  expect(props.onSaved).not.toHaveBeenCalled();
+});
+
+it.each(["google", "outlook"] as const)("keeps %s invitations compatible with responses without a detail-consent request", async provider => {
+  ipc.api("GET", /^\/calendars\/(google|outlook)\/event-details$/, () => original);
+  ipc.api("GET", /^\/calendars\/(google|outlook)\/context$/, () => none);
+  render(<CalendarEventDetails event={{ ...event, provider }} {...callbacks()} onAllowDetails={vi.fn()} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  expect(within(dialog).getByText(original.description)).toBeVisible();
+  expect(within(dialog).queryByRole("button", { name: "Allow invitation details" })).toBeNull();
+  expect(ipc.apiCalls("POST")).toHaveLength(0);
+});
+
+it("rechecks the original Outlook invitation only after that account grants access, preserving its saved setup", async () => {
+  const user = userEvent.setup();
+  const now = new Date();
+  const meeting = { ...event, provider: "outlook", start: now.toISOString(), end: new Date(+now + 3600000).toISOString(),
+    account_label: "Northwind", calendar_name: "Invitations", call_context: context };
+  let pending = false, granted = false;
+  const account = { provider: "outlook", account_label: "Northwind", available: true, connected: true,
+    status: "active", calendars: [{ id: meeting.calendar_id, name: "Invitations" }], selected_calendars: [meeting.calendar_id],
+    last_sync_at: now.toISOString(), next_sync_at: new Date(+now + 300000).toISOString() };
+  ipc.api("GET", /^\/calendars$/, () => ({ items: [
+    { ...account, connection_id: "another", event_details_granted: true, authorization_pending: false },
+    { ...account, connection_id: meeting.connection_id, event_details_granted: granted || null, authorization_pending: pending },
+  ] }));
+  ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
+  ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [meeting] }));
+  ipc.api("GET", /^\/calendars\/outlook\/event-details$/, () => ({
+    ...original, title: meeting.title, description: granted ? "Newly available agenda" : null,
+    needs_detail_consent: !granted, provider_url: null, meeting_url: null,
+  }));
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => saved);
+  ipc.api("POST", /^\/calendars\/outlook\/connect$/, () => {
+    pending = true;
+    return { connection_id: meeting.connection_id, authorization_url: "https://login.microsoftonline.com/authorize" };
+  });
+  render(<MeetingPreparation standalone />);
+  await user.click(await within(screen.getByRole("region", { name: "Day agenda" })).findByRole("button", { name: meeting.title }));
+  const dialog = await screen.findByRole("dialog", { name: meeting.title });
+  const allow = await within(dialog).findByRole("button", { name: "Allow invitation details" });
+  const invitationReads = () => ipc.apiCalls("GET").filter(c => c.path.includes("/event-details"));
+  const setupReads = () => ipc.apiCalls("GET").filter(c => c.path.includes("/outlook/context"));
+  expect(ipc.apiCalls("POST")).toHaveLength(0);
+  await user.click(allow);
+  expect(await within(dialog).findByText(/Waiting for Microsoft/)).toBeVisible();
+  await waitFor(() => expect(ipc.calls.filter(c => c.cmd === "open_calendar_authorization")).toHaveLength(1));
+  expect(ipc.apiCalls("POST").map(c => c.path)).toEqual(["/calendars/outlook/connect?connection_id=account%2Fa&event_details=true"]);
+  expect(allow).toBeDisabled();
+  expect(invitationReads()).toHaveLength(1);
+
+  pending = false;
+  await act(async () => { fireEvent.focus(window); });
+  expect(await within(dialog).findByText(/Microsoft didn’t grant invitation details/)).toBeVisible();
+  expect(invitationReads()).toHaveLength(1);
+  expect(allow).toBeEnabled();
+  expect(within(dialog).getByText("Budget sign-off")).toBeVisible();
+
+  await user.click(allow);
+  await waitFor(() => expect(ipc.calls.filter(c => c.cmd === "open_calendar_authorization")).toHaveLength(2));
+  pending = false; granted = true;
+  await act(async () => { fireEvent.focus(window); });
+  expect(await within(dialog).findByText("Newly available agenda")).toBeVisible();
+  expect(within(dialog).queryByRole("button", { name: "Allow invitation details" })).toBeNull();
+  expect(screen.getByRole("dialog", { name: meeting.title })).toBe(dialog);
+  expect(within(dialog).getByText("Budget sign-off")).toBeVisible();
+  expect(invitationReads().map(c => c.path)).toEqual(Array(2).fill("/calendars/outlook/event-details" + query));
+  expect(setupReads()).toHaveLength(1);
+  expect(ipc.apiCalls("PATCH")).toHaveLength(0);
+  expect(ipc.apiCalls("PUT")).toHaveLength(0);
+});
+
+it.each([
+  ["https://www.google.com/url?continue=elsewhere", "http://meeting.example.test/room"],
+  ["https://calendar.google.com.elsewhere.test/calendar/event", "https://name:pass@example.test/room"],
+])("restricts provider navigation and meeting clipboard URLs", async (provider_url, meeting_url) => {
+  ipc.api("GET", apiEvent, () => ({ ...original, provider_url, meeting_url }));
+  ipc.api("GET", apiSetup, () => none);
+  render(<CalendarEventDetails event={event} {...callbacks()} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  expect(within(dialog).queryByRole("link")).toBeNull();
+  expect(within(dialog).queryByRole("button", { name: "Copy meeting link" })).toBeNull();
+});

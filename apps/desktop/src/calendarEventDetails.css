@@ -1,0 +1,28 @@
+.calendar-event-detail { display: grid; gap: 16px; min-width: 0; color: var(--text); }
+.calendar-event-detail h3 { margin: 0; font: inherit; font-weight: 650; font-size: var(--text-md); }
+.event-detail-original { min-width: 0; }
+.event-detail-heading { display: flex; align-items: center; gap: 8px; }
+.event-detail-source, .event-detail-muted, .event-detail-retry { color: var(--text-2); font-size: var(--text-sm); line-height: 1.5; }
+.event-detail-source { margin: 4px 0 0 26px; overflow-wrap: anywhere; }
+.event-detail-muted { margin: 8px 0 0; }
+.event-detail-description { margin: 14px 0 0; }
+.event-detail-prose { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; user-select: text; }
+.event-detail-fields { display: grid; gap: 8px; margin: 12px 0 0; min-width: 0; font-size: var(--text-sm); }
+.event-detail-field { display: grid; grid-template-columns: minmax(6.7rem, 28%) minmax(0, 1fr); align-items: baseline; gap: 8px; }
+.event-detail-field dt { color: var(--text-2); }
+.event-detail-field dd, .event-detail-field ul { margin: 0; padding: 0; min-width: 0; overflow-wrap: anywhere; }
+.event-detail-field dd { color: var(--text); user-select: text; }
+.event-detail-field ul { list-style: none; }
+.event-detail-field li + li { margin-top: 3px; }
+.event-detail-source-link { display: inline-flex; align-items: center; gap: 5px; margin-top: 12px; color: var(--accent); font-weight: 600; font-size: var(--text-sm); }
+.event-detail-setup { min-width: 0; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); padding: 13px 15px; }
+.event-detail-join, .event-detail-retry { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.event-detail-url { min-width: 0; overflow-wrap: anywhere; user-select: all; }
+.event-detail-retry { margin-top: 9px; }
+.ui-dialog:has(.calendar-event-detail) .ui-dialog-title { overflow-wrap: anywhere; }
+.ui-dialog:has(.calendar-event-detail) .calendar-event-actions { margin: 0; }
+@media (max-width: 400px) {
+  .event-detail-field { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .event-detail-fields { gap: 8px; }
+  .event-detail-setup { padding: 11px; }
+}

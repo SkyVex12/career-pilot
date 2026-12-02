@@ -115,6 +115,30 @@ it("loads calendar context only when opened and applies a confirmed match withou
   expect(onChoose).toHaveBeenCalledWith("Acme interview","app");
   expect(ipc.calls.some(c => ["start_session","open_session"].includes(c.cmd))).toBe(false);
 });
+it.each([[false, false], [true, true]])("requests invitation access when connecting a new Outlook account (standalone=%s, additional=%s)", async (standalone, additional) => {
+  const first = {
+    provider: "outlook", available: true, connected: additional, status: additional ? "active" : "disconnected",
+    connection_id: additional ? "old" : null, account_label: additional ? "First Outlook" : null,
+    calendars: [], selected_calendars: [],
+  };
+  ipc.api("GET", /^\/calendars$/, () => ({ items: [first] }));
+  ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
+  ipc.api("POST", /^\/calendars\/outlook\/connect$/, () => ({
+    connection_id: "new", authorization_url: "https://login.microsoftonline.com/authorize",
+  }));
+  render(<MeetingPreparation standalone={standalone} />);
+  if (standalone) {
+    fireEvent.click(await screen.findByRole("button", { name: "Add calendar account" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Outlook Calendar" }));
+  } else {
+    openPreparation();
+    fireEvent.click(await screen.findByRole("button", { name: "Connect read-only calendar" }));
+  }
+  const path = "/calendars/outlook/connect?" + (additional ? "add_account=true&" : "") + "event_details=true";
+  await waitFor(() => expect(ipc.apiCalls("POST").map(c => c.path)).toEqual([path]));
+  expect(ipc.calls.filter(c => c.cmd === "open_calendar_authorization")).toHaveLength(1);
+});
+
 it("opens provider consent only on explicit connect", async () => {
   ipc.api("GET", /^\/calendars$/, () => ({items:[{provider:"google",available:true,connected:false,status:"disconnected",calendars:[],selected_calendars:[]}]}));
   ipc.api("GET", /^\/meeting-preparation$/, () => ({connections:[],items:[]}));
@@ -467,7 +491,7 @@ it("refreshes status with no connected accounts and starts the chosen provider o
   const google = screen.getByRole("menuitem", { name: /Google Calendar/ });
   expect(google.matches(":disabled, [aria-disabled='true']")).toBe(true);
   fireEvent.click(screen.getByRole("menuitem", { name: /Outlook Calendar/ }));
-  await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/outlook/connect"]));
+  await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/outlook/connect?event_details=true"]));
 });
 
 it("fits the account menu on either side of the trigger within the scroller", async () => {
