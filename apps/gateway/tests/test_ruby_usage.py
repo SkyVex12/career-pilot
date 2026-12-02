@@ -10,6 +10,7 @@ import asyncpg
 import httpx2
 import pytest
 
+from copilot_core.db import user_tx
 from copilot_core.teststack import as_role, temp_database
 from copilot_gateway import ruby_usage
 from copilot_gateway.ruby_usage import Billing, UsageDenied, UsageUnavailable
@@ -95,6 +96,91 @@ async def account(env):
             await db.close()
 
 
+async def test_payer_isolation_and_bounded_restart_claim(env, account):
+    db, billing, _ = account
+    payer, other = env.user_a, env.user_b
+    await db.execute(
+        "insert into app.accounts(id,email,display_name) "
+        "values($1,'other@fixture.invalid','Other')",
+        other,
+    )
+    window = await billing.open(payer, uuid4(), None)
+    second = await billing.open(payer, uuid4(), None)
+
+    flags = await db.fetch(
+        "select relrowsecurity,relforcerowsecurity from pg_class where oid in "
+        "('app.coruby_ruby_payers'::regclass,'app.coruby_ruby_windows'::regclass)"
+    )
+    assert [tuple(row) for row in flags] == [(True, True)] * 2
+    for role in ("app_api", "app_worker", "app_gateway"):
+        permitted = await db.fetchrow(
+            "select has_function_privilege($1,'app.coruby_claim_window(uuid)','execute'),"
+            "has_function_privilege($1,'app.coruby_remove_window(uuid,integer)','execute')",
+            role,
+        )
+        assert permitted is not None
+        assert tuple(permitted) == (role == "app_gateway",) * 2
+
+    select = "select operation from app.coruby_ruby_windows"
+    assert not await billing.pool.fetch(select)
+    assert not await billing.pool.fetch("select payer from app.coruby_ruby_payers")
+    assert not await billing.pool.fetch("select * from app.coruby_claim_window(null)")
+    await db.execute("update app.coruby_ruby_windows set retry_at=now()")
+    async with user_tx(billing.pool, other, actor_account_id=other) as scoped:
+        assert not await scoped.fetch(select)
+        assert not await scoped.fetch("select * from app.coruby_claim_window(null)")
+        assert not await scoped.fetch("select payer from app.coruby_ruby_payers")
+        assert await scoped.execute("update app.coruby_ruby_windows set observed=1") == "UPDATE 0"
+        assert not await scoped.fetch("select * from app.coruby_claim_window($1)", window.operation)
+        assert (
+            await scoped.fetchval("select app.coruby_remove_window($1,0)", window.operation) is None
+        )
+    insert = (
+        "insert into app.coruby_ruby_windows(operation,payer,session_id,seconds) values($1,$2,$3,1)"
+    )
+    with pytest.raises(asyncpg.InsufficientPrivilegeError):
+        async with user_tx(billing.pool, other, actor_account_id=other) as scoped:
+            await scoped.execute(insert, uuid4(), payer, uuid4())
+    with pytest.raises(asyncpg.InsufficientPrivilegeError):
+        await billing.pool.execute(insert, uuid4(), payer, uuid4())
+    with pytest.raises(asyncpg.InsufficientPrivilegeError):
+        async with user_tx(billing.pool, payer, actor_account_id=payer) as scoped:
+            await scoped.execute("update app.coruby_ruby_windows set sealed=true")
+    with pytest.raises(asyncpg.InsufficientPrivilegeError):
+        async with user_tx(billing.pool, payer, actor_account_id=payer) as scoped:
+            await scoped.execute(
+                "insert into app.coruby_ruby_windows"
+                "(operation,payer,session_id,seconds,observed)"
+                " values($1,$2,$3,2,2)",
+                uuid4(),
+                payer,
+                uuid4(),
+            )
+    with pytest.raises(asyncpg.InsufficientPrivilegeError):
+        await billing.pool.execute("delete from app.coruby_ruby_windows")
+
+    receipt = await billing.pool.fetch("select * from app.coruby_claim_window(null)")
+    assert len(receipt) == 1
+    assert set(receipt[0].keys()) == {"operation", "payer", "member", "observed"}
+    assert receipt[0]["operation"] in {window.operation, second.operation}
+    assert receipt[0]["payer"] == payer
+    assert (
+        await billing.pool.fetchval(
+            "select app.coruby_remove_window($1,0)", receipt[0]["operation"]
+        )
+        is None
+    )
+    async with user_tx(billing.pool, payer, actor_account_id=payer) as scoped:
+        assert (
+            await scoped.fetchval("select app.coruby_remove_window($1,1)", receipt[0]["operation"])
+            is None
+        )
+        assert (
+            await scoped.fetchval("select app.coruby_remove_window($1,0)", receipt[0]["operation"])
+            == 0
+        )
+
+
 async def test_paid_member_never_falls_back_to_native_minutes(env, account):
     db, billing, hub = account
     await db.execute("update app.account_minute_allocations set assigned_minutes=40")
@@ -123,20 +209,20 @@ async def test_explicit_native_minutes_cannot_be_spent_twice(env, account):
     assert first.seconds == 60
     with pytest.raises(UsageDenied, match="No interview time"):
         await billing.open(env.user_a, uuid4(), None)
-    await billing.finish(first.operation, 11)
+    await billing.finish(env.user_a, first.operation, 11)
     second = await billing.open(env.user_a, uuid4(), None)
     assert second.seconds == 49
-    await billing.finish(second.operation, 0)
+    await billing.finish(env.user_a, second.operation, 0)
     assert hub.calls == []
 
 
 async def test_lost_commit_response_and_restart_charge_same_operation_once(env, account):
     db, billing, hub = account
     win = await billing.open(env.user_a, uuid4(), None)
-    await billing.observed(win.operation, 7)
+    await billing.observed(env.user_a, win.operation, 7)
     hub.lose_commit_ack = True
     with pytest.raises(UsageUnavailable):
-        await billing.finish(win.operation, 11)
+        await billing.finish(env.user_a, win.operation, 11)
     assert await db.fetchval("select observed from app.coruby_ruby_windows") == 11
     # The background worker also recovers unfinished windows after a gateway restart.
     await db.execute("update app.coruby_ruby_windows set retry_at=now()")
@@ -164,11 +250,11 @@ async def test_fenced_gateway_cannot_charge_after_another_writer_takes_over(env,
         env.user_a,
     )
     old = await billing.open(env.user_a, session, 1, workspace)
-    await billing.observed(old.operation, 4)
+    await billing.observed(env.user_a, old.operation, 4)
     await db.execute("update app.sessions set writer_generation=2 where id=$1", session)
     new = await billing.open(env.user_a, session, 2, workspace)
-    await billing.finish(old.operation, 12)
-    await billing.finish(new.operation, 2)
+    await billing.finish(env.user_a, old.operation, 12)
+    await billing.finish(env.user_a, new.operation, 2)
     assert hub.available == 3600 - 6
     with pytest.raises(UsageUnavailable):
         await billing.open(env.user_a, session, 1, workspace)
