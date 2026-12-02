@@ -2433,10 +2433,10 @@ class Session:
         return answers_stopped and forced_stopped
 
     async def _stop(self) -> None:
+        self._cancel_warm()
         if self.ruby_clock is not None:
             self.ruby_clock.stop()
             await self.ruby_clock.task
-        self._cancel_warm()
         # Also covers lease-loss/core-stop paths that do not call end or abandon.
         if not await self._drain_forced(self._cancel_forced(), within_s=0.25):
             log.warning("forced-question cancellation exceeded the stop drain bound")

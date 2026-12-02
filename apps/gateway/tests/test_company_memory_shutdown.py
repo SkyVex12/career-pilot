@@ -22,6 +22,7 @@ def host(memory: CompanyMemory | None) -> Session:
     session = object.__new__(Session)
     session.__dict__.update(
         company_memory=memory,
+        ruby_clock=None,
         manager=SimpleNamespace(forget=lambda _: None),
         seatdesk=SimpleNamespace(stop=noop),
         companiondesk=SimpleNamespace(stop=noop),
@@ -97,6 +98,7 @@ async def test_shutdown_drain_has_a_bound_even_if_query_delays_cancellation(capl
         assert "drain bound" in caplog.text
     finally:
         release.set()
+        task.cancel()
         normal.cancel()
         await asyncio.gather(task, normal, return_exceptions=True)
 
