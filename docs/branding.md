@@ -20,10 +20,14 @@ custom display names are retained.
 
 Tauri's `productName` remains `Copilot Desktop`. Tauri derives installation directories,
 Start Menu names, registry keys, and the default WiX upgrade code from it. Changing that
-field in a cosmetic release could create a second installation or break upgrades. Therefore
-the Windows installer/shortcut and signed executable metadata may retain the legacy name;
-the macOS `.app` filename and packaging filenames also remain stable. A future installer
-migration must handle those identities explicitly before changing `productName`.
+field in a cosmetic release could create a second installation or break upgrades.
+Windows setup opens a compact window with the CoRuby gem and a native progress bar.
+During installation, the title bar allows Minimize and disables Maximize and Close.
+Installation starts immediately for the current user, and the window closes on success.
+Setup and uninstall dialogs display CoRuby. The install folder, shortcuts, and executable
+metadata retain the legacy name, as do the macOS `.app` filename and release download
+filenames. A future installer migration must handle those identities explicitly before
+changing `productName`.
 
 The bundle ID, mobile package IDs and URL schemes, native project names, OAuth client IDs,
 JWT audiences, API endpoints, database/storage keys, `RubyCopilot` login registration, and
