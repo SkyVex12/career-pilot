@@ -240,6 +240,61 @@ it("places Calendar immediately after Call and loads calendar preparation", asyn
   expect(await screen.findByText("No synced events for this day.")).toBeVisible();
 });
 
+it.each(["Cancel", "Save context"])("keeps the ordinary Call draft and retires its old launch while an event editor uses %s", async finish => {
+  const start = new Date();
+  start.setHours(10, 0, 0, 0);
+  const event = { provider: "google", connection_id: "connection", calendar_id: "primary", instance_id: "event",
+    calendar_name: "Team", account_label: "Work", title: "Scheduled review", start: start.toISOString(),
+    end: new Date(start.getTime() + 3600000).toISOString(), all_day: false };
+  let context: Record<string, unknown> = { mode: "interview", application_id: null };
+  ipc.api("GET", /^\/calendars$/, () => ({ items: [] }));
+  ipc.api("GET", /^\/meeting-preparation$/, () => ({ items: [], connections: [] }));
+  ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [{ ...event, call_context: context }] }));
+  ipc.api("GET", /^\/calendars\/google\/context$/, () => ({ call_context: context }));
+  ipc.api("PUT", /^\/calendars\/google\/context$/, (_path, body) => {
+    context = (body as { call_context: Record<string, unknown> }).call_context;
+    return { saved: true };
+  });
+  ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }] }));
+  ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
+  ipc.handle("start_session", () => { throw "Test audio disconnected"; });
+  await setup();
+  const calendar = screen.getByRole("button", { name: "Calendar" });
+  await userEvent.click(calendar);
+  await userEvent.click(await screen.findByRole("button", { name: "Start call" }));
+  await screen.findByText("Test audio disconnected");
+
+  await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+  const original = screen.getByRole("textbox", { name: "Agenda" });
+  await userEvent.type(original, "My unsaved call agenda");
+  await userEvent.click(calendar);
+  await userEvent.click(await screen.findByRole("button", { name: "Edit call context" }));
+  await screen.findByRole("heading", { name: event.title });
+  expect(screen.getByRole("button", { name: "Medium window" })).toBeDisabled();
+  expect(screen.getByRole("radio", { name: "Interview" })).toBeChecked();
+  await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+  const edited = screen.getByRole("textbox", { name: "Agenda" });
+  expect(edited.id).not.toBe(original.id);
+  expect(edited).toHaveValue("");
+  await userEvent.type(edited, "For the scheduled event");
+  await userEvent.click(screen.getByRole("button", { name: finish }));
+  await screen.findByRole("heading", { name: "Calendar" });
+  await userEvent.click(screen.getByRole("button", { name: "Call" }));
+
+  expect(screen.getByRole("radio", { name: "Work" })).toBeChecked();
+  expect(screen.getByRole("textbox", { name: "Agenda" })).toBe(original);
+  expect(screen.getByRole("button", { name: "Medium window" })).toBeEnabled();
+  expect(original).toHaveValue("My unsaved call agenda");
+  expect(ipc.apiCalls("PUT")).toHaveLength(finish === "Cancel" ? 0 : 1);
+  expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(1);
+  ipc.handle("start_session", () => undefined);
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  await waitFor(() => expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(2));
+  expect(ipc.calls.filter(call => call.cmd === "start_session")[1].args.request).toMatchObject({
+    mode: "meeting", agenda: "My unsaved call agenda", job_id: null,
+  });
+});
+
 it("opens the shared resume editor within Interview prep from an unpaired general call", async () => {
   await setup();
   await userEvent.click(await screen.findByRole("button", { name: "Add resume" }));

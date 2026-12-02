@@ -6,12 +6,13 @@ import { invoke } from "@tauri-apps/api/core";
 // History, Settings, and the debug panel (hidden unless turned on in the settings, or with
 // Ctrl+Shift+D). Signing in and the Career-OS link, when the stage requires one, come first:
 // the Call screen walks through them, and the other screens wait.
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, inTauri, onOpenCall, onOpenSettings, onSettingsChanged, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type SettingsView, type UpdateState } from "./api";
 import { QuitNotification, ServerNotification, UpdateNotification } from "./AppNotifications";
 import { Applications, CatalogProvider } from "./Applications";
 import { DataActivity, useDataActivity } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
+import type { CalendarEditTarget } from "./CalendarEventActions";
 import { CallScreen, type CallPreset } from "./CallScreen";
 import { GuestInvitationProvider } from "./GuestInvitations";
 import { useSession } from "./session";
@@ -108,6 +109,8 @@ export default function App() {
   const [profileError, setProfileError] = useState<string | null>(null);
   // Interview context and the application or shared resume to open in Interview prep.
   const [preset, setPreset] = useState<CallPreset | null>(null);
+  const [calendarEditor, setCalendarEditor] = useState<{ preset: CallPreset; owner: string } | null>(null);
+  const [calendarSaveRevision, setCalendarSaveRevision] = useState(0);
   const calendarSequence = useRef(0);
   const pendingCalendarStart = useRef<{ id: number; owner: string } | null>(null);
   const claimCalendarStart = useCallback((id: number) => {
@@ -127,6 +130,8 @@ export default function App() {
     if (!session.running) dispatch({ type: "reset", running: false });
     pendingCalendarStart.current = null;
     setPreset(null);
+    setCalendarEditor(null);
+    setCalendarSaveRevision(0);
     setAskEntry(null);
     setPracticeEntry(null);
     setFocusApp(null);
@@ -138,6 +143,21 @@ export default function App() {
   useEffect(() => {
     if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
   }, [tab, tokenSet, link.locked, session.running]);
+  const canKeepEditor = tab === "calendar" || tab === "work" || tab === "applications" || tab === "settings";
+  const editor = canKeepEditor && tokenSet && !link.locked && !session.running
+    && calendarEditor?.owner === contextKey.current ? calendarEditor : null;
+  useEffect(() => {
+    if (!canKeepEditor || !tokenSet || link.locked || session.running) setCalendarEditor(null);
+  }, [canKeepEditor, tokenSet, link.locked, session.running]);
+  const showingEditor = !!editor && tab === "calendar";
+  const editCalendarEvent = (event: CalendarEditTarget) => {
+    if (tabRef.current !== "calendar" || session.running) return;
+    const context = event.context;
+    setCalendarEditor({ owner: contextKey.current, preset: {
+      target: context?.mode === "interview" && context.application_id ? "job:" + context.application_id : "",
+      n: ++calendarSequence.current, meetingTitle: event.title, mode: context?.mode, calendarEdit: event,
+    } });
+  };
   const update = useUpdate();
   const check = useCheckNow(update);
   // Back from Settings (a Career-OS link made or removed): the profiles and the lock may have changed.
@@ -233,12 +253,45 @@ export default function App() {
     }
     return body;
   };
-  const page = (t: Tab, body: ReactNode, wide = false) =>
+  const page = (t: Tab, body: ReactNode, wide = false, visible = tab === t) =>
     keep(t) && (
-      <div hidden={tab !== t} className={wide ? "shell-content shell-content-wide" : "shell-content"}>
-        <DataActivity.Provider value={tab === t}><PageHeadingActive.Provider value={tab === t && t !== "start"}><Suspense fallback={<SkeletonList rows={3} />}>{body}</Suspense></PageHeadingActive.Provider></DataActivity.Provider>
+      <div hidden={!visible} className={wide ? "shell-content shell-content-wide" : "shell-content"}>
+        <DataActivity.Provider value={visible}><PageHeadingActive.Provider value={visible && t !== "start"}><Suspense fallback={<SkeletonList rows={3} />}>{body}</Suspense></PageHeadingActive.Provider></DataActivity.Provider>
       </div>
     );
+
+  const callScreen = (callPreset: CallPreset | null, visible: boolean) => (
+    <CallScreen key={callPreset?.calendarEdit ? callPreset.n : "ordinary"}
+      session={session}
+      dispatch={dispatch}
+      tokenSet={tokenSet}
+      environment={environment}
+      release={Boolean(view?.release)}
+      signedInAs={view?.signed_in_as ?? null}
+      settings={view?.settings ?? null}
+      careerOs={link.conn}
+      locked={locked}
+      onCareerOsChanged={() => {
+        reloadLink();
+        reloadProfiles();
+      }}
+      onSettingsSaved={reload}
+      onSettings={() => setTab("settings")}
+      onResumes={() => { setBaseResumeRequest(n => n + 1); setTab("applications"); }}
+      onApplications={(id) => { if (id) setFocusApp({ id, n: Date.now() }); setTab("applications"); }}
+      onWork={() => setTab("work")}
+      onHistory={() => setTab("history")}
+      onOpenLive={openLive}
+      preset={callPreset}
+      claimCalendarStart={claimCalendarStart}
+      onCalendarEditDone={saved => {
+        if (!editor || editor.owner !== contextKey.current || tabRef.current !== "calendar") return;
+        if (saved) setCalendarSaveRevision(n => n + 1);
+        setCalendarEditor(null);
+      }}
+      active={visible}
+    />
+  );
 
   return (
     <ToastProvider persistent={<><QuitNotification /><ServerNotification /><UpdateNotification update={update} running={session.running} /></>}>
@@ -259,46 +312,25 @@ export default function App() {
         {/* A profile switch or another account remounts every screen, so each one loads its data. */}
         <ProfileContext.Provider value={profiles.state} key={`${account}/${profiles.state.here ?? "me"}`}>
           <SessionNoteDrafts>
-          <CatalogProvider enabled={tokenSet && !locked && (tab === "start" || tab === "applications")}>
+          <CatalogProvider enabled={tokenSet && !locked && (tab === "start" || tab === "applications" || showingEditor)}>
           {page(
             "start",
-            <CallScreen
-              session={session}
-              dispatch={dispatch}
-              tokenSet={tokenSet}
-              environment={environment}
-              release={Boolean(view?.release)}
-              signedInAs={view?.signed_in_as ?? null}
-              settings={view?.settings ?? null}
-              careerOs={link.conn}
-              locked={locked}
-              onCareerOsChanged={() => {
-                reloadLink();
-                reloadProfiles();
-              }}
-              onSettingsSaved={reload}
-              onSettings={() => setTab("settings")}
-              onResumes={() => { setBaseResumeRequest(n => n + 1); setTab("applications"); }}
-              onApplications={(id) => { if (id) setFocusApp({ id, n: Date.now() }); setTab("applications"); }}
-              onWork={() => setTab("work")}
-              onHistory={() => setTab("history")}
-              onOpenLive={openLive}
-              preset={preset}
-              claimCalendarStart={claimCalendarStart}
-              active={tab === "start"}
-            />,
+            <>
+              <Activity mode={editor ? "hidden" : "visible"}>{callScreen(preset, tab === "start")}</Activity>
+              {editor && callScreen(editor.preset, showingEditor)}
+            </>, false, tab === "start" || showingEditor,
           )}
-          {page("calendar", gate(<MeetingPreparation standalone onStart={session.running ? undefined : (title, context) => {
+          {page("calendar", gate(<MeetingPreparation standalone onEdit={session.running ? undefined : editCalendarEvent} savedRevision={calendarSaveRevision} onStart={session.running ? undefined : (title, context) => {
             if (pendingCalendarStart.current) return;
             const id = ++calendarSequence.current;
             pendingCalendarStart.current = { id, owner: contextKey.current };
-            setPreset({ target: context.mode === "interview" ? `job:${context.application_id}` : "", mode: context.mode,
+            setPreset({ target: context.mode === "interview" && context.application_id ? "job:" + context.application_id : "", mode: context.mode,
               calendarContext: context, meetingTitle: title, n: id });
             setTab("start");
           }} onChoose={(title, applicationId) => {
             setPreset({ target: applicationId ? `job:${applicationId}` : "", meetingTitle: title, mode: applicationId ? "interview" : "meeting", n: Date.now() });
             setTab("start");
-          }} />), true)}
+          }} />), true, tab === "calendar" && !editor)}
           {page(
             "applications",
             gate(

@@ -16,12 +16,12 @@ export function TransparencyControl({ opacity, disabled, onChange, onCommit }: {
   </div>;
 }
 
-export function ReadingSettings({ running, guest = false, busy, run }: {
-  running: boolean; guest?: boolean; busy: boolean; run: (action: () => Promise<unknown>) => void;
+export function ReadingSettings({ running, sessionId, guest = false, busy, run }: {
+  running: boolean; sessionId?: string | null; guest?: boolean; busy: boolean; run: (action: () => Promise<unknown>) => void;
 }) {
   const view = useViewPrefs();
-  const [answerStyle, changeAnswerStyle] = useAnswerStyle(running);
-  const [responseLength, changeResponseLength] = useResponseLength(running);
+  const [answerStyle, changeAnswerStyle] = useAnswerStyle(running, sessionId);
+  const [responseLength, changeResponseLength] = useResponseLength(running, sessionId);
   return <div className="window-reading-settings">
     <div className="window-text-size"><span>Text size</span><div>
       <IconButton label="Smaller text (Ctrl+minus)" icon="A−" size="sm" onClick={() => view.stepText(-1)} />

@@ -13,8 +13,9 @@ import "./workspaceQuickSettings.css";
 const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), [href], [tabindex="0"]';
 
 /** Shared settings, edited from the workspace or its compact toolbar. */
-export function WorkspaceQuickSettings({ running, guest = false, open: controlledOpen, onOpenChange, compact = false }: {
+export function WorkspaceQuickSettings({ running, sessionId, guest = false, open: controlledOpen, onOpenChange, compact = false }: {
   running: boolean;
+  sessionId?: string | null;
   guest?: boolean;
   /** Reserve a narrow menu below the medium toolbar without restoring the setup page. */
   compact?: boolean;
@@ -257,7 +258,7 @@ export function WorkspaceQuickSettings({ running, guest = false, open: controlle
         {(prefsError || settingsError) && <Button size="sm" variant="ghost" onClick={retry} disabled={busy}>Retry settings</Button>}
       </section>
       <section className="workspace-quick-settings-group" aria-label="Reading settings">
-        <ReadingSettings running={running} guest={guest} busy={busy} run={action => void run("reading", action)} />
+        <ReadingSettings running={running} sessionId={sessionId} guest={guest} busy={busy} run={action => void run("reading", action)} />
       </section>
       {actionError && <Banner tone="danger">{actionError}</Banner>}
       <div className="workspace-quick-settings-actions">

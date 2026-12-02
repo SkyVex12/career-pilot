@@ -6,6 +6,20 @@ import { LAYOUT_KEY, TEXT_SCALE_KEY, loadLayout, loadTextScale, savePref, stepSc
 export const PREFERENCE_EVENT = "copilot:preferences";
 const ANSWER_STYLE_KEY = "copilot.answerStyle";
 const RESPONSE_LENGTH_KEY = "copilot.responseLength";
+const LIVE_ANSWERS_KEY = "copilot.liveAnswers";
+export type SessionAnswers = { style: AnswerStyle; length: ResponseLength };
+export function saveSessionAnswers(sessionId: string, answers: SessionAnswers) {
+  savePref(LIVE_ANSWERS_KEY, JSON.stringify({ sessionId, ...answers }));
+}
+function sessionAnswers(sessionId?: string | null): SessionAnswers | null {
+  if (!sessionId) return null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(LIVE_ANSWERS_KEY) ?? "null");
+    if (saved?.sessionId === sessionId && (saved.style === "paragraph" || saved.style === "bullets")
+      && (saved.length === "default" || saved.length === "concise" || saved.length === "detailed")) return saved;
+  } catch { /* The default preferences still work if storage is unavailable. */ }
+  return null;
+}
 export const RESPONSE_LENGTHS = [["default", "Default"], ["concise", "Concise"], ["detailed", "Detailed"]] as const;
 function subscribe(notify: () => void) {
   window.addEventListener("storage", notify);
@@ -32,27 +46,29 @@ function loadResponseLength(): ResponseLength {
   catch { return "default"; }
 }
 let answerPreferenceChange: Promise<void> = Promise.resolve();
-function changeAnswerPreference(running: boolean, key: string, value: AnswerStyle | ResponseLength) {
+function changeAnswerPreference(running: boolean, key: string, value: AnswerStyle | ResponseLength, sessionId?: string | null) {
   const apply = async () => {
     // Read the other setting inside the lock, so two windows cannot overwrite a newer choice.
-    const style = key === ANSWER_STYLE_KEY ? value as AnswerStyle : loadAnswerStyle();
-    const length = key === RESPONSE_LENGTH_KEY ? value as ResponseLength : loadResponseLength();
+    const live = running ? sessionAnswers(sessionId) : null;
+    const style = key === ANSWER_STYLE_KEY ? value as AnswerStyle : live?.style ?? loadAnswerStyle();
+    const length = key === RESPONSE_LENGTH_KEY ? value as ResponseLength : live?.length ?? loadResponseLength();
     if (running) await api.setAnswerStyle(style, length);
-    savePref(key, value);
+    if (sessionId && live) saveSessionAnswers(sessionId, { style, length });
+    else savePref(key, value);
   };
   const change = () => navigator.locks ? navigator.locks.request("copilot.answerPreferences", apply) : apply();
   const pending = answerPreferenceChange.then(change, change);
   answerPreferenceChange = pending.catch(() => undefined);
   return pending;
 }
-export function useAnswerStyle(running: boolean) {
-  const value = useSyncExternalStore(subscribe, loadAnswerStyle);
-  const change = useCallback((next: AnswerStyle) => changeAnswerPreference(running, ANSWER_STYLE_KEY, next), [running]);
+export function useAnswerStyle(running: boolean, sessionId?: string | null) {
+  const value = useSyncExternalStore(subscribe, () => (running && sessionAnswers(sessionId)?.style) || loadAnswerStyle());
+  const change = useCallback((next: AnswerStyle) => changeAnswerPreference(running, ANSWER_STYLE_KEY, next, sessionId), [running, sessionId]);
   return [value, change] as const;
 }
-export function useResponseLength(running: boolean) {
-  const value = useSyncExternalStore(subscribe, loadResponseLength);
-  const change = useCallback((next: ResponseLength) => changeAnswerPreference(running, RESPONSE_LENGTH_KEY, next), [running]);
+export function useResponseLength(running: boolean, sessionId?: string | null) {
+  const value = useSyncExternalStore(subscribe, () => (running && sessionAnswers(sessionId)?.length) || loadResponseLength());
+  const change = useCallback((next: ResponseLength) => changeAnswerPreference(running, RESPONSE_LENGTH_KEY, next, sessionId), [running, sessionId]);
   return [value, change] as const;
 }
 
