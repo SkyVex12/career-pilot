@@ -117,33 +117,6 @@ function plainInvitationRuns(text: string): InvitationRun[] {
 
 type OpenLink = (event: MouseEvent<HTMLAnchorElement>, href: string) => void;
 
-function meetingService(url: URL): string | undefined {
-  if (url.port) return;
-  const host = url.hostname;
-  if (host === "zoom.us" || host.endsWith(".zoom.us") || host === "zoomgov.com" || host.endsWith(".zoomgov.com")) return "Zoom meeting";
-  if (["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"].includes(host)) return "Teams meeting";
-  if (host === "meet.google.com") return "Google Meet";
-}
-
-function shortLinkLabel(href: string, join = false): string {
-  const url = new URL(href);
-  let service = meetingService(url);
-  const host = url.hostname;
-  const protectedLink = !url.port && (host === "safelinks.protection.outlook.com" || host.endsWith(".safelinks.protection.outlook.com"));
-  if (protectedLink) {
-    // Use the embedded destination only for the label. Always open and copy the original URL.
-    const destinations = url.searchParams.getAll("url");
-    if (destinations.length === 1 && invitationUrl(destinations[0])) service = meetingService(new URL(destinations[0]));
-  }
-  if (join) return service ? "Join " + service : "Join meeting";
-  if (service) return service;
-  if (protectedLink) return "Protected link";
-  if (!url.port && (["maps.google.com", "maps.app.goo.gl"].includes(host)
-    || (["google.com", "www.google.com", "goo.gl"].includes(host) && /^\/maps(?:\/|$)/.test(url.pathname)))) return "Google Maps";
-  if (!url.port && host === "maps.apple.com") return "Apple Maps";
-  return url.host.replace(/^www\./, "");
-}
-
 function openCalendarLink(event: MouseEvent<HTMLAnchorElement>, url: string, meeting = false) {
   if (!inTauri) return;
   event.preventDefault();
@@ -153,9 +126,10 @@ function openCalendarLink(event: MouseEvent<HTMLAnchorElement>, url: string, mee
 
 function InvitationLink({ href, text, onOpen }: { href: string; text: string; onOpen: OpenLink }) {
   const address = /^(?:https?:\/\/|www\.)\S+$/i.test(text.trim());
+  const bareAddress = /^www\./i.test(text) && href === "https://" + text;
   return <a className="event-detail-url" data-address={address || undefined} href={href} title={href} target="_blank" rel="noopener noreferrer"
     onClick={event => onOpen(event, href)} onAuxClick={event => { if (event.button === 1) onOpen(event, href); }}>
-    {address ? shortLinkLabel(href) : text}
+    {address && !bareAddress ? href : text}
   </a>;
 }
 
@@ -236,7 +210,7 @@ function Invitation({ original, hasSource }: { original: OriginalEvent; hasSourc
       {Boolean(original.attendees?.length) && <DetailField label="Attendees">
         <ul className="event-detail-attendees">{original.attendees.map((name, index) => <li key={index}><InvitationText text={name} onOpen={openLink} /></li>)}</ul></DetailField>}
       {join && <DetailField label="Meeting link"><div className="event-detail-join">
-        <InvitationLink href={join} text={shortLinkLabel(join, true)} onOpen={(event, url) => openLink(event, url, true)} />
+        <InvitationLink href={join} text={join} onOpen={(event, url) => openLink(event, url, true)} />
         <IconButton label="Copy meeting link" size="sm" className={feedback === "copied" ? "event-detail-copied" : undefined}
           icon={<Icon name={feedback === "copied" ? "check" : "copy"} size={16} />}
           onClick={async () => setFeedback(await copyText(join) ? "copied" : "copy-error")} />
