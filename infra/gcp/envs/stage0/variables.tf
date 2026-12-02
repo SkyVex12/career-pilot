@@ -94,6 +94,50 @@ variable "elasticmq_image" {
 
 # --- Sign-in (Google, allow-listed) --------------------------------------------------------------
 
+variable "calendar_callback_origin" {
+  type        = string
+  default     = ""
+  description = "Public HTTPS origin serving the calendar OAuth callbacks."
+  validation {
+    condition     = var.calendar_callback_origin == "" || can(regex("^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?$", var.calendar_callback_origin))
+    error_message = "Use the public HTTPS origin without a path or trailing slash."
+  }
+  validation {
+    condition     = var.calendar_callback_origin != "" || (var.google_calendar_client_id == "" && var.outlook_calendar_client_id == "")
+    error_message = "Set calendar_callback_origin before enabling a calendar provider."
+  }
+}
+
+variable "google_calendar_client_id" {
+  type        = string
+  default     = ""
+  description = "Google web OAuth client ID for Calendar. Set after seeding calendar-google-client-secret and configuring the HTTPS callback at calendar_callback_origin."
+  validation {
+    condition     = var.google_calendar_client_id == "" || can(regex("^[a-zA-Z0-9._-]+$", var.google_calendar_client_id))
+    error_message = "Provide a Google web client ID or leave it empty to disable Google Calendar."
+  }
+}
+
+variable "outlook_calendar_client_id" {
+  type        = string
+  default     = ""
+  description = "Microsoft Entra web application client ID for Outlook Calendar. Set after seeding calendar-outlook-client-secret and configuring the HTTPS callback at calendar_callback_origin."
+  validation {
+    condition     = var.outlook_calendar_client_id == "" || can(regex("^[a-zA-Z0-9-]+$", var.outlook_calendar_client_id))
+    error_message = "Provide a Microsoft application client ID or leave it empty to disable Outlook Calendar."
+  }
+}
+
+variable "outlook_calendar_tenant" {
+  type        = string
+  default     = "common"
+  description = "Tenant ID or tenant audience used for Outlook calendar consent."
+  validation {
+    condition     = can(regex("^[a-zA-Z0-9.-]{1,128}$", var.outlook_calendar_tenant))
+    error_message = "Provide an Outlook tenant ID, domain or supported tenant audience."
+  }
+}
+
 variable "google_oauth_client_id" {
   type        = string
   description = "The Desktop app OAuth client made in the Console (README.md, Deploying Stage 0)"

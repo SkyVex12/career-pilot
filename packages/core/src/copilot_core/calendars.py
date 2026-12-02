@@ -24,8 +24,11 @@ MAX_EVENTS = 2000
 
 
 class CalendarError(Exception):
-    def __init__(self, message: str, *, reauthorize: bool = False, status: int = 502) -> None:
+    def __init__(
+        self, message: str, *, reauthorize: bool = False, status: int = 502, temporary: bool = False
+    ) -> None:
         super().__init__(message)
+        self.temporary = temporary
         self.reauthorize = reauthorize
         self.status = status
 
@@ -86,7 +89,9 @@ def configured(provider: Provider) -> ProviderConfig | None:
         return None
 
 
-def authorization_url(config: ProviderConfig, state: str, verifier: str) -> str:
+def authorization_url(
+    config: ProviderConfig, state: str, verifier: str, *, choose_account: bool = False
+) -> str:
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=")
     query = {
         "client_id": config.client_id,
@@ -98,7 +103,9 @@ def authorization_url(config: ProviderConfig, state: str, verifier: str) -> str:
         "code_challenge_method": "S256",
     }
     if config.provider == "google":
-        query.update(access_type="offline", prompt="consent")
+        query.update(
+            access_type="offline", prompt="select_account consent" if choose_account else "consent"
+        )
     else:
         query.update(response_mode="query", prompt="select_account")
     return config.authorize_endpoint + "?" + urlencode(query)
@@ -149,9 +156,10 @@ def normalize_event(
     end = event.get("end")
     if not isinstance(start, dict) or not isinstance(end, dict):
         raise CalendarError("Calendar returned an event without a valid time")
+    start_time, end_time = cast(dict[str, Any], start), cast(dict[str, Any], end)
     try:
-        starts_at = _timestamp(cast(dict[str, Any], start), outlook=provider == "outlook")
-        ends_at = _timestamp(cast(dict[str, Any], end), outlook=provider == "outlook")
+        starts_at = _timestamp(start_time, outlook=provider == "outlook")
+        ends_at = _timestamp(end_time, outlook=provider == "outlook")
         if datetime.fromisoformat(ends_at) <= datetime.fromisoformat(starts_at):
             raise ValueError("End precedes start")
     except ValueError as error:
@@ -159,7 +167,7 @@ def normalize_event(
     event_id = event.get("id")
     if not isinstance(event_id, str) or not event_id:
         raise CalendarError("Calendar returned an event without identity")
-    return {
+    result = {
         "calendar_id": calendar_id,
         "instance_id": event_id,
         "title": str(event.get("summary" if provider == "google" else "subject") or "Meeting")[
@@ -167,9 +175,15 @@ def normalize_event(
         ],
         "start": starts_at,
         "end": ends_at,
-        "all_day": bool(cast(dict[str, Any], start).get("date") or event.get("isAllDay")),
+        "all_day": bool(start_time.get("date") or event.get("isAllDay")),
         "series_id": event.get("recurringEventId" if provider == "google" else "seriesMasterId"),
     }
+    if result["all_day"]:
+        # Calendar dates are local to the source. The UTC instants above are also
+        # retained for existing cached-event consumers.
+        result["start_date"] = str(start_time.get("date") or start_time["dateTime"])[:10]
+        result["end_date"] = str(end_time.get("date") or end_time["dateTime"])[:10]
+    return result
 
 
 class CalendarClient:
@@ -182,7 +196,7 @@ class CalendarClient:
             response = await self.http.request(method, url, **kwargs)
         except httpx2.RequestError as error:
             raise CalendarError(
-                "Calendar provider is unavailable; cached meetings remain available"
+                "Calendar provider is unavailable; cached meetings remain available", temporary=True
             ) from error
         if response.status_code >= 400:
             invalid_grant = False
@@ -196,6 +210,8 @@ class CalendarClient:
                 if response.status_code == 429
                 else "Calendar provider request failed; try again later",
                 reauthorize=reauthorize,
+                temporary=not reauthorize
+                and (response.status_code in (408, 429) or response.status_code >= 500),
                 status=409 if reauthorize else 429 if response.status_code == 429 else 502,
             )
         try:
@@ -244,7 +260,9 @@ class CalendarClient:
             "expires_at": datetime.now(UTC).timestamp() + lifetime,
         }
 
-    async def _pages(self, url: str, token: str, params: dict[str, str]) -> list[dict[str, Any]]:
+    async def _pages(
+        self, url: str, token: str, params: dict[str, str], *, timezone: str = "UTC"
+    ) -> list[dict[str, Any]]:
         output: list[dict[str, Any]] = []
         google = self.config.provider == "google"
         for _ in range(MAX_PAGES):
@@ -254,7 +272,7 @@ class CalendarClient:
                 params=params,
                 headers={
                     "Authorization": f"Bearer {token}",
-                    "Prefer": 'outlook.timezone="UTC"',
+                    "Prefer": f'outlook.timezone="{timezone}"',
                 },
             )
             items = body.get("items" if google else "value", [])
@@ -294,16 +312,26 @@ class CalendarClient:
             token,
             {"maxResults": "100", "minAccessRole": "reader"}
             if google
-            else {"$top": "100", "$select": "id,name"},
+            else {"$top": "100", "$select": "id,name,isDefaultCalendar,owner"},
         )
-        return [
-            {
+        result: list[dict[str, str]] = []
+        for row in rows:
+            if not row.get("id") or row.get("deleted"):
+                continue
+            item = {
                 "id": str(row["id"]),
                 "name": str(row.get("summary" if google else "name") or "Calendar")[:500],
             }
-            for row in rows
-            if row.get("id") and not row.get("deleted")
-        ]
+            if google and row.get("primary"):
+                item["account_label"] = str(row["id"])[:500]
+            if not google and row.get("isDefaultCalendar"):
+                owner = row.get("owner")
+                if isinstance(owner, dict):
+                    address = cast(dict[str, Any], owner).get("address")
+                    if isinstance(address, str) and address:
+                        item["account_label"] = address[:500]
+            result.append(item)
+        return result
 
     async def events(
         self, token: str, calendar_id: str, start: datetime, end: datetime
@@ -329,17 +357,47 @@ class CalendarClient:
                 "endDateTime": end.isoformat(),
                 "$top": "250",
                 "$select": (
-                    "id,subject,start,end,isAllDay,isCancelled,responseStatus,seriesMasterId"
+                    "id,subject,start,end,isAllDay,isCancelled,responseStatus,seriesMasterId,originalStartTimeZone"
                 ),
             }
         )
         rows = await self._pages(url, token, params)
         # Last instance wins, including cancellation tombstones, before filtering.
         unique = {str(row.get("id", "")): row for row in rows}
-        normalized = [
-            normalize_event(self.config.provider, row, calendar_id) for row in unique.values()
-        ]
-        return [row for row in normalized if row is not None]
+        normalized: dict[str, dict[str, Any]] = {}
+        local_dates: dict[str, set[str]] = {}
+        for event_id, row in unique.items():
+            item = normalize_event(self.config.provider, row, calendar_id)
+            if item is None:
+                continue
+            normalized[event_id] = item
+            zone = row.get("originalStartTimeZone")
+            if not google and item["all_day"] and zone and zone not in ("UTC", "Etc/UTC"):
+                # Graph returned a UTC view; midnight at the source can fall on the
+                # preceding UTC day. Ask Graph to render those dates in its native
+                # zone (including Windows zones), once per affected zone.
+                if not re.fullmatch(r"[A-Za-z0-9 /_.()+:-]{1,128}", zone):
+                    raise CalendarError("Calendar returned an invalid event timezone")
+                local_dates.setdefault(zone, set()).add(event_id)
+        for zone, ids in local_dates.items():
+            local_rows = await self._pages(
+                url, token, {**params, "$select": "id,start,end"}, timezone=zone
+            )
+            for row in local_rows:
+                event_id = str(row.get("id"))
+                if event_id in ids:
+                    try:
+                        for field in ("start", "end"):
+                            local_time = row[field]["dateTime"]
+                            normalized[event_id][field + "_date"] = (
+                                datetime.fromisoformat(local_time).date().isoformat()
+                            )
+                    except (KeyError, ValueError, TypeError) as error:
+                        raise CalendarError("Calendar returned an invalid all-day date") from error
+                    ids.remove(event_id)
+            if ids:
+                raise CalendarError("Calendar events changed while syncing; refresh again")
+        return list(normalized.values())
 
     async def revoke(self, token: str) -> bool:
         if self.config.provider == "outlook":

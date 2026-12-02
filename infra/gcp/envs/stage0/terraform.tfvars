@@ -33,6 +33,11 @@ elasticmq_image = "softwaremill/elasticmq-native:1.7.1"
 # goes into Secret Manager, not here.
 google_oauth_client_id = "869820620165-h5j6m5ietjjb2d3ipfvfj7kft4mkei14.apps.googleusercontent.com"
 
+# Calendar consent returns to the hosted HTTPS API. Secrets live in Secret Manager.
+calendar_callback_origin   = "https://coruby.xruby.tech"
+google_calendar_client_id  = "869820620165-87orrt9ksmh1a4edbd3bjb24qf2ritgg.apps.googleusercontent.com"
+outlook_calendar_client_id = "e6fec0b6-96e0-464f-8a86-7107468ad73c"
+
 # Email sign-in stays off while this is unset. Set a sender on a domain verified at Resend
 # (ARCHITECTURE.md, "Email sign-in"), apply, then fill the new secrets before the next deploy.
 # email_from = "Copilot <sign-in@example.com>"

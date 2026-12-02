@@ -30,6 +30,9 @@ locals {
     uploads-hmac-access-id     = "HMAC access id of the uploads service account (S3 API to Cloud Storage)"
     uploads-hmac-secret        = "HMAC secret of the uploads service account"
     google-oauth-client-secret = "The desktop OAuth client's secret (Google sign-in)"
+    # Create the containers before enabling either calendar provider.
+    calendar-google-client-secret  = "Google Calendar web OAuth client secret"
+    calendar-outlook-client-secret = "Microsoft Outlook Calendar web application client secret"
   }
   token_key_secrets = {
     email-signing-key = "Ed25519 seed for the API's own access tokens (the API only)"
@@ -94,6 +97,17 @@ locals {
     COPILOT_CAREER_OS_SITE_URL = var.career_os_site_url
   }
   common_env = merge(local.common_base, local.token_key_env, local.email_env, local.career_os_sign_in_env)
+  google_calendar_env = var.google_calendar_client_id == "" ? {} : {
+    COPILOT_CALENDAR_GOOGLE_CLIENT_ID     = var.google_calendar_client_id
+    COPILOT_CALENDAR_GOOGLE_CLIENT_SECRET = local.secret["calendar-google-client-secret"]
+    COPILOT_CALENDAR_GOOGLE_REDIRECT_URI  = "${var.calendar_callback_origin}/v1/calendars/google/callback"
+  }
+  outlook_calendar_env = var.outlook_calendar_client_id == "" ? {} : {
+    COPILOT_CALENDAR_OUTLOOK_CLIENT_ID     = var.outlook_calendar_client_id
+    COPILOT_CALENDAR_OUTLOOK_CLIENT_SECRET = local.secret["calendar-outlook-client-secret"]
+    COPILOT_CALENDAR_OUTLOOK_REDIRECT_URI  = "${var.calendar_callback_origin}/v1/calendars/outlook/callback"
+    COPILOT_CALENDAR_OUTLOOK_TENANT        = var.outlook_calendar_tenant
+  }
   model_env = merge(
     {
       COPILOT_LLM_PROVIDERS                      = "openai"
@@ -135,7 +149,7 @@ locals {
       # Company memory: live search and the pack render at session start (read only).
       COPILOT_GATEWAY_DATABASE_URL = local.db_url["app_gateway"]
     })
-    api = merge(local.data_env, {
+    api = merge(local.data_env, local.google_calendar_env, local.outlook_calendar_env, {
       COPILOT_MODEL_ROUTE_DEPLOYMENT = jsonencode({
         models   = var.openai_models, reasoning = var.openai_reasoning
         profiles = { expert = "terra-fast" }

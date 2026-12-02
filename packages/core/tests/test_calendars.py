@@ -197,3 +197,53 @@ async def test_graph_utc_response_without_tzdata_requirement() -> None:
     )
     assert value is not None
     assert value["start"] == "2026-11-01T06:15:00+00:00"
+
+
+async def test_graph_all_day_dates_use_the_source_calendar_zone() -> None:
+    seen = []
+
+    def handle(request):
+        zone = request.headers["Prefer"]
+        seen.append(zone)
+        if zone == 'outlook.timezone="Tokyo Standard Time"':
+            return httpx2.Response(
+                200,
+                json={
+                    "value": [
+                        {
+                            "id": "day",
+                            "start": {
+                                "dateTime": "2026-12-05T00:00:00",
+                                "timeZone": "Tokyo Standard Time",
+                            },
+                            "end": {
+                                "dateTime": "2026-12-06T00:00:00",
+                                "timeZone": "Tokyo Standard Time",
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "value": [
+                    {
+                        "id": "day",
+                        "isAllDay": True,
+                        "originalStartTimeZone": "Tokyo Standard Time",
+                        "start": {"dateTime": "2026-12-04T15:00:00", "timeZone": "UTC"},
+                        "end": {"dateTime": "2026-12-05T15:00:00", "timeZone": "UTC"},
+                    }
+                ]
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        now = datetime(2026, 12, 2, tzinfo=UTC)
+        (day,) = await CalendarClient(config("outlook"), http).events(
+            "token", "primary", now, now + timedelta(days=14)
+        )
+    assert seen == ['outlook.timezone="UTC"', 'outlook.timezone="Tokyo Standard Time"']
+    assert (day["start_date"], day["end_date"]) == ("2026-12-05", "2026-12-06")
+    assert day["start"] == "2026-12-04T15:00:00+00:00"

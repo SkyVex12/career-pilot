@@ -64,6 +64,8 @@ SECRETS = (
     "openai-api-key",
     "deepgram-api-key",
     "google-oauth-client-secret",
+    "calendar-google-client-secret",
+    "calendar-outlook-client-secret",
     "db-postgres",
     "db-app-api",
     "db-app-gateway",
