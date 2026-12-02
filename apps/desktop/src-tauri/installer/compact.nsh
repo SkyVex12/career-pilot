@@ -1,6 +1,5 @@
 ; Dialog units follow the installer font and Windows display scale.
 !define CORUBY_LAYOUT_FLAGS 0x0014 ; SWP_NOZORDER | SWP_NOACTIVATE
-!define CORUBY_FRAME_FLAGS 0x0034  ; also SWP_FRAMECHANGED
 !define CORUBY_ASYNC_FLAGS 0x4014  ; also SWP_ASYNCWINDOWPOS (section worker)
 !define CORUBY_ICON_STYLE 0x50000003 ; WS_CHILD | WS_VISIBLE | SS_ICON
 
@@ -19,28 +18,28 @@
 !macro CoRubyProgressFunctions
   Function CoRubySizeWindow
     System::Store "S"
-    ; Keep the original center and the accessible window name when removing the frame.
+    ; Size the client area in dialog units. Keep the native frame and its current
+    ; DPI metrics. NSIS grays the title-bar Close command while sections run.
     !insertmacro CoRubyDialogRect 0 0 220 66
     System::Call '* (i, i, i, i) p .r9'
+    System::Call 'user32::GetClientRect(p $HWNDPARENT, p r9)'
+    System::Call '*$9(i, i, i .r6, i .r7)'
     System::Call 'user32::GetWindowRect(p $HWNDPARENT, p r9)'
     System::Call '*$9(i .r0, i .r1, i .r4, i .r5)'
     System::Free $9
-    IntOp $0 $0 + $4
-    IntOp $0 $0 - $2
-    IntOp $0 $0 / 2
-    IntOp $1 $1 + $5
-    IntOp $1 $1 - $3
-    IntOp $1 $1 / 2
 
-    ; Strip the caption, system menu, resize frame, min/max boxes and DS_MODALFRAME.
-    System::Call 'user32::GetWindowLongW(p $HWNDPARENT, i -16) i .r6'
-    IntOp $6 $6 & 0xFF30FF7F
-    System::Call 'user32::SetWindowLongW(p $HWNDPARENT, i -16, i r6)'
-    ; Clear dialog, window, client and static edges from the extended style.
-    System::Call 'user32::GetWindowLongW(p $HWNDPARENT, i -20) i .r6'
-    IntOp $6 $6 & 0xFFFDFCFE
-    System::Call 'user32::SetWindowLongW(p $HWNDPARENT, i -20, i r6)'
-    System::Call 'user32::SetWindowPos(p $HWNDPARENT, p 0, i r0, i r1, i r2, i r3, i ${CORUBY_FRAME_FLAGS})'
+    ; Shrink the outside rectangle by the change in client size and recenter it.
+    IntOp $6 $6 - $2
+    IntOp $7 $7 - $3
+    IntOp $2 $4 - $0
+    IntOp $2 $2 - $6
+    IntOp $3 $5 - $1
+    IntOp $3 $3 - $7
+    IntOp $6 $6 / 2
+    IntOp $7 $7 / 2
+    IntOp $0 $0 + $6
+    IntOp $1 $1 + $7
+    System::Call 'user32::SetWindowPos(p $HWNDPARENT, p 0, i r0, i r1, i r2, i r3, i ${CORUBY_LAYOUT_FLAGS})'
 
     ShowWindow $mui.Header.Background ${SW_HIDE}
     ShowWindow $mui.Header.Image ${SW_HIDE}

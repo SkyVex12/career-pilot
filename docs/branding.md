@@ -21,7 +21,8 @@ custom display names are retained.
 Tauri's `productName` remains `Copilot Desktop`. Tauri derives installation directories,
 Start Menu names, registry keys, and the default WiX upgrade code from it. Changing that
 field in a cosmetic release could create a second installation or break upgrades.
-Windows setup opens a compact, borderless panel with the CoRuby gem and a native progress bar.
+Windows setup opens a compact window with the CoRuby gem and a native progress bar.
+During installation, the title bar allows Minimize and disables Maximize and Close.
 Installation starts immediately for the current user, and the window closes on success.
 Setup and uninstall dialogs display CoRuby. The install folder, shortcuts, and executable
 metadata retain the legacy name, as do the macOS `.app` filename and release download
