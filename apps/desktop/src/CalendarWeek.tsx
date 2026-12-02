@@ -1,71 +1,145 @@
-import { useId, useState } from "react";
-import { dateKey, eventKey, eventTime, type CalendarEvent } from "./calendarEvents";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { dateKey, dayFormat, eventKey, eventTime, offsetDay, sourceKey, weekdayFormat, type CalendarEvent } from "./calendarEvents";
+import { layoutWeekDay, minutesPerDay } from "./calendarWeekLayout";
+import { useDataActivity } from "./usePolling";
 import "./calendarWeek.css";
 
-const weekday = new Intl.DateTimeFormat(undefined, { weekday: "short" });
-const monthDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
-const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: "full" });
-const visibleEvents = 3;
+const dayNumber = new Intl.DateTimeFormat(undefined, { day: "numeric" });
+const hourFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric" });
+const minuteFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const zoneFormat = new Intl.DateTimeFormat(undefined, { timeZoneName: "shortGeneric" });
+const hours = Array.from({ length: 24 }, (_, hour) => ({
+  hour, label: hourFormat.format(new Date(2000, 0, 1, hour)),
+}));
 
 type WeekProps = {
   days: Date[];
   byDay: Map<string, CalendarEvent[]>;
   selectedKey: string;
+  colors?: ReadonlyMap<string, number>;
   onSelectDay: (day: Date, event?: CalendarEvent) => void;
 };
 
-type DayEventsProps = { day: Date; events: CalendarEvent[]; onSelectDay: WeekProps["onSelectDay"] };
-
-function WeekEvents({ day, events, onSelectDay }: DayEventsProps) {
-  return <ul className="calendar-week-events" role="list">
-    {events.map(event => <li key={eventKey(event)}>
-      <button type="button" className="calendar-week-open-event" onClick={() => onSelectDay(day, event)}>
-        <span className="calendar-week-time">{eventTime(event, day)}</span>
-        <span className="calendar-week-event">
-          <strong>{event.title || "Untitled event"}</strong>
-          <span>{[event.calendar_name, event.account_label || (event.provider === "google" ? "Google" : "Outlook")].filter(Boolean).join(" · ")}</span>
-        </span>
-      </button>
-    </li>)}
-  </ul>;
+function eventLabel(event: CalendarEvent, day: Date) {
+  const account = event.account_label || (event.provider === "google" ? "Google" : "Outlook");
+  return [event.title || "Untitled event", eventTime(event, day), dayFormat.format(day), event.calendar_name, account].filter(Boolean).join(" · ");
 }
 
-function MoreWeekEvents({ day, events, onSelectDay }: DayEventsProps) {
-  const [open, setOpen] = useState(false);
-  const remaining = events.length - visibleEvents;
-  return <details className="calendar-week-more" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>
-      <span className="calendar-week-expand">Show {remaining} more {remaining === 1 ? "event" : "events"}</span>
-      <span className="calendar-week-collapse">Show fewer events</span>
-    </summary>
-    {open && <WeekEvents day={day} events={events.slice(visibleEvents)} onSelectDay={onSelectDay} />}
-  </details>;
+function blockStartTime(event: CalendarEvent, day: Date) {
+  const start = new Date(Math.max(Date.parse(event.start), day.getTime()));
+  return (start.getMinutes() === 0 ? hourFormat : minuteFormat).format(start);
 }
 
-export function CalendarWeek({ days, byDay, selectedKey, onSelectDay }: WeekProps) {
-  const id = useId();
+function CurrentTime({ days }: { days: Date[] }) {
+  const active = useDataActivity();
+  const [now, setNow] = useState(() => new Date());
+  const start = days[0].getTime(), end = offsetDay(days[6], 1).getTime();
+  useEffect(() => {
+    if (!active) return;
+    const clock = new Date();
+    setNow(clock);
+    if (clock.getTime() < start || clock.getTime() >= end) return;
+    const timer = window.setInterval(() => {
+      const value = new Date();
+      setNow(value);
+      if (value.getTime() >= end) window.clearInterval(timer);
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, [active, start, end]);
+  const column = days.findIndex(day => dateKey(day) === dateKey(now));
+  if (!active || column < 0) return null;
+  const top = (now.getHours() * 60 + now.getMinutes()) / minutesPerDay * 100;
+  return <div aria-hidden="true" className="calendar-week-clock" style={{ top: `${top}%` }}>
+    <span style={{ gridColumn: column + 2 }} />
+  </div>;
+}
+
+export function CalendarWeek({ days, byDay, selectedKey, colors, onSelectDay }: WeekProps) {
+  const viewport = useRef<HTMLDivElement>(null), hourGrid = useRef<HTMLDivElement>(null);
+  const positioned = useRef<{ week: string; hasTimed: boolean; top: number } | null>(null);
+  const layout = useMemo(() => days.map(day => {
+    const key = dateKey(day);
+    return { key, day, ...layoutWeekDay(day, byDay.get(key) ?? []) };
+  }), [days, byDay]);
+  const week = layout[0].key;
   const today = dateKey(new Date());
+  const timeZone = zoneFormat.formatToParts(layout[0].day).find(part => part.type === "timeZoneName")?.value;
+
+  useLayoutEffect(() => {
+    const scroller = viewport.current, grid = hourGrid.current;
+    if (!scroller || !grid) return;
+    const selected = layout.find(item => item.key === selectedKey);
+    const previous = positioned.current;
+    const hasTimed = layout.some(item => item.timed.length > 0);
+    const entering = previous?.week !== week;
+    // A first fetched snapshot can replace the empty-week position. Later refreshes and
+    // ordinary day selection preserve the user's scroll.
+    if (!entering && previous && (previous.hasTimed || !hasTimed || Math.abs(scroller.scrollTop - previous.top) > 1)) return;
+    const starts = selected?.timed.length ? selected.timed : layout.flatMap(day => day.timed);
+    const firstMinute = starts.length ? starts.reduce((first, slot) => Math.min(first, slot.startMinute), minutesPerDay) : 8 * 60;
+    const firstHour = Math.max(0, Math.floor((firstMinute - (starts.length ? 30 : 0)) / 60));
+    scroller.scrollTop = firstHour * grid.offsetHeight / 24;
+    positioned.current = { week, hasTimed, top: scroller.scrollTop };
+    if (entering && scroller.scrollWidth > scroller.clientWidth) {
+      const heading = scroller.querySelector<HTMLElement>('[aria-pressed="true"]');
+      if (heading) {
+        const box = heading.getBoundingClientRect();
+        scroller.scrollLeft += box.left - scroller.getBoundingClientRect().left - (scroller.clientWidth - box.width) / 2;
+      }
+    }
+  }, [layout, selectedKey, week]);
+
   return <section className="calendar-week" aria-label="Week calendar">
-    <div className="calendar-week-days">
-      {days.map(day => {
-        const key = dateKey(day);
-        const events = byDay.get(key) ?? [];
-        return <section className="calendar-week-day" key={key} aria-labelledby={id + key}>
-          <h3 className="calendar-week-heading">
-            <button type="button" id={id + key} onClick={() => onSelectDay(day)}
-              aria-label={fullDate.format(day)} aria-current={key === today ? "date" : undefined}
-              aria-pressed={key === selectedKey}>
-              <span>{weekday.format(day)}</span>
-              <time dateTime={key}>{monthDay.format(day)}</time>
-            </button>
-          </h3>
-          <div className="calendar-week-list">
-            {events.length === 0 ? <p className="calendar-week-empty">No events</p>
-              : <WeekEvents day={day} onSelectDay={onSelectDay} events={events.slice(0, visibleEvents)} />}
-            {events.length > visibleEvents && <MoreWeekEvents day={day} events={events} onSelectDay={onSelectDay} />}
+    <div className="calendar-week-viewport" ref={viewport} tabIndex={0} role="region" aria-label="Scrollable week timetable">
+      <div className="calendar-week-sheet">
+        <div className="calendar-week-pinned">
+          <div className="calendar-week-headings">
+            <div className="calendar-week-gutter calendar-week-zone" title={Intl.DateTimeFormat().resolvedOptions().timeZone}><span>{timeZone}</span></div>
+            {layout.map(({ key, day, hidden }) => <div key={key} className="calendar-week-heading">
+              <button type="button" aria-label={dayFormat.format(day)} aria-pressed={key === selectedKey}
+                aria-current={key === today ? "date" : undefined} onClick={() => onSelectDay(day)}>
+                <span>{weekdayFormat.format(day)}</span><time dateTime={key}>{dayNumber.format(day)}</time>
+              </button>
+              {hidden > 0 && <button type="button" className="calendar-week-more"
+                aria-label={`Show ${hidden} more ${hidden === 1 ? "event" : "events"} for ${dayFormat.format(day)}`}
+                onClick={() => onSelectDay(day)}>+{hidden} more</button>}
+            </div>)}
           </div>
-        </section>;
-      })}
+          <div className="calendar-week-all-day" role="group" aria-label="All-day events">
+            <div className="calendar-week-gutter">All day</div>
+            {layout.map(({ key, day, allDay }) => <div key={key} className="calendar-week-all-cell" data-date={key}>
+              {allDay.map(event => <button type="button" className="calendar-week-all-event" aria-haspopup="dialog" key={eventKey(event)}
+                data-color={colors?.get(sourceKey(event))} title={eventLabel(event, day)} aria-label={eventLabel(event, day)}
+                onClick={() => onSelectDay(day, event)}>{event.title || "Untitled event"}</button>)}
+            </div>)}
+          </div>
+        </div>
+        <div className="calendar-week-grid" ref={hourGrid}>
+          <div className="calendar-week-hours calendar-week-gutter" aria-hidden="true">
+            {hours.map(({ hour, label }) => <span key={hour} data-hour={hour}>{label}</span>)}
+          </div>
+          {layout.map(({ day, key, timed }) => <div className="calendar-week-day" role="group"
+            aria-label={dayFormat.format(day)} data-date={key} data-selected={key === selectedKey || undefined} key={key}>
+            {timed.map(({ event, startMinute, endMinute, lane, lanes }) => {
+              const label = eventLabel(event, day);
+              const duration = endMinute - startMinute;
+              const compact = duration < 35;
+              return <button type="button" className="calendar-week-event" aria-haspopup="dialog" key={eventKey(event)}
+                title={label} aria-label={label} data-color={colors?.get(sourceKey(event))}
+                data-start-minute={startMinute} data-end-minute={endMinute} data-lane={lane} data-lanes={lanes}
+                data-compact={compact || undefined} data-narrow={lanes > 1 && duration <= 60 || undefined} style={{
+                  top: `calc(${startMinute / minutesPerDay * 100}% + 1px)`,
+                  height: `max(2px, calc(${(endMinute - startMinute) / minutesPerDay * 100}% - 1px))`,
+                  insetInlineStart: `calc(${lane / lanes * 100}% + 2px)`, width: `calc(${100 / lanes}% - 3px)`,
+                }} onClick={() => onSelectDay(day, event)}>
+                <strong>{event.title || "Untitled event"}</strong>
+                {!compact && <span>{blockStartTime(event, day)}</span>}
+              </button>;
+            })}
+          </div>)}
+          <CurrentTime days={days} />
+        </div>
+      </div>
     </div>
   </section>;
 }
