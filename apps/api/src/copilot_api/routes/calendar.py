@@ -5,21 +5,23 @@ import json
 import secrets
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
 import httpx2
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Response
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from copilot_api.calendar_page import calendar_connected_page, calendar_error_page
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
-from copilot_core import calendars, profiles
+from copilot_core import calendars, profiles, seats, workplace
 from copilot_core.auth import Principal
 from copilot_core.calendars import CalendarClient, CalendarError, Provider, ProviderConfig
 from copilot_core.db import Conn, user_tx
+from copilot_core.identities import normalize_email
 from copilot_core.ids import uuid7
+from copilot_core.languages import recognition_supported, validate_language
 from copilot_core.meeting_preparation import (
     ApplicationContext,
     CalendarMeeting,
@@ -85,6 +87,12 @@ def account_label(row: Any, cache: dict[str, Any]) -> str:
             return item["account_label"]
     provider = "Google" if row["provider"] == "google" else "Outlook"
     return f"{provider} account {row['account_number']}"
+
+
+def cached_outlook_default(calendars_list: list[dict[str, Any]]) -> str | None:
+    # Old caches label only the default Outlook calendar with its owner's address.
+    defaults = [item["id"] for item in calendars_list if item.get("account_label")]
+    return defaults[0] if len(defaults) == 1 else None
 
 
 def outlook_read_retry(row: Any) -> bool:
@@ -161,14 +169,17 @@ async def mark_failed(
 
 async def access_token(
     svc: Services, account: Principal, user: Principal, client: CalendarClient, connection_id: UUID
-) -> tuple[str, Any, dict[str, Any]]:
+) -> tuple[str, Any, dict[str, Any], bool | None]:
     # Serialize refresh-token rotation and commit it before subsequent provider calls,
     # so a failed event fetch cannot roll back a successfully rotated refresh token.
     async with svc.tx(account) as conn:
         row = await connection(conn, client.config.provider, user.user_id, connection_id, lock=True)
         tokens = await token_of(svc, conn, account.user_id, row)
         if float(tokens["expires_at"]) <= datetime.now(UTC).timestamp() + 60:
-            tokens = await client.tokens(refresh_token=str(tokens["refresh_token"]))
+            previous = tokens
+            tokens = await client.tokens(refresh_token=str(previous["refresh_token"]))
+            if "event_details_granted" in previous:
+                tokens.setdefault("event_details_granted", previous["event_details_granted"])
             sealed, version = await svc.crypto.encrypt(
                 conn, account.user_id, TABLE + ":tokens", str(row["id"]), json.dumps(tokens)
             )
@@ -179,7 +190,7 @@ async def access_token(
                 version,
             )
         cache = await cache_of(svc, conn, account.user_id, row)
-    return str(tokens["access_token"]), row, cache
+    return str(tokens["access_token"]), row, cache, tokens.get("event_details_granted")
 
 
 @router.get("/calendars")
@@ -193,6 +204,7 @@ async def list_connections(
             base: dict[str, Any] = {
                 "provider": provider,
                 "available": calendars.configured(provider) is not None,
+                "event_details_granted": None,
             }
             matches = [row for row in rows if row["provider"] == provider]
             if not matches:
@@ -212,10 +224,15 @@ async def list_connections(
                 )
             for row in matches:
                 cache = await cache_of(svc, conn, account.user_id, row)
+                details_granted = None
+                if provider == "outlook" and row["token_enc"] is not None:
+                    tokens = await token_of(svc, conn, account.user_id, row)
+                    details_granted = tokens.get("event_details_granted")
                 items.append(
                     {
                         **base,
                         "connection_id": str(row["id"]),
+                        "event_details_granted": details_granted,
                         "account_label": account_label(row, cache),
                         "connected": row["token_enc"] is not None,
                         "authorization_pending": row["oauth_nonce"] is not None
@@ -248,7 +265,7 @@ async def decrypted_context(
     )
 
 
-def call_context(saved: dict[str, Any]) -> dict[str, str] | None:
+def call_context(saved: dict[str, Any]) -> dict[str, Any] | None:
     if "call_context" in saved:
         return saved["call_context"]
     # Earlier clients explicitly saved an interview application in this field.
@@ -257,10 +274,9 @@ def call_context(saved: dict[str, Any]) -> dict[str, str] | None:
     return None
 
 
-def target_key(target: dict[str, str]) -> tuple[str, str]:
-    if target["mode"] == "interview":
-        return "application_id", target["application_id"]
-    return "employer_id", target["employer_id"]
+def target_key(target: dict[str, Any]) -> tuple[str, str] | None:
+    field = "application_id" if target["mode"] == "interview" else "employer_id"
+    return (field, target[field]) if target[field] is not None else None
 
 
 async def accessible_targets(conn: Conn, keys: set[tuple[str, str]]) -> set[tuple[str, str]]:
@@ -274,6 +290,46 @@ async def accessible_targets(conn: Conn, keys: set[tuple[str, str]]) -> set[tupl
         [UUID(value) for kind, value in keys if kind == "employer_id"],
     )
     return {(row["kind"], str(row["id"])) for row in rows}
+
+
+async def visible_call_contexts(
+    conn: Conn, contexts: list[dict[str, Any] | None]
+) -> list[dict[str, Any] | None]:
+    keys = {key for target in contexts if target and (key := target_key(target))}
+    allowed = await accessible_targets(conn, keys)
+    document_ids = {
+        UUID(doc) for target in contexts if target for doc in target.get("material_ids", [])
+    }
+    documents: dict[str, str] = {}
+    if document_ids:
+        # Match the normal Call picker: ingested company documents with approved, active facts.
+        rows = await conn.fetch(
+            "select d.id, d.employer_id from app.company_documents d"
+            " where d.id=any($1::uuid[]) and d.work_log_id is null and d.status='ingested'"
+            " and exists(select 1 from app.memory_nodes n where n.employer_id=d.employer_id"
+            " and n.status='active' and n.source->>'type'='company_document'"
+            " and n.source->>'ref'=d.id::text)",
+            list(document_ids),
+        )
+        documents = {str(row["id"]): str(row["employer_id"]) for row in rows}
+    result: list[dict[str, Any] | None] = []
+    for target in contexts:
+        if target is None or ((key := target_key(target)) is not None and key not in allowed):
+            result.append(None)
+        elif target.get("material_ids"):
+            result.append(
+                {
+                    **target,
+                    "material_ids": [
+                        doc
+                        for doc in target["material_ids"]
+                        if documents.get(doc) == target["employer_id"]
+                    ],
+                }
+            )
+        else:
+            result.append(target)
+    return result
 
 
 @router.get("/calendars/events")
@@ -327,13 +383,11 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                         "all_day": event["all_day"],
                     }
                 )
-    keys = {target_key(item["call_context"]) for item in items if item["call_context"]}
-    if keys:
+    if any(item["call_context"] for item in items):
         async with svc.tx(user) as conn:
-            allowed = await accessible_targets(conn, keys)
-        for item in items:
-            if item["call_context"] and target_key(item["call_context"]) not in allowed:
-                item["call_context"] = None
+            visible = await visible_call_contexts(conn, [item["call_context"] for item in items])
+        for item, target in zip(items, visible, strict=True):
+            item["call_context"] = target
     items.sort(
         key=lambda item: (
             item["start"],
@@ -353,6 +407,7 @@ async def connect(
     user: UserDep,
     connection_id: UUID | None = None,
     add_account: bool = False,
+    event_details: bool = False,
 ) -> dict[str, str]:
     config = config_of(provider)
     if connection_id is not None and add_account:
@@ -376,7 +431,13 @@ async def connect(
             )
         else:
             row = None
-        outlook_read = outlook_read_retry(row)
+        request_details = provider == "outlook" and event_details
+        outlook_read = request_details or outlook_read_retry(row)
+        preserve = request_details and row is not None and row["token_enc"] is not None
+        previous_default = None
+        if preserve:
+            cache = await cache_of(svc, conn, account.user_id, row)
+            previous_default = cached_outlook_default(cache["calendars"])
         if row is None:
             row_id = await conn.fetchval(
                 "insert into app.calendar_connections"
@@ -407,6 +468,9 @@ async def connect(
                     "provider": provider,
                     "verifier": verifier,
                     "outlook_read": outlook_read,
+                    "event_details": request_details,
+                    "preserve": preserve,
+                    "previous_default": previous_default,
                     "nonce": nonce,
                 }
             ),
@@ -507,6 +571,24 @@ async def complete_callback(
                 outlook_read=pending.get("outlook_read", False),
             )
             available = await client.calendars(tokens["access_token"])
+            if pending.get("event_details") and tokens.get("event_details_granted") is not True:
+                raise CalendarError(
+                    "Microsoft did not grant read access to invitation details.", status=403
+                )
+            if pending.get("preserve"):
+                previous_default = pending.get("previous_default")
+                if not previous_default:
+                    old, _, _, _ = await access_token(
+                        svc, account, Principal(profile_id, "", None), client, row_id
+                    )
+                    previous_default = await client.outlook_default_calendar(old)
+                new_default = cached_outlook_default(available)
+                if not new_default:
+                    new_default = await client.outlook_default_calendar(tokens["access_token"])
+                if previous_default != new_default:
+                    raise CalendarError(
+                        "Select the original Outlook account to change its permissions.", status=409
+                    )
         async with user_tx(svc.pool, account_id) as conn:
             # Check nonce again under lock: disconnect/reconnect during provider exchange
             # cannot resurrect or replace a newer connection.
@@ -517,13 +599,22 @@ async def complete_callback(
             )
             if row is None:
                 raise HTTPException(409, "Calendar connection changed; reconnect")
-            # Reauthorization may choose another provider account. Without requesting
-            # identity scopes, clear old associations rather than matching unrelated IDs.
-            await conn.execute(
-                "delete from app.calendar_meeting_context where connection_id=$1", row_id
-            )
             token_enc, token_version = await svc.crypto.encrypt(
                 conn, account_id, TABLE + ":tokens", str(row_id), json.dumps(tokens)
+            )
+            if pending.get("preserve"):
+                await conn.execute(
+                    "update app.calendar_connections set status='active',oauth_nonce=null,"
+                    "token_enc=$2,token_key_version=$3,last_error=null,"
+                    "updated_at=now() where id=$1",
+                    row_id,
+                    token_enc,
+                    token_version,
+                )
+                return calendar_connected_page(provider)
+            # Regular reauthorization can pick another provider account. Clear its old associations.
+            await conn.execute(
+                "delete from app.calendar_meeting_context where connection_id=$1", row_id
             )
             cache_enc, cache_version = await svc.crypto.encrypt(
                 conn,
@@ -542,15 +633,27 @@ async def complete_callback(
                 cache_enc,
                 cache_version,
             )
-    except CalendarError as failure:
-        if failure.calendar_list_denied:
+    except (CalendarError, HTTPException) as failure:
+        if pending.get("preserve"):
+            # Clear only this attempt; a failed upgrade cannot alter the working original account.
+            async with user_tx(svc.pool, account_id) as conn:
+                await conn.execute(
+                    "update app.calendar_connections set oauth_nonce=null"
+                    " where id=$1 and oauth_nonce=$2",
+                    row_id,
+                    pending["nonce"],
+                )
+        if isinstance(failure, HTTPException):
+            raise
+        if failure.calendar_list_denied and not pending.get("preserve"):
             message = (
                 calendars.OUTLOOK_READ_DENIED
                 if pending.get("outlook_read")
                 else calendars.OUTLOOK_READ_RETRY
             )
             failure = CalendarError(message, reauthorize=True, status=failure.status)
-        await mark_failed(svc, account, row_id, failure, nonce=pending["nonce"])
+        if not pending.get("preserve"):
+            await mark_failed(svc, account, row_id, failure, nonce=pending["nonce"])
         raise HTTPException(failure.status, str(failure)) from failure
     return calendar_connected_page(provider)
 
@@ -612,7 +715,7 @@ async def sync(
     try:
         async with provider_http() as http:
             client = CalendarClient(config, http)
-            token, row, cache = await access_token(svc, account, user, client, original["id"])
+            token, row, cache, _ = await access_token(svc, account, user, client, original["id"])
             available = await client.calendars(token)
             allowed = {item["id"] for item in available}
             selected = list(row["selected_calendars"])
@@ -691,18 +794,77 @@ async def disconnect(
     }
 
 
-class InterviewCallContext(BaseModel):
+class PlannedGuest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    email: Annotated[str, AfterValidator(normalize_email)]
+    name: str = Field(default="", max_length=320)
+    screen: bool
+    control: bool
+
+    @model_validator(mode="after")
+    def control_requires_screen(self) -> Self:
+        if self.control and not self.screen:
+            raise ValueError("Guest control requires screen sharing")
+        return self
+
+
+class CalendarCallOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Serialize only explicitly saved choices. Missing values use the Call defaults at launch.
+    answer_style: Literal["bullets", "paragraph"] = "bullets"
+    response_length: Literal["default", "concise", "detailed"] = "default"
+    spoken_language: str = Field(default="en", min_length=2, max_length=16)
+    store_transcript: bool = True
+    guests: list[PlannedGuest] = Field(
+        default_factory=list[PlannedGuest], max_length=seats.MAX_GUESTS
+    )
+
+    @field_validator("guests")
+    @classmethod
+    def unique_guests(cls, guests: list[PlannedGuest]) -> list[PlannedGuest]:
+        if len({guest.email for guest in guests}) != len(guests):
+            raise ValueError("Select each assistant only once")
+        return guests
+
+
+class InterviewCallContext(CalendarCallOptions):
     mode: Literal["interview"]
-    application_id: UUID
+    application_id: UUID | None
 
 
-class WorkCallContext(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class WorkCallContext(CalendarCallOptions):
     mode: Literal["meeting", "standup"]
-    employer_id: UUID
+    employer_id: UUID | None
+    agenda: str | None = Field(default=None, max_length=2000)
+    material_ids: list[UUID] = Field(
+        default_factory=list[UUID], max_length=workplace.MAX_FOCUS_DOCUMENTS
+    )
+
+    @model_validator(mode="after")
+    def validate_materials(self) -> Self:
+        if self.material_ids and self.employer_id is None:
+            raise ValueError("Focused documents require a company")
+        if len(set(self.material_ids)) != len(self.material_ids):
+            raise ValueError("Select each document only once")
+        return self
+
+
+def merge_call_context(
+    previous: dict[str, Any] | None, submitted: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if not previous or submitted is None:
+        return submitted
+    remembered = {
+        key: value for key, value in previous.items() if key in CalendarCallOptions.model_fields
+    }
+    if previous["mode"] != "interview" and submitted["mode"] != "interview":
+        if "agenda" in previous:
+            remembered["agenda"] = previous["agenda"]
+        if previous["employer_id"] == submitted["employer_id"] and "material_ids" in previous:
+            remembered["material_ids"] = previous["material_ids"]
+    return {**remembered, **submitted}
 
 
 class MeetingContext(BaseModel):
@@ -730,6 +892,40 @@ async def selected_event(
     raise HTTPException(404, "Meeting is not in the selected calendar cache")
 
 
+@router.get("/calendars/{provider}/event-details")
+async def original_event_details(
+    provider: Provider,
+    response: Response,
+    svc: SvcDep,
+    account: AccountDep,
+    user: UserDep,
+    connection_id: UUID,
+    calendar_id: Annotated[str, Query(min_length=1, max_length=2000)],
+    instance_id: Annotated[str, Query(min_length=1, max_length=2000)],
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    async with svc.tx(account) as conn:
+        original = await connection(conn, provider, user.user_id, connection_id)
+        await selected_event(svc, conn, account.user_id, original, calendar_id, instance_id)
+    try:
+        async with provider_http() as http:
+            client = CalendarClient(config_of(provider), http)
+            token, current, _, grant = await access_token(svc, account, user, client, connection_id)
+            if current["updated_at"] != original["updated_at"]:
+                raise HTTPException(409, "Calendar connection changed; reopen this event")
+            details = await client.event_details(
+                token, calendar_id, instance_id, event_details_granted=grant
+            )
+    except CalendarError as failure:
+        raise HTTPException(failure.status, str(failure)) from failure
+    # A reconnect, deselection or disconnect during the network read invalidates its result.
+    async with svc.tx(account) as conn:
+        final = await connection(conn, provider, user.user_id, connection_id)
+        if final["updated_at"] != original["updated_at"] or final["status"] != "active":
+            raise HTTPException(409, "Calendar connection changed; reopen this event")
+    return dict(details)
+
+
 async def saved_event_context(
     svc: Services, conn: Conn, account_id: UUID, row_id: UUID, calendar_id: str, instance_id: str
 ) -> tuple[UUID | None, dict[str, Any]]:
@@ -743,6 +939,42 @@ async def saved_event_context(
     if record is None:
         return None, {}
     return record["id"], await decrypted_context(svc, conn, account_id, record)
+
+
+async def context_labels(
+    svc: Services, conn: Conn, profile_id: UUID, target: dict[str, Any] | None
+) -> tuple[str | None, list[str]]:
+    if not target or not (key := target_key(target)):
+        return None, []
+    if key[0] == "application_id":
+        label = await conn.fetchval(
+            "select company || ' · ' || role from app.applications where id=$1", UUID(key[1])
+        )
+        return label, []
+    employer = UUID(key[1])
+    label = await conn.fetchval(
+        "select name from app.employers where status='active' and id=$1", employer
+    )
+    material_labels: list[str] = []
+    if label and target.get("material_ids"):
+        rows = await conn.fetch(
+            "select id,name_enc,key_version from app.company_documents where employer_id=$1"
+            " and id=any($2::uuid[]) order by array_position($2::uuid[], id)",
+            employer,
+            [UUID(doc) for doc in target["material_ids"]],
+        )
+        for row in rows:
+            material_labels.append(
+                await svc.crypto.decrypt(
+                    conn,
+                    profile_id,
+                    "company_documents",
+                    str(row["id"]),
+                    bytes(row["name_enc"]),
+                    row["key_version"],
+                )
+            )
+    return label, material_labels
 
 
 @router.get("/calendars/{provider}/context")
@@ -763,12 +995,15 @@ async def event_context_detail(
         )
     application = saved.get("application_id")
     linked_session = saved.get("session_id")
-    target = call_context(saved)
-    keys: set[tuple[str, str]] = {target_key(target)} if target else set()
-    if application:
-        keys.add(("application_id", application))
     async with svc.tx(user) as conn:
-        allowed = await accessible_targets(conn, keys)
+        target, linked_app = await visible_call_contexts(
+            conn,
+            [
+                call_context(saved),
+                {"mode": "interview", "application_id": application} if application else None,
+            ],
+        )
+        target_label, material_labels = await context_labels(svc, conn, user.user_id, target)
         if linked_session and not await conn.fetchval(
             "select id from app.sessions where id=$1 and ended_at is not null and"
             " (private_context_account_id is null or private_context_account_id=$2)",
@@ -779,8 +1014,10 @@ async def event_context_detail(
     return {
         "calendar_id": calendar_id,
         "instance_id": instance_id,
-        "call_context": target if target and target_key(target) in allowed else None,
-        "application_id": application if ("application_id", application) in allowed else None,
+        "call_context": target,
+        "target_label": target_label,
+        "material_labels": material_labels,
+        "application_id": application if linked_app else None,
         "session_id": linked_session,
         "unfinished_actions": saved.get("unfinished_actions", []),
     }
@@ -795,11 +1032,26 @@ async def save_context(
     user: UserDep,
     connection_id: UUID | None = None,
 ) -> dict[str, bool]:
+    submitted = (
+        body.call_context.model_dump(mode="json", exclude_unset=True) if body.call_context else None
+    )
+    if submitted and "spoken_language" in submitted:
+        language = submitted["spoken_language"]
+        try:
+            validate_language(language, svc.settings.verified_call_languages)
+            if not recognition_supported(
+                language, svc.settings.deepgram_model, svc.settings.stt_providers
+            ):
+                raise ValueError(
+                    "Selected language is unavailable on the configured recognition paths."
+                )
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
     async with svc.tx(user) as conn:
-        if body.call_context is not None:
-            key = target_key(body.call_context.model_dump(mode="json"))
-            if key not in await accessible_targets(conn, {key}):
-                raise HTTPException(404, "Call context does not belong to this profile")
+        if submitted and (await visible_call_contexts(conn, [submitted]))[0] != submitted:
+            raise HTTPException(
+                404, "Call context or focused document is unavailable for this profile"
+            )
         if body.application_id and not await conn.fetchval(
             "select id from app.applications where id=$1", body.application_id
         ):
@@ -823,14 +1075,19 @@ async def save_context(
         updating_launch = "call_context" in body.model_fields_set
         if updating_launch:
             # A launch-only edit must preserve notes, call links and recurring action state.
-            saved.update(body.model_dump(mode="json", exclude_unset=True))
-            if isinstance(body.call_context, InterviewCallContext):
-                saved["application_id"] = str(body.call_context.application_id)
+            saved["call_context"] = merge_call_context(call_context(saved), submitted)
+            saved.update(body.model_dump(mode="json", exclude_unset=True, exclude={"call_context"}))
+            if submitted and submitted["mode"] == "interview":
+                saved["application_id"] = submitted["application_id"]
         else:
             # Original clients replace all preparation fields when they submit their form.
             saved.update(body.model_dump(mode="json", exclude={"call_context"}))
-            if saved.get("call_context") and saved["call_context"]["mode"] == "interview":
-                saved.pop("call_context")  # Reflect the explicit legacy application selection.
+            previous = saved.get("call_context")
+            if previous and previous["mode"] == "interview":
+                if saved["application_id"] is not None:
+                    previous["application_id"] = saved["application_id"]
+                elif previous["application_id"] is not None:
+                    saved.pop("call_context")  # The preparation form removed its application.
         sealed, version = await svc.crypto.encrypt(
             conn,
             account.user_id,

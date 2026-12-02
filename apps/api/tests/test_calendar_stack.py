@@ -4,7 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx2
 import pytest
@@ -53,6 +53,16 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
                     ]
                 },
             )
+        if request.url.path.endswith("/events/same"):
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "same",
+                    "subject": owner,
+                    "body": {"contentType": "text", "content": owner + " original agenda"},
+                    "location": {"displayName": "Board room"},
+                },
+            )
         assert request.url.path.endswith("/calendarView")
         return httpx2.Response(
             200,
@@ -75,7 +85,9 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
     assert (await api.client.get("/v1/me", headers=headers)).status_code == 200
     started = await asyncio.gather(
         *(
-            api.client.post("/v1/calendars/outlook/connect?add_account=true", headers=headers)
+            api.client.post(
+                "/v1/calendars/outlook/connect?add_account=true&event_details=true", headers=headers
+            )
             for _ in range(3)
         )
     )
@@ -101,10 +113,245 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
         assert sync.status_code == 200, sync.text
     events = (await api.client.get("/v1/calendars/events", headers=headers)).json()["items"]
     assert {e["account_label"] for e in events} == {f"outlook-{i}@example.test" for i in range(3)}
+    assert all("description" not in event for event in events)
+    detail_path = "/v1/calendars/outlook/event-details"
+    for i, row_id in enumerate(ids):
+        params = {"calendar_id": "default", "instance_id": "same", "connection_id": row_id}
+        detail = await api.client.get(detail_path, headers=headers, params=params)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["description"] == f"outlook-{i} original agenda"
+        assert detail.json()["location"] == "Board room"
+        assert "no-store" in detail.headers["cache-control"]
+    selected_event = {"calendar_id": "default", "instance_id": "same", "connection_id": ids[0]}
+    assert (
+        await api.client.get(
+            detail_path, headers=headers, params={**selected_event, "instance_id": "unknown"}
+        )
+    ).status_code == 404
+    _, other_headers = api.user()
+    assert (
+        await api.client.get(detail_path, headers=other_headers, params=selected_event)
+    ).status_code == 404
     owner = Principal(uid, "Owner", None)
     sources = await ask.calendar_sources(api.svc, owner, owner, core_ask.Scope())
     assert len(sources) == 3
     assert len({item["id"] for item in sources}) == 3
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_explicit_outlook_invitation_consent_preserves_original_mailbox(
+    api: Api, monkeypatch, legacy: bool
+) -> None:
+    import json
+
+    from copilot_core.auth import Principal
+
+    monkeypatch.setattr(
+        calendar,
+        "config_of",
+        lambda p: ProviderConfig(
+            p, "client", "secret", "https://example.test/v1/calendars/outlook/callback"
+        ),
+    )
+    proofs: list[str] = []
+    now = datetime.now(UTC)
+
+    def graph(request):
+        if request.url.path.endswith("/token"):
+            data = parse_qs(request.content.decode())
+            code = data["code"][0]
+            if code == "broken":
+                return httpx2.Response(400, json={"error": "invalid_grant"})
+            scope = "Calendars.ReadBasic" if code in ("original", "limited") else "Calendars.Read"
+            asked = data["scope"][0].split()
+            assert any(
+                x.endswith("Calendars.ReadBasic" if code == "original" else "Calendars.Read")
+                for x in asked
+            )
+            return httpx2.Response(
+                200,
+                json={
+                    "access_token": code,
+                    "refresh_token": code + "-refresh",
+                    "scope": scope,
+                },
+            )
+        token = request.headers["Authorization"].removeprefix("Bearer ")
+        default = "wrong-mailbox" if token == "other" else "original-mailbox"
+        if request.url.path.endswith("/me/calendar"):
+            proofs.append(token)
+            assert request.url.params["$select"] == "id"
+            return httpx2.Response(200, json={"id": default})
+        if request.url.path.endswith("/me/calendars"):
+            return httpx2.Response(
+                200,
+                json={
+                    "value": [
+                        {
+                            "id": default,
+                            "name": "My calendar",
+                            "isDefaultCalendar": True,
+                            **(
+                                {}
+                                if legacy
+                                else {"owner": {"address": "same-display@example.test"}}
+                            ),
+                        }
+                    ]
+                },
+            )
+        if request.url.path.endswith("/calendarView"):
+            return httpx2.Response(
+                200,
+                json={
+                    "value": [
+                        {
+                            "id": "same",
+                            "subject": "Review",
+                            "start": {"dateTime": now.isoformat()},
+                            "end": {"dateTime": (now + timedelta(hours=1)).isoformat()},
+                        }
+                    ]
+                },
+            )
+        assert request.url.path.endswith("/events/same")
+        has_body = "body" in request.url.params["$select"].split(",")
+        return httpx2.Response(
+            200,
+            json={
+                "id": "same",
+                "subject": "Review",
+                **(
+                    {"body": {"content": "Full invitation", "contentType": "text"}}
+                    if token == "upgraded" and has_body
+                    else {}
+                ),
+            },
+        )
+
+    monkeypatch.setattr(
+        calendar, "provider_http", lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(graph))
+    )
+    uid, headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    path = "/v1/calendars/outlook"
+
+    async def begin(params: dict):
+        response = await api.client.post(path + "/connect", headers=headers, params=params)
+        assert response.status_code == 200, response.text
+        return response.json()["connection_id"], parse_qs(
+            urlsplit(response.json()["authorization_url"]).query
+        )
+
+    async def callback(auth, **other):
+        return await api.client.get(path + "/callback", params={"state": auth["state"][0], **other})
+
+    row_id, original = await begin({})
+    assert (await callback(original, code="original")).status_code == 200
+    params = {"connection_id": row_id}
+    event = {"calendar_id": "original-mailbox", "instance_id": "same"}
+    event_params = {**params, **event}
+    account = Principal(uid, "", None)
+    if legacy:
+        # A pre-upgrade row has neither a remembered grant nor any labeled default calendar.
+        async with api.svc.tx(account) as conn:
+            row = await conn.fetchrow(
+                "select * from app.calendar_connections where id=$1", UUID(row_id)
+            )
+            tokens = await calendar.token_of(api.svc, conn, uid, row)
+            tokens.pop("event_details_granted")
+            cipher, version = await api.svc.crypto.encrypt(
+                conn, uid, "calendar_connections:tokens", row_id, json.dumps(tokens)
+            )
+            await conn.execute(
+                "update app.calendar_connections set token_enc=$2,token_key_version=$3 where id=$1",
+                UUID(row_id),
+                cipher,
+                version,
+            )
+    selected = await api.client.patch(
+        path + "/selection",
+        headers=headers,
+        params=params,
+        json={"calendar_ids": ["original-mailbox"]},
+    )
+    assert selected.status_code == 200
+    assert (
+        await api.client.post(path + "/sync", headers=headers, params=params)
+    ).status_code == 200
+    setup = {"mode": "meeting", "employer_id": None, "agenda": "Personal prep"}
+    assert (
+        await api.client.put(
+            path + "/context",
+            headers=headers,
+            params=params,
+            json={
+                **event,
+                "call_context": setup,
+                "unfinished_actions": ["Keep this note"],
+            },
+        )
+    ).status_code == 200
+
+    async def status():
+        items = (await api.client.get("/v1/calendars?all_accounts=true", headers=headers)).json()[
+            "items"
+        ]
+        return next(row for row in items if row["connection_id"] == row_id)
+
+    async def snapshot():
+        account_row = await api.admin.fetchrow(
+            "select token_enc,cache_enc,selected_calendars,last_sync_at"
+            " from app.calendar_connections where id=$1",
+            UUID(row_id),
+        )
+        assert account_row is not None
+        return account_row
+
+    baseline = await snapshot()
+    initial_grant = None if legacy else False
+    assert (await status())["event_details_granted"] is initial_grant
+    original_event = await api.client.get(
+        path + "/event-details", headers=headers, params=event_params
+    )
+    assert original_event.json()["needs_detail_consent"] is True
+    upgrade = {**params, "event_details": "true"}
+    for args, expected in [
+        ({"error": "access_denied"}, 400),
+        ({"code": "broken"}, 409),
+        ({"code": "limited"}, 403),
+        ({"code": "other"}, 409),
+    ]:
+        _, auth = await begin(upgrade)
+        assert (await status())["authorization_pending"]
+        assert auth["prompt"] == ["consent"]
+        assert any(x.endswith("Calendars.Read") for x in auth["scope"][0].split())
+        result = await callback(auth, **args)
+        assert result.status_code == expected, result.text
+        after = await status()
+        assert after["status"] == "active"
+        assert not after["authorization_pending"]
+        assert after["event_details_granted"] is initial_grant
+        assert await snapshot() == baseline
+
+    _, auth = await begin(upgrade)
+    assert (await callback(auth, code="upgraded")).status_code == 200
+    after = await status()
+    assert after["event_details_granted"] is True
+    assert not after["authorization_pending"]
+    saved = await snapshot()
+    assert saved["token_enc"] != baseline["token_enc"]
+    for key in ("cache_enc", "selected_calendars", "last_sync_at"):
+        assert saved[key] == baseline[key]
+    exact = await api.client.get(path + "/context", headers=headers, params=event_params)
+    assert exact.json()["call_context"] == setup
+    assert exact.json()["unfinished_actions"] == ["Keep this note"]
+    original_event = await api.client.get(
+        path + "/event-details", headers=headers, params=event_params
+    )
+    assert original_event.json()["needs_detail_consent"] is False
+    assert original_event.json()["description"] == "Full invitation"
+    assert proofs == (["original", "other", "original", "upgraded"] if legacy else [])
 
 
 async def test_multiple_calendar_accounts_keep_events_and_settings_separate(api: Api, monkeypatch):
@@ -731,28 +978,11 @@ async def test_preparation_correction_saved_notes_and_completed_recurring_action
     assert not api.take("session.create")
 
 
-async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api: Api) -> None:
+async def seed_agenda_connections(api: Api, owner: UUID) -> list[UUID]:
     import json
 
     from copilot_core.auth import Principal
 
-    owner, headers = api.user()
-    other, other_headers = api.user()
-    for h in (headers, other_headers):
-        await api.client.get("/v1/me", headers=h)
-    app_id, employer, foreign_employer = uuid4(), uuid4(), uuid4()
-    await api.admin.execute(
-        "insert into app.applications(id,user_id,company,role,jd_text)"
-        " values($1,$2,'Interview company','Role','JD')",
-        app_id,
-        owner,
-    )
-    for company, account in ((employer, owner), (foreign_employer, other)):
-        await api.admin.execute(
-            "insert into app.employers(id,user_id,name) values($1,$2,'Work company')",
-            company,
-            account,
-        )
     connections = [uuid4(), uuid4()]
     start = datetime.now(UTC) + timedelta(days=6)
     cache = {
@@ -785,6 +1015,28 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
                 sealed,
                 version,
             )
+    return connections
+
+
+async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api: Api) -> None:
+    owner, headers = api.user()
+    other, other_headers = api.user()
+    for h in (headers, other_headers):
+        await api.client.get("/v1/me", headers=h)
+    app_id, employer, foreign_employer = uuid4(), uuid4(), uuid4()
+    await api.admin.execute(
+        "insert into app.applications(id,user_id,company,role,jd_text)"
+        " values($1,$2,'Interview company','Role','JD')",
+        app_id,
+        owner,
+    )
+    for company, account in ((employer, owner), (foreign_employer, other)):
+        await api.admin.execute(
+            "insert into app.employers(id,user_id,name) values($1,$2,'Work company')",
+            company,
+            account,
+        )
+    connections = await seed_agenda_connections(api, owner)
     path = "/v1/calendars/google/context"
     event = {"calendar_id": "team", "instance_id": "future"}
     params = {"connection_id": str(connections[0])}
@@ -811,6 +1063,8 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
         "session_id": None,
         "unfinished_actions": [],
         "call_context": None,
+        "target_label": None,
+        "material_labels": [],
     }
     assert not await api.admin.fetchval(
         "select count(*) from app.calendar_meeting_context where user_id=$1", owner
@@ -830,6 +1084,7 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
     ).status_code == 200
     interview = {"mode": "interview", "application_id": str(app_id)}
     assert (await detail())["call_context"] == interview
+    assert (await detail())["target_label"] == "Interview company · Role"
     items = await agenda()
     assert items[(str(connections[0]), "future")]["call_context"] == interview
     assert items[(str(connections[0]), "all-day")]["call_context"] is None
@@ -849,6 +1104,8 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
             "session_id": None,
             "unfinished_actions": ["Bring notes"],
             "call_context": target,
+            "target_label": "Work company",
+            "material_labels": [],
         }
         assert (await agenda())[(str(connections[0]), "future")]["call_context"] == target
     # An old preparation form can edit the note without discarding a newer work-call choice.
@@ -888,6 +1145,145 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
     assert (await api.client.get(path, headers=headers, params=combined)).status_code == 404
     assert (await save({"call_context": None})).status_code == 404
     assert all(connection == str(connections[1]) for connection, _ in await agenda())
+    assert not api.take("session.create")
+
+
+async def test_full_event_call_setup_round_trips_and_filters_stale_document_focus(api: Api):
+    import json
+
+    owner, headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    connections = await seed_agenda_connections(api, owner)
+    path = "/v1/calendars/google/context"
+    params = {"connection_id": str(connections[0])}
+    event = {"calendar_id": "team", "instance_id": "future"}
+
+    async def save(body: dict):
+        return await api.client.put(path, headers=headers, params=params, json={**event, **body})
+
+    async def detail() -> dict:
+        result = await api.client.get(path, headers=headers, params={**params, **event})
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    async def agenda_target() -> dict | None:
+        items = (await api.client.get("/v1/calendars/events", headers=headers)).json()["items"]
+        return next(
+            item["call_context"]
+            for item in items
+            if item["connection_id"] == str(connections[0]) and item["instance_id"] == "future"
+        )
+
+    async def company_document(name: str) -> tuple[str, str]:
+        company = await api.client.post("/v1/employers", headers=headers, json={"name": name})
+        employer = company.json()["id"]
+        upload = await api.client.post(
+            f"/v1/employers/{employer}/documents",
+            headers={**headers, "content-type": "text/markdown", "x-file-name": "brief.md"},
+            content=b"# Meeting brief",
+        )
+        assert upload.status_code == 201, upload.text
+        doc = upload.json()["id"]
+        await api.admin.execute(
+            "update app.company_documents set status='ingested' where id=$1", UUID(doc)
+        )
+        await api.admin.execute(
+            "insert into app.memory_nodes(id,user_id,employer_id,kind,domain,title,summary,"
+            "body,source) values($1,$2,$3,'system','workplace','Fact','Fact','{}',$4)",
+            uuid4(),
+            owner,
+            UUID(employer),
+            json.dumps({"type": "company_document", "ref": doc}),
+        )
+        return employer, doc
+
+    employer, doc = await company_document("Event company")
+    other_employer, other_doc = await company_document("Other company")
+    minimal = {"mode": "standup", "employer_id": employer}
+    guest = {"email": "helper@example.test", "screen": True, "control": True}
+    options = {
+        "answer_style": "paragraph",
+        "response_length": "concise",
+        "spoken_language": "en",
+        "store_transcript": False,
+        "guests": [guest],
+    }
+    complete = {**minimal, **options, "agenda": "Review sign-off", "material_ids": [doc]}
+    assert (await save({"unfinished_actions": ["Prior note"]})).status_code == 200
+    response = await save({"call_context": complete})
+    assert response.status_code == 200, response.text
+    assert (await detail())["call_context"] == await agenda_target() == complete
+    assert (await detail())["unfinished_actions"] == ["Prior note"]
+    assert (await detail())["target_label"] == "Event company"
+    assert (await detail())["material_labels"] == ["brief.md"]
+    sealed = await api.admin.fetchval(
+        "select context_enc from app.calendar_meeting_context where connection_id=$1",
+        connections[0],
+    )
+    assert b"helper@example.test" not in bytes(sealed)
+    assert not api.take("session.create")
+    # Old clients may resave just a target or edit preparation notes on the same event.
+    assert (await save({"call_context": minimal})).status_code == 200
+    assert (await save({"unfinished_actions": ["Edited note"]})).status_code == 200
+    assert (await detail())["call_context"] == complete
+    # A target-only editor may change the company; its old document scope cannot carry over.
+    assert (
+        await save({"call_context": {**minimal, "employer_id": other_employer}})
+    ).status_code == 200
+    switched = (await detail())["call_context"]
+    assert "material_ids" not in switched
+    assert switched["employer_id"] == other_employer
+    assert switched["guests"] == [guest]
+    assert (await save({"call_context": complete})).status_code == 200
+    for extra, status in (
+        ({"material_ids": [other_doc]}, 404),
+        ({"material_ids": [str(uuid4())]}, 404),
+        ({"material_ids": [doc, doc]}, 422),
+        ({"employer_id": None, "material_ids": [doc]}, 422),
+        ({"agenda": "x" * 2001}, 422),
+        ({"guests": [guest, guest]}, 422),
+        ({"guests": [{**guest, "screen": False}]}, 422),
+        ({"spoken_language": "unavailable"}, 422),
+    ):
+        assert (await save({"call_context": {**complete, **extra}})).status_code == status
+    assert (await detail())["call_context"] == complete
+    await api.admin.execute(
+        "update app.memory_nodes set status='archived' where employer_id=$1 and source->>'ref'=$2",
+        UUID(employer),
+        doc,
+    )
+    filtered = {**complete, "material_ids": []}
+    assert (await detail())["call_context"] == await agenda_target() == filtered
+    assert (await detail())["material_labels"] == []
+    # An explicit clear must survive a later reappearance of the document.
+    edited = {**filtered, "agenda": None, "guests": []}
+    assert (await save({"call_context": edited})).status_code == 200
+    await api.admin.execute(
+        "update app.memory_nodes set status='active' where employer_id=$1 and source->>'ref'=$2",
+        UUID(employer),
+        doc,
+    )
+    assert (await detail())["call_context"] == edited
+    general = {"mode": "interview", "application_id": None}
+    assert (await save({"call_context": general})).status_code == 200
+    assert (await save({"unfinished_actions": ["Only notes changed"]})).status_code == 200
+    assert (
+        (await detail())["call_context"]
+        == await agenda_target()
+        == {
+            **general,
+            **options,
+            "guests": [],
+        }
+    )
+    assert (await detail())["application_id"] is None
+    assert (await save({"call_context": None})).status_code == 200
+    assert (await detail())["call_context"] is None
+    no_company = {"mode": "meeting", "employer_id": None, "material_ids": [], "agenda": ""}
+    assert (await save({"call_context": no_company})).status_code == 200
+    assert (await detail())["call_context"] == await agenda_target() == no_company
+    assert (await detail())["target_label"] is None
+    assert (await detail())["unfinished_actions"] == ["Only notes changed"]
     assert not api.take("session.create")
 
 

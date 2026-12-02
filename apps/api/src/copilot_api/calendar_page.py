@@ -23,6 +23,16 @@ _DETAILS = {
     ): _EXPIRED,
     "Calendar profile is no longer accessible": "Choose a profile you can access in CoRuby.",
     "Calendar authorization was declined": "Calendar access was declined. You can try again.",
+    "Select the original Outlook account to change its permissions.": (
+        "Choose the Microsoft account already connected to this calendar, then try again."
+    ),
+    "Microsoft could not verify the original Outlook calendar.": (
+        "CoRuby could not verify which Outlook account you selected. Try again from this event."
+    ),
+    "Microsoft did not grant read access to invitation details.": (
+        "Microsoft did not grant permission to read invitation details. "
+        "Your organization may require administrator approval."
+    ),
     "This calendar provider has not been configured on the server": _SETUP,
     "CoRuby's Google calendar sign-in needs attention from the app administrator.": _SETUP,
     "CoRuby's Outlook calendar sign-in needs attention from the app administrator.": _SETUP,
