@@ -170,7 +170,7 @@ async def mark_failed(
 
 async def access_token(
     svc: Services, account: Principal, user: Principal, client: CalendarClient, connection_id: UUID
-) -> tuple[str, Any, dict[str, Any], bool | None]:
+) -> tuple[str, Any, dict[str, Any], bool | None, bool | None]:
     # Serialize refresh-token rotation and commit it before subsequent provider calls,
     # so a failed event fetch cannot roll back a successfully rotated refresh token.
     async with svc.tx(account) as conn:
@@ -179,8 +179,9 @@ async def access_token(
         if float(tokens["expires_at"]) <= datetime.now(UTC).timestamp() + 60:
             previous = tokens
             tokens = await client.tokens(refresh_token=str(previous["refresh_token"]))
-            if "event_details_granted" in previous:
-                tokens.setdefault("event_details_granted", previous["event_details_granted"])
+            for grant in ("event_details_granted", "shared_calendars_granted"):
+                if grant in previous:
+                    tokens.setdefault(grant, previous[grant])
             sealed, version = await svc.crypto.encrypt(
                 conn, account.user_id, TABLE + ":tokens", str(row["id"]), json.dumps(tokens)
             )
@@ -191,7 +192,13 @@ async def access_token(
                 version,
             )
         cache = await cache_of(svc, conn, account.user_id, row)
-    return str(tokens["access_token"]), row, cache, tokens.get("event_details_granted")
+    return (
+        str(tokens["access_token"]),
+        row,
+        cache,
+        tokens.get("event_details_granted"),
+        tokens.get("shared_calendars_granted"),
+    )
 
 
 @router.get("/calendars")
@@ -206,6 +213,8 @@ async def list_connections(
                 "provider": provider,
                 "available": calendars.configured(provider) is not None,
                 "event_details_granted": None,
+                "shared_calendars_granted": None,
+                "outlook_shared_consent_required": False,
             }
             matches = [row for row in rows if row["provider"] == provider]
             if not matches:
@@ -226,14 +235,21 @@ async def list_connections(
             for row in matches:
                 cache = await cache_of(svc, conn, account.user_id, row)
                 details_granted = None
+                shared_granted = None
                 if provider == "outlook" and row["token_enc"] is not None:
                     tokens = await token_of(svc, conn, account.user_id, row)
                     details_granted = tokens.get("event_details_granted")
+                    shared_granted = tokens.get("shared_calendars_granted")
                 items.append(
                     {
                         **base,
                         "connection_id": str(row["id"]),
                         "event_details_granted": details_granted,
+                        "shared_calendars_granted": shared_granted,
+                        "outlook_shared_consent_required": bool(
+                            cache.get("shared_consent_calendars")
+                        )
+                        and shared_granted is not True,
                         "account_label": account_label(row, cache),
                         "connected": row["token_enc"] is not None,
                         "authorization_pending": row["oauth_nonce"] is not None
@@ -409,8 +425,11 @@ async def connect(
     connection_id: UUID | None = None,
     add_account: bool = False,
     event_details: bool = False,
+    shared_calendars: bool = False,
 ) -> dict[str, str]:
     config = config_of(provider)
+    if shared_calendars and provider != "outlook":
+        raise HTTPException(422, "Shared calendar consent applies only to Outlook")
     if connection_id is not None and add_account:
         raise HTTPException(422, "Choose an existing connection or add a new account")
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(64)
@@ -433,8 +452,16 @@ async def connect(
         else:
             row = None
         request_details = provider == "outlook" and event_details
-        outlook_read = request_details or outlook_read_retry(row)
-        preserve = request_details and row is not None and row["token_enc"] is not None
+        outlook_read = request_details or shared_calendars or outlook_read_retry(row)
+        preserve = (
+            (request_details or shared_calendars)
+            and row is not None
+            and row["token_enc"] is not None
+        )
+        # Re-request an existing shared grant along with invitation access to keep the same rights.
+        if preserve and request_details and not shared_calendars:
+            previous_tokens = await token_of(svc, conn, account.user_id, row)
+            shared_calendars = previous_tokens.get("shared_calendars_granted") is True
         previous_default = None
         if preserve:
             cache = await cache_of(svc, conn, account.user_id, row)
@@ -470,6 +497,7 @@ async def connect(
                     "verifier": verifier,
                     "outlook_read": outlook_read,
                     "event_details": request_details,
+                    "shared_calendars": shared_calendars,
                     "preserve": preserve,
                     "previous_default": previous_default,
                     "nonce": nonce,
@@ -479,7 +507,12 @@ async def connect(
         )
     return {
         "authorization_url": calendars.authorization_url(
-            config, state, verifier, choose_account=add_account, outlook_read=outlook_read
+            config,
+            state,
+            verifier,
+            choose_account=add_account,
+            outlook_read=outlook_read,
+            shared_calendars=shared_calendars,
         ),
         "connection_id": str(row_id),
     }
@@ -551,8 +584,16 @@ async def complete_callback(
                 code=code,
                 verifier=pending["verifier"],
                 outlook_read=pending.get("outlook_read", False),
+                shared_calendars=pending.get("shared_calendars", False),
             )
             available = await client.calendars(tokens["access_token"])
+            if (
+                pending.get("shared_calendars")
+                and tokens.get("shared_calendars_granted") is not True
+            ):
+                raise CalendarError(
+                    "Microsoft did not grant read access to shared calendars.", status=403
+                )
             if pending.get("event_details") and tokens.get("event_details_granted") is not True:
                 raise CalendarError(
                     "Microsoft did not grant read access to invitation details.", status=403
@@ -560,7 +601,7 @@ async def complete_callback(
             if pending.get("preserve"):
                 previous_default = pending.get("previous_default")
                 if not previous_default:
-                    old, _, _, _ = await access_token(
+                    old, _, _, _, _ = await access_token(
                         svc, account, Principal(profile_id, "", None), client, row_id
                     )
                     previous_default = await client.outlook_default_calendar(old)
@@ -575,7 +616,7 @@ async def complete_callback(
             # Check nonce again under lock: disconnect/reconnect during provider exchange
             # cannot resurrect or replace a newer connection.
             row = await conn.fetchrow(
-                "select id from app.calendar_connections where id=$1 and oauth_nonce=$2 for update",
+                "select * from app.calendar_connections where id=$1 and oauth_nonce=$2 for update",
                 row_id,
                 pending["nonce"],
             )
@@ -585,6 +626,28 @@ async def complete_callback(
                 conn, account_id, TABLE + ":tokens", str(row_id), json.dumps(tokens)
             )
             if pending.get("preserve"):
+                if pending.get("shared_calendars"):
+                    # New permissions may expose more calendars. Keep the last events and every
+                    # selected calendar, even if the provider temporarily omits it from the list.
+                    cache = await cache_of(svc, conn, account_id, row)
+                    listed = {item["id"] for item in available}
+                    calendars_list = available + [
+                        item
+                        for item in cache["calendars"]
+                        if item["id"] in row["selected_calendars"] and item["id"] not in listed
+                    ]
+                    if calendars_list != cache["calendars"]:
+                        cache["calendars"] = calendars_list
+                        cache_enc, cache_version = await svc.crypto.encrypt(
+                            conn, account_id, TABLE + ":cache", str(row_id), json.dumps(cache)
+                        )
+                        await conn.execute(
+                            "update app.calendar_connections set cache_enc=$2,cache_key_version=$3"
+                            " where id=$1",
+                            row_id,
+                            cache_enc,
+                            cache_version,
+                        )
                 await conn.execute(
                     "update app.calendar_connections set status='active',oauth_nonce=null,"
                     "token_enc=$2,token_key_version=$3,last_error=null,"
@@ -640,6 +703,152 @@ async def complete_callback(
     return calendar_connected_page(provider)
 
 
+SHARED_CALENDAR_WARNING = "Allow shared calendar access in Outlook to sync shared events."
+
+
+def synced_calendar_ids(cache: dict[str, Any]) -> set[str]:
+    # For older caches, only an event proves its selected calendar has been read.
+    return set(cache.get("synced_calendars", (e["calendar_id"] for e in cache["events"])))
+
+
+async def refresh_selected(
+    svc: Services, account: Principal, user: Principal, row: Any, *, fill_only: bool
+) -> dict[str, Any]:
+    provider, row_id = row["provider"], row["id"]
+    async with provider_http() as http:
+        client = CalendarClient(config_of(provider), http)
+        token, current, cache, _, shared_grant = await access_token(
+            svc, account, user, client, row_id
+        )
+        if current["updated_at"] != row["updated_at"]:
+            raise HTTPException(409, "Calendar connection changed; refresh again")
+        selected = list(row["selected_calendars"])
+        available = cache["calendars"] if fill_only else await client.calendars(token)
+        by_id = {item["id"]: item for item in available}
+        # Keep missing selected folders in the picker until the user unchecks them.
+        missing = set(selected).difference(by_id)
+        old_folders = {item["id"]: item for item in cache["calendars"]}
+        for folder in selected:
+            if folder in missing:
+                by_id[folder] = {
+                    **old_folders.get(folder, {"id": folder, "name": "Calendar"}),
+                    "unavailable": True,
+                }
+        available = list(by_id.values())
+        covered = synced_calendar_ids(cache).intersection(selected)
+        needs_consent = set(cache.get("shared_consent_calendars", [])).intersection(selected)
+        events = [e for e in cache["events"] if e["calendar_id"] in selected]
+        now = datetime.now(UTC)
+        changed = False
+        fetched = False
+        temporary_failure: CalendarError | None = None
+        warning = None
+        if shared_grant is True:
+            needs_consent.clear()
+        for calendar_id in selected:
+            fill_key = None
+            if calendar_id in missing or by_id[calendar_id].get("unavailable"):
+                covered.discard(calendar_id)
+                needs_consent.discard(calendar_id)
+                events = [e for e in events if e["calendar_id"] != calendar_id]
+                warning = (
+                    "A selected calendar is no longer available. Uncheck it in calendar settings."
+                )
+                changed = True
+                continue
+            if fill_only:
+                if calendar_id in covered:
+                    continue
+                # Unchecking and rechecking a folder must not bypass its refresh limit.
+                digest = hashlib.sha256(calendar_id.encode()).hexdigest()
+                fill_key = f"calendar:fill:{row_id}:{shared_grant is True}:{digest}"
+                if not await svc.valkey.set(fill_key, "1", ex=300, nx=True):
+                    if await svc.valkey.get(fill_key) in (b"shared_consent", "shared_consent"):
+                        needs_consent.add(calendar_id)
+                    warning = "Calendar selection saved. Refresh again in a few minutes."
+                    continue
+            try:
+                incoming = await client.events(
+                    token, calendar_id, now - timedelta(days=1), now + timedelta(days=14)
+                )
+            except CalendarError as failure:
+                if not failure.event_access_denied:
+                    if failure.reauthorize or (not fill_only and not failure.temporary):
+                        raise
+                    warning = str(failure)
+                    if not fill_only:
+                        temporary_failure = failure
+                        continue
+                    changed = True
+                    break
+                # A denied folder cannot invalidate the other calendars on this mailbox.
+                default_id = cached_outlook_default(available)
+                shared = by_id[calendar_id].get(
+                    "is_shared", default_id is not None and calendar_id != default_id
+                )
+                if provider == "outlook" and shared and shared_grant is not True:
+                    needs_consent.add(calendar_id)
+                    if fill_key:
+                        await svc.valkey.set(fill_key, "shared_consent", xx=True, keepttl=True)
+                else:
+                    needs_consent.discard(calendar_id)
+                covered.discard(calendar_id)
+                events = [e for e in events if e["calendar_id"] != calendar_id]
+                warning = str(failure)
+            else:
+                retained = [e for e in events if e["calendar_id"] != calendar_id]
+                if len(retained) + len(incoming) > calendars.MAX_EVENTS:
+                    if not fill_only:
+                        raise CalendarError("Selected calendars exceed the synchronization limit")
+                    warning = "Selected calendars exceed the synchronization limit"
+                    changed = True
+                    break
+                events = retained + incoming
+                covered.add(calendar_id)
+                needs_consent.discard(calendar_id)
+                fetched = True
+            changed = True
+    if temporary_failure and not changed:
+        raise temporary_failure
+    if needs_consent:
+        warning = SHARED_CALENDAR_WARNING
+    result: dict[str, Any] = {"selected_calendars": selected, "selection_synced": True}
+    if warning:
+        result["sync_warning"] = warning
+    if needs_consent:
+        result["outlook_shared_consent_required"] = True
+    if fill_only and not changed:
+        return result
+    cache.update(
+        calendars=available,
+        events=events,
+        synced_calendars=sorted(covered),
+        shared_consent_calendars=sorted(needs_consent),
+    )
+    async with svc.tx(account) as conn:
+        latest = await connection(conn, provider, user.user_id, row_id, lock=True)
+        if latest["updated_at"] != row["updated_at"]:
+            raise HTTPException(
+                409, "Calendar connection changed during synchronization; refresh again"
+            )
+        sealed, version = await svc.crypto.encrypt(
+            conn, account.user_id, TABLE + ":cache", str(row_id), json.dumps(cache)
+        )
+        synced_at = row["last_sync_at"] if fill_only and row["last_sync_at"] else now
+        if (not fetched and warning) or (temporary_failure and row["last_sync_at"]):
+            synced_at = row["last_sync_at"]
+        await conn.execute(
+            "update app.calendar_connections set cache_enc=$2,cache_key_version=$3,"
+            "last_sync_at=$4,status='active',last_error=$5,updated_at=now() where id=$1",
+            row_id,
+            sealed,
+            version,
+            synced_at,
+            warning,
+        )
+    return {**result, "event_count": len(events), "synced_at": now}
+
+
 @router.patch("/calendars/{provider}/selection")
 async def select_calendars(
     provider: Provider,
@@ -649,32 +858,94 @@ async def select_calendars(
     user: UserDep,
     connection_id: UUID | None = None,
 ) -> dict[str, Any]:
-    selected = list(dict.fromkeys(body.calendar_ids))
+    return await update_selection(provider, body.calendar_ids, svc, account, user, connection_id)
+
+
+@router.post("/calendars/{provider}/selection/retry")
+async def retry_calendar_selection(
+    provider: Provider,
+    svc: SvcDep,
+    account: AccountDep,
+    user: UserDep,
+    connection_id: UUID | None = None,
+) -> dict[str, Any]:
+    return await update_selection(provider, None, svc, account, user, connection_id)
+
+
+async def update_selection(
+    provider: Provider,
+    requested: list[str] | None,
+    svc: Services,
+    account: Principal,
+    user: Principal,
+    connection_id: UUID | None,
+) -> dict[str, Any]:
     async with svc.tx(account) as conn:
         row = await connection(conn, provider, user.user_id, connection_id, lock=True)
         cache = await cache_of(svc, conn, account.user_id, row)
-        allowed = {item["id"] for item in cache.get("calendars", [])}
+        previous = list(row["selected_calendars"])
+        selected = previous if requested is None else list(dict.fromkeys(requested))
+        allowed = {item["id"] for item in cache["calendars"]}
         if any(value not in allowed for value in selected):
             raise HTTPException(422, "Choose calendars from this connection")
-        if set(selected) == set(row["selected_calendars"]):
-            return {"selected_calendars": list(row["selected_calendars"])}
-        retained = set(row["selected_calendars"]).intersection(selected)
-        cache["events"] = [
-            event for event in cache.get("events", []) if event.get("calendar_id") in retained
-        ]
-        sealed, version = await svc.crypto.encrypt(
-            conn, account.user_id, TABLE + ":cache", str(row["id"]), json.dumps(cache)
-        )
-        await conn.execute(
-            "update app.calendar_connections set selected_calendars=$2,cache_enc=$3,"
-            "cache_key_version=$4,last_sync_at=$5,updated_at=now() where id=$1",
-            row["id"],
-            selected,
-            sealed,
-            version,
-            row["last_sync_at"] if cache["events"] else None,
-        )
-    return {"selected_calendars": selected}
+        if set(selected) != set(previous):
+            retained = set(previous).intersection(selected)
+            cache["synced_calendars"] = sorted(synced_calendar_ids(cache).intersection(retained))
+            cache["shared_consent_calendars"] = sorted(
+                retained.intersection(cache.get("shared_consent_calendars", []))
+            )
+            cache["events"] = [e for e in cache["events"] if e["calendar_id"] in retained]
+            cache["calendars"] = [
+                item
+                for item in cache["calendars"]
+                if not item.get("unavailable") or item["id"] in selected
+            ]
+            sealed, version = await svc.crypto.encrypt(
+                conn, account.user_id, TABLE + ":cache", str(row["id"]), json.dumps(cache)
+            )
+            row = await conn.fetchrow(
+                "update app.calendar_connections set selected_calendars=$2,cache_enc=$3,"
+                "cache_key_version=$4,last_sync_at=$5,last_error=case when status='active' then $6"
+                " else last_error end,updated_at=now() where id=$1 returning *",
+                row["id"],
+                selected,
+                sealed,
+                version,
+                row["last_sync_at"] if cache["synced_calendars"] else None,
+                SHARED_CALENDAR_WARNING if cache["shared_consent_calendars"] else None,
+            )
+            assert row is not None  # The transaction holds this row for update.
+        else:
+            selected = previous
+    result = {"selected_calendars": selected, "selection_synced": True}
+    if not selected or set(selected).issubset(synced_calendar_ids(cache)):
+        return result
+    if row["token_enc"] is None or row["status"] != "active":
+        return {
+            **result,
+            "sync_warning": row["last_error"] or "Connect the calendar to sync events.",
+        }
+    try:
+        return await refresh_selected(svc, account, user, row, fill_only=True)
+    except CalendarError as failure:
+        if failure.reauthorize:
+            await mark_failed(
+                svc, account, row["id"], failure, expected_updated_at=row["updated_at"]
+            )
+        else:
+            async with svc.tx(account) as conn:
+                await conn.execute(
+                    "update app.calendar_connections set last_error=$2"
+                    " where id=$1 and updated_at=$3",
+                    row["id"],
+                    str(failure),
+                    row["updated_at"],
+                )
+        return {**result, "sync_warning": str(failure)}
+    except HTTPException as failure:
+        if failure.status_code == 503:
+            return {**result, "sync_warning": failure.detail}
+        raise
 
 
 @router.post("/calendars/{provider}/sync")
@@ -685,63 +956,23 @@ async def sync(
     user: UserDep,
     connection_id: UUID | None = None,
 ) -> dict[str, Any]:
-    config = config_of(provider)
+    config_of(provider)
     async with svc.tx(account) as conn:
         original = await connection(conn, provider, user.user_id, connection_id)
-    # No periodic jobs: explicit refresh is bounded to once per five minutes per connection.
-    if not await svc.valkey.set(f"calendar:sync:{original['id']}", "1", ex=300, nx=True):
-        remaining = max(1, int(await svc.valkey.ttl(f"calendar:sync:{original['id']}")))
+    key = f"calendar:sync:{original['id']}"
+    if not await svc.valkey.set(key, "1", ex=300, nx=True):
+        remaining = max(1, int(await svc.valkey.ttl(key)))
         raise HTTPException(
             429, "Calendar sync is on cooldown", headers={"Retry-After": str(remaining)}
         )
     try:
-        async with provider_http() as http:
-            client = CalendarClient(config, http)
-            token, row, cache, _ = await access_token(svc, account, user, client, original["id"])
-            available = await client.calendars(token)
-            allowed = {item["id"] for item in available}
-            selected = list(row["selected_calendars"])
-            if any(value not in allowed for value in selected):
-                raise CalendarError(
-                    "A selected calendar is no longer available; select calendars again"
-                )
-            now = datetime.now(UTC)
-            events: list[dict[str, Any]] = []
-            for calendar_id in selected:
-                events.extend(
-                    await client.events(
-                        token, calendar_id, now - timedelta(days=1), now + timedelta(days=14)
-                    )
-                )
-                if len(events) > calendars.MAX_EVENTS:
-                    raise CalendarError("Selected calendars exceed the synchronization limit")
-            cache = {"calendars": available, "events": events}
-        async with svc.tx(account) as conn:
-            current = await connection(conn, provider, user.user_id, original["id"], lock=True)
-            if current["id"] != row["id"] or current["updated_at"] != row["updated_at"]:
-                raise HTTPException(
-                    409, "Calendar connection changed during synchronization; refresh again"
-                )
-            sealed, version = await svc.crypto.encrypt(
-                conn, account.user_id, TABLE + ":cache", str(row["id"]), json.dumps(cache)
-            )
-            await conn.execute(
-                "update app.calendar_connections set cache_enc=$2,cache_key_version=$3,"
-                "last_sync_at=now(),status='active',last_error=null,updated_at=now() where id=$1",
-                row["id"],
-                sealed,
-                version,
-            )
+        result = await refresh_selected(svc, account, user, original, fill_only=False)
     except CalendarError as failure:
         await mark_failed(
             svc, account, original["id"], failure, expected_updated_at=original["updated_at"]
         )
         raise HTTPException(failure.status, str(failure)) from failure
-    return {
-        "event_count": len(events),
-        "synced_at": now.isoformat(),
-        "next_sync_at": await next_sync(svc, original["id"]),
-    }
+    return {**result, "next_sync_at": await next_sync(svc, original["id"])}
 
 
 @router.delete("/calendars/{provider}")
@@ -892,7 +1123,9 @@ async def original_event_details(
     try:
         async with provider_http() as http:
             client = CalendarClient(config_of(provider), http)
-            token, current, _, grant = await access_token(svc, account, user, client, connection_id)
+            token, current, _, grant, _ = await access_token(
+                svc, account, user, client, connection_id
+            )
             if current["updated_at"] != original["updated_at"]:
                 raise HTTPException(409, "Calendar connection changed; reopen this event")
             details = await client.event_details(

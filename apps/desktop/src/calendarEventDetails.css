@@ -1,12 +1,14 @@
 .calendar-event-detail { display: grid; gap: 16px; min-width: 0; color: var(--text); }
 .calendar-event-detail h3 { margin: 0; font: inherit; font-weight: 650; font-size: var(--text-md); }
 .event-detail-original { min-width: 0; }
-.event-detail-heading { display: flex; align-items: center; gap: 8px; }
+.event-detail-heading { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 9px; }
 .event-detail-source, .event-detail-muted, .event-detail-retry { color: var(--text-2); font-size: var(--text-sm); line-height: 1.5; }
-.event-detail-source { margin: 4px 0 0 26px; overflow-wrap: anywhere; }
+.event-detail-source { margin: 1px 0 0; overflow-wrap: anywhere; }
 .event-detail-muted { margin: 8px 0 0; }
 .event-detail-description { margin: 14px 0 0; }
-.event-detail-prose { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; user-select: text; }
+.event-detail-description h4 { margin: 0; font: inherit; font-size: var(--text-sm); font-weight: 650; }
+.event-detail-description p { margin: 4px 0 0; }
+.event-detail-prose { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; user-select: text; }
 .event-detail-fields { display: grid; gap: 8px; margin: 12px 0 0; min-width: 0; font-size: var(--text-sm); }
 .event-detail-field { display: grid; grid-template-columns: minmax(6.7rem, 28%) minmax(0, 1fr); align-items: baseline; gap: 8px; }
 .event-detail-field dt { color: var(--text-2); }
@@ -14,21 +16,43 @@
 .event-detail-field dd { color: var(--text); user-select: text; }
 .event-detail-field ul { list-style: none; }
 .event-detail-field li + li { margin-top: 3px; }
+.event-detail-original .event-detail-fields { border-top: 1px solid var(--border); padding-top: 10px; gap: 6px; }
+.event-detail-original .event-detail-field { grid-template-columns: 6.25em minmax(0, 1fr); line-height: 1.45; }
+.event-detail-attendees { display: flex; flex-wrap: wrap; gap: 1px 5px; }
+.event-detail-attendees li { min-width: 0; }
+.event-detail-attendees li + li { margin-top: 0; }
+.event-detail-attendees li:not(:last-child)::after { content: ","; }
 .event-detail-source-link { text-decoration: none; }
 .event-detail-setup { min-width: 0; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); padding: 13px 15px; }
-.event-detail-join { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; width: fit-content; max-width: 100%; }
+.event-detail-setup-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.event-detail-setup-heading .calendar-event-actions { min-width: 0; gap: 6px; }
+.event-detail-setup-heading [role="status"] { width: 100%; color: var(--text-2); font-size: var(--text-sm); }
+.event-detail-join { display: grid; grid-template-columns: minmax(0, auto) auto; align-items: center; gap: 3px 6px; width: fit-content; max-width: 100%; }
 .event-detail-join .event-detail-copied { color: var(--success); }
 .event-detail-link-notice { grid-column: 1 / -1; }
 .event-detail-consent, .event-detail-retry { display: flex; align-items: center; gap: 6px; }
 .event-detail-consent p { margin: 0; }
 .event-detail-consent .ui-icon-btn, .event-detail-retry .ui-icon-btn { flex-shrink: 0; }
-.event-detail-url { min-width: 0; overflow-wrap: anywhere; color: var(--accent); text-decoration: underline; }
+.event-detail-url {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+.event-detail-url[data-address] { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: top; }
+.event-detail-prose .event-detail-url[data-address] { max-width: min(calc(100% - 0.75em), 48ch); }
+.event-detail-location { display: flex; align-items: baseline; gap: 1px; max-width: 100%; overflow-x: auto; scrollbar-width: thin; }
+.event-detail-location > * { flex: none; min-width: 0; max-width: 70%; white-space: pre; text-overflow: ellipsis; overflow: hidden; }
+.event-detail-location > a[data-address] { flex-shrink: 1; min-width: min(8ch, 100%); max-width: 50%; }
+.event-detail-location > :is(a, span):only-child { max-width: 100%; }
+.event-detail-location > a:focus-visible { outline-offset: -2px; }
 .event-detail-url:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .event-detail-retry { margin-top: 9px; }
 .ui-dialog:has(.calendar-event-detail) .ui-dialog-title { overflow-wrap: anywhere; }
 .ui-dialog:has(.calendar-event-detail) .calendar-event-actions { margin: 0; }
 @media (max-width: 400px) {
   .event-detail-field { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .event-detail-original .event-detail-field { gap: 5px; }
   .event-detail-fields { gap: 8px; }
   .event-detail-setup { padding: 11px; }
 }

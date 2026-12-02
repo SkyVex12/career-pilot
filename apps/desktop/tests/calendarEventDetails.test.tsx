@@ -46,6 +46,7 @@ it("shows the original invitation alongside the exact saved call setup and reval
   for (const value of ["Team · Work account", original.description, "Atlas room", "Jordan", "Ada", "Ali"]) {
     expect(invite.getByText(value)).toBeVisible();
   }
+  expect(invite.getByText("Atlas room").closest("a")).toBeNull();
   const header = invite.getByRole("heading", { name: "Google Calendar" }).closest("header")!;
   const source = within(header).getByRole("link", { name: "Open in Google Calendar" });
   expect(source).toHaveAttribute("title", "Open in Google Calendar");
@@ -55,7 +56,8 @@ it("shows the original invitation alongside the exact saved call setup and reval
   expect(source.textContent).toBe("");
   expect(source.querySelector("svg")).toBeTruthy();
   const clipboard = vi.spyOn(navigator.clipboard, "writeText");
-  const copy = invite.getByRole("button", { name: "Copy meeting link" });
+  const meetingField = within(invite.getByText("Meeting link", { selector: "dt" }).parentElement!);
+  const copy = meetingField.getByRole("button", { name: "Copy meeting link" });
   expect(copy).toHaveAttribute("title", "Copy meeting link");
   expect(copy.textContent).toBe("");
   const copyGlyph = copy.innerHTML;
@@ -68,7 +70,9 @@ it("shows the original invitation alongside the exact saved call setup and reval
   expect(copy.textContent).toBe("");
   expect(invite.getByRole("status")).toHaveClass("ui-visually-hidden");
   expect(invite.getByRole("status")).toHaveTextContent("Meeting link copied.");
-  const meetingLink = invite.getByRole("link", { name: original.meeting_url });
+  const meetingLink = meetingField.getByRole("link", { name: original.meeting_url });
+  expect(meetingLink.textContent).toBe(original.meeting_url);
+  expect(meetingLink).toHaveAttribute("title", original.meeting_url);
   expect(meetingLink).toHaveAttribute("href", original.meeting_url);
   expect(meetingLink).toHaveAttribute("target", "_blank");
   expect(meetingLink).toHaveAttribute("rel", "noopener noreferrer");
@@ -78,15 +82,124 @@ it("shows the original invitation alongside the exact saved call setup and reval
   await user.keyboard("{Enter}");
   expect(opens()).toEqual([{ cmd: "open_calendar_meeting_url", args: { url: original.meeting_url } }]);
   expect(props.onStart).not.toHaveBeenCalled();
-  const setup = within(within(dialog).getByRole("region", { name: "CoRuby call setup" }));
+  const [setupRegion, invitationRegion] = within(dialog).getAllByRole("region");
+  expect(setupRegion).toHaveAccessibleName("CoRuby call setup");
+  expect(invitationRegion).toHaveAccessibleName("Calendar invitation");
+  const setup = within(setupRegion);
+  expect(setup.getByRole("button", { name: "Edit setup" })).toHaveTextContent("Edit setup");
+  const start = setup.getByRole("button", { name: "Start call" });
+  expect(start).toHaveTextContent("Start call");
+  expect(start).toHaveClass("ui-btn-primary");
   for (const value of ["Work", "Acme Studio", "Budget sign-off", "Budget brief", "Paragraphs", "Concise", "Off"]) {
     expect(setup.getByText(value)).toBeVisible();
   }
   expect(setup.getByText(/Riley.*Screen view/)).toBeVisible();
   expect(setup.getByText(new Intl.DisplayNames(undefined, { type: "language" }).of("es")!)).toBeVisible();
-  await user.click(within(dialog).getByRole("button", { name: "Start call" }));
+  await user.click(start);
   expect(props.onStart).toHaveBeenCalledWith("Quarterly planning", context);
   expect(props.onClose).toHaveBeenCalledTimes(1);
+});
+
+it("opens embedded description and location links and copies the whole meeting URL", async () => {
+  const user = userEvent.setup();
+  const meetingUrl = "https://teams.microsoft.com/l/meetup-join/" + "a".repeat(180) + "?context=%7B%22Tid%22%3A%22test%22%7D#join";
+  const safeLink = "https://nam12.safelinks.protection.outlook.com/?url=" + encodeURIComponent(meetingUrl) + "&data=original%2Fvalue";
+  const notes = "http://docs.example.test/Weekly_(notes)";
+  const directions = "https://office.example.test/map?floor=3&room=Atlas#north";
+  const shortHost = "www.example.test/schedule";
+  const description = `Read (${notes}), then join ${safeLink}.
+Questions? mailto:team@example.test or file:///public/notes.txt
+
+Schedule: ${shortHost}. Contact user@www.example.test or refer to sub.www.example.test.`;
+  ipc.api("GET", /^\/calendars\/outlook\/event-details$/, () => ({
+    ...original, description, location: "Atlas room · " + directions, provider_url: null, meeting_url: meetingUrl,
+  }));
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => none);
+  render(<CalendarEventDetails event={{ ...event, provider: "outlook" }} {...callbacks()} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  const invite = within(within(dialog).getByRole("region", { name: "Calendar invitation" }));
+  const invitationUrls = [notes, safeLink, "https://" + shortHost, directions];
+  const destinations = [...invitationUrls, meetingUrl];
+  const labels = [notes, safeLink, shortHost, directions, meetingUrl];
+  expect(invite.getByRole("heading", { name: "Details" })).toBeVisible();
+  expect(invite.getAllByRole("link")).toHaveLength(labels.length);
+  const links = labels.map(label => invite.getByRole("link", { name: label }));
+  expect(links.map(link => link.textContent)).toEqual(labels);
+  expect(links.map(link => link.getAttribute("href"))).toEqual(destinations);
+  expect(links.map(link => link.title)).toEqual(destinations);
+  expect(links[0].closest("p")?.textContent).toBe(description);
+  expect(links[3].closest("dd")).toHaveTextContent("Atlas room ·");
+  for (const link of links) {
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    await user.click(link);
+  }
+  expect(ipc.calls.filter(call => call.cmd === "open_calendar_invitation_url").map(call => call.args.url))
+    .toEqual(invitationUrls);
+  expect(ipc.calls.filter(call => call.cmd === "open_calendar_meeting_url").map(call => call.args.url)).toEqual([meetingUrl]);
+  const clipboard = vi.spyOn(navigator.clipboard, "writeText");
+  await user.click(invite.getByRole("button", { name: "Copy meeting link" }));
+  expect(clipboard).toHaveBeenCalledWith(meetingUrl);
+});
+
+it("uses the full provider destination behind short description and location labels", async () => {
+  const documentUrl = "https://docs.example.test/report?document=" + "d".repeat(220);
+  const venue = "https://venue.example.test/directions?reservation=" + "r".repeat(510);
+  const plain = "Read the agenda, then call reception. Displayed as text: https://example.test/incomplete";
+  ipc.api("GET", apiEvent, () => ({
+    ...original, provider_url: null, meeting_url: null, description: plain, location: "Atlas boardroom",
+    description_runs: [{ text: "Read " }, { text: "the agenda", href: documentUrl }, { text: ", then " },
+      { text: "call reception", href: "tel:+15555550100" }, { text: ". Displayed as text: https://example.test/incomplete" }],
+    location_runs: [{ text: "Atlas boardroom", href: venue }],
+  }));
+  ipc.api("GET", apiSetup, () => none);
+  render(<CalendarEventDetails event={event} {...callbacks()} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  const invite = within(within(dialog).getByRole("region", { name: "Calendar invitation" }));
+  expect(invite.getAllByRole("link")).toHaveLength(2);
+  const agenda = invite.getByRole("link", { name: "the agenda" });
+  expect(agenda).toHaveAttribute("href", documentUrl);
+  expect(agenda).toHaveAttribute("title", documentUrl);
+  expect(agenda.closest("p")).toHaveTextContent(plain);
+  const location = invite.getByRole("link", { name: "Atlas boardroom" });
+  expect(location).toHaveAttribute("href", venue);
+  expect(location).toHaveAttribute("title", venue);
+});
+
+it("shows the actual Outlook Safe Link when a provider supplies a URL as its display text", async () => {
+  const user = userEvent.setup();
+  const shownByProvider = "https://teams.microsoft.com/l/meetup-join/123?context=team";
+  const destination = "https://nam12.safelinks.protection.outlook.com/?url=" + encodeURIComponent(shownByProvider) + "&data=opaque";
+  ipc.api("GET", /^\/calendars\/outlook\/event-details$/, () => ({
+    ...original, meeting_url: null, provider_url: null,
+    location: shownByProvider, location_runs: [{ text: shownByProvider, href: destination }],
+  }));
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => none);
+  render(<CalendarEventDetails event={{ ...event, provider: "outlook" }} {...callbacks()} />);
+  const link = await screen.findByRole("link", { name: destination });
+  expect(link.textContent).toBe(destination);
+  expect(link).toHaveAttribute("href", destination);
+  expect(link).toHaveAttribute("title", destination);
+  await user.click(link);
+  expect(ipc.calls.filter(call => call.cmd === "open_calendar_invitation_url").map(call => call.args.url)).toEqual([destination]);
+});
+
+it("offers call setup above an unconfigured invitation and opens the editor for that event", async () => {
+  const props = callbacks();
+  ipc.api("GET", apiEvent, () => original);
+  ipc.api("GET", apiSetup, () => none);
+  render(<CalendarEventDetails event={event} {...props} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  const panel = within(within(dialog).getByRole("region", { name: "CoRuby call setup" }));
+  const setUp = panel.getByRole("button", { name: "Set up call" });
+  expect(setUp).toHaveTextContent("Set up call");
+  expect(panel.queryByRole("button", { name: "Start call" })).toBeNull();
+  await userEvent.click(setUp);
+  expect(props.onEdit).toHaveBeenCalledWith({
+    provider: event.provider, connection_id: event.connection_id, calendar_id: event.calendar_id,
+    instance_id: event.instance_id, title: original.title, context: null,
+  });
+  expect(props.onStart).not.toHaveBeenCalled();
 });
 
 it("preserves browser navigation, and handles a desktop open failure with a copy or retry", async () => {
@@ -95,6 +208,7 @@ it("preserves browser navigation, and handles a desktop open failure with a copy
   ipc.api("GET", apiSetup, () => none);
   render(<CalendarEventDetails event={event} {...callbacks()} />);
   const link = await screen.findByRole("link", { name: original.meeting_url });
+  expect(link).toHaveAttribute("title", original.meeting_url);
   const native = vi.spyOn(api, "inTauri", "get").mockReturnValue(false);
   const browserClick = vi.fn((e: MouseEvent) => { expect(e.defaultPrevented).toBe(false); e.preventDefault(); });
   window.addEventListener("click", browserClick, { once: true });
@@ -137,7 +251,7 @@ it("keeps clipboard failure visible, allows a keyboard retry, and resets the che
   const copy = await screen.findByRole("button", { name: "Copy meeting link" });
   const glyph = copy.innerHTML;
   await user.click(copy);
-  const status = await screen.findByText("Select the meeting link and copy it manually.");
+  const status = await screen.findByText("Try copying the meeting link again.");
   expect(status).toBeVisible();
   expect(status).not.toHaveClass("ui-visually-hidden");
   expect(copy).toHaveFocus();
@@ -147,7 +261,9 @@ it("keeps clipboard failure visible, allows a keyboard retry, and resets the che
   expect(await screen.findByText("Meeting link copied.")).toHaveClass("ui-visually-hidden");
   expect(copy.innerHTML).not.toBe(glyph);
   rerender(<CalendarEventDetails event={{ ...event, instance_id: "second" }} {...props} />);
-  expect(await screen.findByRole("link", { name: otherUrl })).toBeVisible();
+  const nextMeeting = await screen.findByTitle(otherUrl);
+  expect(nextMeeting).toHaveAccessibleName(otherUrl);
+  expect(nextMeeting).toHaveAttribute("href", otherUrl);
   const nextCopy = screen.getByRole("button", { name: "Copy meeting link" });
   expect(nextCopy.innerHTML).toBe(glyph);
   expect(screen.queryByText("Meeting link copied.")).toBeNull();
@@ -275,13 +391,20 @@ it("rechecks the original Outlook invitation only after that account grants acce
   expect(ipc.apiCalls("PUT")).toHaveLength(0);
 });
 
-it.each(["https://video.internal/room", "https://meetinghost/room",
-  "https://10.2.3.4:8443/room", "https://[fd00::2]/room"])("opens and copies a company-hosted meeting at %s", async meeting_url => {
+it.each([
+  "https://video.internal/room",
+  "https://meetinghost/room",
+  "https://10.2.3.4:8443/room",
+  "https://[fd00::2]/room",
+  "https://us02web.zoom.us/j/123456789?pwd=meeting",
+])("displays, opens and copies the original meeting URL at %s", async meeting_url => {
   const user = userEvent.setup();
   ipc.api("GET", apiEvent, () => ({ ...original, meeting_url }));
   ipc.api("GET", apiSetup, () => none);
   render(<CalendarEventDetails event={event} {...callbacks()} />);
   const link = await screen.findByRole("link", { name: meeting_url });
+  expect(link.textContent).toBe(meeting_url);
+  expect(link).toHaveAttribute("title", meeting_url);
   expect(link).toHaveAttribute("href", meeting_url);
   const clipboard = vi.spyOn(navigator.clipboard, "writeText");
   await user.click(screen.getByRole("button", { name: "Copy meeting link" }));

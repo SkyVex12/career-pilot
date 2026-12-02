@@ -48,12 +48,14 @@ it("offers reconnect when a retained calendar connection needs new consent", asy
   ipc.api("GET", /^\/calendars$/, () => ({ items: [{ provider: "google", available: true, connected: true, status: "reauth_required", calendars: [], selected_calendars: [] }] }));
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
   render(<MeetingPreparation />); openPreparation();
-  const reconnect = await screen.findByRole("button", { name: "Reconnect calendar" });
+  const tile = await screen.findByRole("button", { name: "Manage Google Calendar" });
+  expect(tile).toHaveAccessibleDescription("Reconnect needed");
+  const account = openAccount("Google");
+  const reconnect = account.getByRole("button", { name: "Reconnect calendar" });
   expectActionIcon(reconnect);
   expect(reconnect).toBeEnabled();
   expect(reconnect).toHaveAccessibleDescription(/sign in.*read-only access/i);
-  expect(screen.getByText("Reconnect needed")).toBeVisible();
-  expectActionIcon(screen.getByRole("button", { name: "Disconnect" }));
+  expectActionIcon(account.getByRole("button", { name: "Disconnect" }));
   expect(screen.queryByText("1 calendar connected")).not.toBeInTheDocument();
 });
 
@@ -62,20 +64,24 @@ it("explains read-only consent and retries only the affected Outlook account", a
   const retryMessage = "Reconnect in CoRuby to allow read-only calendar access.";
   const deniedMessage = "Open Outlook on the web to check the selected account's calendar.";
   ipc.api("GET", /^\/calendars$/, () => ({ items: [
-    { ...base, connection_id: "first", outlook_read_consent_required: true, last_error: retryMessage },
-    { ...base, connection_id: "second", outlook_read_consent_required: false, last_error: deniedMessage },
+    { ...base, connection_id: "first", account_label: "Office", outlook_read_consent_required: true, last_error: retryMessage },
+    { ...base, connection_id: "second", account_label: "Personal", outlook_read_consent_required: false, last_error: deniedMessage },
   ] }));
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
   ipc.api("POST", /^\/calendars\/outlook\/connect$/, () => ({ connection_id: "first", authorization_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize" }));
   render(<MeetingPreparation />); openPreparation();
-  const allow = await screen.findByRole("button", { name: "Allow read-only access" });
+  await screen.findByRole("group", { name: "Calendar accounts" });
+  const denied = openAccount("Outlook", "Personal");
+  expect(denied.getByText(deniedMessage)).toBeVisible();
+  expect(denied.getByRole("button", { name: "Reconnect calendar" })).toBeEnabled();
+  fireEvent.click(denied.getByRole("button", { name: "Close" }));
+  const account = openAccount("Outlook", "Office");
+  const allow = account.getByRole("button", { name: "Allow read-only access" });
   expectActionIcon(allow);
   expect(allow).toHaveAccessibleDescription(/Microsoft will ask for permission/);
   expectActionIcon(within(allow.closest<HTMLElement>("[role=group]")!).getByRole("button", { name: "Cancel connection" }));
   expect(screen.getByText(/Microsoft will ask for permission to read your calendars/)).toBeVisible();
   expect(screen.queryByText(retryMessage)).not.toBeInTheDocument();
-  expect(screen.getByText(deniedMessage)).toBeVisible();
-  expect(screen.getByRole("button", { name: "Reconnect calendar" })).toBeEnabled();
   expect(ipc.apiCalls("POST")).toHaveLength(0);
   fireEvent.click(allow);
   await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/outlook/connect?connection_id=first"]));
@@ -89,7 +95,9 @@ it("closes a successful disconnect even if refresh fails and removes disconnecte
     return { provider_consent_removal_required: false };
   });
   render(<MeetingPreparation />); openPreparation();
-  fireEvent.click(await screen.findByRole("button", { name: "Disconnect" }));
+  await screen.findByRole("group", { name: "Calendar accounts" });
+  const account = openAccount("Google");
+  fireEvent.click(account.getByRole("button", { name: "Disconnect" }));
   const dialog = await screen.findByRole("alertdialog");
   const confirm = within(dialog).getByRole("button", { name: "Disconnect" });
   expect(confirm).toHaveTextContent("Disconnect");
@@ -98,7 +106,8 @@ it("closes a successful disconnect even if refresh fails and removes disconnecte
   expect(await screen.findByText("Refresh offline")).toBeVisible();
   expectActionIcon(screen.getByRole("button", { name: "Retry loading calendar" }));
   expect(screen.queryByText("Private calendar")).not.toBeInTheDocument();
-  expect(screen.getByText("Not connected")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Manage Google Calendar" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Add calendar account" })).toBeVisible();
   expect(ipc.apiCalls("DELETE")).toHaveLength(1);
 });
 
@@ -108,7 +117,9 @@ it("clears calendar settings immediately when the active profile changes", async
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
   const props = { view: settingsView(), running: false, onSaved: () => {}, update: { state: "none" } as const, check: { busy: false, error: null, start: () => {} }, section: "account" as const };
   const view = render(<SettingsScreen {...props} profileScope="account/first" />); openPreparation();
-  expect(await screen.findByText("First profile calendar")).toBeVisible();
+  await screen.findByRole("group", { name: "Calendar accounts" });
+  const account = openAccount("Google");
+  expect(account.getByRole("checkbox", { name: "First profile calendar" })).toBeVisible();
   ipc.api("GET", /^\/calendars$/, () => ({ items: [] }));
   view.rerender(<SettingsScreen {...props} profileScope="account/second" />);
   expect(screen.queryByText("First profile calendar")).not.toBeInTheDocument();
@@ -146,13 +157,9 @@ it.each([[false, false], [true, true]])("requests invitation access when connect
     connection_id: "new", authorization_url: "https://login.microsoftonline.com/authorize",
   }));
   render(<MeetingPreparation standalone={standalone} />);
-  if (standalone) {
-    fireEvent.click(await screen.findByRole("button", { name: "Add calendar account" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Outlook Calendar" }));
-  } else {
-    openPreparation();
-    fireEvent.click(await screen.findByRole("button", { name: "Connect read-only calendar" }));
-  }
+  if (!standalone) openPreparation();
+  fireEvent.click(await screen.findByRole("button", { name: "Add calendar account" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Outlook Calendar" }));
   const path = "/calendars/outlook/connect?" + (additional ? "add_account=true&" : "") + "event_details=true";
   await waitFor(() => expect(ipc.apiCalls("POST").map(c => c.path)).toEqual([path]));
   expect(ipc.calls.filter(c => c.cmd === "open_calendar_authorization")).toHaveLength(1);
@@ -165,10 +172,9 @@ it("opens provider consent only on explicit connect", async () => {
   render(<MeetingPreparation/>);
   const disclosure = screen.getByText("Meeting preparation").closest("details")!;
   disclosure.open = true; fireEvent(disclosure, new Event("toggle"));
-  const connect = await screen.findByRole("button",{name:"Connect read-only calendar"});
-  expectActionIcon(connect);
+  fireEvent.click(await screen.findByRole("button", { name: "Add calendar account" }));
   expect(ipc.calls.some(c => c.cmd === "open_calendar_authorization")).toBe(false);
-  fireEvent.click(connect);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Google Calendar" }));
   await waitFor(() => expect(ipc.calls.find(c => c.cmd === "open_calendar_authorization")?.args.url).toBe("https://accounts.google.com/o/oauth2/v2/auth?state=opaque"));
 });
 
@@ -214,7 +220,8 @@ it("does not open a previous profile’s delayed calendar authorization", async 
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
   ipc.api("POST", /^\/calendars\/google\/connect$/, () => new Promise(resolve => { authorize = resolve; }));
   const view = render(<MeetingPreparation />); openPreparation();
-  fireEvent.click(await screen.findByRole("button", { name: "Connect read-only calendar" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add calendar account" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Google Calendar" }));
   await waitFor(() => expect(authorize).toBeDefined());
   view.unmount();
   const reads = ipc.apiCalls("GET").length;
@@ -239,10 +246,10 @@ function calendarData(connections: () => unknown[]) {
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ items: [], connections: [] }));
 }
 
-function manageAccounts() {
-  const details = screen.getByText("Calendar connections").closest("details")!;
-  details.open = true;
-  fireEvent(details, new Event("toggle"));
+function openAccount(provider: "Google" | "Outlook", label?: string) {
+  const name = `Manage ${provider} Calendar`;
+  fireEvent.click(screen.getByRole("button", { name: label ? `${name} · ${label}` : name }));
+  return within(screen.getByRole("dialog", { name }));
 }
 
 it("recognizes a second account's completed consent without focus or manual refresh", async () => {
@@ -250,8 +257,7 @@ it("recognizes a second account's completed consent without focus or manual refr
   calendarData(() => added ? [googleAccount, { ...googleAccount, connection_id: "second", account_label: "Work" }] : [googleAccount]);
   ipc.api("POST", /^\/calendars\/google\/connect$/, () => ({ connection_id: "second", authorization_url: "https://accounts.google.com/consent" }));
   render(<MeetingPreparation standalone />);
-  await screen.findByText("Personal");
-  manageAccounts();
+  await screen.findByRole("button", { name: "Manage Google Calendar · Personal" });
   vi.useFakeTimers();
   try {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add calendar account" })); });
@@ -297,12 +303,13 @@ it.each([
     failed = true;
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
     expect(screen.queryByText("Waiting for sign-in")).toBeNull();
+    const account = openAccount("Outlook", "Second account");
     if (readConsent) {
-      expect(screen.getByRole("button", { name: "Allow read-only access" })).toBeEnabled();
-      expect(screen.getByText(/Microsoft will ask for permission/)).toBeVisible();
+      expect(account.getByRole("button", { name: "Allow read-only access" })).toBeEnabled();
+      expect(account.getByText(/Microsoft will ask for permission/)).toBeVisible();
     } else {
-      expect(screen.getByText(detail)).toBeVisible();
-      expect(screen.getByRole("button", { name: "Connect read-only calendar" })).toBeEnabled();
+      expect(account.getByText(detail)).toBeVisible();
+      expect(account.getByRole("button", { name: "Connect read-only calendar" })).toBeEnabled();
     }
     expect(screen.getByTestId("synced-calendar")).toHaveTextContent("0");
     const reads = ipc.apiCalls("GET").length;
@@ -330,24 +337,24 @@ it("waits for a fresh retry, refreshes another account and stops on an identical
     return { next_sync_at: next };
   });
   render(<MeetingPreparation standalone />);
-  await screen.findByText("Office");
-  manageAccounts();
+  await screen.findByRole("button", { name: "Manage Outlook Calendar · Office" });
+  const account = openAccount("Outlook", "Office");
   vi.useFakeTimers();
   try {
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Allow read-only access" })); });
+    await act(async () => { fireEvent.click(account.getByRole("button", { name: "Allow read-only access" })); });
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
-    expect(screen.getByText("Waiting for sign-in")).toBeVisible();
-    expect(screen.getByText(/Microsoft will ask for permission/)).toBeVisible();
+    expect(account.getByText("Waiting for sign-in")).toBeVisible();
+    expect(account.getByText(/Microsoft will ask for permission/)).toBeVisible();
     vi.setSystemTime(Date.parse(next) + 100);
     await act(async () => { window.dispatchEvent(new Event("focus")); });
     expect(ipc.apiCalls("POST").map(c => c.path)).toEqual([
       "/calendars/outlook/connect?connection_id=outlook-retry", "/calendars/google/sync?connection_id=first",
     ]);
-    expect(screen.getByText("Waiting for sign-in")).toBeVisible();
+    expect(account.getByText("Waiting for sign-in")).toBeVisible();
     pending = false;
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
-    expect(screen.queryByText("Waiting for sign-in")).toBeNull();
-    expect(screen.getByRole("button", { name: "Allow read-only access" })).toBeEnabled();
+    expect(account.queryByText("Waiting for sign-in")).toBeNull();
+    expect(account.getByRole("button", { name: "Allow read-only access" })).toBeEnabled();
     const reads = ipc.apiCalls("GET").length;
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     expect(ipc.apiCalls("GET")).toHaveLength(reads);
@@ -380,8 +387,10 @@ it("ends one declined watch while a second provider is still waiting", async () 
     expect(screen.getAllByText("Waiting for sign-in")).toHaveLength(2);
     state.google = "failure";
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
-    expect(screen.getByText("Google consent declined")).toBeVisible();
     expect(screen.getAllByText("Waiting for sign-in")).toHaveLength(1);
+    const account = openAccount("Google");
+    expect(account.getByText("Google consent declined")).toBeVisible();
+    fireEvent.click(account.getByRole("button", { name: "Close" }));
     state.outlook = "success";
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
     expect(screen.queryByText("Waiting for sign-in")).toBeNull();
@@ -394,7 +403,9 @@ it("expires consent polling and releases its focus listener", async () => {
   ipc.api("POST", /^\/calendars\/google\/connect$/, () => ({ connection_id: "first", authorization_url: "https://accounts.google.com/consent" }));
   render(<MeetingPreparation />);
   openPreparation();
-  const connect = await screen.findByRole("button", { name: "Connect read-only calendar" });
+  await screen.findByRole("group", { name: "Calendar accounts" });
+  const account = openAccount("Google", "Personal");
+  const connect = account.getByRole("button", { name: "Connect read-only calendar" });
   vi.useFakeTimers();
   try {
     await act(async () => { fireEvent.click(connect); });
@@ -416,9 +427,11 @@ it("ignores a late authorization check after leaving the profile", async () => {
   ipc.api("POST", /^\/calendars\/google\/connect$/, () => ({ connection_id: "first", authorization_url: "https://accounts.google.com/consent" }));
   const view = render(<MeetingPreparation />);
   openPreparation();
-  const connect = await screen.findByRole("button", { name: "Connect read-only calendar" });
+  await screen.findByRole("group", { name: "Calendar accounts" });
+  const account = openAccount("Google", "Personal");
+  const connect = account.getByRole("button", { name: "Connect read-only calendar" });
   await act(async () => { fireEvent.click(connect); });
-  await screen.findByText("Waiting for sign-in");
+  await account.findByText("Waiting for sign-in");
   let finish!: (result: unknown) => void;
   ipc.api("GET", /^\/calendars$/, () => new Promise(resolve => { finish = resolve; }));
   await act(async () => { window.dispatchEvent(new Event("focus")); });
@@ -444,7 +457,7 @@ it("retains the selected account's manual sync in embedded meeting preparation",
     });
     render(<MeetingPreparation />);
     await act(async () => { openPreparation(); });
-    const work = within(screen.getByRole("group", { name: "Google Calendar · Work" }));
+    const work = openAccount("Google", "Work");
     const cooling = work.getByRole("button", { name: /Sync available at/ });
     expectActionIcon(cooling);
     expect(cooling).toBeDisabled();
@@ -500,34 +513,67 @@ it("refreshes eligible saved accounts once while another account cools down", as
   expect(ipc.apiCalls("POST")).toHaveLength(2);
 });
 
-it("refreshes status with no connected accounts and starts the chosen provider only from the plus menu", async () => {
+it("shows a labeled Add tile in the empty account group and starts only the chosen provider", async () => {
   const disconnected = { ...googleAccount, connection_id: null, account_label: null, connected: false, status: "disconnected", selected_calendars: [] };
   calendarData(() => [{ ...disconnected, available: false }, { ...disconnected, provider: "outlook" }]);
   ipc.api("POST", /^\/calendars\/outlook\/connect$/, () => ({
     connection_id: "new-outlook", authorization_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
   }));
   render(<MeetingPreparation standalone />);
-  const add = await screen.findByRole("button", { name: "Add calendar account" });
+  const section = await screen.findByRole("region", { name: "Calendar connections" });
+  const accounts = within(section).getByRole("group", { name: "Calendar accounts" });
+  const add = within(accounts).getByRole("button", { name: "Add calendar account" });
   const reads = () => ipc.apiCalls("GET").filter(call => call.path === "/calendars?all_accounts=true").length;
   const before = reads();
-  expectActionIcon(add);
+  expect(add).toBeVisible();
+  expect(add).toHaveTextContent("Add calendar");
+  expect(add).toHaveAttribute("aria-haspopup", "menu");
+  expect(within(section).getAllByRole("button")).toEqual([add]);
   const refresh = screen.getByRole("button", { name: "Refresh calendar" });
   await waitFor(() => expect(refresh).toBeEnabled());
   await act(async () => { fireEvent.click(refresh); });
   expect(reads()).toBeGreaterThan(before);
   expect(ipc.apiCalls("POST")).toHaveLength(0);
   fireEvent.click(add);
+  expect(add).toHaveAttribute("aria-expanded", "true");
   const google = screen.getByRole("menuitem", { name: /Google Calendar/ });
   expect(google.matches(":disabled, [aria-disabled='true']")).toBe(true);
   fireEvent.click(screen.getByRole("menuitem", { name: /Outlook Calendar/ }));
   await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/outlook/connect?event_details=true"]));
 });
 
+it("returns to the Add tile after removing the last account and can reopen its provider menu by keyboard", async () => {
+  let connected = true;
+  calendarData(() => [connected ? googleAccount : {
+    ...googleAccount, connection_id: null, account_label: null, connected: false, status: "disconnected",
+  }]);
+  ipc.api("DELETE", /^\/calendars\/google$/, () => { connected = false; return {}; });
+  render(<MeetingPreparation standalone />);
+  const accountTile = await screen.findByRole("button", { name: "Manage Google Calendar · Personal" });
+  const accounts = screen.getByRole("group", { name: "Calendar accounts" });
+  accountTile.focus();
+  const settings = openAccount("Google", "Personal");
+  fireEvent.click(settings.getByRole("button", { name: "Disconnect" }));
+  const confirmation = await screen.findByRole("alertdialog", { name: "Disconnect calendar?" });
+  fireEvent.click(within(confirmation).getByRole("button", { name: "Disconnect" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  const add = within(accounts).getByRole("button", { name: "Add calendar account" });
+  expect(within(accounts).getAllByRole("button")).toEqual([add]);
+  await waitFor(() => expect(add).toHaveFocus());
+  fireEvent.keyDown(add, { key: "ArrowDown" });
+  const google = screen.getByRole("menuitem", { name: "Google Calendar" });
+  expect(google).toHaveFocus();
+  fireEvent.keyDown(google, { key: "Escape" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(add).toHaveFocus();
+  expect(ipc.apiCalls("POST")).toHaveLength(0);
+});
+
 it("fits the account menu on either side of the trigger within the scroller", async () => {
   calendarData(() => [{ ...googleAccount, last_sync_at: new Date().toISOString() }]);
   const { container } = render(<div style={{ overflowY: "auto" }}><MeetingPreparation standalone /></div>);
   const add = await screen.findByRole("button", { name: "Add calendar account" });
-  const anchor = add.closest<HTMLElement>(".calendar-manage-add")!;
+  const anchor = add.closest<HTMLElement>(".calendar-add-tile")!;
   const scroller = container.firstElementChild!;
   vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({ top: 100, bottom: 500 } as DOMRect);
   const here = vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue({ top: 437, bottom: 469 } as DOMRect);
@@ -575,10 +621,11 @@ it("syncs a newly selected calendar only after its selection is saved", async ()
     return { next_sync_at: next };
   });
   render(<MeetingPreparation standalone />);
-  await screen.findByText("Personal");
-  manageAccounts();
-  fireEvent.click(screen.getByRole("checkbox", { name: "My calendar" }));
+  await screen.findByRole("button", { name: "Manage Google Calendar · Personal" });
+  const account = openAccount("Google", "Personal");
+  fireEvent.click(account.getByRole("checkbox", { name: "My calendar" }));
   await waitFor(() => expect(finishSave).toBeDefined());
+  fireEvent.click(account.getByRole("button", { name: "Close" }));
   fireEvent.click(screen.getByRole("button", { name: "Refresh calendar" }));
   expect(ipc.apiCalls("POST")).toHaveLength(0);
   await act(async () => { finishSave(); });
@@ -597,22 +644,28 @@ it("edits preparation, selection and disconnect for the chosen account of the sa
   ipc.api("PATCH", /^\/calendars\/google\/selection$/, () => { selected = []; return {}; });
   ipc.api("DELETE", /^\/calendars\/google$/, () => { showWork = false; return {}; });
   render(<MeetingPreparation standalone />);
-  await screen.findByText("Work");
+  const section = await screen.findByRole("region", { name: "Calendar connections" });
+  const accounts = within(section).getByRole("group", { name: "Calendar accounts" });
+  const personal = within(accounts).getByRole("button", { name: "Manage Google Calendar · Personal" });
+  const workTile = within(accounts).getByRole("button", { name: "Manage Google Calendar · Work" });
+  const add = within(accounts).getByRole("button", { name: "Add calendar account" });
+  expect(within(accounts).getAllByRole("button")).toEqual([personal, workTile, add]);
+  expect(workTile).toHaveAttribute("aria-haspopup", "dialog");
+  expect(screen.queryByRole("checkbox", { name: "My calendar" })).toBeNull();
   const meeting = screen.getByText("Team review", { selector: "summary" }).closest("details")!;
   expect(meeting.open).toBe(false);
-  expect(screen.getByText("Calendar connections").closest("details")!.open).toBe(false);
   meeting.open = true;
   fireEvent(meeting, new Event("toggle"));
   fireEvent.change(screen.getByRole("textbox", { name: "Unfinished actions" }), { target: { value: "Send notes" } });
   fireEvent.click(screen.getByRole("button", { name: "Save meeting context" }));
   await screen.findByText("Meeting context saved.");
-  manageAccounts();
-  const work = within(screen.getByText("Work").closest(".calendar-connection")! as HTMLElement);
+  const work = openAccount("Google", "Work");
   await act(async () => { fireEvent.click(work.getByRole("checkbox", { name: "My calendar" })); });
   fireEvent.click(work.getByRole("button", { name: "Disconnect" }));
   fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Disconnect" }));
-  await waitFor(() => expect(screen.queryByText("Work")).toBeNull());
-  expect(screen.getByText("Personal")).toBeVisible();
+  await waitFor(() => expect(within(accounts).getAllByRole("button")).toEqual([personal, add]));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(personal).toBeVisible();
   expect(ipc.apiCalls("PUT")[0].path).toBe("/calendars/google/context?connection_id=second");
   expect(ipc.apiCalls("PATCH")[0].path).toBe("/calendars/google/selection?connection_id=second");
   expect(ipc.apiCalls("DELETE")[0].path).toBe("/calendars/google?connection_id=second");

@@ -155,3 +155,44 @@ def test_calendar_confirmation_identifies_the_provider_and_app(
     assert label in page[title.end() :]
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["referrer-policy"] == "no-referrer"
+
+
+@pytest.mark.parametrize("refresh_grant", [None, False, True])
+async def test_outlook_refresh_keeps_shared_grant_only_when_scope_is_omitted(
+    monkeypatch, refresh_grant
+) -> None:
+    owner = Principal(uuid4(), "owner", None)
+    row = {"id": uuid4()}
+    conn = SimpleNamespace(fetchrow=AsyncMock(return_value=row), execute=AsyncMock())
+
+    @asynccontextmanager
+    async def tx(*args):
+        yield conn
+
+    prior = {
+        "access_token": "old",
+        "refresh_token": "old-refresh",
+        "expires_at": 0,
+        "event_details_granted": True,
+        "shared_calendars_granted": True,
+    }
+    renewed = {"access_token": "new", "refresh_token": "new-refresh", "expires_at": 3600}
+    if refresh_grant is not None:
+        renewed.update(event_details_granted=True, shared_calendars_granted=refresh_grant)
+    client = cast(
+        CalendarClient,
+        SimpleNamespace(
+            config=SimpleNamespace(provider="outlook"), tokens=AsyncMock(return_value=renewed)
+        ),
+    )
+    encrypt = AsyncMock(return_value=(b"sealed", 1))
+    svc = cast(Services, SimpleNamespace(tx=tx, crypto=SimpleNamespace(encrypt=encrypt)))
+    monkeypatch.setattr(calendar, "token_of", AsyncMock(return_value=prior))
+    monkeypatch.setattr(calendar, "cache_of", AsyncMock(return_value={}))
+    token, _, _, details, shared = await calendar.access_token(svc, owner, owner, client, row["id"])
+    expected = refresh_grant is not False
+    assert token == "new"
+    assert details is True
+    assert shared is expected
+    assert encrypt.await_args is not None
+    assert json.loads(encrypt.await_args.args[-1])["shared_calendars_granted"] is expected

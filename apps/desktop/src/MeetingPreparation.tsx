@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { POLL_READ, request as api } from "./api";
-import { Badge, Banner, Card, Checkbox, ConfirmDialog, Field, HelpTip, IconButton, PageHeader, Select, SkeletonList, Spinner, Textarea } from "./ui";
+import { Banner, Button, Card, Checkbox, ConfirmDialog, Field, IconButton, PageHeader, Select, SkeletonList, Spinner, Textarea } from "./ui";
 import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import { SyncedCalendar } from "./SyncedCalendar";
 import type { InvitationAccess } from "./CalendarEventDetails";
 import type { CalendarCallContext, CalendarEditTarget } from "./CalendarEventActions";
-import { CalendarProviderIcon } from "./CalendarProviderIcon";
-import { Menu } from "./ui/Controls";
-import "./calendarConnectionMenu.css";
+import { CalendarConnectionCards, accountKey, providerName, type CalendarConnection as Connection } from "./CalendarConnectionCards";
 
-type Connection = { provider: "google" | "outlook"; connection_id?: string | null; account_label?: string | null; available: boolean; connected: boolean; status: string; calendars: { id: string; name: string }[]; selected_calendars: string[]; last_sync_at?: string | null; next_sync_at?: string | null; last_error?: string | null; authorization_pending?: boolean; outlook_read_consent_required?: boolean; event_details_granted?: boolean | null };
-type AuthorizationWatch = { until: number; previousStatus: string; previousError: string | null; invitationDetails: boolean };
+type AuthorizationKind = "connect" | "add" | "invitation" | "shared";
+type SelectionFeedback = { message: string; needsConsent: boolean };
+type SelectionResult = { selection_synced?: boolean; sync_warning?: string; outlook_shared_consent_required?: boolean };
+type AuthorizationWatch = { until: number; previousStatus: string; previousError: string | null; kind: AuthorizationKind };
 function earliestDeadline(watches: Map<string, AuthorizationWatch>) {
   return watches.size ? Math.min(...Array.from(watches.values(), watch => watch.until)) : 0;
 }
@@ -20,8 +20,6 @@ const consentLifetime = 10 * 60_000;
 const syncCooldown = 5 * 60_000;
 const connectionsPath = "/calendars?all_accounts=true";
 
-function accountKey(c: Connection) { return c.connection_id ?? c.provider; }
-function providerName(provider: Connection["provider"]) { return provider === "google" ? "Google Calendar" : "Outlook Calendar"; }
 function calendarPath(provider: string, action = "", connectionId?: string | null) {
   return `/calendars/${provider}${action}${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`;
 }
@@ -75,10 +73,13 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
   const [loading, setLoading] = useState(false), [loaded, setLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [disconnect, setDisconnect] = useState<Connection | null>(null);
-  const [manageOpen, setManageOpen] = useState<boolean | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [watchUntil, setWatchUntil] = useState(0);
   const [invitationAccess, setInvitationAccess] = useState<Record<string, InvitationAccess>>({});
+  const [selectionFeedback, setSelectionFeedback] = useState<Record<string, SelectionFeedback | undefined>>({});
+  const setSelectionIssue = useCallback((key: string, message?: string, needsConsent = false) => {
+    setSelectionFeedback(previous => ({ ...previous, [key]: message ? { message, needsConsent } : undefined }));
+  }, []);
   const setAccess = useCallback((key: string, status: InvitationAccess["status"], message?: string) => {
     setInvitationAccess(previous => ({ ...previous, [key]: {
       status, message, revision: (previous[key]?.revision ?? 0) + Number(status === "granted"),
@@ -94,12 +95,33 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
   const polling = useRef(false);
   const revision = useRef(0), alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; revision.current++; }; }, []);
-  const finishAuthorization = useCallback((items: Connection[]) => {
+  const saveSelection = useCallback(async (c: Connection, selected?: string[]) => {
+    const result = selected === undefined
+      ? await api<SelectionResult>("POST", calendarPath(c.provider, "/selection/retry", c.connection_id))
+      : await api<SelectionResult>("PATCH", calendarPath(c.provider, "/selection", c.connection_id), { calendar_ids: selected });
+    if (alive.current) {
+      const needsConsent = result?.outlook_shared_consent_required === true;
+      setSelectionIssue(accountKey(c), result?.sync_warning || (needsConsent ? "Microsoft needs permission to read this shared calendar." : undefined), needsConsent);
+      setRefreshKey(value => value + 1);
+    }
+    // Older servers save selections separately from importing their events.
+    return result?.selection_synced === true ? undefined : "use" as const;
+  }, [setSelectionIssue]);
+  const finishAuthorization = useCallback(async (items: Connection[]) => {
     let finished = false, regularConnection = false, connected = false;
+    const sharedReady: Connection[] = [];
     for (const c of items) {
       const key = accountKey(c), watch = waiting.current.get(key);
       if (!watch || c.authorization_pending === true) continue;
-      if (watch.invitationDetails) {
+      if (watch.kind === "shared") {
+        if (c.authorization_pending !== false) continue;
+        waiting.current.delete(key);
+        finished = true;
+        if (c.shared_calendars_granted === true) sharedReady.push(c);
+        else setSelectionIssue(key, "Microsoft didn’t grant shared-calendar access. Choose the same Outlook account and approve the request.", true);
+        continue;
+      }
+      if (watch.kind === "invitation") {
         // An active basic connection stays healthy even after declined consent.
         if (c.authorization_pending !== false) continue;
         waiting.current.delete(key);
@@ -119,15 +141,20 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     }
     if (connected) setRefreshKey(value => value + 1);
     if (finished) setWatchUntil(earliestDeadline(waiting.current));
-    return { finished, regularConnection };
-  }, [setAccess]);
+    await Promise.all(sharedReady.map(async c => {
+      try { await saveSelection(c); }
+      catch { if (alive.current) setSelectionIssue(accountKey(c), "Access granted. Retry loading the selected calendars."); }
+    }));
+    return { finished, regularConnection, sharedRefreshed: sharedReady.length > 0 };
+  }, [saveSelection, setAccess, setSelectionIssue]);
   const syncAccount = useCallback((c: Connection) => {
     const key = accountKey(c);
     const existing = syncTasks.current.get(key);
     if (existing) return existing;
-    const pending = api<{ next_sync_at?: string | null }>("POST", calendarPath(c.provider, "/sync", c.connection_id))
+    const pending = api<SelectionResult & { next_sync_at?: string | null }>("POST", calendarPath(c.provider, "/sync", c.connection_id))
       .then(result => {
         cooldowns.current.set(key, Date.parse(result?.next_sync_at ?? "") || Date.now() + syncCooldown);
+        if (alive.current && result?.selection_synced) setSelectionIssue(key, result.sync_warning, result.outlook_shared_consent_required);
       }).catch((failure: unknown) => {
         if (!/\bHTTP 429\b/.test(String(failure))) throw failure;
         cooldowns.current.set(key, Date.now() + syncCooldown);
@@ -135,7 +162,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       }).finally(() => { syncTasks.current.delete(key); });
     syncTasks.current.set(key, pending);
     return pending;
-  }, []);
+  }, [setSelectionIssue]);
   const reload = useCallback(async (refresh = false, syncMode?: "use" | "manual") => {
     if (refreshFlight.current !== null) {
       if (!syncMode) pendingStatusRead.current = true;
@@ -151,8 +178,12 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
         api<PreparationResponse>("GET", "/meeting-preparation?all_accounts=true", undefined, { refresh }),
       ]);
       if (!current()) return null;
-      finishAuthorization(calendars.items);
-      setConnections(calendars.items); setPreparation(meetings); setLoaded(true);
+      const { sharedRefreshed } = await finishAuthorization(calendars.items);
+      const latestMeetings = sharedRefreshed
+        ? await api<PreparationResponse>("GET", "/meeting-preparation?all_accounts=true", undefined, { refresh: true })
+        : meetings;
+      if (!current()) return null;
+      setConnections(calendars.items); setPreparation(latestMeetings); setLoaded(true);
       return calendars.items;
     };
     try {
@@ -209,12 +240,13 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       for (const [key, watch] of waiting.current) {
         if (watch.until > Date.now()) continue;
         waiting.current.delete(key);
-        if (watch.invitationDetails) setAccess(key, "failed", "The Microsoft sign-in window expired. Try again.");
+        if (watch.kind === "shared") setSelectionIssue(key, "The Microsoft sign-in window expired. Try again.", true);
+        if (watch.kind === "invitation") setAccess(key, "failed", "The Microsoft sign-in window expired. Try again.");
       }
       setWatchUntil(earliestDeadline(waiting.current));
     }, Math.max(0, watchUntil - Date.now()));
     return () => window.clearTimeout(expire);
-  }, [watchUntil, setAccess]);
+  }, [watchUntil, setAccess, setSelectionIssue]);
   const checkAuthorization = useCallback(async () => {
     if (polling.current || refreshFlight.current !== null || actionRunning.current || !waiting.current.size || !open || !active || busy) return;
     polling.current = true;
@@ -222,9 +254,11 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     try {
       const result = await api<{ items: Connection[] }>("GET", connectionsPath, undefined, POLL_READ);
       if (alive.current && ticket === revision.current) {
-        const outcome = finishAuthorization(result.items);
+        const outcome = await finishAuthorization(result.items);
+        if (!alive.current || ticket !== revision.current) return;
         if (outcome.finished) setConnections(result.items);
         if (outcome.regularConnection) void reload(true, "use");
+        else if (outcome.sharedRefreshed) void reload(true);
       }
     } catch { return false; } // The next check backs off while offline.
     finally { polling.current = false; }
@@ -236,16 +270,16 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     window.addEventListener("focus", checkAuthorization);
     return () => window.removeEventListener("focus", checkAuthorization);
   }, [watching, checkAuthorization]);
-  const run = async (operation: () => Promise<void>, syncOnSave = false) => {
+  const run = async (operation: () => Promise<void | "use">) => {
     if (actionRunning.current || refreshFlight.current !== null) return;
     actionRunning.current = true;
     revision.current++;
     setBusy(true); setError(null); setNotice(null);
-    try { await operation(); if (alive.current) await reload(true, syncOnSave ? "use" : undefined); }
+    try { const mode = await operation(); if (alive.current) await reload(true, mode || undefined); }
     catch (e) { if (alive.current) setError(String(e)); }
     finally { actionRunning.current = false; if (alive.current) setBusy(false); }
   };
-  const connect = (c: Connection, kind: "connect" | "add" | "invitation" = "connect") => run(async () => {
+  const connect = (c: Connection, kind: AuthorizationKind = "connect") => run(async () => {
     const add = kind === "add", invitationDetails = kind === "invitation";
     const key = accountKey(c);
     const query = new URLSearchParams();
@@ -254,21 +288,25 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     if (c.provider === "outlook" && (add || invitationDetails || !c.connection_id || c.status === "disconnected")) {
       query.set("event_details", "true");
     }
+    if (kind === "shared") query.set("shared_calendars", "true");
     if (invitationDetails) setAccess(key, "waiting");
     try {
       const path = calendarPath(c.provider, "/connect") + (query.size ? "?" + query : "");
       const result = await api<{ authorization_url: string; connection_id?: string }>("POST", path);
       if (!alive.current) return;
-      if (invitationDetails && result.connection_id !== key) throw Error("Outlook returned a different calendar connection.");
+      if ((invitationDetails || kind === "shared") && result.connection_id !== key) throw Error("Outlook returned a different calendar connection.");
       await invoke("open_calendar_authorization", { url: result.authorization_url });
       if (!alive.current) return;
-      if (standalone && !invitationDetails) setManageOpen(true);
       waiting.current.set(result.connection_id ?? key, {
         until: Date.now() + consentLifetime, previousStatus: add ? "disconnected" : c.status,
-        previousError: add ? null : c.last_error ?? null, invitationDetails,
+        previousError: add ? null : c.last_error ?? null, kind,
       });
       setWatchUntil(earliestDeadline(waiting.current));
     } catch (failure) {
+      if (kind === "shared") {
+        if (alive.current) setSelectionIssue(key, "Couldn’t open Microsoft sign-in. Try again.", true);
+        return;
+      }
       if (!invitationDetails) throw failure;
       if (alive.current) setAccess(key, "failed", "Couldn’t open Microsoft sign-in. Try again.");
     }
@@ -281,7 +319,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     }
     const pending = waiting.current.get(id);
     if (!pending) void connect(account, "invitation");
-    else if (!pending.invitationDetails) setAccess(id, "failed", "Finish the current Outlook sign-in before requesting invitation details.");
+    else if (pending.kind !== "invitation") setAccess(id, "failed", "Finish the current Outlook sign-in before requesting invitation details.");
   };
   const sync = (c: Connection) => run(async () => {
     await syncAccount(c);
@@ -300,94 +338,52 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       {form}
     </details> : form;
   });
-  const accountMenu = useRef<HTMLDivElement>(null);
-  const fitAccountMenu = useCallback(() => {
-    const anchor = accountMenu.current;
-    if (!anchor) return;
-    const rect = anchor.getBoundingClientRect();
-    let top = 0, bottom = window.innerHeight;
-    for (let parent = anchor.parentElement; parent; parent = parent.parentElement) {
-      if (!/^(auto|scroll|hidden|clip)$/.test(getComputedStyle(parent).overflowY)) continue;
-      const bounds = parent.getBoundingClientRect();
-      top = Math.max(top, bounds.top); bottom = Math.min(bottom, bounds.bottom);
-    }
-    const above = rect.top - top, below = bottom - rect.bottom;
-    anchor.dataset.placement = above > below ? "above" : "below";
-    anchor.style.setProperty("--calendar-menu-space", `${Math.max(0, Math.max(above, below) - 8)}px`);
-  }, []);
-  useEffect(() => {
-    if (!standalone || !loaded || !active) return;
-    const fitOpenMenu = () => {
-      if (accountMenu.current?.querySelector('[role="menu"]')) fitAccountMenu();
-    };
-    window.addEventListener("resize", fitOpenMenu);
-    document.addEventListener("scroll", fitOpenMenu, true);
-    return () => {
-      window.removeEventListener("resize", fitOpenMenu);
-      document.removeEventListener("scroll", fitOpenMenu, true);
-    };
-  }, [standalone, loaded, active, fitAccountMenu]);
-  const managedAccounts = standalone
-    ? connections.filter(c => c.connection_id || c.connected || c.last_error || c.status === "reauth_required")
-    : connections;
-  const providerItems = (["google", "outlook"] as const).map(provider => {
-    const account = connections.find(c => c.provider === provider && c.available);
-    const additional = connections.some(c => c.provider === provider && c.connected);
-    return {
-      label: <span className="calendar-provider-option"><CalendarProviderIcon provider={provider} />{providerName(provider)}</span>,
-      disabled: !account || busy || loading,
-      hint: account ? undefined : "Setup needed",
-      onSelect: () => {
-        if (!account) return;
-        accountMenu.current?.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')?.focus();
-        void connect(account, additional ? "add" : "connect");
-      },
-    };
-  });
-  const connectionControls = <>
-    <div className="calendar-connections">{managedAccounts.map(c => {
-      const key = accountKey(c);
-      const waitingForBrowser = waiting.current.has(key);
-      const needsReadConsent = c.provider === "outlook" && c.outlook_read_consent_required === true;
-      const canConnect = c.available && (!c.connected || c.status === "reauth_required" || needsReadConsent);
-      const connectLabel = needsReadConsent ? "Allow read-only access" : c.status === "reauth_required" ? "Reconnect calendar" : "Connect read-only calendar";
-      const hintId = `${panelId}-calendar-help-${key}`;
-      const signInHint = needsReadConsent
-        ? "Microsoft will ask for permission to read your calendars. Approve access, then choose which calendars to sync."
-        : c.last_error || "Sign in to give CoRuby read-only access, then choose your calendars.";
-      const until = nextSync(c, cooldowns.current.get(key));
-      return <Card className="calendar-connection" key={key} title={providerName(c.provider)}
-        actions={<Badge tone={["reauth_required", "error"].includes(c.status) ? "warning" : c.connected ? "success" : "neutral"} icon={false}>
-          {waitingForBrowser ? "Waiting for sign-in" : c.status === "reauth_required" ? "Reconnect needed" : c.status === "error" ? "Sync needs attention" : c.connected ? "Connected" : c.available ? "Not connected" : "Setup needed"}
-        </Badge>}>
-        {c.account_label && <p className="ui-field-hint">{c.account_label}</p>}
-        {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your call context manually.</p> : canConnect ? (
-          <p id={hintId} className="ui-field-hint">{waitingForBrowser && !c.last_error && !needsReadConsent ? "Finish signing in in your browser." : signInHint}</p>
-        ) : <div className="ui-stack-tight">
-          <p className="ui-field-hint">{c.last_sync_at ? `Last synced ${new Date(c.last_sync_at).toLocaleString()}` : "Choose calendars to prepare upcoming meetings."}</p>
-          {c.last_error && <Banner tone="warning" title="Calendar needs attention">{c.last_error}</Banner>}
-          <div className="calendar-selection">{c.calendars.map(calendar => <Checkbox key={calendar.id} label={calendar.name}
-            checked={c.selected_calendars.includes(calendar.id)} disabled={busy || loading}
-            onChange={on => void run(async () => {
-              await api("PATCH", calendarPath(c.provider, "/selection", c.connection_id), {
-                calendar_ids: on ? [...c.selected_calendars, calendar.id] : c.selected_calendars.filter(id => id !== calendar.id),
-              });
-              if (alive.current) setRefreshKey(value => value + 1);
-            }, true)} />)}
-          </div>
-        </div>}
-        {(canConnect || c.connected || c.connection_id) && <div className="ui-row-inline calendar-connection-actions"
-          role="group" aria-label={[providerName(c.provider), c.account_label].filter(Boolean).join(" · ")}>
-          {canConnect && <IconButton label={connectLabel} variant="subtle" icon={<Icon name={needsReadConsent ? "shield" : "link"} size={17} />}
-            aria-describedby={hintId} disabled={busy || loading} onClick={() => void connect(c)} />}
-          {!standalone && c.available && c.connected && !canConnect && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
-          {(c.connected || c.connection_id) && <IconButton label={c.connected ? "Disconnect" : "Cancel connection"}
-            icon={<Icon name={c.connected ? "unlink" : "close"} size={17} />} disabled={busy || loading} onClick={() => setDisconnect(c)} />}
-        </div>}
-      </Card>;
-    })}</div>
-
-  </>;
+  const isWaiting = (c: Connection) => waiting.current.has(accountKey(c));
+  const connectionControls = (c: Connection) => {
+    const key = accountKey(c);
+    const waitingForBrowser = isWaiting(c) || c.authorization_pending;
+    const needsReadConsent = c.provider === "outlook" && c.outlook_read_consent_required === true;
+    const canConnect = c.available && (!c.connected || c.status === "reauth_required" || needsReadConsent);
+    const connectLabel = needsReadConsent ? "Allow read-only access" : c.status === "reauth_required" ? "Reconnect calendar" : "Connect read-only calendar";
+    const hintId = `${panelId}-calendar-help-${key}`;
+    const signInHint = needsReadConsent
+      ? "Microsoft will ask for permission to read your calendars. Approve access, then choose which calendars to sync."
+      : c.last_error || "Sign in to give CoRuby read-only access, then choose your calendars.";
+    const until = nextSync(c, cooldowns.current.get(key));
+    const feedback = selectionFeedback[key];
+    const canAllowShared = c.provider === "outlook" && c.connected && c.available && c.shared_calendars_granted !== true
+      && (c.shared_calendars_granted !== undefined || c.outlook_shared_consent_required || feedback?.needsConsent);
+    return <>
+      {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your call context manually.</p> : canConnect ? (
+        <p id={hintId} className="ui-field-hint">{waitingForBrowser && !c.last_error && !needsReadConsent ? "Finish signing in in your browser." : signInHint}</p>
+      ) : <div className="ui-stack-tight">
+        <p className="ui-field-hint">{c.last_sync_at ? `Last synced ${new Date(c.last_sync_at).toLocaleString()}` : "Choose calendars to prepare upcoming meetings."}</p>
+        {c.last_error && c.last_error !== feedback?.message && <Banner tone="warning" title="Calendar needs attention">{c.last_error}</Banner>}
+        <div className="calendar-selection">{c.calendars.map(calendar => <Checkbox key={calendar.id} label={calendar.unavailable ? calendar.name + " (unavailable)" : calendar.name}
+          checked={c.selected_calendars.includes(calendar.id)} disabled={busy || loading || (calendar.unavailable && !c.selected_calendars.includes(calendar.id))}
+          onChange={on => void run(() => saveSelection(c, on
+            ? [...c.selected_calendars, calendar.id]
+            : c.selected_calendars.filter(id => id !== calendar.id)))} />)}
+        </div>
+      </div>}
+      {(feedback || canAllowShared) && <div className="calendar-shared-access">
+        {feedback && <p className="ui-field-hint" id={hintId + "-shared"} role="status">{feedback.message}</p>}
+        {canAllowShared && <Button size="sm" icon={<Icon name="shield" size={16} />}
+          aria-describedby={feedback ? hintId + "-shared" : undefined} disabled={busy || loading || Boolean(waitingForBrowser)}
+          onClick={() => void connect(c, "shared")}>Allow shared calendars</Button>}
+        {feedback && !feedback.needsConsent && <IconButton label="Retry loading selected calendars" icon={<Icon name="refresh" size={17} />}
+          disabled={busy || loading || Boolean(waitingForBrowser)} onClick={() => void run(() => saveSelection(c))} />}
+      </div>}
+      {(canConnect || c.connected || c.connection_id) && <div className="ui-row-inline calendar-connection-actions"
+        role="group" aria-label={[providerName(c.provider), c.account_label].filter(Boolean).join(" · ")}>
+        {canConnect && <IconButton label={connectLabel} variant="subtle" icon={<Icon name={needsReadConsent ? "shield" : "link"} size={17} />}
+          aria-describedby={hintId} disabled={busy || loading} onClick={() => void connect(c)} />}
+        {!standalone && c.available && c.connected && !canConnect && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
+        {(c.connected || c.connection_id) && <IconButton label={c.connected ? "Disconnect" : "Cancel connection"}
+          icon={<Icon name={c.connected ? "unlink" : "close"} size={17} />} disabled={busy || loading} onClick={() => setDisconnect(c)} />}
+      </div>}
+    </>;
+  };
   return <>{standalone && <PageHeader title="Calendar" />}<details className={`ui-disclosure meeting-preparation${standalone ? " calendar-page" : ""}`}
     open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary><Icon name="calendar" size={18} /><span>Meeting preparation</span><span className="ui-disclosure-meta">{connected ? `${connected} calendar${connected === 1 ? "" : "s"} connected` : "Optional calendar"}</span></summary>
@@ -406,28 +402,9 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
           {meetingList}
           {loaded && !error && !loading && !meetingList.length && <p className="calendar-empty">{connected ? "No meetings in the next 30 minutes in your selected calendars." : "Calendar is optional. You can start a call whenever you’re ready."}</p>}
         </section>}
-        {standalone ? loaded && <div className="calendar-manage-row"><details className="ui-disclosure calendar-manage" open={manageOpen ?? !connections.some(c => c.connected)}
-          onToggle={e => { e.stopPropagation(); setManageOpen(e.currentTarget.open); }}>
-          <summary><Icon name="calendar" size={16} /><span>Calendar connections</span></summary>
-          <div className="ui-disclosure-body ui-stack">
-            <p className="ui-field-hint">{managedAccounts.length ? "Sync reads events from yesterday through the next 14 days." : "Use the add button to connect your calendar."}</p>
-            {connectionControls}
-          </div>
-        </details>
-          <div ref={accountMenu} className="calendar-manage-add"
-            onClickCapture={fitAccountMenu} onFocusCapture={fitAccountMenu} onKeyDownCapture={fitAccountMenu}
-            onKeyDown={event => {
-            if (event.key === "Escape" && event.target instanceof HTMLButtonElement && event.target.getAttribute("aria-expanded") === "true") {
-              event.preventDefault();
-              event.target.click();
-            }
-          }}>
-            <Menu label="Add calendar account" trigger={<Icon name="plus" size={18} />} items={providerItems} />
-          </div>
-        </div> : <aside className="calendar-integrations" aria-label="Calendar connections">
-          <div className="calendar-section-heading"><h2 className="ui-section-title">Calendar connections</h2><HelpTip label="Calendar access">Calendar access is read-only. Choose the calendars to use for meeting preparation.</HelpTip></div>
-          {loaded && connectionControls}
-        </aside>}
+        {loaded && <CalendarConnectionCards connections={connections} active={active && open} busy={busy || loading}
+          confirming={disconnect !== null} isWaiting={isWaiting} hasSyncIssue={c => Boolean(selectionFeedback[accountKey(c)])}
+          onAdd={(c, additional) => void connect(c, additional ? "add" : "connect")} controls={connectionControls} />}
       </div>
       <ConfirmDialog open={disconnect !== null} onOpenChange={next => { if (!next) setDisconnect(null); }}
         title={disconnect?.connected === false ? "Cancel calendar sign-in?" : "Disconnect calendar?"}
@@ -439,6 +416,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
           waiting.current.delete(key);
           setWatchUntil(earliestDeadline(waiting.current));
           cooldowns.current.delete(key);
+          setSelectionIssue(key);
           setConnections(current => current.some(other => other.provider === c.provider && accountKey(other) !== key)
             ? current.filter(other => accountKey(other) !== key)
             : current.map(other => accountKey(other) !== key ? other : {

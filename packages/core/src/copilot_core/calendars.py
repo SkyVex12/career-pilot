@@ -8,7 +8,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time
 from html.parser import HTMLParser
-from typing import Any, Literal, cast
+from itertools import groupby
+from typing import Any, Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -25,17 +26,22 @@ _MAILBOX_ERRORS = {
 }
 _SETUP_ERRORS = {"invalid_client", "unauthorized_client", "invalid_scope"}
 _SETUP_CODES = {50011, 700016, 7000215, 7000218, 7000222, 700025, 70011}
+_EVENT_ACCESS_ERRORS = {
+    "ErrorAccessDenied",
+    "AccessDenied",
+    "accessDenied",
+    "Authorization_RequestDenied",
+    "access_denied",
+    "insufficient_scope",
+}
 _PROVIDER_CODES = (
-    _MAILBOX_ERRORS
+    _EVENT_ACCESS_ERRORS
+    | _MAILBOX_ERRORS
     | _SETUP_ERRORS
     | {
         "invalid_grant",
-        "access_denied",
         "InvalidAuthenticationToken",
-        "ErrorAccessDenied",
-        "Authorization_RequestDenied",
         "insufficient_claims",
-        "insufficient_scope",
         "invalid_token",
         "interaction_required",
         "consent_required",
@@ -62,6 +68,7 @@ GOOGLE_SCOPES = (
 )
 OUTLOOK_SCOPES = ("https://graph.microsoft.com/Calendars.ReadBasic", "offline_access")
 OUTLOOK_READ_SCOPES = ("https://graph.microsoft.com/Calendars.Read", "offline_access")
+OUTLOOK_SHARED_SCOPES = (*OUTLOOK_READ_SCOPES, "https://graph.microsoft.com/Calendars.Read.Shared")
 MAX_PAGES = 5
 MAX_EVENTS = 2000
 
@@ -75,9 +82,11 @@ class CalendarError(Exception):
         status: int = 502,
         temporary: bool = False,
         calendar_list_denied: bool = False,
+        event_access_denied: bool = False,
     ) -> None:
         super().__init__(message)
         self.calendar_list_denied = calendar_list_denied
+        self.event_access_denied = event_access_denied
         self.temporary = temporary
         self.reauthorize = reauthorize
         self.status = status
@@ -124,9 +133,13 @@ class ProviderConfig:
     def scopes(self) -> tuple[str, ...]:
         return self.requested_scopes()
 
-    def requested_scopes(self, outlook_read: bool = False) -> tuple[str, ...]:
+    def requested_scopes(
+        self, outlook_read: bool = False, shared_calendars: bool = False
+    ) -> tuple[str, ...]:
         if self.provider == "google":
             return GOOGLE_SCOPES
+        if shared_calendars:
+            return OUTLOOK_SHARED_SCOPES
         return OUTLOOK_READ_SCOPES if outlook_read else OUTLOOK_SCOPES
 
 
@@ -151,13 +164,14 @@ def authorization_url(
     *,
     choose_account: bool = False,
     outlook_read: bool = False,
+    shared_calendars: bool = False,
 ) -> str:
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=")
     query = {
         "client_id": config.client_id,
         "redirect_uri": config.redirect_uri,
         "response_type": "code",
-        "scope": " ".join(config.requested_scopes(outlook_read)),
+        "scope": " ".join(config.requested_scopes(outlook_read, shared_calendars)),
         "state": state,
         "code_challenge": challenge.decode(),
         "code_challenge_method": "S256",
@@ -167,7 +181,10 @@ def authorization_url(
             access_type="offline", prompt="select_account consent" if choose_account else "consent"
         )
     else:
-        query.update(response_mode="query", prompt="consent" if outlook_read else "select_account")
+        query.update(
+            response_mode="query",
+            prompt="consent" if outlook_read or shared_calendars else "select_account",
+        )
     return config.authorize_endpoint + "?" + urlencode(query)
 
 
@@ -249,6 +266,60 @@ def normalize_event(
     return result
 
 
+def _google_event_list_error(
+    status: int, body: dict[str, Any], challenge: str
+) -> CalendarError | None:
+    # Google returns calendar ACL failures and quota or OAuth failures under the same HTTP 403.
+    if status == 404:
+        return CalendarError(
+            "Google could not find this calendar or no longer allows access to it.",
+            status=404,
+            event_access_denied=True,
+        )
+    if status != 403:
+        return None
+    error = _object(body.get("error"))
+    reasons: set[str] = set()
+    for key in ("errors", "details"):
+        entries = error.get(key)
+        if isinstance(entries, list):
+            for entry in cast(list[object], entries)[:20]:
+                reason = _object(entry).get("reason")
+                if isinstance(reason, str):
+                    reasons.add(reason)
+    if challenge == "invalid_token" or "authError" in reasons:
+        return CalendarError(LEGACY_REVOKED, status=409, reauthorize=True)
+    if challenge == "insufficient_scope" or reasons & {
+        "insufficientPermissions",
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+    }:
+        return CalendarError(
+            "Google did not grant calendar read access. Reconnect this Google account.",
+            status=409,
+            reauthorize=True,
+        )
+    if error.get("status") == "RESOURCE_EXHAUSTED" or reasons & {
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+        "quotaExceeded",
+        "dailyLimitExceeded",
+        "RATE_LIMIT_EXCEEDED",
+        "QUOTA_EXCEEDED",
+    }:
+        return CalendarError(
+            "Google Calendar reached its request limit. Try again later.",
+            status=429,
+            temporary=True,
+        )
+    if "forbidden" in reasons:
+        return CalendarError(
+            "Google denied access to this calendar. Check its sharing settings in Google Calendar.",
+            status=403,
+            event_access_denied=True,
+        )
+    return None
+
+
 def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response) -> CalendarError:
     # Provider descriptions and authentication headers may contain private data.
     try:
@@ -257,8 +328,8 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
         payload = None
     code = "unknown"
     aadsts = None
-    if isinstance(payload, dict):
-        body = cast(dict[str, Any], payload)
+    body = _object(payload)
+    if body:
         error = body.get("error")
         if isinstance(error, dict):
             error = cast(dict[str, Any], error).get("code")
@@ -297,6 +368,10 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
         aadsts,
         reason,
     )
+    if provider == "google" and stage == "event_list":
+        google_error = _google_event_list_error(status, body, reason)
+        if google_error is not None:
+            return google_error
     if stage == "event_detail" and status in (404, 410):
         return CalendarError("This event is no longer available in the calendar.", status=404)
     if stage in ("code_exchange", "token_refresh"):
@@ -330,6 +405,12 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
                 status=403 if status == 403 else 409,
                 reauthorize=True,
                 calendar_list_denied=stage == "calendar_list",
+                event_access_denied=(
+                    stage == "event_list"
+                    and status == 403
+                    and reason not in {"invalid_token", "insufficient_claims"}
+                    and (code in _EVENT_ACCESS_ERRORS or reason == "insufficient_scope")
+                ),
             )
     if status in (401, 403) or code == "invalid_grant":
         return CalendarError(LEGACY_REVOKED, status=409, reauthorize=True)
@@ -343,73 +424,225 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
     )
 
 
+class InvitationRun(TypedDict):
+    text: str
+    href: NotRequired[str]
+
+
+_MAX_INVITATION_INPUT = 65536
+_WEB_LINK = re.compile(r"""(?<![\w@./:+%?#=&-])(?:https?://|www\.)[^\s<>"'`]+""", re.I)
+_LINE_BREAK = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _invitation_web_url(raw: object) -> str | None:
+    if not isinstance(raw, str) or re.search(r'[\s\\\x00-\x1f\x7f-\x9f<>"]', raw):
+        return None
+    try:
+        if len(raw.encode("utf-8")) > _MAX_INVITATION_INPUT:
+            return None
+        url = urlsplit(raw)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+            return None
+        _ = url.port  # Validate the port without rewriting the provider's URL.
+    except ValueError:
+        return None
+    return raw
+
+
 class _DescriptionText(HTMLParser):
-    """Read visible provider text and preserve paragraph breaks."""
+    """Keep visible text and its source anchor together, including inline formatting."""
 
     _hidden = frozenset({"head", "script", "style", "template"})
-    _blocks = frozenset({"br", "div", "li", "p", "tr", "h1", "h2", "h3", "h4", "blockquote"})
+    _blocks = frozenset({"div", "li", "p", "tr", "h1", "h2", "h3", "h4", "blockquote"})
 
     def __init__(self) -> None:
         super().__init__()
-        self.parts: list[str] = []
+        self.parts: list[tuple[str, str | None]] = []
         self.links: list[str] = []
         self.hidden_depth = 0
+        self.href: str | None = None
+        self.anchor_label = ""
+        self.anchor_has_text = False
+
+    def _finish_anchor(self) -> None:
+        if self.href and not self.anchor_has_text:
+            self.parts.append((self.anchor_label or self.href, self.href))
+        self.href = None
+        self.anchor_label = ""
+        self.anchor_has_text = False
+
+    def _block_break(self, count: int = 1) -> None:
+        # Adjacent closing/opening tags describe one layout boundary. A new paragraph
+        # adds a blank line, while consecutive explicit <br> tags count individually.
+        previous = self.parts[-1][0] if self.parts else ""
+        existing = len(previous) - len(previous.rstrip("\n"))
+        if existing < count:
+            self.parts.append(("\n" * (count - existing), self.href))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in self._hidden:
             self.hidden_depth += 1
-        elif not self.hidden_depth and tag in self._blocks:
-            self.parts.append("\n")
-        elif not self.hidden_depth and tag == "a":
-            href = dict(attrs).get("href")
-            if href:
-                self.links.append(href)
+        elif not self.hidden_depth:
+            if tag == "br":
+                self.parts.append(("\n", self.href))
+            elif tag in self._blocks:
+                self._block_break(2 if tag == "p" else 1)
+            elif tag == "a":
+                self._finish_anchor()
+                attributes = dict(attrs)
+                if href := attributes.get("href"):
+                    self.links.append(href)
+                    # An empty string keeps an invalid anchor's visible label inert.
+                    self.href = _invitation_web_url(href) or ""
+                    self.anchor_label = (
+                        attributes.get("aria-label") or attributes.get("title") or ""
+                    )
+            elif tag == "img" and self.href and (label := dict(attrs).get("alt")):
+                self.handle_data(label)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._hidden:
             self.hidden_depth = max(0, self.hidden_depth - 1)
-        elif not self.hidden_depth and tag in self._blocks:
-            self.parts.append("\n")
+        elif not self.hidden_depth:
+            if tag in self._blocks:
+                self._block_break()
+            elif tag == "a":
+                self._finish_anchor()
 
     def handle_data(self, data: str) -> None:
         if not self.hidden_depth:
-            self.parts.append(data)
+            self.parts.append((data, self.href))
+            if self.href and data.strip():
+                self.anchor_has_text = True
+
+    def close(self) -> None:
+        super().close()
+        self._finish_anchor()
 
 
-def _text_links(text: str) -> list[str]:
-    links: list[str] = []
-    for match in re.finditer(r"""https://[^\s<>"'`]+""", text, re.IGNORECASE):
-        value = match.group().rstrip(".,;!")
-        # Closing prose punctuation is common; retain balanced delimiters in an actual URL.
-        for opening, closing in (("(", ")"), ("[", "]")):
-            trailing = len(value) - len(value.rstrip(closing))
-            excess = min(trailing, value.count(closing) - value.count(opening))
-            if excess > 0:
-                value = value[:-excess]
-        links.append(value)
-    return links
+def _strip_prose_punctuation(value: str) -> str:
+    value = value.rstrip(".,;!?")
+    for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
+        trailing = len(value) - len(value.rstrip(closing))
+        excess = min(trailing, value.count(closing) - value.count(opening))
+        if excess > 0:
+            value = value[:-excess]
+    return value
 
 
-def _detail_text(
-    raw: object, *, html: bool = False, limit: int = 500, links: list[str] | None = None
-) -> str | None:
+def _prose_href(label: str) -> str | None:
+    if not label.lower().startswith("www."):
+        return _invitation_web_url(label)
+    address = _invitation_web_url("https://" + label)
+    if address:
+        hostname = urlsplit(address).hostname or ""
+        if re.fullmatch(r"www\.(?:[^.\W_](?:[\w-]*[^.\W_])?\.)+[^.\W_]{2,}", hostname, re.I):
+            return address
+    return None
+
+
+def _detail_text(raw: object, *, limit: int = 500) -> str | None:
     if not isinstance(raw, str):
         return None
-    text = raw[:65536]
+    lines = [" ".join(line.split()) for line in raw[:_MAX_INVITATION_INPUT].splitlines()]
+    return "\n".join(line for line in lines if line)[:limit].strip() or None
+
+
+def _normalized_runs(fragments: list[tuple[str, str | None]], limit: int) -> list[InvitationRun]:
+    runs: list[InvitationRun] = []
+    separator = ""
+    for fragment, href in fragments:
+        for word in re.findall(r"\S+|\s+", fragment):
+            if word.isspace():
+                breaks = len(_LINE_BREAK.findall(word))
+                if breaks:
+                    separator = "\n" * min(2, separator.count("\n") + breaks)
+                elif not separator:
+                    separator = " "
+                continue
+            if runs and separator:
+                if len(separator) >= limit:
+                    return runs
+                if runs[-1].get("href") == (href or None):
+                    runs[-1]["text"] += separator
+                else:
+                    runs.append({"text": separator})
+                limit -= len(separator)
+            separator = ""
+            if not limit:
+                break
+            piece = word[:limit]
+            if runs and runs[-1].get("href") == (href or None):
+                runs[-1]["text"] += piece
+            elif href:
+                runs.append({"text": piece, "href": href})
+            else:
+                runs.append({"text": piece})
+            limit -= len(piece)
+            if not limit:
+                break
+        if not limit:
+            break
+    if runs:
+        runs[-1]["text"] = runs[-1]["text"].rstrip()
+        if not runs[-1]["text"]:
+            runs.pop()
+    return runs
+
+
+def _invitation_prose(
+    raw: object, *, html: bool = False, limit: int = 500, location_uri: object = None
+) -> tuple[str | None, list[InvitationRun], list[str]]:
+    venue = _invitation_web_url(location_uri)
+    source = raw if isinstance(raw, str) and raw.strip() else venue
+    if not source:
+        return None, [], []
+    text = source[:_MAX_INVITATION_INPUT]
+    # A truncated provider input can end mid-URL. Keep its label without inventing a destination.
+    cut_url = (
+        len(source) > len(text)
+        and not re.match(r"""[\s<>"'`]""", source[len(text)])
+        and any(match.end() == len(text) for match in _WEB_LINK.finditer(text))
+    )
+    parts: list[tuple[str, str | None]] = [(text, None)]
+    links: list[str] = []
     if html:
         parser = _DescriptionText()
         try:
             parser.feed(text)
             parser.close()
         except (AssertionError, ValueError):
-            return None
-        if links is not None:
-            links.extend(parser.links)
-        text = "".join(parser.parts)
-    if links is not None:
-        links.extend(_text_links(text))
-    lines = [" ".join(line.split()) for line in text.splitlines()]
-    return "\n".join(line for line in lines if line)[:limit].strip() or None
+            return None, [], []
+        parts, links = parser.parts, parser.links
+    fragments: list[tuple[str, str | None]] = []
+    has_links = bool(links)
+    groups = [
+        (href, "".join(part[0] for part in group))
+        for href, group in groupby(parts, key=lambda p: p[1])
+    ]
+    for index, (href, chunk) in enumerate(groups):
+        if href is not None:
+            fragments.append((chunk, href))
+            continue
+        start = 0
+        for match in _WEB_LINK.finditer(chunk):
+            has_links = True
+            label = _strip_prose_punctuation(match[0])
+            fragments.append((chunk[start : match.start()], None))
+            incomplete = cut_url and index == len(groups) - 1 and match.end() == len(chunk)
+            address = None if incomplete else _prose_href(label)
+            fragments.append((label, address))
+            if address:
+                links.append(address)
+            start = match.start() + len(label)
+        fragments.append((chunk[start:], None))
+    if venue:
+        links.append(venue)
+        if not has_links:
+            fragments = [(text, venue)]
+            has_links = True
+    runs = _normalized_runs(fragments, limit)
+    return "".join(run["text"] for run in runs) or None, runs if has_links else [], links
 
 
 def _detail_url(raw: object, hosts: set[str] | None = None) -> str | None:
@@ -522,6 +755,7 @@ class CalendarClient:
         verifier: str | None = None,
         refresh_token: str | None = None,
         outlook_read: bool = False,
+        shared_calendars: bool = False,
     ) -> dict[str, Any]:
         data = {"client_id": self.config.client_id, "client_secret": self.config.client_secret}
         if refresh_token:
@@ -536,7 +770,7 @@ class CalendarClient:
         else:
             raise ValueError("Authorization code and verifier or refresh token required")
         if self.config.provider == "outlook" and not refresh_token:
-            data["scope"] = " ".join(self.config.requested_scopes(outlook_read))
+            data["scope"] = " ".join(self.config.requested_scopes(outlook_read, shared_calendars))
         body = await self._json(
             "token_refresh" if refresh_token else "code_exchange",
             "POST",
@@ -562,6 +796,9 @@ class CalendarClient:
             granted = body.get("scope")
             if isinstance(granted, str) and granted.strip():
                 scopes = {scope.lower().rsplit("/", 1)[-1] for scope in granted.split()}
+                tokens["shared_calendars_granted"] = bool(
+                    scopes & {"calendars.read.shared", "calendars.readwrite.shared"}
+                )
                 tokens["event_details_granted"] = bool(
                     scopes
                     & {
@@ -573,7 +810,8 @@ class CalendarClient:
                 )
             elif not refresh_token:
                 # OAuth omits the scope response when the grant matches the requested scopes.
-                tokens["event_details_granted"] = outlook_read
+                tokens["event_details_granted"] = outlook_read or shared_calendars
+                tokens["shared_calendars_granted"] = shared_calendars
         return tokens
 
     async def _pages(
@@ -633,7 +871,7 @@ class CalendarClient:
             )
         return identifier
 
-    async def calendars(self, token: str) -> list[dict[str, str]]:
+    async def calendars(self, token: str) -> list[dict[str, Any]]:
         google = self.config.provider == "google"
         url = (
             "https://www.googleapis.com/calendar/v3/users/me/calendarList"
@@ -647,22 +885,37 @@ class CalendarClient:
             if google
             else {"$top": "100", "$select": "id,name,isDefaultCalendar,owner"},
         )
-        result: list[dict[str, str]] = []
+        mailbox_owner = next(
+            (
+                address.casefold()
+                for row in rows
+                if not google
+                and row.get("isDefaultCalendar")
+                and not row.get("deleted")
+                and isinstance(address := _object(row.get("owner")).get("address"), str)
+                and address
+            ),
+            None,
+        )
+        result: list[dict[str, Any]] = []
         for row in rows:
             if not row.get("id") or row.get("deleted"):
                 continue
-            item = {
+            item: dict[str, Any] = {
                 "id": str(row["id"]),
                 "name": str(row.get("summary" if google else "name") or "Calendar")[:500],
             }
             if google and row.get("primary"):
                 item["account_label"] = str(row["id"])[:500]
-            if not google and row.get("isDefaultCalendar"):
-                owner = row.get("owner")
-                if isinstance(owner, dict):
-                    address = cast(dict[str, Any], owner).get("address")
-                    if isinstance(address, str) and address:
+            if not google:
+                address = _object(row.get("owner")).get("address")
+                if isinstance(address, str) and address:
+                    if row.get("isDefaultCalendar"):
                         item["account_label"] = address[:500]
+                    if mailbox_owner:
+                        item["is_shared"] = address.casefold() != mailbox_owner
+                elif row.get("isDefaultCalendar"):
+                    item["is_shared"] = False
             result.append(item)
         return result
 
@@ -743,7 +996,7 @@ class CalendarClient:
         instance_id: str,
         *,
         event_details_granted: bool | None = None,
-    ) -> dict[str, str | bool | list[str] | None]:
+    ) -> dict[str, str | bool | list[str] | list[InvitationRun] | None]:
         """Read one selected occurrence for display. Sync never fetches this projection."""
         if any(value in ("", ".", "..") for value in (calendar_id, instance_id)):
             raise CalendarError("This event is no longer available in the calendar.", status=404)
@@ -787,13 +1040,11 @@ class CalendarClient:
         if row.get("id") != instance_id or _unavailable_event(self.config.provider, row):
             raise CalendarError("This event is no longer available in the calendar.", status=404)
 
-        location_links: list[str] = []
-        body_links: list[str] = []
         if google:
-            description = _detail_text(
-                row.get("description"), html=True, limit=8000, links=body_links
+            description, description_runs, body_links = _invitation_prose(
+                row.get("description"), html=True, limit=8000
             )
-            location = _detail_text(row.get("location"), links=location_links)
+            location, location_runs, location_links = _invitation_prose(row.get("location"))
             provider_url = _detail_url(
                 row.get("htmlLink"), {"calendar.google.com", "www.google.com"}
             )
@@ -809,16 +1060,13 @@ class CalendarClient:
                         break
         else:
             body = _object(row.get("body")) if include_body else {}
-            description = _detail_text(
-                body.get("content"),
-                html=str(body.get("contentType")).lower() == "html",
-                limit=8000,
-                links=body_links,
+            description, description_runs, body_links = _invitation_prose(
+                body.get("content"), html=str(body.get("contentType")).lower() == "html", limit=8000
             )
             venue = _object(row.get("location"))
-            location = _detail_text(venue.get("displayName"), links=location_links)
-            if isinstance(venue.get("locationUri"), str):
-                location_links.append(venue["locationUri"])
+            location, location_runs, location_links = _invitation_prose(
+                venue.get("displayName"), location_uri=venue.get("locationUri")
+            )
             provider_url = _detail_url(
                 row.get("webLink"),
                 {
@@ -903,7 +1151,9 @@ class CalendarClient:
             "all_day": all_day,
             "attendees": people,
             "description": description,
+            **({"description_runs": description_runs} if description_runs else {}),
             "location": location,
+            **({"location_runs": location_runs} if location_runs else {}),
             "organizer": _contact_label(row.get("organizer"), google),
             "needs_detail_consent": not google
             and (

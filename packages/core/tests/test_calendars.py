@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx2
@@ -7,6 +8,7 @@ import pytest
 from copilot_core.calendars import (
     CalendarClient,
     CalendarError,
+    InvitationRun,
     Provider,
     ProviderConfig,
     authorization_url,
@@ -425,6 +427,128 @@ async def test_invitation_prefers_provider_join_then_location_and_ignores_unrela
             assert result["meeting_url"] == expected
 
 
+@pytest.mark.parametrize("provider", ["google", "outlook"])
+async def test_event_details_preserve_original_links_behind_invitation_labels(provider: Provider):
+    safe = (
+        "https://nam01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.org%2Fjoin&data="
+        + "a" * 1600
+        + "%2B%3D#room"
+    )
+    body = (
+        '<p>Read <a href="http://docs.example.test/a?one=1&amp;two=2"><b>the brief</b></a>'
+        " then visit www.example.test/a_(b)."
+        '<a href="javascript:ignore"> https://unlinked.example.test/</a>'
+        "<script>https://hidden.example.test/</script></p>"
+    )
+    row = (
+        {"description": body, "location": safe}
+        if provider == "google"
+        else {"body": {"contentType": "html", "content": body}, "location": {"displayName": safe}}
+    )
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json={"id": "event", **row}))
+    ) as http:
+        details = await CalendarClient(config(provider), http).event_details(
+            "grant", "cal", "event"
+        )
+    assert (
+        details["description"]
+        == "Read the brief then visit www.example.test/a_(b). https://unlinked.example.test/"
+    )
+    runs = cast(list[InvitationRun], details["description_runs"])
+    assert "".join(run["text"] for run in runs) == details["description"]
+    assert [(run["text"], run["href"]) for run in runs if "href" in run] == [
+        ("the brief", "http://docs.example.test/a?one=1&two=2"),
+        ("www.example.test/a_(b)", "https://www.example.test/a_(b)"),
+    ]
+    assert details["location"] == safe[:500]
+    assert details["location_runs"] == [{"text": safe[:500], "href": safe}]
+
+
+@pytest.mark.parametrize("provider", ["google", "outlook"])
+async def test_invitation_details_retain_lines_paragraphs_and_link_order(provider: Provider):
+    brief = "https://docs.example.test/brief"
+    room = "https://rooms.example.test/join"
+    row = (
+        {
+            "description": (
+                f'<p>Prepare<br/><a href="{brief}">Brief</a></p>'
+                f'<p>Then join<br/><a href="{room}">Room</a></p>'
+            )
+        }
+        if provider == "google"
+        else {
+            "body": {
+                "contentType": "text",
+                "content": f"Prepare\r\n{brief}\r\n\r\n\r\nThen join\r\n{room}",
+            }
+        }
+    )
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json={"id": "item", **row}))
+    ) as http:
+        detail = await CalendarClient(config(provider), http).event_details(
+            "grant", "calendar", "item"
+        )
+    first, second = ("Brief", "Room") if provider == "google" else (brief, room)
+    assert detail["description"] == f"Prepare\n{first}\n\nThen join\n{second}"
+    runs = cast(list[InvitationRun], detail["description_runs"])
+    assert "".join(run["text"] for run in runs) == detail["description"]
+    assert [(run["text"], run["href"]) for run in runs if "href" in run] == [
+        (first, brief),
+        (second, room),
+    ]
+
+
+async def test_invitation_paragraph_truncation_keeps_exact_links_and_output_limit():
+    target = "https://docs.example.test/plan"
+    row = {"id": "item", "description": "a" * 7995 + f'<br><br><a href="{target}">Planning</a>'}
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=row))
+    ) as http:
+        detail = await CalendarClient(config(), http).event_details("grant", "calendar", "item")
+    assert detail["description"] == "a" * 7995 + "\n\nPla"
+    runs = cast(list[InvitationRun], detail["description_runs"])
+    assert "".join(run["text"] for run in runs) == detail["description"]
+    assert runs[-1] == {"text": "Pla", "href": target}
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["https://links.example.test/" + "a" * 66000, "https://links.example.test/" + "é" * 33000],
+    ids=["incomplete-input", "over-byte-limit"],
+)
+async def test_clipped_or_oversized_location_never_links_a_partial_destination(value):
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda _: httpx2.Response(200, json={"id": "event", "location": value})
+        )
+    ) as http:
+        details = await CalendarClient(config(), http).event_details("grant", "cal", "event")
+    assert details["location"] == value[:500]
+    assert details["location_runs"] == [{"text": value[:500]}]
+
+
+async def test_named_outlook_venue_preserves_the_web_address_and_ignores_embedded_url_substrings():
+    address = "https://maps.example.test/venue?room=A%2FB"
+    content = "Write ops@www.example.test or read http://valid.example.test. Custom protocol x:https://inert.example.test."
+    row = {
+        "id": "event",
+        "location": {"displayName": "Studio A", "locationUri": address},
+        "body": {"contentType": "text", "content": content},
+    }
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=row))
+    ) as http:
+        details = await CalendarClient(config("outlook"), http).event_details(
+            "grant", "cal", "event"
+        )
+    assert details["location_runs"] == [{"text": "Studio A", "href": address}]
+    assert details["description"] == content
+    runs = cast(list[InvitationRun], details["description_runs"])
+    assert [run["href"] for run in runs if "href" in run] == ["http://valid.example.test"]
+
+
 async def test_detail_projection_rejects_unavailable_occurrences_and_unsafe_links() -> None:
     responses = [
         {"id": "x", "status": "cancelled"},
@@ -676,3 +800,145 @@ async def test_outlook_refresh_retains_original_scope() -> None:
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(token)) as http:
         result = await CalendarClient(config("outlook"), http).tokens(refresh_token="refresh")
     assert result["access_token"] == "refreshed-token"
+
+
+@pytest.mark.parametrize(
+    ("response_scope", "shared", "details"),
+    [
+        ("Calendars.ReadBasic", False, False),
+        ("Calendars.Read", False, True),
+        ("https://graph.microsoft.com/Calendars.Read.Shared", True, True),
+        ("Calendars.ReadWrite.Shared", True, True),
+        (None, True, True),
+    ],
+)
+async def test_outlook_shared_consent_checks_returned_scope(response_scope, shared, details):
+    cfg = config("outlook")
+    request_scopes = parse_qs(
+        urlsplit(authorization_url(cfg, "state", "verifier", shared_calendars=True)).query
+    )
+    assert request_scopes["prompt"] == ["consent"]
+    assert set(request_scopes["scope"][0].split()) == {
+        "https://graph.microsoft.com/Calendars.Read.Shared",
+        "https://graph.microsoft.com/Calendars.Read",
+        "offline_access",
+    }
+    assert not any(scope.endswith(".Shared") for scope in cfg.requested_scopes())
+
+    def exchange(request):
+        assert parse_qs(request.content.decode())["scope"] == request_scopes["scope"]
+        body = {"access_token": "access", "refresh_token": "refresh"}
+        if response_scope is not None:
+            body["scope"] = response_scope
+        return httpx2.Response(200, json=body)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(exchange)) as http:
+        tokens = await CalendarClient(cfg, http).tokens(
+            code="code", verifier="verifier", shared_calendars=True
+        )
+    assert tokens["shared_calendars_granted"] is shared
+    assert tokens["event_details_granted"] is details
+
+
+@pytest.mark.parametrize(
+    ("stage", "status", "code", "challenge", "denied"),
+    [
+        ("events", 403, "ErrorAccessDenied", "", True),
+        ("events", 403, "Authorization_RequestDenied", "", True),
+        ("events", 403, "", "insufficient_scope", True),
+        ("events", 403, "ErrorAccessDenied", "insufficient_claims", False),
+        ("events", 403, "ErrorAccessDenied", "invalid_token", False),
+        ("events", 403, "InvalidAuthenticationToken", "", False),
+        ("events", 403, "MailboxNotEnabledForRESTAPI", "", False),
+        ("events", 401, "ErrorAccessDenied", "", False),
+        ("events", 500, "ErrorAccessDenied", "", False),
+        ("list", 403, "ErrorAccessDenied", "", False),
+    ],
+)
+async def test_shared_event_read_denial_excludes_other_graph_failures(
+    stage, status, code, challenge, denied
+):
+    response = httpx2.Response(
+        status,
+        json={"error": {"code": code}},
+        headers={"WWW-Authenticate": f'Bearer error="{challenge}"'} if challenge else {},
+    )
+    now = datetime.now(UTC)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as http:
+        client = CalendarClient(config("outlook"), http)
+        call = (
+            client.calendars("token")
+            if stage == "list"
+            else client.events("token", "calendar", now, now + timedelta(days=1))
+        )
+        with pytest.raises(CalendarError) as failure:
+            await call
+    assert failure.value.event_access_denied is denied
+
+
+async def test_outlook_calendar_ownership_uses_default_mailbox_owner():
+    rows = [
+        {"id": "team", "owner": {"address": "team@example.test"}},
+        {"id": "own", "owner": {"address": "mE@example.test"}},
+        {"id": "unknown"},
+        {"id": "main", "owner": {"address": "Me@example.test"}, "isDefaultCalendar": True},
+    ]
+    response = httpx2.Response(200, json={"value": rows})
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as http:
+        items = await CalendarClient(config("outlook"), http).calendars("token")
+    assert [c.get("is_shared") for c in items] == [True, False, None, False]
+    assert [c.get("account_label") for c in items] == [None, None, None, "Me@example.test"]
+
+
+@pytest.mark.parametrize(
+    ("http_status", "legacy_reason", "detail_reason", "challenge", "expected"),
+    [
+        (404, "notFound", None, None, (404, True, False, False)),
+        (404, None, None, None, (404, True, False, False)),
+        (403, "forbidden", None, None, (403, True, False, False)),
+        (403, "userRateLimitExceeded", None, None, (429, False, True, False)),
+        (403, "rateLimitExceeded", None, None, (429, False, True, False)),
+        (403, "quotaExceeded", None, None, (429, False, True, False)),
+        (403, "dailyLimitExceeded", None, None, (429, False, True, False)),
+        (429, "rateLimitExceeded", None, None, (429, False, True, False)),
+        (401, "authError", None, "invalid_token", (409, False, False, True)),
+        (403, "insufficientPermissions", None, None, (409, False, False, True)),
+        (403, "forbidden", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", None, (409, False, False, True)),
+        (403, "forbidden", None, "insufficient_scope", (409, False, False, True)),
+        (403, "forbidden", None, "invalid_token", (409, False, False, True)),
+        (403, "forbidden", "RATE_LIMIT_EXCEEDED", None, (429, False, True, False)),
+    ],
+)
+async def test_google_event_list_distinguishes_lost_calendar_from_quota_and_oauth(
+    http_status, legacy_reason, detail_reason, challenge, expected
+):
+    body = {"code": http_status, "message": "private-provider-text"}
+    if legacy_reason:
+        body["errors"] = [{"domain": "global", "reason": legacy_reason}]
+    if detail_reason:
+        body["details"] = [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": detail_reason}
+        ]
+    response = httpx2.Response(
+        http_status,
+        json={"error": body},
+        headers={"WWW-Authenticate": f'Bearer error="{challenge}"'} if challenge else {},
+    )
+    now = datetime.now(UTC)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as http:
+        with pytest.raises(CalendarError) as failure:
+            await CalendarClient(config("google"), http).events(
+                "private-token", "private-calendar", now, now + timedelta(days=1)
+            )
+    error = failure.value
+    assert (error.status, error.event_access_denied, error.temporary, error.reauthorize) == expected
+    assert "private" not in str(error)
+
+
+async def test_google_calendar_list_error_does_not_invalidate_a_single_folder():
+    response = httpx2.Response(403, json={"error": {"errors": [{"reason": "forbidden"}]}})
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: response)) as http:
+        with pytest.raises(CalendarError) as failure:
+            await CalendarClient(config("google"), http).calendars("token")
+    assert failure.value.reauthorize
+    assert not failure.value.event_access_denied
