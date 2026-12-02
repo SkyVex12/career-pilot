@@ -46,11 +46,28 @@ it("shows the original invitation alongside the exact saved call setup and reval
   for (const value of ["Team · Work account", original.description, "Atlas room", "Jordan", "Ada", "Ali"]) {
     expect(invite.getByText(value)).toBeVisible();
   }
-  expect(invite.getByRole("link", { name: "Open in Google Calendar" })).toHaveAttribute("href", original.provider_url);
+  const header = invite.getByRole("heading", { name: "Google Calendar" }).closest("header")!;
+  const source = within(header).getByRole("link", { name: "Open in Google Calendar" });
+  expect(source).toHaveAttribute("title", "Open in Google Calendar");
+  expect(source).toHaveAttribute("href", original.provider_url);
+  expect(source).toHaveAttribute("target", "_blank");
+  expect(source).toHaveAttribute("rel", "noopener noreferrer");
+  expect(source.textContent).toBe("");
+  expect(source.querySelector("svg")).toBeTruthy();
   const clipboard = vi.spyOn(navigator.clipboard, "writeText");
-  await user.click(invite.getByRole("button", { name: "Copy meeting link" }));
+  const copy = invite.getByRole("button", { name: "Copy meeting link" });
+  expect(copy).toHaveAttribute("title", "Copy meeting link");
+  expect(copy.textContent).toBe("");
+  const copyGlyph = copy.innerHTML;
+  act(() => copy.focus());
+  await user.keyboard("{Enter}");
   expect(clipboard).toHaveBeenCalledWith(original.meeting_url);
-  expect(invite.getByText("Copied")).toBeVisible();
+  expect(copy).toHaveFocus();
+  expect(copy.innerHTML).not.toBe(copyGlyph);
+  expect(copy).toHaveClass("event-detail-copied");
+  expect(copy.textContent).toBe("");
+  expect(invite.getByRole("status")).toHaveClass("ui-visually-hidden");
+  expect(invite.getByRole("status")).toHaveTextContent("Meeting link copied.");
   const meetingLink = invite.getByRole("link", { name: original.meeting_url });
   expect(meetingLink).toHaveAttribute("href", original.meeting_url);
   expect(meetingLink).toHaveAttribute("target", "_blank");
@@ -102,11 +119,40 @@ it("preserves browser navigation, and handles a desktop open failure with a copy
     expect(await screen.findByText(/Couldn’t open the meeting/)).toBeVisible();
   } finally { window.removeEventListener("click", pluginClick); }
   await user.click(screen.getByRole("button", { name: "Copy meeting link" }));
-  expect(await screen.findByText("Copied")).toBeVisible();
+  expect(await screen.findByText("Meeting link copied.")).toHaveClass("ui-visually-hidden");
   expect(systemOpen).toHaveBeenCalledTimes(1);
   await user.click(link);
   expect(systemOpen).toHaveBeenCalledTimes(2);
   expect(screen.queryByText(/Couldn’t open the meeting/)).toBeNull();
+});
+
+it("keeps clipboard failure visible, allows a keyboard retry, and resets the checkmark for another event", async () => {
+  const user = userEvent.setup();
+  const clipboard = vi.spyOn(navigator.clipboard, "writeText").mockRejectedValueOnce(Error("Clipboard unavailable"));
+  const otherUrl = "https://conference.internal/room?meeting=2";
+  ipc.api("GET", apiEvent, path => path.includes("instance_id=second") ? { ...original, meeting_url: otherUrl } : original);
+  ipc.api("GET", apiSetup, () => none);
+  const props = callbacks();
+  const { rerender } = render(<CalendarEventDetails event={event} {...props} />);
+  const copy = await screen.findByRole("button", { name: "Copy meeting link" });
+  const glyph = copy.innerHTML;
+  await user.click(copy);
+  const status = await screen.findByText("Select the meeting link and copy it manually.");
+  expect(status).toBeVisible();
+  expect(status).not.toHaveClass("ui-visually-hidden");
+  expect(copy).toHaveFocus();
+  expect(copy.innerHTML).toBe(glyph);
+  await user.keyboard(" ");
+  expect(copy).toHaveFocus();
+  expect(await screen.findByText("Meeting link copied.")).toHaveClass("ui-visually-hidden");
+  expect(copy.innerHTML).not.toBe(glyph);
+  rerender(<CalendarEventDetails event={{ ...event, instance_id: "second" }} {...props} />);
+  expect(await screen.findByRole("link", { name: otherUrl })).toBeVisible();
+  const nextCopy = screen.getByRole("button", { name: "Copy meeting link" });
+  expect(nextCopy.innerHTML).toBe(glyph);
+  expect(screen.queryByText("Meeting link copied.")).toBeNull();
+  await user.click(nextCopy);
+  expect(clipboard.mock.calls.map(([value]) => value)).toEqual([original.meeting_url, original.meeting_url, otherUrl]);
 });
 
 it("retries the two sources independently, keeping the synced title and cached setup available offline", async () => {
@@ -118,11 +164,18 @@ it("retries the two sources independently, keeping the synced title and cached s
   const dialog = screen.getByRole("dialog", { name: "Synced event" });
   expect(await within(dialog).findByText("Showing the last synced setup.")).toBeVisible();
   expect(within(dialog).getByText("Budget sign-off")).toBeVisible();
-  await user.click(within(dialog).getByRole("button", { name: "Retry saved setup" }));
+  const retrySetup = within(dialog).getByRole("button", { name: "Retry saved setup" });
+  const retryInvitation = within(dialog).getByRole("button", { name: "Retry invitation" });
+  for (const button of [retrySetup, retryInvitation]) {
+    expect(button).toHaveAttribute("title", button.getAttribute("aria-label"));
+    expect(button.textContent).toBe("");
+    expect(button.querySelector("svg")).toBeTruthy();
+  }
+  await user.click(retrySetup);
   expect(await within(dialog).findByText("No call context saved for this event.")).toBeVisible();
   expect(eventReads).toBe(1);
   expect(within(dialog).queryByRole("button", { name: "Start call" })).toBeNull();
-  await user.click(within(dialog).getByRole("button", { name: "Retry invitation" }));
+  await user.click(retryInvitation);
   expect(await screen.findByRole("dialog", { name: original.title })).toBeVisible();
   expect(setupReads).toBe(2);
 });
@@ -187,6 +240,10 @@ it("rechecks the original Outlook invitation only after that account grants acce
   await user.click(await within(screen.getByRole("region", { name: "Day agenda" })).findByRole("button", { name: meeting.title }));
   const dialog = await screen.findByRole("dialog", { name: meeting.title });
   const allow = await within(dialog).findByRole("button", { name: "Allow invitation details" });
+  expect(allow).toHaveAttribute("title", "Allow invitation details");
+  expect(allow).toHaveAccessibleDescription("Allow CoRuby to read the description when you open an Outlook invitation.");
+  expect(allow.textContent).toBe("");
+  expect(allow.querySelector("svg")).toBeTruthy();
   const invitationReads = () => ipc.apiCalls("GET").filter(c => c.path.includes("/event-details"));
   const setupReads = () => ipc.apiCalls("GET").filter(c => c.path.includes("/outlook/context"));
   expect(ipc.apiCalls("POST")).toHaveLength(0);

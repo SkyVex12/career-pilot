@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { POLL_READ, request as api } from "./api";
-import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Field, Select, SkeletonList, Textarea, PageHeader, HelpTip } from "./ui";
+import { Badge, Banner, Card, Checkbox, ConfirmDialog, Field, HelpTip, IconButton, PageHeader, Select, SkeletonList, Spinner, Textarea } from "./ui";
 import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import { SyncedCalendar } from "./SyncedCalendar";
@@ -41,9 +41,13 @@ function SyncButton({ until, disabled, onSync }: { until: number; disabled: bool
     return () => window.clearTimeout(timer);
   }, [until]);
   const cooling = until > Date.now();
-  return <Button size="sm" disabled={disabled || cooling} onClick={onSync}>
-    {cooling ? `Sync available at ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Sync calendar"}
-  </Button>;
+  const label = cooling
+    ? `Sync available at ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+    : "Sync calendar";
+  return <>
+    <IconButton label={label} icon={<Icon name="refresh" size={17} />} disabled={disabled || cooling} onClick={onSync} />
+    {cooling && <small className="ui-field-hint">{label}</small>}
+  </>;
 }
 type Application = { application_id: string; company: string; job_title: string };
 type SavedSession = { id: string; title: string; started_at: string };
@@ -62,6 +66,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
   onStart?: (title: string, context: CalendarCallContext) => void;
 }) {
   const active = useDataActivity();
+  const panelId = useId();
   const [open, setOpen] = useState(standalone), [connections, setConnections] = useState<Connection[]>([]);
   const [preparation, setPreparation] = useState<PreparationResponse>({ items: [], connections: [] });
   const [error, setError] = useState<string | null>(null), [changing, setBusy] = useState(false);
@@ -344,20 +349,21 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       const key = accountKey(c);
       const waitingForBrowser = waiting.current.has(key);
       const needsReadConsent = c.provider === "outlook" && c.outlook_read_consent_required === true;
+      const canConnect = c.available && (!c.connected || c.status === "reauth_required" || needsReadConsent);
+      const connectLabel = needsReadConsent ? "Allow read-only access" : c.status === "reauth_required" ? "Reconnect calendar" : "Connect read-only calendar";
+      const hintId = `${panelId}-calendar-help-${key}`;
       const signInHint = needsReadConsent
-        ? "Microsoft will ask for permission to read your calendars. CoRuby only syncs meeting details such as titles and times from the calendars you choose."
-        : c.last_error || "Choose which calendars to use after signing in.";
+        ? "Microsoft will ask for permission to read your calendars. Approve access, then choose which calendars to sync."
+        : c.last_error || "Sign in to give CoRuby read-only access, then choose your calendars.";
       const until = nextSync(c, cooldowns.current.get(key));
       return <Card className="calendar-connection" key={key} title={providerName(c.provider)}
         actions={<Badge tone={["reauth_required", "error"].includes(c.status) ? "warning" : c.connected ? "success" : "neutral"} icon={false}>
           {waitingForBrowser ? "Waiting for sign-in" : c.status === "reauth_required" ? "Reconnect needed" : c.status === "error" ? "Sync needs attention" : c.connected ? "Connected" : c.available ? "Not connected" : "Setup needed"}
         </Badge>}>
         {c.account_label && <p className="ui-field-hint">{c.account_label}</p>}
-        {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your call context manually.</p> : !c.connected || c.status === "reauth_required" || needsReadConsent ? <div className="ui-stack-tight">
-          <p className="ui-field-hint">{waitingForBrowser && !c.last_error && !needsReadConsent ? "Finish signing in in your browser." : signInHint}</p>
-          <div><Button size="sm" disabled={busy || loading} onClick={() => void connect(c)}>
-            {needsReadConsent ? "Allow read-only access" : c.status === "reauth_required" ? "Reconnect calendar" : "Connect read-only calendar"}
-          </Button></div></div> : <div className="ui-stack-tight">
+        {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your call context manually.</p> : canConnect ? (
+          <p id={hintId} className="ui-field-hint">{waitingForBrowser && !c.last_error && !needsReadConsent ? "Finish signing in in your browser." : signInHint}</p>
+        ) : <div className="ui-stack-tight">
           <p className="ui-field-hint">{c.last_sync_at ? `Last synced ${new Date(c.last_sync_at).toLocaleString()}` : "Choose calendars to prepare upcoming meetings."}</p>
           {c.last_error && <Banner tone="warning" title="Calendar needs attention">{c.last_error}</Banner>}
           <div className="calendar-selection">{c.calendars.map(calendar => <Checkbox key={calendar.id} label={calendar.name}
@@ -370,12 +376,14 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
             }, true)} />)}
           </div>
         </div>}
-        {c.connected && <div className="ui-row-inline calendar-connection-actions">
-          {!standalone && c.available && c.status !== "reauth_required" && !needsReadConsent && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
-          <Button size="sm" variant="ghost" disabled={busy || loading} onClick={() => setDisconnect(c)}>Disconnect</Button>
+        {(canConnect || c.connected || c.connection_id) && <div className="ui-row-inline calendar-connection-actions"
+          role="group" aria-label={[providerName(c.provider), c.account_label].filter(Boolean).join(" · ")}>
+          {canConnect && <IconButton label={connectLabel} variant="subtle" icon={<Icon name={needsReadConsent ? "shield" : "link"} size={17} />}
+            aria-describedby={hintId} disabled={busy || loading} onClick={() => void connect(c)} />}
+          {!standalone && c.available && c.connected && !canConnect && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
+          {(c.connected || c.connection_id) && <IconButton label={c.connected ? "Disconnect" : "Cancel connection"}
+            icon={<Icon name={c.connected ? "unlink" : "close"} size={17} />} disabled={busy || loading} onClick={() => setDisconnect(c)} />}
         </div>}
-        {!c.connected && c.connection_id && <Button size="sm" variant="ghost" disabled={busy || loading}
-          onClick={() => setDisconnect(c)}>Cancel connection</Button>}
       </Card>;
     })}</div>
 
@@ -385,8 +393,8 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     <summary><Icon name="calendar" size={18} /><span>Meeting preparation</span><span className="ui-disclosure-meta">{connected ? `${connected} calendar${connected === 1 ? "" : "s"} connected` : "Optional calendar"}</span></summary>
     <div className="ui-disclosure-body ui-stack">
       {!standalone && <p className="ui-field-hint">Bring the next meeting and its notes into your call. Calendar access is read-only.</p>}
-      {error && <Banner tone="danger" title="Calendar could not be loaded" action={<Button size="sm" disabled={busy || loading}
-        onClick={() => void run(async () => {})}>Retry</Button>}>{error}</Banner>}
+      {error && <Banner tone="danger" title="Calendar could not be loaded" action={<IconButton label="Retry loading calendar" icon={<Icon name="refresh" size={17} />}
+        disabled={busy || loading} onClick={() => void run(async () => {})} />}>{error}</Banner>}
       {notice && <Banner tone="info">{notice}</Banner>}
       {standalone && <SyncedCalendar refreshKey={refreshKey + savedRevision} onEdit={onEdit} refreshing={busy || loading}
         invitationAccess={invitationAccess} onAllowDetails={allowDetails}
@@ -414,7 +422,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
               event.target.click();
             }
           }}>
-            <Menu label="Add calendar account" trigger={<span className="calendar-plus">+</span>} items={providerItems} />
+            <Menu label="Add calendar account" trigger={<Icon name="plus" size={18} />} items={providerItems} />
           </div>
         </div> : <aside className="calendar-integrations" aria-label="Calendar connections">
           <div className="calendar-section-heading"><h2 className="ui-section-title">Calendar connections</h2><HelpTip label="Calendar access">Calendar access is read-only. Choose the calendars to use for meeting preparation.</HelpTip></div>
@@ -493,8 +501,11 @@ function Meeting({ item, provider, connectionId, applications, sessions, onSaved
     {item.previous.some(p => p.notes) && <details><summary>Notes from linked calls</summary>{item.previous.filter(p => p.notes).map((p, i) => <p key={i}>{p.notes}</p>)}</details>}
     <Field label="Unfinished actions" hint="One action per line. Remove completed actions and save; this replaces the open-action list for future meetings in this series." hintMode="tooltip"><Textarea aria-label="Unfinished actions" value={actions} onChange={e => { changed(); setActions(e.target.value); }} maxLength={8000} disabled={saving} /></Field>
     <div className="ui-row-inline">
-      {provider && <Button disabled={saving} onClick={() => void save()}>{saving ? "Saving…" : "Save meeting context"}</Button>}
-      {onChoose && <Button disabled={saving} onClick={() => onChoose(item.meeting.title, application || null)}>Use for call setup</Button>}
+      {provider && <IconButton label="Save meeting context" variant="subtle"
+        icon={saving ? <Spinner size="sm" label={null} /> : <Icon name="save" size={17} />}
+        aria-busy={saving || undefined} disabled={saving} onClick={() => void save()} />}
+      {onChoose && <IconButton label="Use for call setup" icon={<Icon name="arrow" size={17} />}
+        disabled={saving} onClick={() => onChoose(item.meeting.title, application || null)} />}
       {saved && <span role="status">Meeting context saved.</span>}
     </div>
     {error && <Banner tone="danger">{error}</Banner>}

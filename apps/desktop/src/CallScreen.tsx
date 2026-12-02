@@ -36,7 +36,7 @@ import { clock } from "./postcall";
 import { isMac } from "./platform";
 import { defaultEmployer, packLabel } from "./workday";
 import { plural, useShowCount } from "./shared";
-import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, EmptyState, Field, HelpTip, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
+import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, EmptyState, Field, HelpTip, IconButton, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
 
 import { GuestPicker } from "./GuestPicker";
 import { guestScope, invitePlannedGuests, type PlannedGuest } from "./guestStorage";
@@ -510,12 +510,16 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           </div>
           <TranscriptConsent saving={consent} onChange={setConsent} disabled={disabled} />
         </div>
-        <footer className="call-design-footer call-start-footer">
+        <footer className={`call-design-footer ${editor ? "calendar-editor-footer" : "call-start-footer"}`}>
           {editor ? <>
-            {editor.context && <Button variant="ghost" disabled={disabled} onClick={() => void saveCalendar(true)}>Remove context</Button>}
+            {editor.context && <IconButton label="Remove context" className="calendar-remove-context" icon={<Icon name="trash" size={17} />}
+              disabled={disabled} onClick={() => void saveCalendar(true)} />}
             <span className="ui-spacer" />
-            <Button disabled={disabled} onClick={() => onCalendarEditDone?.(false)}>Cancel</Button>
-            <Button variant="primary" disabled={!canSave || disabled} onClick={() => void saveCalendar()}>{busy ? "Saving…" : "Save context"}</Button>
+            <IconButton label="Cancel" variant="subtle" icon={<Icon name="close" size={17} />}
+              disabled={disabled} onClick={() => onCalendarEditDone?.(false)} />
+            <IconButton label="Save context" className="calendar-save-context"
+              icon={busy ? <Spinner size="sm" label={null} /> : <Icon name="save" size={17} />}
+              aria-busy={busy || undefined} disabled={!canSave || disabled} onClick={() => void saveCalendar()} />
           </> : <Button className="session-start" variant="primary" loading={busy} disabled={joining} onClick={startFromButton}>Start call<Icon name="arrow" size={16} /></Button>}
         </footer>
       </>}

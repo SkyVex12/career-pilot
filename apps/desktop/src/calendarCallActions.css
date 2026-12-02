@@ -1,0 +1,48 @@
+.calendar-event-actions .ui-icon-btn > span,
+.calendar-editor-footer .ui-icon-btn > span {
+  display: inline-flex;
+}
+
+.calendar-event-actions .calendar-start-call {
+  width: calc(var(--control-h-md) + 10px);
+  border-radius: var(--radius-pill);
+  background: var(--action);
+  color: var(--on-action);
+}
+
+.calendar-event-actions .calendar-start-call:hover:not(:disabled) {
+  background: var(--action-hover);
+  color: var(--on-action);
+}
+
+.calendar-event-actions .calendar-start-call:disabled {
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+
+.calendar-event-actions .ui-icon-btn:focus-visible,
+.calendar-editor-footer .ui-icon-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.call-design-footer.calendar-editor-footer {
+  gap: var(--space-3);
+}
+
+.calendar-editor-footer .calendar-remove-context:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.calendar-editor-footer .calendar-save-context {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.calendar-editor-footer .calendar-save-context:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--on-accent);
+}

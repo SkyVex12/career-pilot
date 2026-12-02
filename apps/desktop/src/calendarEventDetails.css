@@ -14,9 +14,14 @@
 .event-detail-field dd { color: var(--text); user-select: text; }
 .event-detail-field ul { list-style: none; }
 .event-detail-field li + li { margin-top: 3px; }
-.event-detail-source-link { display: inline-flex; align-items: center; gap: 5px; margin-top: 12px; color: var(--accent); font-weight: 600; font-size: var(--text-sm); }
+.event-detail-source-link { text-decoration: none; }
 .event-detail-setup { min-width: 0; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); padding: 13px 15px; }
-.event-detail-join, .event-detail-retry { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.event-detail-join { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; width: fit-content; max-width: 100%; }
+.event-detail-join .event-detail-copied { color: var(--success); }
+.event-detail-link-notice { grid-column: 1 / -1; }
+.event-detail-consent, .event-detail-retry { display: flex; align-items: center; gap: 6px; }
+.event-detail-consent p { margin: 0; }
+.event-detail-consent .ui-icon-btn, .event-detail-retry .ui-icon-btn { flex-shrink: 0; }
 .event-detail-url { min-width: 0; overflow-wrap: anywhere; color: var(--accent); text-decoration: underline; }
 .event-detail-url:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .event-detail-retry { margin-top: 9px; }

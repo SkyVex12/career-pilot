@@ -3,7 +3,9 @@ import type { AnswerStyle, ResponseLength } from "@copilot/protocol";
 import { request } from "./api";
 import type { PlannedGuest } from "./guestStorage";
 import { useDataActivity } from "./usePolling";
-import { Button } from "./ui";
+import { IconButton, Spinner } from "./ui";
+import { Icon } from "./ui/Icon";
+import "./calendarCallActions.css";
 
 export type CalendarCallContext = (
   | { mode: "interview"; application_id: string | null }
@@ -58,9 +60,9 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved }: {
   const latest = useRef({ active, onStart, onEdit, onSaved });
   latest.current = { active, onStart, onEdit, onSaved };
   const revision = useRef(0), checking = useRef(false);
-  const [pending, setPending] = useState(false), [notice, setNotice] = useState("");
+  const [pending, setPending] = useState<"edit" | "start" | null>(null), [notice, setNotice] = useState("");
   useEffect(() => {
-    checking.current = false; setPending(false); setNotice("");
+    checking.current = false; setPending(null); setNotice("");
     return () => { revision.current++; };
   }, [readPath, active]);
   useEffect(() => { setSaved(current); }, [readPath, version]);
@@ -68,7 +70,7 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved }: {
   const open = async (action: "edit" | "start") => {
     if (!active || checking.current || (action === "start" ? !saved || !onStart : !onEdit)) return;
     const ticket = revision.current;
-    checking.current = true; setPending(true); setNotice("");
+    checking.current = true; setPending(action); setNotice("");
     try {
       const { call_context: fresh } = await request<{ call_context: CalendarCallContext | null }>("GET", readPath, undefined, { refresh: true });
       if (ticket !== revision.current || !latest.current.active) return;
@@ -84,14 +86,16 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved }: {
     } catch {
       if (ticket === revision.current) setNotice("Couldn’t load this event’s saved context. Try again.");
     } finally {
-      if (ticket === revision.current) { checking.current = false; setPending(false); }
+      if (ticket === revision.current) { checking.current = false; setPending(null); }
     }
   };
   return <span className="calendar-event-actions">
-    <Button size="sm" variant="ghost" disabled={!onEdit || pending} onClick={() => void open("edit")}>
-      {saved ? "Edit call context" : "Add call context"}
-    </Button>
-    {saved && <Button size="sm" disabled={!onStart || pending} onClick={() => void open("start")}>Start call</Button>}
+    <IconButton label={saved ? "Edit call context" : "Add call context"} variant="subtle"
+      icon={pending === "edit" ? <Spinner size="sm" label={null} /> : <Icon name={saved ? "edit" : "plus"} size={16} />}
+      disabled={!onEdit || pending !== null} aria-busy={pending === "edit" || undefined} onClick={() => void open("edit")} />
+    {saved && <IconButton label="Start call" className="calendar-start-call"
+      icon={pending === "start" ? <Spinner size="sm" label={null} /> : <Icon name="phone" size={17} />}
+      disabled={!onStart || pending !== null} aria-busy={pending === "start" || undefined} onClick={() => void open("start")} />}
     {notice && <span role="status">{notice}</span>}
   </span>;
 }

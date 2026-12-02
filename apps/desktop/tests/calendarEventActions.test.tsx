@@ -50,7 +50,12 @@ it("loads only the selected account and occurrence when Add opens its call setup
   render(<CalendarEventActions event={event} onEdit={onEdit} onStart={onStart} />);
   expect(screen.queryByRole("button", { name: "Start call" })).toBeNull();
   expect(ipc.apiCalls()).toHaveLength(0);
-  await userEvent.click(screen.getByRole("button", { name: "Add call context" }));
+  const add = screen.getByRole("button", { name: "Add call context" });
+  expect(add).toHaveAttribute("title", "Add call context");
+  expect(add.textContent).toBe("");
+  await userEvent.tab();
+  expect(add).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
   await waitFor(() => expect(onEdit).toHaveBeenCalledWith({ ...event, context: standup }));
   expect(ipc.apiCalls("GET").map(c => c.path)).toEqual([readPath]);
   expect(ipc.apiCalls("PUT")).toHaveLength(0);
@@ -68,6 +73,12 @@ it("edits a standup with its documents, language, transcript and planned assista
   expect(screen.getByRole("radio", { name: "Concise" })).toBeChecked();
   expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
   expect(screen.getByRole("button", { name: "Change assistants, 1 selected" })).toBeVisible();
+  for (const name of ["Remove context", "Cancel", "Save context"]) {
+    const button = screen.getByRole("button", { name });
+    expect(button).toHaveAttribute("title", name);
+    expect(button.textContent).toBe("");
+    expect(button.querySelector("svg[aria-hidden='true']")).not.toBeNull();
+  }
   expect(screen.queryByRole("button", { name: "Start call" })).toBeNull();
   const agenda = screen.getByRole("textbox", { name: "Agenda" });
   expect(agenda).toHaveValue("Team updates");
@@ -129,8 +140,18 @@ it("rechecks the complete setup before starting, including changed guest permiss
   let fresh: CalendarCallContext | null = { ...standup, guests: [{ ...guest, control: true }] };
   ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: fresh }));
   const onStart = vi.fn();
-  render(<CalendarEventActions event={{ ...event, call_context: standup }} onStart={onStart} />);
-  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  render(<CalendarEventActions event={{ ...event, call_context: standup }} onStart={onStart} onEdit={vi.fn()} />);
+  const editAction = screen.getByRole("button", { name: "Edit call context" });
+  const startAction = screen.getByRole("button", { name: "Start call" });
+  expect(editAction).toHaveAttribute("title", "Edit call context");
+  expect(startAction).toHaveAttribute("title", "Start call");
+  expect(startAction.textContent).toBe("");
+  expect(startAction).toHaveClass("calendar-start-call");
+  await userEvent.tab();
+  expect(editAction).toHaveFocus();
+  await userEvent.tab();
+  expect(startAction).toHaveFocus();
+  await userEvent.keyboard(" ");
   expect(await screen.findByText(/saved context changed/)).toBeVisible();
   expect(onStart).not.toHaveBeenCalled();
   await userEvent.click(screen.getByRole("button", { name: "Start call" }));

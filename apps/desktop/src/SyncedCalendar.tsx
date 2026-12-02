@@ -7,6 +7,7 @@ import "./syncedCalendar.css";
 import { CalendarEventDetails, type InvitationAccess } from "./CalendarEventDetails";
 import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarWeek } from "./CalendarWeek";
+import { IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import {
   dayFormat, monthFormat, weekdayFormat, dateKey, offsetDay, eventTime,
@@ -149,7 +150,7 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onE
       </div>}
       <section id={titleId + "-agenda"} className="synced-agenda" aria-label="Day agenda">
         <h3 ref={agendaTitle} tabIndex={-1}>{dayFormat.format(selected)}</h3>
-        {failed && <p role="status">Couldn’t refresh synced events. <button className="synced-retry" type="button" onClick={() => setRetry(v => v + 1)}>Try again</button></p>}
+        {failed && <p role="status">Couldn’t refresh synced events. <IconButton size="sm" label="Retry synced events" icon={<Icon name="refresh" size={15} />} onClick={() => setRetry(v => v + 1)} /></p>}
         {!failed && !loaded && <p role="status">Loading calendar…</p>}
         {loaded && !agenda.length && <p>No synced events for this day.</p>}
         {agenda.length > 0 && <ul>{agenda.map(event => <li key={eventKey(event)} data-color={colors.get(sourceKey(event))}>

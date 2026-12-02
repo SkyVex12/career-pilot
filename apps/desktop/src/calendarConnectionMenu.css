@@ -5,4 +5,3 @@
 .calendar-manage-add .ui-menu { min-width: 178px; max-height: var(--calendar-menu-space, 100dvh); overflow-y: auto; overscroll-behavior: contain; }
 .calendar-manage-add[data-placement="above"] .ui-menu { top: auto; bottom: calc(100% + var(--space-2)); }
 .calendar-provider-option { display: inline-flex; align-items: center; gap: 9px; white-space: nowrap; }
-.calendar-plus { display: inline-block; font: 500 22px/1 var(--font-sans, system-ui); }

@@ -1,11 +1,12 @@
-import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, type MouseEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri, request } from "./api";
 import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarProviderIcon } from "./CalendarProviderIcon";
 import { dateKey, eventKey, type CalendarEvent } from "./calendarEvents";
 import { copyText } from "./follow";
-import { Button, Dialog } from "./ui";
+import { Dialog, IconButton } from "./ui";
+import { Icon } from "./ui/Icon";
 import "./calendarEventDetails.css";
 
 type OriginalEvent = {
@@ -111,17 +112,16 @@ function SetupFields({ context, targetLabel, materials }: {
   </dl>;
 }
 
-function Invitation({ original, provider }: { original: OriginalEvent; provider: CalendarEvent["provider"] }) {
-  const [notice, setNotice] = useState("");
-  const source = httpsUrl(original.provider_url, provider);
+function Invitation({ original, hasSource }: { original: OriginalEvent; hasSource: boolean }) {
+  const [feedback, setFeedback] = useState<"idle" | "copied" | "copy-error" | "open-error">("idle");
   const join = meetingUrl(original.meeting_url);
   const openMeeting = (event: MouseEvent<HTMLAnchorElement>) => {
     if (!inTauri || !join) return;
     event.preventDefault();
     event.stopPropagation();
-    setNotice("");
+    setFeedback("idle");
     void invoke("open_calendar_meeting_url", { url: join.href }).catch(() => {
-      setNotice("Couldn’t open the meeting. Use Copy link to open it in your browser.");
+      setFeedback("open-error");
     });
   };
   const hasFields = original.location || original.organizer || original.attendees?.length || join;
@@ -135,13 +135,16 @@ function Invitation({ original, provider }: { original: OriginalEvent; provider:
       {join && <DetailField label="Meeting link"><div className="event-detail-join">
         <a className="event-detail-url" href={join.href} target="_blank" rel="noopener noreferrer"
           onClick={openMeeting} onAuxClick={event => { if (event.button === 1) openMeeting(event); }}>{join.href}</a>
-        <Button variant="ghost" size="sm" aria-label="Copy meeting link" onClick={async () => setNotice(await copyText(join.href) ? "Copied" : "Select and copy the link above.")}>Copy link</Button>
-        {notice && <span role="status">{notice}</span>}
+        <IconButton label="Copy meeting link" size="sm" className={feedback === "copied" ? "event-detail-copied" : undefined}
+          icon={<Icon name={feedback === "copied" ? "check" : "copy"} size={16} />}
+          onClick={async () => setFeedback(await copyText(join.href) ? "copied" : "copy-error")} />
+        <span role="status" className={feedback === "idle" || feedback === "copied" ? "ui-visually-hidden" : "event-detail-link-notice"}>
+          {feedback === "copied" && "Meeting link copied."}
+          {feedback === "copy-error" && "Select the meeting link and copy it manually."}
+          {feedback === "open-error" && "Couldn’t open the meeting. Copy the link and open it in your browser."}
+        </span>
       </div></DetailField>}
-    </dl> : !original.description && !source ? <p className="event-detail-muted">No additional invitation details.</p> : null}
-    {source && <a className="event-detail-source-link" href={source.href} target="_blank" rel="noopener noreferrer">
-      Open in {provider === "google" ? "Google Calendar" : "Outlook Calendar"} <span aria-hidden="true">↗</span>
-    </a>}
+    </dl> : !original.description && !hasSource ? <p className="event-detail-muted">No additional invitation details.</p> : null}
   </>;
 }
 
@@ -157,6 +160,9 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
   const saved = setup.state.status === "ready" ? setup.state.value : undefined;
   const context = saved ? saved.call_context : event.call_context;
   const provider = event.provider === "google" ? "Google Calendar" : "Outlook Calendar";
+  const sourceUrl = httpsUrl(invitation?.provider_url, event.provider);
+  const sourceLabel = "Open in " + provider;
+  const consentDescriptionId = useId();
   const title = invitation?.title?.trim() || event.title || "Untitled event";
   const source = [event.calendar_name, event.account_label].filter(Boolean).join(" · ");
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={title} description={eventSchedule(event, invitation)}
@@ -166,17 +172,25 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
       onSaved={() => { setup.retry(); onSaved(); }} />}>
     <div className="calendar-event-detail">
       <section className="event-detail-original" aria-label="Calendar invitation">
-        <header className="event-detail-heading"><CalendarProviderIcon provider={event.provider} /><h3>{provider}</h3></header>
+        <header className="event-detail-heading">
+          <CalendarProviderIcon provider={event.provider} /><h3>{provider}</h3>
+          {sourceUrl && <a className="ui-icon-btn ui-icon-btn-sm ui-icon-btn-ghost event-detail-source-link" href={sourceUrl.href}
+            aria-label={sourceLabel} title={sourceLabel} target="_blank" rel="noopener noreferrer"><Icon name="externalLink" size={16} /></a>}
+        </header>
         {source && <p className="event-detail-source">{source}</p>}
         {original.state.status === "loading" && <p role="status" className="event-detail-muted">Loading invitation…</p>}
         {original.state.status === "error" && <div className="event-detail-retry">
-          <span>Couldn’t load the original invitation.</span><Button variant="link" size="sm" onClick={original.retry}>Retry invitation</Button>
+          <span>Couldn’t load the original invitation.</span>
+          <IconButton size="sm" label="Retry invitation" icon={<Icon name="refresh" size={16} />} onClick={original.retry} />
         </div>}
-        {invitation && <Invitation original={invitation} provider={event.provider} />}
+        {invitation && <Invitation original={invitation} hasSource={Boolean(sourceUrl)} />}
         {event.provider === "outlook" && invitation?.needs_detail_consent && onAllowDetails && <div className="event-detail-muted">
-          <p>Allow CoRuby to read the description when you open an Outlook invitation.</p>
-          <Button size="sm" disabled={authorizingDisabled || invitationAccess?.status === "waiting"}
-            onClick={() => onAllowDetails(event.connection_id)}>Allow invitation details</Button>
+          <div className="event-detail-consent">
+            <p id={consentDescriptionId}>Allow CoRuby to read the description when you open an Outlook invitation.</p>
+            <IconButton size="sm" variant="subtle" label="Allow invitation details" aria-describedby={consentDescriptionId}
+              icon={<Icon name="shield" size={16} />} disabled={authorizingDisabled || invitationAccess?.status === "waiting"}
+              onClick={() => onAllowDetails(event.connection_id)} />
+          </div>
           {invitationAccess?.status === "waiting" && <p role="status">Waiting for Microsoft sign-in…</p>}
           {invitationAccess?.status === "failed" && <p role="status">{invitationAccess.message}</p>}
         </div>}
@@ -186,7 +200,7 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
         {setup.state.status === "loading" && <p role="status" className="event-detail-muted">Loading saved setup…</p>}
         {setup.state.status === "error" && <div className="event-detail-retry">
           <span>{context ? "Showing the last synced setup." : "Couldn’t load the saved setup."}</span>
-          <Button variant="link" size="sm" onClick={setup.retry}>Retry saved setup</Button>
+          <IconButton size="sm" label="Retry saved setup" icon={<Icon name="refresh" size={16} />} onClick={setup.retry} />
         </div>}
         {context ? <SetupFields context={context} targetLabel={saved?.target_label} materials={saved?.material_labels} />
           : saved && <p className="event-detail-muted">No call context saved for this event.</p>}
