@@ -1,21 +1,33 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect XRuby to CoRuby</title>
-<style nonce="{{NONCE}}">body{font:17px system-ui;max-width:600px;margin:5vh auto;padding:24px;line-height:1.5;background:#faf8f7;color:#211e24}input,select,button{font:inherit;padding:12px;margin:8px 0;width:100%;box-sizing:border-box}button{cursor:pointer}fieldset{border:0;padding:0}#error{color:#9e183e}small{display:block}</style>
-<main>
-<h1>Connect XRuby to CoRuby</h1><p>Client: <strong>{{CLIENT}}</strong></p><p>Requested permissions: <strong>{{SCOPE}}</strong></p><p>This grants read-only access to the selected profile's recorded interview schedule and, when requested, the selected company's saved work and retrospective evidence. It cannot change your records or call an AI provider. Feedback is evidence of a recorded assessment, not proof that a mistake occurred.</p><p>The connection expires within one hour. You can revoke it in XRuby. Select the exact profile and company you want to share.</p>
-{{EVIDENCE}}
+<p><strong>{{CLIENT}}</strong> is requesting access to your CoRuby profile.</p>
+<section class="permissions" aria-labelledby="permissions-title">
+  <h2 id="permissions-title">Requested permissions</h2>
+  <ul>{{PERMISSIONS}}</ul>
+  {{EVIDENCE}}
+  {{PREPARATION}}
+  <p>The connection expires within one hour. You can revoke it in XRuby.</p>
+</section>
 <fieldset id="signin" {{SIGNIN_HIDDEN}}>
-{{HUBRUBY}}
-<!--email-start--><fieldset>
-<label>Email<input id="email" type="email" autocomplete="email" maxlength="254"></label><button id="send">Send sign-in code</button>
-<label>Code<input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label><button id="verify">Verify email</button>
-</fieldset><!--email-end--></fieldset>
-<fieldset id="consent" hidden>
-<p id="identity">{{IDENTITY}}</p>
-<label>Profile<select id="profile"><option value="">Select a profile</option></select></label><button id="moreProfiles" hidden>More profiles</button>
-<label>Company (required for company permissions)<select id="employer"><option value="">Select a company</option></select></label><button id="moreEmployers" hidden>More companies</button>
-<button id="approve">Allow these permissions</button><button id="deny">Deny connection</button>
-<section id="management" hidden><h2>Existing connections</h2><div id="connections"></div></section>
-</fieldset><p id="error" role="status"></p></main>
+  <legend>Sign in to review access</legend>
+  {{HUBRUBY}}
+  {{EMAIL_FORM}}
+</fieldset>
+<fieldset id="consent" tabindex="-1" hidden>
+  <legend>Choose what to share</legend>
+  <p id="identity">{{IDENTITY}}</p>
+  <label for="profile">Profile</label>
+  <select id="profile"><option value="">Select a profile</option></select>
+  <button id="moreProfiles" hidden>More profiles</button>
+  <label for="employer">Company (required for company permissions)</label>
+  <select id="employer"><option value="">Select a company</option></select>
+  <button id="moreEmployers" hidden>More companies</button>
+  <div class="buttons">
+    <button id="approve" class="primary">Allow these permissions</button>
+    <button id="deny">Deny connection</button>
+  </div>
+  <section id="management" hidden><h2>Existing connections</h2><div id="connections"></div></section>
+</fieldset>
+<p id="status" role="status"></p>
+<p id="error" role="alert"></p>
 <script nonce="{{NONCE}}">
 const el=id=>document.getElementById(id);
 const browserReview={{REVIEW}}, handle='{{HANDLE}}', oauth='/v1/xruby/oauth';
@@ -27,12 +39,12 @@ async function call(path,body,method='POST'){
   const response=await fetch(path,{method,headers,body:body?JSON.stringify(body):undefined,credentials:'same-origin'});
   if(response.status===204)return;
   const data=await response.json();
-  if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:(data.detail?.message||data.error||'Request failed'));
+  if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:(data.detail?.message||'This request could not be completed. Start a new connection from XRuby.'));
   return data;
 }
 async function run(work){
   if(busy)return;
-  busy=true;el('error').textContent='';
+  busy=true;el('error').textContent='';el('status').textContent='';
   document.querySelectorAll('button,select').forEach(b=>b.disabled=true);
   try{await work();}catch(e){el('error').textContent=e.message;}
   finally{busy=false;document.querySelectorAll('button,select').forEach(b=>b.disabled=false);}
@@ -64,13 +76,19 @@ async function connections(){
     b.onclick=()=>run(async()=>{await call(oauth+'/connections/'+encodeURIComponent(row.grant_id),null,'DELETE');await connections();});
     el('connections').append(b);
   }
+  el('management').hidden = !el('connections').children.length;
 }
-if(el('send'))el('send').onclick=()=>run(async()=>{await call('/v1/auth/email/start',{email:el('email').value.trim()});el('error').textContent='Check your email for the sign-in code.';});
-if(el('verify'))el('verify').onclick=()=>run(async()=>{
-  credentials=await call('/v1/auth/email/verify',{email:el('email').value.trim(),code:el('code').value.trim()});
-  el('code').value='';el('identity').textContent='Signed in as '+credentials.email;el('signin').hidden=true;
-  el('consent').hidden=false;await profiles();await connections();el('management').hidden=false;
-});
+if (el('email-form')) {
+  bindEmailSignIn(call, run, async account => {
+    credentials = account;
+    el('identity').textContent = 'Signed in as ' + account.email;
+    el('signin').hidden = true;
+    el('consent').hidden = false;
+    el('consent').focus();
+    await profiles();
+    await connections();
+  });
+}
 if(el('hubruby'))el('hubruby').onclick=()=>run(async()=>{
   const result=await call(oauth+'/hubruby/start',{handle});window.location.assign(result.authorize_url);
 });
@@ -87,4 +105,4 @@ async function decide(approve){
 }
 el('approve').onclick=()=>run(()=>decide(true));el('deny').onclick=()=>run(()=>decide(false));
 if(browserReview){el('consent').hidden=false;run(profiles);}
-</script></html>
+</script>

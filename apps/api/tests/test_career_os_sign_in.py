@@ -668,6 +668,24 @@ async def test_a_code_link_cannot_disagree_with_the_sign_in(api: Api, fake: Fake
 # --- Codes and assertions that must be refused --------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "redirect", ["careerpilot://auth/callback", "careerpilot-httptest://auth/callback"]
+)
+async def test_mobile_signin_redeems_only_the_registered_app_return(
+    api: Api, fake: FakeCareerOs, redirect: str
+) -> None:
+    code, verifier = fake.approve("u1", redirect)
+    body = {"code": code, "code_verifier": verifier, "redirect_uri": redirect}
+    signed_in = await api.client.post(SIGN_IN, json=body, headers=IP)
+    assert signed_in.status_code == 200, signed_in.text
+    assert signed_in.json()["status"] == "signed_in"
+
+    code, verifier = fake.approve("u1", redirect)
+    wrong_return = {"code": code, "code_verifier": verifier, "redirect_uri": fake.REDIRECT}
+    refused = await api.client.post(SIGN_IN, json=wrong_return, headers=IP)
+    assert code_of(refused) == (400, "invalid_grant")
+
+
 async def test_a_code_works_once_and_only_with_its_verifier(api: Api, fake: FakeCareerOs) -> None:
     code, verifier = fake.approve("u1")
     body = {"code": code, "code_verifier": verifier, "redirect_uri": fake.REDIRECT}

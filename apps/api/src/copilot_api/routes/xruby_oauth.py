@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from copilot_api.careeros_signin import SignInError
 from copilot_api.deps import AccountDep, Services, SvcDep, require_link
+from copilot_api.routes import consent_view
 from copilot_api.routes import personal_ai_oauth as oauth
 from copilot_core.auth import Principal, bearer_token
 from copilot_core.db import actor_account, user_tx
@@ -234,9 +235,17 @@ def consent_page(
     account_name: str | None = None,
 ) -> HTMLResponse:
     scopes = grant["scope"].split()
-    nonce = secrets.token_urlsafe(24)
-    page = Path(__file__).with_name("xruby_consent.html").read_text("utf-8")
-    page = page.replace("{{HANDLE}}", handle).replace("{{NONCE}}", nonce)
+    permissions = {
+        "xruby:interviews:read": "Read the recorded interview schedule for your selected profile.",
+        "xruby:work:read": "Read saved work records for your selected company.",
+        "xruby:retrospective:read": (
+            "Read saved retrospectives for your selected company. "
+            "Feedback reflects a recorded assessment."
+        ),
+        "xruby:sources:read": "Read source references for the records you share.",
+        EVIDENCE_SCOPE: "Export work evidence you select to HubRuby.",
+        PREPARE_SCOPE: "Create interview preparation drafts after your confirmation in XRuby.",
+    }
     evidence = (
         "<p>Work Evidence lets you select records from your personal profile and this employer "
         "to copy into HubRuby. Eligible records include your own microphone speech from saved "
@@ -246,38 +255,33 @@ def consent_page(
         if EVIDENCE_SCOPE in scopes
         else ""
     )
-    page = page.replace("{{EVIDENCE}}", evidence)
-    page = page.replace(
-        "{{HUBRUBY}}", '<button id="hubruby">Continue with HubRuby</button>' if hubruby else ""
-    )
-    if not email:
-        page = re.sub(r"<!--email-start-->.*?<!--email-end-->", "", page, flags=re.DOTALL)
-    page = page.replace("{{SIGNIN_HIDDEN}}", "hidden" if account_name is not None else "")
-    page = page.replace("{{REVIEW}}", "true" if account_name is not None else "false")
-    page = page.replace("{{IDENTITY}}", html.escape(account_name or ""))
-    if PREPARE_SCOPE in scopes:
-        page = page.replace("read-only", "read and confirmed preparation")
-        page = page.replace("Read-only", "Read and confirmed preparation")
-        page = page.replace(
-            "It cannot change your records or call an AI provider.",
-            "After a separate confirmation in XRuby, it can send the saved job description and "
-            "explicit paired resume to the configured AI provider to generate a preparation draft. "
-            "This consumes the CoRuby account preparation budget and may incur provider charges. "
-            "It does not schedule interviews, send messages, or attach a draft to a live session.",
+    preparation = (
+        "<p>After a separate confirmation in XRuby, the saved job description and paired resume "
+        "go to the configured AI provider to generate a preparation draft. This consumes the "
+        "CoRuby account preparation budget and may incur provider charges. It does not schedule "
+        "interviews, send messages, or attach a draft to a live session.</p>"
+        if PREPARE_SCOPE in scopes
+        else (
+            "<p>Access to CoRuby records is read-only. "
+            "This connection cannot change your records or call an AI provider.</p>"
         )
-    page = page.replace("{{CLIENT}}", html.escape(grant["client_id"])).replace(
-        "{{SCOPE}}", html.escape(grant["scope"])
     )
-    return HTMLResponse(
-        page,
-        headers={
-            **HEADERS,
-            "Referrer-Policy": "no-referrer",
-            "X-Frame-Options": "DENY",
-            "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; "
-            f"style-src 'nonce-{nonce}'; "
-            "connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
-        },
+    return consent_view.page(
+        "Connect XRuby to CoRuby",
+        Path(__file__).with_name("xruby_consent.html").read_text("utf-8"),
+        interactive=True,
+        email=email,
+        HANDLE=handle,
+        CLIENT=html.escape(grant["client_id"]),
+        PERMISSIONS="".join(f"<li>{permissions[scope]}</li>" for scope in scopes),
+        EVIDENCE=evidence,
+        PREPARATION=preparation,
+        HUBRUBY='<button id="hubruby" class="primary">Continue with HubRuby</button>'
+        if hubruby
+        else "",
+        SIGNIN_HIDDEN="hidden" if account_name is not None else "",
+        REVIEW="true" if account_name is not None else "false",
+        IDENTITY=html.escape(account_name or ""),
     )
 
 

@@ -17,11 +17,10 @@ import { checkClientCapabilities } from "./clientCapabilities";
 import { gatewayOverride, resolveConnection } from "./connectionConfig";
 import { loadAuthConfig, type AuthConfig } from "./authConfig";
 import {
-  beginCareerOs,
-  type CareerOsAttempt,
+  isCareerOsCallback,
   type CareerOsOutcome,
 } from "./careerOs";
-import { secretsFor } from "./secure";
+import { careerOsBrowser, secretsFor } from "./secure";
 import { responsePersistence } from "./responsePersistence";
 import { type ImportedQuestion } from "./Practice";
 import { Workspace } from "./Workspace";
@@ -80,29 +79,26 @@ export default function App() {
   }, []);
   const authScope = useRef(0);
   const authAbort = useRef<AbortController | null>(null);
-  const careerAttempt = useRef<CareerOsAttempt | null>(null);
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [recoveringAccount, setRecoveringAccount] = useState(false);
   const hubrubyAccounts = authConfig?.account_authority === "hubruby";
   const [browserPending, setBrowserPending] = useState(false);
-  const [callback, setCallback] = useState("");
+  const [returnUrl, setReturnUrl] = useState<string | null>(null);
   const [accountChoice, setAccountChoice] = useState<CareerOsOutcome | null>(
     null,
   );
   function cancelBrowser() {
-    careerAttempt.current?.cancel();
-    careerAttempt.current = null;
+    void careerOsBrowser.cancel().catch(() => {});
     authAbort.current?.abort();
     authAbort.current = null;
     setBrowserPending(false);
-    setCallback("");
+    setReturnUrl(null);
     setAccountChoice(null);
   }
   useEffect(
     () => () => {
       authScope.current++;
       authAbort.current?.abort();
-      careerAttempt.current?.cancel();
     },
     [],
   );
@@ -145,7 +141,7 @@ export default function App() {
   async function connect(preference?: ConnectionPreference) {
     setRecoveringAccount(false);
     const ticket = ++authScope.current;
-    cancelBrowser();
+    if (!preference && !returnUrl) cancelBrowser();
     setServerNotice(null);
     const controller = new AbortController();
     authAbort.current = controller;
@@ -184,8 +180,9 @@ export default function App() {
   }
   useEffect(() => {
     let active = true;
+    const ticket = authScope.current;
     void readConnectionPreference().then((preference) => {
-      if (active && preference) {
+      if (active && preference && ticket === authScope.current) {
         setServer(preference.api);
         const override = gatewayOverride(preference.api, preference.gateway);
         setGatewayInput(override);
@@ -197,6 +194,23 @@ export default function App() {
       active = false;
     };
   }, []);
+  useEffect(() => {
+    let active = true;
+    const receive = (url: string | null | undefined) => {
+      if (active && url && isCareerOsCallback(url)) setReturnUrl(url);
+    };
+    const listener = Linking.addEventListener("url", ({ url }) => receive(url));
+    void Linking.getInitialURL().then(receive).catch(() => {});
+    return () => {
+      active = false;
+      listener.remove();
+    };
+  }, []);
+  useEffect(() => {
+    if (!returnUrl || !api) return;
+    setReturnUrl(null);
+    if (!signed) void finishCareerOs(api, returnUrl);
+  }, [returnUrl, api, signed]);
   async function openCareerOs() {
     if (!api || !authConfig?.career_os) return;
     const ticket = ++authScope.current;
@@ -204,14 +218,10 @@ export default function App() {
     setBusy(true);
     setError("");
     try {
-      const attempt = await beginCareerOs(authConfig.career_os);
-      if (ticket !== authScope.current) {
-        attempt.cancel();
-        return;
-      }
-      careerAttempt.current = attempt;
+      const url = await careerOsBrowser.start(api.base, authConfig.career_os);
+      if (ticket !== authScope.current) return;
       setBrowserPending(true);
-      await Linking.openURL(attempt.authorizeUrl);
+      await Linking.openURL(url);
     } catch (e) {
       if (ticket === authScope.current) {
         cancelBrowser();
@@ -221,26 +231,31 @@ export default function App() {
       if (ticket === authScope.current) setBusy(false);
     }
   }
-  async function finishCareerOs() {
-    const attempt = careerAttempt.current,
-      client = api;
-    if (!attempt || !client) return;
-    const ticket = ++authScope.current;
+  async function finishCareerOs(client: Api, url: string) {
+    let ticket = authScope.current;
+    let proof;
+    try {
+      proof = await careerOsBrowser.claim(client.base, url);
+    } catch (e) {
+      if (ticket === authScope.current) {
+        setBrowserPending(false);
+        setError(e instanceof Error ? e.message : "Could not finish HubRuby sign-in. Try again.");
+      }
+      return;
+    }
+    if (!proof || ticket !== authScope.current) return;
+    ticket = ++authScope.current;
     const controller = new AbortController();
     authAbort.current = controller;
     const timeout = setTimeout(() => controller.abort(), 20000);
+    setBrowserPending(false);
     setBusy(true);
     setError("");
     try {
-      const outcome = await attempt.exchange(
-        client,
-        callback,
-        controller.signal,
+      const outcome = await client.request<CareerOsOutcome>(
+        "/auth/career-os/sign-in", proof, "POST", false, controller.signal,
       );
       if (ticket !== authScope.current) return;
-      careerAttempt.current = null;
-      setCallback("");
-      setBrowserPending(false);
       if (outcome.status === "signed_in") {
         await client.accept(outcome);
         if (ticket !== authScope.current) return;
@@ -279,6 +294,7 @@ export default function App() {
   }
   async function verify() {
     if (!api) return;
+    cancelBrowser();
     const ticket = ++authScope.current;
     setBusy(true);
     try {
@@ -542,26 +558,8 @@ export default function App() {
                           {browserPending ? (
                             <>
                               <Notice>
-                                After you approve in your browser, it will show
-                                a cannot-connect page at 127.0.0.1. Copy that
-                                complete address and paste it here to finish.
-                                Keep it private.
+                                Finish sign-in in your browser. HubRuby will return you to CoRuby.
                               </Notice>
-                              <Field label="Sign-in callback">
-                                <Input
-                                  placeholder="Paste the complete browser address"
-                                  value={callback}
-                                  onChangeText={setCallback}
-                                  autoCapitalize="none"
-                                  autoCorrect={false}
-                                  secureTextEntry
-                                />
-                              </Field>
-                              <Button
-                                label="Finish sign-in"
-                                disabled={busy || !callback.trim()}
-                                onPress={() => void finishCareerOs()}
-                              />
                               <Button
                                 label="Cancel"
                                 secondary

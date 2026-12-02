@@ -15,6 +15,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 from copilot_api.calendar_page import calendar_connected_page, calendar_error_page
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
+from copilot_api.routes.consent_view import prefers_html
 from copilot_core import calendars, profiles, seats, workplace
 from copilot_core.auth import Principal
 from copilot_core.calendars import CalendarClient, CalendarError, Provider, ProviderConfig
@@ -501,25 +502,6 @@ async def callback(
                 provider, message=str(failure.detail), status=failure.status_code
             )
         raise
-
-
-def prefers_html(accept: str | None) -> bool:
-    qualities: dict[str, float] = {}
-    for entry in (accept or "").split(","):
-        media_type, *parameters = entry.lower().strip().split(";")
-        if media_type not in {"text/html", "application/json"}:
-            continue
-        try:
-            weight = next(
-                (float(p.strip()[2:]) for p in parameters if p.strip().startswith("q=")), 1.0
-            )
-        except ValueError:
-            continue
-        if 0 < weight <= 1:
-            qualities[media_type] = max(weight, qualities.get(media_type, 0))
-    return "text/html" in qualities and qualities["text/html"] >= qualities.get(
-        "application/json", 0
-    )
 
 
 async def complete_callback(

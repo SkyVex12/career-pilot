@@ -1,6 +1,10 @@
 import type { Api, Tokens } from "./api";
 import type { CareerOsOption } from "./authConfig";
-export const CAREER_OS_REDIRECT = "http://127.0.0.1:53683/callback";
+import { HTTP_TEST_BUILD } from "./transport.ts";
+
+export const CAREER_OS_REDIRECT = HTTP_TEST_BUILD
+  ? "careerpilot-httptest://auth/callback"
+  : "careerpilot://auth/callback";
 export type CareerOsAccount = {
   id?: string;
   email?: string;
@@ -48,22 +52,27 @@ function base64url(bytes: Uint8Array): string {
   if (bits) out += alphabet[(buffer << (6 - bits)) & 63];
   return out;
 }
-export type CareerOsAttempt = {
-  authorizeUrl: string;
+export type PendingCareerOs = {
+  server: string;
+  state: string;
+  verifier: string;
   expiresAt: number;
-  exchange(
-    api: Api,
-    callback: string,
-    signal?: AbortSignal,
-  ): Promise<CareerOsOutcome>;
-  cancel(): void;
 };
-/** Manual browser callback fallback. Secrets stay in this one in-memory attempt, never storage. */
-export async function beginCareerOs(
+export interface CareerOsStore {
+  read(): Promise<PendingCareerOs | null>;
+  write(value: PendingCareerOs | null): Promise<void>;
+}
+
+export function isCareerOsCallback(url: string) {
+  return url.length <= 4096 && url.startsWith(CAREER_OS_REDIRECT + "?") && !url.includes("#");
+}
+
+async function authorizeRequest(
+  server: string,
   option: CareerOsOption,
+  now: () => number,
   crypto?: PkceCrypto,
-  now = () => Date.now(),
-): Promise<CareerOsAttempt> {
+) {
   if (!crypto) {
     const native = await import("expo-crypto");
     crypto = {
@@ -85,7 +94,7 @@ export async function beginCareerOs(
   if (!endpoint.pathname.replace(/\/$/, "").endsWith("/career-pilot/authorize"))
     endpoint.pathname =
       endpoint.pathname.replace(/\/$/, "") + "/career-pilot/authorize";
-  let verifier = base64url(crypto.randomBytes(32));
+  const verifier = base64url(crypto.randomBytes(32));
   const state = base64url(crypto.randomBytes(24));
   const digest = await crypto.sha256(verifier);
   if (!/^[a-fA-F0-9]{64}$/.test(digest))
@@ -100,64 +109,66 @@ export async function beginCareerOs(
     code_challenge_method: "S256",
     state,
   }).toString();
-  const expiresAt = now() + 5 * 60_000;
-  let used = false;
   return {
     authorizeUrl: endpoint.toString(),
-    expiresAt,
-    cancel() {
-      used = true;
-      verifier = "";
-    },
-    async exchange(api, callback, signal) {
-      if (used || now() >= expiresAt) {
-        verifier = "";
-        throw new Error("Sign-in expired or was already used. Start again.");
-      }
-      signal?.throwIfAborted();
-      if (callback.length > 4096) throw new Error("Invalid sign-in callback.");
-      const url = new URL(callback.trim());
-      if (
-        url.origin !== "http://127.0.0.1:53683" ||
-        url.pathname !== "/callback" ||
-        url.hash ||
-        url.username ||
-        url.password
-      )
-        throw new Error(
-          "Paste the complete localhost callback address from this sign-in.",
-        );
-      for (const key of ["state", "code", "error"])
-        if (url.searchParams.getAll(key).length > 1)
-          throw new Error("Invalid duplicate sign-in parameters.");
-      if (url.searchParams.get("state") !== state)
-        throw new Error(
-          "This callback belongs to a different sign-in. Use the current browser attempt.",
-        );
-      if (url.searchParams.has("error")) {
-        used = true;
-        verifier = "";
-        throw new Error(
-          "Browser sign-in was declined. Start again when ready.",
-        );
-      }
-      const code = url.searchParams.get("code");
-      if (!code || code.length > 200)
-        throw new Error(
-          "The callback does not contain a valid authorization code.",
-        );
-      used = true;
-      const code_verifier = verifier;
-      verifier = "";
-      return api.request<CareerOsOutcome>(
-        "/auth/career-os/sign-in",
-        { code, code_verifier, redirect_uri: CAREER_OS_REDIRECT },
-        "POST",
-        false,
-        signal,
-      );
-    },
+    pending: { server, state, verifier, expiresAt: now() + 5 * 60_000 },
   };
+}
+
+/** The OS may restart CoRuby while the browser is open. Serialize access to the
+ * one pending proof so repeated deliveries cannot redeem the same code twice. */
+export class CareerOsBrowser {
+  private queued: Promise<void> = Promise.resolve();
+  private store: CareerOsStore;
+  private crypto?: PkceCrypto;
+  private now: () => number;
+
+  constructor(store: CareerOsStore, crypto?: PkceCrypto, now = () => Date.now()) {
+    this.store = store;
+    this.crypto = crypto;
+    this.now = now;
+  }
+
+  private inOrder<T>(work: () => Promise<T>) {
+    const result = this.queued.then(work);
+    this.queued = result.then(() => {}, () => {});
+    return result;
+  }
+
+  start(server: string, option: CareerOsOption) {
+    return this.inOrder(async () => {
+      const { authorizeUrl, pending } = await authorizeRequest(server, option, this.now, this.crypto);
+      await this.store.write(pending);
+      return authorizeUrl;
+    });
+  }
+
+  cancel() {
+    return this.inOrder(() => this.store.write(null));
+  }
+
+  claim(server: string, callback: string) {
+    return this.inOrder(async () => {
+      if (!isCareerOsCallback(callback)) return null;
+      const params = new URLSearchParams(callback.slice(CAREER_OS_REDIRECT.length + 1));
+      const pending = await this.store.read();
+      if (!pending || pending.server !== server) return null;
+      if (this.now() >= pending.expiresAt) {
+        await this.store.write(null);
+        throw new Error("Your HubRuby sign-in expired. Start sign-in again.");
+      }
+      if (params.getAll("state").length !== 1 || params.get("state") !== pending.state) return null;
+      const codes = params.getAll("code");
+      const errors = params.getAll("error");
+      if (errors.length === 1 && !codes.length) {
+        await this.store.write(null);
+        throw new Error("HubRuby sign-in was canceled. You can try again.");
+      }
+      if (errors.length || codes.length !== 1 || !codes[0] || codes[0].length > 200) return null;
+      await this.store.write(null);
+      return { code: codes[0], code_verifier: pending.verifier, redirect_uri: CAREER_OS_REDIRECT };
+    });
+  }
 }
 /** Existing-account completion deliberately requires an already authenticated Api as proof. */
 export async function completeCareerOs(

@@ -2,7 +2,6 @@
 
 import base64
 import hashlib
-import html
 import json
 import secrets
 from typing import Annotated, Any
@@ -15,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from copilot_api.careeros_signin import CareerOsSignIn, SignInError
 from copilot_api.deps import Services, SvcDep
+from copilot_api.routes import consent_view
 from copilot_api.routes import personal_ai_oauth as oauth
 from copilot_api.routes import xruby_oauth as xruby
 from copilot_core.auth import Principal
@@ -97,18 +97,13 @@ async def start(body: Start, request: Request, svc: SvcDep) -> JSONResponse:
     )
 
 
-def failure(status: int, message: str) -> HTMLResponse:
-    return HTMLResponse(
-        '<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect CoRuby</title>'
-        "<main><h1>CoRuby connection</h1><p>" + html.escape(message) + "</p>"
-        "<p>Return to Work Evidence in HubRuby to start the connection again.</p></main></html>",
-        status_code=status,
-        headers={
-            **PAGE_HEADERS,
-            "Content-Security-Policy": (
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
-            ),
-        },
+def failure(svc: Services, status: int, message: str) -> HTMLResponse:
+    return consent_view.connection_error(
+        status,
+        "CoRuby connection interrupted",
+        message,
+        "Start a new connection from Work Evidence in HubRuby.",
+        getattr(svc.settings, "career_os_site_url", None),
     )
 
 
@@ -167,9 +162,9 @@ async def callback(request: Request, svc: SvcDep) -> HTMLResponse | RedirectResp
             headers=PAGE_HEADERS,
         )
     except SignInError as exc:
-        return failure(exc.status, exc.message)
+        return failure(svc, exc.status, exc.message)
     except HTTPException as exc:
-        return failure(exc.status_code, str(exc.detail))
+        return failure(svc, exc.status_code, str(exc.detail))
 
 
 async def reviewed(
@@ -192,11 +187,13 @@ async def reviewed(
 
 
 @router.get("/review")
-async def review(handle: Handle, request: Request, svc: SvcDep) -> HTMLResponse:
+async def review(request: Request, svc: SvcDep, handle: str = "") -> HTMLResponse:
+    if not xruby.HANDLE.fullmatch(handle) or len(request.query_params.getlist("handle")) != 1:
+        return failure(svc, 422, "This review link is incomplete or invalid.")
     try:
         grant, account, _ = await reviewed(svc, request, handle)
     except HTTPException as exc:
-        return failure(exc.status_code, str(exc.detail))
+        return failure(svc, exc.status_code, str(exc.detail))
     return xruby.consent_page(grant, handle, account_name="Signed in as " + account.display_name)
 
 
