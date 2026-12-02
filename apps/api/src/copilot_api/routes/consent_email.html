@@ -1,0 +1,58 @@
+<form id="email-form">
+  <label for="email">Email</label>
+  <input id="email" type="email" autocomplete="email" maxlength="254" required>
+  <button id="send" class="primary">Send sign-in code</button>
+</form>
+<form id="code-form" hidden>
+  <p>Enter the code sent to <strong id="recipient"></strong>.</p>
+  <label for="code">Code</label>
+  <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+  <div class="buttons">
+    <button id="verify" class="primary">Verify email</button>
+    <button type="button" id="resend">Resend code</button>
+    <button type="button" id="change-email">Use another email</button>
+  </div>
+</form>
+<script nonce="{{NONCE}}">
+  function bindEmailSignIn(call, run, verified) {
+    const emailForm = document.getElementById('email-form');
+    const codeForm = document.getElementById('code-form');
+    const email = document.getElementById('email');
+    const code = document.getElementById('code');
+    const recipient = document.getElementById('recipient');
+    const status = document.getElementById('status');
+    async function requestCode(address) {
+      await call('/v1/auth/email/start', {email: address});
+      recipient.textContent = address;
+      emailForm.hidden = true;
+      codeForm.hidden = false;
+      code.value = '';
+      status.textContent = 'Check your email for the sign-in code.';
+      code.focus();
+    }
+    emailForm.onsubmit = event => {
+      event.preventDefault();
+      run(() => requestCode(email.value.trim()));
+    };
+    document.getElementById('resend').onclick = () => run(() => requestCode(recipient.textContent));
+    document.getElementById('change-email').onclick = () => {
+      codeForm.hidden = true;
+      emailForm.hidden = false;
+      code.value = '';
+      status.textContent = '';
+      document.getElementById('error').textContent = '';
+      email.focus();
+    };
+    codeForm.onsubmit = event => {
+      event.preventDefault();
+      run(async () => {
+        const credentials = await call('/v1/auth/email/verify', {
+          email: recipient.textContent, code: code.value.trim()
+        });
+        code.value = '';
+        status.textContent = '';
+        await verified(credentials);
+      });
+    };
+  }
+</script>

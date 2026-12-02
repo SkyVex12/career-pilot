@@ -1,6 +1,8 @@
 import * as SecureStore from "expo-secure-store";
 import { digestStringAsync, CryptoDigestAlgorithm } from "expo-crypto";
 import type { SecretStore, Tokens } from "./api";
+import { CareerOsBrowser, type PendingCareerOs } from "./careerOs";
+
 const options = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
 };
@@ -52,3 +54,24 @@ export async function secretsFor(server: string): Promise<SecretStore> {
     },
   };
 }
+
+const browserKey = "careerpilot.hubruby.browser.v1";
+export const careerOsBrowser = new CareerOsBrowser({
+  async read() {
+    const raw = await SecureStore.getItemAsync(browserKey, options);
+    if (!raw) return null;
+    try {
+      const value: PendingCareerOs = JSON.parse(raw);
+      if (typeof value?.server === "string" && typeof value.state === "string" &&
+          typeof value.verifier === "string" && Number.isFinite(value.expiresAt)) return value;
+    } catch {
+      // Interrupted or outdated data cannot complete a browser sign-in.
+    }
+    await SecureStore.deleteItemAsync(browserKey, options);
+    return null;
+  },
+  async write(value) {
+    if (value) await SecureStore.setItemAsync(browserKey, JSON.stringify(value), options);
+    else await SecureStore.deleteItemAsync(browserKey, options);
+  },
+});

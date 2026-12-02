@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="data:image/svg+xml;base64,{{gem}}">
+  <title>{{title}} · CoRuby</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --canvas: #f7f3ef;
+      --surface: #fffcf9;
+      --ink: #292321;
+      --muted: #605852;
+      --line: #e6dcd5;
+      --ruby: #b53d29;
+      --art: #f7e6d9;
+      --dot: #d9bfae;
+      --frame: #fffaf6;
+      --frame-line: #d8bba9;
+      --chrome: #f4e5d9;
+      --chrome-dot: #ae8c78;
+      --success: #276746;
+      --retry: #934323;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #19191c;
+        --surface: #252325;
+        --ink: #fcf6f2;
+        --muted: #c2b7b2;
+        --line: #463c39;
+        --ruby: #ff9b82;
+        --art: #382b28;
+        --dot: #5a433b;
+        --frame: #392f2c;
+        --frame-line: #796054;
+        --chrome: #4d3c35;
+        --chrome-dot: #ab8c7d;
+        --success: #306e50;
+        --retry: #914923;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100svh;
+      padding: 20px;
+      display: grid;
+      place-items: center;
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 34% minmax(0, 1fr);
+      width: min(100%, 752px);
+      overflow: hidden;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 24px;
+      box-shadow: 0 20px 68px -38px #35231966;
+    }
+    .art {
+      display: grid;
+      place-items: center;
+      background-color: var(--art);
+      background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+      background-size: 12px 12px;
+      border-inline-end: 1px solid var(--line);
+    }
+    .window {
+      position: relative;
+      width: 144px;
+      height: 112px;
+      transform: rotate(-7deg);
+      border: 1px solid var(--frame-line);
+      border-radius: 12px;
+      background: var(--frame);
+      box-shadow: 0 3px var(--frame-line), 0 14px 23px -9px #40241555;
+    }
+    .window-bar {
+      display: flex;
+      align-items: center;
+      height: 22px;
+      padding-inline: 9px;
+      border-radius: 11px 11px 0 0;
+      border-bottom: 1px solid var(--frame-line);
+      background: var(--chrome);
+    }
+    .window-bar::before {
+      content: "";
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: var(--chrome-dot);
+      box-shadow: 7px 0 var(--chrome-dot), 14px 0 var(--chrome-dot);
+    }
+    .window img {
+      display: block;
+      width: 50px;
+      height: 50px;
+      margin: 18px auto;
+    }
+    .seal {
+      position: absolute;
+      right: -12px;
+      bottom: -13px;
+      display: grid;
+      place-items: center;
+      width: 43px;
+      height: 43px;
+      border: 3px solid var(--frame);
+      border-radius: 50%;
+      transform: rotate(7deg);
+      background: var(--success);
+      color: white;
+    }
+    .complete .seal::after {
+      content: "";
+      width: 15px;
+      height: 8px;
+      border: solid currentColor;
+      border-width: 0 0 3px 3px;
+      transform: translateY(-2px) rotate(-45deg);
+    }
+    .retry .seal { background: var(--retry); }
+    .retry .seal::after { content: "!"; font-size: 24px; font-weight: 700; line-height: 1; }
+    .message { padding: clamp(32px, 5vw, 54px); }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -.035em;
+    }
+    .brand b { color: var(--ruby); }
+    h1 {
+      margin: 30px 0 14px;
+      font-size: clamp(32px, 4.5vw, 44px);
+      font-weight: 650;
+      line-height: 1.06;
+      letter-spacing: -.045em;
+    }
+    p { margin: 0; max-width: 36ch; color: var(--muted); font-size: 16px; line-height: 1.55; }
+    @media (max-width: 570px) {
+      body { padding: 16px; }
+      main { grid-template-columns: 1fr; max-width: 420px; }
+      .art { min-height: 160px; border-inline-end: 0; border-bottom: 1px solid var(--line); }
+      .window { transform: rotate(-7deg) scale(.83); }
+      .message { padding: 28px; }
+      h1 { margin-top: 22px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="{{state}}" aria-labelledby="result">
+    <div class="art" aria-hidden="true">
+      <div class="window">
+        <span class="window-bar"></span>
+        <img src="data:image/svg+xml;base64,{{gem}}" width="50" height="50" alt="">
+        <span class="seal"></span>
+      </div>
+    </div>
+    <div class="message">
+      <div class="brand">
+        <img src="data:image/svg+xml;base64,{{gem}}" width="24" height="24" alt="">
+        <span>Co<b>Ruby</b></span>
+      </div>
+      <h1 id="result">{{title}}</h1>
+      <p>{{message}}</p>
+    </div>
+  </main>
+</body>
+</html>

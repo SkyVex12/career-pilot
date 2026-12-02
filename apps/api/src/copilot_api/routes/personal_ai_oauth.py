@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from copilot_api.deps import AccountDep, SvcDep, current_account, require_link
+from copilot_api.routes import consent_view
 from copilot_core.auth import Principal, bearer_token
 from copilot_core.db import actor_account
 from copilot_core.valkey_client import text
@@ -70,8 +71,24 @@ class OAuthError(Exception):
         self.status = status
 
 
-async def oauth_exception(request: Request, exc: Exception) -> JSONResponse:
+async def oauth_exception(request: Request, exc: Exception) -> JSONResponse | HTMLResponse:
     assert isinstance(exc, OAuthError)
+    authorize_paths = {
+        PREFIX + "/authorize": "Return to your AI and start a new connection to CoRuby.",
+        "/v1/xruby/oauth/authorize": "Return to XRuby and start a new connection to CoRuby.",
+    }
+    recovery = authorize_paths.get(request.url.path)
+    if (
+        request.method == "GET"
+        and recovery
+        and consent_view.prefers_html(request.headers.get("accept"))
+    ):
+        return consent_view.connection_error(
+            exc.status,
+            "Connection link unavailable",
+            "CoRuby could not verify this permission request.",
+            recovery,
+        )
     return JSONResponse({"error": exc.error}, status_code=exc.status, headers=HEADERS)
 
 
@@ -203,23 +220,18 @@ async def authorize(request: Request, svc: SvcDep) -> HTMLResponse:
         "issuer": base,
     }
     await svc.valkey.set(key("pending", handle), json.dumps(grant), ex=600)
-    nonce = secrets.token_urlsafe(24)
-    page = Path(__file__).with_name("personal_ai_consent.html").read_text("utf-8")
-    page = page.replace("{{HANDLE}}", handle).replace("{{NONCE}}", nonce)
-    page = page.replace("{{CLIENT}}", html.escape(client)).replace(
-        "{{SCOPE}}", html.escape(grant["scope"])
-    )
-    return HTMLResponse(
-        page,
-        headers={
-            **HEADERS,
-            "Referrer-Policy": "no-referrer",
-            "X-Frame-Options": "DENY",
-            "Content-Security-Policy": (
-                f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-                "connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
-            ),
-        },
+    descriptions = {
+        "context:read": "Read your preparation requests and their private briefs.",
+        "context:publish": "Publish brief versions to your preparation requests.",
+    }
+    return consent_view.page(
+        "Connect your AI",
+        Path(__file__).with_name("personal_ai_consent.html").read_text("utf-8"),
+        interactive=True,
+        email=True,
+        HANDLE=handle,
+        CLIENT=html.escape(client),
+        PERMISSIONS="".join(f"<li>{descriptions[scope]}</li>" for scope in sorted(scopes)),
     )
 
 

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { parseAuthConfig, loadAuthConfig } from "../src/authConfig.ts";
 import {
-  beginCareerOs,
+  CareerOsBrowser,
+  type PendingCareerOs,
   completeCareerOs,
   CAREER_OS_REDIRECT,
 } from "../src/careerOs.ts";
@@ -28,8 +29,17 @@ function client() {
     } as unknown as Api,
   };
 }
-function callback(attempt: { authorizeUrl: string }, code = "one-time") {
-  return `${CAREER_OS_REDIRECT}?code=${code}&state=${new URL(attempt.authorizeUrl).searchParams.get("state")}`;
+const server = "https://coruby.example";
+function pendingStore() {
+  let record: PendingCareerOs | null = null;
+  return {
+    read: async () => record,
+    write: async (value: PendingCareerOs | null) => { record = value; },
+  };
+}
+function callback(authorizeUrl: string) {
+  const url = new URL(authorizeUrl);
+  return `${url.searchParams.get("redirect_uri")}?code=one-time&state=${url.searchParams.get("state")}`;
 }
 test("current stage configuration offers HubRuby and does not invent email availability", async () => {
   const config = parseAuthConfig({
@@ -61,85 +71,63 @@ test("current stage configuration offers HubRuby and does not invent email avail
     undefined,
   ]);
 });
-test("PKCE browser URL uses existing desktop redirect and one-use unauthenticated exchange", async () => {
-  const attempt = await beginCareerOs(option, crypto);
-  const url = new URL(attempt.authorizeUrl);
-  assert.equal(url.searchParams.get("redirect_uri"), CAREER_OS_REDIRECT);
+test("a native browser return uses the build's registered scheme and one-use PKCE proof", async () => {
+  const session = new CareerOsBrowser(pendingStore(), crypto);
+  const authorize = await session.start(server, option);
+  const url = new URL(authorize);
+  const expected = process.env.EXPO_PUBLIC_MOBILE_HTTP_TEST === "true"
+    ? "careerpilot-httptest://auth/callback" : "careerpilot://auth/callback";
+  assert.equal(url.searchParams.get("redirect_uri"), expected);
   assert.equal(url.searchParams.get("code_challenge_method"), "S256");
-  assert.equal(url.searchParams.get("code_challenge")?.length, 43);
-  const { api, calls } = client();
-  await attempt.exchange(api, callback(attempt));
-  assert.equal(calls[0][0], "/auth/career-os/sign-in");
-  assert.equal(calls[0][3], false);
-  const body = calls[0][1] as Record<string, string>;
-  assert.equal(body.code_verifier.length, 43);
-  assert.equal(body.redirect_uri, CAREER_OS_REDIRECT);
-  await assert.rejects(
-    () => attempt.exchange(api, callback(attempt)),
-    /already used/,
-  );
-  assert.equal(calls.length, 1);
+  const proof = await session.claim(server, callback(authorize));
+  assert.ok(proof);
+  assert.equal(proof.code, "one-time");
+  assert.equal(proof.redirect_uri, expected);
+  assert.equal(createHash("sha256").update(proof.code_verifier).digest("base64url"), url.searchParams.get("code_challenge"));
+  assert.equal(await session.claim(server, callback(authorize)), null);
 });
-test("callback refuses wrong origin/path/state, duplicate parameters and fragments before transport", async () => {
-  const attempt = await beginCareerOs(option, crypto);
-  const valid = callback(attempt);
-  const { api, calls } = client();
-  for (const bad of [
-    valid.replace("127.0.0.1", "evil.example"),
-    valid.replace("/callback", "/other"),
-    valid.replace("state=", "state=wrong"),
-    valid + "&code=second",
-    valid + "#fragment",
-    valid.replace("127.0.0.1", "user@127.0.0.1"),
-  ])
-    await assert.rejects(() => attempt.exchange(api, bad));
-  assert.equal(calls.length, 0);
-  await attempt.exchange(api, valid);
-  assert.equal(calls.length, 1);
+
+test("restored app consumes a saved return once even if both native callbacks fire", async () => {
+  const store = pendingStore();
+  const beforeRestart = new CareerOsBrowser(store, crypto);
+  const link = callback(await beforeRestart.start(server, option));
+  const restored = new CareerOsBrowser(store, crypto);
+  assert.equal(await restored.claim("https://another.example", link), null);
+  const results = await Promise.all([restored.claim(server, link), restored.claim(server, link)]);
+  assert.equal(results.filter(Boolean).length, 1);
+  assert.equal(await store.read(), null);
 });
-test("expiry cancellation denial and failed exchange cannot replay a code", async () => {
+
+test("unrelated, malformed and stale returns leave the current browser attempt usable", async () => {
+  const session = new CareerOsBrowser(pendingStore(), crypto);
+  const link = callback(await session.start(server, option));
+  for (const other of [
+    link.replace(CAREER_OS_REDIRECT, "http://127.0.0.1:53683/callback"),
+    link.replace(CAREER_OS_REDIRECT, "other-app://auth/callback"),
+    link.replace("://auth/", "://wrong/"),
+    link.replace("://auth/", "://user@auth/"),
+    link.replace("/callback?", "/other?"),
+    link.replace("state=", "state=wrong"),
+    link + "&state=extra", link + "&code=second", link + "&error=access_denied",
+    link + "#fragment", link.replace("code=one-time", "code="),
+  ]) assert.equal(await session.claim(server, other), null);
+  assert.ok(await session.claim(server, link));
+});
+
+test("expiry, app cancellation and provider denial retire the stored proof", async () => {
+  const store = pendingStore();
   let now = 0;
-  const expired = await beginCareerOs(option, crypto, () => now);
-  now = 300001;
-  const { api, calls } = client();
-  await assert.rejects(
-    () => expired.exchange(api, callback(expired)),
-    /expired/,
-  );
-  const cancelled = await beginCareerOs(option, crypto);
-  cancelled.cancel();
-  await assert.rejects(
-    () => cancelled.exchange(api, callback(cancelled)),
-    /expired/,
-  );
-  const denied = await beginCareerOs(option, crypto);
-  await assert.rejects(
-    () =>
-      denied.exchange(
-        api,
-        callback(denied).replace("code=one-time", "error=access_denied"),
-      ),
-    /declined/,
-  );
-  await assert.rejects(
-    () => denied.exchange(api, callback(denied)),
-    /already used/,
-  );
-  const failed = await beginCareerOs(option, crypto);
-  const broken = {
-    request: async () => {
-      throw new Error("offline");
-    },
-  } as unknown as Api;
-  await assert.rejects(
-    () => failed.exchange(broken, callback(failed)),
-    /offline/,
-  );
-  await assert.rejects(
-    () => failed.exchange(api, callback(failed)),
-    /already used/,
-  );
-  assert.equal(calls.length, 0);
+  const session = new CareerOsBrowser(store, crypto, () => now);
+  const expired = callback(await session.start(server, option));
+  now += 300_001;
+  await assert.rejects(() => session.claim(server, expired), /expired/);
+  assert.equal(await store.read(), null);
+  const canceled = callback(await session.start(server, option));
+  await session.cancel();
+  assert.equal(await session.claim(server, canceled), null);
+  const denied = callback(await session.start(server, option)).replace("code=one-time", "error=access_denied");
+  await assert.rejects(() => session.claim(server, denied), /canceled/);
+  assert.equal(await session.claim(server, denied), null);
 });
 test("existing account linking requires authenticated request proof", async () => {
   const { api, calls } = client();

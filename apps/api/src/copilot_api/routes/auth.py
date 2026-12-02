@@ -35,8 +35,8 @@ class EmailOption(BaseModel):
 
 class CareerOsOption(BaseModel):
     """The browser sign-in on Career-OS's own site: OAuth's authorization code with PKCE (S256)
-    and a loopback redirect. The app sends the code it gets to `POST /auth/career-os/sign-in`,
-    under the API's root; it never talks to Career-OS's token endpoint itself."""
+    and a registered desktop loopback or mobile app redirect. The app sends the resulting code
+    to `POST /auth/career-os/sign-in` under the API root."""
 
     authorize_url: str
     client_id: str

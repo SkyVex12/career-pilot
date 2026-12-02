@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -289,10 +289,33 @@ fn callback_query(request_line: &str) -> Option<Vec<(String, String)>> {
     )
 }
 
-const PAGE_DONE: &str = "<!doctype html><meta charset=utf-8><title>CoRuby</title>\
-<body style=\"font-family:system-ui;margin:3em\"><h2>Signed in to CoRuby</h2><p>You can close this tab.</p>";
-const PAGE_FAILED: &str = "<!doctype html><meta charset=utf-8><title>CoRuby</title>\
-<body style=\"font-family:system-ui;margin:3em\"><h2>Sign-in did not finish</h2><p>Go back to CoRuby and try again.</p>";
+enum CallbackPage {
+    Complete,
+    Retry,
+}
+
+impl CallbackPage {
+    fn render(self) -> String {
+        let (state, title, message) = match self {
+            Self::Complete => (
+                "complete",
+                "Browser sign-in complete",
+                "You can close this tab and return to the CoRuby desktop app.",
+            ),
+            Self::Retry => (
+                "retry",
+                "Sign-in didn’t finish",
+                "Return to the CoRuby desktop app and start sign-in again.",
+            ),
+        };
+        let gem = STANDARD.encode(include_bytes!("../../src/assets/xruby-icon.svg"));
+        include_str!("oauth_callback.html")
+            .replace("{{gem}}", &gem)
+            .replace("{{state}}", state)
+            .replace("{{title}}", title)
+            .replace("{{message}}", message)
+    }
+}
 
 async fn respond(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
     let response = format!(
@@ -321,19 +344,19 @@ pub(crate) async fn wait_for_code(listener: TcpListener, state: &str) -> Result<
         let get = |k: &str| params.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
         if get("state").as_deref() != Some(state) {
             // Not the sign-in this app started: ignore it and keep waiting.
-            respond(&mut stream, "400 Bad Request", PAGE_FAILED).await;
+            respond(&mut stream, "400 Bad Request", &CallbackPage::Retry.render()).await;
             continue;
         }
         if let Some(error) = get("error") {
-            respond(&mut stream, "200 OK", PAGE_FAILED).await;
+            respond(&mut stream, "200 OK", &CallbackPage::Retry.render()).await;
             let detail = get("error_description").unwrap_or_default();
             return Err(AuthError::NotSignedIn(format!("sign-in failed: {error} {detail}").trim().into()));
         }
         let Some(code) = get("code") else {
-            respond(&mut stream, "400 Bad Request", PAGE_FAILED).await;
+            respond(&mut stream, "400 Bad Request", &CallbackPage::Retry.render()).await;
             return Err(AuthError::NotSignedIn("the sign-in redirect had no code".into()));
         };
-        respond(&mut stream, "200 OK", PAGE_DONE).await;
+        respond(&mut stream, "200 OK", &CallbackPage::Complete.render()).await;
         return Ok(code);
     }
 }
@@ -712,18 +735,22 @@ mod tests {
         assert!(matches!(p.current().await, Err(AuthError::NotSignedIn(_))));
 
         // The "browser": follow the authorize URL's state back to the loopback redirect.
+        let (page_tx, page_rx) = tokio::sync::oneshot::channel();
         let email = p
             .sign_in(|url| {
                 let state = url.split("&state=").nth(1).unwrap().split('&').next().unwrap().to_string();
                 tokio::spawn(async move {
                     let redirect = format!("http://127.0.0.1:{port}/callback?code=the-code&state={state}");
                     let page = reqwest::get(redirect).await.unwrap().text().await.unwrap();
-                    assert!(page.contains("Signed in"));
+                    page_tx.send(page).unwrap();
                 });
                 Ok(())
             })
             .await
             .unwrap();
+        let page = page_rx.await.unwrap();
+        assert!(page.contains("Browser sign-in complete"));
+        assert!(page.contains("You can close this tab"));
         assert_eq!(email, "alex@example.com");
         assert_eq!(p.signed_in_as().as_deref(), Some("alex@example.com"));
         assert_eq!(store.get("cognito-refresh:client-1").unwrap().as_deref(), Some("rt-1"));
@@ -890,9 +917,13 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let wait = tokio::spawn(async move { wait_for_code(listener, "mine").await });
         let base = format!("http://127.0.0.1:{port}");
-        assert_eq!(reqwest::get(format!("{base}/callback?code=x&state=other")).await.unwrap().status(), 400);
+        let mismatch = reqwest::get(format!("{base}/callback?code=x&state=other")).await.unwrap();
+        assert_eq!(mismatch.status(), 400);
+        assert!(mismatch.text().await.unwrap().contains("Sign-in didn’t finish"));
         assert_eq!(reqwest::get(format!("{base}/favicon.ico")).await.unwrap().status(), 404);
-        reqwest::get(format!("{base}/callback?error=access_denied&state=mine")).await.unwrap();
+        let denied = reqwest::get(format!("{base}/callback?error=access_denied&state=mine")).await.unwrap();
+        assert_eq!(denied.status(), 200);
+        assert!(denied.text().await.unwrap().contains("start sign-in again"));
         assert!(matches!(wait.await.unwrap(), Err(AuthError::NotSignedIn(m)) if m.contains("access_denied")));
     }
 }
