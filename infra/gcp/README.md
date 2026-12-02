@@ -115,6 +115,12 @@ For a temporary pause, set `hubruby_account_registry_paused = true`, apply the r
 
 For a separately configured deployment using the optional service credential, set `hubruby_account_registry_url` to its trusted HubRuby HTTPS origin. The Terraform plan creates `<name>-hubruby-account-registry-token` and a VM read grant. Provision the matching random, printable credential on the alternate HubRuby API and use the hidden `uv run infra/gcp/scripts/stage.py secrets set hubruby-account-registry-token` prompt for CoRuby. Restart only the worker after applying. This credential supports individual changes. The one-time migration for that deployment uses HubRuby’s reviewed importer. Retain the configured origin during rotation or a temporary pause. Clearing it schedules removal of that managed secret and access grant.
 
+## Shared Ruby allowance for live interviews
+
+Set the gateway environment `HUBRUBY_BILLING_ORIGIN` to the HTTPS origin of the HubRuby API and `XRUBY_CORUBY_USAGE_TOKEN` to its dedicated CoRuby usage credential. The gateway also needs its existing `COPILOT_GATEWAY_DATABASE_URL` connection. Deploy the HubRuby billing migrations and API before enabling these settings.
+
+For Stage 0, set `hubruby_billing_origin` in this environment's Terraform variables and apply its plan. This provisions the empty `<name>-coruby-usage-token` secret, grants the VM read access and adds both settings to the gateway container. Populate it with the matching HubRuby value using `uv run infra/gcp/scripts/stage.py secrets set coruby-usage-token` and refresh the gateway through the normal Stage 0 deploy. Keep the origin configured during token rotation. The regular release deploy applies gateway migration 0045 before starting the new image.
+
 ## The uploads HMAC key
 
 The API and the workers use Cloud Storage through its S3-compatible XML API (presigned uploads

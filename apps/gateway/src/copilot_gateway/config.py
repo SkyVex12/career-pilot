@@ -7,7 +7,7 @@ environment (prefix COPILOT_) or a .env file for now; AWS AppConfig replaces tha
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import NoDecode
 
 from copilot_core.config import CoreSettings, ReasoningEffort, split_list
@@ -433,6 +433,10 @@ class Settings(CoreSettings):
     host_send_max_bytes: int = Field(default=2 * 1024 * 1024, ge=1)
     # Server-side usage checkpoints and the price snapshot attached to each live session.
     # These calculate usage estimates only; payment collection is handled independently.
+    hubruby_billing_origin: str = Field(default="", validation_alias="HUBRUBY_BILLING_ORIGIN")
+    coruby_usage_token: SecretStr | None = Field(
+        default=None, validation_alias="XRUBY_CORUBY_USAGE_TOKEN"
+    )
     usage_interval_s: float = Field(default=10.0, gt=0)
     billing_price_version: str = Field(default="live-usd-v1", min_length=1, max_length=128)
     billing_currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")

@@ -5,7 +5,7 @@ import logging
 import os
 import sys
 from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import asyncpg
 import uvicorn
@@ -25,6 +25,7 @@ from copilot_gateway.auth import make_verifier
 from copilot_gateway.companionrelay import CompanionRelay
 from copilot_gateway.config import Settings
 from copilot_gateway.router import build_router
+from copilot_gateway.ruby_usage import Billing
 from copilot_gateway.seatrelay import SeatRelay
 from copilot_gateway.session import Services, SessionManager
 from copilot_gateway.store import GatewayStore, make_blocking_client, make_client
@@ -126,6 +127,18 @@ def create_app(services: Services | None = None) -> FastAPI:
             svc.pool = await open_pool(svc.settings)
         if svc.identities is not None:
             svc.identities.pool = svc.pool
+        billing_task = None
+        if svc.settings.hubruby_billing_origin or svc.settings.coruby_usage_token:
+            if svc.pool is None or svc.settings.coruby_usage_token is None:
+                raise RuntimeError(
+                    "Interview billing requires the database, HubRuby origin and CoRuby token."
+                )
+            svc.ruby_billing = Billing(
+                svc.pool,
+                svc.settings.hubruby_billing_origin,
+                svc.settings.coruby_usage_token.get_secret_value(),
+            )
+            billing_task = asyncio.create_task(svc.ruby_billing.worker())
         app.state.manager = SessionManager(svc)
         # Guests' connections (/v1/seat): apart from the hosts' sessions, sharing only the
         # auth checks (seatrelay.py).
@@ -139,6 +152,11 @@ def create_app(services: Services | None = None) -> FastAPI:
             await app.state.companions.shutdown()
             await app.state.seats.shutdown()
             await app.state.manager.shutdown()
+            if billing_task is not None and svc.ruby_billing is not None:
+                billing_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await billing_task
+                await svc.ruby_billing.http.aclose()
             if owned_pool and svc.pool is not None:
                 await svc.pool.close()
 

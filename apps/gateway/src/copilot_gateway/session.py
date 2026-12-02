@@ -83,6 +83,7 @@ from copilot_gateway.detector import Detector, named_or_model
 from copilot_gateway.metering import METERING_VERSION, ConnectedLiveMeter, LivePrice
 from copilot_gateway.retrieval import CompanyMemory
 from copilot_gateway.router import build_router, decisions_route
+from copilot_gateway.ruby_usage import Billing, InterviewClock, UsageDenied, UsageUnavailable
 from copilot_gateway.seathost import SeatDesk
 from copilot_gateway.store import UNAVAILABLE, GatewayStore, RetainedLogOverflowError, SessionWriter
 from copilot_gateway.stt import ResilientSTT, STTFactory, TimedResult
@@ -143,6 +144,7 @@ class Services:
     identities: Identities | None = None
     model_policy: ModelRoutePolicy | None = None
     model_providers: Sequence[LLMProvider] = ()
+    ruby_billing: Billing | None = None
 
     async def for_session(self, restored: Mapping[str, str] | None = None) -> "Services":
         if self.model_policy is None:
@@ -330,6 +332,7 @@ class Session:
         )
         self.usage_meter = ConnectedLiveMeter(sid, self.live_price, self.log_entry)
         self._attach_lock = asyncio.Lock()
+        self.ruby_clock: InterviewClock | None = None
         self._retention_failed = False
         self.durable: DurableSession | None = None
         self._durable_renewed_at = time.monotonic()
@@ -560,7 +563,7 @@ class Session:
 
     def _on_retention_overflow(self, error: RetainedLogOverflowError) -> None:
         self._retention_failed = True
-        self.usage_meter.stop(discard=True)
+        self.stop_meter(discard=True)
         self.turns.cancel()
         self.answers.cancel_all()
         for task in (*self._settling, *self._forced, *self._language_changes):
@@ -576,7 +579,7 @@ class Session:
 
     def _disconnect_slow_host(self) -> None:
         """Bound a slow socket without discarding the session's durable output."""
-        self.usage_meter.stop()
+        self.stop_meter()
         q, self.send_q = self.send_q, None
         if q is not None:
             q.close()
@@ -2314,7 +2317,7 @@ class Session:
 
     def request_end(self, reason: str, code: int = CLOSE_NORMAL) -> None:
         # Stop on the accepted end request, before any asynchronous drains or summaries.
-        self.usage_meter.stop()
+        self.stop_meter()
         if self.end_task is None:
             self.end_task = asyncio.create_task(self.end(reason, code))
 
@@ -2323,7 +2326,7 @@ class Session:
         if self.ending:
             return
         self.ending = True
-        self.usage_meter.stop()
+        self.stop_meter()
         self.turns.cancel()
         self._cancel_warm()
         if not await self._shutdown_answers(within_s=5):
@@ -2370,7 +2373,7 @@ class Session:
         if self.ending:
             return
         self.ending = True
-        self.usage_meter.stop()
+        self.stop_meter()
         self.turns.cancel()
         self._cancel_warm()
         if not await self._shutdown_answers(within_s=2):
@@ -2390,7 +2393,7 @@ class Session:
         self.ending = True
         # Ownership already moved: fencing rejects this task's unconfirmed tail. Never
         # infer it from the new attachment's wall clock or write after lease loss.
-        self.usage_meter.stop(discard=True)
+        self.stop_meter(discard=True)
         log.info("session %s moved to another task", self.sid)
         self.turns.cancel()
         self.answers.cancel_all()
@@ -2430,6 +2433,9 @@ class Session:
         return answers_stopped and forced_stopped
 
     async def _stop(self) -> None:
+        if self.ruby_clock is not None:
+            self.ruby_clock.stop()
+            await self.ruby_clock.task
         self._cancel_warm()
         # Also covers lease-loss/core-stop paths that do not call end or abandon.
         if not await self._drain_forced(self._cancel_forced(), within_s=0.25):
@@ -2476,6 +2482,31 @@ class Session:
                 return
             await asyncio.sleep(0.01)
 
+    def stop_meter(self, *, discard: bool = False) -> None:
+        self.usage_meter.stop(discard=discard)
+        if self.ruby_clock is not None:
+            self.ruby_clock.stop()
+
+    async def billing_denied(self, error: UsageDenied) -> None:
+        if self.ws is not None:
+            await self.manager.reject(self.ws, CLOSE_NO_MINUTES, "no_minutes", str(error))
+        self.request_end("billing", CLOSE_NO_MINUTES)
+
+    async def interview_clock(self, mode: str) -> InterviewClock | None:
+        if self.svc.ruby_billing is None or mode != "interview" or self.info.no_call:
+            return None
+        if self.usage_payer_account_id is None:
+            raise UsageUnavailable("The paying account could not be verified.")
+        billing, payer = self.svc.ruby_billing, self.usage_payer_account_id
+        generation = self.durable.generation if self.durable else None
+        if generation is None and self.svc.pool is not None:
+            raise UsageUnavailable("The interview's paying connection could not be verified.")
+
+        async def reserve():
+            return await billing.open(payer, self.sid, generation, self.principal.user_id)
+
+        return InterviewClock(billing, reserve, await reserve(), self.billing_denied)
+
     # Connections.
 
     async def attach(
@@ -2489,10 +2520,19 @@ class Session:
                 return
             if self.ws is not None:
                 old = self.ws
-                self.usage_meter.stop()
+                self.stop_meter()
                 if self.send_q is not None:
                     self.send_q.close()
                 await close_ws(old, CLOSE_REPLACED, "replaced by a newer connection")
+            if self.ruby_clock is not None:
+                self.ruby_clock.stop()
+                await self.ruby_clock.task
+            try:
+                self.ruby_clock = await self.interview_clock(self.info.mode)
+            except UsageDenied as exc:
+                await self.manager.reject(ws, CLOSE_NO_MINUTES, "no_minutes", str(exc))
+                self.request_end("billing", CLOSE_NO_MINUTES)
+                return
             q = HostSendQueue(
                 self.settings.host_send_max_entries, self.settings.host_send_max_bytes
             )
@@ -2504,16 +2544,20 @@ class Session:
             # Stream the bounded replay separately; copying it into the socket queue would
             # reject a valid resume merely because it had more history than queue slots.
             self.emit(models.SessionLanguage, spoken_language=self.spoken_language)
+            attached_clock = self.ruby_clock
             sender = asyncio.create_task(self._sender(ws, q, replay))
             reader = asyncio.create_task(self._reader(ws))
         try:
             await asyncio.wait({sender, reader}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             if self.ws is ws:
-                self.usage_meter.stop()
+                self.stop_meter()
             for task in (sender, reader):
                 task.cancel()
             await asyncio.gather(sender, reader, return_exceptions=True)
+            if attached_clock is not None:
+                attached_clock.stop()
+                await attached_clock.task
             if self.ws is ws:
                 self.ws, self.send_q = None, None
                 self.disconnected_at = time.monotonic()
@@ -2527,6 +2571,8 @@ class Session:
     ) -> None:
         for _, message in replay:
             await ws.send_text(message)
+        if self.ruby_clock is not None and self.ws is ws:
+            self.ruby_clock.start()
         if (
             self.ws is ws
             and self.send_q is q
@@ -2543,6 +2589,12 @@ class Session:
             message = await q.get()
             if message is None:
                 return
+            if (
+                self.ruby_clock is not None
+                and not self.ending
+                and not await self.ruby_clock.allowed()
+            ):
+                return
             await ws.send_text(message)
 
     async def _reader(self, ws: WebSocket) -> None:
@@ -2551,13 +2603,18 @@ class Session:
             raw = await ws.receive()
             if raw["type"] == "websocket.disconnect":
                 if self.ws is ws:
-                    self.usage_meter.stop()
+                    self.stop_meter()
                 return
             if self.ws is not ws or self.ending or self._retention_failed:
+                return
+            if self.ruby_clock is not None and not await self.ruby_clock.allowed():
                 return
             data_bytes: bytes | None = raw.get("bytes")
             data_text: str | None = raw.get("text")
             if data_bytes is not None:
+                if self.info.no_call:
+                    self.error("bad_frame", "Audio is unavailable in a no-call assessment.")
+                    continue
                 if len(data_bytes) > s.max_binary_bytes:
                     self.error(
                         "frame_too_large", f"binary frames are at most {s.max_binary_bytes} bytes"
@@ -2704,6 +2761,22 @@ class Session:
                     }
                 )
             case models.ModeSet():
+                if message.mode != self.info.mode:
+                    host = self.ws
+                    try:
+                        next_clock = await self.interview_clock(message.mode)
+                    except UsageDenied as exc:
+                        self.error("no_minutes", str(exc))
+                        return
+                    if self.ws is not host or self.ending or self.lost:
+                        if next_clock is not None:
+                            next_clock.stop()
+                        return
+                    if self.ruby_clock is not None:
+                        self.ruby_clock.stop()
+                    self.ruby_clock = next_clock
+                    if self.ruby_clock is not None:
+                        self.ruby_clock.start()
                 self.info.mode = message.mode
                 self._prompt_ctx = self._build_prompt_ctx()
                 self.writer.set_state(mode=message.mode)
@@ -2757,7 +2830,7 @@ class Session:
                     "This session belongs to another paying account. Start a new session.",
                     fatal=True,
                 )
-                self.usage_meter.stop()
+                self.stop_meter()
                 ws = self.ws
                 if ws is not None:
                     await self._flush_socket()

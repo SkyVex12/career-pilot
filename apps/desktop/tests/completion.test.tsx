@@ -55,6 +55,13 @@ describe("honest call completion", () => {
     expect(stopMessage("ended")).toBeUndefined();
   });
 
+  it("retains the gateway's allowance explanation until a new call starts", () => {
+    const text = "Interview time has run out. Check your Ruby balance.";
+    const state = terminal(event(live(), server({ type: "error", seq: 5, code: "no_minutes", fatal: true, message: text })), "no_minutes");
+    expect(state.allowanceMessage).toBe(text);
+    expect(reduce(state, { type: "reset", running: true }).allowanceMessage).toBeUndefined();
+  });
+
   it("clears prior errors at the explicit new-call reset", () => {
     const stopped = terminal(event(live(), failure()), "retention_failed");
     const fresh = reduce(stopped, { type: "reset", running: true });
