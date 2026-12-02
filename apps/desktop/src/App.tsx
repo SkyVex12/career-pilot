@@ -12,7 +12,7 @@ import { QuitNotification, ServerNotification, UpdateNotification } from "./AppN
 import { Applications, CatalogProvider } from "./Applications";
 import { DataActivity, useDataActivity } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
-import { CallScreen } from "./CallScreen";
+import { CallScreen, type CallPreset } from "./CallScreen";
 import { GuestInvitationProvider } from "./GuestInvitations";
 import { useSession } from "./session";
 import { startVoice } from "./voice";
@@ -107,7 +107,15 @@ export default function App() {
   const [showDebug, setShowDebug] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
   // Interview context and the application or shared resume to open in Interview prep.
-  const [preset, setPreset] = useState<{ target: string; n: number; meetingTitle?: string; mode?: "interview" | "meeting" } | null>(null);
+  const [preset, setPreset] = useState<CallPreset | null>(null);
+  const calendarSequence = useRef(0);
+  const pendingCalendarStart = useRef<{ id: number; owner: string } | null>(null);
+  const claimCalendarStart = useCallback((id: number) => {
+    const pending = pendingCalendarStart.current;
+    if (!pending || pending.id !== id || pending.owner !== contextKey.current || tabRef.current !== "start") return false;
+    pendingCalendarStart.current = null;
+    return true;
+  }, []);
   const [baseResumeRequest, setBaseResumeRequest] = useState(0);
   const [focusApp, setFocusApp] = useState<{ id: string; n: number } | null>(null);
   // The current environment can make calls: the dev token is set (local) or signed in (cloud).
@@ -117,6 +125,7 @@ export default function App() {
   const account = accountOf(view);
   const clearProfileContext = useCallback(() => {
     if (!session.running) dispatch({ type: "reset", running: false });
+    pendingCalendarStart.current = null;
     setPreset(null);
     setAskEntry(null);
     setPracticeEntry(null);
@@ -126,6 +135,9 @@ export default function App() {
   const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext);
   contextKey.current = `${account}/${profiles.state.here ?? "me"}`;
   const link = useLinkRequired(tokenSet, account);
+  useEffect(() => {
+    if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
+  }, [tab, tokenSet, link.locked, session.running]);
   const update = useUpdate();
   const check = useCheckNow(update);
   // Back from Settings (a Career-OS link made or removed): the profiles and the lock may have changed.
@@ -272,10 +284,18 @@ export default function App() {
               onHistory={() => setTab("history")}
               onOpenLive={openLive}
               preset={preset}
+              claimCalendarStart={claimCalendarStart}
               active={tab === "start"}
             />,
           )}
-          {page("calendar", gate(<MeetingPreparation standalone onChoose={(title, applicationId) => {
+          {page("calendar", gate(<MeetingPreparation standalone onStart={session.running ? undefined : (title, context) => {
+            if (pendingCalendarStart.current) return;
+            const id = ++calendarSequence.current;
+            pendingCalendarStart.current = { id, owner: contextKey.current };
+            setPreset({ target: context.mode === "interview" ? `job:${context.application_id}` : "", mode: context.mode,
+              calendarContext: context, meetingTitle: title, n: id });
+            setTab("start");
+          }} onChoose={(title, applicationId) => {
             setPreset({ target: applicationId ? `job:${applicationId}` : "", meetingTitle: title, mode: applicationId ? "interview" : "meeting", n: Date.now() });
             setTab("start");
           }} />), true)}

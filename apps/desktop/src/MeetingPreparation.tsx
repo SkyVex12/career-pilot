@@ -5,8 +5,16 @@ import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Field, Select, Sk
 import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import { SyncedCalendar } from "./SyncedCalendar";
+import type { CalendarCallContext } from "./CalendarEventActions";
+import { CalendarProviderIcon } from "./CalendarProviderIcon";
+import { Menu } from "./ui/Controls";
+import "./calendarConnectionMenu.css";
 
-type Connection = { provider: "google" | "outlook"; connection_id?: string | null; account_label?: string | null; available: boolean; connected: boolean; status: string; calendars: { id: string; name: string }[]; selected_calendars: string[]; last_sync_at?: string | null; next_sync_at?: string | null; last_error?: string | null; outlook_read_consent_required?: boolean };
+type Connection = { provider: "google" | "outlook"; connection_id?: string | null; account_label?: string | null; available: boolean; connected: boolean; status: string; calendars: { id: string; name: string }[]; selected_calendars: string[]; last_sync_at?: string | null; next_sync_at?: string | null; last_error?: string | null; authorization_pending?: boolean; outlook_read_consent_required?: boolean };
+type AuthorizationWatch = { until: number; previousStatus: string; previousError: string | null };
+function earliestDeadline(watches: Map<string, AuthorizationWatch>) {
+  return watches.size ? Math.min(...Array.from(watches.values(), watch => watch.until)) : 0;
+}
 const consentLifetime = 10 * 60_000;
 const syncCooldown = 5 * 60_000;
 const connectionsPath = "/calendars?all_accounts=true";
@@ -15,6 +23,12 @@ function accountKey(c: Connection) { return c.connection_id ?? c.provider; }
 function providerName(provider: Connection["provider"]) { return provider === "google" ? "Google Calendar" : "Outlook Calendar"; }
 function calendarPath(provider: string, action = "", connectionId?: string | null) {
   return `/calendars/${provider}${action}${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`;
+}
+
+function nextSync(c: Connection, localDeadline = 0) {
+  const remote = c.next_sync_at === undefined && c.last_sync_at
+    ? Date.parse(c.last_sync_at) + syncCooldown : Date.parse(c.next_sync_at ?? "");
+  return Math.max(localDeadline, remote || 0);
 }
 
 function SyncButton({ until, disabled, onSync }: { until: number; disabled: boolean; onSync: () => void }) {
@@ -40,74 +54,151 @@ type Preparation = {
 };
 type PreparationResponse = { items: Preparation[]; connections: { connection_id: string; provider: string }[]; applications?: Application[]; saved_sessions?: SavedSession[] };
 
-export function MeetingPreparation({ onChoose, standalone = false }: { standalone?: boolean; onChoose?: (title: string, applicationId: string | null) => void }) {
+export function MeetingPreparation({ onChoose, onStart, standalone = false }: {
+  standalone?: boolean; onChoose?: (title: string, applicationId: string | null) => void;
+  onStart?: (title: string, context: CalendarCallContext) => void;
+}) {
   const active = useDataActivity();
   const [open, setOpen] = useState(standalone), [connections, setConnections] = useState<Connection[]>([]);
   const [preparation, setPreparation] = useState<PreparationResponse>({ items: [], connections: [] });
-  const [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null), [changing, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const busy = refreshing || changing;
   const [loading, setLoading] = useState(false), [loaded, setLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [disconnect, setDisconnect] = useState<Connection | null>(null);
   const [manageOpen, setManageOpen] = useState<boolean | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [watchUntil, setWatchUntil] = useState(0);
-  const waiting = useRef(new Map<string, number>());
+  const waiting = useRef(new Map<string, AuthorizationWatch>());
+  const currentConnections = useRef(connections);
+  currentConnections.current = connections;
   const cooldowns = useRef(new Map<string, number>());
+  const syncTasks = useRef(new Map<string, Promise<void>>());
+  const refreshFlight = useRef<number | null>(null), actionRunning = useRef(false);
+  const pendingStatusRead = useRef(false);
   const polling = useRef(false);
   const revision = useRef(0), alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; revision.current++; }; }, []);
   const finishAuthorization = useCallback((items: Connection[]) => {
-    let completed = false;
+    let finished = false, connected = false;
     for (const c of items) {
-      if (c.connected && (c.status === "active" || c.status === "connected")) {
-        if (waiting.current.delete(accountKey(c))) completed = true;
+      const key = accountKey(c), watch = waiting.current.get(key);
+      if (!watch || c.authorization_pending === true) continue;
+      const success = c.connected && (c.status === "active" || c.status === "connected") && !c.last_error;
+      // Older servers expose the outcome but may retain the previous error during a retry.
+      const changedFailure = (c.last_error || c.status === "error" || c.status === "reauth_required")
+        && (c.status !== watch.previousStatus || (c.last_error ?? null) !== watch.previousError);
+      if (c.authorization_pending === false || success || changedFailure) {
+        waiting.current.delete(key); finished = true;
+        if (success) connected = true;
       }
     }
-    if (completed) {
-      setRefreshKey(value => value + 1);
-      setWatchUntil(waiting.current.size ? Math.min(...waiting.current.values()) : 0);
-    }
-    return completed;
+    if (connected) setRefreshKey(value => value + 1);
+    if (finished) setWatchUntil(earliestDeadline(waiting.current));
+    return finished;
   }, []);
-  const reload = useCallback(async (refresh = false) => {
+  const syncAccount = useCallback((c: Connection) => {
+    const key = accountKey(c);
+    const existing = syncTasks.current.get(key);
+    if (existing) return existing;
+    const pending = api<{ next_sync_at?: string | null }>("POST", calendarPath(c.provider, "/sync", c.connection_id))
+      .then(result => {
+        cooldowns.current.set(key, Date.parse(result?.next_sync_at ?? "") || Date.now() + syncCooldown);
+      }).catch((failure: unknown) => {
+        if (!/\bHTTP 429\b/.test(String(failure))) throw failure;
+        cooldowns.current.set(key, Date.now() + syncCooldown);
+        if (!/cooldown|recently refreshed/i.test(String(failure))) throw failure;
+      }).finally(() => { syncTasks.current.delete(key); });
+    syncTasks.current.set(key, pending);
+    return pending;
+  }, []);
+  const reload = useCallback(async (refresh = false, syncMode?: "use" | "manual") => {
+    if (refreshFlight.current !== null) {
+      if (!syncMode) pendingStatusRead.current = true;
+      return false;
+    }
     const ticket = ++revision.current;
+    if (syncMode) { refreshFlight.current = ticket; setRefreshing(true); }
+    const current = () => alive.current && ticket === revision.current;
     setLoading(true); setError(null);
-    try {
-      const [calendars, meetings] = await Promise.all([api<{ items: Connection[] }>("GET", connectionsPath, undefined, { refresh }), api<PreparationResponse>("GET", "/meeting-preparation?all_accounts=true", undefined, { refresh })]);
-      if (!alive.current || ticket !== revision.current) return false;
+    const read = async () => {
+      const [calendars, meetings] = await Promise.all([
+        api<{ items: Connection[] }>("GET", connectionsPath, undefined, { refresh }),
+        api<PreparationResponse>("GET", "/meeting-preparation?all_accounts=true", undefined, { refresh }),
+      ]);
+      if (!current()) return null;
       finishAuthorization(calendars.items);
-      for (const c of calendars.items) {
-        const key = accountKey(c);
-        if (c.next_sync_at || (cooldowns.current.get(key) ?? 0) <= Date.now()) cooldowns.current.delete(key);
-      }
       setConnections(calendars.items); setPreparation(meetings); setLoaded(true);
+      return calendars.items;
+    };
+    try {
+      const items = await read();
+      if (!items) return false;
+      if (!syncMode) return true;
+      const now = Date.now();
+      const eligible = items.filter(c => c.available && c.connected && c.status !== "reauth_required"
+        && c.authorization_pending !== true && !waiting.current.has(accountKey(c))
+        && c.selected_calendars.length > 0 && nextSync(c, cooldowns.current.get(accountKey(c))) <= now
+        && (syncMode === "manual" || !c.last_sync_at || Date.parse(c.last_sync_at) + syncCooldown <= now));
+      const results = await Promise.allSettled(eligible.map(syncAccount));
+      if (!current()) return false;
+      if (syncMode === "manual" || eligible.length) setRefreshKey(value => value + 1);
+      if (eligible.length) pendingStatusRead.current = true;
+      // A context save can request fresh status while the provider sync or its final read is in flight.
+      while (pendingStatusRead.current) {
+        pendingStatusRead.current = false;
+        if (!await read()) return false;
+      }
+      const failures = results.flatMap((result, index) => result.status === "rejected"
+        ? [eligible[index].account_label || providerName(eligible[index].provider)] : []);
+      if (failures.length) setNotice("Couldn’t sync " + failures.join(", ") + ". Showing the last saved events.");
+      else if (syncMode === "manual" || eligible.length) {
+        setNotice(previous => previous?.startsWith("Couldn\u2019t sync ") ? null : previous);
+      }
       return true;
-    } catch (e) { if (alive.current && ticket === revision.current) setError(String(e)); return false; }
-    finally { if (alive.current && ticket === revision.current) setLoading(false); }
-  }, [finishAuthorization]);
+    } catch (e) { if (current()) setError(String(e)); return false; }
+    finally {
+      if (current()) setLoading(false);
+      if (refreshFlight.current === ticket) {
+        refreshFlight.current = null;
+        if (alive.current) setRefreshing(false);
+      }
+    }
+  }, [finishAuthorization, syncAccount]);
   useEffect(() => {
-    if (open && active) void reload(true);
-    return () => { revision.current++; };
+    if (!open || !active) { setRefreshing(false); return; }
+    const hasOtherAccount = () => currentConnections.current.some(c =>
+      c.available && c.connected && !waiting.current.has(accountKey(c)));
+    const refreshOnUse = () => {
+      if (!actionRunning.current && (!waiting.current.size || hasOtherAccount())) void reload(true, "use");
+    };
+    if (waiting.current.size && !hasOtherAccount()) void reload(true); else refreshOnUse();
+    window.addEventListener("focus", refreshOnUse);
+    return () => {
+      window.removeEventListener("focus", refreshOnUse);
+      revision.current++; refreshFlight.current = null; pendingStatusRead.current = false;
+    };
   }, [open, active, reload]);
   useEffect(() => {
     if (!watchUntil) return;
     const expire = window.setTimeout(() => {
-      for (const [key, until] of waiting.current) {
-        if (until <= Date.now()) waiting.current.delete(key);
+      for (const [key, watch] of waiting.current) {
+        if (watch.until <= Date.now()) waiting.current.delete(key);
       }
-      setWatchUntil(waiting.current.size ? Math.min(...waiting.current.values()) : 0);
+      setWatchUntil(earliestDeadline(waiting.current));
     }, Math.max(0, watchUntil - Date.now()));
     return () => window.clearTimeout(expire);
   }, [watchUntil]);
   const checkAuthorization = useCallback(async () => {
-    if (polling.current || !waiting.current.size || !open || !active || busy) return;
+    if (polling.current || refreshFlight.current !== null || actionRunning.current || !waiting.current.size || !open || !active || busy) return;
     polling.current = true;
     const ticket = revision.current;
     try {
       const result = await api<{ items: Connection[] }>("GET", connectionsPath, undefined, POLL_READ);
       if (alive.current && ticket === revision.current && finishAuthorization(result.items)) {
         setConnections(result.items);
-        void reload(true);
+        void reload(true, "use");
       }
     } catch { return false; } // The next check backs off while offline.
     finally { polling.current = false; }
@@ -119,12 +210,14 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
     window.addEventListener("focus", checkAuthorization);
     return () => window.removeEventListener("focus", checkAuthorization);
   }, [watching, checkAuthorization]);
-  const run = async (operation: () => Promise<void>) => {
+  const run = async (operation: () => Promise<void>, syncOnSave = false) => {
+    if (actionRunning.current || refreshFlight.current !== null) return;
+    actionRunning.current = true;
     revision.current++;
     setBusy(true); setError(null); setNotice(null);
-    try { await operation(); if (alive.current) await reload(true); }
+    try { await operation(); if (alive.current) await reload(true, syncOnSave ? "use" : undefined); }
     catch (e) { if (alive.current) setError(String(e)); }
-    finally { if (alive.current) setBusy(false); }
+    finally { actionRunning.current = false; if (alive.current) setBusy(false); }
   };
   const connect = (c: Connection, add = false) => run(async () => {
     const path = add ? calendarPath(c.provider, "/connect") + "?add_account=true" : calendarPath(c.provider, "/connect", c.connection_id);
@@ -133,23 +226,15 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
     await invoke("open_calendar_authorization", { url: result.authorization_url });
     if (!alive.current) return;
     if (standalone) setManageOpen(true);
-    waiting.current.set(result.connection_id ?? accountKey(c), Date.now() + consentLifetime);
-    setWatchUntil(Math.min(...waiting.current.values()));
+    waiting.current.set(result.connection_id ?? accountKey(c), {
+      until: Date.now() + consentLifetime, previousStatus: add ? "disconnected" : c.status,
+      previousError: add ? null : c.last_error ?? null,
+    });
+    setWatchUntil(earliestDeadline(waiting.current));
   });
   const sync = (c: Connection) => run(async () => {
-    const key = accountKey(c);
-    try {
-      const result = await api<{ next_sync_at?: string | null }>("POST", calendarPath(c.provider, "/sync", c.connection_id));
-      if (!alive.current) return;
-      cooldowns.current.set(key, Date.parse(result?.next_sync_at ?? "") || Date.now() + syncCooldown);
-      setRefreshKey(value => value + 1);
-    } catch (e) {
-      if (!/\bHTTP 429\b/.test(String(e))) {
-        if (alive.current) await reload(true);
-        throw e;
-      }
-      cooldowns.current.set(key, Date.now() + syncCooldown);
-    }
+    await syncAccount(c);
+    if (alive.current) setRefreshKey(value => value + 1);
   });
   const providers = Object.fromEntries(preparation.connections.map(c => [c.connection_id, c.provider]));
   const connected = connections.filter(c => c.connected && !["reauth_required", "error"].includes(c.status)).length;
@@ -164,24 +249,66 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
       {form}
     </details> : form;
   });
+  const accountMenu = useRef<HTMLDivElement>(null);
+  const fitAccountMenu = useCallback(() => {
+    const anchor = accountMenu.current;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    let top = 0, bottom = window.innerHeight;
+    for (let parent = anchor.parentElement; parent; parent = parent.parentElement) {
+      if (!/^(auto|scroll|hidden|clip)$/.test(getComputedStyle(parent).overflowY)) continue;
+      const bounds = parent.getBoundingClientRect();
+      top = Math.max(top, bounds.top); bottom = Math.min(bottom, bounds.bottom);
+    }
+    const above = rect.top - top, below = bottom - rect.bottom;
+    anchor.dataset.placement = above > below ? "above" : "below";
+    anchor.style.setProperty("--calendar-menu-space", `${Math.max(0, Math.max(above, below) - 8)}px`);
+  }, []);
+  useEffect(() => {
+    if (!standalone || !loaded || !active) return;
+    const fitOpenMenu = () => {
+      if (accountMenu.current?.querySelector('[role="menu"]')) fitAccountMenu();
+    };
+    window.addEventListener("resize", fitOpenMenu);
+    document.addEventListener("scroll", fitOpenMenu, true);
+    return () => {
+      window.removeEventListener("resize", fitOpenMenu);
+      document.removeEventListener("scroll", fitOpenMenu, true);
+    };
+  }, [standalone, loaded, active, fitAccountMenu]);
+  const managedAccounts = standalone
+    ? connections.filter(c => c.connection_id || c.connected || c.last_error || c.status === "reauth_required")
+    : connections;
+  const providerItems = (["google", "outlook"] as const).map(provider => {
+    const account = connections.find(c => c.provider === provider && c.available);
+    const additional = connections.some(c => c.provider === provider && c.connected);
+    return {
+      label: <span className="calendar-provider-option"><CalendarProviderIcon provider={provider} />{providerName(provider)}</span>,
+      disabled: !account || busy || loading,
+      hint: account ? undefined : "Setup needed",
+      onSelect: () => {
+        if (!account) return;
+        accountMenu.current?.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')?.focus();
+        void connect(account, additional);
+      },
+    };
+  });
   const connectionControls = <>
-    <div className="calendar-connections">{connections.map(c => {
+    <div className="calendar-connections">{managedAccounts.map(c => {
       const key = accountKey(c);
       const waitingForBrowser = waiting.current.has(key);
       const needsReadConsent = c.provider === "outlook" && c.outlook_read_consent_required === true;
       const signInHint = needsReadConsent
         ? "Microsoft will ask for permission to read your calendars. CoRuby only syncs meeting details such as titles and times from the calendars you choose."
         : c.last_error || "Choose which calendars to use after signing in.";
-      const remoteCooldown = c.next_sync_at === undefined && c.last_sync_at
-        ? Date.parse(c.last_sync_at) + syncCooldown : Date.parse(c.next_sync_at ?? "");
-      const until = Math.max(cooldowns.current.get(key) ?? 0, remoteCooldown || 0);
+      const until = nextSync(c, cooldowns.current.get(key));
       return <Card className="calendar-connection" key={key} title={providerName(c.provider)}
         actions={<Badge tone={["reauth_required", "error"].includes(c.status) ? "warning" : c.connected ? "success" : "neutral"} icon={false}>
           {waitingForBrowser ? "Waiting for sign-in" : c.status === "reauth_required" ? "Reconnect needed" : c.status === "error" ? "Sync needs attention" : c.connected ? "Connected" : c.available ? "Not connected" : "Setup needed"}
         </Badge>}>
         {c.account_label && <p className="ui-field-hint">{c.account_label}</p>}
         {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your call context manually.</p> : !c.connected || c.status === "reauth_required" || needsReadConsent ? <div className="ui-stack-tight">
-          <p className="ui-field-hint">{waitingForBrowser ? "Finish signing in in your browser." : signInHint}</p>
+          <p className="ui-field-hint">{waitingForBrowser && !c.last_error && !needsReadConsent ? "Finish signing in in your browser." : signInHint}</p>
           <div><Button size="sm" disabled={busy || loading} onClick={() => void connect(c)}>
             {needsReadConsent ? "Allow read-only access" : c.status === "reauth_required" ? "Reconnect calendar" : "Connect read-only calendar"}
           </Button></div></div> : <div className="ui-stack-tight">
@@ -194,24 +321,18 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
                 calendar_ids: on ? [...c.selected_calendars, calendar.id] : c.selected_calendars.filter(id => id !== calendar.id),
               });
               if (alive.current) setRefreshKey(value => value + 1);
-            })} />)}
+            }, true)} />)}
           </div>
         </div>}
         {c.connected && <div className="ui-row-inline calendar-connection-actions">
-          {c.available && c.status !== "reauth_required" && !needsReadConsent && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
+          {!standalone && c.available && c.status !== "reauth_required" && !needsReadConsent && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
           <Button size="sm" variant="ghost" disabled={busy || loading} onClick={() => setDisconnect(c)}>Disconnect</Button>
         </div>}
         {!c.connected && c.connection_id && <Button size="sm" variant="ghost" disabled={busy || loading}
           onClick={() => setDisconnect(c)}>Cancel connection</Button>}
       </Card>;
     })}</div>
-    {standalone && <div className="ui-row-inline">{connections.filter((c, index) => c.connected && c.available &&
-      connections.findIndex(other => other.provider === c.provider && other.connected && other.available) === index
-    ).map(c => <Button key={c.provider} size="sm" variant="ghost" disabled={busy || loading} onClick={() => void connect(c, true)}>
-      Add another {c.provider === "google" ? "Google" : "Outlook"} account
-    </Button>)}</div>}
-    <div className="calendar-refresh"><Button variant="ghost" size="sm" loading={loading && loaded} disabled={busy || loading}
-      onClick={() => void run(async () => {})}>Refresh connection status</Button></div>
+
   </>;
   return <>{standalone && <PageHeader title="Calendar" />}<details className={`ui-disclosure meeting-preparation${standalone ? " calendar-page" : ""}`}
     open={open} onToggle={e => setOpen(e.currentTarget.open)}>
@@ -221,7 +342,8 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
       {error && <Banner tone="danger" title="Calendar could not be loaded" action={<Button size="sm" disabled={busy || loading}
         onClick={() => void run(async () => {})}>Retry</Button>}>{error}</Banner>}
       {notice && <Banner tone="info">{notice}</Banner>}
-      {standalone && <SyncedCalendar refreshKey={refreshKey} />}
+      {standalone && <SyncedCalendar refreshKey={refreshKey} refreshing={busy || loading}
+        onRefresh={() => void reload(true, "manual")} onStart={onStart} onContextSaved={() => void reload(true)} />}
       {loading && !loaded && <SkeletonList rows={2} label="Loading calendars" />}
       <div className={standalone ? "calendar-secondary" : "calendar-layout"}>
         {(!standalone || meetingList.length > 0) && <section className="calendar-upcoming" aria-label="Upcoming meetings">
@@ -229,14 +351,25 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
           {meetingList}
           {loaded && !error && !loading && !meetingList.length && <p className="calendar-empty">{connected ? "No meetings in the next 30 minutes in your selected calendars." : "Calendar is optional. You can start a call whenever you’re ready."}</p>}
         </section>}
-        {standalone ? loaded && <details className="ui-disclosure calendar-manage" open={manageOpen ?? !connections.some(c => c.connected)}
+        {standalone ? loaded && <div className="calendar-manage-row"><details className="ui-disclosure calendar-manage" open={manageOpen ?? !connections.some(c => c.connected)}
           onToggle={e => { e.stopPropagation(); setManageOpen(e.currentTarget.open); }}>
           <summary><Icon name="calendar" size={16} /><span>Calendar connections</span></summary>
           <div className="ui-disclosure-body ui-stack">
-            <p className="ui-field-hint">Sync reads events from yesterday through the next 14 days.</p>
+            <p className="ui-field-hint">{managedAccounts.length ? "Sync reads events from yesterday through the next 14 days." : "Use the add button to connect your calendar."}</p>
             {connectionControls}
           </div>
-        </details> : <aside className="calendar-integrations" aria-label="Calendar connections">
+        </details>
+          <div ref={accountMenu} className="calendar-manage-add"
+            onClickCapture={fitAccountMenu} onFocusCapture={fitAccountMenu} onKeyDownCapture={fitAccountMenu}
+            onKeyDown={event => {
+            if (event.key === "Escape" && event.target instanceof HTMLButtonElement && event.target.getAttribute("aria-expanded") === "true") {
+              event.preventDefault();
+              event.target.click();
+            }
+          }}>
+            <Menu label="Add calendar account" trigger={<span className="calendar-plus">+</span>} items={providerItems} />
+          </div>
+        </div> : <aside className="calendar-integrations" aria-label="Calendar connections">
           <div className="calendar-section-heading"><h2 className="ui-section-title">Calendar connections</h2><HelpTip label="Calendar access">Calendar access is read-only. Choose the calendars to use for meeting preparation.</HelpTip></div>
           {loaded && connectionControls}
         </aside>}
@@ -249,7 +382,7 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
         const result = await api<{ provider_consent_removal_required: boolean }>("DELETE", calendarPath(c.provider, "", c.connection_id));
         if (alive.current) {
           waiting.current.delete(key);
-          setWatchUntil(waiting.current.size ? Math.min(...waiting.current.values()) : 0);
+          setWatchUntil(earliestDeadline(waiting.current));
           cooldowns.current.delete(key);
           setConnections(current => current.some(other => other.provider === c.provider && accountKey(other) !== key)
             ? current.filter(other => accountKey(other) !== key)

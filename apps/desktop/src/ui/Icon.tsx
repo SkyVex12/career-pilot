@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 const paths = {
+  refresh: <><path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v6h-6" /></>,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 6v6l4 2" /></>,
   calendar: <><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M7 3v4M17 3v4M3 11h18M7 15h3m4 0h3M7 18h3" /></>,
   square: <rect x="4" y="4" width="16" height="16" rx="1" />,
