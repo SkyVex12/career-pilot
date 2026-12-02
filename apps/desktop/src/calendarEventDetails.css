@@ -16,6 +16,9 @@
 .event-detail-field li + li { margin-top: 3px; }
 .event-detail-source-link { text-decoration: none; }
 .event-detail-setup { min-width: 0; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); padding: 13px 15px; }
+.event-detail-setup-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.event-detail-setup-heading .calendar-event-actions { min-width: 0; gap: 6px; }
+.event-detail-setup-heading [role="status"] { width: 100%; color: var(--text-2); font-size: var(--text-sm); }
 .event-detail-join { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; width: fit-content; max-width: 100%; }
 .event-detail-join .event-detail-copied { color: var(--success); }
 .event-detail-link-notice { grid-column: 1 / -1; }

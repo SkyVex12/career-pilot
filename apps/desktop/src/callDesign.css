@@ -106,11 +106,6 @@
 .call-compact-invites { position:absolute;top:0;right:0;display:grid;place-items:center;min-width:16px;height:16px;border-radius:50%;color:var(--on-action);background:var(--action);font-size:10px;pointer-events:none; }
 .session-commandbar[data-shape="dot"] > .call-compact-invites { display:grid;z-index:3; }
 
-.calendar-connections { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px; }
-.calendar-connection .ui-card-head { flex-wrap:wrap;gap:8px; }
-.calendar-connection .ui-card-actions { margin-left:0; }
-.calendar-connection .ui-card-title { overflow-wrap:anywhere; }
-.calendar-connection p { margin:0; }
 .calendar-connection-actions { margin-top:12px; }
 .calendar-selection { display:grid;gap:8px;overflow-wrap:anywhere; }
 .calendar-empty { margin:0;padding:12px;border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-3);font-size:13px;line-height:20px; }
@@ -172,7 +167,6 @@
   .audio-devices,.devices-inline { grid-template-columns:minmax(0,1fr); }
 }
 @media (max-width:760px) {
-  .calendar-connections { grid-template-columns:minmax(0,1fr); }
 }
 @media (max-width:520px) {
   .call-design-heading,.call-design-footer { padding:16px; }
@@ -205,12 +199,8 @@
 /* Calendar prioritizes the upcoming meeting; connections stay in the secondary column. */
 .calendar-layout { display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:24px;align-items:start; }
 .calendar-upcoming { grid-column:span 8;display:grid;gap:16px;min-width:0; }
-.calendar-integrations { grid-column:span 4;display:grid;gap:16px;min-width:0; }
-.calendar-section-heading { display:flex;align-items:center;gap:8px; }
+.calendar-layout > .calendar-account-section { grid-column:span 4; }
 .calendar-layout .ui-section-title { margin:0;font-size:14px;line-height:20px; }
-.calendar-integrations .calendar-connections { grid-template-columns:minmax(0,1fr);gap:16px; }
-.calendar-integrations .ui-card-head { flex-direction:column;align-items:flex-start;gap:8px; }
 .calendar-refresh { display:flex;align-items:center;gap:8px; }
 .calendar-empty { padding:32px 24px;background:var(--surface-2);border:1px solid var(--border);font-size:14px;line-height:24px; }
-@media(max-width:800px) { .calendar-upcoming,.calendar-integrations { grid-column:1 / -1; } .calendar-integrations .calendar-connections { grid-template-columns:repeat(2,minmax(0,1fr)); } }
-@media(max-width:600px) { .calendar-integrations .calendar-connections { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:800px) { .calendar-upcoming, .calendar-layout > .calendar-account-section { grid-column:1 / -1; } }

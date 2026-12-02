@@ -78,15 +78,40 @@ it("shows the original invitation alongside the exact saved call setup and reval
   await user.keyboard("{Enter}");
   expect(opens()).toEqual([{ cmd: "open_calendar_meeting_url", args: { url: original.meeting_url } }]);
   expect(props.onStart).not.toHaveBeenCalled();
-  const setup = within(within(dialog).getByRole("region", { name: "CoRuby call setup" }));
+  const [setupRegion, invitationRegion] = within(dialog).getAllByRole("region");
+  expect(setupRegion).toHaveAccessibleName("CoRuby call setup");
+  expect(invitationRegion).toHaveAccessibleName("Calendar invitation");
+  const setup = within(setupRegion);
+  expect(setup.getByRole("button", { name: "Edit setup" })).toHaveTextContent("Edit setup");
+  const start = setup.getByRole("button", { name: "Start call" });
+  expect(start).toHaveTextContent("Start call");
+  expect(start).toHaveClass("ui-btn-primary");
   for (const value of ["Work", "Acme Studio", "Budget sign-off", "Budget brief", "Paragraphs", "Concise", "Off"]) {
     expect(setup.getByText(value)).toBeVisible();
   }
   expect(setup.getByText(/Riley.*Screen view/)).toBeVisible();
   expect(setup.getByText(new Intl.DisplayNames(undefined, { type: "language" }).of("es")!)).toBeVisible();
-  await user.click(within(dialog).getByRole("button", { name: "Start call" }));
+  await user.click(start);
   expect(props.onStart).toHaveBeenCalledWith("Quarterly planning", context);
   expect(props.onClose).toHaveBeenCalledTimes(1);
+});
+
+it("offers call setup above an unconfigured invitation and opens the editor for that event", async () => {
+  const props = callbacks();
+  ipc.api("GET", apiEvent, () => original);
+  ipc.api("GET", apiSetup, () => none);
+  render(<CalendarEventDetails event={event} {...props} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  const panel = within(within(dialog).getByRole("region", { name: "CoRuby call setup" }));
+  const setUp = panel.getByRole("button", { name: "Set up call" });
+  expect(setUp).toHaveTextContent("Set up call");
+  expect(panel.queryByRole("button", { name: "Start call" })).toBeNull();
+  await userEvent.click(setUp);
+  expect(props.onEdit).toHaveBeenCalledWith({
+    provider: event.provider, connection_id: event.connection_id, calendar_id: event.calendar_id,
+    instance_id: event.instance_id, title: original.title, context: null,
+  });
+  expect(props.onStart).not.toHaveBeenCalled();
 });
 
 it("preserves browser navigation, and handles a desktop open failure with a copy or retry", async () => {

@@ -84,9 +84,9 @@
 .synced-event-copy strong { font-size: var(--text-md); font-weight: 600; }
 .calendar-event-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .synced-agenda .synced-source { color: var(--text-3); font-size: var(--text-xs); }
-.calendar-manage > summary, .calendar-meeting-details > summary { cursor: pointer; color: var(--text-2); font-weight: 600; }
-.calendar-manage > summary:focus-visible, .calendar-meeting-details > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.calendar-manage[open] > summary, .calendar-meeting-details[open] > summary { margin-bottom: 10px; }
+.calendar-meeting-details > summary { cursor: pointer; color: var(--text-2); font-weight: 600; }
+.calendar-meeting-details > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.calendar-meeting-details[open] > summary { margin-bottom: 10px; }
 @container (max-width: 470px) {
   .synced-toolbar, .synced-agenda { padding: 12px; }
   .synced-tools { width: 100%; justify-content: space-between; gap: 5px; }

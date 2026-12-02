@@ -1,6 +1,7 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
+import { MeetingPreparation } from "../src/MeetingPreparation";
 import { SyncedCalendar } from "../src/SyncedCalendar";
 import { ipc } from "./ipc";
 
@@ -65,6 +66,139 @@ it("refreshes the events after sync while retaining the selected month", async (
   const date = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" }).format(next);
   fireEvent.click(await screen.findByRole("button", { name: date + ", 1 event" }));
   expect(within(screen.getByRole("region", { name: "Day agenda" })).getByText("Synced planning day")).toBeVisible();
+});
+
+function outlookEvents() {
+  const primary = { ...event, provider: "outlook", connection_id: "office", account_label: "Office",
+    start: localDay(0, 10).toISOString(), end: localDay(0, 11).toISOString(), all_day: false };
+  const shared = { ...primary, calendar_id: "shared", calendar_name: "Team calendar", instance_id: "standup", title: "Team standup" };
+  return { primary, shared };
+}
+
+it("shows newly selected shared Outlook events during cooldown without refreshing either account again", async () => {
+  const next = new Date(Date.now() + 300_000).toISOString();
+  let lastSync: string | null = null;
+  let selected = ["primary"];
+  const personalLastSync = new Date(Date.now() - 600_000).toISOString();
+  let personalNextSync: string | null = next;
+  let finishSelection!: () => void;
+  const account = {
+    provider: "outlook", connected: true, available: true, status: "active",
+    calendars: [{ id: "primary", name: "My calendar" }, { id: "shared", name: "Team calendar" }],
+  };
+  ipc.api("GET", /^\/calendars$/, () => ({ items: [
+    { ...account, connection_id: "office", account_label: "Office", selected_calendars: selected,
+      last_sync_at: lastSync, next_sync_at: lastSync ? next : null },
+    { ...account, connection_id: "personal", account_label: "Personal", selected_calendars: ["primary"],
+      last_sync_at: personalLastSync, next_sync_at: personalNextSync },
+  ] }));
+  ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
+  ipc.api("POST", /^\/calendars\/outlook\/sync$/, () => {
+    lastSync = new Date().toISOString();
+    return { next_sync_at: next };
+  });
+  const { primary, shared } = outlookEvents();
+  ipc.api("GET", /^\/calendars\/events$/, () => ({ items: selected.includes("shared") ? [primary, shared] : [primary] }));
+  ipc.api("PATCH", /^\/calendars\/outlook\/selection$/, () => new Promise(resolve => {
+    finishSelection = () => {
+      selected = ["primary", "shared"];
+      resolve({ selected_calendars: selected, selection_synced: true });
+    };
+  }));
+
+  render(<MeetingPreparation standalone />);
+  const agenda = within(screen.getByRole("region", { name: "Day agenda" }));
+  expect(await agenda.findByText(primary.title)).toBeVisible();
+  await waitFor(() => expect(ipc.apiCalls("POST")).toHaveLength(1));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Refresh calendar" })).toBeEnabled());
+  const eventReads = () => ipc.apiCalls("GET").filter(call => call.path === "/calendars/events").length;
+  const before = eventReads();
+  fireEvent.click(screen.getByRole("button", { name: "Manage Outlook Calendar · Office" }));
+  const manager = within(screen.getByRole("dialog", { name: "Manage Outlook Calendar" }));
+  fireEvent.click(manager.getByRole("checkbox", { name: "Team calendar" }));
+  await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([{
+    method: "PATCH", path: "/calendars/outlook/selection?connection_id=office", body: { calendar_ids: ["primary", "shared"] },
+  }]));
+  fireEvent.click(manager.getByRole("button", { name: "Close" }));
+  expect(agenda.getByText(primary.title)).toBeVisible();
+  expect(agenda.queryByText(shared.title)).toBeNull();
+  // The other account becoming due must not turn this selection change into a full refresh.
+  personalNextSync = null;
+  await act(async () => { finishSelection(); });
+  expect(await agenda.findByText(shared.title)).toBeVisible();
+  expect(agenda.getByText("Team calendar · Office")).toBeVisible();
+  expect(agenda.getByText(primary.title)).toBeVisible();
+  expect(eventReads()).toBeGreaterThan(before);
+  expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/outlook/sync?connection_id=office"]);
+});
+
+it("keeps a shared-calendar selection after consent is declined and imports it when the same account grants access", async () => {
+  const { primary, shared } = outlookEvents();
+  const authorizationUrl = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+  const next = new Date(Date.now() + 300_000).toISOString();
+  let selected = ["primary"];
+  let pending = false, granted = false, imported = false;
+  ipc.api("GET", /^\/calendars$/, () => ({ items: [{
+    provider: "outlook", connected: true, available: true, status: "active", connection_id: "office", account_label: "Office",
+    calendars: [{ id: "primary", name: "My calendar" }, { id: "shared", name: "Team calendar" }], selected_calendars: selected,
+    last_sync_at: new Date().toISOString(), next_sync_at: next, authorization_pending: pending, shared_calendars_granted: granted,
+  }] }));
+  ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
+  ipc.api("GET", /^\/calendars\/events$/, () => ({ items: imported ? [primary, shared] : [primary] }));
+  ipc.api("PATCH", /^\/calendars\/outlook\/selection$/, path => {
+    if (path.endsWith("&retry=true")) {
+      imported = granted;
+      return { selected_calendars: selected, selection_synced: true };
+    }
+    selected = ["primary", "shared"];
+    return { selected_calendars: selected, selection_synced: true, outlook_shared_consent_required: true,
+      sync_warning: "Calendar selection saved. Allow access to load events from shared Outlook calendars." };
+  });
+  ipc.api("POST", /^\/calendars\/outlook\/connect$/, () => {
+    pending = true;
+    return { connection_id: "office", authorization_url: authorizationUrl };
+  });
+
+  render(<MeetingPreparation standalone />);
+  const agenda = within(screen.getByRole("region", { name: "Day agenda" }));
+  expect(await agenda.findByText(primary.title)).toBeVisible();
+  fireEvent.click(await screen.findByRole("button", { name: "Manage Outlook Calendar · Office" }));
+  const manager = within(screen.getByRole("dialog", { name: "Manage Outlook Calendar" }));
+  const sharedCheckbox = manager.getByRole("checkbox", { name: "Team calendar" });
+  await waitFor(() => expect(sharedCheckbox).toBeEnabled());
+  fireEvent.click(sharedCheckbox);
+  expect(await manager.findByText(/selection saved.*shared Outlook/i)).toBeVisible();
+  expect(sharedCheckbox).toBeChecked();
+
+  const respondToConsent = async (approve: boolean) => {
+    await act(async () => { fireEvent.click(manager.getByRole("button", { name: "Allow shared calendars" })); });
+    expect(manager.getByText("Waiting for sign-in")).toBeVisible();
+    await act(async () => {
+      pending = false;
+      granted = approve;
+      window.dispatchEvent(new Event("focus"));
+    });
+  };
+  await respondToConsent(false);
+  expect(await manager.findByText(/didn’t grant shared-calendar access/i)).toBeVisible();
+  expect(sharedCheckbox).toBeChecked();
+  expect(ipc.apiCalls("PATCH")).toHaveLength(1);
+  expect(agenda.queryByText(shared.title)).toBeNull();
+
+  await respondToConsent(true);
+  const path = "/calendars/outlook/selection?connection_id=office";
+  await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
+    { method: "PATCH", path, body: { calendar_ids: ["primary", "shared"] } },
+    { method: "PATCH", path: path + "&retry=true", body: { calendar_ids: [] } },
+  ]));
+  const connect = "/calendars/outlook/connect?connection_id=office&shared_calendars=true";
+  expect(ipc.apiCalls("POST").map(call => call.path)).toEqual([connect, connect]);
+  expect(ipc.calls.filter(call => call.cmd === "open_calendar_authorization").map(call => call.args.url))
+    .toEqual([authorizationUrl, authorizationUrl]);
+  expect(sharedCheckbox).toBeChecked();
+  fireEvent.click(manager.getByRole("button", { name: "Close" }));
+  expect(await agenda.findByText(shared.title)).toBeVisible();
+  expect(agenda.getByText(primary.title)).toBeVisible();
 });
 
 it("opens the exact original event from Month and Week, restoring focus and preserving the day agenda", async () => {

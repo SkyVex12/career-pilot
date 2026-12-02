@@ -1,7 +1,132 @@
-/* Keep the add button available when the adjacent disclosure is collapsed. */
-.calendar-manage-row { position: relative; min-width: 0; }
-.calendar-manage-row .calendar-manage > summary { padding-inline-end: 54px; min-height: 42px; }
-.calendar-manage-add { position: absolute; inset-inline-end: 6px; inset-block-start: 5px; }
-.calendar-manage-add .ui-menu { min-width: 178px; max-height: var(--calendar-menu-space, 100dvh); overflow-y: auto; overscroll-behavior: contain; }
-.calendar-manage-add[data-placement="above"] .ui-menu { top: auto; bottom: calc(100% + var(--space-2)); }
+.calendar-account-section {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.calendar-account-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 14px 9px;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  font-weight: 650;
+}
+.calendar-account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 140px), 1fr));
+  align-items: stretch;
+  gap: 8px;
+  padding: 0 14px 14px;
+}
+.calendar-account-grid[data-empty] {
+  grid-template-columns: minmax(0, 158px);
+  justify-content: center;
+}
+.calendar-account-tile,
+.calendar-add-tile > .ui-menu-wrap > button {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 48px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font: inherit;
+  cursor: pointer;
+}
+.calendar-account-tile {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  text-align: start;
+}
+.calendar-account-tile:hover {
+  border-color: var(--border-strong);
+}
+.calendar-account-text {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  line-height: 1.2;
+}
+.calendar-account-label {
+  overflow: hidden;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.calendar-account-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+.calendar-account-status::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+.calendar-account-status[data-state="connected"]::before {
+  background: var(--success);
+}
+.calendar-add-tile { min-width: 0; }
+.calendar-add-tile > .ui-menu-wrap {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.calendar-add-tile > .ui-menu-wrap > button {
+  height: 100%;
+  border: 1px dashed var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.calendar-add-tile > .ui-menu-wrap > button:hover,
+.calendar-add-tile > .ui-menu-wrap > button[aria-expanded="true"] {
+  border-style: solid;
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+.calendar-account-tile:focus-visible,
+.calendar-add-tile > .ui-menu-wrap > button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.calendar-add-tile > .ui-menu-wrap > button > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.calendar-add-tile .ui-menu {
+  box-sizing: border-box;
+  top: calc(100% + 4px);
+  right: auto;
+  left: var(--calendar-menu-left, 0px);
+  width: var(--calendar-menu-width, 208px);
+  min-width: 0;
+  max-height: var(--calendar-menu-space, 100dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.calendar-add-tile[data-placement="above"] .ui-menu {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
 .calendar-provider-option { display: inline-flex; align-items: center; gap: 9px; white-space: nowrap; }
+.calendar-account-settings { display: grid; gap: 10px; }
+.calendar-account-settings .calendar-connection-actions { margin: 0; }
+.calendar-shared-access { display: flex; align-items: center; gap: 8px; }
+.calendar-shared-access .ui-field-hint { flex: 1; margin: 0; }

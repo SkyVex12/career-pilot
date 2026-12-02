@@ -3,7 +3,7 @@ import type { AnswerStyle, ResponseLength } from "@copilot/protocol";
 import { request } from "./api";
 import type { PlannedGuest } from "./guestStorage";
 import { useDataActivity } from "./usePolling";
-import { IconButton, Spinner } from "./ui";
+import { Button, IconButton, Spinner } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./calendarCallActions.css";
 
@@ -47,8 +47,9 @@ function contextVersion(context: CalendarCallContext | null) {
     context.store_transcript, context.guests?.map(guest => [guest.email, guest.name, guest.screen, guest.control])]);
 }
 
-export function CalendarEventActions({ event, onStart, onEdit, onSaved }: {
+export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabels = false }: {
   event: Event;
+  showLabels?: boolean;
   onStart?: (title: string, context: CalendarCallContext) => void;
   onEdit?: (target: CalendarEditTarget) => void;
   onSaved?: () => void;
@@ -89,13 +90,21 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved }: {
       if (ticket === revision.current) { checking.current = false; setPending(null); }
     }
   };
+  const edit = {
+    icon: pending === "edit" ? <Spinner size="sm" label={null} /> : <Icon name={saved ? "edit" : "plus"} size={16} />,
+    disabled: !onEdit || pending !== null, "aria-busy": pending === "edit" || undefined, onClick: () => void open("edit"),
+  };
+  const start = {
+    icon: pending === "start" ? <Spinner size="sm" label={null} /> : <Icon name="phone" size={17} />,
+    disabled: !onStart || pending !== null, "aria-busy": pending === "start" || undefined, onClick: () => void open("start"),
+  };
   return <span className="calendar-event-actions">
-    <IconButton label={saved ? "Edit call context" : "Add call context"} variant="subtle"
-      icon={pending === "edit" ? <Spinner size="sm" label={null} /> : <Icon name={saved ? "edit" : "plus"} size={16} />}
-      disabled={!onEdit || pending !== null} aria-busy={pending === "edit" || undefined} onClick={() => void open("edit")} />
-    {saved && <IconButton label="Start call" className="calendar-start-call"
-      icon={pending === "start" ? <Spinner size="sm" label={null} /> : <Icon name="phone" size={17} />}
-      disabled={!onStart || pending !== null} aria-busy={pending === "start" || undefined} onClick={() => void open("start")} />}
+    {showLabels
+      ? <Button variant={saved ? "secondary" : "primary"} {...edit}>{saved ? "Edit setup" : "Set up call"}</Button>
+      : <IconButton label={saved ? "Edit call context" : "Add call context"} variant="subtle" {...edit} />}
+    {saved && (showLabels
+      ? <Button variant="primary" {...start}>Start call</Button>
+      : <IconButton label="Start call" className="calendar-start-call" {...start} />)}
     {notice && <span role="status">{notice}</span>}
   </span>;
 }

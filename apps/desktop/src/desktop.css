@@ -89,7 +89,6 @@
 #root .desktop-workspace .ui-page-title { font-size:20px;line-height:28px;letter-spacing:-.3px;font-weight:600; }
 #root .desktop-workspace .ui-page-meta { margin-top:0;font-size:13px;line-height:20px; }
 #root .desktop-workspace .ui-card { border-radius:var(--radius-lg);box-shadow:none; }
-#root .desktop-workspace .calendar-connections > .ui-card { margin:0; }
 #root .desktop-workspace .ui-card-head { padding:16px 16px 0;border-bottom:0; }
 #root .desktop-workspace .ui-card-body { padding:16px; }
 #root .desktop-workspace .ui-empty { border:0;border-radius:0;background:transparent; }

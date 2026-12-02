@@ -165,12 +165,23 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
   const consentDescriptionId = useId();
   const title = invitation?.title?.trim() || event.title || "Untitled event";
   const source = [event.calendar_name, event.account_label].filter(Boolean).join(" · ");
-  return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={title} description={eventSchedule(event, invitation)}
-    footer={<CalendarEventActions event={{ ...event, title, call_context: context }}
-      onEdit={onEdit}
-      onStart={onStart && ((eventTitle, value) => { onClose(); onStart(eventTitle, value); })}
-      onSaved={() => { setup.retry(); onSaved(); }} />}>
+  return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={title} description={eventSchedule(event, invitation)}>
     <div className="calendar-event-detail">
+      <section className="event-detail-setup" aria-label="CoRuby call setup">
+        <header className="event-detail-setup-heading">
+          <h3>CoRuby call setup</h3>
+          <CalendarEventActions showLabels event={{ ...event, title, call_context: context }}
+            onEdit={onEdit} onStart={onStart && ((eventTitle, value) => { onClose(); onStart(eventTitle, value); })}
+            onSaved={() => { setup.retry(); onSaved(); }} />
+        </header>
+        {setup.state.status === "loading" && <p role="status" className="event-detail-muted">Loading saved setup…</p>}
+        {setup.state.status === "error" && <div className="event-detail-retry">
+          <span>{context ? "Showing the last synced setup." : "Couldn’t load the saved setup."}</span>
+          <IconButton size="sm" label="Retry saved setup" icon={<Icon name="refresh" size={16} />} onClick={setup.retry} />
+        </div>}
+        {context ? <SetupFields context={context} targetLabel={saved?.target_label} materials={saved?.material_labels} />
+          : saved && <p className="event-detail-muted">No call context saved for this event.</p>}
+      </section>
       <section className="event-detail-original" aria-label="Calendar invitation">
         <header className="event-detail-heading">
           <CalendarProviderIcon provider={event.provider} /><h3>{provider}</h3>
@@ -194,16 +205,6 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
           {invitationAccess?.status === "waiting" && <p role="status">Waiting for Microsoft sign-in…</p>}
           {invitationAccess?.status === "failed" && <p role="status">{invitationAccess.message}</p>}
         </div>}
-      </section>
-      <section className="event-detail-setup" aria-label="CoRuby call setup">
-        <h3>CoRuby call setup</h3>
-        {setup.state.status === "loading" && <p role="status" className="event-detail-muted">Loading saved setup…</p>}
-        {setup.state.status === "error" && <div className="event-detail-retry">
-          <span>{context ? "Showing the last synced setup." : "Couldn’t load the saved setup."}</span>
-          <IconButton size="sm" label="Retry saved setup" icon={<Icon name="refresh" size={16} />} onClick={setup.retry} />
-        </div>}
-        {context ? <SetupFields context={context} targetLabel={saved?.target_label} materials={saved?.material_labels} />
-          : saved && <p className="event-detail-muted">No call context saved for this event.</p>}
       </section>
     </div>
   </Dialog>;
