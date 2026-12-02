@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, timedelta
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx2
 import pytest
@@ -256,7 +256,8 @@ async def test_event_details_respect_existing_graph_grant(basic: bool) -> None:
     }
     assert all(request.url.path == "/v1.0/me/calendars/c/events/meeting" for request in requests)
     assert all(request.headers["Authorization"] == "Bearer existing" for request in requests)
-    assert 'outlook.body-content-type="text"' in requests[0].headers["Prefer"]
+    assert 'outlook.body-content-type="html"' in requests[0].headers["Prefer"]
+    assert "onlineMeetingUrl" in requests[0].url.params["$select"].split(",")
     assert all("attachments" not in request.url.params["$select"] for request in requests)
     if basic:
         assert "body" not in requests[-1].url.params["$select"].split(",")
@@ -291,6 +292,7 @@ async def test_graph_all_day_exception_details_read_current_source_dates_and_org
                 "seriesMasterId": "series-only",
                 "type": "exception",
                 "subject": "Rescheduled offsite",
+                "location": {"displayName": "https://meet.google.com/abc-defg-hij"},
                 "isAllDay": True,
                 "originalStartTimeZone": zone,
                 "organizer": {"emailAddress": {"name": " ", "address": "organizer@example.test"}},
@@ -312,8 +314,115 @@ async def test_graph_all_day_exception_details_read_current_source_dates_and_org
             assert result["all_day"] is True
             assert (result["start"], result["end"]) == ("2026-12-09", "2026-12-11")
     assert len(requests) == 2
+    assert all(r.url.host == "graph.microsoft.com" for r in requests)
     assert all(b"/calendars/shared/events/a%2Fmoved-instance?" in r.url.raw_path for r in requests)
     assert "body" not in requests[1].url.params["$select"].split(",")
+
+
+@pytest.mark.parametrize(
+    ("provider", "field", "value", "expected"),
+    [
+        (
+            "google",
+            "location",
+            "Room 2 or (https://us02web.zoom.us/j/123456789?pwd=a%2Bb).",
+            "https://us02web.zoom.us/j/123456789?pwd=a%2Bb",
+        ),
+        (
+            "outlook",
+            "location",
+            {"displayName": "Online", "locationUri": "https://teams.live.com/meet/98765?p=code"},
+            "https://teams.live.com/meet/98765?p=code",
+        ),
+        (
+            "outlook",
+            "onlineMeetingUrl",
+            "https://legacy.example.test/room/abc",
+            "https://legacy.example.test/room/abc",
+        ),
+        (
+            "google",
+            "description",
+            '<a href="https://docs.google.com/document/d/notes">Agenda</a>'
+            '<a href="https://www.google.com/url?q=https%3A%2F%2Fmeet.google.com'
+            '%2Fabc-defg-hij%3Fauthuser%3D1&amp;sa=D"><b>Join now</b></a>',
+            "https://meet.google.com/abc-defg-hij?authuser=1",
+        ),
+        (
+            "outlook",
+            "body",
+            {
+                "contentType": "html",
+                "content": '<a href="https://nam10.safelinks.protection.outlook.com/?url='
+                + quote(
+                    "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7B%7D",
+                    safe="",
+                )
+                + '&amp;data=value">Join the meeting</a>',
+            },
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7B%7D",
+        ),
+        (
+            "outlook",
+            "body",
+            {
+                "contentType": "text",
+                "content": "Notes https://docs.example.test/meeting\nJoin https://tenant.webex.com/tenant/j.php?MTID=m123",
+            },
+            "https://tenant.webex.com/tenant/j.php?MTID=m123",
+        ),
+    ],
+)
+async def test_invitation_detail_recovers_the_join_link(provider, field, value, expected):
+    def handle(req):
+        return httpx2.Response(200, json={"id": "occurrence", field: value})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        detail = await CalendarClient(config(provider), http).event_details(
+            "grant", "cal", "occurrence"
+        )
+    assert detail["meeting_url"] == expected
+
+
+async def test_invitation_prefers_provider_join_then_location_and_ignores_unrelated_links():
+    official = "https://video.example.test/room"
+    location = "https://tenant.zoom.us/j/123456789"
+    other = "https://meet.google.com/abc-defg-hij"
+    rows = [
+        {"hangoutLink": official, "location": location, "description": other},
+        {"location": location, "description": other},
+        {
+            "onlineMeeting": {"joinUrl": official},
+            "onlineMeetingUrl": "https://legacy.example.test/join",
+            "body": {"contentType": "text", "content": other},
+        },
+        {
+            "location": "https://meet.google.com.attacker.example/abc-defg-hij",
+            "description": "<script>https://meet.google.com/abc-defg-hij</script>"
+            '<a href="https://docs.google.com/document/d/brief">Join meeting</a>'
+            '<a href="https://tenant.zoom.us/rec/share/123">Recording</a>'
+            '<a href="https://www.google.com/url?q=https%3A%2F%2Fmaps.google.com%2F">Map</a>'
+            '<a href="https://bad@teams.microsoft.com/meet/123">Join</a>'
+            '<a href="http://meet.google.com/abc-defg-hij">Insecure link</a>',
+            "attachments": [{"fileUrl": other}],
+        },
+    ]
+
+    def handle(req):
+        return httpx2.Response(200, json={"id": "same", **rows.pop(0)})
+
+    cases: list[tuple[Provider, str | None]] = [
+        ("google", official),
+        ("google", location),
+        ("outlook", official),
+        ("google", None),
+    ]
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        for provider, expected in cases:
+            result = await CalendarClient(config(provider), http).event_details(
+                "grant", "cal", "same"
+            )
+            assert result["meeting_url"] == expected
 
 
 async def test_detail_projection_rejects_unavailable_occurrences_and_unsafe_links() -> None:
@@ -438,6 +547,9 @@ async def test_graph_all_day_dates_use_the_source_calendar_zone() -> None:
     def handle(request):
         zone = request.headers["Prefer"]
         seen.append(zone)
+        assert not {"body", "location", "onlineMeeting", "onlineMeetingUrl"} & set(
+            request.url.params["$select"].split(",")
+        )
         if zone == 'outlook.timezone="Tokyo Standard Time"':
             return httpx2.Response(
                 200,

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, time
 from html.parser import HTMLParser
 from typing import Any, Literal, cast
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx2
@@ -352,6 +352,7 @@ class _DescriptionText(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.parts: list[str] = []
+        self.links: list[str] = []
         self.hidden_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -359,6 +360,10 @@ class _DescriptionText(HTMLParser):
             self.hidden_depth += 1
         elif not self.hidden_depth and tag in self._blocks:
             self.parts.append("\n")
+        elif not self.hidden_depth and tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.links.append(href)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._hidden:
@@ -371,7 +376,23 @@ class _DescriptionText(HTMLParser):
             self.parts.append(data)
 
 
-def _detail_text(raw: object, *, html: bool = False, limit: int = 500) -> str | None:
+def _text_links(text: str) -> list[str]:
+    links: list[str] = []
+    for match in re.finditer(r"""https://[^\s<>"'`]+""", text, re.IGNORECASE):
+        value = match.group().rstrip(".,;!")
+        # Closing prose punctuation is common; retain balanced delimiters in an actual URL.
+        for opening, closing in (("(", ")"), ("[", "]")):
+            trailing = len(value) - len(value.rstrip(closing))
+            excess = min(trailing, value.count(closing) - value.count(opening))
+            if excess > 0:
+                value = value[:-excess]
+        links.append(value)
+    return links
+
+
+def _detail_text(
+    raw: object, *, html: bool = False, limit: int = 500, links: list[str] | None = None
+) -> str | None:
     if not isinstance(raw, str):
         return None
     text = raw[:65536]
@@ -382,7 +403,11 @@ def _detail_text(raw: object, *, html: bool = False, limit: int = 500) -> str | 
             parser.close()
         except (AssertionError, ValueError):
             return None
+        if links is not None:
+            links.extend(parser.links)
         text = "".join(parser.parts)
+    if links is not None:
+        links.extend(_text_links(text))
     lines = [" ".join(line.split()) for line in text.splitlines()]
     return "\n".join(line for line in lines if line)[:limit].strip() or None
 
@@ -400,6 +425,59 @@ def _detail_url(raw: object, hosts: set[str] | None = None) -> str | None:
     except ValueError:
         return None
     return raw
+
+
+def _invitation_join_url(raw: str) -> str | None:
+    # Free-form invitations also contain agendas, tracking and attachments. Infer only a
+    # recognized room URL, never an arbitrary link, and do not follow redirects over the network.
+    for _ in range(3):
+        if not _detail_url(raw):
+            return None
+        url = urlsplit(raw)
+        host, path = url.hostname or "", url.path
+        if url.port not in (None, 443) or any(part in (".", "..") for part in path.split("/")):
+            return None
+        if host in {"google.com", "www.google.com"} and path == "/url":
+            keys = ("q", "url")
+        elif (
+            host == "safelinks.protection.outlook.com"
+            or host.endswith(".safelinks.protection.outlook.com")
+        ) and path == "/":
+            keys = ("url",)
+        else:
+            break
+        query = parse_qs(url.query)
+        target = next((query[key][0] for key in keys if len(query.get(key, [])) == 1), "")
+        raw = target
+    else:
+        return None
+
+    if host == "meet.google.com":
+        valid = re.fullmatch(r"/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[\w.-]+)/?", path, re.I)
+    elif host in {
+        "teams.microsoft.com",
+        "teams.live.com",
+        "teams.microsoft.us",
+        "gov.teams.microsoft.us",
+        "dod.teams.microsoft.us",
+    }:
+        valid = re.fullmatch(r"/(?:l/meetup-join/[^/]+(?:/0)?|meet/\d+)/?", path, re.I)
+    elif any(
+        host == domain or host.endswith("." + domain)
+        for domain in ("zoom.us", "zoom.com", "zoomgov.com")
+    ):
+        valid = re.fullmatch(r"/(?:(?:j|wc/join)/\d+|my/[\w.-]+)/?", path, re.I)
+    elif host == "webex.com" or host.endswith(".webex.com"):
+        if re.fullmatch(r"/[^/]+/j\.php", path, re.I):
+            return raw if parse_qs(url.query).get("MTID") else None
+        valid = re.fullmatch(r"/(?:meet|join)/[\w.-]+/?", path, re.I)
+    elif host == "meet.goto.com":
+        valid = re.fullmatch(r"/[\w.-]+/?", path)
+    elif host == "global.gotomeeting.com":
+        valid = re.fullmatch(r"/join/\d+/?", path)
+    else:
+        return None
+    return raw if valid else None
 
 
 def _object(raw: object) -> dict[str, Any]:
@@ -688,9 +766,9 @@ class CalendarClient:
             url = f"https://graph.microsoft.com/v1.0/me/calendars/{calendar}/events/{occurrence}"
             fields = (
                 "id,subject,start,end,isAllDay,originalStartTimeZone,isCancelled,responseStatus,"
-                "location,organizer,attendees,webLink,onlineMeeting"
+                "location,organizer,attendees,webLink,onlineMeeting,onlineMeetingUrl"
             )
-            headers["Prefer"] = 'outlook.timezone="UTC", outlook.body-content-type="text"'
+            headers["Prefer"] = 'outlook.timezone="UTC", outlook.body-content-type="html"'
             params = {"$select": fields + (",body" if include_body else "")}
         try:
             row = await self._json("event_detail", "GET", url, params=params, headers=headers)
@@ -709,9 +787,13 @@ class CalendarClient:
         if row.get("id") != instance_id or _unavailable_event(self.config.provider, row):
             raise CalendarError("This event is no longer available in the calendar.", status=404)
 
+        location_links: list[str] = []
+        body_links: list[str] = []
         if google:
-            description = _detail_text(row.get("description"), html=True, limit=8000)
-            location = _detail_text(row.get("location"))
+            description = _detail_text(
+                row.get("description"), html=True, limit=8000, links=body_links
+            )
+            location = _detail_text(row.get("location"), links=location_links)
             provider_url = _detail_url(
                 row.get("htmlLink"), {"calendar.google.com", "www.google.com"}
             )
@@ -728,9 +810,15 @@ class CalendarClient:
         else:
             body = _object(row.get("body")) if include_body else {}
             description = _detail_text(
-                body.get("content"), html=str(body.get("contentType")).lower() == "html", limit=8000
+                body.get("content"),
+                html=str(body.get("contentType")).lower() == "html",
+                limit=8000,
+                links=body_links,
             )
-            location = _detail_text(_object(row.get("location")).get("displayName"))
+            venue = _object(row.get("location"))
+            location = _detail_text(venue.get("displayName"), links=location_links)
+            if isinstance(venue.get("locationUri"), str):
+                location_links.append(venue["locationUri"])
             provider_url = _detail_url(
                 row.get("webLink"),
                 {
@@ -740,7 +828,14 @@ class CalendarClient:
                     "outlook.cloud.microsoft",
                 },
             )
-            meeting_url = _detail_url(_object(row.get("onlineMeeting")).get("joinUrl"))
+            meeting_url = _detail_url(
+                _object(row.get("onlineMeeting")).get("joinUrl")
+            ) or _detail_url(row.get("onlineMeetingUrl"))
+        if not meeting_url:
+            for candidate in (*location_links, *body_links):
+                meeting_url = _invitation_join_url(candidate)
+                if meeting_url:
+                    break
         people: list[str] = []
         attendees = row.get("attendees")
         if isinstance(attendees, list):
