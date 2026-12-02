@@ -247,3 +247,87 @@ async def test_graph_all_day_dates_use_the_source_calendar_zone() -> None:
     assert seen == ['outlook.timezone="UTC"', 'outlook.timezone="Tokyo Standard Time"']
     assert (day["start_date"], day["end_date"]) == ("2026-12-05", "2026-12-06")
     assert day["start"] == "2026-12-04T15:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("stage", "status", "body", "expected_status", "message", "code"),
+    [
+        (
+            "code",
+            401,
+            {"error": "invalid_client", "error_codes": [7000215]},
+            503,
+            "app administrator",
+            "invalid_client",
+        ),
+        ("code", 400, {"error": "invalid_grant"}, 409, "Start a new", "invalid_grant"),
+        (
+            "list",
+            403,
+            {"error": {"code": "ErrorAccessDenied"}},
+            403,
+            "Microsoft denied",
+            "ErrorAccessDenied",
+        ),
+        (
+            "list",
+            401,
+            {"error": {"code": "MailboxNotEnabledForRESTAPI"}},
+            409,
+            "Outlook mailbox",
+            "MailboxNotEnabledForRESTAPI",
+        ),
+        (
+            "list",
+            401,
+            {"error": {"code": "private-token-value"}},
+            409,
+            "could not authenticate",
+            "unknown",
+        ),
+    ],
+)
+async def test_outlook_failures_log_only_bounded_diagnostics(
+    stage, status, body, expected_status, message, code, caplog
+) -> None:
+    body["error_description"] = "private-provider-description"
+    response = httpx2.Response(
+        status,
+        json=body,
+        headers={"WWW-Authenticate": 'Bearer realm="private-realm", error="invalid_token"'},
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda request: response)) as http:
+        client = CalendarClient(config("outlook"), http)
+        call = (
+            client.tokens(code="private-auth-code", verifier="private-verifier")
+            if stage == "code"
+            else client.calendars("private-access")
+        )
+        with pytest.raises(CalendarError, match=message) as failure:
+            await call
+    assert failure.value.status == expected_status
+    lines = [
+        record.getMessage() for record in caplog.records if record.name == "copilot_core.calendars"
+    ]
+    (line,) = lines
+    assert "private-" not in line
+    assert "http" + "s://" not in line
+    assert f"http={status}" in line
+    assert f"code={code}" in line
+    assert ("stage=code_exchange" if stage == "code" else "stage=calendar_list") in line
+    assert "challenge=invalid_token" in line
+    if code == "invalid_client":
+        assert "aadsts=7000215" in line
+        assert not failure.value.reauthorize
+
+
+async def test_outlook_refresh_retains_original_scope() -> None:
+    def token(request):
+        fields = parse_qs(request.content.decode())
+        assert fields["grant_type"] == ["refresh_token"]
+        assert "scope" not in fields
+        return httpx2.Response(200, json={"access_token": "refreshed-token"})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(token)) as http:
+        result = await CalendarClient(config("outlook"), http).tokens(refresh_token="refresh")
+    assert result["access_token"] == "refreshed-token"

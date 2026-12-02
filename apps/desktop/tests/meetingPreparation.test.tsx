@@ -41,6 +41,27 @@ it("offers reconnect when a retained calendar connection needs new consent", asy
   expect(screen.queryByText("1 calendar connected")).not.toBeInTheDocument();
 });
 
+it("explains read-only consent and retries only the affected Outlook account", async () => {
+  const base = { provider: "outlook", available: true, connected: false, status: "reauth_required", calendars: [], selected_calendars: [] };
+  const retryMessage = "Reconnect in CoRuby to allow read-only calendar access.";
+  const deniedMessage = "Open Outlook on the web to check the selected account's calendar.";
+  ipc.api("GET", /^\/calendars$/, () => ({ items: [
+    { ...base, connection_id: "first", outlook_read_consent_required: true, last_error: retryMessage },
+    { ...base, connection_id: "second", outlook_read_consent_required: false, last_error: deniedMessage },
+  ] }));
+  ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
+  ipc.api("POST", /^\/calendars\/outlook\/connect$/, () => ({ connection_id: "first", authorization_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize" }));
+  render(<MeetingPreparation />); openPreparation();
+  const allow = await screen.findByRole("button", { name: "Allow read-only access" });
+  expect(screen.getByText(/Microsoft will ask for permission to read your calendars/)).toBeVisible();
+  expect(screen.queryByText(retryMessage)).not.toBeInTheDocument();
+  expect(screen.getByText(deniedMessage)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Reconnect calendar" })).toBeEnabled();
+  expect(ipc.apiCalls("POST")).toHaveLength(0);
+  fireEvent.click(allow);
+  await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/outlook/connect?connection_id=first"]));
+});
+
 it("closes a successful disconnect even if refresh fails and removes disconnected calendar data", async () => {
   ipc.api("GET", /^\/calendars$/, () => ({ items: [{ provider: "google", available: true, connected: true, status: "connected", calendars: [{ id: "cal", name: "Private calendar" }], selected_calendars: ["cal"] }] }));
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));

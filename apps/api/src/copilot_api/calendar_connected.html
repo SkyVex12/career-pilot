@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>{{provider}} connected · CoRuby</title>
+  <title>$title · CoRuby</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -65,6 +65,13 @@
       content: ""; width: 17px; height: 9px; border-left: 3px solid;
       border-bottom: 3px solid; transform: translateY(-2px) rotate(-38deg);
     }
+    .attention .seal { background: #984422; }
+    .attention .seal::before, .attention .seal::after {
+      content: ""; position: absolute; width: 4px; border: 0; border-radius: 2px;
+      background: currentColor; transform: none;
+    }
+    .attention .seal::before { top: 10px; height: 14px; }
+    .attention .seal::after { top: 27px; height: 4px; }
     .message { padding: clamp(28px, 5vw, 54px); }
     .brand { display: inline-flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 700; }
     .brand svg { width: 24px; height: 24px; }
@@ -86,7 +93,7 @@
   </style>
 </head>
 <body>
-  <main>
+  <main class="$state" aria-labelledby="calendar-title">
     <div class="art" aria-hidden="true">
       <div class="pages"><span class="rings"></span><div class="squares"></div><span class="seal"></span></div>
     </div>
@@ -102,9 +109,9 @@
         </svg>
         <span>Co<b>Ruby</b></span>
       </div>
-      <h1>{{provider}} connected.</h1>
-      <p>Return to the <strong>Calendar</strong> tab in CoRuby to choose which calendars to sync.</p>
-      <footer>You can close this tab.</footer>
+      <h1 id="calendar-title">$title.</h1>
+      <p>$message</p>
+      <footer>$footer</footer>
     </div>
   </main>
 </body>

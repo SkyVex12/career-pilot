@@ -6,7 +6,7 @@ import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import { SyncedCalendar } from "./SyncedCalendar";
 
-type Connection = { provider: "google" | "outlook"; connection_id?: string | null; account_label?: string | null; available: boolean; connected: boolean; status: string; calendars: { id: string; name: string }[]; selected_calendars: string[]; last_sync_at?: string | null; next_sync_at?: string | null; last_error?: string | null };
+type Connection = { provider: "google" | "outlook"; connection_id?: string | null; account_label?: string | null; available: boolean; connected: boolean; status: string; calendars: { id: string; name: string }[]; selected_calendars: string[]; last_sync_at?: string | null; next_sync_at?: string | null; last_error?: string | null; outlook_read_consent_required?: boolean };
 const consentLifetime = 10 * 60_000;
 const syncCooldown = 5 * 60_000;
 const connectionsPath = "/calendars?all_accounts=true";
@@ -168,6 +168,10 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
     <div className="calendar-connections">{connections.map(c => {
       const key = accountKey(c);
       const waitingForBrowser = waiting.current.has(key);
+      const needsReadConsent = c.provider === "outlook" && c.outlook_read_consent_required === true;
+      const signInHint = needsReadConsent
+        ? "Microsoft will ask for permission to read your calendars. CoRuby only syncs meeting details such as titles and times from the calendars you choose."
+        : c.last_error || "Choose which calendars to use after signing in.";
       const remoteCooldown = c.next_sync_at === undefined && c.last_sync_at
         ? Date.parse(c.last_sync_at) + syncCooldown : Date.parse(c.next_sync_at ?? "");
       const until = Math.max(cooldowns.current.get(key) ?? 0, remoteCooldown || 0);
@@ -176,10 +180,10 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
           {waitingForBrowser ? "Waiting for sign-in" : c.status === "reauth_required" ? "Reconnect needed" : c.status === "error" ? "Sync needs attention" : c.connected ? "Connected" : c.available ? "Not connected" : "Setup needed"}
         </Badge>}>
         {c.account_label && <p className="ui-field-hint">{c.account_label}</p>}
-        {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your call context manually.</p> : !c.connected || c.status === "reauth_required" ? <div className="ui-stack-tight">
-          <p className="ui-field-hint">{waitingForBrowser ? "Finish signing in in your browser." : "Choose which calendars to use after signing in."}</p>
+        {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your call context manually.</p> : !c.connected || c.status === "reauth_required" || needsReadConsent ? <div className="ui-stack-tight">
+          <p className="ui-field-hint">{waitingForBrowser ? "Finish signing in in your browser." : signInHint}</p>
           <div><Button size="sm" disabled={busy || loading} onClick={() => void connect(c)}>
-            {c.status === "reauth_required" ? "Reconnect calendar" : "Connect read-only calendar"}
+            {needsReadConsent ? "Allow read-only access" : c.status === "reauth_required" ? "Reconnect calendar" : "Connect read-only calendar"}
           </Button></div></div> : <div className="ui-stack-tight">
           <p className="ui-field-hint">{c.last_sync_at ? `Last synced ${new Date(c.last_sync_at).toLocaleString()}` : "Choose calendars to prepare upcoming meetings."}</p>
           {c.last_error && <Banner tone="warning" title="Calendar needs attention">{c.last_error}</Banner>}
@@ -194,7 +198,7 @@ export function MeetingPreparation({ onChoose, standalone = false }: { standalon
           </div>
         </div>}
         {c.connected && <div className="ui-row-inline calendar-connection-actions">
-          {c.available && c.status !== "reauth_required" && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
+          {c.available && c.status !== "reauth_required" && !needsReadConsent && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
           <Button size="sm" variant="ghost" disabled={busy || loading} onClick={() => setDisconnect(c)}>Disconnect</Button>
         </div>}
         {!c.connected && c.connection_id && <Button size="sm" variant="ghost" disabled={busy || loading}

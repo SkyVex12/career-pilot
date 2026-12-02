@@ -9,11 +9,11 @@ from typing import Annotated, Any
 from uuid import UUID
 
 import httpx2
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from copilot_api.calendar_page import calendar_connected_page
+from copilot_api.calendar_page import calendar_connected_page, calendar_error_page
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_core import calendars, profiles
 from copilot_core.auth import Principal
@@ -84,6 +84,19 @@ def account_label(row: Any, cache: dict[str, Any]) -> str:
             return item["account_label"]
     provider = "Google" if row["provider"] == "google" else "Outlook"
     return f"{provider} account {row['account_number']}"
+
+
+def outlook_read_retry(row: Any) -> bool:
+    if row is None or row["provider"] != "outlook":
+        return False
+    if row["last_error"] in (calendars.OUTLOOK_READ_RETRY, calendars.OUTLOOK_READ_DENIED):
+        return True
+    # Older releases used the same text for revoked existing grants and failed first consent.
+    return (
+        row["last_error"] == calendars.LEGACY_REVOKED
+        and row["token_enc"] is None
+        and row["status"] == "reauth_required"
+    )
 
 
 async def next_sync(svc: Services, connection_id: UUID) -> datetime | None:
@@ -187,6 +200,7 @@ async def list_connections(
                         "connected": False,
                         "status": "disconnected",
                         "connection_id": None,
+                        "outlook_read_consent_required": False,
                         "account_label": None,
                         "next_sync_at": None,
                         "calendars": [],
@@ -201,6 +215,8 @@ async def list_connections(
                         "connection_id": str(row["id"]),
                         "account_label": account_label(row, cache),
                         "connected": row["token_enc"] is not None,
+                        "outlook_read_consent_required": outlook_read_retry(row)
+                        and row["last_error"] != calendars.OUTLOOK_READ_DENIED,
                         "next_sync_at": await next_sync(svc, row["id"]),
                         "status": row["status"],
                         "calendars": cache.get("calendars", []),
@@ -281,13 +297,14 @@ async def connect(
             row = await connection(conn, provider, user.user_id, connection_id, lock=True)
         elif not add_account:
             row = await conn.fetchrow(
-                "select id from app.calendar_connections where profile_id=$1 and provider=$2"
+                "select * from app.calendar_connections where profile_id=$1 and provider=$2"
                 " order by account_number limit 1 for update",
                 user.user_id,
                 provider,
             )
         else:
             row = None
+        outlook_read = outlook_read_retry(row)
         if row is None:
             row_id = await conn.fetchval(
                 "insert into app.calendar_connections"
@@ -317,6 +334,7 @@ async def connect(
                     "connection_id": str(row_id),
                     "provider": provider,
                     "verifier": verifier,
+                    "outlook_read": outlook_read,
                     "nonce": nonce,
                 }
             ),
@@ -324,7 +342,7 @@ async def connect(
         )
     return {
         "authorization_url": calendars.authorization_url(
-            config, state, verifier, choose_account=add_account
+            config, state, verifier, choose_account=add_account, outlook_read=outlook_read
         ),
         "connection_id": str(row_id),
     }
@@ -337,6 +355,39 @@ async def callback(
     state: str = Query(min_length=20, max_length=256),
     code: str | None = Query(default=None, max_length=4096),
     error: str | None = Query(default=None, max_length=200),
+    accept: Annotated[str | None, Header()] = None,
+) -> HTMLResponse:
+    try:
+        return await complete_callback(provider, svc, state, code, error)
+    except HTTPException as failure:
+        if prefers_html(accept):
+            return calendar_error_page(
+                provider, message=str(failure.detail), status=failure.status_code
+            )
+        raise
+
+
+def prefers_html(accept: str | None) -> bool:
+    qualities: dict[str, float] = {}
+    for entry in (accept or "").split(","):
+        media_type, *parameters = entry.lower().strip().split(";")
+        if media_type not in {"text/html", "application/json"}:
+            continue
+        try:
+            weight = next(
+                (float(p.strip()[2:]) for p in parameters if p.strip().startswith("q=")), 1.0
+            )
+        except ValueError:
+            continue
+        if 0 < weight <= 1:
+            qualities[media_type] = max(weight, qualities.get(media_type, 0))
+    return "text/html" in qualities and qualities["text/html"] >= qualities.get(
+        "application/json", 0
+    )
+
+
+async def complete_callback(
+    provider: Provider, svc: Services, state: str, code: str | None, error: str | None
 ) -> HTMLResponse:
     # Public provider callback: only the random one-use server-side state grants access.
     raw = await svc.valkey.getdel(calendars.state_key(state))
@@ -366,17 +417,23 @@ async def callback(
     if error or not code:
         async with user_tx(svc.pool, account_id) as conn:
             await conn.execute(
-                "update app.calendar_connections set oauth_nonce=null,last_error=$2"
+                "update app.calendar_connections set oauth_nonce=null,"
+                "last_error=case when $4::boolean then last_error else $2 end"
                 " where id=$1 and oauth_nonce=$3",
                 row_id,
                 "Calendar authorization was declined",
                 pending["nonce"],
+                bool(pending.get("outlook_read")),
             )
         raise HTTPException(400, "Calendar authorization was declined")
     try:
         async with provider_http() as http:
             client = CalendarClient(config_of(provider), http)
-            tokens = await client.tokens(code=code, verifier=pending["verifier"])
+            tokens = await client.tokens(
+                code=code,
+                verifier=pending["verifier"],
+                outlook_read=pending.get("outlook_read", False),
+            )
             available = await client.calendars(tokens["access_token"])
         async with user_tx(svc.pool, account_id) as conn:
             # Check nonce again under lock: disconnect/reconnect during provider exchange
@@ -414,6 +471,13 @@ async def callback(
                 cache_version,
             )
     except CalendarError as failure:
+        if failure.calendar_list_denied:
+            message = (
+                calendars.OUTLOOK_READ_DENIED
+                if pending.get("outlook_read")
+                else calendars.OUTLOOK_READ_RETRY
+            )
+            failure = CalendarError(message, reauthorize=True, status=failure.status)
         await mark_failed(svc, account, row_id, failure, nonce=pending["nonce"])
         raise HTTPException(failure.status, str(failure)) from failure
     return calendar_connected_page(provider)

@@ -12,6 +12,7 @@ import pytest
 from copilot_api.routes import ask, calendar
 from copilot_api.testing import Api
 from copilot_core import ask as core_ask
+from copilot_core.calendars import ProviderConfig
 
 pytestmark = pytest.mark.stack
 
@@ -22,7 +23,7 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
     monkeypatch.setattr(
         calendar,
         "config_of",
-        lambda provider: calendar.ProviderConfig(
+        lambda provider: ProviderConfig(
             provider,
             "test-client",
             "test-secret",
@@ -594,3 +595,97 @@ async def test_preparation_correction_saved_notes_and_completed_recurring_action
     assert all(item["linked_session_id"] is None for item in detail["items"])
     assert all(not prior["notes"] for item in detail["items"] for prior in item["previous"])
     assert not api.take("session.create")
+
+
+async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, monkeypatch) -> None:
+    monkeypatch.setattr(
+        calendar,
+        "config_of",
+        lambda provider: ProviderConfig(
+            provider, "client", "secret", "https://example.test/v1/calendars/outlook/callback"
+        ),
+    )
+    basic = "https://graph.microsoft.com/Calendars.ReadBasic offline_access"
+    read = "https://graph.microsoft.com/Calendars.Read offline_access"
+    exchanges = []
+
+    def graph(request):
+        if request.url.path.endswith("/token"):
+            fields = parse_qs(request.content.decode())
+            code = fields["code"][0]
+            exchanges.append((code, fields["scope"][0]))
+            return httpx2.Response(200, json={"access_token": code, "refresh_token": "refresh"})
+        assert request.url.path == "/v1.0/me/calendars"
+        assert "Prefer" not in request.headers
+        assert request.url.params["$select"] == "id,name,isDefaultCalendar,owner"
+        if request.headers["Authorization"] == "Bearer basic-denial":
+            return httpx2.Response(401)
+        if request.headers["Authorization"] == "Bearer read-denial":
+            return httpx2.Response(403, json={"error": {"code": "ErrorAccessDenied"}})
+        return httpx2.Response(200, json={"value": []})
+
+    monkeypatch.setattr(
+        calendar, "provider_http", lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(graph))
+    )
+    _, headers = api.user()
+    path = "/v1/calendars/outlook"
+
+    async def connect(params):
+        response = await api.client.post(path + "/connect", headers=headers, params=params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        return body["connection_id"], parse_qs(urlsplit(body["authorization_url"]).query)
+
+    async def callback(auth, code, accept):
+        return await api.client.get(
+            path + "/callback",
+            params={"state": auth["state"][0], "code": code},
+            headers={"Accept": accept},
+        )
+
+    async def connection_rows():
+        response = await api.client.get("/v1/calendars?all_accounts=true", headers=headers)
+        return {item["connection_id"]: item for item in response.json()["items"]}
+
+    affected, auth = await connect({})
+    assert auth["scope"] == [basic]
+    response = await callback(auth, "basic-denial", "text/html")
+    assert response.status_code == 409
+    assert response.headers["content-type"].startswith("text/html")
+    assert "CoRuby" in response.text
+    assert "basic-denial" not in response.text
+    assert auth["state"][0] not in response.text
+    assert (await connection_rows())[affected]["outlook_read_consent_required"]
+    other, other_auth = await connect({"add_account": "true"})
+    assert other_auth["scope"] == [basic]
+    assert not (await connection_rows())[other]["outlook_read_consent_required"]
+
+    retry = {"connection_id": affected}
+    target, auth = await connect(retry)
+    assert target == affected
+    assert auth["scope"] == [read]
+    assert auth["prompt"] == ["consent"]
+    declined = await api.client.get(
+        path + "/callback", params={"state": auth["state"][0], "error": "access_denied"}
+    )
+    assert declined.status_code == 400
+    _, auth = await connect(retry)
+    assert auth["scope"] == [read]
+    response = await callback(auth, "read-denial", "application/json")
+    assert response.status_code == 403
+    assert "Open Outlook on the web" in response.json()["detail"]
+    assert not (await connection_rows())[affected]["outlook_read_consent_required"]
+    target, auth = await connect(retry)
+    assert auth["scope"] == [read]
+    assert (await callback(auth, "working-read", "text/html")).status_code == 200
+    assert exchanges == [("basic-denial", basic), ("read-denial", read), ("working-read", read)]
+    assert (await connection_rows())[affected]["connected"]
+
+    # Unconnected failed sign-ins stored by older servers opt into the same recovery.
+    await api.admin.execute(
+        "update app.calendar_connections set status='reauth_required',last_error=$2 where id=$1",
+        other,
+        "Calendar permission expired or was revoked; reconnect",
+    )
+    _, auth = await connect({"connection_id": other})
+    assert auth["scope"] == [read]
