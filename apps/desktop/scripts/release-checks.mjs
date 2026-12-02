@@ -33,7 +33,7 @@ test("Mac config selects DMG and app; preview does not require an updater key", 
   assert.notEqual(run("config", "--version", "1.2.3", "--platform", "typo", "--out", out).status, 0);
 });
 
-test("Windows updates install silently into the current user profile", (t) => {
+test("Windows release bundles CoRuby progress artwork and updates silently in the current user profile", (t) => {
   const { dir, run } = fixture(t);
   const out = join(dir, "windows.json");
   const result = run("config", "--version", "1.2.3", "--platform", "windows-x86_64", "--out", out);
@@ -43,6 +43,25 @@ test("Windows updates install silently into the current user profile", (t) => {
   assert.equal(cfg.bundle.windows.nsis.installMode, "currentUser");
   assert.equal(cfg.plugins.updater.windows.installMode, "quiet");
   assert.equal(cfg.plugins.updater.requireSignedVersion, true);
+
+  const tauri = new URL("../src-tauri/", import.meta.url);
+  const base = JSON.parse(readFileSync(new URL("tauri.conf.json", tauri), "utf8"));
+  const windows = JSON.parse(readFileSync(new URL("tauri.windows.conf.json", tauri), "utf8"));
+  const nsis = { ...windows.bundle.windows.nsis, ...cfg.bundle.windows.nsis };
+  // Installed paths and the release manifest retain the original product identity.
+  assert.equal(base.productName, "Copilot Desktop");
+  assert.ok(base.bundle.icon.includes(nsis.installerIcon));
+  assert.equal(nsis.uninstallerIcon, nsis.installerIcon);
+  assert.equal(nsis.uninstallerHeaderImage, nsis.headerImage);
+  const header = readFileSync(new URL(nsis.headerImage, tauri));
+  assert.equal(header.toString("ascii", 0, 2), "BM");
+  assert.equal(header.readInt32LE(18), 150);
+  assert.equal(Math.abs(header.readInt32LE(22)), 57);
+  assert.equal(header.readUInt16LE(28), 24);
+  assert.ok(nsis.languages.includes("English"));
+  for (const asset of [nsis.installerIcon, nsis.installerHooks, nsis.customLanguageFiles.English]) {
+    assert.ok(readFileSync(new URL(asset, tauri)).length, asset);
+  }
 });
 
 test("packages both Mac architectures and Windows, merging all signed updater entries", (t) => {

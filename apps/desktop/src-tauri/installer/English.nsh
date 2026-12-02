@@ -1,0 +1,37 @@
+; Display names for NSIS's built-in pages and Tauri's maintenance dialogs.
+LangString ^Name ${LANG_ENGLISH} "CoRuby"
+LangString ^NameDA ${LANG_ENGLISH} "CoRuby"
+LangString coRubyCancel ${LANG_ENGLISH} "Cancel"
+LangString ^CancelBtn ${LANG_ENGLISH} "$CoRubyCancelCaption"
+
+LangString alreadyInstalled ${LANG_ENGLISH} "Manage CoRuby"
+LangString chooseMaintenanceOption ${LANG_ENGLISH} "Choose what to do with your installation."
+LangString alreadyInstalledLong ${LANG_ENGLISH} "CoRuby ${VERSION} is already installed for this Windows account."
+LangString addOrReinstall ${LANG_ENGLISH} "Reinstall CoRuby"
+LangString uninstallApp ${LANG_ENGLISH} "Remove CoRuby"
+LangString choowHowToInstall ${LANG_ENGLISH} "Choose how to install CoRuby ${VERSION}."
+LangString olderOrUnknownVersionInstalled ${LANG_ENGLISH} "CoRuby is already installed. Choose whether to remove the previous installation first."
+LangString newerVersionInstalled ${LANG_ENGLISH} "This account already has a newer version of CoRuby. Continuing will install the older version."
+LangString uninstallBeforeInstalling ${LANG_ENGLISH} "Remove the installed version first"
+LangString dontUninstall ${LANG_ENGLISH} "Install over the existing version"
+LangString dontUninstallDowngrade ${LANG_ENGLISH} "Installing over a newer version is disabled"
+LangString older ${LANG_ENGLISH} "older"
+LangString unknown ${LANG_ENGLISH} "unknown"
+LangString silentDowngrades ${LANG_ENGLISH} "Open CoRuby Setup to install an older version.$\r$\n"
+LangString unableToUninstall ${LANG_ENGLISH} "Setup could not remove the existing installation."
+
+LangString appRunning ${LANG_ENGLISH} "Close CoRuby, then try again."
+LangString appRunningOkKill ${LANG_ENGLISH} "CoRuby is open. Select OK to close it and continue."
+LangString failedToKillApp ${LANG_ENGLISH} "Setup could not close CoRuby. Close the app, then try again."
+LangString createDesktop ${LANG_ENGLISH} "Create a desktop shortcut"
+LangString deleteAppData ${LANG_ENGLISH} "Also delete local app data"
+
+LangString installingWebview2 ${LANG_ENGLISH} "Installing Microsoft Edge WebView2..."
+LangString webview2Downloading ${LANG_ENGLISH} "Downloading Microsoft Edge WebView2..."
+LangString webview2DownloadSuccess ${LANG_ENGLISH} "WebView2 download complete."
+LangString webview2DownloadError ${LANG_ENGLISH} "WebView2 download failed ($0)."
+LangString webview2InstallSuccess ${LANG_ENGLISH} "WebView2 installation complete."
+LangString webview2InstallError ${LANG_ENGLISH} "WebView2 installation failed (exit code $1)."
+LangString webview2AbortError ${LANG_ENGLISH} "CoRuby requires Microsoft Edge WebView2. Run setup again to retry."
+
+!insertmacro CoRubyInstallerCallbacks
