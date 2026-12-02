@@ -465,6 +465,54 @@ async def test_event_details_preserve_original_links_behind_invitation_labels(pr
     assert details["location_runs"] == [{"text": safe[:500], "href": safe}]
 
 
+@pytest.mark.parametrize("provider", ["google", "outlook"])
+async def test_invitation_details_retain_lines_paragraphs_and_link_order(provider: Provider):
+    brief = "https://docs.example.test/brief"
+    room = "https://rooms.example.test/join"
+    row = (
+        {
+            "description": (
+                f'<p>Prepare<br/><a href="{brief}">Brief</a></p>'
+                f'<p>Then join<br/><a href="{room}">Room</a></p>'
+            )
+        }
+        if provider == "google"
+        else {
+            "body": {
+                "contentType": "text",
+                "content": f"Prepare\r\n{brief}\r\n\r\n\r\nThen join\r\n{room}",
+            }
+        }
+    )
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json={"id": "item", **row}))
+    ) as http:
+        detail = await CalendarClient(config(provider), http).event_details(
+            "grant", "calendar", "item"
+        )
+    first, second = ("Brief", "Room") if provider == "google" else (brief, room)
+    assert detail["description"] == f"Prepare\n{first}\n\nThen join\n{second}"
+    runs = cast(list[InvitationRun], detail["description_runs"])
+    assert "".join(run["text"] for run in runs) == detail["description"]
+    assert [(run["text"], run["href"]) for run in runs if "href" in run] == [
+        (first, brief),
+        (second, room),
+    ]
+
+
+async def test_invitation_paragraph_truncation_keeps_exact_links_and_output_limit():
+    target = "https://docs.example.test/plan"
+    row = {"id": "item", "description": "a" * 7995 + f'<br><br><a href="{target}">Planning</a>'}
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=row))
+    ) as http:
+        detail = await CalendarClient(config(), http).event_details("grant", "calendar", "item")
+    assert detail["description"] == "a" * 7995 + "\n\nPla"
+    runs = cast(list[InvitationRun], detail["description_runs"])
+    assert "".join(run["text"] for run in runs) == detail["description"]
+    assert runs[-1] == {"text": "Pla", "href": target}
+
+
 @pytest.mark.parametrize(
     "value",
     ["https://links.example.test/" + "a" * 66000, "https://links.example.test/" + "é" * 33000],

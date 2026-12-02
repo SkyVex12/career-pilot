@@ -117,6 +117,33 @@ function plainInvitationRuns(text: string): InvitationRun[] {
 
 type OpenLink = (event: MouseEvent<HTMLAnchorElement>, href: string) => void;
 
+function meetingService(url: URL): string | undefined {
+  if (url.port) return;
+  const host = url.hostname;
+  if (host === "zoom.us" || host.endsWith(".zoom.us") || host === "zoomgov.com" || host.endsWith(".zoomgov.com")) return "Zoom meeting";
+  if (["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"].includes(host)) return "Teams meeting";
+  if (host === "meet.google.com") return "Google Meet";
+}
+
+function shortLinkLabel(href: string, join = false): string {
+  const url = new URL(href);
+  let service = meetingService(url);
+  const host = url.hostname;
+  const protectedLink = !url.port && (host === "safelinks.protection.outlook.com" || host.endsWith(".safelinks.protection.outlook.com"));
+  if (protectedLink) {
+    // Use the embedded destination only for the label. Always open and copy the original URL.
+    const destinations = url.searchParams.getAll("url");
+    if (destinations.length === 1 && invitationUrl(destinations[0])) service = meetingService(new URL(destinations[0]));
+  }
+  if (join) return service ? "Join " + service : "Join meeting";
+  if (service) return service;
+  if (protectedLink) return "Protected link";
+  if (!url.port && (["maps.google.com", "maps.app.goo.gl"].includes(host)
+    || (["google.com", "www.google.com", "goo.gl"].includes(host) && /^\/maps(?:\/|$)/.test(url.pathname)))) return "Google Maps";
+  if (!url.port && host === "maps.apple.com") return "Apple Maps";
+  return url.host.replace(/^www\./, "");
+}
+
 function openCalendarLink(event: MouseEvent<HTMLAnchorElement>, url: string, meeting = false) {
   if (!inTauri) return;
   event.preventDefault();
@@ -125,9 +152,10 @@ function openCalendarLink(event: MouseEvent<HTMLAnchorElement>, url: string, mee
 }
 
 function InvitationLink({ href, text, onOpen }: { href: string; text: string; onOpen: OpenLink }) {
-  return <a className="event-detail-url" data-address={/^(?:https?:\/\/|www\.)/i.test(text) || undefined} href={href} title={href} target="_blank" rel="noopener noreferrer"
+  const address = /^(?:https?:\/\/|www\.)\S+$/i.test(text.trim());
+  return <a className="event-detail-url" data-address={address || undefined} href={href} title={href} target="_blank" rel="noopener noreferrer"
     onClick={event => onOpen(event, href)} onAuxClick={event => { if (event.button === 1) onOpen(event, href); }}>
-    {text}
+    {address ? shortLinkLabel(href) : text}
   </a>;
 }
 
@@ -196,24 +224,25 @@ function Invitation({ original, hasSource }: { original: OriginalEvent; hasSourc
   };
   const hasFields = original.location || original.organizer || original.attendees?.length || join;
   return <>
-    {original.description && <p className="event-detail-description event-detail-prose">
-      <InvitationText text={original.description} runs={original.description_runs} onOpen={openLink} />
-    </p>}
+    {original.description && <div className="event-detail-description">
+      <h4>Details</h4>
+      <p className="event-detail-prose"><InvitationText text={original.description} runs={original.description_runs} onOpen={openLink} /></p>
+    </div>}
     {hasFields ? <dl className="event-detail-fields">
       {original.location && <DetailField label="Location"><span className="event-detail-location" title={original.location}>
         <InvitationText text={original.location} runs={original.location_runs} onOpen={openLink} singleLine />
       </span></DetailField>}
       {original.organizer && <DetailField label="Organizer"><InvitationText text={original.organizer} onOpen={openLink} /></DetailField>}
       {Boolean(original.attendees?.length) && <DetailField label="Attendees">
-        <ul>{original.attendees.map((name, index) => <li key={index}><InvitationText text={name} onOpen={openLink} /></li>)}</ul></DetailField>}
+        <ul className="event-detail-attendees">{original.attendees.map((name, index) => <li key={index}><InvitationText text={name} onOpen={openLink} /></li>)}</ul></DetailField>}
       {join && <DetailField label="Meeting link"><div className="event-detail-join">
-        <InvitationLink href={join} text={join} onOpen={(event, url) => openLink(event, url, true)} />
+        <InvitationLink href={join} text={shortLinkLabel(join, true)} onOpen={(event, url) => openLink(event, url, true)} />
         <IconButton label="Copy meeting link" size="sm" className={feedback === "copied" ? "event-detail-copied" : undefined}
           icon={<Icon name={feedback === "copied" ? "check" : "copy"} size={16} />}
           onClick={async () => setFeedback(await copyText(join) ? "copied" : "copy-error")} />
         <span role="status" className={feedback === "idle" || feedback === "copied" || feedback === "link-error" ? "ui-visually-hidden" : "event-detail-link-notice"}>
           {feedback === "copied" && "Meeting link copied."}
-          {feedback === "copy-error" && "Select the meeting link and copy it manually."}
+          {feedback === "copy-error" && "Try copying the meeting link again."}
           {feedback === "open-error" && "Couldn’t open the meeting. Copy the link and open it in your browser."}
         </span>
       </div></DetailField>}
@@ -258,11 +287,11 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
       </section>
       <section className="event-detail-original" aria-label="Calendar invitation">
         <header className="event-detail-heading">
-          <CalendarProviderIcon provider={event.provider} /><h3>{provider}</h3>
+          <CalendarProviderIcon provider={event.provider} />
+          <div><h3>{provider}</h3>{source && <p className="event-detail-source">{source}</p>}</div>
           {sourceUrl && <a className="ui-icon-btn ui-icon-btn-sm ui-icon-btn-ghost event-detail-source-link" href={sourceUrl.href}
             aria-label={sourceLabel} title={sourceLabel} target="_blank" rel="noopener noreferrer"><Icon name="externalLink" size={16} /></a>}
         </header>
-        {source && <p className="event-detail-source">{source}</p>}
         {original.state.status === "loading" && <p role="status" className="event-detail-muted">Loading invitation…</p>}
         {original.state.status === "error" && <div className="event-detail-retry">
           <span>Couldn’t load the original invitation.</span>

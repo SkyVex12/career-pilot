@@ -431,7 +431,7 @@ class InvitationRun(TypedDict):
 
 _MAX_INVITATION_INPUT = 65536
 _WEB_LINK = re.compile(r"""(?<![\w@./:+%?#=&-])(?:https?://|www\.)[^\s<>"'`]+""", re.I)
-_LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+_LINE_BREAK = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
 def _invitation_web_url(raw: object) -> str | None:
@@ -453,7 +453,7 @@ class _DescriptionText(HTMLParser):
     """Keep visible text and its source anchor together, including inline formatting."""
 
     _hidden = frozenset({"head", "script", "style", "template"})
-    _blocks = frozenset({"br", "div", "li", "p", "tr", "h1", "h2", "h3", "h4", "blockquote"})
+    _blocks = frozenset({"div", "li", "p", "tr", "h1", "h2", "h3", "h4", "blockquote"})
 
     def __init__(self) -> None:
         super().__init__()
@@ -471,12 +471,22 @@ class _DescriptionText(HTMLParser):
         self.anchor_label = ""
         self.anchor_has_text = False
 
+    def _block_break(self, count: int = 1) -> None:
+        # Adjacent closing/opening tags describe one layout boundary. A new paragraph
+        # adds a blank line, while consecutive explicit <br> tags count individually.
+        previous = self.parts[-1][0] if self.parts else ""
+        existing = len(previous) - len(previous.rstrip("\n"))
+        if existing < count:
+            self.parts.append(("\n" * (count - existing), self.href))
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in self._hidden:
             self.hidden_depth += 1
         elif not self.hidden_depth:
-            if tag in self._blocks:
+            if tag == "br":
                 self.parts.append(("\n", self.href))
+            elif tag in self._blocks:
+                self._block_break(2 if tag == "p" else 1)
             elif tag == "a":
                 self._finish_anchor()
                 attributes = dict(attrs)
@@ -495,7 +505,7 @@ class _DescriptionText(HTMLParser):
             self.hidden_depth = max(0, self.hidden_depth - 1)
         elif not self.hidden_depth:
             if tag in self._blocks:
-                self.parts.append(("\n", self.href))
+                self._block_break()
             elif tag == "a":
                 self._finish_anchor()
 
@@ -544,17 +554,20 @@ def _normalized_runs(fragments: list[tuple[str, str | None]], limit: int) -> lis
     for fragment, href in fragments:
         for word in re.findall(r"\S+|\s+", fragment):
             if word.isspace():
-                if _LINE_BREAK.search(word):
-                    separator = "\n"
+                breaks = len(_LINE_BREAK.findall(word))
+                if breaks:
+                    separator = "\n" * min(2, separator.count("\n") + breaks)
                 elif not separator:
                     separator = " "
                 continue
             if runs and separator:
+                if len(separator) >= limit:
+                    return runs
                 if runs[-1].get("href") == (href or None):
                     runs[-1]["text"] += separator
                 else:
                     runs.append({"text": separator})
-                limit -= 1
+                limit -= len(separator)
             separator = ""
             if not limit:
                 break
