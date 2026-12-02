@@ -20,7 +20,7 @@ export function validCatalog(value: unknown): value is Catalog {
 }
 
 /** Mounted under the account/profile boundary; a draft never crosses profiles. */
-export function CallLanguage({ value, onChange, disabled = false, onReady, answerFormat, children }: { value: string; onChange: (value: string) => void; disabled?: boolean; onReady?: (ready: boolean) => void; answerFormat?: ReactNode; children?: ReactNode }) {
+export function CallLanguage({ value, onChange, disabled = false, onReady, onSettled, requestKey, answerFormat, children }: { value: string; onChange: (value: string) => void; disabled?: boolean; onReady?: (ready: boolean) => void; onSettled?: () => void; requestKey?: number; answerFormat?: ReactNode; children?: ReactNode }) {
   const active = useDataActivity();
   const initialized = useRef(false);
   const [items, setItems] = useState<Catalog["items"]>([{ id: "en", name: "English" }]);
@@ -41,9 +41,9 @@ export function CallLanguage({ value, onChange, disabled = false, onReady, answe
       if (!initialized.current) onChange(selection);
       initialized.current = true;
       setItems(catalog.items); setError(null); onReady?.(catalog.items.some(item => item.id === selection));
-    }).catch(e => { if (alive) { if (String(e).includes("HTTP 404")) { setLegacyEnglish(true); setItems([{ id: "en", name: "English" }]); setError(null); onChange("en"); onReady?.(true); } else setError(String(e)); } }).finally(() => { if (alive) setLoading(false); });
+    }).catch(e => { if (alive) { if (String(e).includes("HTTP 404")) { setLegacyEnglish(true); setItems([{ id: "en", name: "English" }]); setError(null); onChange("en"); onReady?.(true); } else setError(String(e)); } }).finally(() => { if (alive) { setLoading(false); onSettled?.(); } });
     return () => { alive = false; };
-  }, [revision, active]); // Profile switches remount this component.
+  }, [revision, active, requestKey]); // Profile switches remount this component.
   const change = (language: string) => {
     onChange(language); onReady?.(items.some(item => item.id === language)); setError(null);
   };

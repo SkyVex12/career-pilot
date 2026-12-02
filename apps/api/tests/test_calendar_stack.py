@@ -452,6 +452,97 @@ async def test_calendar_consent_cache_rls_and_disconnect(api: Api, monkeypatch) 
     assert not api.take("session.create")
 
 
+async def test_selection_keeps_only_the_overlapping_cached_calendars_during_cooldown(
+    api: Api, monkeypatch
+) -> None:
+    import json
+
+    from copilot_core.auth import Principal
+
+    owner, headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    row_id = uuid4()
+    before = datetime.now(UTC)
+    calendar_ids = ["keep", "remove", "add"]
+    cache = {
+        "calendars": [{"id": value, "name": value} for value in calendar_ids],
+        # An older cached entry from a currently unselected calendar must not reappear.
+        "events": [
+            {
+                "calendar_id": value,
+                "instance_id": "same",
+                "title": value,
+                "start": before.isoformat(),
+                "end": (before + timedelta(hours=1)).isoformat(),
+                "all_day": False,
+                "series_id": None,
+            }
+            for value in calendar_ids
+        ],
+    }
+    async with api.svc.tx(Principal(owner, "Owner", None)) as conn:
+        encrypted, version = await api.svc.crypto.encrypt(
+            conn, owner, "calendar_connections:cache", str(row_id), json.dumps(cache)
+        )
+        await conn.execute(
+            "insert into app.calendar_connections(id,user_id,profile_id,provider,status,"
+            "selected_calendars,cache_enc,cache_key_version,last_sync_at)"
+            " values($1,$2,$2,'google','active',array['keep','remove'],$3,$4,$5)",
+            row_id,
+            owner,
+            encrypted,
+            version,
+            before,
+        )
+    monkeypatch.setattr(
+        calendar,
+        "config_of",
+        lambda provider: ProviderConfig(
+            provider,
+            "test-client",
+            "test-secret",
+            "https://example.test/v1/calendars/google/callback",
+        ),
+    )
+    cooldown = f"calendar:sync:{row_id}"
+    await api.svc.valkey.set(cooldown, "1", ex=210)
+    params = {"connection_id": str(row_id)}
+
+    async def events():
+        response = await api.client.get("/v1/calendars/events", headers=headers)
+        assert response.status_code == 200, response.text
+        return [item["calendar_id"] for item in response.json()["items"]]
+
+    assert set(await events()) == {"keep", "remove"}
+    selection = await api.client.patch(
+        "/v1/calendars/google/selection",
+        headers=headers,
+        params=params,
+        json={"calendar_ids": ["keep", "add"]},
+    )
+    assert selection.status_code == 200, selection.text
+    assert await events() == ["keep"]
+    assert (
+        await api.admin.fetchval(
+            "select last_sync_at from app.calendar_connections where id=$1", row_id
+        )
+        == before
+    )
+    sync = await api.client.post("/v1/calendars/google/sync", headers=headers, params=params)
+    assert sync.status_code == 429
+    assert 0 < int(sync.headers["Retry-After"]) <= 210
+
+    # Selecting a previously removed calendar again cannot restore its discarded events.
+    selection = await api.client.patch(
+        "/v1/calendars/google/selection",
+        headers=headers,
+        params=params,
+        json={"calendar_ids": ["remove"]},
+    )
+    assert selection.status_code == 200, selection.text
+    assert await events() == []
+
+
 async def test_stale_calendar_failure_cannot_poison_new_authorization(api: Api):
     from copilot_core.auth import Principal
     from copilot_core.calendars import CalendarError
@@ -466,7 +557,8 @@ async def test_stale_calendar_failure_cannot_poison_new_authorization(api: Api):
         owner,
     )
     await api.admin.execute(
-        "update app.calendar_connections set updated_at=updated_at+interval '1 second' where id=$1",
+        "update app.calendar_connections set oauth_nonce='new-consent',"
+        " updated_at=updated_at+interval '1 second' where id=$1",
         cid,
     )
     await calendar.mark_failed(
@@ -476,10 +568,29 @@ async def test_stale_calendar_failure_cannot_poison_new_authorization(api: Api):
         CalendarError("Expired old consent", reauthorize=True),
         expected_updated_at=old,
     )
-    assert (
-        await api.admin.fetchval("select status from app.calendar_connections where id=$1", cid)
-        == "active"
+    account = Principal(owner, "Owner", None)
+    await calendar.mark_failed(
+        api.svc,
+        account,
+        cid,
+        CalendarError("Replaced consent", reauthorize=True),
+        nonce="old-consent",
     )
+    row = await api.admin.fetchrow(
+        "select status,oauth_nonce,updated_at from app.calendar_connections where id=$1", cid
+    )
+    assert row is not None
+    assert row["status"] == "active"
+    assert row["oauth_nonce"] == "new-consent"
+    await calendar.mark_failed(
+        api.svc, account, cid, CalendarError("Failed sync"), expected_updated_at=row["updated_at"]
+    )
+    row = await api.admin.fetchrow(
+        "select status,oauth_nonce from app.calendar_connections where id=$1", cid
+    )
+    assert row is not None
+    assert row["status"] == "error"
+    assert row["oauth_nonce"] == "new-consent"
 
 
 async def test_preparation_correction_saved_notes_and_completed_recurring_actions(api: Api):
@@ -564,6 +675,14 @@ async def test_preparation_correction_saved_notes_and_completed_recurring_action
     }
     saved = await api.client.put(path, headers=headers, json=original)
     assert saved.status_code == 200, saved.text
+    event_params = {
+        "connection_id": str(connection_id),
+        "calendar_id": "primary",
+        "instance_id": "first",
+    }
+    exact = await api.client.get(path, headers=headers, params=event_params)
+    assert exact.status_code == 200
+    assert exact.json()["session_id"] == str(sid)
     detail = (await api.client.get("/v1/meeting-preparation", headers=headers)).json()
     assert [item["application_id"] for item in detail["applications"]] == [app_id]
     assert [item["id"] for item in detail["saved_sessions"]] == [str(sid)]
@@ -577,6 +696,19 @@ async def test_preparation_correction_saved_notes_and_completed_recurring_action
     assert (await api.client.put(path, headers=headers, json=completed)).status_code == 200
     separate = {**completed, "instance_id": "other", "unfinished_actions": ["Separate action"]}
     assert (await api.client.put(path, headers=headers, json=separate)).status_code == 200
+    # Choosing a launch target on an older occurrence does not reopen completed series actions.
+    launch = {"mode": "interview", "application_id": app_id}
+    for occurrence in ("first", "third"):
+        response = await api.client.put(
+            path,
+            headers=headers,
+            json={
+                "calendar_id": "primary",
+                "instance_id": occurrence,
+                "call_context": launch,
+            },
+        )
+        assert response.status_code == 200, response.text
     detail = (await api.client.get("/v1/meeting-preparation", headers=headers)).json()
     third = next(item for item in detail["items"] if item["meeting"]["instance_id"] == "third")
     assert third["unfinished_actions"] == []
@@ -592,12 +724,176 @@ async def test_preparation_correction_saved_notes_and_completed_recurring_action
     assert (await api.client.delete(f"/v1/sessions/{sid}", headers=headers)).status_code == 204
     detail = (await api.client.get("/v1/meeting-preparation", headers=headers)).json()
     assert detail["saved_sessions"] == []
+    exact = await api.client.get(path, headers=headers, params=event_params)
+    assert exact.json()["session_id"] is None
     assert all(item["linked_session_id"] is None for item in detail["items"])
     assert all(not prior["notes"] for item in detail["items"] for prior in item["previous"])
     assert not api.take("session.create")
 
 
+async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api: Api) -> None:
+    import json
+
+    from copilot_core.auth import Principal
+
+    owner, headers = api.user()
+    other, other_headers = api.user()
+    for h in (headers, other_headers):
+        await api.client.get("/v1/me", headers=h)
+    app_id, employer, foreign_employer = uuid4(), uuid4(), uuid4()
+    await api.admin.execute(
+        "insert into app.applications(id,user_id,company,role,jd_text)"
+        " values($1,$2,'Interview company','Role','JD')",
+        app_id,
+        owner,
+    )
+    for company, account in ((employer, owner), (foreign_employer, other)):
+        await api.admin.execute(
+            "insert into app.employers(id,user_id,name) values($1,$2,'Work company')",
+            company,
+            account,
+        )
+    connections = [uuid4(), uuid4()]
+    start = datetime.now(UTC) + timedelta(days=6)
+    cache = {
+        "calendars": [{"id": "team", "name": "Team"}],
+        "events": [
+            {
+                "calendar_id": "team",
+                "instance_id": occurrence,
+                "title": "Interview company review",
+                "start": start.isoformat(),
+                "end": (start + timedelta(days=1)).isoformat(),
+                "all_day": all_day,
+                "series_id": "same-series",
+            }
+            for occurrence, all_day in (("future", False), ("all-day", True))
+        ],
+    }
+    async with api.svc.tx(Principal(owner, "Owner", None)) as conn:
+        for index, row_id in enumerate(connections, 1):
+            sealed, version = await api.svc.crypto.encrypt(
+                conn, owner, "calendar_connections:cache", str(row_id), json.dumps(cache)
+            )
+            await conn.execute(
+                "insert into app.calendar_connections(id,user_id,profile_id,provider,status,"
+                "account_number,selected_calendars,cache_enc,cache_key_version)"
+                " values($1,$2,$2,'google','active',$3,array['team'],$4,$5)",
+                row_id,
+                owner,
+                index,
+                sealed,
+                version,
+            )
+    path = "/v1/calendars/google/context"
+    event = {"calendar_id": "team", "instance_id": "future"}
+    params = {"connection_id": str(connections[0])}
+    combined = {**event, **params}
+
+    async def agenda() -> dict[tuple[str, str], dict]:
+        result = await api.client.get("/v1/calendars/events", headers=headers)
+        assert result.status_code == 200, result.text
+        return {(row["connection_id"], row["instance_id"]): row for row in result.json()["items"]}
+
+    async def detail() -> dict:
+        result = await api.client.get(path, headers=headers, params=combined)
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    async def save(data: dict):
+        return await api.client.put(path, headers=headers, params=params, json={**event, **data})
+
+    assert not (await api.client.get("/v1/meeting-preparation", headers=headers)).json()["items"]
+    assert all(row["call_context"] is None for row in (await agenda()).values())
+    assert (await detail()) == {
+        **event,
+        "application_id": None,
+        "session_id": None,
+        "unfinished_actions": [],
+        "call_context": None,
+    }
+    assert not await api.admin.fetchval(
+        "select count(*) from app.calendar_meeting_context where user_id=$1", owner
+    )
+    assert (await api.client.get(path, headers=other_headers, params=combined)).status_code == 404
+    assert (
+        await api.client.get(path, headers=headers, params={**combined, "calendar_id": "hidden"})
+    ).status_code == 404
+    assert (
+        await api.client.get(path.replace("google", "outlook"), headers=headers, params=combined)
+    ).status_code == 404
+    assert not api.take("session.create")
+
+    # A legacy confirmed application is actionable, but title matches and other accounts are not.
+    assert (
+        await save({"application_id": str(app_id), "unfinished_actions": ["Bring notes"]})
+    ).status_code == 200
+    interview = {"mode": "interview", "application_id": str(app_id)}
+    assert (await detail())["call_context"] == interview
+    items = await agenda()
+    assert items[(str(connections[0]), "future")]["call_context"] == interview
+    assert items[(str(connections[0]), "all-day")]["call_context"] is None
+    assert items[(str(connections[1]), "future")]["call_context"] is None
+    assert (
+        await save({"call_context": {"mode": "meeting", "employer_id": str(foreign_employer)}})
+    ).status_code == 404
+    assert (await save({"call_context": {"mode": "meeting"}})).status_code == 422
+    assert (await detail())["call_context"] == interview
+
+    for mode in ("meeting", "standup"):
+        target = {"mode": mode, "employer_id": str(employer)}
+        assert (await save({"call_context": target})).status_code == 200
+        assert (await detail()) == {
+            **event,
+            "application_id": str(app_id),
+            "session_id": None,
+            "unfinished_actions": ["Bring notes"],
+            "call_context": target,
+        }
+        assert (await agenda())[(str(connections[0]), "future")]["call_context"] == target
+    # An old preparation form can edit the note without discarding a newer work-call choice.
+    assert (
+        await save({"application_id": str(app_id), "unfinished_actions": ["Revised"]})
+    ).status_code == 200
+    assert (await detail())["call_context"]["mode"] == "standup"
+    assert (
+        await api.client.put(
+            path,
+            headers=headers,
+            params=params,
+            json={"calendar_id": "team", "instance_id": "all-day", "call_context": interview},
+        )
+    ).status_code == 200
+    assert (await agenda())[(str(connections[0]), "all-day")]["call_context"] == interview
+    assert (await save({"call_context": None})).status_code == 200
+    assert (await detail())["call_context"] is None
+    assert (await detail())["unfinished_actions"] == ["Revised"]
+    assert (
+        await save({"call_context": {"mode": "meeting", "employer_id": str(employer)}})
+    ).status_code == 200
+    await api.admin.execute("update app.employers set status='archived' where id=$1", employer)
+    assert (await detail())["call_context"] is None
+    archived = await agenda()
+    assert archived[(str(connections[0]), "future")]["call_context"] is None
+    assert archived[(str(connections[0]), "all-day")]["call_context"] == interview
+    await api.admin.execute("delete from app.employers where id=$1", employer)
+    await api.admin.execute("delete from app.applications where id=$1", app_id)
+    assert (await detail())["application_id"] is None
+    assert (await detail())["call_context"] is None
+    assert all(row["call_context"] is None for row in (await agenda()).values())
+
+    await api.admin.execute(
+        "update app.calendar_connections set status='reauth_required' where id=$1", connections[0]
+    )
+    assert (await api.client.get(path, headers=headers, params=combined)).status_code == 404
+    assert (await save({"call_context": None})).status_code == 404
+    assert all(connection == str(connections[1]) for connection, _ in await agenda())
+    assert not api.take("session.create")
+
+
 async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, monkeypatch) -> None:
+    import asyncio
+
     monkeypatch.setattr(
         calendar,
         "config_of",
@@ -609,7 +905,9 @@ async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, m
     read = "https://graph.microsoft.com/Calendars.Read offline_access"
     exchanges = []
 
-    def graph(request):
+    exchanging, finish_exchange = asyncio.Event(), asyncio.Event()
+
+    async def graph(request):
         if request.url.path.endswith("/token"):
             fields = parse_qs(request.content.decode())
             code = fields["code"][0]
@@ -619,6 +917,8 @@ async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, m
         assert "Prefer" not in request.headers
         assert request.url.params["$select"] == "id,name,isDefaultCalendar,owner"
         if request.headers["Authorization"] == "Bearer basic-denial":
+            exchanging.set()
+            await finish_exchange.wait()
             return httpx2.Response(401)
         if request.headers["Authorization"] == "Bearer read-denial":
             return httpx2.Response(403, json={"error": {"code": "ErrorAccessDenied"}})
@@ -634,6 +934,7 @@ async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, m
         response = await api.client.post(path + "/connect", headers=headers, params=params)
         assert response.status_code == 200, response.text
         body = response.json()
+        assert (await connection_rows())[body["connection_id"]]["authorization_pending"]
         return body["connection_id"], parse_qs(urlsplit(body["authorization_url"]).query)
 
     async def callback(auth, code, accept):
@@ -647,15 +948,25 @@ async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, m
         response = await api.client.get("/v1/calendars?all_accounts=true", headers=headers)
         return {item["connection_id"]: item for item in response.json()["items"]}
 
+    assert not (await connection_rows())[None]["authorization_pending"]
     affected, auth = await connect({})
     assert auth["scope"] == [basic]
-    response = await callback(auth, "basic-denial", "text/html")
+    completion = asyncio.create_task(callback(auth, "basic-denial", "text/html"))
+    try:
+        await asyncio.wait_for(exchanging.wait(), timeout=10)
+        # The callback consumed the one-use state, but the provider has yet to finish.
+        assert (await connection_rows())[affected]["authorization_pending"]
+    finally:
+        finish_exchange.set()
+    response = await completion
     assert response.status_code == 409
     assert response.headers["content-type"].startswith("text/html")
     assert "CoRuby" in response.text
     assert "basic-denial" not in response.text
     assert auth["state"][0] not in response.text
-    assert (await connection_rows())[affected]["outlook_read_consent_required"]
+    failed_row = (await connection_rows())[affected]
+    assert not failed_row["authorization_pending"]
+    assert failed_row["outlook_read_consent_required"]
     other, other_auth = await connect({"add_account": "true"})
     assert other_auth["scope"] == [basic]
     assert not (await connection_rows())[other]["outlook_read_consent_required"]
@@ -669,17 +980,32 @@ async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, m
         path + "/callback", params={"state": auth["state"][0], "error": "access_denied"}
     )
     assert declined.status_code == 400
+    declined_row = (await connection_rows())[affected]
+    assert not declined_row["authorization_pending"]
+    assert declined_row["outlook_read_consent_required"]
     _, auth = await connect(retry)
     assert auth["scope"] == [read]
     response = await callback(auth, "read-denial", "application/json")
     assert response.status_code == 403
     assert "Open Outlook on the web" in response.json()["detail"]
-    assert not (await connection_rows())[affected]["outlook_read_consent_required"]
+    rows = await connection_rows()
+    assert not rows[affected]["authorization_pending"]
+    assert not rows[affected]["outlook_read_consent_required"]
+    assert rows[other]["authorization_pending"]
     target, auth = await connect(retry)
     assert auth["scope"] == [read]
     assert (await callback(auth, "working-read", "text/html")).status_code == 200
     assert exchanges == [("basic-denial", basic), ("read-denial", read), ("working-read", read)]
-    assert (await connection_rows())[affected]["connected"]
+    completed = (await connection_rows())[affected]
+    assert completed["connected"]
+    assert not completed["authorization_pending"]
+
+    # Closing an old consent window must eventually allow the account to sync again.
+    await api.admin.execute(
+        "update app.calendar_connections set updated_at=now()-interval '11 minutes' where id=$1",
+        other,
+    )
+    assert not (await connection_rows())[other]["authorization_pending"]
 
     # Unconnected failed sign-ins stored by older servers opt into the same recovery.
     await api.admin.execute(

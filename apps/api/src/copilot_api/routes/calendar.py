@@ -5,7 +5,7 @@ import json
 import secrets
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import httpx2
@@ -30,6 +30,7 @@ from copilot_core.valkey_client import text
 
 router = APIRouter()
 TABLE = "calendar_connections"
+CONSENT_LIFETIME = timedelta(minutes=10)
 
 
 def provider_http() -> httpx2.AsyncClient:
@@ -145,6 +146,7 @@ async def mark_failed(
         await conn.execute(
             "update app.calendar_connections set status=case when $6::boolean and status='active'"
             " and token_enc is not null and last_sync_at is not null then status else $2 end,"
+            " oauth_nonce=case when $4::text is null then oauth_nonce else null end,"
             " last_error=$3,updated_at=now()"
             " where id=$1 and ($4::text is null or oauth_nonce=$4)"
             " and ($5::timestamptz is null or updated_at=$5)",
@@ -200,6 +202,7 @@ async def list_connections(
                         "connected": False,
                         "status": "disconnected",
                         "connection_id": None,
+                        "authorization_pending": False,
                         "outlook_read_consent_required": False,
                         "account_label": None,
                         "next_sync_at": None,
@@ -215,6 +218,8 @@ async def list_connections(
                         "connection_id": str(row["id"]),
                         "account_label": account_label(row, cache),
                         "connected": row["token_enc"] is not None,
+                        "authorization_pending": row["oauth_nonce"] is not None
+                        and row["updated_at"] + CONSENT_LIFETIME > datetime.now(UTC),
                         "outlook_read_consent_required": outlook_read_retry(row)
                         and row["last_error"] != calendars.OUTLOOK_READ_DENIED,
                         "next_sync_at": await next_sync(svc, row["id"]),
@@ -228,6 +233,49 @@ async def list_connections(
     return {"items": items}
 
 
+async def decrypted_context(
+    svc: Services, conn: Conn, account_id: UUID, record: Any
+) -> dict[str, Any]:
+    return json.loads(
+        await svc.crypto.decrypt(
+            conn,
+            account_id,
+            "calendar_meeting_context",
+            str(record["id"]),
+            bytes(record["context_enc"]),
+            int(record["key_version"]),
+        )
+    )
+
+
+def call_context(saved: dict[str, Any]) -> dict[str, str] | None:
+    if "call_context" in saved:
+        return saved["call_context"]
+    # Earlier clients explicitly saved an interview application in this field.
+    if saved.get("application_id"):
+        return {"mode": "interview", "application_id": saved["application_id"]}
+    return None
+
+
+def target_key(target: dict[str, str]) -> tuple[str, str]:
+    if target["mode"] == "interview":
+        return "application_id", target["application_id"]
+    return "employer_id", target["employer_id"]
+
+
+async def accessible_targets(conn: Conn, keys: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    if not keys:
+        return set()
+    rows = await conn.fetch(
+        "select 'application_id' as kind, id from app.applications where id=any($1::uuid[])"
+        " union all select 'employer_id', id from app.employers"
+        " where status='active' and id=any($2::uuid[])",
+        [UUID(value) for kind, value in keys if kind == "application_id"],
+        [UUID(value) for kind, value in keys if kind == "employer_id"],
+    )
+    return {(row["kind"], str(row["id"])) for row in rows}
+
+
 @router.get("/calendars/events")
 async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
@@ -238,10 +286,26 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
             cache = await cache_of(svc, conn, account.user_id, row)
             names = {item["id"]: item["name"] for item in cache["calendars"]}
             label = account_label(row, cache)
-            for event in cache["events"]:
+            events = [e for e in cache["events"] if e["calendar_id"] in row["selected_calendars"]]
+            if not events:
+                continue
+            # Fetch only contexts belonging to the exact instances in this snapshot.
+            records = await conn.fetch(
+                "select id,calendar_id,instance_id,context_enc,key_version"
+                " from app.calendar_meeting_context where connection_id=$1"
+                " and (calendar_id,instance_id) in (select * from unnest($2::text[],$3::text[]))",
+                row["id"],
+                [e["calendar_id"] for e in events],
+                [e["instance_id"] for e in events],
+            )
+            targets = {
+                (record["calendar_id"], record["instance_id"]): call_context(
+                    await decrypted_context(svc, conn, account.user_id, record)
+                )
+                for record in records
+            }
+            for event in events:
                 calendar_id = event["calendar_id"]
-                if calendar_id not in row["selected_calendars"]:
-                    continue
                 start, end = event["start"], event["end"]
                 if event["all_day"]:
                     start = (
@@ -255,6 +319,7 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                         "account_label": label,
                         "calendar_id": calendar_id,
                         "calendar_name": names.get(calendar_id, calendar_id),
+                        "call_context": targets.get((calendar_id, event["instance_id"])),
                         "instance_id": event["instance_id"],
                         "title": event["title"],
                         "start": start,
@@ -262,6 +327,13 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                         "all_day": event["all_day"],
                     }
                 )
+    keys = {target_key(item["call_context"]) for item in items if item["call_context"]}
+    if keys:
+        async with svc.tx(user) as conn:
+            allowed = await accessible_targets(conn, keys)
+        for item in items:
+            if item["call_context"] and target_key(item["call_context"]) not in allowed:
+                item["call_context"] = None
     items.sort(
         key=lambda item: (
             item["start"],
@@ -338,7 +410,7 @@ async def connect(
                     "nonce": nonce,
                 }
             ),
-            ex=600,
+            ex=CONSENT_LIFETIME,
         )
     return {
         "authorization_url": calendars.authorization_url(
@@ -501,17 +573,21 @@ async def select_calendars(
             raise HTTPException(422, "Choose calendars from this connection")
         if set(selected) == set(row["selected_calendars"]):
             return {"selected_calendars": list(row["selected_calendars"])}
-        cache["events"] = []
+        retained = set(row["selected_calendars"]).intersection(selected)
+        cache["events"] = [
+            event for event in cache.get("events", []) if event.get("calendar_id") in retained
+        ]
         sealed, version = await svc.crypto.encrypt(
             conn, account.user_id, TABLE + ":cache", str(row["id"]), json.dumps(cache)
         )
         await conn.execute(
             "update app.calendar_connections set selected_calendars=$2,cache_enc=$3,"
-            "cache_key_version=$4,last_sync_at=null,updated_at=now() where id=$1",
+            "cache_key_version=$4,last_sync_at=$5,updated_at=now() where id=$1",
             row["id"],
             selected,
             sealed,
             version,
+            row["last_sync_at"] if cache["events"] else None,
         )
     return {"selected_calendars": selected}
 
@@ -615,15 +691,99 @@ async def disconnect(
     }
 
 
+class InterviewCallContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["interview"]
+    application_id: UUID
+
+
+class WorkCallContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["meeting", "standup"]
+    employer_id: UUID
+
+
 class MeetingContext(BaseModel):
     model_config = ConfigDict(extra="forbid")
     calendar_id: str = Field(min_length=1, max_length=2000)
     instance_id: str = Field(min_length=1, max_length=2000)
+    call_context: (
+        Annotated[InterviewCallContext | WorkCallContext, Field(discriminator="mode")] | None
+    ) = None
     application_id: UUID | None = None
     session_id: UUID | None = None
     unfinished_actions: list[Annotated[str, Field(min_length=1, max_length=2000)]] = Field(
         default_factory=list, max_length=50
     )
+
+
+async def selected_event(
+    svc: Services, conn: Conn, account_id: UUID, row: Any, calendar_id: str, instance_id: str
+) -> dict[str, Any]:
+    if row["status"] == "active" and calendar_id in row["selected_calendars"]:
+        cache = await cache_of(svc, conn, account_id, row)
+        for event in cache.get("events", []):
+            if event["calendar_id"] == calendar_id and event["instance_id"] == instance_id:
+                return event
+    raise HTTPException(404, "Meeting is not in the selected calendar cache")
+
+
+async def saved_event_context(
+    svc: Services, conn: Conn, account_id: UUID, row_id: UUID, calendar_id: str, instance_id: str
+) -> tuple[UUID | None, dict[str, Any]]:
+    record = await conn.fetchrow(
+        "select id,context_enc,key_version from app.calendar_meeting_context where connection_id=$1"
+        " and calendar_id=$2 and instance_id=$3",
+        row_id,
+        calendar_id,
+        instance_id,
+    )
+    if record is None:
+        return None, {}
+    return record["id"], await decrypted_context(svc, conn, account_id, record)
+
+
+@router.get("/calendars/{provider}/context")
+async def event_context_detail(
+    provider: Provider,
+    svc: SvcDep,
+    account: AccountDep,
+    user: UserDep,
+    calendar_id: Annotated[str, Query(min_length=1, max_length=2000)],
+    instance_id: Annotated[str, Query(min_length=1, max_length=2000)],
+    connection_id: UUID | None = None,
+) -> dict[str, Any]:
+    async with svc.tx(account) as conn:
+        row = await connection(conn, provider, user.user_id, connection_id)
+        await selected_event(svc, conn, account.user_id, row, calendar_id, instance_id)
+        _, saved = await saved_event_context(
+            svc, conn, account.user_id, row["id"], calendar_id, instance_id
+        )
+    application = saved.get("application_id")
+    linked_session = saved.get("session_id")
+    target = call_context(saved)
+    keys: set[tuple[str, str]] = {target_key(target)} if target else set()
+    if application:
+        keys.add(("application_id", application))
+    async with svc.tx(user) as conn:
+        allowed = await accessible_targets(conn, keys)
+        if linked_session and not await conn.fetchval(
+            "select id from app.sessions where id=$1 and ended_at is not null and"
+            " (private_context_account_id is null or private_context_account_id=$2)",
+            UUID(linked_session),
+            account.user_id,
+        ):
+            linked_session = None
+    return {
+        "calendar_id": calendar_id,
+        "instance_id": instance_id,
+        "call_context": target if target and target_key(target) in allowed else None,
+        "application_id": application if ("application_id", application) in allowed else None,
+        "session_id": linked_session,
+        "unfinished_actions": saved.get("unfinished_actions", []),
+    }
 
 
 @router.put("/calendars/{provider}/context")
@@ -636,6 +796,10 @@ async def save_context(
     connection_id: UUID | None = None,
 ) -> dict[str, bool]:
     async with svc.tx(user) as conn:
+        if body.call_context is not None:
+            key = target_key(body.call_context.model_dump(mode="json"))
+            if key not in await accessible_targets(conn, {key}):
+                raise HTTPException(404, "Call context does not belong to this profile")
         if body.application_id and not await conn.fetchval(
             "select id from app.applications where id=$1", body.application_id
         ):
@@ -649,39 +813,38 @@ async def save_context(
             raise HTTPException(404, "Session does not belong to this profile")
     async with svc.tx(account) as conn:
         row = await connection(conn, provider, user.user_id, connection_id, lock=True)
-        cache = await cache_of(svc, conn, account.user_id, row)
-        event = next(
-            (
-                event
-                for event in cache.get("events", [])
-                if event["calendar_id"] == body.calendar_id
-                and event["instance_id"] == body.instance_id
-            ),
-            None,
+        event = await selected_event(
+            svc, conn, account.user_id, row, body.calendar_id, body.instance_id
         )
-        if event is None or body.calendar_id not in row["selected_calendars"]:
-            raise HTTPException(404, "Meeting is not in the selected calendar cache")
-        context_id = await conn.fetchval(
-            "select id from app.calendar_meeting_context where connection_id=$1"
-            " and calendar_id=$2 and instance_id=$3",
-            row["id"],
-            body.calendar_id,
-            body.instance_id,
+        context_id, saved = await saved_event_context(
+            svc, conn, account.user_id, row["id"], body.calendar_id, body.instance_id
         )
         context_id = context_id or uuid7()
+        updating_launch = "call_context" in body.model_fields_set
+        if updating_launch:
+            # A launch-only edit must preserve notes, call links and recurring action state.
+            saved.update(body.model_dump(mode="json", exclude_unset=True))
+            if isinstance(body.call_context, InterviewCallContext):
+                saved["application_id"] = str(body.call_context.application_id)
+        else:
+            # Original clients replace all preparation fields when they submit their form.
+            saved.update(body.model_dump(mode="json", exclude={"call_context"}))
+            if saved.get("call_context") and saved["call_context"]["mode"] == "interview":
+                saved.pop("call_context")  # Reflect the explicit legacy application selection.
         sealed, version = await svc.crypto.encrypt(
             conn,
             account.user_id,
             "calendar_meeting_context",
             str(context_id),
-            body.model_dump_json(),
+            json.dumps(saved),
         )
         await conn.execute(
             "insert into app.calendar_meeting_context"
             "(id,user_id,connection_id,calendar_id,instance_id,series_id,context_enc,key_version)"
             " values($1,$2,$3,$4,$5,$6,$7,$8) on conflict(connection_id,calendar_id,instance_id)"
             " do update set context_enc=excluded.context_enc,key_version=excluded.key_version,"
-            "series_id=excluded.series_id,updated_at=now()",
+            "series_id=excluded.series_id,updated_at=case when $9 then now()"
+            " else app.calendar_meeting_context.updated_at end",
             context_id,
             account.user_id,
             row["id"],
@@ -690,6 +853,7 @@ async def save_context(
             event.get("series_id"),
             sealed,
             version,
+            not updating_launch or "unfinished_actions" in body.model_fields_set,
         )
     return {"saved": True}
 
@@ -714,21 +878,12 @@ async def preparation(
             )
             event_context: dict[tuple[str, str], dict[str, Any]] = {}
             for context_row in context_rows:
-                content = json.loads(
-                    await svc.crypto.decrypt(
-                        conn,
-                        account.user_id,
-                        "calendar_meeting_context",
-                        str(context_row["id"]),
-                        bytes(context_row["context_enc"]),
-                        int(context_row["key_version"]),
-                    )
-                )
+                content = await decrypted_context(svc, conn, account.user_id, context_row)
                 event_context[(context_row["calendar_id"], context_row["instance_id"])] = content
                 current_contexts[
                     (str(row["id"]), context_row["calendar_id"], context_row["instance_id"])
                 ] = content
-                if context_row["series_id"]:
+                if context_row["series_id"] and "unfinished_actions" in content:
                     # Rows are newest-first. An explicitly saved empty list is authoritative:
                     # completed actions must not be resurrected from older occurrences.
                     latest_actions.setdefault(
