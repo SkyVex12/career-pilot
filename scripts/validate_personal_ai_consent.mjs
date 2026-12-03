@@ -28,9 +28,32 @@ async function audit(name) {
   violations.push({name,result});
   await page.screenshot({path:resolve(out,name+'.png'),fullPage:true});
 }
-async function signin(name) {
+async function checkReviewLayout(width, height, {scroll = false} = {}) {
+  await page.setViewportSize({width, height});
+  const layout = await page.evaluate(scroll => {
+    window.scrollTo(0, 0);
+    const root = document.documentElement;
+    const controls = document.querySelectorAll('#permissions label, #consent button');
+    const outside = [];
+    for (const control of controls) {
+      if (scroll) window.scrollBy(0, control.getBoundingClientRect().top - innerHeight / 3);
+      const rect = control.getBoundingClientRect();
+      if (!rect.width || !rect.height || rect.top < 0 || rect.bottom > innerHeight ||
+          rect.left < 0 || rect.right > root.clientWidth) outside.push(control.textContent.trim());
+    }
+    window.scrollTo(0, 0);
+    return {outside, controls: controls.length, tooWide: root.scrollWidth > root.clientWidth, pageHeight: root.scrollHeight};
+  }, scroll);
+  const size = `${width}×${height}`;
+  assert.equal(layout.controls, 7, `Expected five permission labels and two actions at ${size}`);
+  assert.equal(layout.tooWide, false, `Horizontal overflow at ${size}`);
+  if (!scroll) assert(layout.pageHeight <= height, `Review height ${layout.pageHeight}px exceeds ${size}`);
+  assert.deepEqual(layout.outside, [], `Review controls outside ${size}: ${layout.outside.join(', ')}`);
+  return {width, height, page_height: layout.pageHeight, controls_reachable: layout.controls};
+}
+async function signin(name, scope = 'context:read context:publish') {
   const email='consent-'+randomUUID()+'@example.com';
-  const query=new URLSearchParams({client_id:'browser-fixture',redirect_uri:origin+'/callback',response_type:'code',code_challenge:challenge,code_challenge_method:'S256',resource:origin+'/v1/personal-ai/mcp',scope:'context:read context:publish',state:name});
+  const query=new URLSearchParams({client_id:'browser-fixture',redirect_uri:origin+'/callback',response_type:'code',code_challenge:challenge,code_challenge_method:'S256',resource:origin+'/v1/personal-ai/mcp',scope,state:name});
   const response=await page.goto(origin+'/v1/personal-ai/oauth/authorize?'+query);
   assert(response.headers()['content-security-policy'].includes("script-src 'nonce-"));
   await page.getByLabel('Email',{exact:true}).fill(email);
@@ -44,10 +67,10 @@ async function signin(name) {
   await page.getByLabel('Code',{exact:true}).fill((await mail.json()).code);
   await page.getByRole('button',{name:'Verify email'}).click();
   await page.getByText('Signed in as '+email).waitFor();
-  await audit(name+'-review');
 }
 try {
   await signin('allow');
+  await audit('allow-review');
   await page.getByRole('button',{name:'Allow these permissions'}).click();
   await page.waitForURL(url=>url.pathname==='/callback');
   let callback=new URL(page.url());
@@ -60,10 +83,15 @@ try {
   const tools=await fetch(origin+'/v1/personal-ai/mcp',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+access},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})});
   assert.equal((await tools.json()).result.tools.length,2);
   await fetch(origin+'/v1/personal-ai/oauth/revoke',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token:access,client_id:'browser-fixture'})});
-  await signin('deny');
-  await page.setViewportSize({width:390,height:844});
+  await page.emulateMedia({colorScheme: 'dark'});
+  await signin('deny', 'context:read context:publish work:documents work:read work:write');
+  assert.equal(await page.getByRole('checkbox', {checked: true}).count(), 5);
+  const viewports = [await checkReviewLayout(1536, 730)];
+  await audit('deny-review');
+  viewports.push(await checkReviewLayout(1280, 640));
+  viewports.push(await checkReviewLayout(320, 568, {scroll: true}));
+  viewports.push(await checkReviewLayout(390, 844));
   await audit('deny-mobile');
-  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   await page.getByRole('button',{name:'Deny connection'}).click();
   await page.waitForURL(url=>url.pathname==='/callback');
   callback=new URL(page.url());
@@ -76,7 +104,7 @@ try {
   assert.equal(observedRequests[0].body.approve,true);assert.equal(observedRequests[1].body.approve,false);
   assert.deepEqual(errors,[]);
   assert(violations.every(a=>a.result.length===0),JSON.stringify(violations));
-  const result={status:'passed',allow:true,deny:true,invalid_code:true,origin_and_bearer:true,nonce_csp_errors:errors,axe:violations,narrow_overflow:false,fictional_accounts_only:true};
+  const result={status:'passed',allow:true,deny:true,invalid_code:true,origin_and_bearer:true,nonce_csp_errors:errors,axe:violations,viewports,narrow_overflow:false,fictional_accounts_only:true};
   writeFileSync(resolve(out,'validation.json'),JSON.stringify(result,null,2)+'\n');
   console.log(JSON.stringify(result));
 } finally {await browser.close();}

@@ -49,8 +49,6 @@
       border: 1px solid var(--field-edge); border-radius: 9px; background: var(--field);
       color: var(--ink); font: inherit;
     }
-    .permissions .scope-option { display: flex; align-items: baseline; gap: 10px; cursor: pointer; }
-    .scope-option input { width: auto; flex: none; margin: 0; accent-color: var(--accent); }
     button, .action {
       display: inline-block; appearance: none; border-radius: 9px; border: 1px solid var(--field-edge);
       background: var(--paper); color: var(--ink); padding: 9px 15px; font-family: inherit;
@@ -69,6 +67,29 @@
     @media (max-width: 420px) {
       body { padding: 12px; }
       main { padding: 24px 20px; border-radius: 18px; }
+    }
+    /* Give the five-scope AI review room beside the account controls on larger screens. */
+    body:has(.personal-ai-layout) { padding: clamp(12px, 3vh, 28px) clamp(12px, 3vw, 32px); }
+    main:has(.personal-ai-layout) { padding: clamp(18px, 3vw, 32px); }
+    main:has(.personal-ai-layout) h1 { margin: 16px 0 8px; }
+    .personal-ai-layout { display: grid; align-items: start; gap: 18px; margin-top: 18px; }
+    .personal-ai-layout .permissions { padding: 0; margin: 0; background: transparent; }
+    .scope-option {
+      display: flex; align-items: flex-start; gap: 10px; margin: 0; padding: 6px 0;
+      font-weight: 500; line-height: 1.4; cursor: pointer;
+    }
+    .scope-option + .scope-option { border-top: 1px solid var(--rule); }
+    .scope-option input { flex: none; width: 1em; height: 1em; margin: .2em 0 0; accent-color: var(--accent); }
+    .personal-ai-step { min-width: 0; border-top: 1px solid var(--rule); padding-top: 16px; }
+    .personal-ai-step .buttons button { flex-grow: 1; }
+    @media (min-width: 48rem) {
+      main:has(.personal-ai-layout) { width: min(100%, 64rem); }
+      .personal-ai-layout {
+        grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
+        gap: clamp(24px, 3vw, 40px); padding-top: 20px; border-top: 1px solid var(--rule);
+      }
+      .personal-ai-step { padding: 20px; border: 1px solid var(--rule); border-radius: 14px; background: var(--wash); }
+      .personal-ai-step .buttons { flex-direction: column; }
     }
   </style>
 </head>

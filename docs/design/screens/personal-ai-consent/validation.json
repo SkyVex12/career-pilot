@@ -19,6 +19,32 @@
       "result": []
     }
   ],
+  "viewports": [
+    {
+      "width": 1536,
+      "height": 730,
+      "page_height": 730,
+      "controls_reachable": 7
+    },
+    {
+      "width": 1280,
+      "height": 640,
+      "page_height": 640,
+      "controls_reachable": 7
+    },
+    {
+      "width": 320,
+      "height": 568,
+      "page_height": 962,
+      "controls_reachable": 7
+    },
+    {
+      "width": 390,
+      "height": 844,
+      "page_height": 844,
+      "controls_reachable": 7
+    }
+  ],
   "narrow_overflow": false,
   "fictional_accounts_only": true
 }
