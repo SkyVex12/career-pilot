@@ -393,6 +393,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       const workAgenda = calendar ? calendar.agenda : launchMode === "meeting" ? agenda : null;
       const focusDocuments = calendar ? calendar.material_ids ?? [] : materialIds;
       await api.startSession({ mode: launchMode, ...picked, meeting_title: calendar ? preset?.meetingTitle ?? null : meetingTitle,
+        ...(calendar?.calendar_material_id && { calendar_material_id: calendar.calendar_material_id }),
         employer_id: company, agenda: launchMode === "interview" ? null : workAgenda?.trim() || null, material_ids: company ? focusDocuments : [],
         platform: "other", store_transcript: calendar?.store_transcript ?? consent, answer_style: answers.style,
         response_length: answers.length, spoken_language: spokenLanguage, no_call: false });

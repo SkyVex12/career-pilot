@@ -5,11 +5,17 @@ import { Banner, Button, Card, Checkbox, ConfirmDialog, Field, IconButton, PageH
 import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import { SyncedCalendar } from "./SyncedCalendar";
-import type { InvitationAccess } from "./CalendarEventDetails";
+import type { AccessResult, EventAccess, EventPermission } from "./CalendarEventMaterials";
 import type { CalendarCallContext, CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarConnectionCards, accountKey, providerName, type CalendarConnection as Connection } from "./CalendarConnectionCards";
 
-type AuthorizationKind = "connect" | "add" | "invitation" | "shared";
+type AuthorizationKind = "connect" | "add" | "shared" | EventPermission;
+function isEventPermission(kind: AuthorizationKind): kind is EventPermission {
+  return kind === "invitation" || kind === "event_files" || kind === "mail_threads";
+}
+const permissionNames: Record<EventPermission, string> = {
+  invitation: "invitation details", event_files: "access to invitation files", mail_threads: "email access",
+};
 type SelectionFeedback = { message: string; needsConsent: boolean };
 type SelectionResult = { selection_synced?: boolean; sync_warning?: string; outlook_shared_consent_required?: boolean };
 type AuthorizationWatch = { until: number; previousStatus: string; previousError: string | null; kind: AuthorizationKind };
@@ -75,15 +81,15 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
   const [disconnect, setDisconnect] = useState<Connection | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [watchUntil, setWatchUntil] = useState(0);
-  const [invitationAccess, setInvitationAccess] = useState<Record<string, InvitationAccess>>({});
+  const [invitationAccess, setInvitationAccess] = useState<Record<string, EventAccess>>({});
   const [selectionFeedback, setSelectionFeedback] = useState<Record<string, SelectionFeedback | undefined>>({});
   const setSelectionIssue = useCallback((key: string, message?: string, needsConsent = false) => {
     setSelectionFeedback(previous => ({ ...previous, [key]: message ? { message, needsConsent } : undefined }));
   }, []);
-  const setAccess = useCallback((key: string, status: InvitationAccess["status"], message?: string) => {
-    setInvitationAccess(previous => ({ ...previous, [key]: {
-      status, message, revision: (previous[key]?.revision ?? 0) + Number(status === "granted"),
-    } }));
+  const setAccess = useCallback((key: string, kind: EventPermission, status: AccessResult["status"], message?: string) => {
+    setInvitationAccess(previous => ({ ...previous, [key]: { ...previous[key], [kind]: {
+      status, message, revision: (previous[key]?.[kind]?.revision ?? 0) + Number(status === "granted"),
+    } } }));
   }, []);
   const waiting = useRef(new Map<string, AuthorizationWatch>());
   const currentConnections = useRef(connections);
@@ -121,13 +127,18 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
         else setSelectionIssue(key, "Microsoft didn’t grant shared-calendar access. Choose the same Outlook account and approve the request.", true);
         continue;
       }
-      if (watch.kind === "invitation") {
+      if (isEventPermission(watch.kind)) {
         // An active basic connection stays healthy even after declined consent.
         if (c.authorization_pending !== false) continue;
         waiting.current.delete(key);
         finished = true;
-        if (c.event_details_granted === true) setAccess(key, "granted");
-        else setAccess(key, "failed", "Microsoft didn’t grant invitation details. Try again with the same Outlook account.");
+        const grant = watch.kind === "invitation" ? c.event_details_granted
+          : watch.kind === "event_files" ? c.event_files_granted : c.mail_threads_granted;
+        if (grant === true) setAccess(key, watch.kind, "granted");
+        else {
+          const provider = c.provider === "outlook" ? "Microsoft" : "Google";
+          setAccess(key, watch.kind, "failed", `${provider} didn’t grant ${permissionNames[watch.kind]}. Try again with the same ${c.provider === "outlook" ? "Outlook" : "Google"} account.`);
+        }
         continue;
       }
       const success = c.connected && (c.status === "active" || c.status === "connected") && !c.last_error;
@@ -241,7 +252,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
         if (watch.until > Date.now()) continue;
         waiting.current.delete(key);
         if (watch.kind === "shared") setSelectionIssue(key, "The Microsoft sign-in window expired. Try again.", true);
-        if (watch.kind === "invitation") setAccess(key, "failed", "The Microsoft sign-in window expired. Try again.");
+        if (isEventPermission(watch.kind)) setAccess(key, watch.kind, "failed", "The sign-in window expired. Try again.");
       }
       setWatchUntil(earliestDeadline(waiting.current));
     }, Math.max(0, watchUntil - Date.now()));
@@ -280,21 +291,22 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     finally { actionRunning.current = false; if (alive.current) setBusy(false); }
   };
   const connect = (c: Connection, kind: AuthorizationKind = "connect") => run(async () => {
-    const add = kind === "add", invitationDetails = kind === "invitation";
+    const add = kind === "add", eventPermission = isEventPermission(kind);
     const key = accountKey(c);
     const query = new URLSearchParams();
     if (add) query.set("add_account", "true");
     else if (c.connection_id) query.set("connection_id", c.connection_id);
-    if (c.provider === "outlook" && (add || invitationDetails || !c.connection_id || c.status === "disconnected")) {
+    if (c.provider === "outlook" && (add || kind === "invitation" || !c.connection_id || c.status === "disconnected")) {
       query.set("event_details", "true");
     }
     if (kind === "shared") query.set("shared_calendars", "true");
-    if (invitationDetails) setAccess(key, "waiting");
+    if (kind === "event_files" || kind === "mail_threads") query.set(kind, "true");
+    if (eventPermission) setAccess(key, kind, "waiting");
     try {
       const path = calendarPath(c.provider, "/connect") + (query.size ? "?" + query : "");
       const result = await api<{ authorization_url: string; connection_id?: string }>("POST", path);
       if (!alive.current) return;
-      if ((invitationDetails || kind === "shared") && result.connection_id !== key) throw Error("Outlook returned a different calendar connection.");
+      if ((eventPermission || kind === "shared") && result.connection_id !== key) throw Error("A different calendar connection was returned.");
       await invoke("open_calendar_authorization", { url: result.authorization_url });
       if (!alive.current) return;
       waiting.current.set(result.connection_id ?? key, {
@@ -307,19 +319,19 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
         if (alive.current) setSelectionIssue(key, "Couldn’t open Microsoft sign-in. Try again.", true);
         return;
       }
-      if (!invitationDetails) throw failure;
-      if (alive.current) setAccess(key, "failed", "Couldn’t open Microsoft sign-in. Try again.");
+      if (!eventPermission) throw failure;
+      if (alive.current) setAccess(key, kind, "failed", `Couldn’t open ${c.provider === "outlook" ? "Microsoft" : "Google"} sign-in. Try again.`);
     }
   });
-  const allowDetails = (id: string) => {
-    const account = currentConnections.current.find(c => c.connection_id === id && c.provider === "outlook");
+  const allowDetails = (id: string, permission: EventPermission = "invitation") => {
+    const account = currentConnections.current.find(c => c.connection_id === id);
     if (!account?.available || !account.connected) {
-      setAccess(id, "failed", "Reconnect this Outlook account in Calendar connections.");
+      setAccess(id, permission, "failed", "Reconnect this account in Calendar connections.");
       return;
     }
     const pending = waiting.current.get(id);
-    if (!pending) void connect(account, "invitation");
-    else if (pending.kind !== "invitation") setAccess(id, "failed", "Finish the current Outlook sign-in before requesting invitation details.");
+    if (!pending) void connect(account, permission);
+    else if (pending.kind !== permission) setAccess(id, permission, "failed", "Finish the current sign-in before requesting another permission.");
   };
   const sync = (c: Connection) => run(async () => {
     await syncAccount(c);

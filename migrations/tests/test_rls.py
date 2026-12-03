@@ -49,6 +49,7 @@ PRIVATE_API_TABLES = {
     "calendar_connections",
     "calendar_meeting_context",
     "calendar_series_setup",
+    "calendar_event_materials",
     "companion_attachments",
 }
 NO_RLS_TABLES = {"job_runs", "career_os_people"}
@@ -380,6 +381,16 @@ ROWS.update(
             "context_enc": b"ciphertext",
             "key_version": 1,
         },
+        "calendar_event_materials": lambda w, n: {
+            "id": uuid.uuid4(),
+            "account_id": w.user_id,
+            "profile_id": w.user_id,
+            "connection_id": w.calendar_id,
+            "calendar_id": "primary",
+            "instance_id": str(uuid.uuid4()),
+            "content_enc": b"ciphertext",
+            "key_version": 1,
+        },
         "companion_attachments": lambda w, n: {
             "id": uuid.uuid4(),
             "user_id": w.user_id,
@@ -425,7 +436,13 @@ def tenant_column(table: str) -> str:
         if table == "users"
         else (
             "account_id"
-            if table in {"context_requests", "context_brief_versions", "calendar_series_setup"}
+            if table
+            in {
+                "context_requests",
+                "context_brief_versions",
+                "calendar_series_setup",
+                "calendar_event_materials",
+            }
             else "user_id"
         )
     )
@@ -832,6 +849,7 @@ REFERENCES = [
     ("practice_operations", "session_id", "practice_sessions"),
     ("calendar_meeting_context", "connection_id", "calendar_connections"),
     ("calendar_series_setup", "connection_id", "calendar_connections"),
+    ("calendar_event_materials", "connection_id", "calendar_connections"),
     ("interviews", "job_id", "applications"),
     ("memory_edges", "src", "memory_nodes"),
     ("memory_edges", "dst", "memory_nodes"),

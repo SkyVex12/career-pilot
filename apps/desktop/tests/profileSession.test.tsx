@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import App from "../src/App";
 import type { Numbered, Profile, SessionDetail } from "../src/api";
+import { registerPracticePause } from "../src/practiceAudio";
 import { useProfiles, type ProfileState } from "../src/profiles";
 import { initial, postCallFor, useSession } from "../src/session";
 import { settingsView } from "./fixtures";
@@ -123,6 +124,45 @@ describe("profile session boundaries", () => {
     expect(screen.queryByRole("button", { name: "Save context" })).toBeNull();
     expect(ipc.apiCalls("PUT")).toHaveLength(0);
     expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(false);
+  });
+
+  it("cancels a claimed calendar launch if audio preparation finishes during a profile switch", async () => {
+    appRoutes();
+    ipc.handle("snapshot", () => [[], false, 0]);
+    let finishSwitch!: () => void;
+    ipc.handle("set_profile", () => new Promise<void>(resolve => { finishSwitch = resolve; }));
+    ipc.api("GET", /^\/calendars$/, () => ({ items: [] }));
+    ipc.api("GET", /^\/meeting-preparation$/, () => ({ items: [], connections: [] }));
+    const callContext = { mode: "interview", application_id: null };
+    const start = new Date();
+    start.setHours(10, 0, 0, 0);
+    ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [{
+      provider: "google", connection_id: "personal", calendar_id: "primary", instance_id: "interview",
+      title: "Panel interview", start: start.toISOString(), end: new Date(+start + 3600000).toISOString(),
+      all_day: false, call_context: callContext,
+    }] }));
+    ipc.api("GET", /^\/calendars\/google\/context$/, () => ({
+      call_context: callContext, calendar_material_id: "d5606ba7-b4b4-41d0-bd41-5bac71523ad1",
+    }));
+    ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }] }));
+    ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
+    let finishPreparation!: () => void;
+    const unregister = registerPracticePause(() => new Promise<void>(resolve => { finishPreparation = resolve; }));
+    try {
+      render(<App />);
+      await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("account"));
+      await userEvent.click(screen.getByRole("button", { name: "Open calendar" }));
+      const agenda = await screen.findByRole("region", { name: "Day agenda" });
+      await userEvent.click(await within(agenda).findByRole("button", { name: "Start call" }));
+      await waitFor(() => expect(finishPreparation).toBeTypeOf("function"));
+      await userEvent.click(screen.getByRole("button", { name: "Use Alex" }));
+      expect(screen.getByRole("button", { name: "Use Dana" })).toBeDisabled();
+      await act(async () => finishPreparation());
+      expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(0);
+      await act(async () => finishSwitch());
+      await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("other"));
+      expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(0);
+    } finally { unregister(); }
   });
 
   it("defers profile and link discovery until a hidden startup becomes visible", async () => {

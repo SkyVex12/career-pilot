@@ -26,6 +26,7 @@ from copilot_api.routes import (
     ask,
     auth,
     calendar,
+    calendar_materials,
     career_os,
     career_os_auth,
     client_capabilities,
@@ -245,6 +246,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         profiles,
         career_os,
         calendar,
+        calendar_materials,
         companion,
         client_capabilities,
     ):

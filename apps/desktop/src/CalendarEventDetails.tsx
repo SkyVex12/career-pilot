@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { inTauri, request } from "./api";
 import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarProviderIcon } from "./CalendarProviderIcon";
+import { CalendarEventMaterials, type EventAccess, type EventPermission } from "./CalendarEventMaterials";
 import { dateKey, eventKey, type CalendarEvent } from "./calendarEvents";
 import { copyText } from "./follow";
 import { Dialog, IconButton } from "./ui";
@@ -19,11 +20,10 @@ type OriginalEvent = {
   meeting_url: string | null; provider_url: string | null; needs_detail_consent?: boolean;
 };
 type SavedSetup = {
-  call_context: CalendarCallContext | null; target_label?: string | null; is_recurring?: boolean;
+  call_context: CalendarCallContext | null; target_label?: string | null; is_recurring?: boolean; supports_call_materials?: boolean;
 };
-export type InvitationAccess = { status: "waiting" | "granted" | "failed"; revision: number; message?: string };
 type Props = {
-  invitationAccess?: InvitationAccess; onAllowDetails?: (connectionId: string) => void; authorizingDisabled?: boolean;
+  invitationAccess?: EventAccess; onAllowDetails?: (connectionId: string, permission?: EventPermission) => void; authorizingDisabled?: boolean;
   event: CalendarEvent; onClose: () => void; onEdit?: (target: CalendarEditTarget) => void;
   onStart?: (title: string, context: CalendarCallContext) => void; onSaved: () => void;
 };
@@ -202,8 +202,12 @@ export function CalendarEventDetails(props: Props) {
 
 function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAccess, onAllowDetails, authorizingDisabled }: Props) {
   const query = new URLSearchParams({ connection_id: event.connection_id, calendar_id: event.calendar_id, instance_id: event.instance_id });
-  const original = useEventDetail<OriginalEvent>(`/calendars/${event.provider}/event-details?${query}`, invitationAccess?.revision);
+  const detailAccess = invitationAccess?.invitation;
+  // Outlook uses the same calendar grant for invitation text and file attachments.
+  const invitationRevision = (detailAccess?.revision ?? 0) + (event.provider === "outlook" ? invitationAccess?.event_files?.revision ?? 0 : 0);
+  const original = useEventDetail<OriginalEvent>(`/calendars/${event.provider}/event-details?${query}`, invitationRevision);
   const setup = useEventDetail<SavedSetup>(`/calendars/${event.provider}/context?${query}`);
+  const [savingMaterials, setSavingMaterials] = useState(false);
   const invitation = original.state.status === "ready" ? original.state.value : undefined;
   const saved = setup.state.status === "ready" ? setup.state.value : undefined;
   const context = saved ? saved.call_context : event.call_context;
@@ -224,7 +228,7 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
         <header className="event-detail-setup-heading">
           <h3>{context ? setupHeading(context, saved?.target_label) : "CoRuby call setup"}</h3>
           <CalendarEventActions showLabels event={{ ...event, title, is_recurring: recurring, call_context: context }}
-            onEdit={onEdit} onStart={onStart && ((eventTitle, value) => { onClose(); onStart(eventTitle, value); })}
+            onEdit={onEdit} onStart={!savingMaterials && onStart ? ((eventTitle, value) => { onClose(); onStart(eventTitle, value); }) : undefined}
             onSaved={() => { setup.retry(); onSaved(); }} />
         </header>
         {setup.state.status === "loading" && <p role="status" className="event-detail-muted">Loading saved setup…</p>}
@@ -234,6 +238,8 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
         </div>}
         {saved && !context && <p className="event-detail-muted">No call context saved for this event.</p>}
       </section>
+      {saved?.supports_call_materials && <CalendarEventMaterials event={event} access={invitationAccess}
+        onSavingChange={setSavingMaterials} onRequestAccess={onAllowDetails} authorizingDisabled={authorizingDisabled} />}
       <section className="event-detail-original" aria-label="Calendar invitation">
         <header className="event-detail-heading">
           <CalendarProviderIcon provider={event.provider} />
@@ -251,11 +257,11 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
           <div className="event-detail-consent">
             <p id={consentDescriptionId}>Allow CoRuby to read the description when you open an Outlook invitation.</p>
             <IconButton size="sm" variant="subtle" label="Allow invitation details" aria-describedby={consentDescriptionId}
-              icon={<Icon name="shield" size={16} />} disabled={authorizingDisabled || invitationAccess?.status === "waiting"}
+              icon={<Icon name="shield" size={16} />} disabled={authorizingDisabled || detailAccess?.status === "waiting"}
               onClick={() => onAllowDetails(event.connection_id)} />
           </div>
-          {invitationAccess?.status === "waiting" && <p role="status">Waiting for Microsoft sign-in…</p>}
-          {invitationAccess?.status === "failed" && <p role="status">{invitationAccess.message}</p>}
+          {detailAccess?.status === "waiting" && <p role="status">Waiting for Microsoft sign-in…</p>}
+          {detailAccess?.status === "failed" && <p role="status">{detailAccess.message}</p>}
         </div>}
       </section>
     </div>

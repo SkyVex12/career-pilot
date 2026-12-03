@@ -67,6 +67,7 @@ pub struct StartParams {
     /// A scheduled interview: the gateway loads its pack first (send its job_id too).
     pub interview_id: Option<Uuid>,
     pub meeting_title: Option<String>,
+    pub calendar_material_id: Option<Uuid>,
     /// A standup or meeting at a company: its pack and its memory (company workspaces).
     pub employer_id: Option<Uuid>,
     /// The meeting's agenda, as typed.
@@ -92,6 +93,7 @@ impl StartParams {
             job_id: self.job_id,
             interview_id: self.interview_id,
             meeting_title: self.meeting_title.clone().filter(|t| !t.trim().is_empty()),
+            calendar_material_id: self.calendar_material_id,
             employer_id: self.employer_id,
             agenda: self.agenda.clone().filter(|t| !t.trim().is_empty()),
             material_ids: (!self.material_ids.is_empty()).then(|| self.material_ids.clone()),

@@ -708,6 +708,10 @@ pub struct SessionStart {
     pub interview_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_title: Option<String>,
+    /// The signed-in account's imported invitation, attachments and selected email thread for this
+    /// occurrence and profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_material_id: Option<Uuid>,
     /// The company a standup or meeting is at: its pack is loaded and its memory searched live.
     /// Ignored in interviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]

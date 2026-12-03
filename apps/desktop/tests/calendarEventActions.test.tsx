@@ -109,6 +109,56 @@ it("starts a call inherited from a previously saved following rule", async () =>
   expect(ipc.apiCalls("PUT")).toHaveLength(0);
 });
 
+const materialsRoute = /^\/calendars\/outlook\/materials$/;
+const materialId = "8e65ef46-3e74-420b-9b95-8bd18f614707";
+
+it.each([true, false])("starts with the occurrence's private material reference (cached: %s)", async cached => {
+  const setup: CalendarCallContext = { mode: "meeting", employer_id: null };
+  const onStart = vi.fn();
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
+    call_context: setup, supports_call_materials: true,
+    calendar_material_id: cached ? materialId : null, auto_import_materials: !cached,
+  }));
+  ipc.api("POST", materialsRoute, () => ({ calendar_material_id: materialId }));
+  render(<CalendarEventActions event={{ ...event, call_context: setup }} onStart={onStart} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title, { ...setup, calendar_material_id: materialId }));
+  const posts = ipc.apiCalls("POST");
+  expect(posts).toHaveLength(cached ? 0 : 1);
+  if (!cached) expect(posts[0]).toMatchObject({ path: readPath.replace("/context?", "/materials?"), body: { automatic: true } });
+});
+
+it.each(["Start with guests", "Start privately"])("lets the host choose %s for this launch", async choice => {
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
+    call_context: standup, supports_call_materials: true, calendar_material_id: materialId,
+  }));
+  const onStart = vi.fn();
+  render(<CalendarEventActions event={{ ...event, call_context: standup }} onStart={onStart} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  const button = await screen.findByRole("button", { name: choice });
+  expect(onStart).not.toHaveBeenCalled();
+  await userEvent.click(button);
+  await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title,
+    choice === "Start privately" ? { ...standup, guests: [], calendar_material_id: materialId } : standup));
+  expect(ipc.apiCalls("PUT")).toHaveLength(0);
+});
+
+it("can start without materials after an import fails without changing the saved setup", async () => {
+  const setup: CalendarCallContext = { mode: "interview", application_id: null };
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
+    call_context: setup, supports_call_materials: true, auto_import_materials: true,
+  }));
+  ipc.api("POST", materialsRoute, () => { throw Error("Provider offline"); });
+  const onStart = vi.fn();
+  render(<CalendarEventActions event={{ ...event, call_context: setup }} onStart={onStart} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  const button = await screen.findByRole("button", { name: "Start without materials" });
+  expect(onStart).not.toHaveBeenCalled();
+  await userEvent.click(button);
+  await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title, setup));
+  expect(ipc.apiCalls("POST")).toHaveLength(1);
+});
+
 it("keeps a confirmed single event occurrence-only even if its earlier snapshot looked recurring", async () => {
   ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
     call_context: null, is_recurring: false, supports_series_setup: true,
@@ -223,7 +273,7 @@ it("rechecks the complete setup before starting, including changed guest permiss
 });
 
 it.each<CalendarCallContext>([
-  { mode: "interview", application_id: application.id },
+  { mode: "interview", application_id: application.id, calendar_material_id: materialId },
   { mode: "interview", application_id: null },
   { mode: "meeting", employer_id: null },
   standup,
@@ -242,6 +292,7 @@ it.each<CalendarCallContext>([
     mode: context.mode, job_id: context.mode === "interview" ? context.application_id : null,
     employer_id: context.mode === "interview" ? null : context.employer_id,
     meeting_title: event.title, no_call: false, agenda: context.agenda ?? null, material_ids: context.material_ids ?? [],
+    ...(context.calendar_material_id && { calendar_material_id: context.calendar_material_id }),
     ...(context.spoken_language && { spoken_language: context.spoken_language }),
     ...(context.answer_style && { answer_style: context.answer_style }),
     ...(context.response_length && { response_length: context.response_length }),

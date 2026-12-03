@@ -248,6 +248,7 @@ async fn open(
         employer_id: None,
         agenda: None,
         material_ids: vec![],
+        calendar_material_id: None,
         platform: "local-test".into(),
         client_version: "test".into(),
         store_transcript: true,

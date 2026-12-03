@@ -52,6 +52,7 @@ ACCOUNT_PRIVATE_TABLES = frozenset(
         "practice_operations",
         "calendar_connections",
         "calendar_meeting_context",
+        "calendar_event_materials",
         "context_requests",
         "context_brief_versions",
     }

@@ -66,6 +66,9 @@ GOOGLE_SCOPES = (
     "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
     "https://www.googleapis.com/auth/calendar.events.readonly",
 )
+GOOGLE_FILES_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+GOOGLE_MAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+OUTLOOK_MAIL_SCOPE = "https://graph.microsoft.com/Mail.Read"
 OUTLOOK_SCOPES = ("https://graph.microsoft.com/Calendars.ReadBasic", "offline_access")
 OUTLOOK_READ_SCOPES = ("https://graph.microsoft.com/Calendars.Read", "offline_access")
 OUTLOOK_SHARED_SCOPES = (*OUTLOOK_READ_SCOPES, "https://graph.microsoft.com/Calendars.Read.Shared")
@@ -134,13 +137,20 @@ class ProviderConfig:
         return self.requested_scopes()
 
     def requested_scopes(
-        self, outlook_read: bool = False, shared_calendars: bool = False
+        self,
+        outlook_read: bool = False,
+        shared_calendars: bool = False,
+        *,
+        event_files: bool = False,
+        mail_threads: bool = False,
     ) -> tuple[str, ...]:
         if self.provider == "google":
-            return GOOGLE_SCOPES
+            scopes = GOOGLE_SCOPES + ((GOOGLE_FILES_SCOPE,) if event_files else ())
+            return scopes + ((GOOGLE_MAIL_SCOPE,) if mail_threads else ())
+        scopes = OUTLOOK_READ_SCOPES if outlook_read or event_files else OUTLOOK_SCOPES
         if shared_calendars:
-            return OUTLOOK_SHARED_SCOPES
-        return OUTLOOK_READ_SCOPES if outlook_read else OUTLOOK_SCOPES
+            scopes = OUTLOOK_SHARED_SCOPES
+        return scopes + ((OUTLOOK_MAIL_SCOPE,) if mail_threads else ())
 
 
 def configured(provider: Provider) -> ProviderConfig | None:
@@ -165,13 +175,19 @@ def authorization_url(
     choose_account: bool = False,
     outlook_read: bool = False,
     shared_calendars: bool = False,
+    event_files: bool = False,
+    mail_threads: bool = False,
 ) -> str:
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=")
     query = {
         "client_id": config.client_id,
         "redirect_uri": config.redirect_uri,
         "response_type": "code",
-        "scope": " ".join(config.requested_scopes(outlook_read, shared_calendars)),
+        "scope": " ".join(
+            config.requested_scopes(
+                outlook_read, shared_calendars, event_files=event_files, mail_threads=mail_threads
+            )
+        ),
         "state": state,
         "code_challenge": challenge.decode(),
         "code_challenge_method": "S256",
@@ -183,7 +199,9 @@ def authorization_url(
     else:
         query.update(
             response_mode="query",
-            prompt="consent" if outlook_read or shared_calendars else "select_account",
+            prompt="consent"
+            if outlook_read or shared_calendars or event_files or mail_threads
+            else "select_account",
         )
     return config.authorize_endpoint + "?" + urlencode(query)
 
@@ -211,7 +229,7 @@ def _timestamp(value: dict[str, Any], *, outlook: bool = False) -> str:
     return parsed.astimezone(UTC).isoformat()
 
 
-def _unavailable_event(provider: Provider, event: dict[str, Any]) -> bool:
+def unavailable_event(provider: Provider, event: dict[str, Any]) -> bool:
     if event.get("status") == "cancelled" or event.get("isCancelled") or "@removed" in event:
         return True
     return (
@@ -228,7 +246,7 @@ def _unavailable_event(provider: Provider, event: dict[str, Any]) -> bool:
 
 def _original_series_start(provider: Provider, event: dict[str, Any]) -> str | None:
     original = (
-        _object(event.get("originalStartTime"))
+        provider_object(event.get("originalStartTime"))
         if provider == "google"
         else {"dateTime": event.get("originalStart")}
     )
@@ -242,7 +260,7 @@ def normalize_event(
     provider: Provider, event: dict[str, Any], calendar_id: str
 ) -> dict[str, Any] | None:
     """Provider-expanded recurrence instances; cancelled/deleted rows never survive snapshots."""
-    if _unavailable_event(provider, event):
+    if unavailable_event(provider, event):
         return None
     start = event.get("start")
     end = event.get("end")
@@ -297,13 +315,13 @@ def _google_event_list_error(
         )
     if status != 403:
         return None
-    error = _object(body.get("error"))
+    error = provider_object(body.get("error"))
     reasons: set[str] = set()
     for key in ("errors", "details"):
         entries = error.get(key)
         if isinstance(entries, list):
             for entry in cast(list[object], entries)[:20]:
-                reason = _object(entry).get("reason")
+                reason = provider_object(entry).get("reason")
                 if isinstance(reason, str):
                     reasons.add(reason)
     if challenge == "invalid_token" or "authError" in reasons:
@@ -347,7 +365,7 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
         payload = None
     code = "unknown"
     aadsts = None
-    body = _object(payload)
+    body = provider_object(payload)
     if body:
         error = body.get("error")
         if isinstance(error, dict):
@@ -560,7 +578,7 @@ def _prose_href(label: str) -> str | None:
     return None
 
 
-def _detail_text(raw: object, *, limit: int = 500) -> str | None:
+def detail_text(raw: object, *, limit: int = 500) -> str | None:
     if not isinstance(raw, str):
         return None
     lines = [" ".join(line.split()) for line in raw[:_MAX_INVITATION_INPUT].splitlines()]
@@ -609,7 +627,7 @@ def _normalized_runs(fragments: list[tuple[str, str | None]], limit: int) -> lis
     return runs
 
 
-def _invitation_prose(
+def invitation_prose(
     raw: object, *, html: bool = False, limit: int = 500, location_uri: object = None
 ) -> tuple[str | None, list[InvitationRun], list[str]]:
     venue = _invitation_web_url(location_uri)
@@ -732,14 +750,18 @@ def _invitation_join_url(raw: str) -> str | None:
     return raw if valid else None
 
 
-def _object(raw: object) -> dict[str, Any]:
+def provider_object(raw: object) -> dict[str, Any]:
     return cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
 
 
 def _contact_label(raw: object, google: bool) -> str | None:
-    contact = _object(raw) if google else _object(_object(raw).get("emailAddress"))
-    name = _detail_text(contact.get("displayName" if google else "name"))
-    return name or _detail_text(contact.get("email" if google else "address"))
+    contact = (
+        provider_object(raw)
+        if google
+        else provider_object(provider_object(raw).get("emailAddress"))
+    )
+    name = detail_text(contact.get("displayName" if google else "name"))
+    return name or detail_text(contact.get("email" if google else "address"))
 
 
 class CalendarClient:
@@ -775,6 +797,8 @@ class CalendarClient:
         refresh_token: str | None = None,
         outlook_read: bool = False,
         shared_calendars: bool = False,
+        event_files: bool = False,
+        mail_threads: bool = False,
     ) -> dict[str, Any]:
         data = {"client_id": self.config.client_id, "client_secret": self.config.client_secret}
         if refresh_token:
@@ -789,7 +813,14 @@ class CalendarClient:
         else:
             raise ValueError("Authorization code and verifier or refresh token required")
         if self.config.provider == "outlook" and not refresh_token:
-            data["scope"] = " ".join(self.config.requested_scopes(outlook_read, shared_calendars))
+            data["scope"] = " ".join(
+                self.config.requested_scopes(
+                    outlook_read,
+                    shared_calendars,
+                    event_files=event_files,
+                    mail_threads=mail_threads,
+                )
+            )
         body = await self._json(
             "token_refresh" if refresh_token else "code_exchange",
             "POST",
@@ -811,8 +842,8 @@ class CalendarClient:
             "refresh_token": refresh,
             "expires_at": datetime.now(UTC).timestamp() + lifetime,
         }
+        granted = body.get("scope")
         if self.config.provider == "outlook":
-            granted = body.get("scope")
             if isinstance(granted, str) and granted.strip():
                 scopes = {scope.lower().rsplit("/", 1)[-1] for scope in granted.split()}
                 tokens["shared_calendars_granted"] = bool(
@@ -827,10 +858,21 @@ class CalendarClient:
                         "calendars.readwrite.shared",
                     }
                 )
+                tokens["mail_threads_granted"] = bool(scopes & {"mail.read", "mail.readwrite"})
             elif not refresh_token:
                 # OAuth omits the scope response when the grant matches the requested scopes.
-                tokens["event_details_granted"] = outlook_read or shared_calendars
+                tokens["event_details_granted"] = outlook_read or shared_calendars or event_files
                 tokens["shared_calendars_granted"] = shared_calendars
+                tokens["mail_threads_granted"] = mail_threads
+            if "event_details_granted" in tokens:
+                tokens["event_files_granted"] = tokens["event_details_granted"]
+        elif isinstance(granted, str) and granted.strip():
+            scopes = set(granted.split())
+            tokens["event_files_granted"] = GOOGLE_FILES_SCOPE in scopes
+            tokens["mail_threads_granted"] = GOOGLE_MAIL_SCOPE in scopes
+        elif not refresh_token:
+            tokens["event_files_granted"] = event_files
+            tokens["mail_threads_granted"] = mail_threads
         return tokens
 
     async def _pages(
@@ -911,7 +953,7 @@ class CalendarClient:
                 if not google
                 and row.get("isDefaultCalendar")
                 and not row.get("deleted")
-                and isinstance(address := _object(row.get("owner")).get("address"), str)
+                and isinstance(address := provider_object(row.get("owner")).get("address"), str)
                 and address
             ),
             None,
@@ -927,7 +969,7 @@ class CalendarClient:
             if google and row.get("primary"):
                 item["account_label"] = str(row["id"])[:500]
             if not google:
-                address = _object(row.get("owner")).get("address")
+                address = provider_object(row.get("owner")).get("address")
                 if isinstance(address, str) and address:
                     if row.get("isDefaultCalendar"):
                         item["account_label"] = address[:500]
@@ -1037,7 +1079,7 @@ class CalendarClient:
             params=params,
             headers={"Authorization": f"Bearer {token}"},
         )
-        if row.get("id") != instance_id or _unavailable_event(self.config.provider, row):
+        if row.get("id") != instance_id or unavailable_event(self.config.provider, row):
             raise CalendarError("This event is no longer available in the calendar.", status=404)
         series = row.get("recurringEventId" if google else "seriesMasterId")
         original = _original_series_start(self.config.provider, row)
@@ -1094,7 +1136,7 @@ class CalendarClient:
                 params={"$select": params["$select"].removesuffix(",body")},
                 headers=headers,
             )
-        if row.get("id") != instance_id or _unavailable_event(self.config.provider, row):
+        if row.get("id") != instance_id or unavailable_event(self.config.provider, row):
             raise CalendarError("This event is no longer available in the calendar.", status=404)
 
         is_recurring: bool | None
@@ -1111,18 +1153,18 @@ class CalendarClient:
             ):
                 # Private details can be withheld on a shared calendar.
                 is_recurring = None
-            description, description_runs, body_links = _invitation_prose(
+            description, description_runs, body_links = invitation_prose(
                 row.get("description"), html=True, limit=8000
             )
-            location, location_runs, location_links = _invitation_prose(row.get("location"))
+            location, location_runs, location_links = invitation_prose(row.get("location"))
             provider_url = _detail_url(
                 row.get("htmlLink"), {"calendar.google.com", "www.google.com"}
             )
             meeting_url = _detail_url(row.get("hangoutLink"))
-            entries = _object(row.get("conferenceData")).get("entryPoints")
+            entries = provider_object(row.get("conferenceData")).get("entryPoints")
             if not meeting_url and isinstance(entries, list):
                 for entry in cast(list[object], entries):
-                    point = _object(entry)
+                    point = provider_object(entry)
                     if point.get("entryPointType") == "video" and (
                         link := _detail_url(point.get("uri"))
                     ):
@@ -1141,12 +1183,12 @@ class CalendarClient:
             else:
                 # A limited projection may omit both fields. Keep the synced answer available.
                 is_recurring = None
-            body = _object(row.get("body")) if include_body else {}
-            description, description_runs, body_links = _invitation_prose(
+            body = provider_object(row.get("body")) if include_body else {}
+            description, description_runs, body_links = invitation_prose(
                 body.get("content"), html=str(body.get("contentType")).lower() == "html", limit=8000
             )
-            venue = _object(row.get("location"))
-            location, location_runs, location_links = _invitation_prose(
+            venue = provider_object(row.get("location"))
+            location, location_runs, location_links = invitation_prose(
                 venue.get("displayName"), location_uri=venue.get("locationUri")
             )
             provider_url = _detail_url(
@@ -1159,7 +1201,7 @@ class CalendarClient:
                 },
             )
             meeting_url = _detail_url(
-                _object(row.get("onlineMeeting")).get("joinUrl")
+                provider_object(row.get("onlineMeeting")).get("joinUrl")
             ) or _detail_url(row.get("onlineMeetingUrl"))
         if not meeting_url:
             for candidate in (*location_links, *body_links):
@@ -1197,7 +1239,7 @@ class CalendarClient:
                         "Prefer": f'outlook.timezone="{zone}"',
                     },
                 )
-                if local.get("id") != instance_id or _unavailable_event("outlook", local):
+                if local.get("id") != instance_id or unavailable_event("outlook", local):
                     raise CalendarError(
                         "This event is no longer available in the calendar.", status=404
                     )
@@ -1227,7 +1269,7 @@ class CalendarClient:
                 start = item["start_date" if all_day else "start"]
                 end = item["end_date" if all_day else "end"]
         return {
-            "title": _detail_text(row.get("summary" if google else "subject")),
+            "title": detail_text(row.get("summary" if google else "subject")),
             "start": start,
             "end": end,
             "all_day": all_day,
@@ -1245,7 +1287,7 @@ class CalendarClient:
                     event_details_granted is None
                     and (
                         not include_body
-                        or not isinstance(_object(row.get("body")).get("content"), str)
+                        or not isinstance(provider_object(row.get("body")).get("content"), str)
                     )
                 )
             ),

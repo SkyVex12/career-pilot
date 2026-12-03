@@ -11,6 +11,7 @@ export type CalendarConnection = {
   selected_calendars: string[]; last_sync_at?: string | null; next_sync_at?: string | null;
   last_error?: string | null; authorization_pending?: boolean; outlook_read_consent_required?: boolean;
   event_details_granted?: boolean | null; shared_calendars_granted?: boolean | null; outlook_shared_consent_required?: boolean;
+  event_files_granted?: boolean | null; mail_threads_granted?: boolean | null;
 };
 
 export const accountKey = (c: CalendarConnection) => c.connection_id ?? c.provider;

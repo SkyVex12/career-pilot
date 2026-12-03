@@ -4,7 +4,8 @@ import { request as api } from "./api";
 import { useDataActivity } from "./usePolling";
 import "./syncedCalendar.css";
 
-import { CalendarEventDetails, type InvitationAccess } from "./CalendarEventDetails";
+import { CalendarEventDetails } from "./CalendarEventDetails";
+import type { EventAccess, EventPermission } from "./CalendarEventMaterials";
 import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarWeek } from "./CalendarWeek";
 import { IconButton } from "./ui";
@@ -18,7 +19,7 @@ const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "num
 const weekFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
 
 export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onEdit, onContextSaved, invitationAccess, onAllowDetails }: {
-  invitationAccess?: Record<string, InvitationAccess>; onAllowDetails?: (connectionId: string) => void;
+  invitationAccess?: Record<string, EventAccess>; onAllowDetails?: (connectionId: string, permission?: EventPermission) => void;
   onEdit?: (event: CalendarEditTarget) => void;
   refreshKey: number; onRefresh: () => void; refreshing: boolean;
   onStart?: (title: string, context: CalendarCallContext) => void; onContextSaved?: () => void;

@@ -250,6 +250,7 @@ export interface StartRequest {
   job_id: string | null;
   interview_id: string | null;
   meeting_title: string | null;
+  calendar_material_id?: string;
   /** A standup or meeting at a company: its pack and its memory. */
   employer_id?: string | null;
   agenda?: string | null;

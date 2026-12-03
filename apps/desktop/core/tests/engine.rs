@@ -53,6 +53,7 @@ async fn speech_from_the_fake_source_reaches_the_gateway() {
             employer_id: None,
             agenda: None,
             material_ids: vec![],
+            calendar_material_id: None,
             platform: "test".into(),
             client_version: "test".into(),
             store_transcript: false,

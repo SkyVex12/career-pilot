@@ -25,6 +25,7 @@ from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.routes.consent_view import prefers_html
 from copilot_core import calendars, profiles, seats, workplace
 from copilot_core.auth import Principal
+from copilot_core.calendar_material_context import file_access_granted
 from copilot_core.calendars import CalendarClient, CalendarError, Provider, ProviderConfig
 from copilot_core.db import Conn, user_tx
 from copilot_core.identities import normalize_email
@@ -97,8 +98,8 @@ def account_label(row: Any, cache: dict[str, Any]) -> str:
     return f"{provider} account {row['account_number']}"
 
 
-def cached_outlook_default(calendars_list: list[dict[str, Any]]) -> str | None:
-    # Old caches label only the default Outlook calendar with its owner's address.
+def cached_primary_id(calendars_list: list[dict[str, Any]]) -> str | None:
+    # Both providers mark the primary calendar with its owner's address.
     defaults = [item["id"] for item in calendars_list if item.get("account_label")]
     return defaults[0] if len(defaults) == 1 else None
 
@@ -175,9 +176,9 @@ async def mark_failed(
         )
 
 
-async def access_token(
+async def authorized_connection(
     svc: Services, account: Principal, client: CalendarClient, connection_id: UUID
-) -> tuple[str, Any, dict[str, Any], bool | None, bool | None]:
+) -> tuple[dict[str, Any], Any, dict[str, Any]]:
     # Serialize refresh-token rotation and commit it before subsequent provider calls,
     # so a failed event fetch cannot roll back a successfully rotated refresh token.
     async with svc.tx(account) as conn:
@@ -188,7 +189,12 @@ async def access_token(
         if float(tokens["expires_at"]) <= datetime.now(UTC).timestamp() + 60:
             previous = tokens
             tokens = await client.tokens(refresh_token=str(previous["refresh_token"]))
-            for grant in ("event_details_granted", "shared_calendars_granted"):
+            for grant in (
+                "event_details_granted",
+                "shared_calendars_granted",
+                "event_files_granted",
+                "mail_threads_granted",
+            ):
                 if grant in previous:
                     tokens.setdefault(grant, previous[grant])
             sealed, version = await svc.crypto.encrypt(
@@ -201,6 +207,13 @@ async def access_token(
                 version,
             )
         cache = await cache_of(svc, conn, account.user_id, row)
+    return tokens, row, cache
+
+
+async def access_token(
+    svc: Services, account: Principal, client: CalendarClient, connection_id: UUID
+) -> tuple[str, Any, dict[str, Any], bool | None, bool | None]:
+    tokens, row, cache = await authorized_connection(svc, account, client, connection_id)
     return (
         str(tokens["access_token"]),
         row,
@@ -222,6 +235,8 @@ async def list_connections(
                 "provider": provider,
                 "available": calendars.configured(provider) is not None,
                 "event_details_granted": None,
+                "event_files_granted": False,
+                "mail_threads_granted": False,
                 "shared_calendars_granted": None,
                 "outlook_shared_consent_required": False,
             }
@@ -245,7 +260,8 @@ async def list_connections(
                 cache = await cache_of(svc, conn, account.user_id, row)
                 details_granted = None
                 shared_granted = None
-                if provider == "outlook" and row["token_enc"] is not None:
+                tokens = {}
+                if row["token_enc"] is not None:
                     tokens = await token_of(svc, conn, account.user_id, row)
                     details_granted = tokens.get("event_details_granted")
                     shared_granted = tokens.get("shared_calendars_granted")
@@ -254,6 +270,8 @@ async def list_connections(
                         **base,
                         "connection_id": str(row["id"]),
                         "event_details_granted": details_granted,
+                        "event_files_granted": file_access_granted(provider, tokens),
+                        "mail_threads_granted": tokens.get("mail_threads_granted") is True,
                         "shared_calendars_granted": shared_granted,
                         "outlook_shared_consent_required": bool(
                             cache.get("shared_consent_calendars")
@@ -436,12 +454,16 @@ async def connect(
     add_account: bool = False,
     event_details: bool = False,
     shared_calendars: bool = False,
+    event_files: bool = False,
+    mail_threads: bool = False,
 ) -> dict[str, str]:
     config = config_of(provider)
     if shared_calendars and provider != "outlook":
         raise HTTPException(422, "Shared calendar consent applies only to Outlook")
     if connection_id is not None and add_account:
         raise HTTPException(422, "Choose an existing connection or add a new account")
+    if (event_files or mail_threads) and connection_id is None:
+        raise HTTPException(422, "Choose a connected account to grant access")
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(64)
     nonce = hashlib.sha256(state.encode()).hexdigest()
     async with svc.tx(account) as conn:
@@ -461,21 +483,26 @@ async def connect(
             )
         else:
             row = None
-        request_details = provider == "outlook" and event_details
-        outlook_read = request_details or shared_calendars or outlook_read_retry(row)
+        if (event_files or mail_threads) and (row is None or row["token_enc"] is None):
+            raise HTTPException(409, "Connect this calendar before granting access")
+        request_details = provider == "outlook" and (event_details or event_files)
         preserve = (
-            (request_details or shared_calendars)
+            (request_details or shared_calendars or event_files or mail_threads)
             and row is not None
             and row["token_enc"] is not None
         )
-        # Re-request an existing shared grant along with invitation access to keep the same rights.
-        if preserve and request_details and not shared_calendars:
-            previous_tokens = await token_of(svc, conn, account.user_id, row)
-            shared_calendars = previous_tokens.get("shared_calendars_granted") is True
         previous_default = None
         if preserve:
+            previous = await token_of(svc, conn, account.user_id, row)
+            shared_calendars |= previous.get("shared_calendars_granted") is True
+            request_details |= (
+                provider == "outlook" and previous.get("event_details_granted") is True
+            )
+            event_files |= file_access_granted(provider, previous)
+            mail_threads |= previous.get("mail_threads_granted") is True
             cache = await cache_of(svc, conn, account.user_id, row)
-            previous_default = cached_outlook_default(cache["calendars"])
+            previous_default = cached_primary_id(cache["calendars"])
+        outlook_read = request_details or shared_calendars or outlook_read_retry(row)
         if row is None:
             row_id = await conn.fetchval(
                 "insert into app.calendar_connections"
@@ -506,6 +533,8 @@ async def connect(
                     "outlook_read": outlook_read,
                     "event_details": request_details,
                     "shared_calendars": shared_calendars,
+                    "event_files": event_files,
+                    "mail_threads": mail_threads,
                     "preserve": preserve,
                     "previous_default": previous_default,
                     "nonce": nonce,
@@ -521,6 +550,8 @@ async def connect(
             choose_account=add_account,
             outlook_read=outlook_read,
             shared_calendars=shared_calendars,
+            event_files=event_files,
+            mail_threads=mail_threads,
         ),
         "connection_id": str(row_id),
     }
@@ -581,7 +612,7 @@ async def complete_callback(
                 row_id,
                 "Calendar authorization was declined",
                 pending["nonce"],
-                bool(pending.get("outlook_read")),
+                bool(pending.get("outlook_read") or pending.get("preserve")),
             )
         raise HTTPException(400, "Calendar authorization was declined")
     try:
@@ -592,6 +623,8 @@ async def complete_callback(
                 verifier=pending["verifier"],
                 outlook_read=pending.get("outlook_read", False),
                 shared_calendars=pending.get("shared_calendars", False),
+                event_files=pending.get("event_files", False),
+                mail_threads=pending.get("mail_threads", False),
             )
             available = await client.calendars(tokens["access_token"])
             if (
@@ -605,17 +638,26 @@ async def complete_callback(
                 raise CalendarError(
                     "Microsoft did not grant read access to invitation details.", status=403
                 )
+            if pending.get("event_files") and not file_access_granted(provider, tokens):
+                raise CalendarError("Event attachment access was not granted.", status=403)
+            if pending.get("mail_threads") and tokens.get("mail_threads_granted") is not True:
+                raise CalendarError("Email thread access was not granted.", status=403)
             if pending.get("preserve"):
                 previous_default = pending.get("previous_default")
                 if not previous_default:
                     old, _, _, _, _ = await access_token(svc, account, client, row_id)
-                    previous_default = await client.outlook_default_calendar(old)
-                new_default = cached_outlook_default(available)
-                if not new_default:
+                    previous_default = (
+                        await client.outlook_default_calendar(old)
+                        if provider == "outlook"
+                        else cached_primary_id(await client.calendars(old))
+                    )
+                new_default = cached_primary_id(available)
+                if not new_default and provider == "outlook":
                     new_default = await client.outlook_default_calendar(tokens["access_token"])
-                if previous_default != new_default:
+                if not previous_default or previous_default != new_default:
+                    name = "Google" if provider == "google" else "Outlook"
                     raise CalendarError(
-                        "Select the original Outlook account to change its permissions.", status=409
+                        f"Select the original {name} account to change its permissions.", status=409
                     )
         async with user_tx(svc.pool, account_id) as conn:
             # Check nonce again under lock: disconnect/reconnect during provider exchange
@@ -668,6 +710,9 @@ async def complete_callback(
             )
             await conn.execute(
                 "delete from app.calendar_series_setup where connection_id=$1", row_id
+            )
+            await conn.execute(
+                "delete from app.calendar_event_materials where connection_id=$1", row_id
             )
             cache_enc, cache_version = await svc.crypto.encrypt(
                 conn,
@@ -788,7 +833,7 @@ async def refresh_selected(
                     changed = True
                     break
                 # A denied folder cannot invalidate the other calendars on this mailbox.
-                default_id = cached_outlook_default(available)
+                default_id = cached_primary_id(available)
                 shared = by_id[calendar_id].get(
                     "is_shared", default_id is not None and calendar_id != default_id
                 )
@@ -1270,6 +1315,16 @@ async def event_context_detail(
     async with svc.tx(account) as conn:
         row = await connection(conn, provider, account.user_id, connection_id)
         event = await selected_event(svc, conn, account.user_id, row, calendar_id, instance_id)
+        material = await conn.fetchrow(
+            "select id,content_enc is not null as imported from app.calendar_event_materials"
+            " where account_id=$1 and profile_id=$2 and connection_id=$3"
+            " and calendar_id=$4 and instance_id=$5",
+            account.user_id,
+            user.user_id,
+            row["id"],
+            calendar_id,
+            instance_id,
+        )
         _, saved, revision = await saved_event_context(
             svc, conn, account.user_id, row["id"], user.user_id, calendar_id, instance_id
         )
@@ -1298,6 +1353,9 @@ async def event_context_detail(
     return {
         "calendar_id": calendar_id,
         "instance_id": instance_id,
+        "supports_call_materials": True,
+        "calendar_material_id": str(material["id"]) if material and material["imported"] else None,
+        "auto_import_materials": material is None,
         "call_context": target,
         "target_label": target_label,
         "material_labels": material_labels,

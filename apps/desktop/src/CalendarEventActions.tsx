@@ -18,6 +18,8 @@ export type CalendarCallContext = (
   spoken_language?: string;
   store_transcript?: boolean;
   guests?: PlannedGuest[];
+  /** Resolved for this occurrence at launch. Never saved as a series setting. */
+  calendar_material_id?: string;
 };
 
 type Event = {
@@ -36,16 +38,16 @@ export type CalendarEditTarget = Omit<Event, "call_context" | "is_recurring"> & 
   scope?: CalendarSetupScope;
 };
 
-function eventContextPath(event: Event, includeEvent = false) {
+function eventPath(event: Event, resource: "context" | "materials", includeEvent = false) {
   const query = new URLSearchParams({ connection_id: event.connection_id });
   if (includeEvent) {
     query.set("calendar_id", event.calendar_id); query.set("instance_id", event.instance_id);
   }
-  return `/calendars/${event.provider}/context?${query}`;
+  return `/calendars/${event.provider}/${resource}?${query}`;
 }
 
 export function saveEventCallContext(event: CalendarEditTarget, context: CalendarCallContext | null, scope: CalendarSetupScope) {
-  return request("PUT", eventContextPath(event), {
+  return request("PUT", eventPath(event, "context"), {
     calendar_id: event.calendar_id, instance_id: event.instance_id, call_context: context,
     ...(event.supports_series_setup && { scope }),
   });
@@ -68,28 +70,30 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
 }) {
   const current = event.call_context ?? null;
   const [saved, setSaved] = useState(current);
-  const version = contextVersion(current), readPath = eventContextPath(event, true);
+  const version = contextVersion(current), readPath = eventPath(event, "context", true);
   const active = useDataActivity();
   const latest = useRef({ active, onStart, onEdit, onSaved });
   latest.current = { active, onStart, onEdit, onSaved };
   const revision = useRef(0), checking = useRef(false);
   const [pending, setPending] = useState<"edit" | "start" | null>(null), [notice, setNotice] = useState("");
+  const [materialChoice, setMaterialChoice] = useState<"guests" | "unavailable" | null>(null);
   const editButton = useRef<HTMLButtonElement>(null), menuId = useId();
   const [scopeTarget, setScopeTarget] = useState<CalendarEditTarget | null>(null);
   const closeMenu = useCallback(() => setScopeTarget(null), []);
   useEffect(() => {
-    checking.current = false; setPending(null); setNotice(""); setScopeTarget(null);
+    checking.current = false; setPending(null); setNotice(""); setScopeTarget(null); setMaterialChoice(null);
     return () => { revision.current++; };
   }, [readPath, active]);
   useEffect(() => { setSaved(current); }, [readPath, version]);
 
-  const open = async (action: "edit" | "start") => {
+  const open = async (action: "edit" | "start", materialMode?: "private" | "without") => {
     if (!active || checking.current || (action === "start" ? !saved || !onStart : !onEdit)) return;
     const ticket = revision.current;
-    checking.current = true; setPending(action); setNotice("");
+    checking.current = true; setPending(action); setNotice(""); setMaterialChoice(null);
     try {
       const setup = await request<{
         call_context: CalendarCallContext | null; supports_series_setup?: boolean; is_recurring?: boolean | null;
+        supports_call_materials?: boolean; calendar_material_id?: string | null; auto_import_materials?: boolean;
       }>("GET", readPath, undefined, { refresh: true });
       if (ticket !== revision.current || !latest.current.active) return;
       const fresh = setup.call_context;
@@ -103,7 +107,29 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
         setSaved(fresh); latest.current.onSaved?.();
         setNotice(fresh ? "The saved context changed. Review it before starting." : "This event’s saved context was removed.");
       } else {
-        latest.current.onStart?.(event.title, fresh);
+        const autoImport = setup.supports_call_materials && setup.auto_import_materials;
+        if (!materialMode && fresh.guests?.length && (setup.calendar_material_id || autoImport)) {
+          setMaterialChoice("guests");
+          setNotice("This setup includes guests. Imported calendar materials are private to your account.");
+          return;
+        }
+        let id = materialMode === "without" ? null : setup.calendar_material_id;
+        if (!id && materialMode !== "without" && autoImport) {
+          try {
+            const imported = await request<{ calendar_material_id: string | null }>("POST",
+              eventPath(event, "materials", true), { automatic: true });
+            id = imported.calendar_material_id;
+          } catch {
+            if (ticket === revision.current && latest.current.active) {
+              setMaterialChoice("unavailable");
+              setNotice("Couldn’t import the invitation. Retry Start call or continue without these materials.");
+            }
+            return;
+          }
+          if (ticket !== revision.current || !latest.current.active) return;
+        }
+        const launch = materialMode === "private" ? { ...fresh, guests: [] } : fresh;
+        latest.current.onStart?.(event.title, id ? { ...launch, calendar_material_id: id } : launch);
       }
     } catch {
       if (ticket === revision.current) setNotice("Couldn’t load this event’s saved context. Try again.");
@@ -146,5 +172,12 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
       ? <Button variant="primary" {...start}>Start call</Button>
       : <IconButton label="Start call" className="calendar-start-call" {...start} />)}
     {notice && <span role="status">{notice}</span>}
+    {materialChoice && saved && onStart && <>
+      <Button variant="secondary" disabled={pending !== null} onClick={() => void open("start", "without")}>
+        {materialChoice === "guests" ? "Start with guests" : "Start without materials"}
+      </Button>
+      {materialChoice === "guests" && <Button variant="primary" disabled={pending !== null}
+        onClick={() => void open("start", "private")}>Start privately</Button>}
+    </>}
   </span>;
 }

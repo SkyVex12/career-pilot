@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::auth::TokenProvider;
 
 const JSON_TIMEOUT: Duration = Duration::from_secs(30);
+const CALENDAR_IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The header that names the app and its version to the API (protocol.schema.json,
 /// `ClientOutdated`).
 pub const CLIENT_HEADER: &str = "x-copilot-client";
@@ -169,11 +170,19 @@ impl ApiClient {
     /// One JSON request. `204` and empty bodies come back as `Value::Null`.
     pub async fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
         let url = format!("{}{path}", self.base);
+        let route = path.split('?').next().unwrap_or(path);
+        let timeout = if method == Method::POST
+            && matches!(route, "/calendars/google/materials" | "/calendars/outlook/materials")
+        {
+            CALENDAR_IMPORT_TIMEOUT
+        } else {
+            JSON_TIMEOUT
+        };
         for attempt in 0..2 {
             let mut req = self
                 .named(self.http.request(method.clone(), &url))
                 .bearer_auth(self.token(attempt > 0).await?)
-                .timeout(JSON_TIMEOUT);
+                .timeout(timeout);
             if let Some(body) = body {
                 req = req.json(body);
             }

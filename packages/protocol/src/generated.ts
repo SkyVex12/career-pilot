@@ -125,6 +125,10 @@ export interface SessionStart {
   /**
    * UUID (v7 for ids we generate), lowercase hex with dashes.
    */
+  calendar_material_id?: string;
+  /**
+   * UUID (v7 for ids we generate), lowercase hex with dashes.
+   */
   employer_id?: string;
   /**
    * The meeting's agenda or topic, as the user typed it; added to the meeting pack.
