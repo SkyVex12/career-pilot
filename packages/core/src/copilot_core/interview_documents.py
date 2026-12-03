@@ -32,7 +32,7 @@ async def load_selected(
         raise ValueError(f"Select at most {MAX_FOCUS_DOCUMENTS} interview documents.")
     rows = await conn.fetch(
         "select id, label, status from app.documents where user_id=$1"
-        " and application_id is not distinct from $2::uuid and kind='interview_document'"
+        " and (application_id is null or application_id=$2::uuid) and kind='interview_document'"
         " and id=any($3::uuid[])",
         user_id, application_id, ids,
     )  # fmt: skip

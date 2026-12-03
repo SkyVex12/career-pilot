@@ -1,0 +1,109 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { PaneDivider } from "../src/PaneDivider";
+
+function split(pane: "notes" | "transcript", { width = 640, height = 420, defaultPercent = 30 } = {}) {
+  let resize = () => {};
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: () => void) { resize = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  const variable = `--ov-${pane}-size`;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    const container = this.dataset.part === "container";
+    const ratio = parseFloat(this.parentElement?.style.getPropertyValue(variable) || String(defaultPercent)) / 100;
+    return { width: container ? width : width * ratio, height: container ? height : height * ratio } as DOMRect;
+  });
+  const view = render(<div data-part="container" style={{ display: "flex", flexDirection: pane === "notes" ? "column" : "row" }}>
+    <section /><PaneDivider pane={pane} label="Resize pane" /><section />
+  </div>);
+  const handle = screen.getByRole("separator", { name: "Resize pane" });
+  const parent = handle.parentElement!;
+  function setDirection(direction: "column" | "row") {
+    parent.style.flexDirection = direction;
+    act(() => resize());
+  }
+  function pointer(type: string, pointerId: number, x: number, y = 0, button = 0) {
+    const event = new MouseEvent(type, { clientX: x, clientY: y, button, bubbles: true, cancelable: true });
+    Object.defineProperty(event, "pointerId", { value: pointerId });
+    fireEvent(handle, event);
+  }
+  return { handle, parent, setDirection, pointer, unmount: view.unmount, size: () => parseFloat(parent.style.getPropertyValue(variable)) };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it("bounds keyboard adjustments and restores each orientation independently", () => {
+  const { handle, setDirection, size } = split("transcript", { width: 610 });
+  expect(handle).toHaveAttribute("aria-orientation", "vertical");
+  expect(handle).toHaveAttribute("aria-valuenow", "30");
+  fireEvent.keyDown(handle, { key: "Home" });
+  expect(handle.getAttribute("aria-valuenow")).toBe(handle.getAttribute("aria-valuemin"));
+  expect(size()).toBe(12);
+  fireEvent.keyDown(handle, { key: "ArrowRight" });
+  expect(size()).toBe(17);
+  fireEvent.keyDown(handle, { key: "ArrowUp" });
+  expect(size()).toBe(17);
+  setDirection("column");
+  expect(handle).toHaveAttribute("aria-orientation", "horizontal");
+  expect(handle).toHaveAttribute("aria-valuenow", "30");
+  fireEvent.keyDown(handle, { key: "End" });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  expect(size()).toBe(85);
+  setDirection("row");
+  expect(size()).toBe(17);
+  setDirection("column");
+  expect(size()).toBe(85);
+});
+
+it("resizes Notes with the active pointer and preserves its bounded size across remounts", () => {
+  localStorage.setItem("copilot.overlay.notes.horizontal", "500");
+  const { handle, parent, pointer, size, unmount } = split("notes");
+  expect(size()).toBe(62);
+  pointer("pointerdown", 1, 100, 200, 2);
+  pointer("pointermove", 1, 100, 300);
+  expect(size()).toBe(62);
+  pointer("pointerdown", 2, 100, 200);
+  expect(handle).toHaveFocus();
+  pointer("pointerdown", 3, 100, 200);
+  pointer("pointermove", 3, 100, 10);
+  expect(size()).toBe(62);
+  pointer("pointermove", 2, 200, 158);
+  expect(size()).toBeCloseTo(52);
+  pointer("pointerup", 2, 200, 158);
+  pointer("pointermove", 2, 100, 30);
+  expect(size()).toBeCloseTo(52);
+  unmount();
+  expect(parent.style.getPropertyValue("--ov-notes-size")).toBe("");
+  expect(split("notes").size()).toBeCloseTo(52);
+});
+
+it("preserves the old drag on its own axis if the layout stacks before pointer release", () => {
+  localStorage.setItem("copilot.overlay.transcript.horizontal", "48");
+  const { handle, setDirection, pointer, size } = split("transcript");
+  pointer("pointerdown", 4, 100);
+  pointer("pointermove", 4, 164);
+  expect(size()).toBe(40);
+  setDirection("column");
+  expect(size()).toBe(48);
+  pointer("lostpointercapture", 4, 100, 220);
+  expect(handle).toHaveAttribute("aria-valuenow", "48");
+  setDirection("row");
+  expect(size()).toBe(40);
+});
+
+it("keeps an out-of-range default and a canceled drag inside the accessible bounds", () => {
+  localStorage.setItem("copilot.overlay.transcript.vertical", "invalid");
+  const { handle, pointer, size } = split("transcript", { width: 320, defaultPercent: 5 });
+  expect(handle).toHaveAttribute("aria-valuemin", "22");
+  expect(size()).toBe(22);
+  pointer("pointerdown", 1, 0);
+  pointer("pointermove", 1, 1000);
+  pointer("pointercancel", 1, 1000);
+  expect(size()).toBe(85);
+  expect(localStorage.getItem("copilot.overlay.transcript.vertical")).toBe("85");
+});

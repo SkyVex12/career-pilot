@@ -36,7 +36,7 @@ it("opens recurring setup immediately while the original invitation and saved se
   ipc.api("GET", apiSetup, () => new Promise(() => {}));
   const synced = { ...event, is_recurring: true, supports_series_setup: true, setup_version: "synced", call_context: null };
   render(<CalendarEventDetails event={synced} {...props} />);
-  const configure = screen.getByRole("button", { name: "Set up call" });
+  const configure = screen.getByRole("button", { name: "Set up session" });
   fireEvent.click(configure);
   expect(configure).not.toHaveAttribute("aria-busy");
   fireEvent.click(screen.getByRole("menuitem", { name: "Entire series" }));
@@ -134,12 +134,12 @@ it("shows the original invitation with a one-line work setup and starts with the
   expect(opens()).toEqual([{ cmd: "open_calendar_meeting_url", args: { url: original.meeting_url } }]);
   expect(props.onStart).not.toHaveBeenCalled();
   const [setupRegion, invitationRegion] = within(dialog).getAllByRole("region");
-  expect(setupRegion).toHaveAccessibleName("CoRuby call setup");
+  expect(setupRegion).toHaveAccessibleName("CoRuby session setup");
   expect(invitationRegion).toHaveAccessibleName("Calendar invitation");
   const setup = within(setupRegion);
   expect(setup.getByRole("button", { name: "Edit setup" })).toHaveTextContent("Edit setup");
-  const start = setup.getByRole("button", { name: "Start call" });
-  expect(start).toHaveTextContent("Start call");
+  const start = setup.getByRole("button", { name: "Start session" });
+  expect(start).toHaveTextContent("Start session");
   expect(start).toHaveClass("ui-btn-primary");
   expect(setup.getByRole("heading", { name: "Work at Acme Studio" })).toBeVisible();
   expect(setupRegion).not.toHaveTextContent(/Budget sign-off|Budget brief|Riley|Focused documents|Answer format/);
@@ -157,7 +157,7 @@ it.each([
   ipc.api("GET", apiEvent, () => original);
   ipc.api("GET", apiSetup, () => ({ call_context: context, target_label: target, is_recurring: true, setup_scope: "series" }));
   render(<CalendarEventDetails event={event} {...callbacks()} />);
-  const setup = within(screen.getByRole("region", { name: "CoRuby call setup" }));
+  const setup = within(screen.getByRole("region", { name: "CoRuby session setup" }));
   expect(await setup.findByRole("heading", { name: heading })).toBeVisible();
   expect(setup.queryByText("Applies to")).toBeNull();
 });
@@ -207,11 +207,11 @@ Schedule: ${shortHost}. Contact user@www.example.test or refer to sub.www.exampl
 it("uses the full provider destination behind short description and location labels", async () => {
   const documentUrl = "https://docs.example.test/report?document=" + "d".repeat(220);
   const venue = "https://venue.example.test/directions?reservation=" + "r".repeat(510);
-  const plain = "Read the agenda, then call reception. Displayed as text: https://example.test/incomplete";
+  const plain = "Read the agenda, then session reception. Displayed as text: https://example.test/incomplete";
   ipc.api("GET", apiEvent, () => ({
     ...original, provider_url: null, meeting_url: null, description: plain, location: "Atlas boardroom",
     description_runs: [{ text: "Read " }, { text: "the agenda", href: documentUrl }, { text: ", then " },
-      { text: "call reception", href: "tel:+15555550100" }, { text: ". Displayed as text: https://example.test/incomplete" }],
+      { text: "session reception", href: "tel:+15555550100" }, { text: ". Displayed as text: https://example.test/incomplete" }],
     location_runs: [{ text: "Atlas boardroom", href: venue }],
   }));
   ipc.api("GET", apiSetup, () => none);
@@ -252,10 +252,10 @@ it("offers call setup above an unconfigured invitation and opens the editor for 
   ipc.api("GET", apiSetup, () => none);
   render(<CalendarEventDetails event={event} {...props} />);
   const dialog = await screen.findByRole("dialog", { name: original.title });
-  const panel = within(within(dialog).getByRole("region", { name: "CoRuby call setup" }));
-  const setUp = panel.getByRole("button", { name: "Set up call" });
-  expect(setUp).toHaveTextContent("Set up call");
-  expect(panel.queryByRole("button", { name: "Start call" })).toBeNull();
+  const panel = within(within(dialog).getByRole("region", { name: "CoRuby session setup" }));
+  const setUp = panel.getByRole("button", { name: "Set up session" });
+  expect(setUp).toHaveTextContent("Set up session");
+  expect(panel.queryByRole("button", { name: "Start session" })).toBeNull();
   await userEvent.click(setUp);
   expect(props.onEdit).toHaveBeenCalledWith({
     provider: event.provider, connection_id: event.connection_id, calendar_id: event.calendar_id,
@@ -350,9 +350,9 @@ it("retries the two sources independently, keeping the synced title and cached s
     expect(button.querySelector("svg")).toBeTruthy();
   }
   await user.click(retrySetup);
-  expect(await within(dialog).findByText("No call context saved for this event.")).toBeVisible();
+  expect(await within(dialog).findByText("No session context saved for this event.")).toBeVisible();
   expect(eventReads).toBe(1);
-  expect(within(dialog).queryByRole("button", { name: "Start call" })).toBeNull();
+  expect(within(dialog).queryByRole("button", { name: "Start session" })).toBeNull();
   await user.click(retryInvitation);
   expect(await screen.findByRole("dialog", { name: original.title })).toBeVisible();
   expect(setupReads).toBe(2);

@@ -30,9 +30,9 @@ async def live(svc: Services, account: Principal, user: Principal, sid: UUID) ->
         or state.get("user_id") != str(user.user_id)
         or state.get("private_context_account_id") not in (None, "", str(account.user_id))
     ):
-        raise HTTPException(404, "No desktop call for this account and profile")
+        raise HTTPException(404, "No desktop session for this account and profile")
     if state.get("status") in (None, "ended"):
-        raise HTTPException(409, "The desktop call has ended")
+        raise HTTPException(409, "The desktop session has ended")
     if state.get("platform") == "mobile_in_person" or state.get("client_version", "").startswith(
         "mobile-"
     ):
@@ -55,7 +55,7 @@ async def current_sessions(svc: SvcDep, account: AccountDep, user: UserDep) -> d
             {
                 "session_id": str(sid),
                 "profile_id": str(user.user_id),
-                "title": state.get("title") or "Live call",
+                "title": state.get("title") or "Live session",
                 "mode": state.get("mode", "interview"),
                 "spoken_language": state.get("spoken_language") or None,
                 "audio_source": "desktop",

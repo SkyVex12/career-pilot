@@ -260,7 +260,7 @@ impl AppState {
     /// until the returned guard drops.
     fn begin_start(&self) -> Res<Starting<'_>> {
         if shutdown::pending(&self.handle) {
-            return Err("Finish ending the current call before starting another.".into());
+            return Err("Wait for this session to end before starting another.".into());
         }
         let running = self.engine.lock().unwrap().is_some();
         self.gate.begin_start(running).map_err(str::to_string)
@@ -1474,7 +1474,7 @@ async fn launch(
 ) -> Res<()> {
     let _starting = state.begin_start()?;
     if state.seat.lock().unwrap().is_some() {
-        return Err("Stop assisting before you start your own call.".into());
+        return Err("Stop assisting before you start your own session.".into());
     }
     let tokens = state.tokens()?;
     tokens.current().await.map_err(|e| e.to_string())?;
@@ -1876,7 +1876,7 @@ struct SeatJoinRequest {
 #[tauri::command]
 async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoinRequest) -> Res<()> {
     if state.engine.lock().unwrap().is_some() {
-        return Err("End your own call before you join someone else's.".into());
+        return Err("End your session before joining someone else's.".into());
     }
     if let Some(old) = state.seat.lock().unwrap().take() {
         old.leave();
@@ -1941,7 +1941,7 @@ fn seat_note(state: State<'_, AppState>, text: String) -> Res<Uuid> {
     if text.is_empty() || text.chars().count() > 1000 {
         return Err("A note is 1 to 1,000 characters.".into());
     }
-    let seat = state.seat.lock().unwrap().clone().ok_or("not watching a call")?;
+    let seat = state.seat.lock().unwrap().clone().ok_or("No session is open for viewing")?;
     Ok(seat.note(text))
 }
 

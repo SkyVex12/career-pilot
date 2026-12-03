@@ -91,12 +91,20 @@ def stop_clock(state: dict[str, Any]) -> None:
     state["running_since"] = None
 
 
+def finish(state: dict[str, Any]) -> None:
+    if state["status"] != "finished":
+        state["ended_at"] = now()
+    stop_clock(state)
+    state["status"] = "finished"
+    state["pending"] = None
+
+
 def current(state: dict[str, Any], qid: str | None = None) -> dict[str, Any]:
     selected = qid or state.get("current_question_id")
     for question in state["questions"]:
         if question["id"] == selected:
             return question
-    raise PracticeError("Question is unavailable in this practice session")
+    raise PracticeError("This question is unavailable in this mock interview.")
 
 
 def new_state(
@@ -156,13 +164,11 @@ def reduce(state: dict[str, Any], action: Action) -> bool:
         question["saved_for_later"] = not question["saved_for_later"]
         return False
     if name == "finish":
-        stop_clock(state)
-        state["status"] = "finished"
-        state["pending"] = None
+        finish(state)
         return False
     if name == "pause":
         if state["status"] == "finished":
-            raise PracticeError("This practice is finished")
+            raise PracticeError("This mock interview is finished.")
         stop_clock(state)
         state["status"] = "paused"
         return False
@@ -185,11 +191,12 @@ def reduce(state: dict[str, Any], action: Action) -> bool:
         question["sample"] = None
         state["current_question_id"] = question["id"]
         state["status"] = "answering"
+        state.pop("ended_at", None)
         state["pending"] = None
         state["running_since"] = now()
         return False
     if state["status"] != "answering":
-        raise PracticeError("Wait for the current question, or resume practice first")
+        raise PracticeError("Wait for the current question, or resume your mock interview first.")
     question = current(state)
     if action.question_id and str(action.question_id) != question["id"]:
         raise PracticeError("This is no longer the active question")
@@ -218,7 +225,7 @@ def reduce(state: dict[str, Any], action: Action) -> bool:
             return False
         state["pending"] = {"kind": name, "question_id": question["id"]}
     else:
-        raise PracticeError("Unsupported practice action")
+        raise PracticeError("Unsupported mock interview action")
     state["status"] = "processing"
     return True
 
@@ -331,9 +338,7 @@ def apply_result(state: dict[str, Any], result: dict[str, Any]) -> None:
             state["questions"]
         ) >= min(20, max(3, state["setup"]["duration_minutes"] // 2))
         if finished and kind != "plan":
-            stop_clock(state)
-            state["status"] = "finished"
-            state["pending"] = None
+            finish(state)
             return
         if kind != "plan" or not state["questions"]:
             text = result.get("question")

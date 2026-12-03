@@ -76,7 +76,7 @@ ${JSON.stringify({ request_id:r.id, request_revision:r.request_revision, scope:r
   return <section className="personal-ai-workspace feature-page">
     <WorkSyncSetup companyName={companyName} companyId={companyId} setup={setup} state={connectionsState} retry={() => void loadConnections().catch(() => {})} />
     <header className="feature-heading"><div><h2>Private preparation briefs</h2><p>Prepare a private brief with the AI you already use.</p></div><Button variant={creating ? "ghost" : "secondary"} aria-expanded={creating} onClick={() => setCreating(!creating)}>{creating ? "Cancel request" : "Prepare context"}</Button></header>
-    <p className="feature-footnote">Briefs stay private to your account and can inform Ask, practice, and calls. They do not change approved resume facts.</p>
+    <p className="feature-footnote">Briefs stay private to your account and can inform Ask, practice, and sessions. They do not change approved resume facts.</p>
     {error && <Banner tone="danger" title="Could not complete the request">{error}</Banner>}
     {creating && <Card className="personal-ai-create" title="Preparation request">
       <div className="personal-ai-form">

@@ -57,7 +57,7 @@ export function InPerson({
     [recording, setRecording] = useState(false),
     [channel, setChannel] = useState<0 | 1>(0),
     [retain, setRetain] = useState(false),
-    [title, setTitle] = useState("In-person meeting"),
+    [title, setTitle] = useState("In-person work session"),
     [mode, setMode] = useState<"interview" | "meeting">("meeting"),
     [application, setApplication] = useState(""),
     [interviewId, setInterviewId] = useState(""),
@@ -132,7 +132,7 @@ export function InPerson({
       if (results[1].status === "fulfilled") setCompanies(results[1].value);
       if (results.some((result) => result.status === "rejected"))
         setContextError(
-          "Some call context could not be loaded. You can still start with your profile context.",
+          "Some session context could not be loaded. You can still start with your profile context.",
         );
     });
     return () => {
@@ -764,7 +764,7 @@ export function InPerson({
             value={mode}
             options={[
               { value: "interview", label: "For interviews" },
-              { value: "meeting", label: "For work" },
+              { value: "meeting", label: "Work" },
             ]}
             disabled={connecting}
             onChange={(value) => {
@@ -781,7 +781,7 @@ export function InPerson({
                 label:
                   mode === "interview"
                     ? "General interview · profile context"
-                    : "General meeting",
+                    : "Work session",
               },
               ...(mode === "interview" ? applications : companies),
             ]}
@@ -850,10 +850,10 @@ export function InPerson({
             disabled={connecting}
           />
           <Field
-            label={mode === "interview" ? "Interview title" : "Meeting title"}
+            label={mode === "interview" ? "Interview title" : "Work session title"}
           >
             <Input
-              placeholder="Meeting title"
+              placeholder="Session title"
               value={title}
               onChangeText={setTitle}
             />
@@ -936,9 +936,9 @@ export function InPerson({
           />
           <Txt muted accessibilityLiveRegion="polite" style={{ fontSize: 12 }}>
             {languageChanging
-              ? "Changing the call language…"
+              ? "Changing the session language…"
               : !live.languageSwitching
-                ? "This server does not support changing the language during a call."
+                ? "This server does not support changing the language during a session."
                 : "Finish the recorded turn before switching languages. New speech and answers use the new language."}
           </Txt>
           <Field label="Who is speaking?">

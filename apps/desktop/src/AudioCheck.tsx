@@ -74,9 +74,9 @@ export function DeviceTest({
         </Button>
       </div>
       <div className={stableLayout ? "device-feedback" : "device-feedback-flow"}>
-        {stableLayout && status && <Tooltip content={line}><button type="button" className={`device-status ${tone}`} aria-label={`${part === "mic" ? "Microphone" : "Call audio"} test: ${status}`}>{ok === true ? "✓ " : ok === false || check.state === "failed" ? "! " : ""}{status}</button></Tooltip>}
+        {stableLayout && status && <Tooltip content={line}><button type="button" className={`device-status ${tone}`} aria-label={`${part === "mic" ? "Microphone" : "Session audio"} test: ${status}`}>{ok === true ? "✓ " : ok === false || check.state === "failed" ? "! " : ""}{status}</button></Tooltip>}
         {(running || stableLayout) && (
-          <div className="device-meter" style={!running ? { visibility: "hidden" } : undefined} aria-hidden={!running} role="meter" aria-label={part === "mic" ? "Microphone level" : isMac() ? "System audio level" : "Call audio level"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(meterFill(partLevel(part, check.state === "running" ? check.meter : null)) * 100)}>
+          <div className="device-meter" style={!running ? { visibility: "hidden" } : undefined} aria-hidden={!running} role="meter" aria-label={part === "mic" ? "Microphone level" : isMac() ? "System audio level" : "Session audio level"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(meterFill(partLevel(part, check.state === "running" ? check.meter : null)) * 100)}>
             <div className="device-meter-fill" style={{ width: `${Math.round(meterFill(partLevel(part, check.state === "running" ? check.meter : null)) * 100)}%` }} />
           </div>
         )}

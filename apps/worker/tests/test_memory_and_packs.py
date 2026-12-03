@@ -46,12 +46,11 @@ async def test_selected_interview_files_are_readable_only_in_scope_and_recover_f
     stack: Stack, tmp_path: Path
 ) -> None:
     uid, outsider = await stack.new_user(), await stack.new_user()
-    role = uuid4()
-    await stack.admin.execute(
+    role, other_role = uuid4(), uuid4()
+    await stack.admin.executemany(
         "insert into app.applications(id,user_id,company,role,jd_text)"
         " values($1,$2,'Acme','Designer','Design products.')",
-        role,
-        uid,
+        [(role, uid), (other_role, uid)],
     )
     source = tmp_path / "brief.md"
     source.write_text("Interview panel will discuss packaging.", encoding="utf-8")
@@ -60,17 +59,36 @@ async def test_selected_interview_files_are_readable_only_in_scope_and_recover_f
         "update app.documents set application_id=$2, label='brief.md' where id=$1", doc, role
     )
     await stack.run(jobs.envelope("memory.extract", str(doc), uid, {"document_id": str(doc)}))
+    portfolio = tmp_path / "portfolio.md"
+    portfolio.write_text("My portfolio.", encoding="utf-8")
+    general = await stack.upload(uid, "interview_document", portfolio, "text/markdown")
+    await stack.admin.execute("update app.documents set label='portfolio.md' where id=$1", general)
+    await stack.run(
+        jobs.envelope("memory.extract", str(general), uid, {"document_id": str(general)})
+    )
     cache, queue = stack.ctx.valkey, jobs.MemoryJobQueue()
     pool = await create_pool(as_role(stack.url, "app_gateway"))
     try:
         async with user_tx(pool, uid) as conn:
             content = await interview_documents.load_selected(conn, uid, role, [doc], cache, queue)
             assert content == "brief.md\nInterview panel will discuss packaging."
-            with pytest.raises(ValueError, match="unavailable"):
-                await interview_documents.load_selected(conn, uid, None, [doc], cache, queue)
+            shared = "portfolio.md\nMy portfolio."
+            assert await interview_documents.load_selected(
+                conn, uid, role, [general, doc], cache, queue
+            ) == f"{shared}\n\n{content}"
+            for application in (None, other_role):
+                assert await interview_documents.load_selected(
+                    conn, uid, application, [general], cache, queue
+                ) == shared
+                with pytest.raises(ValueError, match="unavailable"):
+                    await interview_documents.load_selected(
+                        conn, uid, application, [general, doc], cache, queue
+                    )
         async with user_tx(pool, outsider) as conn:
             with pytest.raises(ValueError, match="unavailable"):
                 await interview_documents.load_selected(conn, outsider, role, [doc], cache, queue)
+            with pytest.raises(ValueError, match="unavailable"):
+                await interview_documents.load_selected(conn, outsider, None, [general], cache, queue)
         await cache.delete(keys.interview_document(uid, doc))
         async with user_tx(pool, uid) as conn:
             with pytest.raises(interview_documents.DocumentsPreparing, match="Preparing"):

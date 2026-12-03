@@ -23,11 +23,11 @@ export function packLabel(state: PackState | null | undefined): { text: string; 
     case "ready":
       return { text: "Pack ready", tone: "ok" };
     case "building":
-      return { text: "Pack building (the call can start now)", tone: "busy" };
+      return { text: "Pack building (the session can start now)", tone: "busy" };
     case "stale":
-      return { text: "Pack from older notes (the call can start now)", tone: "busy" };
+      return { text: "Pack from older notes (the session can start now)", tone: "busy" };
     default:
-      return { text: "No pack yet (built when the call starts)", tone: "off" };
+      return { text: "No pack yet (built when the session starts)", tone: "off" };
   }
 }
 

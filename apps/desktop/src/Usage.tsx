@@ -27,7 +27,7 @@ export function useUsageTotals(sessionId: string | null = null, active = true, r
     try {
       const data = await rest.usageTotals(sessionId, { wake });
       if (current.current !== owner) return true;
-      if (data.session_id !== sessionId) throw new Error("Usage response belongs to another call");
+      if (data.session_id !== sessionId) throw new Error("Usage response belongs to another session");
       setState({ owner, data, error: false, refused: false });
       return true;
     } catch (error) {
@@ -76,7 +76,7 @@ export function RemainingMinutes({ onOpen, current = false }: { onOpen: () => vo
     assigned == null ? null : `${assigned.toLocaleString()} minutes assigned to your account.`,
     error && remaining != null ? "Waiting for an update." : null].filter(Boolean).join("\n");
   return <button type="button" id="workspace-credits" className="desktop-minutes" data-balance={state} onClick={onOpen}
-    aria-current={current ? "page" : undefined} aria-label={`Meeting credits, ${saved ? "last known balance, " : ""}${balance}`}
+    aria-current={current ? "page" : undefined} aria-label={`Session credits, ${saved ? "last known balance, " : ""}${balance}`}
     title={`View credits and usage\n${title}`}>
     <Icon name="clock" size={13} />
     <span className="desktop-minutes-label" aria-hidden="true">Credits</span>
@@ -113,8 +113,8 @@ export function LiveUsage({ session, compact = false }: { session: SessionView; 
   const paused = session.running && session.connection?.state !== "live";
   const note = paused ? "Connection paused; reconnect time is excluded." : "Includes silence while connected. Updates periodically.";
   if (compact) return <LiveCallTimer key={session.sessionId} session={session} data={data} error={error} />;
-  return <div className="usage-summary" role="group" aria-label="This call's consumed minutes">
-    <span className="ui-num">{minutes !== null ? <><strong>{minutes}</strong> minutes used this call <span className="usage-total">· {connectedMinutes(data!.total_seconds)} total minutes used</span></> : error ? "Usage is temporarily unavailable." : "Loading consumed minutes…"}</span>
+  return <div className="usage-summary" role="group" aria-label="This session's consumed minutes">
+    <span className="ui-num">{minutes !== null ? <><strong>{minutes}</strong> minutes used this session <span className="usage-total">· {connectedMinutes(data!.total_seconds)} total minutes used</span></> : error ? "Usage is temporarily unavailable." : "Loading consumed minutes…"}</span>
     <span className="usage-note">{note} {error && data ? "Waiting for an update." : "Confirmed time only."}</span>
   </div>;
 }
@@ -160,10 +160,10 @@ function LiveCallTimer({ session, data, error }: { session: SessionView; data: U
   }, [connected, visible, data]);
 
   const note = session.running
-    ? connected ? "Connected call time. Updates every second." : "Timer paused while reconnecting."
-    : "Final connected call time.";
+    ? connected ? "Connected session time. Updates every second." : "Timer paused while reconnecting."
+    : "Final connected session time.";
   const account = data ? " Recorded account total: " + connectedMinutes(data.total_seconds) + " minutes." : "";
-  return <span className="ov-usage ui-num" role="timer" aria-label="Call duration" aria-live="off" title={note + account + (error ? " Waiting for a usage update." : "")}>
+  return <span className="ov-usage ui-num" role="timer" aria-label="Session duration" aria-live="off" title={note + account + (error ? " Waiting for a usage update." : "")}>
     {connectedDuration(seconds)}
   </span>;
 }

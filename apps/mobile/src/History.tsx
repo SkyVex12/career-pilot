@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { randomUUID } from "expo-crypto";
 import { Alert, AppState, View } from "react-native";
 import { Api } from "./api";
 import { RequestScope } from "./requestScope";
@@ -22,17 +23,29 @@ import {
 import {
   meetingContext,
   meetingKey,
-  parseCall,
+  historyDetailPath,
+  historyMetadata,
+  parseHistoryDetail,
+  sessionModeLabel,
+  sessionStatusLabel,
   parseCalls,
   parsePreparation,
   parseSources,
   parseTranscript,
   type Call,
+  type HistorySelection,
+  type SavedSession,
   type PreparationData,
   type PreparationItem,
   type Segment,
 } from "./historyData";
 import type { ImportedQuestion } from "./Practice";
+import { InterviewFeedback } from "./InterviewFeedback";
+import {
+  parsePracticeSession,
+  practiceOperation,
+  type PracticeOperation,
+} from "./practiceState";
 import { CalendarConnections } from "./CalendarConnections";
 import { clearCalendarPreparation, type CalendarChange } from "./calendarData";
 import { FloatingNotice } from "./FloatingNotice";
@@ -50,14 +63,22 @@ export function History({
   api,
   practice,
   onAsk,
+  initialInterviewId,
+  onContinueInterview,
 }: {
   api: Api;
   practice: (q: ImportedQuestion) => void;
   onAsk?: (sessionId: string) => void;
+  initialInterviewId?: string;
+  onContinueInterview: (id: string) => void;
 }) {
   const [calls, setCalls] = useState<Call[]>([]),
-    [call, setCall] = useState<Call | null>(null),
-    [selected, setSelected] = useState<string | null>(null),
+    [call, setCall] = useState<SavedSession | null>(null),
+    [selected, setSelected] = useState<HistorySelection | null>(() =>
+      initialInterviewId
+        ? { id: initialInterviewId, mode: "mock_interview" }
+        : null,
+    ),
     [segments, setSegments] = useState<Segment[]>([]),
     [stored, setStored] = useState(true),
     [transcriptLoaded, setTranscriptLoaded] = useState(false),
@@ -68,6 +89,7 @@ export function History({
     [loading, setLoading] = useState(false),
     [opening, setOpening] = useState(false),
     [deleting, setDeleting] = useState(false),
+    [updatingQuestion, setUpdatingQuestion] = useState(false),
     [query, setQuery] = useState(""),
     [foreground, setForeground] = useState(
       AppState.currentState !== "background" &&
@@ -77,6 +99,8 @@ export function History({
     selection = useRef(new RequestScope()),
     transcriptRead = useRef(new RequestScope()),
     mutation = useRef(new RequestScope()),
+    questionOperation = useRef<PracticeOperation | null>(null),
+    updating = useRef(false),
     revision = useRef(0),
     detailRevision = useRef(0),
     alive = useRef(true);
@@ -89,7 +113,7 @@ export function History({
         if (!more) await api.syncDomain("history", signal, fresh);
         return parseCalls(
           await api.request(
-            `/sessions${more && cursor ? `?cursor=${encodeURIComponent(cursor)}` : more && before ? `?before=${encodeURIComponent(before)}` : ""}`,
+            `/sessions?include_mock=true${more && cursor ? `&cursor=${encodeURIComponent(cursor)}` : more && before ? `&before=${encodeURIComponent(before)}` : ""}`,
             undefined,
             "GET",
             true,
@@ -97,14 +121,18 @@ export function History({
             true,
             api.profile,
             undefined,
-            fresh ? "reload" : "default",
+            "no-store",
           ),
         );
       });
       if (!d) return;
       setCalls((old) =>
         more
-          ? [...new Map([...old, ...d.sessions].map((c) => [c.id, c])).values()]
+          ? [
+              ...new Map(
+                [...old, ...d.sessions].map((c) => [historyDetailPath(c), c]),
+              ).values(),
+            ]
           : d.sessions,
       );
       setBefore(d.next_before);
@@ -144,23 +172,18 @@ export function History({
     };
   }, [api]);
   useEffect(() => {
-    let active = true;
-    if (foreground)
-      void refresh().then(() => {
-        if (active && selected) void open(selected, true);
-      });
-    else {
+    if (foreground) {
+      void refresh();
+      if (selected) void open(selected, true);
+    } else {
       listing.current.invalidate();
       selection.current.invalidate();
       transcriptRead.current.invalidate();
     }
-    return () => {
-      active = false;
-    };
   }, [api, foreground]);
-  async function open(id: string, fresh = false) {
+  async function open(row: HistorySelection, fresh = false) {
     const ticket = ++detailRevision.current;
-    setSelected(id);
+    setSelected(row);
     setCall(null);
     setSegments([]);
     transcriptRead.current.invalidate();
@@ -171,7 +194,7 @@ export function History({
     try {
       const result = await selection.current.run(async (signal) => {
         const detail = await api.request(
-          `/sessions/${encodeURIComponent(id)}`,
+          historyDetailPath(row),
           undefined,
           "GET",
           true,
@@ -181,12 +204,7 @@ export function History({
           undefined,
           fresh ? "reload" : "default",
         );
-        const parsed = parseCall(detail);
-        if (parsed.id !== id)
-          throw new Error(
-            "The server returned a different saved call. Please retry.",
-          );
-        return parsed;
+        return parseHistoryDetail(row, detail);
       });
       if (!result) return;
       setCall(result);
@@ -197,8 +215,9 @@ export function History({
     }
   }
   async function loadTranscript() {
-    if (!selected || transcriptLoading) return;
-    const id = selected,
+    if (!selected || selected.mode === "mock_interview" || transcriptLoading)
+      return;
+    const id = selected.id,
       ticket = detailRevision.current;
     setTranscriptLoading(true);
     setError("");
@@ -226,9 +245,15 @@ export function History({
     }
   }
   useEffect(() => {
-    if (!foreground || !call || !["processing", "live"].includes(call.status))
+    if (
+      !foreground ||
+      !call ||
+      call.interview ||
+      !["processing", "live"].includes(call.status)
+    )
       return;
-    const id = call.id,
+    const selectedSession = call,
+      id = call.id,
       scope = new RequestScope(),
       deadline = Date.now() + 5 * 60_000;
     let active = true,
@@ -255,7 +280,7 @@ export function History({
             status.status !== call!.status ||
             (call!.revision !== undefined && status.revision !== call!.revision)
           ) {
-            await open(id, true);
+            await open(selectedSession, true);
             return;
           }
         }
@@ -276,13 +301,13 @@ export function History({
       scope.invalidate();
     };
   }, [api, call?.id, call?.status, call?.revision, foreground]);
-  async function remove(id: string) {
+  async function remove(row: HistorySelection) {
     setDeleting(true);
     setError("");
     try {
       const done = await mutation.current.run(async (signal) => {
         await api.request(
-          `/sessions/${encodeURIComponent(id)}`,
+          historyDetailPath(row),
           undefined,
           "DELETE",
           true,
@@ -292,7 +317,9 @@ export function History({
       });
       if (!done) return;
       back();
-      setCalls((old) => old.filter((c) => c.id !== id));
+      setCalls((old) =>
+        old.filter((c) => historyDetailPath(c) !== historyDetailPath(row)),
+      );
       await refresh();
     } catch (e) {
       setError(String(e));
@@ -300,29 +327,86 @@ export function History({
       if (alive.current) setDeleting(false);
     }
   }
+  async function updateQuestion(
+    row: SavedSession,
+    questionId: string,
+    action: "retry" | "save",
+  ) {
+    if (updating.current || deleting) return;
+    updating.current = true;
+    setUpdatingQuestion(true);
+    setError("");
+    const op = practiceOperation(
+      questionOperation.current,
+      { sessionId: row.id, question_id: questionId, action },
+      randomUUID,
+    );
+    questionOperation.current = op;
+    try {
+      const interview = await mutation.current.run(async (signal) =>
+        parsePracticeSession(
+          await api.request(
+            `${historyDetailPath(row)}/actions`,
+            op.body,
+            "POST",
+            true,
+            signal,
+          ),
+        ),
+      );
+      if (!interview) return;
+      if (interview.id !== row.id)
+        throw new Error("The server returned a different saved interview.");
+      questionOperation.current = null;
+      if (action === "retry") onContinueInterview(row.id);
+      else
+        setCall({
+          ...row,
+          interview,
+          practice_status: interview.status,
+          elapsed_seconds: interview.elapsed_seconds,
+        });
+    } catch (e) {
+      if (alive.current) setError(String(e));
+    } finally {
+      updating.current = false;
+      if (alive.current) setUpdatingQuestion(false);
+    }
+  }
   const filtered = calls.filter((c) =>
-    `${c.title} ${c.mode} ${c.status}`
+    `${c.title} ${sessionModeLabel(c.mode)} ${sessionStatusLabel(c)}`
       .toLocaleLowerCase()
       .includes(query.toLocaleLowerCase()),
   );
   return (
-    <Screen key={call?.id ?? "calls"}>
+    <Screen key={call?.id ?? "sessions"}>
       {selected ? (
         <Button
           label="Back to history"
           secondary
           compact
-          disabled={deleting}
+          disabled={deleting || updatingQuestion}
           onPress={back}
         />
       ) : null}
       <ScreenTitle
         eyebrow="Your conversations"
-        title={selected ? call?.title || "Saved call" : "History"}
+        title={
+          selected
+            ? call?.title ||
+              (call ? sessionModeLabel(call.mode) : "Saved session")
+            : "Session history"
+        }
         subtitle={
           selected
             ? call
-              ? `${when(call.started_at)} · ${call.mode}`
+              ? [
+                  when(call.started_at),
+                  sessionModeLabel(call.mode),
+                  historyMetadata(call),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
               : "Loading your saved conversation"
             : "Revisit notes, answers, and moments worth practicing."
         }
@@ -354,16 +438,24 @@ export function History({
       ) : null}
       {selected ? (
         <>
-          {opening ? <Loading label="Opening saved call..." /> : null}
+          {opening ? <Loading label="Opening saved session..." /> : null}
           {call ? (
             <>
               <Badge
-                label={call.status}
+                label={sessionStatusLabel(call)}
                 tone={call.status === "ready" ? "success" : "neutral"}
               />
-              {onAsk ? (
+              {call.interview && call.interview.status !== "finished" ? (
                 <Button
-                  label="Ask about this call"
+                  label="Open mock interview"
+                  icon="practice"
+                  disabled={deleting || updatingQuestion}
+                  onPress={() => onContinueInterview(call.id)}
+                />
+              ) : null}
+              {onAsk && !call.interview ? (
+                <Button
+                  label="Ask about this session"
                   icon="work"
                   secondary
                   disabled={deleting}
@@ -384,9 +476,71 @@ export function History({
               ) : null}
               <Row>
                 <Txt style={heading}>Saved transcript</Txt>
-                <Badge label={`${segments.length} segments`} />
+                {call.interview ? (
+                  <Badge
+                    label={`${call.interview.questions.length} questions`}
+                  />
+                ) : (
+                  <Badge label={`${segments.length} segments`} />
+                )}
               </Row>
-              {!transcriptLoaded ? (
+              {call.interview ? (
+                call.interview.questions.length ? (
+                  call.interview.questions.map((question) => (
+                    <React.Fragment key={question.id}>
+                      <Card>
+                        <Badge label="Interviewer" />
+                        <Txt selectable>{question.text}</Txt>
+                        <Row>
+                          <Button
+                            label={
+                              question.saved_for_later
+                                ? "Unsave question"
+                                : "Save question"
+                            }
+                            secondary
+                            compact
+                            disabled={deleting || updatingQuestion}
+                            onPress={() =>
+                              void updateQuestion(call, question.id, "save")
+                            }
+                          />
+                          <Button
+                            label="Try again"
+                            secondary
+                            compact
+                            icon="refresh"
+                            disabled={
+                              deleting ||
+                              updatingQuestion ||
+                              ["preparing", "processing"].includes(
+                                call.interview!.status,
+                              )
+                            }
+                            onPress={() =>
+                              void updateQuestion(call, question.id, "retry")
+                            }
+                          />
+                        </Row>
+                      </Card>
+                      {question.attempts.map((attempt, index) => (
+                        <Card key={attempt.id}>
+                          <Row>
+                            <Badge label="You" />
+                            {question.attempts.length > 1 ? (
+                              <Txt muted>Attempt {index + 1}</Txt>
+                            ) : null}
+                          </Row>
+                          <Txt selectable>{attempt.answer}</Txt>
+                          <InterviewFeedback attempt={attempt} />
+                        </Card>
+                      ))}
+                    </React.Fragment>
+                  ))
+                ) : (
+                  <Notice>No interview questions were saved.</Notice>
+                )
+              ) : !transcriptLoaded ? (
                 <Button
                   label="Load saved transcript"
                   secondary
@@ -394,17 +548,21 @@ export function History({
                   onPress={() => void loadTranscript()}
                 />
               ) : !stored ? (
-                <Notice>This call did not retain a transcript.</Notice>
+                <Notice>This session did not retain a transcript.</Notice>
               ) : !segments.length ? (
                 <Notice>
-                  No transcript segments were saved for this call.
+                  No transcript segments were saved for this session.
                 </Notice>
               ) : null}
               {segments.map((s) => (
                 <Card key={`${s.channel}:${s.seg_id}`}>
                   <Row>
                     <Badge
-                      label={s.channel === "them" ? remoteSpeakerLabel(s.speaker_id, "Other speaker") : "You"}
+                      label={
+                        s.channel === "them"
+                          ? remoteSpeakerLabel(s.speaker_id, "Other speaker")
+                          : "You"
+                      }
                     />
                     <Txt muted>
                       {Math.floor(s.start_ms / 60000)}:
@@ -431,20 +589,23 @@ export function History({
                 </Card>
               ))}
               <Button
-                label="Delete saved call"
+                label="Delete saved session"
+                disabled={updatingQuestion}
                 secondary
                 danger
                 loading={deleting}
                 onPress={() =>
                   Alert.alert(
-                    "Delete this call?",
-                    "This removes its transcript and saved outputs. Previously approved memory remains.",
+                    "Delete this session?",
+                    call.interview
+                      ? "This removes the saved questions, answers and feedback."
+                      : "This removes its transcript and saved outputs. Previously approved memory remains.",
                     [
                       { text: "Cancel", style: "cancel" },
                       {
                         text: "Delete",
                         style: "destructive",
-                        onPress: () => void remove(call.id),
+                        onPress: () => void remove(call),
                       },
                     ],
                   )
@@ -457,48 +618,52 @@ export function History({
         <>
           {calls.length ? (
             <Input
-              placeholder="Search loaded calls"
+              placeholder="Search loaded sessions"
               value={query}
               onChangeText={setQuery}
               autoCorrect={false}
             />
           ) : null}
           {loading && !calls.length ? (
-            <Loading label="Loading your calls..." />
+            <Loading label="Loading your sessions..." />
           ) : null}
           {!loading && !error && !filtered.length ? (
             <EmptyState
               icon="history"
-              title={query ? "No matching calls" : "Your history starts here"}
+              title={
+                query ? "No matching sessions" : "Your history starts here"
+              }
               description={
                 query
-                  ? "Try a different title or load older calls."
-                  : "Saved conversations and their notes will appear after your first call."
+                  ? "Try a different title or load older sessions."
+                  : "Saved conversations and their notes will appear after your first session."
               }
             />
           ) : null}
           {filtered.map((c) => (
             <ActionCard
-              key={c.id}
-              label={`Read ${c.title || "untitled call"}`}
-              onPress={() => void open(c.id)}
+              key={historyDetailPath(c)}
+              label={`Read ${c.title || sessionModeLabel(c.mode)}`}
+              onPress={() => void open(c)}
             >
               <Row style={{ justifyContent: "space-between" }}>
-                <Badge label={c.mode} />
+                <Badge label={sessionModeLabel(c.mode)} />
                 <Badge
-                  label={c.status}
+                  label={sessionStatusLabel(c)}
                   tone={c.status === "ready" ? "success" : "neutral"}
                 />
               </Row>
-              <Txt style={heading}>{c.title || "Untitled call"}</Txt>
+              <Txt style={heading}>{c.title || sessionModeLabel(c.mode)}</Txt>
               <Txt muted style={{ fontSize: 13 }}>
-                {when(c.started_at)}
+                {[when(c.started_at), historyMetadata(c)]
+                  .filter(Boolean)
+                  .join(" · ")}
               </Txt>
             </ActionCard>
           ))}
           {cursor || before ? (
             <Button
-              label="Load older calls"
+              label="Load older sessions"
               secondary
               loading={loading}
               onPress={() => void refresh(true)}
@@ -591,7 +756,7 @@ export function Preparation({
     if (!editorState.dirty) return leave();
     Alert.alert(
       "Discard meeting changes?",
-      "Your application, saved call, and action edits have not been saved.",
+      "Your application, saved session, and action edits have not been saved.",
       [
         { text: "Keep editing", style: "cancel" },
         { text: "Discard changes", style: "destructive", onPress: leave },
@@ -630,7 +795,7 @@ export function Preparation({
           />
         ) : null}
         <ScreenTitle
-          eyebrow="Before your next call"
+          eyebrow="Before your next session"
           title={item ? item.meeting.title : "Meeting preparation"}
           subtitle={
             item
@@ -773,7 +938,7 @@ export function Preparation({
                 <Txt style={heading}>{i.meeting.title}</Txt>
                 <Txt muted>
                   {i.requires_confirmation
-                    ? "Choose the application and saved call to use."
+                    ? "Choose the application and saved session to use."
                     : "Review your context, notes, and open actions."}
                 </Txt>
               </ActionCard>
@@ -925,7 +1090,7 @@ function MeetingEditor({
         <Txt style={heading}>Meeting context</Txt>
         <Txt muted>
           Choose what belongs to this meeting. Saving context does not start a
-          call.
+          session.
         </Txt>
         <Select
           label="Application"
@@ -992,11 +1157,11 @@ function MeetingEditor({
           </View>
         ) : null}
         <Select
-          label="Linked saved call"
+          label="Linked saved session"
           value={session}
           disabled={saving}
           options={[
-            { value: "", label: "No saved call" },
+            { value: "", label: "No saved session" },
             ...data.saved_sessions.map((s) => ({
               value: s.id,
               label: s.title,
@@ -1041,7 +1206,7 @@ function MeetingEditor({
       </Card>
       {item.previous.some((p) => p.notes) ? (
         <View style={{ gap: 12 }}>
-          <Txt style={heading}>Notes from linked calls</Txt>
+          <Txt style={heading}>Notes from linked sessions</Txt>
           {item.previous
             .filter((p) => p.notes)
             .map((previous, index) => (
@@ -1052,7 +1217,8 @@ function MeetingEditor({
         </View>
       ) : (
         <Notice>
-          Linked call notes appear here when available for this meeting series.
+          Linked session notes appear here when available for this meeting
+          series.
         </Notice>
       )}
     </>

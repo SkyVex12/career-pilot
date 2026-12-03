@@ -156,9 +156,9 @@ describe("rebuild after a reload or reconnect", () => {
     const { entries, next } = compact(call());
     const s = rebuild(entries, next, [
       { n: 0, event: server({ type: "session.ready", session_id: "new-session", limits: { max_minutes: 60 } }) },
-      { n: 1, event: final("them", 0, "A new call") },
+      { n: 1, event: final("them", 0, "A new session") },
     ]);
-    expect(conversation(s)).toEqual([{ kind: "them", key: "them:0", text: "A new call", final: true }]);
+    expect(conversation(s)).toEqual([{ kind: "them", key: "them:0", text: "A new session", final: true }]);
   });
 });
 

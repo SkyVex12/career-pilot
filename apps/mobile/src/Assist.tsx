@@ -1,3 +1,4 @@
+import { sessionModeLabel } from "./historyData";
 import React, { useContext, useEffect, useRef, useState } from "react";
 import { FlatList, View } from "react-native";
 import { randomUUID } from "expo-crypto";
@@ -121,9 +122,9 @@ function AssistView({
     return (
       <Screen>
         <ScreenTitle
-          eyebrow="CALL"
-          title="Assist a call"
-          subtitle="Join an invitation from another CoRuby user. Follow their call and help privately, with the access they choose."
+          eyebrow="SESSION"
+          title="Assist a session"
+          subtitle="Join an invitation from another CoRuby user. Follow their session and help privately, with the access they choose."
           action={<Button label="Refresh" secondary onPress={inbox.refresh} />}
         />
         {inbox.error ? <Notice tone="error">{inbox.error}</Notice> : null}
@@ -145,7 +146,7 @@ function AssistView({
                   tone={invite.status === "admitted" ? "success" : "neutral"}
                 />
               </Row>
-              <Txt>{invite.title || `${invite.mode} call`}</Txt>
+              <Txt>{invite.title || sessionModeLabel(invite.mode)}</Txt>
               <Txt muted style={{ fontSize: 12 }}>
                 {[
                   "Live guidance",
@@ -189,7 +190,7 @@ function AssistView({
           <EmptyState
             icon="call"
             title="No invitations yet"
-            description="Ask the host to invite the email you use for this account from their call’s Assistants menu. Invitations appear here automatically."
+            description="Ask the host to invite the email you use for this account from their session’s Assistants menu. Invitations appear here automatically."
           />
         ) : null}
       </Screen>
@@ -204,7 +205,7 @@ function AssistView({
               Assisting {seat.host_name}
             </Txt>
             <Txt muted style={{ fontSize: 12 }}>
-              {seat.title || `${seat.mode} call`}
+              {seat.title || sessionModeLabel(seat.mode)}
             </Txt>
           </View>
           <Button label="Leave" secondary onPress={inbox.leave} />
@@ -221,7 +222,7 @@ function AssistView({
         />
         {state.terminal ? (
           <Notice>
-            {state.status} The host’s call is unaffected by leaving this view.
+            {state.status} The host’s session is unaffected by leaving this view.
           </Notice>
         ) : (
           <Segments
@@ -354,7 +355,7 @@ function AssistView({
                     ? "Waiting for speech"
                     : "Waiting for guidance"
                 }
-                description="The host’s live content appears here as their call continues."
+                description="The host’s live content appears here as their session continues."
               />
             }
             renderItem={({ item }) => (

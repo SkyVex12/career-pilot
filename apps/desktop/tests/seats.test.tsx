@@ -134,9 +134,9 @@ describe("when a guest stops watching", () => {
   it("the overlay drops the guest's notice and note box", async () => {
     n = 0;
     start([live(), ready(), snapshot()]);
-    await screen.findByText(/You are assisting Alex with their call/);
+    await screen.findByText(/You are assisting Alex with their session/);
     await act(() => emit("copilot://event", stop("left")));
-    expect(screen.queryByText(/You are assisting Alex with their call/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/You are assisting Alex with their session/)).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "Note to Alex" })).not.toBeInTheDocument();
   });
 });
@@ -145,7 +145,7 @@ describe("a guest's overlay", () => {
   it("says whose private call it is and acts on nothing", async () => {
     n = 0;
     start([live(), ready(), snapshot()]);
-    expect(await screen.findByText(/You are assisting Alex with their call/)).toBeInTheDocument();
+    expect(await screen.findByText(/You are assisting Alex with their session/)).toBeInTheDocument();
     const card = (await screen.findAllByRole("article"))[0];
     expect(within(card).getByText("Froze deploys")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Get the detailed answer/ })).not.toBeInTheDocument();
@@ -172,7 +172,7 @@ describe("a guest's overlay", () => {
   it("has no note box without the grant, and Leave leaves", async () => {
     n = 0;
     start([live(), ready(["view"]), snapshot()]);
-    await screen.findByText(/You are assisting Alex with their call/);
+    await screen.findByText(/You are assisting Alex with their session/);
     expect(screen.queryByRole("textbox", { name: "Note to Alex" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Stop assisting" }));
     expect(ipc.calls.some((c) => c.cmd === "seat_leave")).toBe(true);
@@ -283,7 +283,7 @@ describe("a guest's invites", () => {
   it("shows Assist for an available invitation without a separate acceptance step", async () => {
     invited();
     render(<GuestInvitationProvider enabled running={false}><GuestInvites running={false} /></GuestInvitationProvider>);
-    await userEvent.click(await screen.findByRole("button", { name: "Assist a call 1" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Assist a session 1" }));
     expect(await screen.findByText("Alex")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Assist" }));
@@ -293,9 +293,9 @@ describe("a guest's invites", () => {
   it("Not now hides the invite here", async () => {
     invited();
     render(<GuestInvitationProvider enabled running={false}><GuestInvites running={false} /></GuestInvitationProvider>);
-    await userEvent.click(await screen.findByRole("button", { name: "Assist a call 1" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Assist a session 1" }));
     await userEvent.click(await screen.findByRole("button", { name: "Not now" }));
-    expect(screen.queryByRole("button", { name: /Assist a call/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Assist a session/ })).not.toBeInTheDocument();
     expect(ipc.calls.some((c) => c.cmd === "seat_join")).toBe(false);
   });
 });
@@ -336,7 +336,7 @@ describe("guests' voice", () => {
   it("no voice granted: no Talk", async () => {
     n = 0;
     start([live(), ready(["view", "note"]), snapshot()]);
-    await screen.findByText(/You are assisting Alex with their call/);
+    await screen.findByText(/You are assisting Alex with their session/);
     expect(screen.queryByRole("button", { name: /Hold to talk/ })).not.toBeInTheDocument();
   });
 

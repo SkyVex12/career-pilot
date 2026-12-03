@@ -184,7 +184,7 @@ describe("the host's voice", () => {
     if (problem === "unavailable") t.setDevices([DEFAULT]);
     if (problem === "ambiguous") t.setDevices([DEFAULT, HP, { ...HP, deviceId: "duplicate" } as MediaDeviceInfo]);
     await t.c.handle(host);
-    expect(t.c.status).toMatchObject({ host: "off", error: expect.stringContaining("Check Call audio") });
+    expect(t.c.status).toMatchObject({ host: "off", error: expect.stringContaining("Check Session audio") });
     expect(t.room.connect).not.toHaveBeenCalled();
     expect(t.log).toEqual([]);
   });

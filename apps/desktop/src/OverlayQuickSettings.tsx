@@ -63,8 +63,8 @@ export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop,
       {!guest && <Button variant="ghost" size="sm" className="ov-menu-item" onClick={() => { void api.openMainSettings().then(close, e => setError(String(e))); }}>All settings…</Button>}
       <Button variant="danger-ghost" size="sm" className="ov-menu-item" disabled={busy} onClick={() => { if (running) { close(); setQuitting(true); } else void run(quit); }}>Quit CoRuby</Button>
     </div>, document.body)}
-    <ConfirmDialog open={quitting} onOpenChange={setQuitting} title={guest ? "Stop assisting and quit CoRuby?" : "Quit during a call?"} confirmLabel={guest ? "Stop assisting & quit" : "Quit CoRuby"} onConfirm={quit}>
-      {guest ? "You’ll stop assisting. The other person’s call will continue." : "Your call will end and CoRuby will close."}
+    <ConfirmDialog open={quitting} onOpenChange={setQuitting} title={guest ? "Stop assisting and quit CoRuby?" : "Quit during a session?"} confirmLabel={guest ? "Stop assisting & quit" : "Quit CoRuby"} onConfirm={quit}>
+      {guest ? "You’ll stop assisting. The other person’s session will continue." : "Your session will end and CoRuby will close."}
     </ConfirmDialog>
   </>;
 }

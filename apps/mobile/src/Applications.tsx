@@ -1220,7 +1220,7 @@ export function Applications({
                   />
                   {onPractice ? (
                     <Button
-                      label="Practice this role"
+                      label="Mock interview"
                       onPress={() => onPractice(detail.id)}
                     />
                   ) : null}
@@ -1377,7 +1377,7 @@ export function Applications({
                         <Txt muted>{readableDate(i.starts_at)}</Txt>
                         {onStartInterview ? (
                           <Button
-                            label={`Start ${ROUNDS.find((r) => r.value === i.round)?.label ?? i.round} call`}
+                            label={`Start ${ROUNDS.find((r) => r.value === i.round)?.label ?? i.round} session`}
                             secondary
                             compact
                             onPress={() => onStartInterview(i.id)}
@@ -1482,7 +1482,7 @@ export function Applications({
                     <EmptyState
                       icon="file"
                       title="Your experience starts here"
-                      description="Add a base resume for every call. Tailored resumes can be added inside an application."
+                      description="Add a base resume for every session. Tailored resumes can be added inside an application."
                     />
                   ) : (
                     resumes.map((version) => (

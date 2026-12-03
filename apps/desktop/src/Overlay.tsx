@@ -37,6 +37,7 @@ import { Banner, Button, ConfirmDialog, IconButton, Kbd, cx } from "./ui";
 import { RubyMark } from "./ui/RubyMark";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { OverlayNotes } from "./OverlayNotes";
+import { PaneDivider } from "./PaneDivider";
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { OverlayAudio } from "./OverlayAudio";
 import { LiveUsage } from "./Usage";
@@ -293,7 +294,7 @@ function OverlayContent() {
       <header className="ov-head ov-call-head" data-native-drag-region="header">
         <div className="ov-head-status" data-native-drag-region="header">
           <span className="ov-brand" role="img" title="CoRuby" aria-label="CoRuby" data-native-drag-region><RubyMark /></span>
-          {guest ? <span className="ov-host-name" data-native-drag-region>{host}’s call <span>Assisting</span></span> : <StatusBadge s={s} />}
+          {guest ? <span className="ov-host-name" data-native-drag-region>{host}’s session <span>Assisting</span></span> : <StatusBadge s={s} />}
           {!guest && <LiveUsage session={s} compact />}
         </div>
         {!guest && <div className="ov-call-tools">
@@ -315,7 +316,7 @@ function OverlayContent() {
       <GuestNotice s={s} />
       {!guest && <div className="ov-sharing-status"><ScreenChip s={s} /></div>}
       {guest && !compact && <div className="ov-toolbar">
-        <div className="ov-work-tabs" role="tablist" aria-label="Call tools">
+        <div className="ov-work-tabs" role="tablist" aria-label="Session tools">
           <button type="button" role="tab" id="ov-conversation-tab" aria-controls="ov-conversation-panel" aria-selected={!screenOpen} onClick={() => setTab("conversation")}>Conversation</button>
           {canViewScreen && <button type="button" role="tab" id="ov-screen-tab" aria-controls="ov-screen-panel" aria-selected={screenOpen} onClick={() => setTab("screen")}><Icon name="monitor" size={14} />{guest ? "Shared screen" : "Screen tools"}</button>}
         </div>
@@ -333,12 +334,12 @@ function OverlayContent() {
         onExpand={requestExpansion}
         emptyAnswers={
           guest
-            ? `Watching ${host}'s call. Answers appear here as ${host} gets them.`
+            ? `Watching ${host}'s session. Answers appear here as ${host} gets them.`
             : s.running
               ? "Listening"
-              : "No call running. Start one in the main window."
+              : "No session running. Start one in the main window."
         }
-        emptyTranscript={s.running ? "Nothing heard yet." : "No call."}
+        emptyTranscript={s.running ? "Nothing heard yet." : "No session."}
         showMe={guest}
       />
       </div>
@@ -398,7 +399,7 @@ function OverlayPower({ running, sessionId }: { running: boolean; sessionId: str
   return (
     <>
       <IconButton
-        label={running ? "End call" : "Return to call setup"}
+        label={running ? "End session" : "Return to session setup"}
         icon={<Icon name="power" size={16} />}
         size="sm"
         className="ov-power"
@@ -409,15 +410,15 @@ function OverlayPower({ running, sessionId }: { running: boolean; sessionId: str
         key={sessionId ?? "inactive"}
         open={ending}
         onOpenChange={setEnding}
-        title="End this call?"
+        title="End this session?"
         danger={false}
         cancelLabel="Keep talking"
-        confirmLabel="End call"
+        confirmLabel="End session"
         onConfirm={async () => { setFinishing(true); try { await api.endSession(summary); } finally { setFinishing(false); } }}
       >
         <label className="ov-summary-choice"><input type="checkbox" checked={summary} disabled={finishing} onChange={e => setSummary(e.target.checked)} />Create a summary</label>
         {context?.mode === "standup" && <p>The summary keeps your standup report and commitments.</p>}
-        {context?.store_transcript === false && <p>The transcript is not stored. Without a summary, only the call duration is kept.</p>}
+        {context?.store_transcript === false && <p>The transcript is not stored. Without a summary, only the session duration is kept.</p>}
       </ConfirmDialog>
     </>
   );
@@ -535,6 +536,7 @@ export function ConversationView({
       <ScrollPane className="ov-pane-transcript" title="Transcript" size={transcriptSize} live={live} label="Transcript">
         {blocks.length === 0 ? <p className="ov-empty">{emptyTranscript}</p> : <Transcript blocks={blocks} onAsked={toCard} meLabel={meLabel} />}
       </ScrollPane>
+      <PaneDivider pane="transcript" label="Resize transcript and suggestions" />
       <AnswersPane title="Suggestions" paneRef={answersPane} newestId={nowId}>
         {answersList(ordered)}
       </AnswersPane>
@@ -922,7 +924,7 @@ function AskBox({ disabled }: { disabled: boolean }) {
       void run(() => value ? api.forceQuestion(value) : shots.length ? api.codingSolve() : api.respond(null), true);
     }}>
       <IconButton label="Capture screenshot" icon={<Icon name="monitor" size={16} />} size="sm" disabled={disabled || busy || shots.length >= 6} onClick={() => void run(api.codingAddShot)} />
-      <input className="ov-ask-input" aria-label="Question" value={text} disabled={disabled || busy} onChange={e => setText(e.target.value)} placeholder={disabled ? "No call running" : "Ask anything…"} />
+      <input className="ov-ask-input" aria-label="Question" value={text} disabled={disabled || busy} onChange={e => setText(e.target.value)} placeholder={disabled ? "No session running" : "Ask anything…"} />
       <button type="submit" className="ov-ask-btn" disabled={disabled || busy} title={!text.trim() && shots.length ? "Answer from screenshots" : undefined}>{text.trim() ? "Ask" : "Answer"}</button>
       {error && <Banner tone="danger">{error}</Banner>}
     </form>

@@ -74,7 +74,7 @@ export function SettingsScreen({
 
   return (
     <>
-      <PageHeader title="Settings" meta="Your workspace, connected accounts and call preferences." />
+      <PageHeader title="Settings" meta="Your workspace, connected accounts and session preferences." />
       <div className="settings">
         <nav className="settings-nav" aria-label="Settings sections">
           <ul>
@@ -186,7 +186,7 @@ function General({ view, save, update, check }: { view: SettingsView; save: Save
             <p className="ui-field-hint">A development build: it does not update itself.</p>
           )}
           {updates.enabled && (
-            <Field label="Install updates" hint="Automatic updates install after two idle minutes and restart the app. Updates wait until your call ends.">
+            <Field label="Install updates" hint="Automatic updates install after two idle minutes and restart the app. Updates wait until your session ends.">
               <Select value={view.settings.update_mode} onChange={(e) => save({ update_mode: e.target.value as Settings["update_mode"] }).catch(() => undefined)}>
                 <option value="auto">By themselves</option>
                 <option value="ask">Ask me first</option>
@@ -246,7 +246,7 @@ function Account({ view, onSaved, profileScope }: { view: SettingsView; onSaved:
                 {signInWays(
                   settings.email_sign_in,
                   settings.career_os_sign_in,
-                  "The sign-in is kept in the Windows Credential Manager and renews itself, also during a call.",
+                  "The sign-in is kept in the Windows Credential Manager and renews itself, also during a session.",
                   settings.hubruby_accounts ?? null,
                 )}
               </p>
@@ -482,7 +482,7 @@ function DeleteAccount() {
       <div className="ui-card-body ui-row-inline account-danger-row">
         <div className="ui-stack-tight">
           <h3 className="ui-card-title">Delete account</h3>
-          <p className="ui-field-hint">Deletes every call, transcript, document and memory fact, and your encryption keys. This cannot be undone.</p>
+          <p className="ui-field-hint">Deletes every session, transcript, document and memory fact, and your encryption keys. This cannot be undone.</p>
         </div>
         <Button variant="danger-ghost" onClick={() => setConfirming(true)}>
           Delete my account…
@@ -501,10 +501,10 @@ function DeleteAccount() {
         confirmLabel="Delete everything"
         onConfirm={async () => {
           await api.deleteAccount();
-          setMessage("Your account is being deleted: calls, documents, memory and keys. Local recordings are gone.");
+          setMessage("Your account is being deleted: sessions, documents, memory and keys. Local recordings are gone.");
         }}
       >
-        Every call, transcript, document and memory fact is deleted, with your encryption keys. This cannot be undone.
+        Every session, transcript, document and memory fact is deleted, with your encryption keys. This cannot be undone.
       </ConfirmDialog>
     </div>
   );

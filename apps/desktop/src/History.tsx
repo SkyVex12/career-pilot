@@ -1,10 +1,11 @@
 // The selected workspace's past and active calls, including calls open on another device.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type LiveSession, type SessionItem } from "./api";
+import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type LiveSession, type HistorySession } from "./api";
 import { useCachedCatalog } from "./Applications";
 import { useOnShow, when } from "./shared";
 import { SessionDetail } from "./SessionDetail";
-import { LiveNow, minutes, sessionLabels, statusBadge } from "./calls";
+import { MockInterviewDetail } from "./MockInterviewDetail";
+import { LiveNow, minutes, mockStatusBadge, sessionLabels, statusBadge } from "./calls";
 import { Badge, Button, EmptyState, Input, List, ListRow, ListState, PageHeader, SegmentedControl, Select } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./feature-pages.css";
@@ -20,6 +21,10 @@ const STATES = [
 type HistoryView = Required<Pick<HistoryOptions, "state" | "kind" | "order">>;
 const DEFAULT_VIEW: HistoryView = { state: "all", kind: "all", order: "newest" };
 
+function historyKey(item: HistorySession) {
+  return `${item.mode === "mock_interview" ? "mock" : "session"}:${item.id}`;
+}
+
 export function History({
   running,
   liveId,
@@ -27,6 +32,7 @@ export function History({
   active = true,
   ready = true,
   onSignIn,
+  focusMock,
 }: {
   /** Shown now: a kept-open tab refreshes when shown again and polls only while shown. */
   active?: boolean;
@@ -38,8 +44,9 @@ export function History({
   liveId: string | null;
   onOpenLive: (live: LiveSession) => Promise<void>;
   onSignIn?: () => void;
+  focusMock?: { id: string; n: number } | null;
 }) {
-  const [sessions, setSessions] = useState<SessionItem[] | null>(null);
+  const [sessions, setSessions] = useState<HistorySession[] | null>(null);
   const [next, setNext] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const pages = useRef(1), revision = useRef(0);
@@ -51,7 +58,7 @@ export function History({
   const labelsFor = useMemo(() => {
     const applications = new Map(catalog?.applications?.map(item => [item.id, item]));
     const interviews = new Map(catalog?.interviews?.map(item => [item.id, item]));
-    return (session: Partial<SessionItem>) => {
+    return (session: Partial<HistorySession>) => {
       if (session.job_title !== undefined && session.company !== undefined) return sessionLabels(session);
       const interview = session.interview_id ? interviews.get(session.interview_id) : undefined;
       const job = interview?.job_id || session.job_id;
@@ -63,9 +70,16 @@ export function History({
       });
     };
   }, [catalog?.applications, catalog?.interviews, employers]);
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<{ id: string; mock: boolean } | null>(null);
+  const handledFocus = useRef<number | null>(null);
   // Returning to this tab always starts at the list; cached data and filters stay ready.
   useEffect(() => { if (!active) setOpen(null); }, [active]);
+  useEffect(() => {
+    if (active && ready && focusMock && handledFocus.current !== focusMock.n) {
+      handledFocus.current = focusMock.n;
+      setOpen({ id: focusMock.id, mock: true });
+    }
+  }, [active, ready, focusMock]);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState(DEFAULT_VIEW);
   // Servers without counts serve only newest-first, unfiltered pages. Preserve these pages
@@ -85,16 +99,16 @@ export function History({
     setRefreshing(true);
     setLoadingMore(false);
     try {
-      const s = await rest.sessions(undefined, policy, undefined, { ...serverView, includeCounts: true });
+      const s = await rest.sessions(undefined, policy, undefined, { ...serverView, includeCounts: true, includeMock: true });
       const items = [...s.sessions]; let last = s, loaded = 1;
       while (loaded < pages.current && (last.next_cursor || last.next_before)) {
         if (ticket !== revision.current) return;
-        last = await rest.sessions(last.next_before, policy, last.next_cursor, serverView);
+        last = await rest.sessions(last.next_before, policy, last.next_cursor, { ...serverView, includeMock: true });
         items.push(...last.sessions); loaded++;
       }
       if (ticket !== revision.current) return;
       pages.current = loaded;
-      setSessions([...new Map(items.map(item => [item.id, item])).values()]);
+      setSessions([...new Map(items.map(item => [historyKey(item), item])).values()]);
       setNext(last.next_before);
       setCursor(last.next_cursor ?? null);
       setCounts(s.counts ?? null);
@@ -140,10 +154,10 @@ export function History({
     const ticket = revision.current;
     setLoadingMore(true);
     try {
-      const s = await rest.sessions(next, undefined, cursor, serverView);
+      const s = await rest.sessions(next, undefined, cursor, { ...serverView, includeMock: true });
       if (ticket !== revision.current) return;
       pages.current++;
-      setSessions((cur) => [...new Map([...(cur ?? []), ...s.sessions].map(item => [item.id, item])).values()]);
+      setSessions((cur) => [...new Map([...(cur ?? []), ...s.sessions].map(item => [historyKey(item), item])).values()]);
       setNext(s.next_before);
       setCursor(s.next_cursor ?? null);
       setError(null);
@@ -161,6 +175,7 @@ export function History({
       if (view.state === "active" && s.status !== "live") return false;
       if (view.state === "completed" && s.status === "live") return false;
       if (view.kind === "interview" && s.mode !== "interview") return false;
+      if (view.kind === "mock_interview" && s.mode !== "mock_interview") return false;
       if (view.kind === "work" && s.mode !== "meeting" && s.mode !== "standup") return false;
       const { title, context } = labelsFor(s);
       const searchable = [title, context, s.platform, s.started_at?.slice(0, 10), s.started_at && when(s.started_at)].join(" ").toLocaleLowerCase();
@@ -178,35 +193,39 @@ export function History({
   if (!ready) {
     return (
       <>
-        <PageHeader title="Past calls" />
-        <EmptyState icon={<Icon name="history" size={28} />} title="Sign in to see your calls" action={onSignIn && <Button variant="primary" onClick={onSignIn}>Open settings</Button>}>
-          Past calls, their summaries and replays appear here once you are signed in.
+        <PageHeader title="Session history" />
+        <EmptyState icon={<Icon name="history" size={28} />} title="Sign in to see your sessions" action={onSignIn && <Button variant="primary" onClick={onSignIn}>Open settings</Button>}>
+          Your sessions, summaries, and transcripts appear here once you are signed in.
         </EmptyState>
       </>
     );
   }
 
   if (open) {
+    const close = () => setOpen(null);
+    const deleted = () => { close(); void read({ refresh: true }); };
+    if (open.mock) {
+      const item = sessions?.find(s => s.id === open.id && s.mode === "mock_interview");
+      return <MockInterviewDetail key={open.id} sessionId={open.id} item={item} labelsFor={labelsFor}
+        running={running} onClose={close} onDeleted={deleted} onChanged={() => void read({ refresh: true })} />;
+    }
     return (
       <SessionDetail
-        sessionId={open}
+        sessionId={open.id}
         labelsFor={labelsFor}
-        onClose={() => setOpen(null)}
-        onDeleted={() => {
-          setOpen(null);
-          load();
-        }}
+        onClose={close}
+        onDeleted={deleted}
       />
     );
   }
 
   return (
     <div className="history-workspace feature-page">
-      <PageHeader title="Past calls" />
+      <PageHeader title="Session history" />
       <div className="history-summary-line">
-        <div className="history-counts ui-num" role="group" aria-label={loadedOnly ? "Loaded call summary" : "Call summary"}>
+        <div className="history-counts ui-num" role="group" aria-label={loadedOnly ? "Loaded session summary" : "Session summary"}>
           {total !== undefined && <>
-            <span><strong>{total.toLocaleString()}</strong> {total === 1 ? "call" : "calls"}{loadedOnly && " loaded"}</span>
+            <span><strong>{total.toLocaleString()}</strong> {total === 1 ? "session" : "sessions"}{loadedOnly && " loaded"}</span>
             <span><strong>{(counts?.completed ?? (total - activeCount)).toLocaleString()}</strong> completed</span>
             <span><strong>{activeCount.toLocaleString()}</strong> active</span>
           </>}
@@ -214,12 +233,12 @@ export function History({
         <Button size="sm" variant="ghost" loading={refreshing} disabled={loadingMore} onClick={() => void read({ refresh: true })}>Refresh</Button>
       </div>
       <div className="history-controls">
-        <Input type="search" aria-label="Search past calls" placeholder="Search by role, company, title, or date" value={query} onChange={e => setQuery(e.target.value)} />
+        <Input type="search" aria-label="Search sessions" placeholder="Search by role, company, title, or date" value={query} onChange={e => setQuery(e.target.value)} />
         <div className="history-filters">
-          <SegmentedControl label="Call status" size="sm" value={view.state} options={STATES} onChange={state => changeView({ state })} />
+          <SegmentedControl label="Session status" size="sm" value={view.state} options={STATES} onChange={state => changeView({ state })} />
           <div className="history-options">
-            <Select aria-label="Call type" value={view.kind} onChange={e => changeView({ kind: e.target.value as HistoryView["kind"] })}>
-              <option value="all">All types</option><option value="interview">Interviews</option><option value="work">Work</option>
+            <Select aria-label="Session type" value={view.kind} onChange={e => changeView({ kind: e.target.value as HistoryView["kind"] })}>
+              <option value="all">All types</option><option value="interview">Interviews</option><option value="mock_interview">Mock interviews</option><option value="work">Work</option>
             </Select>
             <Button size="sm" variant="ghost" aria-label={`Sort by date: ${view.order} first`}
               icon={<Icon name={view.order === "newest" ? "chevronDown" : "chevronUp"} size={14} />}
@@ -231,29 +250,29 @@ export function History({
       </div>
       {active && <LiveNow running={running} liveId={liveId} onOpen={onOpenLive} onEnded={load} />}
       {shown && query.trim() && <p className="history-matches" aria-live="polite">
-        {shown.length.toLocaleString()} {shown.length === 1 ? "match" : "matches"}{hasMore ? " in loaded calls" : ""}
+        {shown.length.toLocaleString()} {shown.length === 1 ? "match" : "matches"}{hasMore ? " in loaded sessions" : ""}
       </p>}
       <ListState
         items={shown}
         error={error}
         onRetry={() => read({ refresh: true })}
-        loadingLabel="calls"
+        loadingLabel="sessions"
         empty={
-          <EmptyState icon={<Icon name="history" size={28} />} title={query.trim() ? "No matching calls" : filtered ? "No calls match these filters" : "No calls yet"} action={query.trim() ? <Button size="sm" onClick={() => setQuery("")}>Clear search</Button> : filtered ? <Button size="sm" onClick={() => changeView({ kind: "all", state: "all" })}>Show all calls</Button> : undefined}>
-            {hasMore ? "Load more calls to see additional results." : query.trim() ? "Try another role, company, title, or date." : filtered ? undefined : "Your calls appear here with their summaries, transcripts, and replays."}
+          <EmptyState icon={<Icon name="history" size={28} />} title={query.trim() ? "No matching sessions" : filtered ? "No sessions match these filters" : "No sessions yet"} action={query.trim() ? <Button size="sm" onClick={() => setQuery("")}>Clear search</Button> : filtered ? <Button size="sm" onClick={() => changeView({ kind: "all", state: "all" })}>Show all sessions</Button> : undefined}>
+            {hasMore ? "Load more sessions to see additional results." : query.trim() ? "Try another role, company, title, or date." : filtered ? undefined : "Your interviews, mock interviews, and work sessions appear here."}
           </EmptyState>
         }
       >
         {(items) => (
-          <List label="Past calls">
+          <List label="Session history">
             {items.map((s) => {
-              const b = statusBadge(s.status);
+              const b = s.mode === "mock_interview" ? mockStatusBadge(s.practice_status) : statusBadge(s.status);
               const { title, context } = labelsFor(s);
               return (
                 <ListRow
-                  key={s.id}
-                  onClick={() => setOpen(s.id)}
-                  leading={<span className="history-session-icon"><Icon name={s.mode === "interview" ? "briefcase" : "call"} /></span>}
+                  key={historyKey(s)}
+                  onClick={() => setOpen({ id: s.id, mock: s.mode === "mock_interview" })}
+                  leading={<span className="history-session-icon"><Icon name={s.mode === "mock_interview" ? "headphones" : s.mode === "interview" ? "briefcase" : "call"} /></span>}
                   title={title}
                   meta={context}
                   fullTitle={title}
@@ -277,7 +296,7 @@ export function History({
       {(next || cursor) && (
         <div className="history-more">
           <Button onClick={more} loading={loadingMore} disabled={refreshing}>
-            {view.order === "oldest" && !legacy ? "Load newer calls" : "Load older calls"}
+            {view.order === "oldest" && !legacy ? "Load newer sessions" : "Load older sessions"}
           </Button>
         </div>
       )}

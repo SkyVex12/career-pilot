@@ -186,7 +186,7 @@ export function Shell({
     } catch (error) { setWindowError(String(error)); }
   };
   const groups: [string | null, NavItem[]][] = [
-    [null, [{ tab: "start", label: "Call", icon: "call", badge: live ? <span className="shell-live">Live</span> : undefined }, { tab: "calendar", label: "Calendar", icon: "calendar" }]],
+    [null, [{ tab: "start", label: "Session", icon: "call", badge: live ? <span className="shell-live">Live</span> : undefined }, { tab: "calendar", label: "Calendar", icon: "calendar" }]],
     [
       null,
       [
@@ -194,7 +194,7 @@ export function Shell({
         { tab: "work", label: "Work context", icon: "work", badge: pending ? <span className="shell-count">{pending}</span> : undefined },
       ],
     ],
-    [null, [{ tab: "history", label: "Past calls", icon: "history" }]],
+    [null, [{ tab: "history", label: "Session history", icon: "history" }]],
   ];
   if (showDebug) groups.push([null, [{ tab: "debug", label: "Debug", icon: "code" }]]);
 
@@ -295,7 +295,7 @@ function ProfileSwitch({
   const initials = words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0]?.slice(0, 2) ?? "?";
   const profileStatus = state.loading ? "Loading profiles…" : "Profiles unavailable — check your server connection";
   const select = (
-    <Select className={avatar ? "desktop-profile-select" : undefined} displayValue={avatar ? <span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span> : undefined} aria-label="Profile" aria-describedby={error ? errorId : undefined} title={unavailable ? [name, profileStatus].filter(Boolean).join(" · ") : running ? "Switch profiles when the call is stopped" : name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable || state.switching} onChange={(e) => onSwitch(e.target.value || null)}>
+    <Select className={avatar ? "desktop-profile-select" : undefined} displayValue={avatar ? <span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span> : undefined} aria-label="Profile" aria-describedby={error ? errorId : undefined} title={unavailable ? [name, profileStatus].filter(Boolean).join(" · ") : running ? "Switch profiles when the session is stopped" : name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable || state.switching} onChange={(e) => onSwitch(e.target.value || null)}>
       {unavailable && <option value={state.here ?? ""}>{name ?? profileStatus}</option>}
       {state.profiles.map((p) => (
         <option key={p.id} value={p.id}>
@@ -306,7 +306,7 @@ function ProfileSwitch({
   );
   return (
     <div className={avatar ? "desktop-profile" : inline ? "call-profile" : "shell-profile shell-hide-narrow"}>
-      {running ? <Tooltip content="End the call to switch profiles">{select}</Tooltip> : select}
+      {running ? <Tooltip content="End the session to switch profiles">{select}</Tooltip> : select}
       {error && (
         <p className="ui-field-error" id={errorId} role="alert">
           {error}

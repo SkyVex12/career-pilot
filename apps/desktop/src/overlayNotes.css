@@ -3,8 +3,7 @@
   flex: 0 1 auto;
   flex-direction: column;
   min-height: 0;
-  height: min(232px, 42vh);
-  border-bottom: 1px solid var(--ov-line);
+  height: var(--ov-notes-size, min(232px, 42vh));
   color: var(--ov-text);
   background: rgb(var(--ov-panel) / var(--ov-alpha));
 }

@@ -327,9 +327,27 @@ def create_app():
         }
 
     @app.get("/v1/sessions")
-    async def history(request: Request):
+    async def history(request: Request, include_mock: bool = False):
         auth(request)
-        return {"sessions": [] if history_deleted else [saved_call], "next_before": None}
+        rows = [] if history_deleted else [saved_call]
+        if include_mock:
+            for sid, session in practices.items():
+                finished = session["status"] == "finished"
+                rows.append(
+                    {
+                        "id": sid,
+                        "title": session["setup"]["topic"],
+                        "mode": "mock_interview",
+                        "status": "ready" if finished else "live",
+                        "practice_status": session["status"],
+                        "started_at": session["created_at"],
+                        "ended_at": session.get("ended_at"),
+                        "elapsed_seconds": practice_core.elapsed(session),
+                        "billed_seconds": 0,
+                    }
+                )
+            rows.sort(key=lambda row: row["started_at"], reverse=True)
+        return {"sessions": rows, "next_before": None}
 
     @app.get("/v1/sessions/{sid}")
     async def history_detail(sid: str, request: Request):
@@ -536,6 +554,7 @@ def create_app():
             imported = {"kind": "transcript", "id": source_id, "content": segment["text"]}
         sid = str(uuid4())
         practices[sid] = practice_core.new_state(setup, [], setup.spoken_language or "en", imported)
+        practices[sid]["created_at"] = datetime.now(UTC).isoformat()
         practice_keys[key] = {"id": sid, "body": copy.deepcopy(body)}
         polls[sid] = 0
         return practice_view(sid)
@@ -605,6 +624,8 @@ def create_app():
         except practice_core.PracticeError as exc:
             raise HTTPException(409, str(exc)) from exc
         practice_keys[key] = copy.deepcopy(body)
+        if practices[sid]["status"] == "finished":
+            practices[sid].setdefault("ended_at", datetime.now(UTC).isoformat())
         polls[sid] = 0
         return practice_view(sid)
 

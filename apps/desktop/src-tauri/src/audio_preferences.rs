@@ -62,7 +62,7 @@ pub(crate) async fn set_audio_preference(app: AppHandle, preference: AudioPrefer
         let saved = {
             let _audio = state.audio_preferences.lock().unwrap();
             if state.seat.lock().unwrap().is_some() {
-                return Err("These audio settings are for calls you host.".into());
+                return Err("These audio settings apply to sessions you host.".into());
             }
             let engine = state.engine.lock().unwrap().clone();
             if let Some(engine) = engine {

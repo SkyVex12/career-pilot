@@ -185,8 +185,8 @@ async def get_conversation(
         "retrieval_notice": "Older uploaded resumes may need background text preparation; "
         "retry shortly. "
         "Scanned or oversized files may have no extractable original text. "
-        "Search uses bounded recent source windows. Narrow by dates or "
-        "call/document to find older information. Absence of evidence is not proof of absence.",
+        "Search uses bounded recent source windows. Select dates, a session, or a document "
+        "to find older information. Absence of evidence is not proof of absence.",
         "retention_notice": "Answers retain excerpts until this conversation is deleted. "
         "Deleting a source prevents new retrieval but does not erase earlier answers.",
     }
@@ -709,7 +709,7 @@ async def retrieve(
                     source(
                         "summary",
                         row["id"],
-                        by_id[row["session_id"]]["title"] or "Saved call",
+                        by_id[row["session_id"]]["title"] or "Saved session",
                         text,
                         row["created_at"],
                         row["session_id"],
@@ -739,7 +739,7 @@ async def retrieve(
                     source(
                         "transcript",
                         sid,
-                        row["title"] or "Saved call",
+                        row["title"] or "Saved session",
                         text,
                         row["started_at"],
                         row["session_id"],
@@ -1170,7 +1170,7 @@ async def resolve_source(
                     return source(
                         kind,
                         source_id,
-                        row["title"] or "Saved call",
+                        row["title"] or "Saved session",
                         text,
                         row["started_at"],
                         sid,
@@ -1280,7 +1280,7 @@ async def resolve_source(
                     return source(
                         kind,
                         source_id,
-                        "Saved call summary",
+                        "Saved session summary",
                         text,
                         row["created_at"],
                         row["session_id"],
@@ -1307,7 +1307,7 @@ async def context_options(
             )
         elif kind == "call":
             rows = await conn.fetch(
-                "select id,coalesce(title,'Saved call') || ' · ' || started_at::date as label "
+                "select id,coalesce(title,'Saved session') || ' · ' || started_at::date as label "
                 "from app.sessions where ended_at is not null "
                 "and (private_context_account_id is null or private_context_account_id=$1) "
                 "order by started_at desc limit 200",
@@ -1335,7 +1335,7 @@ async def context_options(
                 ]
             }
         else:
-            raise HTTPException(422, "choose company, application, document, or call")
+            raise HTTPException(422, "choose a company, application, document, or saved session")
     return {"options": [{"id": str(row["id"]), "label": row["label"]} for row in rows]}
 
 

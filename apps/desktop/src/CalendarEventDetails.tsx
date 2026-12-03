@@ -225,9 +225,9 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
   </span>;
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={title} description={schedule}>
     <div className="calendar-event-detail">
-      <section className="event-detail-setup" aria-label="CoRuby call setup">
+      <section className="event-detail-setup" aria-label="CoRuby session setup">
         <header className="event-detail-setup-heading">
-          <h3>{context ? setupHeading(context, saved?.target_label) : "CoRuby call setup"}</h3>
+          <h3>{context ? setupHeading(context, saved?.target_label) : "CoRuby session setup"}</h3>
           <CalendarEventActions showLabels event={{ ...event, title, is_recurring: recurring, call_context: context,
             supports_series_setup: saved ? saved.supports_series_setup === true : event.supports_series_setup,
             setup_version: saved ? saved.setup_version : event.setup_version }}
@@ -238,7 +238,7 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
           <span>{context ? "Showing the last synced setup." : "Couldn’t load the saved setup."}</span>
           <IconButton size="sm" label="Retry saved setup" icon={<Icon name="refresh" size={16} />} onClick={setup.retry} />
         </div>}
-        {!context && (saved || event.call_context === null) && <p className="event-detail-muted">No call context saved for this event.</p>}
+        {!context && (saved || event.call_context === null) && <p className="event-detail-muted">No session context saved for this event.</p>}
       </section>
       {saved?.supports_call_materials && <CalendarEventMaterials event={event} access={invitationAccess}
         onSavingChange={setSavingMaterials} onRequestAccess={onAllowDetails} authorizingDisabled={authorizingDisabled} />}

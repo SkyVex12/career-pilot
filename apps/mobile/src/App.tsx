@@ -380,7 +380,7 @@ export default function App() {
                     </Txt>
                     <Txt muted>
                       {!api
-                        ? "Follow a live call, practice an interview, and keep your work context close."
+                        ? "Follow a live session, practice an interview, and keep your work context close."
                         : hubrubyAccounts && recoveringAccount
                           ? "Use your existing CoRuby account’s original sign-in method."
                           : hubrubyAccounts
@@ -498,7 +498,7 @@ export default function App() {
                           label="Live gateway"
                           hint={
                             gatewayInput.trim()
-                              ? "Custom gateway for live calls. Clear this field to use the workspace address."
+                              ? "Custom gateway for live sessions. Clear this field to use the workspace address."
                               : "Optional. Leave blank to use the workspace address."
                           }
                         >
@@ -695,7 +695,7 @@ export default function App() {
                     }}
                   >
                     HTTP TEST · HTTP traffic includes unencrypted sign-in and
-                    call content. Use a test account and test content.
+                    session content. Use a test account and test content.
                   </Txt>
                 ) : null}
               </ScrollView>

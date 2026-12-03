@@ -13,7 +13,7 @@ type Message = { id: string; request_id: string; question: string; answer: strin
 type Conversation = { id: string; title: string; scope: AskScope; messages?: Message[]; retrieval_notice?: string; retention_notice?: string };
 const base = "/ask/conversations";
 const SavedCall = lazy(() => import("./SessionDetail").then(m => ({ default: m.SessionDetail })));
-const scopeLabels: Record<AskScope["kind"], string> = { auto: "This profile", all: "All available context", general: "General knowledge", company: "Company", application: "Application", document: "Document", call: "Saved call" };
+const scopeLabels: Record<AskScope["kind"], string> = { auto: "This profile", all: "All available context", general: "General knowledge", company: "Company", application: "Application", document: "Document", call: "Saved session" };
 export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEntry | null }) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [current, setCurrent] = useState<Conversation | null>(null);
@@ -121,7 +121,7 @@ export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEnt
   </form>;
   return <div className="ask-workspace feature-page">
     <header className="feature-heading">
-      <div><h2>Ask about your work</h2><p>Answers grounded in your calls, documents, and experience.</p></div>
+      <div><h2>Ask about your work</h2><p>Answers grounded in your sessions, documents, and experience.</p></div>
       <span className="feature-heading-icon" aria-hidden="true"><Icon name="work" size={20} /></span>
     </header>
     <div className="feature-toolbar ask-toolbar">
@@ -135,8 +135,8 @@ export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEnt
     {source && <Card className="ask-source" title={source.label} actions={<Button size="sm" onClick={() => { sourceGeneration.current++; setSource(null); requestAnimationFrame(() => { const saved = scrollPosition.current; if (saved) saved.element.scrollTop = saved.top; }); }}>Back to conversation</Button>}>
       {source.start_ms !== undefined && <p className="ui-field-hint">Transcript at {Math.floor(source.start_ms / 1000)} seconds</p>}
       <div className="feature-prose" dir="auto">{source.content}</div>
-      {callId && !showCall && <Button onClick={() => setShowCall(true)}>Open saved call at this passage</Button>}
-      {callId && showCall && <PageHeadingActive.Provider value={false}><Suspense fallback={<SkeletonList rows={2} label="Loading saved call" />}><SavedCall sessionId={callId} transcriptFocus={{sessionId:callId,startMs:source.start_ms,channel:sourceParts[1] === "them" || sourceParts[1] === "me" ? sourceParts[1] : undefined,segId:Number(sourceParts[2])}} onClose={() => setShowCall(false)} onDeleted={() => { setShowCall(false); setSource(null); setError("The saved call was deleted. This citation is no longer available."); }} /></Suspense></PageHeadingActive.Provider>}
+      {callId && !showCall && <Button onClick={() => setShowCall(true)}>Open saved session at this passage</Button>}
+      {callId && showCall && <PageHeadingActive.Provider value={false}><Suspense fallback={<SkeletonList rows={2} label="Loading saved session" />}><SavedCall sessionId={callId} transcriptFocus={{sessionId:callId,startMs:source.start_ms,channel:sourceParts[1] === "them" || sourceParts[1] === "me" ? sourceParts[1] : undefined,segId:Number(sourceParts[2])}} onClose={() => setShowCall(false)} onDeleted={() => { setShowCall(false); setSource(null); setError("The saved session was deleted. This citation is no longer available."); }} /></Suspense></PageHeadingActive.Provider>}
     </Card>}
     <div ref={conversationElement} hidden={source !== null} className={`ask-conversation${hasMessages ? "" : " ask-conversation-empty"}`}>
       <details className="ask-context feature-disclosure">

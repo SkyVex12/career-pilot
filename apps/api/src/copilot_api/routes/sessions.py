@@ -28,7 +28,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from copilot_api.data_cache import DataCacheRoute, resource_revision
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
-from copilot_core import keys
+from copilot_api.routes.practice import read_state as read_mock_state
+from copilot_core import keys, practice
 from copilot_core.auth import Principal
 from copilot_core.crypto import segment_row_id
 from copilot_core.db import Conn
@@ -91,22 +92,82 @@ def _session(row: Any) -> dict[str, Any]:
     }
 
 
+async def _mock_summaries(
+    conn: Conn, svc: Services, account_id: UUID, profile_id: UUID, selected: list[UUID]
+) -> dict[UUID, dict[str, Any]]:
+    """Decrypt only mock interviews on the returned page, using their owner's account key."""
+    summaries: dict[UUID, dict[str, Any]] = {}
+    applications: dict[UUID, list[dict[str, Any]]] = {}
+    rows = await conn.fetch(
+        "select id, status, state_enc, key_version, created_at, updated_at"
+        " from app.practice_sessions where user_id=$1 and profile_id=$2 and id=any($3::uuid[])",
+        account_id, profile_id, selected,
+    )  # fmt: skip
+    for row in rows:
+        sid = row["id"]
+        state = await read_mock_state(conn, svc, account_id, row)
+        finished = row["status"] == "finished"
+        job_id = state["setup"].get("application_id")
+        item = {
+            "id": str(sid),
+            "mode": "mock_interview",
+            "title": state["setup"]["topic"],
+            "status": "ready" if finished else "live",
+            "practice_status": row["status"],
+            "started_at": _iso(row["created_at"]),
+            "ended_at": state.get("ended_at") if finished else None,
+            "elapsed_seconds": practice.elapsed(state),
+            "billed_seconds": 0,
+            "spoken_language": state.get("spoken_language"),
+            "platform": None,
+            "job_id": job_id,
+            "job_title": None,
+            "company": None,
+            "interview_id": None,
+            "employer_id": None,
+            "store_transcript": True,
+            "me_audio_status": "none",
+        }
+        summaries[sid] = item
+        if job_id:
+            applications.setdefault(UUID(job_id), []).append(item)
+    if applications:
+        roles = await conn.fetch(
+            "select id, role, company from app.applications"
+            " where user_id=$1 and id=any($2::uuid[])",
+            profile_id, list(applications),
+        )  # fmt: skip
+        for role in roles:
+            for item in applications[role["id"]]:
+                item.update(job_title=role["role"], company=role["company"])
+    return summaries
+
+
 @router.get("/sessions")
 async def list_sessions(
     svc: SvcDep,
     user: UserDep,
     account: AccountDep,
+    response: Response,
     limit: int = 20,
     before: datetime | None = None,
     cursor: str | None = None,
     order: Literal["newest", "oldest"] = "newest",
     state: Literal["all", "active", "completed"] = "all",
-    kind: Literal["all", "interview", "work"] = "all",
+    kind: Literal["all", "interview", "work", "mock_interview"] = "all",
     include_counts: bool = False,
+    include_mock: bool = False,
 ) -> dict[str, Any]:
     limit = max(1, min(limit, 100))
+    include_mock = include_mock or kind == "mock_interview"
+    if include_mock:
+        # Account-private mock titles and their changes are outside workspace history revisions.
+        response.headers["Cache-Control"] = "private, no-store"
     before_id: UUID | None = None
+    before_mock = False
     selection = [order, state, kind]
+    if include_mock:
+        selection.append("with_mock")
     if cursor:
         try:
             if len(cursor) > 1024:
@@ -121,6 +182,11 @@ async def list_sessions(
                 raise ValueError("foreign cursor")
             # Four-field cursors were issued for unfiltered, newest-first history.
             bound = ["newest", "all", "all"] if len(value) == 4 else value[4:]
+            if include_mock and bound and bound[-1] in ("session", "mock"):
+                before_mock = bound[-1] == "mock"
+                bound = bound[:-1]
+            elif include_mock:
+                raise ValueError("missing history source")
             if bound != selection:
                 raise ValueError("different history selection")
             before, before_id = datetime.fromisoformat(value[2]), UUID(value[3])
@@ -133,33 +199,70 @@ async def list_sessions(
     visible = (
         "s.user_id=$1 and (s.private_context_account_id is null or s.private_context_account_id=$2)"
     )
-    conditions = [visible]
-    if state != "all":
-        conditions.append("s.ended_at is null" if state == "active" else "s.ended_at is not null")
-    if kind != "all":
-        conditions.append(
-            "s.mode='interview'" if kind == "interview" else "s.mode in ('meeting','standup')"
-        )
+    mock_visible = "s.profile_id=$1 and s.user_id=$2"
     direction, comparison = ("desc", "<") if order == "newest" else ("asc", ">")
     args: list[Any] = [user.user_id, account.user_id, limit + 1]
+    boundary = ""
     if before is not None:
         args.append(before)
         if before_id is None:
-            conditions.append(f"s.started_at {comparison} $4")
+            boundary = f" and {{started}} {comparison} $4"
         else:
-            args.append(before_id)
-            conditions.append(f"(s.started_at,s.id) {comparison} ($4,$5)")
+            args.extend((before_id, before_mock))
+            # The two tables have independent primary keys. Source breaks a timestamp/id tie.
+            boundary = f" and ({{started}},s.id,{{mock}}) {comparison} ($4,$5,$6::bool)"
     # Parent privacy is committed before private context can be used. Hold one shared
     # lock per returned parent while constructing the response instead of performing
     # an extra transaction and cache request for every row in the page.
     counts = None
-    async with svc.tx(user) as conn:
-        rows = await conn.fetch(
-            f"select {SESSION_COLUMNS} {SESSION_FROM} where {' and '.join(conditions)}"
-            f" order by s.started_at {direction},s.id {direction} limit $3 for share of s",
-            *args,
+    async with svc.tx(user, isolation="repeatable_read") as conn:
+        rows: list[asyncpg.Record] = []
+        if kind != "mock_interview":
+            conditions = [visible + boundary.format(started="s.started_at", mock="false")]
+            if state != "all":
+                conditions.append(
+                    "s.ended_at is null" if state == "active" else "s.ended_at is not null"
+                )
+            if kind != "all":
+                conditions.append(
+                    "s.mode='interview'"
+                    if kind == "interview"
+                    else "s.mode in ('meeting','standup')"
+                )
+            rows = await conn.fetch(
+                f"select {SESSION_COLUMNS} {SESSION_FROM} where {' and '.join(conditions)}"
+                f" order by s.started_at {direction},s.id {direction} limit $3 for share of s",
+                *args,
+            )
+        if include_mock and kind in ("all", "mock_interview"):
+            conditions = [mock_visible + boundary.format(started="s.created_at", mock="true")]
+            if state != "all":
+                conditions.append(
+                    "s.status<>'finished'" if state == "active" else "s.status='finished'"
+                )
+            mocks = await conn.fetch(
+                "select s.id, s.created_at as started_at, 'mock_interview'::text as mode"
+                f" from app.practice_sessions s where {' and '.join(conditions)}"
+                f" order by s.created_at {direction},s.id {direction} limit $3",
+                *args,
+            )
+            rows.extend(mocks)
+            rows.sort(
+                key=lambda r: (r["started_at"], r["id"], r["mode"] == "mock_interview"),
+                reverse=order == "newest",
+            )
+        more = len(rows) > limit
+        page = rows[:limit]
+        mock_ids = [row["id"] for row in page if row["mode"] == "mock_interview"]
+        mocks_by_id = (
+            await _mock_summaries(conn, svc, account.user_id, user.user_id, mock_ids)
+            if mock_ids
+            else {}
         )
-        items = [_session(row) for row in rows]
+        items = [
+            mocks_by_id[row["id"]] if row["mode"] == "mock_interview" else _session(row)
+            for row in page
+        ]
         if include_counts and before is None:
             count_row = await conn.fetchrow(
                 "select count(*) as total, count(*) filter (where s.ended_at is null) as active,"
@@ -169,8 +272,16 @@ async def list_sessions(
             )
             assert count_row is not None  # Aggregation always returns a row.
             counts = dict(count_row)
-    more = len(items) > limit
-    items = items[:limit]
+            if include_mock:
+                mock_counts = await conn.fetchrow(
+                    "select count(*) as total,"
+                    " count(*) filter (where s.status<>'finished') as active,"
+                    " count(*) filter (where s.status='finished') as completed"
+                    f" from app.practice_sessions s where {mock_visible}",
+                    user.user_id, account.user_id,
+                )  # fmt: skip
+                assert mock_counts is not None
+                counts = {key: count + mock_counts[key] for key, count in counts.items()}
     next_cursor = None
     if more:
         value = [
@@ -180,6 +291,8 @@ async def list_sessions(
             items[-1]["id"],
             *selection,
         ]
+        if include_mock:
+            value.append("mock" if items[-1]["mode"] == "mock_interview" else "session")
         next_cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
     return {
         "sessions": items,
@@ -410,7 +523,7 @@ async def put_session_notes(
             if rev != body.expected_revision:
                 raise HTTPException(
                     409,
-                    "This call changed on another device; reload before saving. "
+                    "This session changed on another device. Reload before saving. "
                     "Your draft was not saved.",
                 )
         sealed, version = None, None

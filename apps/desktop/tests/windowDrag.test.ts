@@ -47,7 +47,7 @@ it("preserves body text selection even inside a blank-space drag region", () => 
 
 it("never drags from native controls, accessible controls, or editable content in a header", () => {
   const header = frame(`<header data-native-drag-region="header">
-    <button><span>Start call</span></button><a href="#"><span>Link</span></a>
+    <button><span>Start session</span></button><a href="#"><span>Link</span></a>
     <input><select><option>Profile</option></select><textarea></textarea>
     <details><summary><span>Menu</span></summary></details>
     <label><span>Input label</span><input></label>

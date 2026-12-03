@@ -46,7 +46,7 @@ const detail: SessionDetail = {
   job_id: null, interview_id: null, employer_id: null, store_transcript: false,
   started_at: "2026-11-18T18:00:00Z", ended_at: "2026-11-18T18:10:00Z",
   billed_seconds: 600, me_audio_status: "live", status: "ready",
-  outputs: { summary: "The previous profile's completed call." }, questions: 0,
+  outputs: { summary: "The previous profile's completed session." }, questions: 0,
 };
 
 function appRoutes(failSwitch = false) {
@@ -107,7 +107,7 @@ describe("profile session boundaries", () => {
     const agenda = () => within(screen.getByRole("region", { name: "Day agenda" }));
     const accountTile = () => screen.findByRole("button", { name: /Manage Outlook Calendar.*Team account/ });
     expect(await accountTile()).toBeVisible();
-    await userEvent.click(await agenda().findByRole("button", { name: "Start call" }));
+    await userEvent.click(await agenda().findByRole("button", { name: "Start session" }));
     await waitFor(() => expect(finishRead).toBeDefined());
     await userEvent.click(screen.getByRole("button", { name: "Use Alex" }));
     expect(screen.getByRole("button", { name: "Use Dana" })).toBeDisabled();
@@ -115,12 +115,12 @@ describe("profile session boundaries", () => {
     await act(async () => finishSwitch!());
     expect(await accountTile()).toBeVisible();
     expect(await agenda().findByRole("button", { name: /Shared review.*Recurring/ })).toBeVisible();
-    expect(agenda().queryByRole("button", { name: "Start call" })).toBeNull();
-    await userEvent.click(agenda().getByRole("button", { name: "Add call context" }));
+    expect(agenda().queryByRole("button", { name: "Start session" })).toBeNull();
+    await userEvent.click(agenda().getByRole("button", { name: "Add session context" }));
     expect(await screen.findByRole("heading", { name: "Shared review" })).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Use Dana" }));
     expect(await accountTile()).toBeVisible();
-    expect(await agenda().findByRole("button", { name: "Start call" })).toBeVisible();
+    expect(await agenda().findByRole("button", { name: "Start session" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Save context" })).toBeNull();
     expect(ipc.apiCalls("PUT")).toHaveLength(0);
     expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(false);
@@ -153,7 +153,7 @@ describe("profile session boundaries", () => {
       await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("account"));
       await userEvent.click(screen.getByRole("button", { name: "Open calendar" }));
       const agenda = await screen.findByRole("region", { name: "Day agenda" });
-      await userEvent.click(await within(agenda).findByRole("button", { name: "Start call" }));
+      await userEvent.click(await within(agenda).findByRole("button", { name: "Start session" }));
       await waitFor(() => expect(finishPreparation).toBeTypeOf("function"));
       await userEvent.click(screen.getByRole("button", { name: "Use Alex" }));
       expect(screen.getByRole("button", { name: "Use Dana" })).toBeDisabled();
@@ -186,13 +186,13 @@ describe("profile session boundaries", () => {
     // The review opens only for a call ending in this app lifetime.
     ipc.handle("snapshot", () => [[ended[0]], true, 1]);
     render(<App />);
-    await screen.findByRole("button", { name: /End call/ });
+    await screen.findByRole("button", { name: /End session/ });
     await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("account"));
     await act(() => emit("copilot://event", ended[1]));
     expect(await screen.findByText(detail.outputs.summary!)).toBeInTheDocument();
     await userEvent.click(await screen.findByRole("button", { name: "Use Alex" }));
     await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("other"));
-    expect(await screen.findByRole("button", { name: /^Start call/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /^Start session/ })).toBeInTheDocument();
     expect(screen.queryByText(detail.outputs.summary!)).not.toBeInTheDocument();
     expect(screen.queryByText(/This session no longer exists/)).not.toBeInTheDocument();
     expect(requestedFor).not.toContain("other");
@@ -208,7 +208,7 @@ describe("profile session boundaries", () => {
     // The review opens only for a call ending in this app lifetime.
     ipc.handle("snapshot", () => [[ended[0]], true, 1]);
     render(<App />);
-    await screen.findByRole("button", { name: /End call/ });
+    await screen.findByRole("button", { name: /End session/ });
     await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("account"));
     await act(() => emit("copilot://event", ended[1]));
     expect(await screen.findByText(detail.outputs.summary!)).toBeInTheDocument();
@@ -265,7 +265,7 @@ describe("native call navigation", () => {
     ipc.handle("live_status", () => ({ session_id: "active-call", levels: null, stats: null }));
     render(<App />);
     const question = await screen.findByText('"How did you recover?"');
-    const endCall = screen.getByRole("button", { name: "End call…" });
+    const endCall = screen.getByRole("button", { name: "End session…" });
     await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("account"));
 
     await act(() => emit("copilot://open-settings"));
@@ -279,10 +279,10 @@ describe("native call navigation", () => {
 
     await act(() => emit("copilot://open-call"));
     expect(screen.queryByRole("heading", { name: "Settings" })).not.toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: "End call…" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "End session…" })).toBeVisible();
     expect(await screen.findByText('"What did you learn?"')).toBeVisible();
     expect(screen.getByLabelText("Current profile")).toHaveTextContent("account");
-    expect(screen.queryByRole("button", { name: /^Start call/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Start session/ })).not.toBeInTheDocument();
     expect(ipc.calls.filter(call => call.cmd === "snapshot")).toHaveLength(1);
     expect(ipc.calls.some(call => ["start_session", "open_session", "end_session", "set_profile"].includes(call.cmd))).toBe(false);
   });

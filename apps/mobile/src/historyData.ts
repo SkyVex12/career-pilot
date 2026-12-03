@@ -1,4 +1,5 @@
 import { speakerNumber } from "../shared/speaker.ts";
+import { parsePracticeSession, type PracticeSession } from "./practiceState.ts";
 
 export type Call = {
   id: string;
@@ -6,10 +7,94 @@ export type Call = {
   mode: string;
   status: string;
   started_at: string;
+  practice_status?: string;
+  elapsed_seconds?: number;
+  billed_seconds?: number;
+  ended_at?: string | null;
   revision?: string | number;
   outputs?: Record<string, string>;
   notes?: string;
 };
+export type HistorySelection = Pick<Call, "id" | "mode">;
+export type SavedSession = Call & { interview?: PracticeSession };
+
+export function sessionModeLabel(mode: string): string {
+  switch (mode) {
+    case "meeting":
+      return "Work";
+    case "standup":
+      return "Standup";
+    case "interview":
+      return "Interview";
+    case "mock_interview":
+      return "Mock interview";
+    default:
+      return "Session";
+  }
+}
+
+export function sessionStatusLabel(row: Call): string {
+  const status = row.practice_status || row.status;
+  const labels: Record<string, string> = {
+    answering: "In progress",
+    failed: "Needs attention",
+    finished: "Completed",
+    live: "Live",
+    paused: "Paused",
+    preparing: "Preparing",
+    processing: "Processing",
+    ready: "Ready",
+  };
+  return labels[status] ?? status;
+}
+
+export function historyMetadata(row: Call): string {
+  const duration =
+    row.mode === "mock_interview"
+      ? row.elapsed_seconds
+      : row.ended_at
+        ? row.billed_seconds
+        : undefined;
+  return duration == null
+    ? ""
+    : duration < 60
+      ? "Under 1 min"
+      : `${Math.round(duration / 60)} min`;
+}
+
+export function historyDetailPath(row: HistorySelection): string {
+  const collection =
+    row.mode === "mock_interview" ? "/practice/sessions" : "/sessions";
+  return `${collection}/${encodeURIComponent(row.id)}`;
+}
+
+export function parseHistoryDetail(
+  row: HistorySelection,
+  value: unknown,
+): SavedSession {
+  if (row.mode === "mock_interview") {
+    const interview = parsePracticeSession(value);
+    if (interview.id !== row.id)
+      throw new Error(
+        "The server returned a different saved interview. Please retry.",
+      );
+    return {
+      ...row,
+      title: interview.setup.topic,
+      started_at: date(object(value).created_at),
+      status: interview.status === "finished" ? "ready" : "live",
+      practice_status: interview.status,
+      elapsed_seconds: interview.elapsed_seconds,
+      interview,
+    };
+  }
+  const session = parseCall(value);
+  if (session.id !== row.id || session.mode !== row.mode)
+    throw new Error(
+      "The server returned a different saved session. Please retry.",
+    );
+  return session;
+}
 export type Segment = {
   seg_id: number;
   channel: "me" | "them";
@@ -96,6 +181,16 @@ export function parseCall(value: unknown): Call {
     mode: text(v.mode),
     status: text(v.status),
     started_at: date(v.started_at),
+    ...(v.practice_status != null
+      ? { practice_status: text(v.practice_status) }
+      : {}),
+    ...(typeof v.elapsed_seconds === "number"
+      ? { elapsed_seconds: v.elapsed_seconds }
+      : {}),
+    ...(typeof v.billed_seconds === "number"
+      ? { billed_seconds: v.billed_seconds }
+      : {}),
+    ...(v.ended_at ? { ended_at: date(v.ended_at) } : {}),
     ...(typeof v.revision === "string" || typeof v.revision === "number"
       ? { revision: v.revision }
       : {}),
@@ -128,7 +223,8 @@ export function parseTranscript(value: unknown): {
         s.start_ms < 0
       )
         throw new Error("The saved transcript contains an invalid segment.");
-      const speaker = s.channel === "them" ? speakerNumber(s.speaker_id) : undefined;
+      const speaker =
+        s.channel === "them" ? speakerNumber(s.speaker_id) : undefined;
       return {
         seg_id: s.seg_id as number,
         channel: s.channel as Segment["channel"],

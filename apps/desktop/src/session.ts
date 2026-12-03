@@ -373,7 +373,7 @@ export function reduce(s: SessionView, a: Action): SessionView {
             sharing: m.sharing,
           },
         },
-        `watching ${m.host_name}'s call`,
+        `watching ${m.host_name}'s session`,
       );
     case "seat.snapshot": {
       // The call so far replaces whatever was shown; the seat itself and the notes stay.
@@ -545,22 +545,22 @@ export function useSession(): [SessionView, (a: Action) => void] {
 
 /// Why a call stopped, in words.
 export const STOPPED: Record<StopReason, string> = {
-  ended: "Call ended",
-  retention_failed: "Call stopped; saving failed",
-  end_unconfirmed: "Call stopped; saving not confirmed",
+  ended: "Session ended",
+  retention_failed: "Session stopped; saving failed",
+  end_unconfirmed: "Session stopped; saving not confirmed",
   no_minutes: "No minutes left",
-  session_active: "Another call is active",
+  session_active: "Another session is active",
   replaced: "Continued in another app",
   unauthorized: "Sign-in rejected",
   outdated: "Updating the app",
-  seat_removed: "The host removed you from the call",
+  seat_removed: "The host removed you from the session",
   seat_closed: "This seat is closed",
-  left: "You left the call",
+  left: "You left the session",
 };
 
 /** A stopped call may have saved only part of its history; do not imply data was lost. */
 export function stopMessage(reason: StopReason): string | undefined {
-  if (reason === "retention_failed") return "The gateway could not save all call data. Check History for what is available.";
+  if (reason === "retention_failed") return "The gateway could not save all session data. Check History for what is available.";
   if (reason === "end_unconfirmed") return "The connection closed before the gateway confirmed completion. Check History for what is available.";
   return undefined;
 }
@@ -575,7 +575,7 @@ export function postCallFor(s: SessionView): string | null {
 /// One badge for the overlay: the connection first, then the worst component status.
 export function badge(s: SessionView): { state: BadgeState | "off"; text: string } {
   const c = s.connection;
-  if (!s.running || !c) return { state: "off", text: s.stopped ? STOPPED[s.stopped] : "Not in a call" };
+  if (!s.running || !c) return { state: "off", text: s.stopped ? STOPPED[s.stopped] : "Not in a session" };
   if (c.state === "connecting") return { state: "reconnecting", text: "Connecting" };
   if (c.state === "reconnecting") return { state: "reconnecting", text: "Reconnecting" };
   if (c.state === "stopped") return { state: "off", text: STOPPED[c.reason] };

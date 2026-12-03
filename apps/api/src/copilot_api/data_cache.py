@@ -211,7 +211,11 @@ class DataCacheRoute(APIRoute):
                     ):
                         return Response(status_code=304, headers=headers)
                     response = await original(request)
-                    if eligible and response.status_code == 200:
+                    if (
+                        eligible
+                        and response.status_code == 200
+                        and "no-store" not in response.headers.get("cache-control", "")
+                    ):
                         response.headers.update(headers)
                     else:
                         response.headers["Cache-Control"] = "private, no-store"

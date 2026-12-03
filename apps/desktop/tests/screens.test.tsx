@@ -386,7 +386,7 @@ describe("Settings", () => {
       wrap(<SettingsScreen {...props()} />);
       await userEvent.click(screen.getByRole("button", { name: "Audio" }));
       expect(screen.getByText("Assistant audio and test tone. Transcription captures system audio from all apps.")).toBeVisible();
-      expect(screen.queryByRole("combobox", { name: "Call audio from" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("combobox", { name: "Session audio from" })).not.toBeInTheDocument();
       await userEvent.click(screen.getByRole("combobox", { name: "Playback output" }));
       await userEvent.click(await screen.findByRole("option", { name: "USB headset (default)" }));
       const save = ipc.calls.find(call => call.cmd === "set_audio_preference");
@@ -548,7 +548,7 @@ describe("Call", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add application" })).not.toBeInTheDocument());
     expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("new-job");
     expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     await waitFor(() => expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(true));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args).toMatchObject({ request: { job_id: "new-job", store_transcript: false } });
   });
@@ -556,8 +556,8 @@ describe("Call", () => {
   it("signed out: the setup steps, Sign in first, Start waits", async () => {
     callRoutes();
     wrap(<CallScreen {...callProps({ tokenSet: false, signedInAs: null, careerOs: null })} />);
-    expect(screen.getByRole("heading", { name: "Get ready for your first call" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Start call" })).toBeDisabled();
+    expect(screen.getByRole("heading", { name: "Get ready for your first session" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Continue with Google" }));
     expect(ipc.calls.some((c) => c.cmd === "sign_in")).toBe(true);
   });
@@ -801,7 +801,7 @@ describe("Call", () => {
     expect(resumeNotice.closest(".ui-toast-viewport")).not.toBeNull();
     expect(resumeNotice.closest(".call-design")).toBeNull();
     expect(card).not.toBeNull();
-    expect(card.querySelector("header")).toContainElement(screen.getByRole("heading", { level: 1, name: "Start a call" }));
+    expect(card.querySelector("header")).toContainElement(screen.getByRole("heading", { level: 1, name: "Start a session" }));
     expect(resumeNotice).toBeVisible();
     const liveLoads = ipc.apiCalls("GET").filter(call => call.path === "/sessions/live").length;
 
@@ -855,7 +855,7 @@ describe("Call", () => {
     await collapseToMedium();
     const ruby = await screen.findByRole("button", { name: "Keep medium window open" });
     const header = ruby.parentElement!;
-    const start = within(header).getByRole("button", { name: "Start call" });
+    const start = within(header).getByRole("button", { name: "Start session" });
     const expand = within(header).getByRole("button", { name: "Expand setup" });
     const settings = within(header).getByRole("button", { name: "Quick settings" });
     fireEvent.pointerLeave(header.closest(".session-window")!);
@@ -878,7 +878,7 @@ describe("Call", () => {
     wrap(<CallScreen {...callProps()} />);
     expect(await screen.findByRole("option", { name: /Northwind · Backend/, hidden: true })).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1"));
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     const start = ipc.calls.find((c) => c.cmd === "start_session");
     expect(start?.args.request).toMatchObject({ mode: "interview", interview_id: null, job_id: "a1", store_transcript: true });
   });
@@ -888,11 +888,11 @@ describe("Call", () => {
     ipc.handle("get_settings", () => ({ settings: { ...SETTINGS, coding_mode: "assessment", coding_language: "C" } }));
     wrap(<CallScreen {...callProps()} />);
     await screen.findByRole("option", { name: /Northwind · Backend/, hidden: true });
-    const types = screen.getByRole("radiogroup", { name: "Call type" });
+    const types = screen.getByRole("radiogroup", { name: "Session type" });
     expect(within(types).getAllByRole("radio")).toHaveLength(2);
     expect(within(types).getByRole("radio", { name: "Interview" })).toBeChecked();
     expect(within(types).getByRole("radio", { name: "Work" })).not.toBeChecked();
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find((c) => c.cmd === "start_session")?.args.request).toMatchObject({ mode: "interview", no_call: false, platform: "other", job_id: "a1" });
     expect(ipc.calls.find((c) => c.cmd === "set_coding_prefs")).toBeUndefined();
   });
@@ -934,8 +934,8 @@ describe("Call", () => {
     // Keep the call mounted through a real poll, including on a fast test runner.
     await waitFor(() => expect(screen.getByRole("meter", { name: "Them level" })).toHaveAttribute("aria-valuenow", "67"));
     expect(screen.getByRole("meter", { name: "You level" })).toHaveAttribute("aria-valuenow", "33");
-    await userEvent.click(screen.getByRole("button", { name: "End call…" }));
-    const dialog = screen.getByRole("alertdialog", { name: "End this call?" });
+    await userEvent.click(screen.getByRole("button", { name: "End session…" }));
+    const dialog = screen.getByRole("alertdialog", { name: "End this session?" });
     expect(within(dialog).getByRole("button", { name: "End, transcript only" })).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: "Summarize and end" }));
     await waitFor(() => expect(ipc.calls.find((c) => c.cmd === "end_session")?.args).toEqual({ summarize: true }));
@@ -943,10 +943,10 @@ describe("Call", () => {
 
   it("a call refused because another runs says so, with a way out", async () => {
     callRoutes();
-    ipc.handle("end_other_session", () => "Ended the other call");
+    ipc.handle("end_other_session", () => "Ended the other session");
     wrap(<CallScreen {...callProps({ session: { ...initial, stopped: "session_active" } })} />);
-    expect(await screen.findByText("Another call is active")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "End the other call" }));
+    expect(await screen.findByText("Another session is active")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "End the other session" }));
     expect(await screen.findByText(/You can start now/)).toBeInTheDocument();
   });
 });
@@ -964,8 +964,8 @@ describe("accessibility", () => {
     workRoutes();
     ipc.api("GET", /^\/resumes$/, () => ({ base: resume("rb", "base", "Alex 2026"), versions: [resume("rt", "tailored", "Northwind v2", { id: "a1", company: "Northwind", role: "Backend" })] }));
     const screensToCheck: [string, ReactNode, () => Promise<unknown>][] = [
-      ["Call", <CallScreen {...callProps()} />, () => screen.findByRole("combobox", { name: "Application" })],
-      ["Call setup", <CallScreen {...callProps({ tokenSet: false, careerOs: null })} />, () => screen.findByRole("heading", { name: "Get ready for your first call" })],
+      ["Session", <CallScreen {...callProps()} />, () => screen.findByRole("combobox", { name: "Application" })],
+      ["Session setup", <CallScreen {...callProps({ tokenSet: false, careerOs: null })} />, () => screen.findByRole("heading", { name: "Get ready for your first session" })],
       ["Applications", <Applications />, () => screen.findByRole("heading", { name: "Resume" })],
       ["Resumes", <Resumes />, () => screen.findByText("Northwind v2")],
       ["Work", <Work />, () => screen.findByRole("tab", { name: "Work log" })],

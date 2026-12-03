@@ -142,7 +142,7 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
           } catch {
             if (ticket === revision.current && latest.current.active) {
               setMaterialChoice("unavailable");
-              setNotice("Couldn’t import the invitation. Retry Start call or continue without these materials.");
+              setNotice("Couldn’t import the invitation. Retry Start session or continue without these materials.");
             }
             return;
           }
@@ -175,13 +175,13 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
   };
   return <span className="calendar-event-actions">
     {showLabels
-      ? <Button variant={saved ? "secondary" : "primary"} {...edit}>{saved ? "Edit setup" : "Set up call"}{canEditSeries && <Icon name="chevronDown" size={13} />}</Button>
-      : <IconButton label={saved ? "Edit call context" : "Add call context"} variant="subtle" {...edit} />}
-    {scopeOpen && <MenuList floating matchButtonWidth={showLabels} label="Call setup scope" id={menuId} button={editButton} close={closeMenu}
+      ? <Button variant={saved ? "secondary" : "primary"} {...edit}>{saved ? "Edit setup" : "Set up session"}{canEditSeries && <Icon name="chevronDown" size={13} />}</Button>
+      : <IconButton label={saved ? "Edit session context" : "Add session context"} variant="subtle" {...edit} />}
+    {scopeOpen && <MenuList floating matchButtonWidth={showLabels} label="Session setup scope" id={menuId} button={editButton} close={closeMenu}
       items={scopeOptions.map(([scope, label]) => ({ label, onSelect: () => editSetup(scope) }))} />}
     {saved && (showLabels
-      ? <Button variant="primary" {...start}>Start call</Button>
-      : <IconButton label="Start call" className="calendar-start-call" {...start} />)}
+      ? <Button variant="primary" {...start}>Start session</Button>
+      : <IconButton label="Start session" className="calendar-start-call" {...start} />)}
     {notice && <span role="status">{notice}</span>}
     {materialChoice && saved && onStart && <>
       <Button variant="secondary" disabled={starting} onClick={() => void startCall("without")}>

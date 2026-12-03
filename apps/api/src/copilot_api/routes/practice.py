@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,6 +28,25 @@ router = APIRouter(prefix="/practice", tags=["practice"], dependencies=[Depends(
 _running: dict[UUID, asyncio.Task[Any]] = {}
 
 
+async def read_state(
+    conn: Conn, svc: Services, account_id: UUID, row: asyncpg.Record
+) -> dict[str, Any]:
+    state = json.loads(
+        await svc.crypto.decrypt(
+            conn,
+            account_id,
+            "practice_sessions",
+            str(row["id"]),
+            row["state_enc"],
+            row["key_version"],
+        )
+    )
+    if row["status"] == "finished":
+        # Preserve the legacy completion date when a saved question is bookmarked later.
+        state.setdefault("ended_at", row["updated_at"].isoformat())
+    return state
+
+
 async def load(
     conn: Conn, svc: Services, account: Principal, profile: Principal, sid: UUID, lock: bool = False
 ) -> tuple[Any, dict[str, Any]]:
@@ -37,18 +57,8 @@ async def load(
         profile.user_id,
     )
     if row is None:
-        raise HTTPException(404, "Practice unavailable in this account/profile")
-    state = json.loads(
-        await svc.crypto.decrypt(
-            conn,
-            account.user_id,
-            "practice_sessions",
-            str(sid),
-            row["state_enc"],
-            row["key_version"],
-        )
-    )
-    return row, state
+        raise HTTPException(404, "This mock interview is unavailable for this account and profile.")
+    return row, await read_state(conn, svc, account.user_id, row)
 
 
 async def save(
@@ -90,8 +100,9 @@ def public(sid: UUID, state: dict[str, Any], svc: Services) -> dict[str, Any]:
         "id": str(sid),
         **result,
         "elapsed_seconds": practice.elapsed(state),
-        "retention_notice": "Answers, feedback and generated questions remain until you delete "
-        "practice. Raw microphone audio is never retained; transcription text is saved.",
+        "retention_notice": "Your transcript, interviewer questions and feedback stay in "
+        "Session history until you delete this mock interview. Microphone audio is discarded "
+        "after transcription.",
     }
 
 
@@ -137,7 +148,7 @@ async def preview_context(
             for source in sources
         ],
         "notice": "Review the selected profile, resume and experience before starting. "
-        "Correct original records in Interview prep or Work; practice does not modify them.",
+        "Edit your original records in Interview prep or Work.",
     }
 
 
@@ -151,16 +162,7 @@ async def list_sessions(svc: SvcDep, user: UserDep, account: AccountDep) -> dict
             user.user_id,
         )
         for row in rows:
-            state = json.loads(
-                await svc.crypto.decrypt(
-                    conn,
-                    account.user_id,
-                    "practice_sessions",
-                    str(row["id"]),
-                    row["state_enc"],
-                    row["key_version"],
-                )
-            )
+            state = await read_state(conn, svc, account.user_id, row)
             sessions.append(
                 {
                     "id": str(row["id"]),

@@ -41,7 +41,7 @@ class DeepgramSTT:
         from copilot_core.languages import CALL_LANGUAGES, provider_supports
 
         if self.ws is not None:
-            raise RuntimeError("Call language cannot change after recognition starts")
+            raise RuntimeError("Session language cannot change after recognition starts")
         if not provider_supports(language, self.model, self.name):
             raise ValueError("Selected language is unavailable on this Deepgram model")
         parts = urlsplit(self.url)

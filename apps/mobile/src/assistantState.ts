@@ -70,7 +70,7 @@ export function parseSeats(value: unknown): AssistantSeat[] {
         !Array.isArray(s.capabilities),
     )
   )
-    throw new Error("The server returned unsupported call invitations.");
+    throw new Error("The server returned unsupported session invitations.");
   return seats.map((s) => ({ ...s, capabilities: caps(s.capabilities) }));
 }
 export function assistantEvent(
@@ -165,14 +165,14 @@ export function seatGateway(
   return url.toString();
 }
 const terminalMessages: Record<number, string> = {
-  1000: "The call has ended.",
+  1000: "The session has ended.",
   4403: "This seat is unavailable.",
   4408: "This seat is no longer open.",
   4409: "This seat is unavailable.",
   4410: "This seat is open on another device.",
   4411: "The host removed your access.",
   4412: "This invitation is no longer admitted.",
-  4426: "Update the app to assist this call.",
+  4426: "Update the app to assist this session.",
 };
 export function seatClose(
   code: number,
@@ -183,7 +183,7 @@ export function seatClose(
       terminal: refreshed,
       refresh: !refreshed,
       message: refreshed
-        ? "Sign in again to assist this call."
+        ? "Sign in again to assist this session."
         : "Refreshing sign-in…",
     };
   return {
@@ -341,7 +341,7 @@ export class AssistantConnection {
               status:
                 typeof message.message === "string"
                   ? message.message
-                  : "The call could not be loaded.",
+                  : "The session could not be loaded.",
             });
             return;
           }
@@ -350,7 +350,7 @@ export class AssistantConnection {
             (message.seat_id !== this.seat.seat_id ||
               message.session_id !== this.seat.session_id)
           )
-            throw new Error("The server returned another call.");
+            throw new Error("The server returned another session.");
           this.state = assistantEvent(this.state, message);
           this.change(this.state);
           if (message.type === "seat.ready") {
@@ -361,7 +361,7 @@ export class AssistantConnection {
           }
         } catch {
           this.set({
-            status: "The shared call could not be read. Reconnecting…",
+            status: "The shared session could not be read. Reconnecting…",
           });
           ws.close(4000, "invalid event");
         }
@@ -401,10 +401,10 @@ export class AssistantConnection {
           connected: false,
           terminal: expired,
           status: expired
-            ? "Sign in again to assist this call."
+            ? "Sign in again to assist this session."
             : error instanceof Error
               ? error.message
-              : "Unable to join this call.",
+              : "Unable to join this session.",
         });
         this.retry();
       }
@@ -418,7 +418,7 @@ export class AssistantConnection {
       this.socket?.readyState !== 1 ||
       !this.state.capabilities.includes("note")
     )
-      throw new Error("Connect to a call with note access first.");
+      throw new Error("Connect to a session with note access first.");
     if (!value || value.length > 1000)
       throw new Error("Use between 1 and 1,000 characters.");
     if (this.state.notes.some((n) => n.id === id)) return;

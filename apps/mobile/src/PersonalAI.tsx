@@ -88,7 +88,7 @@ function CreateRequest({ api, visible, onBack, onSaved }: { api: Api; visible: b
     <ScreenTitle title="Prepare context" subtitle="Choose a focused question and the period your AI should cover." />
     <Card>
       <Field label="Request title"><Input accessibilityLabel="Request title" value={title} onChangeText={setTitle} maxLength={200} editable={!work.busy} /></Field>
-      <Select label="Use this brief for" value={purpose} options={[{ value: "call", label: "Calls" }, { value: "practice", label: "Interview practice" }, { value: "ask", label: "Ask about my work" }]} onChange={value => setPurpose(value as Purpose)} disabled={work.busy} />
+      <Select label="Use this brief for" value={purpose} options={[{ value: "call", label: "Sessions" }, { value: "practice", label: "Interview practice" }, { value: "ask", label: "Ask about my work" }]} onChange={value => setPurpose(value as Purpose)} disabled={work.busy} />
       <Select label="Context" value={kind} options={[{ value: "profile", label: "Current profile" }, { value: "company", label: "Company" }, { value: "application", label: "Application" }]} disabled={work.busy} onChange={value => { choices.cancelRead(); setTarget(""); setOptions([]); setKind(value as ContextKind); }} />
       {kind !== "profile" ? <>
         <Select label={kind === "company" ? "Company" : "Application"} value={target} options={options} onChange={setTarget} disabled={work.busy || choices.loading} />
@@ -140,7 +140,7 @@ function RequestDetail({ api, visible, initial, initialMessage, onBack, onDelete
     // The POST receipt is final even when the subsequent GET is offline. Do not invite a duplicate import.
     setValue(old => withBriefReceipt(old, result.value));
     setPaste(""); setPreview(null); setImporting(false); setEdit(null); setNeedsRefresh(true);
-    setMessage("Brief imported. It can now inform calls, practice, and Ask.");
+    setMessage("Brief imported. It can now inform sessions, practice, and Ask.");
     await refresh();
   }
   async function prepareRefresh() {
@@ -165,7 +165,7 @@ function RequestDetail({ api, visible, initial, initialMessage, onBack, onDelete
   return <View style={{ flex: 1 }}><Screen>
     <Row><Button label="Back to requests" secondary compact disabled={work.busy} onPress={back} /><IconButton label="Refresh brief" icon="refresh" disabled={work.loading || work.busy} onPress={() => void refresh()} /></Row>
     <ScreenTitle title={value.scope.title} subtitle={`${value.scope.date_from} – ${value.scope.date_to}`} />
-    <Row><Badge label={`Revision ${value.request_revision}`} /><Badge label={value.scope.purpose === "practice" ? "Interview practice" : value.scope.purpose === "ask" ? "Ask" : "Calls"} /></Row>
+    <Row><Badge label={`Revision ${value.request_revision}`} /><Badge label={value.scope.purpose === "practice" ? "Interview practice" : value.scope.purpose === "ask" ? "Ask" : "Sessions"} /></Row>
     {work.error ? <Notice tone="error" action={<Button label="Refresh request" secondary compact disabled={work.loading || work.busy} onPress={() => void refresh()} />}>{work.error}</Notice> : null}
     {needsRefresh ? <Notice>The change was saved. Refresh to view the current brief before editing again.</Notice> : null}
     {work.loading ? <Loading label="Refreshing brief…" /> : null}
@@ -200,7 +200,7 @@ function RequestDetail({ api, visible, initial, initialMessage, onBack, onDelete
         {source.url ? <Button label={`Open ${source.title}`} secondary compact onPress={() => void Linking.openURL(source.url!).catch(() => work.setError("Could not open the source link. Check your connection and try again."))} /> : null}
       </View>)}</Card> : null}
       {!!brief.coverage_gaps.length ? <Card><Txt style={strong}>What this brief does not cover</Txt>{brief.coverage_gaps.map((gap, index) => <Txt key={index}>{gap}</Txt>)}</Card> : null}
-    </> : !needsRefresh ? <Notice>Share the preparation request with your AI, then import its brief below. No live call is needed.</Notice> : null}
+    </> : !needsRefresh ? <Notice>Share the preparation request with your AI, then import its brief below. No live session is needed.</Notice> : null}
     <Card>
       <Button label={importing ? "Hide brief import" : "Paste a brief from your AI"} secondary disabled={work.busy} onPress={() => setImporting(!importing)} />
       {importing ? <>

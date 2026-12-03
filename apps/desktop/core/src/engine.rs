@@ -217,7 +217,7 @@ impl Engine {
         aec: Option<Box<dyn EchoCanceller>>,
     ) -> Result<(), CaptureError> {
         if !self.captures_audio {
-            return Err(CaptureError::Other("This session was started without call audio.".into()));
+            return Err(CaptureError::Other("This session started with audio capture off.".into()));
         }
         let stopped = || CaptureError::Other("Audio capture has stopped.".into());
         if self.audio.lock().unwrap().is_none() {

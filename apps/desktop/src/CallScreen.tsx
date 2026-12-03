@@ -129,7 +129,7 @@ export function CallScreen(props: CallProps) {
     terminalNotice.current = { scope: noticeScope, key: terminalKey };
     if (previous.scope !== noticeScope || !terminalKey || previous.key === terminalKey) return;
     const reason = session.stopped;
-    if (reason === "ended" && session.seat) toast({ tone: "info", text: `${session.seat.hostName}'s call ended` });
+    if (reason === "ended" && session.seat) toast({ tone: "info", text: `${session.seat.hostName}'s session ended` });
     else if (reason && ["left", "seat_removed", "seat_closed", "replaced", "outdated"].includes(reason)) toast({ tone: "info", text: STOPPED[reason] });
   }, [noticeScope, terminalKey, session.stopped, session.seat?.hostName, toast]);
   const [postCall, setPostCall] = useState<string | null>(null);
@@ -157,7 +157,7 @@ export function CallScreen(props: CallProps) {
   if (!tokenSet || locked) return <Setup {...props} />;
   if (postCall && !session.running) {
     return (
-      <Suspense fallback={<SkeletonList rows={3} label="Loading the call" />}>
+      <Suspense fallback={<SkeletonList rows={3} label="Loading the session" />}>
         <SessionDetail sessionId={postCall} justEnded onNewCall={() => setPostCall(null)} />
       </Suspense>
     );
@@ -176,7 +176,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
   const num = (step: "resume" | "audio") => (step === "resume" ? 2 : 3) + (showLink ? 1 : 0);
   return (
     <>
-      <PageHeader title="Get ready for your first call" meta="A few steps, once. Settings has all of them later." />
+      <PageHeader title="Get ready for your first session" meta="A few steps, once. Settings has all of them later." />
       <ol className="setup">
         <Step n={1} done={tokenSet} title="Sign in" doneText={signedInAs ?? (browserSignIn ? "Signed in" : "Dev token set")}>
           {browserSignIn ? (
@@ -233,7 +233,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
       </ol>
       <div className="setup-start">
         <Button variant="primary" size="lg" disabled>
-          Start call
+          Start session
         </Button>
         <span className="ui-field-hint">{!tokenSet ? "Sign in first." : "Link HubRuby first."}</span>
       </div>
@@ -429,8 +429,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       if (mounted.current) onCalendarEditDone?.(true);
     } catch (error) {
       if (mounted.current) setMessage(String(error).includes("HTTP 409")
-        ? "The call setup changed. Reopen this event to review the latest setup before saving."
-        : "Couldn’t save this event’s call context. Try again.");
+        ? "The session setup changed. Reopen this event to review the latest setup before saving."
+        : "Couldn’t save this event’s session context. Try again.");
     } finally {
       starting.current = false; if (mounted.current) setBusy(false);
     }
@@ -459,10 +459,10 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   return <div className="session-window" data-mini={editor ? "full" : mini.mode} data-menu-open={mini.menuOpen || undefined} onPointerEnter={mini.onPointerEnter} onPointerLeave={mini.onPointerLeave} onPointerDownCapture={mini.cancelHover}>
     <header ref={mini.compactRef} className="session-commandbar" data-shape={mini.mode === "dot" ? "dot" : "toolbar"} data-morphing={mini.busy || undefined} inert={Boolean(editor) || mini.busy || undefined} hidden={full} data-native-drag-region="header">
       <span className="session-compact-outline" aria-hidden="true" />
-            {mini.mode === "toolbar" && inviteCount > 0 ? <Button className="window-mode-toggle" variant="ghost" aria-label={`Assist a call · ${inviteCount} invitation${inviteCount === 1 ? "" : "s"}`} title="Invitations to assist" onClick={async () => { if (await mini.change("full")) setJoinOpen(true); }} icon={<Icon name="users" size={16} />} /> : <Button className="window-mode-toggle" variant="ghost" disabled={mini.mode === "dot"} aria-label="Expand setup" title="Expand window" onClick={() => void mini.change("full")} icon={<Icon name="chevronDown" size={16} />} />}
+            {mini.mode === "toolbar" && inviteCount > 0 ? <Button className="window-mode-toggle" variant="ghost" aria-label={`Assist a session · ${inviteCount} invitation${inviteCount === 1 ? "" : "s"}`} title="Invitations to assist" onClick={async () => { if (await mini.change("full")) setJoinOpen(true); }} icon={<Icon name="users" size={16} />} /> : <Button className="window-mode-toggle" variant="ghost" disabled={mini.mode === "dot"} aria-label="Expand setup" title="Expand window" onClick={() => void mini.change("full")} icon={<Icon name="chevronDown" size={16} />} />}
       <RubyLauncher className="session-compact-ruby" label={mini.mode === "dot" ? "Expand compact toolbar" : "Keep medium window open"} title={mini.mode === "dot" ? "Hover to open · Drag to move" : "Click to keep open · Drag to move"} onOpen={() => void mini.change("toolbar")} onDrag={mini.drag} />
       {inviteCount > 0 && <span className="call-compact-invites" aria-label={`${inviteCount} invitations`}>{inviteCount}</span>}
-      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start call<Icon name="arrow" size={16} /></Button>
+      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start session<Icon name="arrow" size={16} /></Button>
         <WorkspaceQuickSettings running={running} sessionId={session.sessionId} compact open={mini.menuOpen} onOpenChange={open => { void mini.setMenuOpen(open); }} /></>}
     </header>
     <NotificationVisibility.Provider value={full && !mini.busy}><section className="call-design" hidden={!full}>
@@ -473,7 +473,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
               <h1>{editor.title || "Calendar event"}</h1>
               <p>{CALENDAR_EDIT_NOTICE[setupScope]}</p>
             </div> : <>
-              <h1>Start a call</h1>
+              <h1>Start a session</h1>
               <div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div>
             </>}
           </header>
@@ -481,11 +481,11 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             <div className="call-notices" hidden={!full || mini.busy}>
               {mini.error && <Banner tone="danger">{mini.error}</Banner>}
               {!editor && tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
-              {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other call</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
+              {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other session</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
               {message && <Banner tone="danger">{message}</Banner>}
             </div>
             <div className="call-setup-grid">
-              <section className={`call-setup-fields${atWork ? "" : " call-interview-context"}`} aria-label="Call context">
+              <section className={`call-setup-fields${atWork ? "" : " call-interview-context"}`} aria-label="Session context">
                 <div className="call-context-top">
                   <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
                   <div className="call-context-selection">
@@ -559,7 +559,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             <IconButton label="Save context" className="calendar-save-context"
               icon={busy ? <Spinner size="sm" label={null} /> : <Icon name="save" size={17} />}
               aria-busy={busy || undefined} disabled={!canSave || disabled} onClick={() => void saveCalendar()} />
-          </> : <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start call<Icon name="arrow" size={16} /></Button>}
+          </> : <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start session<Icon name="arrow" size={16} /></Button>}
         </footer>
       </>}
       <AddApplication open={addingApplication} onOpenChange={setAddingApplication} onAdded={app => { catalog.includeApplication(app); setTarget(`job:${app.id}`); void reloadCatalog(); }} />
@@ -574,9 +574,9 @@ function TranscriptConsent({ saving, onChange, disabled }: { saving: boolean; on
     <span>{saving ? "Transcript saving on" : "Transcript saving off"} · Get everyone’s consent</span>
     <Button variant="link" size="sm" disabled={disabled} aria-haspopup="dialog" aria-expanded={open}
       aria-label="Change transcript settings" onClick={() => setOpen(true)}>Change</Button>
-    <Dialog open={open} onOpenChange={setOpen} title="Transcript" size="sm" description="Get everyone’s consent before transcribing the call.">
+    <Dialog open={open} onOpenChange={setOpen} title="Transcript" size="sm" description="Get everyone’s consent before transcribing the session.">
       <Checkbox checked={saving} onChange={onChange} disabled={disabled} label="Save transcript" />
-      <p className="ui-muted">Save a copy to review after the call.</p>
+      <p className="ui-muted">Save a copy to review after the session.</p>
     </Dialog>
   </div>;
 }
@@ -667,7 +667,7 @@ function Live({
           <>
             <Button onClick={() => api.showOverlay(true)}>Show overlay</Button>
             <Button variant="danger" onClick={() => setEnding(true)}>
-              End call…
+              End session…
             </Button>
           </>
         }
@@ -722,7 +722,7 @@ function Live({
       <ConfirmDialog
         open={ending}
         onOpenChange={setEnding}
-        title="End this call?"
+        title="End this session?"
         danger={false}
         cancelLabel="Keep going"
         confirmLabel="Summarize and end"
@@ -735,7 +735,7 @@ function Live({
         {mode === "standup"
           ? "Summarize if you will need this later: the standup report and your commitments feed the next standup."
           : "Summarize if you will need this context later, as with standups and recurring meetings. Otherwise keep the transcript only."}
-        {!consent && " The transcript is not being stored for this call, so without a summary only its length is kept."}
+        {!consent && " The transcript is not being stored for this session, so without a summary only its length is kept."}
       </ConfirmDialog>
     </>
   );
@@ -811,7 +811,7 @@ function AudioSummary({ settings, onSaved }: { settings: Settings; onSaved: () =
       <div className={`ui-row-inline audio-line${open ? " is-editing" : ""}`}>
         {open ? <DevicePickers settings={settings} onSaved={onSaved} layout="inline" /> : <div className="audio-devices">
           <div className="audio-device"><span>Microphone</span><strong>{name(devices?.inputs, settings.mic_device)}</strong></div>
-          <div className="audio-device"><span>{isMac() ? "System audio" : "Call audio from"}</span><strong>{isMac() ? "All apps" : name(devices?.outputs, settings.output_device)}</strong></div>
+          <div className="audio-device"><span>{isMac() ? "System audio" : "Session audio from"}</span><strong>{isMac() ? "All apps" : name(devices?.outputs, settings.output_device)}</strong></div>
         </div>}
         <Button size="sm" aria-expanded={open} onClick={() => setOpen(o => !o)}>{open ? "Done" : "Change or test"}</Button>
       </div>

@@ -36,12 +36,12 @@ it("imports the selected occurrence on demand, shows each file outcome and can o
   ipc.api("POST", endpoint, () => new Promise<typeof loaded>(resolve => { finish = resolve; }));
   ipc.api("DELETE", endpoint, () => ({ ...summary, auto_import_materials: false }));
   render(<CalendarEventDetails event={event} {...handlers} />);
-  const reveal = await screen.findByText("Call materials", { selector: "summary span" });
+  const reveal = await screen.findByText("Session materials", { selector: "summary span" });
   expect(ipc.apiCalls().filter(call => call.path.includes("/materials"))).toHaveLength(0);
   await user.click(reveal);
   await user.click(await screen.findByRole("button", { name: "Import" }));
   expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path, body: {} }]);
-  const start = screen.getByRole("button", { name: "Start call" });
+  const start = screen.getByRole("button", { name: "Start session" });
   expect(start).toBeDisabled();
   await user.click(start);
   expect(handlers.onStart).not.toHaveBeenCalled();
@@ -51,7 +51,7 @@ it("imports the selected occurrence on demand, shows each file outcome and can o
     "Budget.xlsxIncluded", "Budget history.pdfThe file exceeds 8 MiB.", "Video.movUnsupported format",
   ]);
   expect(start).toBeEnabled();
-  await user.click(screen.getByRole("button", { name: "Remove call materials" }));
+  await user.click(screen.getByRole("button", { name: "Remove session materials" }));
   expect(await screen.findByText("Automatic import is off for this event.")).toBeVisible();
   expect(screen.queryByText("Budget.xlsx")).toBeNull();
   expect(ipc.apiCalls("DELETE")).toEqual([{ method: "DELETE", path, body: null }]);
@@ -78,7 +78,7 @@ it("requests file access for the event’s Google account and refreshes the open
   });
   render(<MeetingPreparation standalone />);
   await user.click(await within(screen.getByRole("region", { name: "Day agenda" })).findByRole("button", { name: event.title }));
-  await user.click(await screen.findByText("Call materials"));
+  await user.click(await screen.findByText("Session materials"));
   await user.click(await screen.findByRole("button", { name: "Allow Drive files" }));
   expect(await screen.findByText("Waiting for file access…")).toBeVisible();
   pending = false;
@@ -102,12 +102,12 @@ it("keeps the last imported files and restores call actions when a refresh fails
   ipc.api("GET", endpoint, () => ({ ...loaded, attachment_warning: warning }));
   ipc.api("POST", endpoint, () => { throw Error("provider offline"); });
   render(<CalendarEventDetails event={event} {...props()} />);
-  await user.click(await screen.findByText("Call materials"));
-  await user.click(await screen.findByRole("button", { name: "Refresh call materials" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t update call materials.");
+  await user.click(await screen.findByText("Session materials"));
+  await user.click(await screen.findByRole("button", { name: "Refresh session materials" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t update session materials.");
   expect(screen.getByText("Budget.xlsx")).toBeVisible();
   expect(screen.getByText(warning)).toBeVisible();
-  expect(screen.getByRole("button", { name: "Start call" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Start session" })).toBeEnabled();
 });
 
 it("allows opting out before the first call and importing explicitly later", async () => {
@@ -117,14 +117,14 @@ it("allows opting out before the first call and importing explicitly later", asy
   ipc.api("DELETE", endpoint, () => ({ ...summary, auto_import_materials: false }));
   ipc.api("POST", endpoint, () => loaded);
   render(<CalendarEventDetails event={event} {...props()} />);
-  await user.click(await screen.findByText("Call materials"));
+  await user.click(await screen.findByText("Session materials"));
   await user.click(await screen.findByRole("button", { name: "Turn off automatic import for this event" }));
   expect(await screen.findByText("Automatic import is off for this event.")).toBeVisible();
   expect(ipc.apiCalls("POST")).toHaveLength(0);
   expect(ipc.apiCalls("DELETE")).toEqual([{ method: "DELETE", path, body: null }]);
-  expect(screen.getByText("Calls using imported materials are private to your CoRuby account.")).toBeVisible();
+  expect(screen.getByText("Sessions using imported materials are private to your CoRuby account.")).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Import" }));
-  expect(await screen.findByText("Invitation included in this call.")).toBeVisible();
+  expect(await screen.findByText("Invitation included in this session.")).toBeVisible();
   expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path, body: {} }]);
 });
 
@@ -139,7 +139,7 @@ it.each(["invitation", "event_files"] as const)("updates Outlook invitation and 
   }));
   ipc.api("GET", /^\/calendars\/outlook\/materials$/, () => ({ ...summary, event_files_granted: granted }));
   const { rerender } = render(<CalendarEventDetails event={outlook} {...handlers} onAllowDetails={allow} />);
-  await user.click(await screen.findByText("Call materials"));
+  await user.click(await screen.findByText("Session materials"));
   const files = await screen.findByRole("button", { name: "Allow Outlook attachments" });
   const invitation = screen.getByRole("button", { name: "Allow invitation details" });
   await user.click(kind === "invitation" ? invitation : files);

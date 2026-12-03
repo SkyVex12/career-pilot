@@ -70,7 +70,7 @@ def test_every_configured_fallback_must_support_the_selected_language():
 )
 def test_undocumented_and_unoffered_languages_remain_unavailable(language):
     assert not recognition_supported(language, "nova-3", ["deepgram", "assemblyai"])
-    with pytest.raises(ValueError, match="Unsupported call language"):
+    with pytest.raises(ValueError, match="Unsupported session language"):
         validate_language(language)
 
 

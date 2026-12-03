@@ -207,7 +207,7 @@ pub(crate) async fn screen_control_prompt(
                 .as_ref()
                 .is_some_and(|engine| engine.session_id() == Some(session_id));
             if !same_session {
-                return Err("The call for this control request has ended.".into());
+                return Err("The session for this control request has ended.".into());
             }
             let prefs = window.state::<WorkspaceWindowState>();
             let on_top = window.is_always_on_top().map_err(|e| e.to_string())?;

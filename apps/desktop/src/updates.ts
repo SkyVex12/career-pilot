@@ -51,14 +51,14 @@ export function bar(update: UpdateState, running: boolean): Bar {
         return {
           kind: "bar",
           tone: "busy",
-          text: running ? `Version ${v} is ready; install it after this call.` : `Version ${v} is ready.`,
+          text: running ? `Version ${v} is ready; install it after this session.` : `Version ${v} is ready.`,
           progress: 100,
           action: { label: "Update and restart", enabled: !running },
           dismissible: false,
         };
       }
       let text: string;
-      if (running) text = `Version ${v} is ready. It installs after this call.`;
+      if (running) text = `Version ${v} is ready. It installs after this session.`;
       else if (update.install_in_s === null || update.install_in_s <= 0) text = `Version ${v} is ready. Installing…`;
       else text = `Version ${v} is ready. It installs and restarts in ${soon(update.install_in_s)} if you leave the app alone.`;
       return {

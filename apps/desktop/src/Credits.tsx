@@ -8,7 +8,7 @@ import "./credits.css";
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const date = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const sessionType = { interview: "Interview", meeting: "Meeting", standup: "Standup" };
+const sessionType = { interview: "Interview", meeting: "Work", standup: "Standup" };
 
 function duration(seconds: number) {
   const total = Math.floor(Math.abs(seconds));
@@ -51,12 +51,12 @@ function ActivityTable({ items }: { items: CreditHistoryItem[] }) {
     <tbody>{items.map(item => {
       const occurred = new Date(item.occurred_at);
       const added = item.delta_seconds > 0;
-      const details = item.kind === "live_usage" ? "Call time used" : added ? "Time added" : item.delta_seconds < 0 ? "Time removed" : "Allocation updated";
+      const details = item.kind === "live_usage" ? "Session time used" : added ? "Time added" : item.delta_seconds < 0 ? "Time removed" : "Allocation updated";
       return <tr key={`${item.kind}:${item.id}`}>
         <td><time dateTime={item.occurred_at}>{date.format(occurred)}<span>{time.format(occurred)}</span></time></td>
         <td>{details}</td>
         <td className={`credits-delta ui-num${added ? " is-addition" : ""}`}>{added ? "+" : item.delta_seconds < 0 ? "−" : ""}{duration(item.delta_seconds)}</td>
-        <td>{item.mode ? sessionType[item.mode] : item.kind === "live_usage" ? "Live call" : <span aria-label="Not applicable">—</span>}</td>
+        <td>{item.mode ? sessionType[item.mode] : item.kind === "live_usage" ? "Live session" : <span aria-label="Not applicable">—</span>}</td>
       </tr>;
     })}</tbody>
   </table>;

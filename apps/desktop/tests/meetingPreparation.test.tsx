@@ -139,7 +139,7 @@ it("loads calendar context only when opened and applies a confirmed match withou
   expect(onChoose).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("combobox",{name:"Meeting application"}));
   fireEvent.click(screen.getByRole("option",{name:"Acme · Engineer"}));
-  const apply = screen.getByRole("button", { name: "Use for call setup" });
+  const apply = screen.getByRole("button", { name: "Use for session setup" });
   expectActionIcon(apply);
   fireEvent.click(apply);
   expect(onChoose).toHaveBeenCalledWith("Acme interview","app");
@@ -199,7 +199,7 @@ it.each([false, true])("preserves saved application, call and action edits when 
   expect(await screen.findByText("Weekly discussion")).toBeVisible();
   fireEvent.click(screen.getByRole("combobox", { name: "Meeting application" }));
   fireEvent.click(screen.getByRole("option", { name: "Other company · Designer" }));
-  fireEvent.click(screen.getByRole("combobox", { name: "Related saved call" }));
+  fireEvent.click(screen.getByRole("combobox", { name: "Related saved session" }));
   fireEvent.click(screen.getByRole("option", { name: /Design review/ }));
   fireEvent.change(screen.getByRole("textbox", { name: "Unfinished actions" }), { target: { value: "" } });
   const save = screen.getByRole("button", { name: "Save meeting context" });
@@ -207,7 +207,7 @@ it.each([false, true])("preserves saved application, call and action edits when 
   fireEvent.click(save);
   expect(await screen.findByRole("status")).toHaveTextContent("Meeting context saved.");
   expect(ipc.apiCalls("PUT")[0].body).toEqual({ calendar_id: "cal", instance_id: "event", application_id: "unmatched", session_id: "prior-call", unfinished_actions: [] });
-  expect(screen.getByRole("combobox", { name: "Related saved call" })).toHaveTextContent("Design review");
+  expect(screen.getByRole("combobox", { name: "Related saved session" })).toHaveTextContent("Design review");
   expect(screen.getByRole("textbox", { name: "Unfinished actions" })).toHaveValue("");
   expect(screen.getByRole("combobox", { name: "Meeting application" })).toHaveTextContent("Other company · Designer");
   if (failRefresh) expect(screen.getByText("Refresh failed after saving")).toBeVisible();

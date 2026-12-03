@@ -26,8 +26,8 @@ const fileStatusLabels: Record<FileStatus, string> = {
 };
 
 function invitationStatus(materials: MaterialStatus) {
-  if (materials.invitation_included) return "Invitation included in this call.";
-  if (materials.auto_import_materials) return "The invitation will be imported when you start this call.";
+  if (materials.invitation_included) return "Invitation included in this session.";
+  if (materials.auto_import_materials) return "The invitation will be imported when you start this session.";
   return materials.imported ? "Invitation text unavailable." : "Automatic import is off for this event.";
 }
 
@@ -50,7 +50,7 @@ function MaterialControls({ event, access, onRequestAccess, authorizingDisabled,
     void request<MaterialStatus>("GET", path, undefined, { refresh: true }).then(value => {
       if (current) setManifest(value);
     }).catch(() => {
-      if (current) setError("Couldn’t load call materials. Try again.");
+      if (current) setError("Couldn’t load session materials. Try again.");
     }).finally(() => {
       if (current) setPendingRead(false);
     });
@@ -64,7 +64,7 @@ function MaterialControls({ event, access, onRequestAccess, authorizingDisabled,
       const updated = await request<MaterialStatus>(method, path, method === "POST" ? {} : undefined);
       if (alive.current) setManifest(updated);
     } catch {
-      if (alive.current) setError("Couldn’t update call materials. Try again.");
+      if (alive.current) setError("Couldn’t update session materials. Try again.");
     } finally {
       writing.current = false;
       if (alive.current) { setSaving(false); onSavingChange(false); }
@@ -73,17 +73,17 @@ function MaterialControls({ event, access, onRequestAccess, authorizingDisabled,
   const consentWaiting = Object.values(access ?? {}).some(result => result?.status === "waiting");
   const disabled = pendingRead || saving || Boolean(authorizingDisabled) || consentWaiting;
   return <div className="event-materials-body">
-    {pendingRead && <p role="status">Loading call materials…</p>}
+    {pendingRead && <p role="status">Loading session materials…</p>}
     {error && <div className="event-materials-row"><p role="alert">{error}</p>
-      {!saving && <IconButton size="sm" label="Reload call materials" icon={<Icon name="refresh" size={15} />} onClick={() => setAttempt(a => a + 1)} />}
+      {!saving && <IconButton size="sm" label="Reload session materials" icon={<Icon name="refresh" size={15} />} onClick={() => setAttempt(a => a + 1)} />}
     </div>}
     {manifest && <>
       <div className="event-materials-row">
         <h4>Invitation and files</h4>
         <div className="event-materials-actions">
-          {manifest.imported ? <IconButton size="sm" label="Refresh call materials" disabled={disabled} icon={<Icon name="refresh" size={15} />} onClick={() => void update("POST")} />
+          {manifest.imported ? <IconButton size="sm" label="Refresh session materials" disabled={disabled} icon={<Icon name="refresh" size={15} />} onClick={() => void update("POST")} />
             : <Button size="sm" disabled={disabled} icon={<Icon name="plus" size={15} />} onClick={() => void update("POST")}>Import</Button>}
-          {manifest.imported && <IconButton size="sm" label="Remove call materials"
+          {manifest.imported && <IconButton size="sm" label="Remove session materials"
             disabled={disabled} icon={<Icon name="trash" size={15} />} onClick={() => void update("DELETE")} />}
         </div>
       </div>
@@ -102,9 +102,9 @@ function MaterialControls({ event, access, onRequestAccess, authorizingDisabled,
         {access?.event_files?.status === "waiting" && <p role="status">Waiting for file access…</p>}
         {access?.event_files?.status === "failed" && <p role="alert">{access.event_files.message}</p>}
       </div>}
-      {access?.event_files?.status === "granted" && manifest.imported && !manifest.attachments.length && <p>Refresh call materials to check for invitation files.</p>}
-      {saving && <p role="status">Updating call materials…</p>}
-      <p className="event-materials-private"><Icon name="shield" size={14} />Calls using imported materials are private to your CoRuby account.</p>
+      {access?.event_files?.status === "granted" && manifest.imported && !manifest.attachments.length && <p>Refresh session materials to check for invitation files.</p>}
+      {saving && <p role="status">Updating session materials…</p>}
+      <p className="event-materials-private"><Icon name="shield" size={14} />Sessions using imported materials are private to your CoRuby account.</p>
     </>}
   </div>;
 }
@@ -112,7 +112,7 @@ function MaterialControls({ event, access, onRequestAccess, authorizingDisabled,
 export function CalendarEventMaterials(props: Props) {
   const [visited, setVisited] = useState(false);
   return <details className="event-materials" onToggle={e => { if (e.currentTarget.open) setVisited(true); }}>
-    <summary><Icon name="document" size={16} /><span>Call materials</span><Icon name="chevronDown" size={15} /></summary>
+    <summary><Icon name="document" size={16} /><span>Session materials</span><Icon name="chevronDown" size={15} /></summary>
     {visited && <MaterialControls {...props} />}
   </details>;
 }

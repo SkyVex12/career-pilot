@@ -39,7 +39,7 @@ export function DevicePickers({ settings, onSaved, running = false, layout = "st
 }) {
   const devices = useDevices();
   const toast = useToast();
-  const outputLabel = isMac() ? "Playback output" : "Call audio from";
+  const outputLabel = isMac() ? "Playback output" : "Session audio from";
   const [mic, setMic] = useState(settings.mic_device);
   const [output, setOutput] = useState(settings.output_device);
   const [echo, setEcho] = useState(settings.echo_cancellation);
@@ -99,14 +99,14 @@ export function DevicePickers({ settings, onSaved, running = false, layout = "st
     return <div className="ui-field">
       <span className="ui-field-label">{label}</span>
       {running ? select : <DeviceTest part={part} micDevice={mic} outputDevice={output} disabled={saving} stableLayout>{select}</DeviceTest>}
-      {part === "call" && layout === "stack" && <p className="ui-field-hint">{isMac() ? "Assistant audio and test tone. Transcription captures system audio from all apps." : "The speakers or headset the call plays on; captured in loopback."}</p>}
+      {part === "call" && layout === "stack" && <p className="ui-field-hint">{isMac() ? "Assistant audio and test tone. Transcription captures system audio from all apps." : "The speakers or headset the session plays on; captured in loopback."}</p>}
     </div>;
   };
   return (
     <div className={layout === "inline" ? "devices devices-inline" : "ui-stack devices"} aria-busy={saving}>
       {deviceField("mic", devices?.inputs, mic, "mic_device", "Microphone")}
       {deviceField("call", devices?.outputs, output, "output_device", outputLabel)}
-      {showEcho && <Switch label="Echo cancellation" hint="Removes the call's sound from the microphone. Needed without headphones." hintMode="tooltip" checked={echo} disabled={disabled} onChange={value => void pick({ key: "echo_cancellation", value })} />}
+      {showEcho && <Switch label="Echo cancellation" hint="Removes the session's sound from the microphone. Needed without headphones." hintMode="tooltip" checked={echo} disabled={disabled} onChange={value => void pick({ key: "echo_cancellation", value })} />}
       {running && capturesAudio === false && <p className="ui-field-hint">This session does not capture audio on this computer.</p>}
       {saving && <span role="status" className={layout === "overlay" ? "ui-visually-hidden" : "ui-field-hint"}>{running ? "Updating live audio…" : "Saving audio settings…"}</span>}
       {error && <Banner tone="danger">{error}</Banner>}

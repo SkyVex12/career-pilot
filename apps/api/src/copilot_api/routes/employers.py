@@ -342,7 +342,7 @@ async def delete_employer(
     if confirm.strip().casefold() != str(row["name"]).strip().casefold():
         raise HTTPException(422, "confirm with the company's name to delete all its data")
     if await _live_at(svc, user, employer_id):
-        raise HTTPException(409, "a call at this company is live; end it first")
+        raise HTTPException(409, "End this company's live session first.")
     async with svc.tx(user) as conn:
         counts = await conn.fetchrow(
             "select (select count(*) from app.work_logs where employer_id = $1) as logs,"

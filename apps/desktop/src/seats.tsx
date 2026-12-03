@@ -340,7 +340,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
         {scope && recentGuests(scope).find(p => p.email === email.trim().toLowerCase())?.name && <p className="seat-hint">{recentGuests(scope).find(p => p.email === email.trim().toLowerCase())?.name}</p>}
         <p className="seat-hint">Assistants can send notes and talk to you.</p>
         {openSeats(s.seats).length >= 2 && <p className="seat-hint">Two assistants maximum. Remove an assistant to invite someone else.</p>}
-        {showConsent && <p className="seat-hint">Invite people with the call participants' agreement.</p>}
+        {showConsent && <p className="seat-hint">Invite people with the session participants' agreement.</p>}
         {message && <p className="seat-hint">{message}</p>}
         {error && (
           <Banner tone="danger">
@@ -382,8 +382,8 @@ export function GuestPanel({ s }: { s: SessionView }) {
       {openSeats(s.seats).some((x) => x.status === "admitted") && (
         <section className="seat-section" aria-label="Sharing">
           <Switch
-            label="Share the call with assistants"
-            hint={s.sharing ? "Assistants see the call as it happens" : "Paused: no new answers or transcript are shared"}
+            label="Share the session with assistants"
+            hint={s.sharing ? "Assistants see the session as it happens" : "Paused: no new answers or transcript are shared"}
             checked={s.sharing}
             onChange={(on) => guarded(() => api.setSharing(on))}
           />
@@ -398,7 +398,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
 /** Always shown while watching: whose call this is, and that it is private. */
 export function GuestNotice({ s }: { s: SessionView }) {
   if (!s.seat || !s.running) return null;
-  return <div className="ov-guest" role="note">You are assisting {s.seat.hostName} with their call. Only {s.seat.hostName} sees your notes.</div>;
+  return <div className="ov-guest" role="note">You are assisting {s.seat.hostName} with their session. Only {s.seat.hostName} sees your notes.</div>;
 }
 
 export function GuestLeaveButton({ s }: { s: SessionView }) {
@@ -471,9 +471,9 @@ export function Watching({ s, dispatch }: { s: SessionView; dispatch: Dispatcher
   if (!s.seat) return null;
   const seat = s.seat;
   return <div className="assistant-workspace">
-    <header className="assistant-workspace-head"><div><div className="assistant-eyebrow"><span className="assistant-live-dot" />Assisting live</div><h1>{seat.hostName}’s call</h1><p>{MODE_LABEL[seat.mode] ?? seat.mode}{seat.title ? ` · ${seat.title}` : ""}</p></div><div className="assistant-workspace-actions"><Button size="sm" onClick={() => api.showOverlay(true)}>Conversation overlay</Button><GuestLeaveButton s={s} /></div></header>
+    <header className="assistant-workspace-head"><div><div className="assistant-eyebrow"><span className="assistant-live-dot" />Assisting live</div><h1>{seat.hostName}’s session</h1><p>{MODE_LABEL[seat.mode] ?? seat.mode}{seat.title ? ` · ${seat.title}` : ""}</p></div><div className="assistant-workspace-actions"><Button size="sm" onClick={() => api.showOverlay(true)}>Conversation overlay</Button><GuestLeaveButton s={s} /></div></header>
     {!seat.hostConnected && <Banner tone="warning">{seat.hostName} is reconnecting.</Banner>}
-    {!seat.sharing && <Banner tone="warning">{seat.hostName} paused the call transcript and answers.</Banner>}
+    {!seat.sharing && <Banner tone="warning">{seat.hostName} paused the session transcript and answers.</Banner>}
     <GuestScreenView s={s} window="main" />
     <section className="assistant-communication" aria-label={`Private communication with ${seat.hostName}`}><div className="assistant-communication-head"><span><Icon name="shield" size={14} />Only {seat.hostName} hears you and sees your notes</span><GuestTalk s={s} /></div><GuestNoteBox s={s} dispatch={dispatch} /></section>
   </div>;
@@ -497,7 +497,7 @@ export function GuestInvites({ running, disabled, onJoined, open: controlledOpen
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
   if (!invitations || running || shown.length === 0) return null;
   return <span className="call-join">
-    <Button ref={button} size="sm" disabled={disabled || joining !== null} aria-haspopup="dialog" aria-expanded={open} title="Invitations to assist" onClick={() => setOpen(!open)}>Assist a call<span className="call-count">{shown.length}</span><Icon name="chevronDown" size={14} /></Button>
+    <Button ref={button} size="sm" disabled={disabled || joining !== null} aria-haspopup="dialog" aria-expanded={open} title="Invitations to assist" onClick={() => setOpen(!open)}>Assist a session<span className="call-count">{shown.length}</span><Icon name="chevronDown" size={14} /></Button>
     {open && createPortal(<div ref={panel} className="call-popover call-join-menu" role="dialog" aria-label="Invitations to assist" style={position}>
       {shown.map(seat => <section key={seat.seat_id} className="call-invitation"><strong>{seat.host_name}</strong><p>{seat.title || MODE_LABEL[seat.mode] || seat.mode}</p><div className="ui-row-inline"><Button size="sm" variant="primary" loading={joining === seat.seat_id} disabled={disabled || joining !== null} onClick={async () => { if (await invitations.join(seat)) { setOpen(false); onJoined?.(); } }}>Assist</Button><Button size="sm" variant="ghost" disabled={joining !== null} onClick={() => invitations.hide(seat.seat_id)}>Not now</Button></div></section>)}
       {invitations.error && <Banner tone="danger">{invitations.error.message}</Banner>}
@@ -591,7 +591,7 @@ export function VoiceMute({ s }: { s: SessionView }) {
   const status = useVoice(s.running && !s.seat);
   if (status.host !== "on") return null;
   const muted = status.hostMuted;
-  return <div className="assistant-audio-toggle"><Switch label="Hear assistants" hint={muted ? "Muted on this device" : "Plays through your call audio output"} checked={!muted} onChange={on => void voiceCommand({ cmd: "host_mute", on: !on })} /></div>;
+  return <div className="assistant-audio-toggle"><Switch label="Hear assistants" hint={muted ? "Muted on this device" : "Plays through your session audio output"} checked={!muted} onChange={on => void voiceCommand({ cmd: "host_mute", on: !on })} /></div>;
 }
 
 /** The guest's Talk: held (or kept on), their microphone goes to the host alone. */

@@ -36,7 +36,7 @@ pub(crate) fn busy(app: &AppHandle) -> bool {
 pub(crate) async fn quit(app: &AppHandle) -> Res<()> {
     let quit = app.state::<QuitState>();
     if quit.busy.swap(true, Ordering::SeqCst) {
-        return Err("The call is already ending. Please wait.".into());
+        return Err("The session is already ending. Please wait.".into());
     }
     struct Reset<'a>(&'a AtomicBool);
     impl Drop for Reset<'_> {
@@ -79,7 +79,7 @@ async fn finish(app: &AppHandle, state: &AppState, quit: &QuitState) -> Res<()> 
         }
     })
     .await
-    .map_err(|_| "The call is still starting. Try Exit again in a moment.")?;
+    .map_err(|_| "The session is still starting. Try Exit again in a moment.")?;
     // Retain the original transport/account when a network failure requires a second attempt.
     let previous = quit.pending.lock().unwrap().clone();
     let target = if previous.is_some() {
@@ -99,7 +99,7 @@ async fn finish(app: &AppHandle, state: &AppState, quit: &QuitState) -> Res<()> 
         target.engine.stop_audio();
         let reason = tokio::time::timeout(Duration::from_secs(15), target.engine.end())
             .await
-            .map_err(|_| "The call has not finished ending. Check your connection and try Exit again.")?;
+            .map_err(|_| "The session is still ending. Check your connection and try Exit again.")?;
         require_retention(reason)?;
         let stats = target.engine.stats();
         let sid = target.engine.session_id().or_else(|| stats.session_ids.last().copied());
@@ -114,10 +114,10 @@ async fn finish(app: &AppHandle, state: &AppState, quit: &QuitState) -> Res<()> 
                 )
                 .await
                 .map_err(
-                    |_| "Could not confirm that the call ended. Check your connection and try Exit again.",
+                    |_| "Could not confirm that the session ended. Check your connection and try Exit again.",
                 )??;
                 if !end_confirmed(code) {
-                    return Err("The server did not confirm that the call ended. Try Exit again.".into());
+                    return Err("The server did not confirm that the session ended. Try Exit again.".into());
                 }
             }
             state.update_settings(|s| {
@@ -142,7 +142,7 @@ fn require_retention(reason: Option<StopReason>) -> Res<()> {
     if reason == Some(StopReason::RetentionFailed) {
         // A later normal close cannot override an explicit persistence failure. Keep the
         // pending target and saved id so the existing quit-error UI can report it.
-        Err("The gateway could not save all call data. Check History for what is available.".into())
+        Err("The gateway could not save all session data. Check History for what is available.".into())
     } else {
         Ok(())
     }

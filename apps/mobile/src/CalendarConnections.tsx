@@ -282,7 +282,7 @@ export function CalendarConnections({
   function disconnect(connection: CalendarConnection) {
     Alert.alert(
       `Disconnect ${providerName(connection.provider)}?`,
-      "Disconnecting removes this calendar and its synced events from all your profiles. You can still open saved calls and notes.",
+      "Disconnecting removes this calendar and its synced events from all your profiles. You can still open saved sessions and notes.",
       [
         { text: "Cancel", style: "cancel" },
         {
@@ -401,7 +401,7 @@ export function CalendarConnections({
             {!connection.available ? (
               <Txt muted>
                 This server has not enabled {providerName(connection.provider)}{" "}
-                yet. You can still choose call context manually.
+                yet. You can still choose session context manually.
               </Txt>
             ) : reconnect ? (
               <>

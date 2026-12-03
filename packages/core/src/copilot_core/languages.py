@@ -262,10 +262,10 @@ def practice_voice_supported(language: str, model: str | None) -> bool:
 
 def validate_language(value: str, enabled: Iterable[str] = DEFAULT_CALL_LANGUAGES) -> str:
     if value not in CALL_LANGUAGES:
-        raise ValueError("Unsupported call language. Choose a language from call settings.")
+        raise ValueError("Unsupported session language. Choose a language in session settings.")
     if value not in enabled:
         raise ValueError(
-            "This call language is not enabled on this deployment. Choose an available language."
+            "This session language is not enabled on this deployment. Choose an available language."
         )
     return value
 

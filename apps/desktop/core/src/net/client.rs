@@ -385,7 +385,7 @@ impl Client {
                 && code.and_then(copilot_protocol::CloseCode::from_code)
                     == Some(copilot_protocol::CloseCode::NoStart)
             {
-                self.emit(ClientEvent::Warning { message: "that call is no longer running".into() });
+                self.emit(ClientEvent::Warning { message: "That session is no longer running.".into() });
                 return self.stop(StopReason::Ended);
             }
             match close::on_close(code, ctx) {
@@ -796,14 +796,16 @@ pub async fn end_session(
 
 fn end_result(code: Option<u16>, retention_failed: bool) -> Result<Option<u16>, String> {
     if retention_failed {
-        return Err("The gateway could not save all call data. Check History for what is available.".into());
+        return Err(
+            "The gateway could not save all session data. Check History for what is available.".into()
+        );
     }
     // Existing exit semantics accept an already absent or exhausted call, too. Any other
     // close, timeout or transport loss leaves completion unconfirmed and the saved id intact.
     if matches!(code, Some(1000 | 4408 | 4403)) {
         Ok(code)
     } else {
-        Err("The gateway did not confirm that the call ended. Check History before trying again.".into())
+        Err("The gateway did not confirm that the session ended. Check History before trying again.".into())
     }
 }
 

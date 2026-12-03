@@ -2,12 +2,89 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseCalls,
+  historyDetailPath,
+  historyMetadata,
+  parseHistoryDetail,
+  sessionModeLabel,
+  sessionStatusLabel,
   parseTranscript,
   parsePreparation,
   parseSources,
   meetingContext,
   meetingKey,
 } from "../src/historyData.ts";
+
+test("ordinary sessions and mock interviews share history rows and open their own records", () => {
+  const common = {
+    id: "same-id",
+    title: "Teamwork",
+    started_at: "2026-12-03T02:00:00Z",
+    status: "ready",
+  };
+  const {
+    sessions: [work, mock],
+  } = parseCalls({
+    sessions: [
+      {
+        ...common,
+        mode: "meeting",
+        billed_seconds: 300,
+        ended_at: "2026-12-03T02:05:00Z",
+      },
+      {
+        ...common,
+        mode: "mock_interview",
+        billed_seconds: 0,
+        elapsed_seconds: 94,
+        practice_status: "finished",
+      },
+    ],
+  });
+  assert.equal(sessionModeLabel(work.mode), "Work");
+  assert.equal(sessionModeLabel(mock.mode), "Mock interview");
+  assert.equal(historyMetadata(work), "5 min");
+  assert.equal(historyMetadata(mock), "2 min");
+  assert.equal(sessionStatusLabel(mock), "Completed");
+  assert.equal(historyDetailPath(work), "/sessions/same-id");
+  assert.equal(historyDetailPath(mock), "/practice/sessions/same-id");
+  const detail = {
+    id: mock.id,
+    status: "finished",
+    created_at: common.started_at,
+    setup: { topic: common.title },
+    questions: [
+      {
+        id: "q",
+        text: "What did you learn?",
+        attempts: [
+          {
+            id: "a",
+            answer: "I asked for feedback.",
+            feedback: { strengths: ["Clear example."] },
+          },
+        ],
+      },
+    ],
+  };
+  const saved = parseHistoryDetail(mock, detail);
+  assert.equal(saved.started_at, common.started_at);
+  assert.equal(
+    saved.interview?.questions[0].attempts[0].answer,
+    "I asked for feedback.",
+  );
+  assert.deepEqual(
+    saved.interview?.questions[0].attempts[0].feedback?.strengths,
+    ["Clear example."],
+  );
+  assert.throws(
+    () => parseHistoryDetail(mock, { ...detail, id: "another" }),
+    /different saved interview/,
+  );
+  assert.throws(
+    () => parseHistoryDetail(work, { ...work, mode: "interview" }),
+    /different saved session/,
+  );
+});
 const item = {
   meeting: {
     account_id: "account",
@@ -116,7 +193,10 @@ test("saved transcript retains exact segment identity used by practice imports",
     numbered,
   );
   assert.deepEqual(
-    parseTranscript({ stored: true, segments: [{ ...segment, speaker_id: null }] }).segments[0],
+    parseTranscript({
+      stored: true,
+      segments: [{ ...segment, speaker_id: null }],
+    }).segments[0],
     segment,
   );
   assert.deepEqual(parseTranscript({ stored: false, segments: [] }), {

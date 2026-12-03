@@ -695,8 +695,9 @@ export interface HistoryCounts {
 export interface HistoryOptions {
   order?: "newest" | "oldest";
   state?: "all" | "active" | "completed";
-  kind?: "all" | "interview" | "work";
+  kind?: "all" | "interview" | "work" | "mock_interview";
   includeCounts?: boolean;
+  includeMock?: boolean;
 }
 
 interface SessionJob {
@@ -722,6 +723,12 @@ export interface SessionItem extends SessionJob {
 }
 
 export type OutputKind = "summary" | "feedback" | "follow_up_email" | "standup_report";
+
+export type HistorySession = SessionItem | (Omit<SessionItem, "mode"> & {
+  mode: "mock_interview";
+  practice_status: string;
+  elapsed_seconds: number;
+});
 
 export interface SessionDetail extends Partial<SessionItem> {
   revision?: number;
@@ -1090,7 +1097,7 @@ export const rest = {
   scheduleInterview: (jobId: string, round: Round, startsAt: string) =>
     call<InterviewItem>("POST", "/interviews", { job_id: jobId, round, starts_at: startsAt }),
   sessions: (before?: string | null, policy?: ReadPolicy, cursor?: string | null, options: HistoryOptions = {}) =>
-    call<{ sessions: SessionItem[]; next_before: string | null; next_cursor?: string | null; counts?: HistoryCounts }>(
+    call<{ sessions: HistorySession[]; next_before: string | null; next_cursor?: string | null; counts?: HistoryCounts }>(
       "GET",
       `/sessions${queryString({
         limit: 20, cursor, before: cursor ? undefined : before,
@@ -1098,6 +1105,7 @@ export const rest = {
         state: options.state === "all" ? undefined : options.state,
         kind: options.kind === "all" ? undefined : options.kind,
         include_counts: options.includeCounts || undefined,
+        include_mock: options.includeMock || undefined,
       })}`, undefined, policy,
     ),
   liveSessions: (policy?: ReadPolicy) => call<{ sessions: LiveSession[] }>("GET", "/sessions/live", undefined, policy),

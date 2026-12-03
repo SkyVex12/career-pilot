@@ -24,6 +24,7 @@ import {
 } from "./ui";
 import { HTTP_TEST_BUILD } from "./transport";
 import type { Api } from "./api";
+import { sessionModeLabel } from "./historyData";
 import type { AssistantSeat } from "./assistantState";
 import { assistSwitchWarning } from "./assistInvitations";
 import { AssistInbox, useAssistInbox } from "./useAssistInbox";
@@ -36,8 +37,8 @@ const navigation: {
   group: string[];
 }[] = [
   {
-    label: "Call",
-    short: "Call",
+    label: "Session",
+    short: "Session",
     tab: "Companion",
     icon: "call",
     group: ["Companion", "Assist", "In-person"],
@@ -57,7 +58,7 @@ const navigation: {
     group: ["Ask", "WorkContext", "PersonalAI"],
   },
   {
-    label: "History",
+    label: "Session history",
     short: "History",
     tab: "History",
     icon: "history",
@@ -140,12 +141,12 @@ export function AppShell({
   const secondaryOptions = ["Companion", "Assist", "In-person"].includes(tab)
     ? [
         { value: "Companion", label: "Desktop companion" },
-        { value: "Assist", label: "Assist a call" },
+        { value: "Assist", label: "Assist a session" },
         { value: "In-person", label: "In person" },
       ]
     : ["Practice", "Preparation", "Applications"].includes(tab)
       ? [
-          { value: "Practice", label: "Practice" },
+          { value: "Practice", label: "Mock interview" },
           { value: "Preparation", label: "Meetings" },
           { value: "Applications", label: "Applications" },
         ]
@@ -181,7 +182,7 @@ export function AppShell({
     if (detail) {
       Alert.alert("Switch to this assist request?", detail, [
         { text: "Stay here", style: "cancel" },
-        { text: "Join call", onPress: join },
+        { text: "Join session", onPress: join },
       ]);
     } else {
       join();
@@ -207,7 +208,7 @@ export function AppShell({
               {request.host_name} requested your help
             </Txt>
             <Txt muted numberOfLines={1} style={{ fontSize: 13 }}>
-              {request.title || `${request.mode} call`}
+              {request.title || sessionModeLabel(request.mode)}
               {inbox.requests.length > 1
                 ? ` · +${inbox.requests.length - 1} more`
                 : ""}
@@ -223,7 +224,7 @@ export function AppShell({
           {request.status === "admitted" ? (
             <Button
               compact
-              label="Join call"
+              label="Join session"
               icon="headphones"
               onPress={() => joinRequest(request)}
             />
@@ -614,7 +615,7 @@ export function AppShell({
                     <>
                       <Badge label="HTTP test" tone="warning" />
                       <Notice>
-                        HTTP connections send sign-in and call content without
+                        HTTP connections send sign-in and session content without
                         encryption. Use a test account and test content.
                       </Notice>
                     </>

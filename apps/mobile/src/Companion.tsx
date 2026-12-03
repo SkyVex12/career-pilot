@@ -1,3 +1,4 @@
+import { sessionModeLabel } from "./historyData";
 import React, { useEffect, useRef, useState, useContext } from "react";
 import {
   Alert,
@@ -388,7 +389,7 @@ export function Companion({
               setCommandStatus(
                 languageResult.error !== null
                   ? "Language unchanged"
-                  : "Call language changed",
+                  : "Session language changed",
               );
               setError(languageResult.error ?? "");
             }
@@ -678,8 +679,8 @@ export function Companion({
       <ScrollView contentContainerStyle={page}>
         <ScreenTitle
           eyebrow="Desktop companion"
-          title="Follow your live call"
-          subtitle="Read guidance on this phone while your computer handles the call audio."
+          title="Follow your live session"
+          subtitle="Read guidance on this phone while your computer handles the session audio."
           action={
             <IconButton
               label="Refresh active sessions"
@@ -735,13 +736,13 @@ export function Companion({
           </Notice>
         ) : null}
         <Row style={{ justifyContent: "space-between" }}>
-          <Txt style={{ fontSize: 15, fontWeight: "700" }}>Available calls</Txt>
+          <Txt style={{ fontSize: 15, fontWeight: "700" }}>Available sessions</Txt>
           <Badge
             label={refreshing ? "Updating…" : `${sessions.length} available`}
           />
         </Row>
         {refreshing && !sessions.length ? (
-          <Loading label="Finding desktop calls…" />
+          <Loading label="Finding desktop sessions…" />
         ) : null}
         {sessions.map((s) => (
           <Card key={s.session_id}>
@@ -759,7 +760,7 @@ export function Companion({
               ) : null}
             </Row>
             <Txt style={{ fontSize: 22, fontWeight: "700", lineHeight: 29 }}>
-              {s.title || "Desktop call"}
+              {s.title || "Desktop session"}
             </Txt>
             <Row>
               <Icon name="screen" size={16} />
@@ -769,7 +770,7 @@ export function Companion({
                       .replaceAll("_", " ")
                       .replace(/\b\w/g, (x) => x.toUpperCase())
                   : "Your computer"}{" "}
-                · {s.mode === "interview" ? "Interview" : "Meeting"}
+                · {sessionModeLabel(s.mode)}
               </Txt>
             </Row>
             <Button
@@ -795,11 +796,11 @@ export function Companion({
         {!refreshing && !sessions.length && !error ? (
           <EmptyState
             icon="screen"
-            title="Ready when your call starts"
-            description="On your computer, open CoRuby → Call and start a session using the same account and profile. Your call will appear here automatically."
+            title="Ready when your session starts"
+            description="On your computer, open CoRuby → Session and start a session using the same account and profile. Your session will appear here automatically."
             action={
               <Button
-                label="Refresh calls"
+                label="Refresh sessions"
                 secondary
                 icon="refresh"
                 onPress={() => void refresh()}
@@ -837,7 +838,7 @@ export function Companion({
                 numberOfLines={1}
                 style={{ fontSize: 17, fontWeight: "700" }}
               >
-                {session?.title || "Desktop call"}
+                {session?.title || "Desktop session"}
               </Txt>
               <Row>
                 <View
@@ -854,7 +855,7 @@ export function Companion({
                   style={{ fontSize: 12, flexShrink: 1 }}
                 >
                   {live.ended
-                    ? "Call ended"
+                    ? "Session ended"
                     : usable
                       ? "Connected · audio from your computer"
                       : live.status}
@@ -904,7 +905,7 @@ export function Companion({
               <Txt muted style={{ fontSize: 12 }}>
                 {live.languageSwitching
                   ? "Pause speaking briefly when switching. New speech and answers use the new language."
-                  : "This server does not support changing the language during a call."}
+                  : "This server does not support changing the language during a session."}
               </Txt>
               {languageError ? (
                 <Notice
@@ -977,7 +978,7 @@ export function Companion({
             icon={usable ? "call" : "refresh"}
             title={
               live.ended
-                ? "This call has ended"
+                ? "This session has ended"
                 : usable
                   ? "Ready for your conversation"
                   : "Connecting to live guidance"
@@ -986,8 +987,8 @@ export function Companion({
               usable
                 ? "Questions and answers will appear here when your computer hears the conversation. Check desktop audio if nothing appears, or type a question below."
                 : live.ended
-                  ? "Disconnect this display to return to your active calls."
-                  : "Your desktop call keeps running. This phone will show guidance when its connection is ready."
+                  ? "Disconnect this display to return to your active sessions."
+                  : "Your desktop session keeps running. This phone will show guidance when its connection is ready."
             }
           />
         ) : null}
@@ -1109,14 +1110,14 @@ export function Companion({
                 onPress={() => send(draft.trim() ? "followup" : "answer")}
               />
               <Button
-                label="End call"
+                label="End session"
                 secondary
                 danger
                 icon="stop"
                 disabled={!usable || !!pending.current}
                 onPress={() =>
                   Alert.alert(
-                    "End the computer call?",
+                    "End the computer session?",
                     "This stops the same capture session on your computer.",
                     [
                       { text: "Cancel", style: "cancel" },

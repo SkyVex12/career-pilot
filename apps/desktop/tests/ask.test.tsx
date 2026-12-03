@@ -68,7 +68,7 @@ it("asks without a call and retains a draft while inspecting a cited transcript"
   fireEvent.change(screen.getByLabelText("Ask a question"), { target: { value: "What were the tradeoffs?" } });
   fireEvent.click(screen.getByRole("button", { name: "Design meeting" }));
   expect(await screen.findByText("We chose a queue.")).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "Open saved call at this passage" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open saved session at this passage" }));
   await act(() => vi.dynamicImportSettled());
   expect((await screen.findByText("The original supporting passage")).tagName).toBe("MARK");
   fireEvent.click(screen.getByRole("button", { name: "Back to conversation" }));

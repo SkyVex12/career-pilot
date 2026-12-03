@@ -33,12 +33,12 @@ describe("confirmed consumed minutes", () => {
     let finish!: (result: UsageTotals) => void;
     ipc.api("GET", /^\/usage\/totals$/, () => new Promise<UsageTotals>(resolve => { finish = resolve; }));
     render(<AccountUsageProvider account="first" lastKnown={{ remaining_minutes: 32, as_of: totals(null).as_of }} running={false}><RemainingMinutes onOpen={openCredits} /><AccountUsage /></AccountUsageProvider>);
-    expect(screen.getByRole("button", { name: "Meeting credits, last known balance, 32 min left" })).toHaveTextContent("last known");
+    expect(screen.getByRole("button", { name: "Session credits, last known balance, 32 min left" })).toHaveTextContent("last known");
     expect(screen.getByRole("group", { name: "Lifetime account usage" })).toHaveTextContent("Loading total usage");
     await tick();
     expect(ipc.calls.filter(call => call.cmd === "api_call").map(call => call.args.wake)).toEqual([true]);
     await act(async () => finish({ ...totals(null), remaining_minutes: 28 }));
-    expect(screen.getByRole("button", { name: "Meeting credits, 28 min left" })).not.toHaveTextContent("last known");
+    expect(screen.getByRole("button", { name: "Session credits, 28 min left" })).not.toHaveTextContent("last known");
     await tick(30_000);
     expect(ipc.calls.filter(call => call.cmd === "api_call").map(call => call.args.wake)).toEqual([true, false]);
   });
@@ -54,12 +54,12 @@ describe("confirmed consumed minutes", () => {
     const view = render(<AccountUsageProvider account="first" running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
     await tick();
     view.rerender(<AccountUsageProvider account="second" lastKnown={{ remaining_minutes: 5, as_of: totals(null).as_of }} running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
-    expect(screen.getByRole("button", { name: /Meeting credits/ })).toHaveTextContent("last known");
+    expect(screen.getByRole("button", { name: /Session credits/ })).toHaveTextContent("last known");
     await tick();
     await act(async () => finish({ ...totals(null), remaining_minutes: 900 }));
-    expect(screen.getByRole("button", { name: "Meeting credits, Minutes unavailable" })).not.toHaveTextContent("last known");
+    expect(screen.getByRole("button", { name: "Session credits, Minutes unavailable" })).not.toHaveTextContent("last known");
     await tick(30_000);
-    expect(screen.getByRole("button", { name: /Meeting credits/ })).not.toHaveTextContent("last known");
+    expect(screen.getByRole("button", { name: /Session credits/ })).not.toHaveTextContent("last known");
   });
 
   it("keeps the saved balance through temporary native token-refresh failures and drops it when the login expires", async () => {
@@ -68,13 +68,13 @@ describe("confirmed consumed minutes", () => {
     ipc.api("GET", /^\/usage\/totals$/, () => { throw new Error(failure); });
     render(<AccountUsageProvider account="payer" lastKnown={{ remaining_minutes: 12, as_of: totals(null).as_of }} running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
     await tick();
-    expect(screen.getByRole("button", { name: /Meeting credits/ })).toHaveAccessibleName("Meeting credits, last known balance, 12 min left");
+    expect(screen.getByRole("button", { name: /Session credits/ })).toHaveAccessibleName("Session credits, last known balance, 12 min left");
     failure = "not signed in: Google refused the token request: HTTP 503 temporarily_unavailable";
     await tick(30_000);
-    expect(screen.getByRole("button", { name: /Meeting credits/ })).toHaveAccessibleName("Meeting credits, last known balance, 12 min left");
+    expect(screen.getByRole("button", { name: /Session credits/ })).toHaveAccessibleName("Session credits, last known balance, 12 min left");
     failure = "not signed in: the sign-in expired; sign in again under Settings";
     await tick(30_000);
-    expect(screen.getByRole("button", { name: /Meeting credits/ })).toHaveAccessibleName("Meeting credits, Minutes unavailable");
+    expect(screen.getByRole("button", { name: /Session credits/ })).toHaveAccessibleName("Session credits, Minutes unavailable");
   });
 
   it("shares the confirmed balance across the title bar and account details, including the final partial minute", async () => {
@@ -83,17 +83,17 @@ describe("confirmed consumed minutes", () => {
     ipc.api("GET", /^\/usage\/totals$/, () => ({ ...totals(null), assigned_minutes: 80, remaining_minutes: remaining }));
     const view = render(<AccountUsageProvider account="payer" running><RemainingMinutes onOpen={openCredits} /><AccountUsage /></AccountUsageProvider>);
     await tick();
-    const balance = screen.getByRole("button", { name: "Meeting credits, 69 min left" });
+    const balance = screen.getByRole("button", { name: "Session credits, 69 min left" });
     expect(balance).toHaveAttribute("title", "View credits and usage\n69 min left\n80 minutes assigned to your account.");
     expect(balance).toHaveAttribute("data-balance", "available");
     expect(screen.getByRole("group", { name: "Lifetime account usage" })).toHaveTextContent("80 minutes assigned");
     expect(ipc.apiCalls()).toHaveLength(1);
     remaining = 0.5;
     await tick(10_000);
-    expect(screen.getByRole("button", { name: "Meeting credits, Less than one minute left" })).toHaveAttribute("data-balance", "last-minute");
+    expect(screen.getByRole("button", { name: "Session credits, Less than one minute left" })).toHaveAttribute("data-balance", "last-minute");
     remaining = 0;
     await tick(10_000);
-    expect(screen.getByRole("button", { name: "Meeting credits, 0 min left" })).toHaveAttribute("data-balance", "empty");
+    expect(screen.getByRole("button", { name: "Session credits, 0 min left" })).toHaveAttribute("data-balance", "empty");
     view.unmount();
   });
 
@@ -103,14 +103,14 @@ describe("confirmed consumed minutes", () => {
     ipc.api("GET", /^\/usage\/totals$/, () => recorded);
     const view = render(<AccountUsageProvider account="first" running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
     await tick();
-    expect(screen.getByRole("button", { name: "Meeting credits, 40 min left" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Session credits, 40 min left" })).toBeInTheDocument();
     recorded = totals(null);
     view.rerender(<AccountUsageProvider account="second" running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
-    expect(screen.queryByRole("button", { name: "Meeting credits, 40 min left" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Session credits, 40 min left" })).not.toBeInTheDocument();
     await tick();
-    expect(screen.getByRole("button", { name: "Meeting credits, Minutes unavailable" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Session credits, Minutes unavailable" })).toBeInTheDocument();
     view.rerender(<AccountUsageProvider running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
-    expect(screen.queryByRole("button", { name: "Meeting credits, Minutes unavailable" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Session credits, Minutes unavailable" })).not.toBeInTheDocument();
     await tick(30_000);
     expect(ipc.apiCalls()).toHaveLength(2);
     view.unmount();
@@ -122,16 +122,16 @@ describe("confirmed consumed minutes", () => {
     ipc.api("GET", /^\/usage\/totals$/, () => recorded);
     const view = render(<LiveUsage session={live()} />);
     await tick();
-    const usage = screen.getByRole("group", { name: "This call's consumed minutes" });
-    expect(usage).toHaveTextContent("1.0 minutes used this call · 10.0 total minutes used");
+    const usage = screen.getByRole("group", { name: "This session's consumed minutes" });
+    expect(usage).toHaveTextContent("1.0 minutes used this session · 10.0 total minutes used");
     await tick(9_000);
-    expect(usage).toHaveTextContent("1.0 minutes used this call");
+    expect(usage).toHaveTextContent("1.0 minutes used this session");
     recorded = totals("s1", 90, 630);
     await tick(1_000);
-    expect(usage).toHaveTextContent("1.5 minutes used this call · 10.5 total minutes used");
+    expect(usage).toHaveTextContent("1.5 minutes used this session · 10.5 total minutes used");
     view.rerender(<LiveUsage session={{ ...live(), connection: { state: "reconnecting", attempt: 1, in_ms: 1000, close_code: null } }} />);
     await tick(60_000);
-    expect(usage).toHaveTextContent("1.5 minutes used this call · 10.5 total minutes used");
+    expect(usage).toHaveTextContent("1.5 minutes used this session · 10.5 total minutes used");
     expect(usage).toHaveTextContent("reconnect time is excluded");
     expect(ipc.apiCalls().every(call => call.path === "/usage/totals?session_id=s1")).toBe(true);
     expect(ipc.calls.filter(call => call.cmd === "api_call").every(call => call.args.refresh === true && call.args.wake === false)).toBe(true);
@@ -144,17 +144,17 @@ describe("confirmed consumed minutes", () => {
     ipc.api("GET", /^\/usage\/totals$/, () => recorded);
     const view = render(<DataActivity.Provider value={true}><LiveUsage session={live()} compact /></DataActivity.Provider>);
     await tick();
-    expect(screen.getByRole("timer", { name: "Call duration" })).toHaveTextContent("01:00");
+    expect(screen.getByRole("timer", { name: "Session duration" })).toHaveTextContent("01:00");
     recorded = totals("s1", 120, 660);
     const ended: SessionView = { ...live(), running: false, connection: { state: "stopped", reason: "ended" }, stopped: "ended" };
     view.rerender(<DataActivity.Provider value={true}><LiveUsage session={ended} compact /></DataActivity.Provider>);
     await tick();
-    expect(screen.getByRole("timer", { name: "Call duration" })).toHaveTextContent("02:00");
+    expect(screen.getByRole("timer", { name: "Session duration" })).toHaveTextContent("02:00");
     const before = ipc.apiCalls().length;
     view.rerender(<DataActivity.Provider value={false}><LiveUsage session={ended} compact /></DataActivity.Provider>);
     await tick(90_000);
     expect(ipc.apiCalls()).toHaveLength(before);
-    expect(screen.getByRole("timer", { name: "Call duration" })).toHaveTextContent("02:00");
+    expect(screen.getByRole("timer", { name: "Session duration" })).toHaveTextContent("02:00");
     view.unmount();
   });
 
@@ -168,7 +168,7 @@ describe("confirmed consumed minutes", () => {
     await act(async () => { finish(totals("s1", 300)); });
     expect(screen.getByRole("group")).not.toHaveTextContent("5.0 minutes");
     await tick(10_000);
-    expect(screen.getByRole("group")).toHaveTextContent("0.5 minutes used this call");
+    expect(screen.getByRole("group")).toHaveTextContent("0.5 minutes used this session");
     view.unmount();
   });
 
@@ -220,7 +220,7 @@ describe("live connected-time timer", () => {
     ipc.api("GET", /^\/usage\/totals$/, () => ({ ...recorded }));
     const view = render(<LiveUsage session={live()} compact />);
     await tick();
-    const timer = screen.getByRole("timer", { name: "Call duration" });
+    const timer = screen.getByRole("timer", { name: "Session duration" });
     expect(timer).toHaveTextContent("00:59");
     await tick(1_000);
     expect(timer).toHaveTextContent("01:00");

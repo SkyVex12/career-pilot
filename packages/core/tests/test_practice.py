@@ -151,8 +151,15 @@ def test_duration_finishes_after_completed_feedback():
     state["elapsed_seconds"] = 181
     turn(state)
     assert state["status"] == "finished"
+    ended = state["ended_at"]
+    assert datetime.fromisoformat(ended).tzinfo
+    practice.reduce(state, action("save"))
+    practice.reduce(state, action("finish"))
+    assert state["ended_at"] == ended
     assert len(state["questions"]) == 1
     assert state["questions"][0]["attempts"][0]["feedback"]
+    practice.reduce(state, action("retry", question_id=UUID(state["questions"][0]["id"])))
+    assert "ended_at" not in state
 
 
 def test_unsupported_quotes_are_removed_and_scores_validated():
