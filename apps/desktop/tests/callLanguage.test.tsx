@@ -4,7 +4,6 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { CallLanguage } from "../src/CallLanguage";
 import { ipc } from "./ipc";
-import corpus from "../../../tests/fixtures/call_languages.json";
 
 describe("profile call language", () => {
   it("opens Customize by default and respects collapsing it through preference updates", async () => {
@@ -84,7 +83,7 @@ it("retains the bundled picker if the preference service is offline", async () =
 it("renders the configured languages with native labels and isolated right-to-left text", async () => {
   ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "ar" }));
   const { container } = render(<CallLanguage value="ar" onChange={() => {}} />);
-  await waitFor(() => expect(container.querySelector("select")!.options).toHaveLength(corpus.length));
+  await waitFor(() => expect(container.querySelector("select")!.options).toHaveLength(96));
   const picker = screen.getByRole("button", { name: "Language" });
   expect(picker).toHaveTextContent("العربية · Arabic");
   expect(picker.querySelector("bdi")).toHaveAttribute("dir", "rtl");

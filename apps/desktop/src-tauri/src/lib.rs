@@ -113,7 +113,7 @@ struct AppState {
     settings_path: PathBuf,
     secrets: Arc<dyn SecretStore>,
     data_cache: DataCache,
-    startup_credits: startup_credits::StartupCredits,
+    startup_credits: Arc<startup_credits::StartupCredits>,
     /// The local stack's dev token. Never used in the cloud environment.
     dev_tokens: Arc<DevTokenProvider>,
     /// The deployed stage's browser sign-in (Google or Cognito), made from `settings.oauth`.
@@ -190,6 +190,17 @@ struct OverlayHotkeys {
     click_through_off: String,
     opacity_up: String,
     opacity_down: String,
+}
+
+struct LoginChange<'a>(&'a AppState);
+
+impl Drop for LoginChange<'_> {
+    fn drop(&mut self) {
+        self.0.data_cache.clear();
+        if let Some(revision) = self.0.startup_credits.finish_change() {
+            let _ = self.0.handle.emit(SETTINGS_EVENT, revision.to_string());
+        }
+    }
 }
 
 impl AppState {
@@ -320,15 +331,17 @@ impl AppState {
         provider.current().await.ok().map(|t| t.access_token)
     }
 
-    /// Let other windows discard private content before they read the new settings.
-    fn notify_login(&self, app: &AppHandle) {
-        let _ = app.emit(SETTINGS_EVENT, self.startup_credits.revision().to_string());
+    /// Retire the old scope before any credential changes. Drop publishes the committed state
+    /// even when deleting a local credential or revoking a sign-in returns an error.
+    fn begin_login_change(&self) -> LoginChange<'_> {
+        let revision = self.startup_credits.begin_change(self.secrets.as_ref());
+        self.data_cache.clear();
+        let _ = self.handle.emit(SETTINGS_EVENT, revision.to_string());
+        LoginChange(self)
     }
 
-    /// Drop every sign-in except `keep` (`email`, `career_os`, or `browser`).
+    /// Drop every sign-in except `keep` while the calling command owns a login change.
     async fn end_other_sign_ins(&self, keep: &str) {
-        self.data_cache.clear();
-        self.startup_credits.change_login(self.secrets.as_ref());
         if keep != "email"
             && let Some(p) = self.email_signed_in()
         {
@@ -350,22 +363,25 @@ impl AppState {
     /// The token source for the current environment: the dev token locally, the sign-in in the
     /// cloud (an emailed code or the browser, whichever the user signed in with).
     fn tokens(&self) -> Res<Arc<dyn TokenProvider>> {
-        let env = self.settings.lock().unwrap().environment;
-        match env {
-            Environment::Local => Ok(self.dev_tokens.clone()),
+        let environment = self.settings.lock().unwrap().environment;
+        let provider: Arc<dyn TokenProvider> = match environment {
+            Environment::Local => self.dev_tokens.clone(),
             Environment::Cloud => {
                 if let Some(p) = self.email_signed_in() {
-                    return Ok(p);
-                }
-                if let Some(p) = self.career_os_signed_in() {
-                    return Ok(p);
-                }
-                match self.oauth() {
-                    Some(p) => Ok(p),
-                    None => Err("Sign in under Settings first.".into()),
+                    p
+                } else if let Some(p) = self.career_os_signed_in() {
+                    p
+                } else {
+                    self.oauth().ok_or("Sign in under Settings first.")?
                 }
             }
-        }
+        };
+        Ok(provider)
+    }
+
+    fn api_tokens(&self) -> Res<Arc<dyn TokenProvider>> {
+        let revision = self.startup_credits.active_revision().ok_or("Your sign-in is changing.")?;
+        Ok(self.startup_credits.scoped(revision, self.tokens()?))
     }
 
     /// Keep what `GET /v1/auth/config` said: the browser sign-in's settings (when the stage has
@@ -392,7 +408,7 @@ impl AppState {
             let s = self.settings.lock().unwrap();
             (s.active_urls().1.to_string(), s.profile.clone())
         };
-        let tokens = self.tokens()?;
+        let tokens = self.api_tokens()?;
         let url = self.fill_url(app, &url, wake).await?;
         if self.data_cache.context() != context {
             return Err("Workspace changed while connecting; try again.".into());
@@ -536,7 +552,8 @@ struct SettingsView {
     signed_in_as: Option<String>,
     /// How they signed in: "email", "career_os", or "browser" (Google or Cognito).
     signed_in_with: Option<&'static str>,
-    account_scope: String,
+    account_scope: Option<String>,
+    account_changing: bool,
     last_known_credits: Option<startup_credits::Balance>,
     /// Whether the stage offers sign-in by email; None until the app has asked it.
     email_sign_in: Option<bool>,
@@ -552,9 +569,17 @@ struct SettingsView {
 
 #[tauri::command]
 fn get_settings(app: AppHandle, state: State<'_, AppState>) -> SettingsView {
-    let settings = state.settings.lock().unwrap().clone();
-    let dev_token_set = state.dev_tokens.is_set();
-    let (signed_in_as, signed_in_with, provider) = match state.signed_in() {
+    state.startup_credits.with_login(|scope| settings_view(&app, &state, scope))
+}
+
+fn settings_view(app: &AppHandle, state: &AppState, scope: Option<u64>) -> SettingsView {
+    let mut settings = state.settings.lock().unwrap().clone();
+    if scope.is_none() {
+        settings.profile = None;
+        settings.last_session_id = None;
+    }
+    let dev_token_set = scope.is_some() && state.dev_tokens.is_set();
+    let (signed_in_as, signed_in_with, provider) = match scope.and_then(|_| state.signed_in()) {
         Some((who, how, provider)) => (Some(who), Some(how), Some(provider)),
         None => (None, None, None),
     };
@@ -581,12 +606,13 @@ fn get_settings(app: AppHandle, state: State<'_, AppState>) -> SettingsView {
         dev_token_set,
         signed_in_as,
         signed_in_with,
-        account_scope: state.startup_credits.revision().to_string(),
+        account_scope: scope.map(|id| id.to_string()),
+        account_changing: scope.is_none(),
         last_known_credits,
         email_sign_in,
         ready,
         warnings,
-        updates: UpdatesView { enabled: cfg!(feature = "release"), checked_at: checked_at(&app) },
+        updates: UpdatesView { enabled: cfg!(feature = "release"), checked_at: checked_at(app) },
         hotkey_review,
     }
 }
@@ -628,16 +654,15 @@ fn save_settings(
     check_urls(gateway, api)?;
     settings.display_name = stealth::normalize_display_name(&settings.display_name)?;
     let token_changed = dev_token.is_some();
-    if let Some(token) = dev_token {
-        state.dev_tokens.save(&token).map_err(|e| e.to_string())?;
-    }
     let kept = state.settings.lock().unwrap().clone();
     let context_changed = token_changed
         || settings.environment != kept.environment
         || settings.active_urls().1 != kept.active_urls().1;
+    let _change = context_changed.then(|| state.begin_login_change());
+    if let Some(token) = dev_token {
+        state.dev_tokens.save(&token).map_err(|e| e.to_string())?;
+    }
     if context_changed {
-        state.data_cache.clear();
-        state.startup_credits.change_login(state.secrets.as_ref());
         state.forget_server();
     }
     // The sign-in settings belong to the stage they came from: a new cloud API URL needs a new
@@ -672,10 +697,6 @@ fn save_settings(
             ..settings.clone()
         }
     });
-    if context_changed {
-        state.data_cache.clear();
-        state.notify_login(&app);
-    }
     // A waiting update shows the new mode at once.
     #[cfg(feature = "release")]
     release::updater::refresh_ready(&app);
@@ -830,7 +851,7 @@ async fn api_call(
         // even if a window finishes an edit or a read after switching accounts.
         let revision = scope.parse::<u64>().map_err(|_| "Invalid account scope.")?;
         let check_account = || -> Res<()> {
-            if state.startup_credits.revision() == revision {
+            if state.startup_credits.active_revision() == Some(revision) {
                 Ok(())
             } else {
                 Err("Your sign-in changed. Reopen this page.".into())
@@ -860,10 +881,11 @@ async fn api_call(
     if !wake && uses_wake(&origin) && state.server_host.lock().unwrap().is_none() {
         return Err(SERVER_ASLEEP.into());
     }
-    let tokens = state.tokens()?;
+    let tokens = state.api_tokens()?;
     // This checks local credential expiry even for a memory hit; a cache never becomes
     // an alternate sign-in mechanism. Cloud wake happens only inside the miss closure.
-    let balance_revision = (path == "/usage/totals").then(|| state.startup_credits.revision());
+    let balance_revision =
+        (path == "/usage/totals").then(|| state.startup_credits.active_revision()).flatten();
     let token = tokens.current().await.map_err(|e| e.to_string())?;
     if state.data_cache.context() != context {
         return Err("Workspace changed while loading.".into());
@@ -1027,18 +1049,21 @@ async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
     state.update_settings(|s| s.oauth = Some(cfg));
     let provider = state.oauth().ok_or("no sign-in settings")?;
     let opener = app.clone();
+    let mut _change = None;
     let email = provider
-        .sign_in(move |url| {
-            opener
-                .opener()
-                .open_url(url, None::<&str>)
-                .map_err(|e| format!("could not open the browser: {e}"))
-        })
+        .sign_in_with(
+            move |url| {
+                opener
+                    .opener()
+                    .open_url(url, None::<&str>)
+                    .map_err(|e| format!("could not open the browser: {e}"))
+            },
+            || _change = Some(state.begin_login_change()),
+        )
         .await
         .map_err(|e| e.to_string())?;
     // One sign-in at a time: an email or Career-OS sign-in to this stage ends here.
     state.end_other_sign_ins("browser").await;
-    state.notify_login(&app);
     Ok(email)
 }
 
@@ -1071,7 +1096,6 @@ async fn email_sign_in_start(
 /// Email sign-in, step two: the code for the tokens. Returns the address signed in.
 #[tauri::command]
 async fn email_sign_in_verify(
-    app: AppHandle,
     state: State<'_, AppState>,
     email: String,
     code: String,
@@ -1080,13 +1104,13 @@ async fn email_sign_in_verify(
         .email()
         .ok_or_else(|| EmailFailure::new("unavailable", "Set the cloud API URL and save first."))?;
     let before = state.signed_in().map(|(who, _, _)| who);
-    let who = provider.verify(&email, &code).await?;
+    let mut _change = None;
+    let who = provider.verify_with(&email, &code, || _change = Some(state.begin_login_change())).await?;
     // One sign-in at a time: a browser or Career-OS sign-in to this stage ends here.
     state.end_other_sign_ins("email").await;
     if before.as_deref() != Some(who.as_str()) {
         state.update_settings(|s| s.profile = None);
     }
-    state.notify_login(&app);
     Ok(who)
 }
 
@@ -1128,13 +1152,15 @@ async fn career_os_sign_in(
     })
     .await?;
     let before = state.signed_in().map(|(who, _, _)| who);
-    let outcome = provider.exchange(&pending, bearer.as_deref()).await?;
+    let mut _change = None;
+    let outcome = provider
+        .exchange_with(&pending, bearer.as_deref(), || _change = Some(state.begin_login_change()))
+        .await?;
     if outcome.name().is_some() {
         state.end_other_sign_ins("career_os").await;
         if before.as_deref() != outcome.name() {
             state.update_settings(|s| s.profile = None);
         }
-        state.notify_login(&app);
     }
     Ok(outcome)
 }
@@ -1143,7 +1169,6 @@ async fn career_os_sign_in(
 /// existing one. `existing` uses the sign-in now on this computer as proof.
 #[tauri::command]
 async fn career_os_complete(
-    app: AppHandle,
     state: State<'_, AppState>,
     ticket: String,
     choice: String,
@@ -1154,21 +1179,24 @@ async fn career_os_complete(
         .ok_or_else(|| CareerOsFailure::new("unavailable", "Set the cloud API URL and save first."))?;
     let bearer = if choice == "existing" { state.proof_token().await } else { None };
     let before = state.signed_in().map(|(who, _, _)| who);
-    let outcome = provider.complete(&ticket, &choice, account_id.as_deref(), bearer.as_deref()).await?;
+    let mut _change = None;
+    let outcome = provider
+        .complete_with(&ticket, &choice, account_id.as_deref(), bearer.as_deref(), || {
+            _change = Some(state.begin_login_change())
+        })
+        .await?;
     if outcome.name().is_some() {
         state.end_other_sign_ins("career_os").await;
         if before.as_deref() != outcome.name() {
             state.update_settings(|s| s.profile = None);
         }
-        state.notify_login(&app);
     }
     Ok(outcome)
 }
 
 #[tauri::command]
-async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
-    state.startup_credits.change_login(state.secrets.as_ref());
-    state.data_cache.clear();
+async fn sign_out(state: State<'_, AppState>) -> Res<()> {
+    let _change = state.begin_login_change();
     // Clear every provider, including an in-memory token whose saved credentials
     // are already missing. A failure in one store entry must not skip the others.
     let email = state.email();
@@ -1194,9 +1222,7 @@ async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
             }
         },
     );
-    state.data_cache.clear();
     state.update_settings(|s| s.profile = None);
-    state.notify_login(&app);
     let errors: Vec<_> = [email_result, career_os_result, browser_result]
         .into_iter()
         .filter_map(Result::err)
@@ -1240,8 +1266,7 @@ async fn set_profile(app: AppHandle, state: State<'_, AppState>, profile: Option
 async fn delete_account(app: AppHandle, state: State<'_, AppState>) -> Res<Value> {
     state.data_cache.clear();
     let result = state.api(&app, true).await?.delete("/me").await.map_err(|e| api_error(&app, e))?;
-    state.data_cache.clear();
-    state.startup_credits.change_login(state.secrets.as_ref());
+    let _change = state.begin_login_change();
     state.update_settings(|s| s.last_session_id = None);
     if state.settings.lock().unwrap().environment == Environment::Cloud {
         if let Some(p) = state.email_signed_in() {
@@ -1254,7 +1279,6 @@ async fn delete_account(app: AppHandle, state: State<'_, AppState>) -> Res<Value
             let _ = p.sign_out().await;
         }
     }
-    state.notify_login(&app);
     Ok(result)
 }
 

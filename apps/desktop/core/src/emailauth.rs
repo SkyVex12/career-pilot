@@ -176,17 +176,28 @@ impl EmailTokenProvider {
 
     /// Trade the code for tokens and keep the refresh token. Returns the address signed in.
     pub async fn verify(&self, email: &str, code: &str) -> Result<String, EmailFailure> {
+        self.verify_with(email, code, || {}).await
+    }
+
+    pub async fn verify_with(
+        &self,
+        email: &str,
+        code: &str,
+        before_store: impl FnOnce(),
+    ) -> Result<String, EmailFailure> {
         let text = self.post("verify", serde_json::json!({ "email": email, "code": code })).await?;
         let tokens: TokenResponse =
             serde_json::from_str(&text).map_err(|e| EmailFailure::new("unavailable", e.to_string()))?;
         let signed_in =
             if tokens.email.is_empty() { email.trim().to_lowercase() } else { tokens.email.clone() };
+        let mut cached = self.cached.lock().await;
+        before_store();
         let stored = self
             .store
             .set(&self.refresh_key(), &tokens.refresh_token)
             .and_then(|()| self.store.set(&self.user_key(), &signed_in));
         stored.map_err(|e| EmailFailure::new("unavailable", e.to_string()))?;
-        *self.cached.lock().await = Some(Cached { token: token_of(&tokens), at: Instant::now() });
+        *cached = Some(Cached { token: token_of(&tokens), at: Instant::now() });
         Ok(signed_in)
     }
 

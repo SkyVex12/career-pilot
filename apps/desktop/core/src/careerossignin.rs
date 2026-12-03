@@ -257,6 +257,15 @@ impl CareerOsTokenProvider {
         pending: &BrowserCode,
         bearer: Option<&str>,
     ) -> Result<CareerOsOutcome, CareerOsFailure> {
+        self.exchange_with(pending, bearer, || {}).await
+    }
+
+    pub async fn exchange_with(
+        &self,
+        pending: &BrowserCode,
+        bearer: Option<&str>,
+        before_store: impl FnOnce(),
+    ) -> Result<CareerOsOutcome, CareerOsFailure> {
         let text = self
             .post(
                 "career-os/sign-in",
@@ -268,7 +277,7 @@ impl CareerOsTokenProvider {
                 bearer,
             )
             .await?;
-        self.keep(&text).await
+        self.keep(&text, before_store).await
     }
 
     /// The person's answer to case 3 or 4. `choice` `existing` needs `bearer`: a sign-in to
@@ -280,17 +289,32 @@ impl CareerOsTokenProvider {
         account_id: Option<&str>,
         bearer: Option<&str>,
     ) -> Result<CareerOsOutcome, CareerOsFailure> {
+        self.complete_with(ticket, choice, account_id, bearer, || {}).await
+    }
+
+    pub async fn complete_with(
+        &self,
+        ticket: &str,
+        choice: &str,
+        account_id: Option<&str>,
+        bearer: Option<&str>,
+        before_store: impl FnOnce(),
+    ) -> Result<CareerOsOutcome, CareerOsFailure> {
         let mut body = serde_json::json!({ "ticket": ticket, "choice": choice });
         if let Some(id) = account_id {
             body["account_id"] = serde_json::Value::String(id.to_string());
         }
         let text = self.post("career-os/complete", body, bearer).await?;
-        self.keep(&text).await
+        self.keep(&text, before_store).await
     }
 
     /// A `signed_in` answer is stored. `added` and the two questions are not: the app stays
     /// signed in the way it already was, or it is not signed in yet.
-    async fn keep(&self, text: &str) -> Result<CareerOsOutcome, CareerOsFailure> {
+    async fn keep(
+        &self,
+        text: &str,
+        before_store: impl FnOnce(),
+    ) -> Result<CareerOsOutcome, CareerOsFailure> {
         let value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))?;
         if value.get("status").and_then(|s| s.as_str()) == Some("signed_in") {
@@ -298,11 +322,13 @@ impl CareerOsTokenProvider {
                 .map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))?;
             let name =
                 if tokens.name.is_empty() { "HubRuby account".to_string() } else { tokens.name.clone() };
+            let mut cached = self.cached.lock().await;
+            before_store();
             self.store
                 .set(&self.refresh_key(), &tokens.refresh_token)
                 .and_then(|()| self.store.set(&self.user_key(), &name))
                 .map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))?;
-            *self.cached.lock().await = Some(Cached { token: token_of(&tokens), at: Instant::now() });
+            *cached = Some(Cached { token: token_of(&tokens), at: Instant::now() });
         }
         serde_json::from_value(value).map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))
     }
@@ -471,10 +497,21 @@ mod tests {
             verifier: "v".into(),
             redirect_uri: "http://127.0.0.1/callback".into(),
         };
-        let choice = p.exchange(&pending, None).await.unwrap();
+        let choice = p
+            .exchange_with(&pending, None, || panic!("an account choice must keep the current login"))
+            .await
+            .unwrap();
         assert!(matches!(choice, CareerOsOutcome::ChooseAccount { .. }));
         assert!(p.signed_in_as().is_none());
-        let done = p.complete("tkt", "existing", Some("a"), Some("proof")).await.unwrap();
+        let mut changing = false;
+        let done = p
+            .complete_with("tkt", "existing", Some("a"), Some("proof"), || {
+                assert!(p.signed_in_as().is_none());
+                changing = true;
+            })
+            .await
+            .unwrap();
+        assert!(changing);
         assert_eq!(done.name(), Some("Sam"));
         let proof = seen.lock().unwrap()[1].to_ascii_lowercase();
         assert!(proof.contains("authorization: bearer proof"), "{proof}");

@@ -425,6 +425,15 @@ impl OAuthTokenProvider {
     /// The browser sign-in: `open` shows the URL in the user's browser; this waits for the
     /// redirect, exchanges the code and keeps the refresh token. Returns the user's email.
     pub async fn sign_in(&self, open: impl FnOnce(&str) -> Result<(), String>) -> Result<String, AuthError> {
+        self.sign_in_with(open, || {}).await
+    }
+
+    /// Notify the desktop immediately before a successful sign-in changes the local credentials.
+    pub async fn sign_in_with(
+        &self,
+        open: impl FnOnce(&str) -> Result<(), String>,
+        before_store: impl FnOnce(),
+    ) -> Result<String, AuthError> {
         let listener = TcpListener::bind(("127.0.0.1", self.port)).await.map_err(|e| {
             AuthError::NotSignedIn(format!(
                 "port {} is busy ({e}); close the other sign-in and retry",
@@ -451,9 +460,11 @@ impl OAuthTokenProvider {
         })?;
         let email = tokens.id_token.as_deref().and_then(email_of).unwrap_or_default();
         let token = self.token_of(&tokens)?;
+        let mut cached = self.cached.lock().await;
+        before_store();
         self.store.set(&self.refresh_key(), &refresh)?;
         self.store.set(&self.user_key(), &email)?;
-        *self.cached.lock().await = Some(token);
+        *cached = Some(token);
         Ok(email)
     }
 

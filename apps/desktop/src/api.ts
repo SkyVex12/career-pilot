@@ -197,6 +197,8 @@ export interface SettingsView {
   last_known_credits?: { remaining_minutes: number; as_of: string } | null;
   /** Opaque native scope for this login, including local development credentials. */
   account_scope?: string | null;
+  /** The native app is retiring the previous login and temporarily hides private data. */
+  account_changing?: boolean;
   /** How they signed in: an emailed code, Career-OS, or the browser (Google or Cognito). */
   signed_in_with: "email" | "career_os" | "browser" | null;
   /** The current environment can make calls: the dev token is set, or the user signed in. */

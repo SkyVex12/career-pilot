@@ -14,7 +14,7 @@ export function createWorkspaceSettings() {
   const refresh = () => {
     const ticket = ++request;
     void api.getSettings().then(
-      view => { if (ticket === request) publish(view); },
+      view => { if (ticket === request) publish(view?.account_changing ? null : view); },
       () => { if (ticket === request) publish(snapshot.view, true); },
     );
   };
