@@ -1,12 +1,7 @@
-"""On-demand reads for materials on one calendar invitation and user-selected mail threads."""
+"""Read file attachments from one selected calendar invitation."""
 
-import asyncio
-import base64
-import binascii
 import json
 import re
-from datetime import UTC, datetime
-from email.message import Message
 from typing import Any, TypedDict, cast
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -17,20 +12,14 @@ from copilot_core.calendars import (
     CalendarError,
     ProviderConfig,
     detail_text,
-    invitation_prose,
     provider_object,
     unavailable_event,
 )
 
-GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
-GRAPH_MAIL = "https://graph.microsoft.com/v1.0/me/messages"
 DRIVE = "https://www.googleapis.com/drive/v3/files"
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_ATTACHMENTS = 50
-MAX_MESSAGES = 30
-MAX_THREAD_CHARS = 32_000
-SEARCH_RESULTS = 8
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 GOOGLE_EXPORTS = {
     "application/vnd.google-apps.spreadsheet": (XLSX, ".xlsx"),
@@ -44,19 +33,6 @@ class Attachment(TypedDict):
     name: str
     mime_type: str
     size: int | None
-
-
-class ThreadSummary(TypedDict):
-    id: str
-    subject: str
-    sender: str
-    date: str
-
-
-class MailThread(TypedDict):
-    id: str
-    subject: str
-    text: str
 
 
 def _id(value: object) -> str:
@@ -93,67 +69,6 @@ def _file_format(name: str, mime: str) -> tuple[str, str]:
         if not name.lower().endswith(extension):
             name += extension
     return name, mime
-
-
-def _headers(payload: dict[str, Any]) -> dict[str, str]:
-    return {
-        str(row.get("name", "")).lower(): value
-        for row in _rows(payload.get("headers"))
-        if (value := detail_text(row.get("value"), limit=512))
-    }
-
-
-def _date(message: dict[str, Any], headers: dict[str, str]) -> str:
-    millis = _size(message.get("internalDate"))
-    if millis is not None and millis <= 253402300799000:
-        return datetime.fromtimestamp(millis / 1000, UTC).isoformat()
-    return headers.get("date", "")
-
-
-def _sender(row: dict[str, Any]) -> str:
-    person = provider_object(provider_object(row.get("from")).get("emailAddress"))
-    name, address = detail_text(person.get("name")), detail_text(person.get("address"))
-    return f"{name} <{address}>" if name and address else name or address or ""
-
-
-def _thread_text(entries: list[tuple[str, str, str]], incomplete: bool) -> str:
-    # Keep the newest material when a long conversation exceeds the call's text budget.
-    remaining = MAX_THREAD_CHARS - 150
-    messages: list[str] = []
-    for date, sender, body in sorted(entries, key=lambda entry: entry[0], reverse=True):
-        header = " · ".join(value for value in (date, sender) if value)
-        message = (header + "\n" + body).strip()
-        if len(message) + 2 > remaining:
-            if remaining > 150:
-                messages.append(message[: remaining - 2])
-            incomplete = True
-            break
-        messages.append(message)
-        remaining -= len(message) + 2
-    text = "\n\n".join(reversed(messages))
-    return text + ("\n[Email thread shortened to fit.]" if incomplete else "")
-
-
-def _google_body_part(payload: dict[str, Any], depth: int = 0) -> dict[str, Any] | None:
-    if depth > 12 or payload.get("filename"):
-        return None
-    headers = _headers(payload)
-    if headers.get("content-disposition", "").lower().startswith("attachment"):
-        return None
-    mime = str(payload.get("mimeType", "")).lower()
-    if mime in {"text/plain", "text/html"}:
-        return payload
-    if not mime.startswith("multipart/"):
-        return None
-    # Select one message body. Other text or MIME attachments are separate documents.
-    first = None
-    for part in _rows(payload.get("parts"))[:64]:
-        body = _google_body_part(part, depth + 1)
-        if body:
-            if body.get("mimeType") == "text/plain":
-                return body
-            first = first or body
-    return first
 
 
 class CalendarMaterialsClient(CalendarClient):
@@ -225,17 +140,12 @@ class CalendarMaterialsClient(CalendarClient):
         return cast(dict[str, Any], raw)
 
     async def _graph_rows(
-        self, token: str, url: str, params: dict[str, str], *, maximum: int, text_body: bool = False
+        self, token: str, url: str, params: dict[str, str], *, maximum: int
     ) -> tuple[list[dict[str, Any]], bool]:
         collected: list[dict[str, Any]] = []
         cursor: dict[str, str] = {}
         for _ in range(4):
-            page = await self._material_json(
-                token,
-                url,
-                {**params, **cursor},
-                headers={"Prefer": 'outlook.body-content-type="text"'} if text_body else None,
-            )
+            page = await self._material_json(token, url, {**params, **cursor})
             collected.extend(_rows(page.get("value")))
             more = page.get("@odata.nextLink")
             if len(collected) >= maximum or not more:
@@ -245,7 +155,7 @@ class CalendarMaterialsClient(CalendarClient):
             parsed = urlsplit(more)
             if parsed.scheme != "https" or parsed.netloc != "graph.microsoft.com":
                 raise CalendarError("Invalid calendar material pagination.")
-            # Retain our original path, mailbox filter and field selection on every page.
+            # Preserve the selected event's attachment path and fields on every page.
             next_params = parse_qs(parsed.query)
             next_cursor = {
                 key: next_params[key][0] for key in ("$skip", "$skiptoken") if key in next_params
@@ -383,171 +293,3 @@ class CalendarMaterialsClient(CalendarClient):
         else:
             raise CalendarError("This Drive file cannot be imported.", status=422)
         return await self._read(token, url, params=params, headers=headers, limit=MAX_FILE_BYTES)
-
-    async def search_threads(self, token: str, query: str) -> list[ThreadSummary]:
-        query = " ".join(query.split())
-        if not 2 <= len(query) <= 256:
-            raise CalendarError("Enter 2 to 256 characters to search email.", status=422)
-        if self.config.provider == "google":
-            page = await self._material_json(
-                token,
-                GMAIL + "/threads",
-                {"q": query, "maxResults": SEARCH_RESULTS, "fields": "threads(id)"},
-            )
-            ids = [_id(item.get("id")) for item in _rows(page.get("threads"))[:SEARCH_RESULTS]]
-            # Gmail search returns IDs. Read only the headers needed for the matching rows.
-            summaries: list[ThreadSummary] = []
-            for offset in range(0, len(ids), 4):
-                batch = await asyncio.gather(
-                    *(self._google_summary(token, ident) for ident in ids[offset : offset + 4])
-                )
-                summaries.extend(item for item in batch if item is not None)
-            return summaries
-        escaped = query.replace("\\", "\\\\").replace('"', '\\"')
-        page = await self._material_json(
-            token,
-            GRAPH_MAIL,
-            {
-                "$search": f'"{escaped}"',
-                "$select": "conversationId,subject,from,receivedDateTime",
-                "$top": "25",
-            },
-        )
-        result: dict[str, ThreadSummary] = {}
-        for item in _rows(page.get("value")):
-            if not item.get("conversationId"):
-                continue
-            ident = _id(item["conversationId"])
-            result.setdefault(
-                ident,
-                {
-                    "id": ident,
-                    "subject": detail_text(item.get("subject")) or "(No subject)",
-                    "sender": _sender(item),
-                    "date": detail_text(item.get("receivedDateTime")) or "",
-                },
-            )
-            if len(result) == SEARCH_RESULTS:
-                break
-        return list(result.values())
-
-    async def _google_summary(self, token: str, ident: str) -> ThreadSummary | None:
-        try:
-            thread = await self._material_json(
-                token,
-                GMAIL + "/threads/" + quote(ident, safe=""),
-                {
-                    "format": "metadata",
-                    "metadataHeaders": ["Subject", "From", "Date"],
-                    "fields": "id,messages(threadId,internalDate,payload/headers)",
-                },
-            )
-        except CalendarError as failure:
-            if failure.status == 404:
-                return None
-            raise
-        messages = _rows(thread.get("messages"))
-        if thread.get("id") != ident or not messages:
-            return None
-        message = messages[-1]
-        headers = _headers(provider_object(message.get("payload")))
-        return {
-            "id": ident,
-            "subject": headers.get("subject") or "(No subject)",
-            "sender": headers.get("from", ""),
-            "date": _date(message, headers),
-        }
-
-    async def mail_thread(self, token: str, thread_id: str) -> MailThread:
-        ident = _id(thread_id)
-        subject: str | None = None
-        entries: list[tuple[str, str, str]] = []
-        if self.config.provider == "google":
-            thread = await self._material_json(
-                token,
-                GMAIL + "/threads/" + quote(ident, safe=""),
-                {"format": "full", "fields": "id,messages(id,threadId,internalDate,payload)"},
-            )
-            if thread.get("id") != ident:
-                raise CalendarError("The selected email thread is unavailable.", status=404)
-            messages = _rows(thread.get("messages"))
-            incomplete = len(messages) > MAX_MESSAGES
-            for message in messages[-MAX_MESSAGES:]:
-                if message.get("threadId") != ident:
-                    raise CalendarError("The provider returned a different email thread.")
-                payload = provider_object(message.get("payload"))
-                headers = _headers(payload)
-                subject = subject or headers.get("subject")
-                body = await self._gmail_body(token, message, payload)
-                entries.append((_date(message, headers), headers.get("from", ""), body))
-        else:
-            escaped_id = ident.replace("'", "''")
-            messages, incomplete = await self._graph_rows(
-                token,
-                GRAPH_MAIL,
-                {
-                    "$filter": f"conversationId eq '{escaped_id}'",
-                    "$select": "conversationId,subject,from,receivedDateTime,uniqueBody,body",
-                    "$top": "10",
-                },
-                maximum=MAX_MESSAGES,
-                text_body=True,
-            )
-            for message in messages:
-                if message.get("conversationId") != ident:
-                    raise CalendarError("The provider returned a different email thread.")
-                body = provider_object(message.get("uniqueBody")) or provider_object(
-                    message.get("body")
-                )
-                content, _, _ = invitation_prose(
-                    body.get("content"),
-                    html=str(body.get("contentType", "")).lower() == "html",
-                    limit=12_000,
-                )
-                entries.append(
-                    (
-                        detail_text(message.get("receivedDateTime")) or "",
-                        _sender(message),
-                        content or "",
-                    )
-                )
-                subject = subject or detail_text(message.get("subject"))
-        if not entries:
-            raise CalendarError("The selected email thread is unavailable.", status=404)
-        return {
-            "id": ident,
-            "subject": subject or "(No subject)",
-            "text": _thread_text(entries, incomplete),
-        }
-
-    async def _gmail_body(
-        self, token: str, message: dict[str, Any], payload: dict[str, Any]
-    ) -> str:
-        part = _google_body_part(payload)
-        if not part:
-            return ""
-        body = provider_object(part.get("body"))
-        data = body.get("data")
-        if not data and body.get("attachmentId"):
-            message_id = quote(_id(message.get("id")), safe="")
-            body_id = quote(_id(body.get("attachmentId")), safe="")
-            external = await self._material_json(
-                token, f"{GMAIL}/messages/{message_id}/attachments/{body_id}", {"fields": "data"}
-            )
-            data = external.get("data")
-        if not isinstance(data, str) or not data:
-            return ""
-        try:
-            raw = base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True)
-        except (ValueError, binascii.Error):
-            raise CalendarError("Gmail returned an unreadable message body.") from None
-        content_type = Message()
-        content_type["Content-Type"] = _headers(part).get("content-type", "")
-        try:
-            text = raw.decode(content_type.get_content_charset() or "utf-8", errors="replace")
-        except LookupError:
-            text = raw.decode("utf-8", errors="replace")
-        content, _, _ = invitation_prose(
-            text, html=part.get("mimeType") == "text/html", limit=12_000
-        )
-        return content or ""

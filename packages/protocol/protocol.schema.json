@@ -198,7 +198,7 @@
         },
         "meeting_title": { "type": "string" },
         "calendar_material_id": {
-          "description": "The signed-in account's imported invitation, attachments and selected email thread for this occurrence and profile.",
+          "description": "The signed-in account's calendar invitation and its attachments for this occurrence and profile.",
           "$ref": "#/$defs/Uuid"
         },
         "employer_id": {

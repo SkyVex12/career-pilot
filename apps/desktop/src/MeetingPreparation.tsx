@@ -11,10 +11,10 @@ import { CalendarConnectionCards, accountKey, providerName, type CalendarConnect
 
 type AuthorizationKind = "connect" | "add" | "shared" | EventPermission;
 function isEventPermission(kind: AuthorizationKind): kind is EventPermission {
-  return kind === "invitation" || kind === "event_files" || kind === "mail_threads";
+  return kind === "invitation" || kind === "event_files";
 }
 const permissionNames: Record<EventPermission, string> = {
-  invitation: "invitation details", event_files: "access to invitation files", mail_threads: "email access",
+  invitation: "invitation details", event_files: "access to invitation files",
 };
 type SelectionFeedback = { message: string; needsConsent: boolean };
 type SelectionResult = { selection_synced?: boolean; sync_warning?: string; outlook_shared_consent_required?: boolean };
@@ -132,8 +132,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
         if (c.authorization_pending !== false) continue;
         waiting.current.delete(key);
         finished = true;
-        const grant = watch.kind === "invitation" ? c.event_details_granted
-          : watch.kind === "event_files" ? c.event_files_granted : c.mail_threads_granted;
+        const grant = watch.kind === "invitation" ? c.event_details_granted : c.event_files_granted;
         if (grant === true) setAccess(key, watch.kind, "granted");
         else {
           const provider = c.provider === "outlook" ? "Microsoft" : "Google";
@@ -300,7 +299,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       query.set("event_details", "true");
     }
     if (kind === "shared") query.set("shared_calendars", "true");
-    if (kind === "event_files" || kind === "mail_threads") query.set(kind, "true");
+    if (kind === "event_files") query.set("event_files", "true");
     if (eventPermission) setAccess(key, kind, "waiting");
     try {
       const path = calendarPath(c.provider, "/connect") + (query.size ? "?" + query : "");

@@ -9,7 +9,6 @@ from copilot_core.db import Conn
 
 TABLE = "calendar_event_materials"
 INVITATION_CHARS = 6000
-THREAD_CHARS = 9000
 FILE_CHARS = 6000
 MAX_IMPORTED_FILES = 4
 
@@ -27,8 +26,6 @@ def render_material_context(snapshot: dict[str, Any]) -> str:
     imported = [file for file in snapshot.get("attachments", []) if file.get("text")]
     for file in imported[:MAX_IMPORTED_FILES]:
         parts.append(f"Invitation attachment: {file['name']}\n{file['text'][:FILE_CHARS]}")
-    if (thread := snapshot.get("thread")) and thread.get("text"):
-        parts.append(f"Selected email thread: {thread['subject']}\n{thread['text'][:THREAD_CHARS]}")
     return "\n\n".join(parts)
 
 
@@ -85,8 +82,6 @@ async def read_calendar_material_context(
             row["token_key_version"],
         )
     )
-    if tokens.get("mail_threads_granted") is not True:
-        snapshot.pop("thread", None)
     if not file_access_granted(row["provider"], tokens):
         snapshot.pop("attachments", None)
     if row["provider"] == "outlook" and tokens.get("event_details_granted") is False:

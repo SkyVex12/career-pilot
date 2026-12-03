@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import httpx2
 import pytest
 
-from copilot_api.routes import calendar
+from copilot_api.routes import calendar, calendar_materials
 from copilot_api.testing import Api
 from copilot_core import calendars, keys, profiles
 from copilot_core.auth import Principal
@@ -20,7 +20,22 @@ pytestmark = pytest.mark.stack
 BASE = "/v1/calendars/google"
 
 
-async def test_materials_private_import_selection_live_call_and_clear(api: Api, monkeypatch):
+def test_long_meeting_link_keeps_the_invitation_intact():
+    body = "a" * 4900
+    text = calendar_materials.invitation_text(
+        {
+            "organizer": "Ada",
+            "attendees": ["Jules", "Zara"],
+            "description": body,
+            "meeting_url": "https://example.test/" + "x" * 3900,
+        }
+    )
+    assert text == f"Organizer: Ada\nAttendees: Jules, Zara\nInvitation: {body}"
+
+
+async def test_calendar_invitation_and_attachments_private_import_live_call_and_clear(
+    api: Api, monkeypatch
+):
     owner, headers = api.user()
     guest, other_headers = api.user()
     for h in (headers, other_headers):
@@ -39,7 +54,6 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
         "refresh_token": "r",
         "expires_at": 8e10,
         "event_files_granted": True,
-        "mail_threads_granted": True,
     }
     cache = {
         "calendars": [{"id": "work", "name": "Work"}],
@@ -74,9 +88,16 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
             protected_tokens,
             tv,
         )
+    meeting_link = "https://teams.microsoft.com/meet/" + "a" * 800
     event = AsyncMock(
         return_value={
             "title": "Launch",
+            "start": "2026-06-01T12:00:00Z",
+            "end": "2026-06-01T13:00:00Z",
+            "all_day": False,
+            "is_recurring": True,
+            "meeting_url": meeting_link,
+            "location": "Room 4",
             "description": "Review the launch calendar.",
             "organizer": "Ada",
             "attendees": ["Jules", "Zara"],
@@ -95,20 +116,10 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
         ]
     )
     content = AsyncMock(return_value=b"Client,Cost\nAcme,42")
-    thread = AsyncMock(
-        return_value={"id": "thread", "subject": "Chosen topic", "text": "We agreed on 17 June."}
-    )
-    pager = AsyncMock(
-        return_value=[
-            {"id": "thread", "subject": "Chosen topic", "sender": "Jules", "date": "2026-05-12"}
-        ]
-    )
     for method, mock in (
         ("event_details", event),
         ("event_attachments", listings),
         ("attachment_bytes", content),
-        ("search_threads", pager),
-        ("mail_thread", thread),
     ):
         monkeypatch.setattr(CalendarMaterialsClient, method, mock)
     path = BASE + "/materials"
@@ -122,6 +133,16 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
     assert (await request("GET", h=other_headers)).status_code == 404
     assert (
         await request("POST", p={**params, "calendar_id": "unselected"}, json={})
+    ).status_code == 404
+    for body in (
+        {"thread_id": "unrelated"},
+        {"thread_id": None},
+        {"automatic": True, "thread_id": "id"},
+    ):
+        assert (await request("POST", json=body)).status_code == 422
+    assert (await request("POST", p={**params, "thread_id": "id"}, json={})).status_code == 422
+    assert (
+        await request("POST", BASE + "/mail-threads/search", json={"query": "topic"})
     ).status_code == 404
     event.assert_not_awaited()
     imported = await request("POST", json={"automatic": True})
@@ -138,8 +159,9 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
     ]
     assert "42" not in json.dumps(result["attachments"])
     assert content.await_count == 1
-    assert not thread.await_count
-    assert not pager.await_count
+    assert {"thread", "thread_warning", "mail_threads_granted"}.isdisjoint(result)
+    event.assert_awaited_once_with("a", "work", "first", event_details_granted=None)
+    listings.assert_awaited_once_with("a", "work", "first")
     assert (await request("POST", json={"automatic": True})).json()["calendar_material_id"] == mid
     assert event.await_count == 1
     assert (await request("GET", BASE + "/context")).json()["calendar_material_id"] == mid
@@ -147,23 +169,10 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
     assert (await request("GET", p={**params, "instance_id": "second"})).json()[
         "calendar_material_id"
     ] is None
-    assert (await request("POST", BASE + "/mail-threads/search", json={"query": "Chosen"})).json()[
-        "items"
-    ][0]["id"] == "thread"
-    assert pager.await_count == 1
-    assert not thread.await_count
-    chosen = (await request("POST", json={"thread_id": "thread"})).json()
-    assert chosen["thread"] == {"id": "thread", "subject": "Chosen topic"}
-    thread.assert_awaited_once_with("a", "thread")
-    fresh = "We agreed on 18 June."
-    thread.return_value = {"id": "thread", "subject": "Chosen topic", "text": fresh}
-    assert (await request("POST", json={})).status_code == 200
-    assert thread.await_count == 2
-    assert pager.await_count == 1
     cipher = await api.admin.fetchval(
         "select content_enc from app.calendar_event_materials where id=$1", UUID(mid)
     )
-    assert fresh.encode() not in cipher
+    assert b"Review the launch calendar" not in cipher
     assert b"pricing.csv" not in cipher
 
     sid = uuid4()
@@ -218,7 +227,20 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
     assert released.status_code == 200, released.text
     assert "no-store" in released.headers["cache-control"]
     answer = released.json()["text"]
-    for part in ("Review the launch calendar", "Ada", "Jules", "pricing.csv", "42", fresh):
+    for part in (
+        "Meeting: Launch",
+        "Starts: 2026-06-01T12:00:00Z",
+        "Ends: 2026-06-01T13:00:00Z",
+        "All day: No",
+        "Recurring: Yes",
+        "Meeting link: " + meeting_link,
+        "Organizer: Ada",
+        "Attendees: Jules, Zara",
+        "Location: Room 4",
+        "Invitation: Review the launch calendar.",
+        "pricing.csv",
+        "42",
+    ):
         assert part in answer
     assert "logo.png" not in answer
     assert (
@@ -238,7 +260,7 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
     partial = await request("POST", json={})
     assert partial.status_code == 503
     assert "last import was kept" in partial.text
-    assert fresh in (await request("GET", live, p=live_params)).json()["text"]
+    assert answer == (await request("GET", live, p=live_params)).json()["text"]
     listings.side_effect = None
     content.side_effect = calendars.CalendarError(
         "Download unavailable", status=503, temporary=True
@@ -255,7 +277,7 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
             owner,
             "calendar_connections:tokens",
             str(connection),
-            json.dumps({**tokens, "mail_threads_granted": False, "event_files_granted": False}),
+            json.dumps({**tokens, "event_files_granted": False}),
         )
         await conn.execute(
             "update app.calendar_connections set token_enc=$2,token_key_version=$3 where id=$1",
@@ -266,23 +288,14 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
     narrowed = await request("GET", live, p=live_params)
     assert narrowed.status_code == 200
     assert "Review the launch calendar" in narrowed.json()["text"]
-    assert "Chosen topic" not in narrowed.json()["text"]
-    assert fresh not in narrowed.json()["text"]
     assert "pricing.csv" not in narrowed.json()["text"]
-    seen = thread.await_count
+    before_files = listings.await_count
     refreshed = (await request("POST", json={})).json()
-    assert refreshed["thread_warning"]
     assert refreshed["attachment_warning"]
-    assert thread.await_count == seen
-    assert (
-        await request("POST", BASE + "/mail-threads/search", json={"query": "Denied"})
-    ).status_code == 403
-    assert (await request("POST", json={"thread_id": "thread"})).status_code == 403
+    assert listings.await_count == before_files
     await api.admin.execute("update app.sessions set ended_at=now() where id=$1", sid)
     assert (await request("GET", live, p=live_params)).status_code == 404
     before = event.await_count
-    assert (await request("POST", json={"thread_id": None})).json()["thread"] is None
-    assert event.await_count == before
     cleared = await request("DELETE")
     assert not cleared.json()["imported"]
     assert not cleared.json()["auto_import_materials"]
@@ -313,7 +326,9 @@ async def test_materials_private_import_selection_live_call_and_clear(api: Api, 
     await api.svc.valkey.delete(session_state)
 
 
-async def test_google_upgrades_preserve_calendar_and_never_switch_mailbox(api: Api, monkeypatch):
+async def test_google_file_consent_is_scoped_to_original_account_and_rejects_mailbox_access(
+    api: Api, monkeypatch
+):
     owner, h = api.user()
     assert (await api.client.get("/v1/me", headers=h)).status_code == 200
     monkeypatch.setattr(
@@ -324,14 +339,15 @@ async def test_google_upgrades_preserve_calendar_and_never_switch_mailbox(api: A
         ),
     )
 
+    redeemed = []
+
     def google(request):
         if request.url.path == "/token":
             code = parse_qs(request.content.decode())["code"][0]
             scopes: list[str] = list(calendars.GOOGLE_SCOPES)
-            if code in {"grant-files", "wrong", "grant-mail"}:
+            redeemed.append(code)
+            if code in {"grant-files", "wrong"}:
                 scopes.append(calendars.GOOGLE_FILES_SCOPE)
-            if code in {"wrong", "grant-mail"}:
-                scopes.append(calendars.GOOGLE_MAIL_SCOPE)
             return httpx2.Response(
                 200,
                 json={"access_token": code, "refresh_token": "refresh", "scope": " ".join(scopes)},
@@ -364,8 +380,7 @@ async def test_google_upgrades_preserve_calendar_and_never_switch_mailbox(api: A
         )
 
     connection, auth = await begin({})
-    assert calendars.GOOGLE_MAIL_SCOPE not in auth["scope"][0]
-    assert calendars.GOOGLE_FILES_SCOPE not in auth["scope"][0]
+    assert set(auth["scope"][0].split()) == set(calendars.GOOGLE_SCOPES)
     assert (await finish(auth, "basic")).status_code == 200
     await api.admin.execute(
         "update app.calendar_connections set selected_calendars=array['me@example.test']"
@@ -381,24 +396,37 @@ async def test_google_upgrades_preserve_calendar_and_never_switch_mailbox(api: A
         owner,
     )
     ref = {"connection_id": connection}
+    for unsupported in ({"mail_threads": True}, {"scope": "Mail.Read"}):
+        response = await api.client.post(
+            BASE + "/connect", headers=h, params={**ref, **unsupported}
+        )
+        assert response.status_code == 422
+    assert (
+        await api.admin.fetchval(
+            "select oauth_nonce from app.calendar_connections where id=$1", UUID(connection)
+        )
+        is None
+    )
+    # An earlier unfinished consent cannot exchange a code with mailbox permissions.
     _, auth = await begin({**ref, "event_files": True})
-    assert calendars.GOOGLE_FILES_SCOPE in auth["scope"][0]
-    assert calendars.GOOGLE_MAIL_SCOPE not in auth["scope"][0]
+    key = calendars.state_key(auth["state"][0])
+    state = json.loads(await api.svc.valkey.get(key))
+    await api.svc.valkey.set(key, json.dumps({**state, "mail_threads": True}), ex=60)
+    assert (await finish(auth, "obsolete")).status_code == 400
+    assert "obsolete" not in redeemed
+    _, auth = await begin({**ref, "event_files": True})
+    assert set(auth["scope"][0].split()) == {*calendars.GOOGLE_SCOPES, calendars.GOOGLE_FILES_SCOPE}
     assert (await finish(auth, "basic")).status_code == 403
     _, auth = await begin({**ref, "event_files": True})
     assert (await finish(auth, "grant-files")).status_code == 200
-    _, auth = await begin({**ref, "mail_threads": True})
-    assert calendars.GOOGLE_FILES_SCOPE in auth["scope"][0]
-    assert calendars.GOOGLE_MAIL_SCOPE in auth["scope"][0]
+    _, auth = await begin({**ref, "event_files": True})
     assert (await finish(auth, "wrong")).status_code == 409
-    _, auth = await begin({**ref, "mail_threads": True})
-    assert (await finish(auth, "grant-mail")).status_code == 200
     item = next(
         i
         for i in (await api.client.get("/v1/calendars", headers=h)).json()["items"]
         if i["connection_id"] == connection
     )
-    assert item["mail_threads_granted"]
+    assert "mail_threads_granted" not in item
     assert item["event_files_granted"]
     assert item["selected_calendars"] == ["me@example.test"]
     assert (

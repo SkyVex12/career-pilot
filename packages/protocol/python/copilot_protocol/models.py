@@ -124,7 +124,7 @@ class SessionStart(BaseModel):
     meeting_title: str | None = None
     calendar_material_id: UUID | None = None
     """
-    The signed-in account's imported invitation, attachments and selected email thread for this occurrence and profile.
+    The signed-in account's calendar invitation and its attachments for this occurrence and profile.
     """
     employer_id: UUID | None = None
     """

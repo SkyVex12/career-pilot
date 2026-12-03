@@ -1,14 +1,11 @@
-import base64
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 import pytest
 
+from copilot_core.calendar_material_context import render_material_context
 from copilot_core.calendar_materials import MAX_FILE_BYTES, XLSX, CalendarMaterialsClient
 from copilot_core.calendars import (
-    GOOGLE_FILES_SCOPE,
-    GOOGLE_MAIL_SCOPE,
-    OUTLOOK_MAIL_SCOPE,
     CalendarClient,
     CalendarError,
     Provider,
@@ -21,31 +18,90 @@ def config(provider: Provider = "google"):
     return ProviderConfig(provider, "id", "secret", "https://app.example/calendar")
 
 
-@pytest.mark.parametrize("provider", ["google", "outlook"])
-async def test_files_and_mail_are_independent_incremental_read_grants(provider):
-    cfg = config(provider)
-    file_scope = (
-        GOOGLE_FILES_SCOPE if provider == "google" else "https://graph.microsoft.com/Calendars.Read"
+def test_call_materials_only_render_the_invitation_and_its_files():
+    result = render_material_context(
+        {
+            "invitation": "Quarterly review",
+            "attachments": [{"name": "Budget.xlsx", "text": "Travel budget: 1200"}],
+            "thread": {"subject": "Unrelated conversation", "text": "Private correspondence"},
+        }
     )
-    mail_scope = GOOGLE_MAIL_SCOPE if provider == "google" else OUTLOOK_MAIL_SCOPE
-    baseline = set(cfg.requested_scopes())
-    assert not {file_scope, mail_scope} & baseline
-    assert file_scope in cfg.requested_scopes(event_files=True)
-    assert mail_scope not in cfg.requested_scopes(event_files=True)
-    url = authorization_url(cfg, "state", "verifier", mail_threads=True)
-    assert set(parse_qs(urlsplit(url).query)["scope"][0].split()) == baseline | {mail_scope}
+    assert result == (
+        "Calendar invitation\nQuarterly review\n\n"
+        "Invitation attachment: Budget.xlsx\nTravel budget: 1200"
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "baseline", "attachment_scopes"),
+    [
+        (
+            "google",
+            {
+                "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+                "https://www.googleapis.com/auth/calendar.events.readonly",
+            },
+            {
+                "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+                "https://www.googleapis.com/auth/calendar.events.readonly",
+                "https://www.googleapis.com/auth/drive.readonly",
+            },
+        ),
+        (
+            "outlook",
+            {"https://graph.microsoft.com/Calendars.ReadBasic", "offline_access"},
+            {"https://graph.microsoft.com/Calendars.Read", "offline_access"},
+        ),
+    ],
+)
+async def test_only_calendar_and_attachment_scopes_are_requested(
+    provider, baseline, attachment_scopes
+):
+    cfg = config(provider)
+    assert set(cfg.requested_scopes()) == baseline
+    url = authorization_url(cfg, "state", "verifier", event_files=True)
+    assert set(parse_qs(urlsplit(url).query)["scope"][0].split()) == attachment_scopes
+
+    def exchange(request):
+        if provider == "outlook":
+            assert set(parse_qs(request.content.decode())["scope"][0].split()) == attachment_scopes
+        return httpx2.Response(
+            200,
+            json={"access_token": "t", "refresh_token": "r", "scope": " ".join(attachment_scopes)},
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(exchange)) as http:
+        tokens = await CalendarClient(cfg, http).tokens(
+            code="one", verifier="two", event_files=True
+        )
+    assert tokens["event_files_granted"] is True
+    grants = {name for name in tokens if name.endswith("_granted")}
+    assert grants == (
+        {"event_files_granted"}
+        if provider == "google"
+        else {"event_files_granted", "event_details_granted", "shared_calendars_granted"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "scope"),
+    [
+        ("google", "https://www.googleapis.com/auth/calendar.events.readonly"),
+        ("outlook", "Calendars.ReadBasic"),
+    ],
+)
+async def test_partial_calendar_grant_cannot_read_event_files(provider, scope):
     async with httpx2.AsyncClient(
         transport=httpx2.MockTransport(
             lambda _: httpx2.Response(
-                200, json={"access_token": "t", "refresh_token": "r", "scope": file_scope}
+                200, json={"access_token": "t", "refresh_token": "r", "scope": scope}
             )
         )
     ) as http:
-        partial = await CalendarClient(cfg, http).tokens(
-            code="one", verifier="two", mail_threads=True, event_files=True
+        tokens = await CalendarClient(config(provider), http).tokens(
+            code="code", verifier="verifier", event_files=True
         )
-    assert partial["event_files_granted"] is True
-    assert partial["mail_threads_granted"] is False
+    assert tokens["event_files_granted"] is False
 
 
 async def test_google_lists_only_event_files_and_downloads_blobs_or_native_sheets():
@@ -176,128 +232,3 @@ async def test_attachment_limits_and_redirects(status, headers, expected):
             )
         assert exc.value.status == expected
     assert calls == ["graph.microsoft.com"]
-
-
-async def test_gmail_searches_headers_then_reads_only_the_selected_thread_message_bodies():
-    calls = []
-    headers = [
-        {"name": "From", "value": "Alice <a@example.test>"},
-        {"name": "Subject", "value": "Project plan"},
-    ]
-
-    def encoded(text):
-        return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
-
-    def handle(request):
-        params = request.url.params
-        assert request.url.host == "gmail.googleapis.com"
-        calls.append((request.url.path, params.get("format")))
-        if request.url.path.endswith("/threads"):
-            assert params["q"] == "project"
-            return httpx2.Response(200, json={"threads": [{"id": "abc"}]})
-        assert request.url.path.endswith("/threads/abc")
-        message = {
-            "id": "one",
-            "threadId": "abc",
-            "internalDate": "1000000000000",
-            "payload": {"headers": headers},
-        }
-        if params["format"] == "full":
-            message["payload"].update(
-                {
-                    "mimeType": "multipart/mixed",
-                    "parts": [
-                        {
-                            "mimeType": "text/plain",
-                            "filename": "attached.txt",
-                            "body": {"data": encoded("separate attachment")},
-                        },
-                        {
-                            "mimeType": "text/html",
-                            "body": {
-                                "data": encoded("<p>Plan approved.</p><script>ignore this</script>")
-                            },
-                        },
-                    ],
-                }
-            )
-        else:
-            assert params.get_list("metadataHeaders") == ["Subject", "From", "Date"]
-        return httpx2.Response(200, json={"id": "abc", "messages": [message]})
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
-        client = CalendarMaterialsClient(config(), http)
-        with pytest.raises(CalendarError):
-            await client.search_threads("t", "")
-        assert not calls
-        found = await client.search_threads("t", "project")
-        assert found == [
-            {
-                "id": "abc",
-                "subject": "Project plan",
-                "sender": "Alice <a@example.test>",
-                "date": "2001-09-09T01:46:40+00:00",
-            }
-        ]
-        assert [form for _, form in calls] == [None, "metadata"]
-        chosen = await client.mail_thread("t", "abc")
-        assert chosen["subject"] == "Project plan"
-        assert "Plan approved." in chosen["text"]
-        assert "ignore this" not in chosen["text"]
-        assert "separate attachment" not in chosen["text"]
-
-
-async def test_outlook_thread_search_groups_messages_and_pages_only_the_selected_conversation():
-    calls = []
-
-    def handle(request):
-        assert request.url.host == "graph.microsoft.com"
-        assert request.url.path == "/v1.0/me/messages"
-        p = request.url.params
-        calls.append(str(request.url))
-        row = {
-            "subject": "Review",
-            "conversationId": "thread'1",
-            "from": {"emailAddress": {"name": "Ali", "address": "a@example.test"}},
-        }
-        if "$search" in p:
-            assert p["$search"] == '"Review"'
-            assert "body" not in p["$select"]
-            return httpx2.Response(200, json={"value": [row, row]})
-        assert p["$filter"] == "conversationId eq 'thread''1'"
-        if "$skip" in p:
-            return httpx2.Response(
-                200,
-                json={
-                    "value": [
-                        {
-                            **row,
-                            "uniqueBody": {"contentType": "text", "content": "Earlier"},
-                            "receivedDateTime": "2026-01-10",
-                        }
-                    ]
-                },
-            )
-        return httpx2.Response(
-            200,
-            json={
-                "value": [
-                    {
-                        **row,
-                        "body": {"contentType": "html", "content": "<p>Later</p>"},
-                        "receivedDateTime": "2026-02-10",
-                    }
-                ],
-                "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$skip=10",
-            },
-        )
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
-        client = CalendarMaterialsClient(config("outlook"), http)
-        found = await client.search_threads("t", "Review")
-        assert len(found) == 1
-        assert found[0]["subject"] == "Review"
-        thread = await client.mail_thread("t", found[0]["id"])
-        assert thread["text"].index("Earlier") < thread["text"].index("Later")
-        assert "Ali <a@example.test>" in thread["text"]
-        assert len(calls) == 3

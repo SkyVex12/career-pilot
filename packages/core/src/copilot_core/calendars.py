@@ -67,8 +67,6 @@ GOOGLE_SCOPES = (
     "https://www.googleapis.com/auth/calendar.events.readonly",
 )
 GOOGLE_FILES_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
-GOOGLE_MAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
-OUTLOOK_MAIL_SCOPE = "https://graph.microsoft.com/Mail.Read"
 OUTLOOK_SCOPES = ("https://graph.microsoft.com/Calendars.ReadBasic", "offline_access")
 OUTLOOK_READ_SCOPES = ("https://graph.microsoft.com/Calendars.Read", "offline_access")
 OUTLOOK_SHARED_SCOPES = (*OUTLOOK_READ_SCOPES, "https://graph.microsoft.com/Calendars.Read.Shared")
@@ -142,15 +140,12 @@ class ProviderConfig:
         shared_calendars: bool = False,
         *,
         event_files: bool = False,
-        mail_threads: bool = False,
     ) -> tuple[str, ...]:
         if self.provider == "google":
-            scopes = GOOGLE_SCOPES + ((GOOGLE_FILES_SCOPE,) if event_files else ())
-            return scopes + ((GOOGLE_MAIL_SCOPE,) if mail_threads else ())
-        scopes = OUTLOOK_READ_SCOPES if outlook_read or event_files else OUTLOOK_SCOPES
+            return GOOGLE_SCOPES + ((GOOGLE_FILES_SCOPE,) if event_files else ())
         if shared_calendars:
-            scopes = OUTLOOK_SHARED_SCOPES
-        return scopes + ((OUTLOOK_MAIL_SCOPE,) if mail_threads else ())
+            return OUTLOOK_SHARED_SCOPES
+        return OUTLOOK_READ_SCOPES if outlook_read or event_files else OUTLOOK_SCOPES
 
 
 def configured(provider: Provider) -> ProviderConfig | None:
@@ -176,7 +171,6 @@ def authorization_url(
     outlook_read: bool = False,
     shared_calendars: bool = False,
     event_files: bool = False,
-    mail_threads: bool = False,
 ) -> str:
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=")
     query = {
@@ -184,9 +178,7 @@ def authorization_url(
         "redirect_uri": config.redirect_uri,
         "response_type": "code",
         "scope": " ".join(
-            config.requested_scopes(
-                outlook_read, shared_calendars, event_files=event_files, mail_threads=mail_threads
-            )
+            config.requested_scopes(outlook_read, shared_calendars, event_files=event_files)
         ),
         "state": state,
         "code_challenge": challenge.decode(),
@@ -200,7 +192,7 @@ def authorization_url(
         query.update(
             response_mode="query",
             prompt="consent"
-            if outlook_read or shared_calendars or event_files or mail_threads
+            if outlook_read or shared_calendars or event_files
             else "select_account",
         )
     return config.authorize_endpoint + "?" + urlencode(query)
@@ -798,7 +790,6 @@ class CalendarClient:
         outlook_read: bool = False,
         shared_calendars: bool = False,
         event_files: bool = False,
-        mail_threads: bool = False,
     ) -> dict[str, Any]:
         data = {"client_id": self.config.client_id, "client_secret": self.config.client_secret}
         if refresh_token:
@@ -818,7 +809,6 @@ class CalendarClient:
                     outlook_read,
                     shared_calendars,
                     event_files=event_files,
-                    mail_threads=mail_threads,
                 )
             )
         body = await self._json(
@@ -858,21 +848,17 @@ class CalendarClient:
                         "calendars.readwrite.shared",
                     }
                 )
-                tokens["mail_threads_granted"] = bool(scopes & {"mail.read", "mail.readwrite"})
             elif not refresh_token:
                 # OAuth omits the scope response when the grant matches the requested scopes.
                 tokens["event_details_granted"] = outlook_read or shared_calendars or event_files
                 tokens["shared_calendars_granted"] = shared_calendars
-                tokens["mail_threads_granted"] = mail_threads
             if "event_details_granted" in tokens:
                 tokens["event_files_granted"] = tokens["event_details_granted"]
         elif isinstance(granted, str) and granted.strip():
             scopes = set(granted.split())
             tokens["event_files_granted"] = GOOGLE_FILES_SCOPE in scopes
-            tokens["mail_threads_granted"] = GOOGLE_MAIL_SCOPE in scopes
         elif not refresh_token:
             tokens["event_files_granted"] = event_files
-            tokens["mail_threads_granted"] = mail_threads
         return tokens
 
     async def _pages(

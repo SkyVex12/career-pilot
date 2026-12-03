@@ -21,7 +21,6 @@ from copilot_core.calendar_material_context import (
     INVITATION_CHARS,
     MAX_IMPORTED_FILES,
     TABLE,
-    THREAD_CHARS,
     file_access_granted,
     read_calendar_material_context,
 )
@@ -35,7 +34,6 @@ router = APIRouter()
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 # Bound downloaded files held in memory across all requests while their text is extracted.
 _file_slots = asyncio.Semaphore(2)
-MAIL_ACCESS_WARNING = "Allow email access and refresh to include this thread in the call."
 FILES_ACCESS_WARNING = "Allow file access and refresh to include these attachments in the call."
 
 # A disconnected or replaced session must never be recreated by a slow context read.
@@ -53,6 +51,7 @@ return 1
 
 
 class EventRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     connection_id: UUID
     calendar_id: str = Field(min_length=1, max_length=2000)
     instance_id: str = Field(min_length=1, max_length=2000)
@@ -63,13 +62,7 @@ EventQuery = Annotated[EventRef, Query()]
 
 class ImportMaterials(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    thread_id: str | None = Field(default=None, min_length=1, max_length=2000)
     automatic: bool = False
-
-
-class SearchMail(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    query: str = Field(min_length=2, max_length=120)
 
 
 async def material_row(conn: Conn, ref: EventRef, account_id: UUID, profile_id: UUID) -> Any:
@@ -98,8 +91,6 @@ async def snapshot_of(svc: Services, conn: Conn, account_id: UUID, row: Any) -> 
 def material_status(
     row: Any, snapshot: dict[str, Any], provider: Provider, tokens: dict[str, Any]
 ) -> dict[str, Any]:
-    thread = snapshot.get("thread")
-    can_mail = tokens.get("mail_threads_granted") is True
     can_files = file_access_granted(provider, tokens)
     files = snapshot.get("attachments", [])
     return {
@@ -116,12 +107,7 @@ def material_status(
         "attachment_warning": FILES_ACCESS_WARNING
         if files and not can_files
         else snapshot.get("attachment_warning"),
-        "thread": {"id": thread["id"], "subject": thread["subject"]} if thread else None,
-        "thread_warning": MAIL_ACCESS_WARNING
-        if thread and not can_mail
-        else snapshot.get("thread_warning"),
         "event_files_granted": can_files,
-        "mail_threads_granted": can_mail,
     }
 
 
@@ -145,12 +131,16 @@ def invitation_text(invitation: dict[str, Any]) -> str:
         ("title", "Meeting"),
         ("start", "Starts"),
         ("end", "Ends"),
+        ("all_day", "All day"),
+        ("is_recurring", "Recurring"),
         ("organizer", "Organizer"),
         ("attendees", "Attendees"),
         ("location", "Location"),
         ("description", "Invitation"),
     ):
         value = invitation.get(key)
+        if key in {"all_day", "is_recurring"} and isinstance(value, bool):
+            value = "Yes" if value else "No"
         if key == "attendees" and isinstance(value, list):
             value = ", ".join(
                 name for name in cast(list[object], value)[:40] if isinstance(name, str)
@@ -158,7 +148,13 @@ def invitation_text(invitation: dict[str, Any]) -> str:
         if isinstance(value, str) and value.strip():
             limit = INVITATION_CHARS if key == "description" else 600
             parts.append(f"{label}: {value.strip()[:limit]}")
-    return "\n".join(parts)[:INVITATION_CHARS]
+    invitation_body = "\n".join(parts)[:INVITATION_CHARS]
+    url = invitation.get("meeting_url")
+    if isinstance(url, str) and url:
+        with_link = f"{invitation_body}\nMeeting link: {url}".lstrip("\n")
+        if len(with_link) <= INVITATION_CHARS:
+            return with_link
+    return invitation_body
 
 
 async def import_files(
@@ -315,41 +311,6 @@ async def call_context(
     return {"text": content}
 
 
-@router.post("/calendars/{provider}/mail-threads/search")
-async def search(
-    provider: Provider,
-    ref: EventQuery,
-    body: SearchMail,
-    response: Response,
-    svc: SvcDep,
-    account: AccountDep,
-    user: UserDep,
-) -> dict[str, Any]:
-    response.headers["Cache-Control"] = "private, no-store"
-    async with svc.tx(account) as conn:
-        source = await event_connection(svc, conn, account, provider, ref)
-    try:
-        async with asyncio.timeout(15), calendar.provider_http() as http:
-            client = CalendarMaterialsClient(calendar.config_of(provider), http)
-            tokens, current, _ = await calendar.authorized_connection(
-                svc, account, client, ref.connection_id
-            )
-            if current["updated_at"] != source["updated_at"]:
-                raise HTTPException(409, "Calendar connection changed; reopen this event")
-            if tokens.get("mail_threads_granted") is not True:
-                raise HTTPException(403, "Allow read access to this account's email first")
-            items = await client.search_threads(tokens["access_token"], body.query)
-    except TimeoutError as failure:
-        raise HTTPException(504, "Email search timed out. Try again.") from failure
-    except CalendarError as failure:
-        raise HTTPException(failure.status, str(failure)) from failure
-    async with svc.tx(account) as conn:
-        final = await event_connection(svc, conn, account, provider, ref)
-        if final["updated_at"] != source["updated_at"]:
-            raise HTTPException(409, "Calendar connection changed; reopen this event")
-    return {"items": items}
-
-
 async def store_snapshot(
     svc: Services,
     conn: Conn,
@@ -411,9 +372,6 @@ async def import_materials(
     user: UserDep,
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "private, no-store"
-    selecting = "thread_id" in body.model_fields_set
-    if body.automatic and selecting:
-        raise HTTPException(422, "An automatic import cannot select an email thread")
     async with svc.tx(account) as conn:
         source = await event_connection(svc, conn, account, provider, ref)
         prior = await material_row(conn, ref, account.user_id, user.user_id)
@@ -421,18 +379,6 @@ async def import_materials(
         if body.automatic and prior is not None:
             tokens = await calendar.token_of(svc, conn, account.user_id, source)
             return material_status(prior, old, provider, tokens)
-        if selecting and not body.thread_id and old:
-            # Unlink only the chosen email, including when the provider is offline.
-            source = await event_connection(svc, conn, account, provider, ref, lock=True)
-            prior = await material_row(conn, ref, account.user_id, user.user_id)
-            old = await snapshot_of(svc, conn, account.user_id, prior)
-            if not old:
-                raise HTTPException(409, "Call materials changed; reopen this event")
-            tokens = await calendar.token_of(svc, conn, account.user_id, source)
-            data = {**old, "thread": None, "thread_warning": None}
-            row = await store_snapshot(svc, conn, account.user_id, user.user_id, ref, prior, data)
-            return material_status(row, data, provider, tokens)
-    thread: dict[str, Any] | None = old.get("thread")
     try:
         async with asyncio.timeout(45), calendar.provider_http() as http:
             client = CalendarMaterialsClient(calendar.config_of(provider), http)
@@ -442,8 +388,6 @@ async def import_materials(
             if current["updated_at"] != source["updated_at"]:
                 raise HTTPException(409, "Calendar connection changed; reopen this event")
             token = tokens["access_token"]
-            if selecting and body.thread_id and tokens.get("mail_threads_granted") is not True:
-                raise HTTPException(403, "Allow read access to this account's email first")
             details = await client.event_details(
                 token,
                 ref.calendar_id,
@@ -455,33 +399,15 @@ async def import_materials(
                 if file_access_granted(provider, tokens)
                 else ([], FILES_ACCESS_WARNING if old.get("attachments") else None)
             )
-            selected_thread = body.thread_id if selecting else thread["id"] if thread else None
-            thread_warning = None
-            if selected_thread and tokens.get("mail_threads_granted") is True:
-                try:
-                    latest_thread = await client.mail_thread(token, selected_thread)
-                    thread = {**latest_thread, "text": latest_thread["text"][:THREAD_CHARS]}
-                except CalendarError as failure:
-                    if selecting or not thread or failure.status not in {403, 404}:
-                        raise
-                    thread = {"id": selected_thread, "subject": thread["subject"]}
-                    thread_warning = (
-                        "This thread is no longer readable. Choose a thread or remove it."
-                    )
-            elif selected_thread and thread:
-                thread = {"id": selected_thread, "subject": thread["subject"]}
-                thread_warning = MAIL_ACCESS_WARNING
             data = {
                 "invitation": invitation_text(details),
                 "basic_invitation": invitation_text({**details, "description": None}),
                 "attachments": files,
                 "attachment_warning": warning,
-                "thread": thread,
-                "thread_warning": thread_warning,
             }
     except TimeoutError as failure:
         raise HTTPException(
-            504, "Import timed out. Your previous selections are unchanged."
+            504, "Import timed out. Try refreshing the meeting materials."
         ) from failure
     except CalendarError as failure:
         raise HTTPException(failure.status, str(failure)) from failure

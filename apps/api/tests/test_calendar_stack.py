@@ -144,7 +144,7 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("upgrade_type", ["event_details", "shared_calendars"])
+@pytest.mark.parametrize("upgrade_type", ["event_details", "shared_calendars", "event_files"])
 async def test_explicit_outlook_consent_preserves_original_mailbox(
     api: Api, monkeypatch, legacy: bool, upgrade_type: str
 ) -> None:
@@ -287,6 +287,7 @@ async def test_explicit_outlook_consent_preserves_original_mailbox(
             tokens = await calendar.token_of(api.svc, conn, uid, row)
             tokens.pop("event_details_granted")
             tokens.pop("shared_calendars_granted")
+            tokens.pop("event_files_granted", None)
             cipher, version = await api.svc.crypto.encrypt(
                 conn, uid, "calendar_connections:tokens", row_id, json.dumps(tokens)
             )
@@ -363,7 +364,10 @@ async def test_explicit_outlook_consent_preserves_original_mailbox(
         _, auth = await begin(upgrade)
         assert (await status())["authorization_pending"]
         assert auth["prompt"] == ["consent"]
-        assert any(x.endswith("Calendars.Read") for x in auth["scope"][0].split())
+        calendar_scopes = {"Calendars.Read", "offline_access"}
+        if upgrade_type == "shared_calendars":
+            calendar_scopes.add("Calendars.Read.Shared")
+        assert {s.rsplit("/", 1)[-1] for s in auth["scope"][0].split()} == calendar_scopes
         result = await callback(auth, **args)
         assert result.status_code == expected, result.text
         after = await status()
@@ -379,6 +383,8 @@ async def test_explicit_outlook_consent_preserves_original_mailbox(
     assert (await callback(auth, code="upgraded")).status_code == 200
     after = await status()
     assert after["event_details_granted"] is True
+    assert after["event_files_granted"] is True
+    assert "mail_threads_granted" not in after
     assert after["shared_calendars_granted"] is (upgrade_type == "shared_calendars")
     assert after["status"] == "active"
     assert not after["authorization_pending"]

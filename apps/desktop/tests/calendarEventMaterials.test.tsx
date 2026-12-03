@@ -14,15 +14,13 @@ const event: CalendarEvent = {
 };
 const setup = { call_context: { mode: "meeting", employer_id: "acme" }, target_label: "Acme", supports_call_materials: true };
 const summary = {
-  imported: false, auto_import_materials: true, invitation_included: false, attachments: [], thread: null,
-  event_files_granted: true, mail_threads_granted: true,
+  imported: false, auto_import_materials: true, invitation_included: false, attachments: [], event_files_granted: true,
 };
 const loaded = { ...summary, imported: true, auto_import_materials: false, invitation_included: true,
   attachments: [{ name: "Budget.xlsx", status: "imported" }, { name: "Budget history.pdf", status: "unavailable", reason: "The file exceeds 8 MiB." }, { name: "Video.mov", status: "unsupported" }] };
 const query = "?connection_id=work%2Faccount&calendar_id=shared%23calendar&instance_id=meeting%3F2";
 const path = "/calendars/google/materials" + query;
 const endpoint = /^\/calendars\/google\/materials$/;
-const search = /^\/calendars\/google\/mail-threads\/search$/;
 const props = () => ({ onClose: vi.fn(), onEdit: vi.fn(), onStart: vi.fn(), onSaved: vi.fn() });
 
 function details() {
@@ -60,59 +58,20 @@ it("imports the selected occurrence on demand, shows each file outcome and can o
   expect(start).toBeEnabled();
 });
 
-it("does not send mailbox searches on typing and includes only the thread explicitly picked", async () => {
+it("requests file access for the event’s Google account and refreshes the open event after consent", async () => {
   const user = userEvent.setup();
   details();
-  ipc.api("GET", endpoint, () => loaded);
-  let finishOldSearch!: (items: { items: { id: string; subject: string }[] }) => void;
-  const thread = { id: "thread&one", subject: "Q4 review", sender: "Ana", date: "2026-01-01T18:00:00Z" };
-  ipc.api("POST", search, (_path, body) => (body as { query: string }).query === "old"
-    ? new Promise(resolve => { finishOldSearch = resolve; })
-    : { items: [thread, { ...thread, id: "other", subject: "Review draft" }] });
-  ipc.api("POST", endpoint, (_path, body) => ({ ...loaded, thread: (body as { thread_id: string | null }).thread_id ? thread : null }));
-  render(<CalendarEventDetails event={event} {...props()} />);
-  await user.click(await screen.findByText("Call materials"));
-  await user.click(await screen.findByRole("button", { name: "Choose email thread" }));
-  const input = screen.getByRole("searchbox", { name: "Search work@example.test" });
-  expect(input).toHaveFocus();
-  const submit = screen.getByRole("button", { name: "Search" });
-  expect(submit).toBeDisabled();
-  await user.type(input, "old"); await user.click(submit);
-  await user.clear(input); await user.type(input, "Q4 budget");
-  expect(ipc.apiCalls("POST")).toHaveLength(1);
-  await user.keyboard("{Enter}");
-  expect(await screen.findByRole("button", { name: /Q4 review/ })).toBeVisible();
-  await act(async () => finishOldSearch({ items: [{ id: "stale", subject: "Old thread" }] }));
-  expect(screen.queryByText("Old thread")).toBeNull();
-  await user.click(screen.getByRole("button", { name: /Q4 review/ }));
-  expect(await screen.findByRole("button", { name: "Remove email thread" })).toBeVisible();
-  expect(screen.getByRole("button", { name: "Change email thread" })).toHaveFocus();
-  expect(screen.getByText("Q4 review")).toBeVisible();
-  expect(ipc.apiCalls("POST").map(call => [call.path, call.body])).toEqual([
-    ["/calendars/google/mail-threads/search" + query, { query: "old" }],
-    ["/calendars/google/mail-threads/search" + query, { query: "Q4 budget" }],
-    [path, { thread_id: thread.id }],
-  ]);
-  await user.click(screen.getByRole("button", { name: "Remove email thread" }));
-  expect(screen.queryByText("Q4 review")).toBeNull();
-  const writes = ipc.apiCalls("POST");
-  expect(writes[writes.length - 1].body).toEqual({ thread_id: null });
-});
-
-it("requests independent Google grants on the event’s connected account and refreshes the same picker", async () => {
-  const user = userEvent.setup();
-  details();
-  let pending = false, files = false, mail = false;
+  let pending = false, files = false;
   const account = { provider: "google", available: true, connected: true, status: "active",
     calendars: [{ id: event.calendar_id, name: event.calendar_name }], selected_calendars: [event.calendar_id],
     last_sync_at: now.toISOString(), next_sync_at: new Date(+now + 300000).toISOString() };
   ipc.api("GET", /^\/calendars$/, () => ({ items: [
-    { ...account, connection_id: "other", authorization_pending: false, event_files_granted: true, mail_threads_granted: true },
-    { ...account, connection_id: event.connection_id, authorization_pending: pending, event_files_granted: files, mail_threads_granted: mail },
+    { ...account, connection_id: "other", authorization_pending: false, event_files_granted: true },
+    { ...account, connection_id: event.connection_id, authorization_pending: pending, event_files_granted: files },
   ] }));
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
   ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [event] }));
-  ipc.api("GET", endpoint, () => ({ ...summary, event_files_granted: files, mail_threads_granted: mail }));
+  ipc.api("GET", endpoint, () => ({ ...summary, event_files_granted: files }));
   ipc.api("POST", /^\/calendars\/google\/connect$/, () => {
     pending = true;
     return { connection_id: event.connection_id, authorization_url: "https://accounts.google.com/o/oauth2/v2/auth" };
@@ -122,39 +81,31 @@ it("requests independent Google grants on the event’s connected account and re
   await user.click(await screen.findByText("Call materials"));
   await user.click(await screen.findByRole("button", { name: "Allow Drive files" }));
   expect(await screen.findByText("Waiting for file access…")).toBeVisible();
+  pending = false;
+  await act(async () => { fireEvent.focus(window); });
+  expect(await screen.findByText(/Google didn’t grant access to invitation files/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Allow Drive files" }));
+  await screen.findByText("Waiting for file access…");
   pending = false; files = true;
   await act(async () => { fireEvent.focus(window); });
   await waitFor(() => expect(screen.queryByRole("button", { name: "Allow Drive files" })).toBeNull());
-  await user.click(screen.getByRole("button", { name: "Choose email thread" }));
-  expect(screen.queryByRole("searchbox")).toBeNull();
-  await user.click(screen.getByRole("button", { name: "Allow email access" }));
-  expect(await screen.findByText("Waiting for Gmail sign-in…")).toBeVisible();
-  pending = false;
-  await act(async () => { fireEvent.focus(window); });
-  expect(await screen.findByText(/Google didn’t grant email access/)).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "Allow email access" }));
-  await screen.findByText("Waiting for Gmail sign-in…");
-  pending = false; mail = true;
-  await act(async () => { fireEvent.focus(window); });
-  expect(await screen.findByRole("searchbox", { name: "Search work@example.test" })).toBeVisible();
   expect(ipc.apiCalls("POST").map(call => call.path)).toEqual([
     "/calendars/google/connect?connection_id=work%2Faccount&event_files=true",
-    "/calendars/google/connect?connection_id=work%2Faccount&mail_threads=true",
-    "/calendars/google/connect?connection_id=work%2Faccount&mail_threads=true",
+    "/calendars/google/connect?connection_id=work%2Faccount&event_files=true",
   ]);
 });
 
-it("keeps the last saved selection and restores call actions when a materials update fails", async () => {
+it("keeps the last imported files and restores call actions when a refresh fails", async () => {
   const user = userEvent.setup();
   details();
-  const warning = "Restore email access to use the selected thread in this call.";
-  ipc.api("GET", endpoint, () => ({ ...loaded, thread: { id: "selected", subject: "Roadmap notes" }, thread_warning: warning }));
+  const warning = "Some invitation files could not be read.";
+  ipc.api("GET", endpoint, () => ({ ...loaded, attachment_warning: warning }));
   ipc.api("POST", endpoint, () => { throw Error("provider offline"); });
   render(<CalendarEventDetails event={event} {...props()} />);
   await user.click(await screen.findByText("Call materials"));
-  await user.click(await screen.findByRole("button", { name: "Remove email thread" }));
+  await user.click(await screen.findByRole("button", { name: "Refresh call materials" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t update call materials.");
-  expect(screen.getByText("Roadmap notes")).toBeVisible();
+  expect(screen.getByText("Budget.xlsx")).toBeVisible();
   expect(screen.getByText(warning)).toBeVisible();
   expect(screen.getByRole("button", { name: "Start call" })).toBeEnabled();
 });

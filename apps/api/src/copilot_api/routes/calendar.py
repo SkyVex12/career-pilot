@@ -193,7 +193,6 @@ async def authorized_connection(
                 "event_details_granted",
                 "shared_calendars_granted",
                 "event_files_granted",
-                "mail_threads_granted",
             ):
                 if grant in previous:
                     tokens.setdefault(grant, previous[grant])
@@ -236,7 +235,6 @@ async def list_connections(
                 "available": calendars.configured(provider) is not None,
                 "event_details_granted": None,
                 "event_files_granted": False,
-                "mail_threads_granted": False,
                 "shared_calendars_granted": None,
                 "outlook_shared_consent_required": False,
             }
@@ -271,7 +269,6 @@ async def list_connections(
                         "connection_id": str(row["id"]),
                         "event_details_granted": details_granted,
                         "event_files_granted": file_access_granted(provider, tokens),
-                        "mail_threads_granted": tokens.get("mail_threads_granted") is True,
                         "shared_calendars_granted": shared_granted,
                         "outlook_shared_consent_required": bool(
                             cache.get("shared_consent_calendars")
@@ -444,25 +441,44 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
     return {"items": items}
 
 
+class ConnectionOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    connection_id: UUID | None = None
+    add_account: bool = False
+    event_details: bool = False
+    shared_calendars: bool = False
+    event_files: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_event_reference(cls, data: Any) -> Any:
+        # Existing event views also pass their occurrence identifiers to account actions.
+        if isinstance(data, dict):
+            return {
+                key: value
+                for key, value in data.items()
+                if key not in {"calendar_id", "instance_id"}
+            }
+        return data
+
+
 @router.post("/calendars/{provider}/connect")
 async def connect(
     provider: Provider,
     svc: SvcDep,
     account: AccountDep,
     user: UserDep,
-    connection_id: UUID | None = None,
-    add_account: bool = False,
-    event_details: bool = False,
-    shared_calendars: bool = False,
-    event_files: bool = False,
-    mail_threads: bool = False,
+    options: Annotated[ConnectionOptions, Query()],
 ) -> dict[str, str]:
     config = config_of(provider)
+    connection_id = options.connection_id
+    event_files = options.event_files
+    shared_calendars = options.shared_calendars
     if shared_calendars and provider != "outlook":
         raise HTTPException(422, "Shared calendar consent applies only to Outlook")
-    if connection_id is not None and add_account:
+    if connection_id is not None and options.add_account:
         raise HTTPException(422, "Choose an existing connection or add a new account")
-    if (event_files or mail_threads) and connection_id is None:
+    if event_files and connection_id is None:
         raise HTTPException(422, "Choose a connected account to grant access")
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(64)
     nonce = hashlib.sha256(state.encode()).hexdigest()
@@ -474,7 +490,7 @@ async def connect(
         )
         if connection_id is not None:
             row = await connection(conn, provider, account.user_id, connection_id, lock=True)
-        elif not add_account:
+        elif not options.add_account:
             row = await conn.fetchrow(
                 "select * from app.calendar_connections where user_id=$1 and provider=$2"
                 " order by account_number limit 1 for update",
@@ -483,11 +499,11 @@ async def connect(
             )
         else:
             row = None
-        if (event_files or mail_threads) and (row is None or row["token_enc"] is None):
+        if event_files and (row is None or row["token_enc"] is None):
             raise HTTPException(409, "Connect this calendar before granting access")
-        request_details = provider == "outlook" and (event_details or event_files)
+        request_details = provider == "outlook" and (options.event_details or event_files)
         preserve = (
-            (request_details or shared_calendars or event_files or mail_threads)
+            (request_details or shared_calendars or event_files)
             and row is not None
             and row["token_enc"] is not None
         )
@@ -499,7 +515,6 @@ async def connect(
                 provider == "outlook" and previous.get("event_details_granted") is True
             )
             event_files |= file_access_granted(provider, previous)
-            mail_threads |= previous.get("mail_threads_granted") is True
             cache = await cache_of(svc, conn, account.user_id, row)
             previous_default = cached_primary_id(cache["calendars"])
         outlook_read = request_details or shared_calendars or outlook_read_retry(row)
@@ -534,7 +549,6 @@ async def connect(
                     "event_details": request_details,
                     "shared_calendars": shared_calendars,
                     "event_files": event_files,
-                    "mail_threads": mail_threads,
                     "preserve": preserve,
                     "previous_default": previous_default,
                     "nonce": nonce,
@@ -547,11 +561,10 @@ async def connect(
             config,
             state,
             verifier,
-            choose_account=add_account,
+            choose_account=options.add_account,
             outlook_read=outlook_read,
             shared_calendars=shared_calendars,
             event_files=event_files,
-            mail_threads=mail_threads,
         ),
         "connection_id": str(row_id),
     }
@@ -603,18 +616,25 @@ async def complete_callback(
         )
     if valid is None:
         raise HTTPException(400, "Calendar authorization was replaced or disconnected")
-    if error or not code:
+    # Discard authorizations from the discontinued mailbox-consent flow before token exchange.
+    obsolete_grant = pending.get("mail_threads") is True
+    if error or not code or obsolete_grant:
+        reason = (
+            "Start a new calendar authorization"
+            if obsolete_grant
+            else "Calendar authorization was declined"
+        )
         async with user_tx(svc.pool, account_id) as conn:
             await conn.execute(
                 "update app.calendar_connections set oauth_nonce=null,"
                 "last_error=case when $4::boolean then last_error else $2 end"
                 " where id=$1 and oauth_nonce=$3",
                 row_id,
-                "Calendar authorization was declined",
+                reason,
                 pending["nonce"],
                 bool(pending.get("outlook_read") or pending.get("preserve")),
             )
-        raise HTTPException(400, "Calendar authorization was declined")
+        raise HTTPException(400, reason)
     try:
         async with provider_http() as http:
             client = CalendarClient(config_of(provider), http)
@@ -624,7 +644,6 @@ async def complete_callback(
                 outlook_read=pending.get("outlook_read", False),
                 shared_calendars=pending.get("shared_calendars", False),
                 event_files=pending.get("event_files", False),
-                mail_threads=pending.get("mail_threads", False),
             )
             available = await client.calendars(tokens["access_token"])
             if (
@@ -640,8 +659,6 @@ async def complete_callback(
                 )
             if pending.get("event_files") and not file_access_granted(provider, tokens):
                 raise CalendarError("Event attachment access was not granted.", status=403)
-            if pending.get("mail_threads") and tokens.get("mail_threads_granted") is not True:
-                raise CalendarError("Email thread access was not granted.", status=403)
             if pending.get("preserve"):
                 previous_default = pending.get("previous_default")
                 if not previous_default:
