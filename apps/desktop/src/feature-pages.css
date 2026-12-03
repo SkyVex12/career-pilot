@@ -211,11 +211,25 @@
 .session-titled-badge .ui-truncate { min-width: 0; }
 .session-type-badge { flex: none; }
 .session-company { color: var(--text-2); font-weight: 600; }
-@media (max-width: 640px) {
-  .history-missing-identity { flex-wrap: wrap; }
-  .history-missing-identity > .ui-row-hit { flex-basis: 100%; padding-bottom: 2px; }
-  .history-missing-identity > .ui-row-actions { margin-inline-start: 52px; }
+/* Extend the review button across the row; the independently focusable title sits above it. */
+.history-editable-row:hover { background: var(--surface-2); }
+.history-open-review, .history-edit-title {
+  border: 0; background: transparent; padding: 0; font: inherit; color: inherit; cursor: pointer;
 }
+.history-open-review { display: flex; }
+.history-open-review::after { content: ""; position: absolute; inset: 0; z-index: 1; }
+.history-open-review:focus-visible { outline: none; }
+.history-open-review:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
+.history-edit-title, .history-title-editor { position: relative; z-index: 2; min-width: 0; }
+.history-edit-title { max-width: 100%; text-align: start; cursor: text; }
+.history-edit-title:hover, .history-edit-title:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+.history-edit-title:focus-visible { outline-offset: -1px; }
+.history-title-editor { display: inline-grid; max-width: 100%; }
+.history-title-input {
+  box-sizing: border-box; width: 100%; min-width: 0; max-width: 28ch; padding: 0 3px;
+  border: 1px solid var(--accent); border-radius: 3px; background: var(--surface); color: inherit; font: inherit;
+}
+.history-title-editor > .ui-field-error { white-space: normal; overflow-wrap: anywhere; }
 .session-type-badge.session-type-mock_interview { color: #1e40af; background: #dbeafe; }
 [data-theme="dark"] .session-type-badge.session-type-mock_interview { color: #bfdbfe; background: #1e3a5f; }
 

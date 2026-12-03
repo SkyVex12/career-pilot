@@ -43,6 +43,7 @@ from copilot_api.routes import (
     profiles,
     resumes,
     seats,
+    session_feedback,
     sessions,
     sync,
     usage_history,
@@ -239,6 +240,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     app.include_router(personal_ai.mcp_router, prefix="/v1")
     app.include_router(admin_minutes.router, prefix="/v1")
     app.include_router(admin_model_routes.router, prefix="/v1")
+    app.include_router(session_feedback.router, prefix="/v1")
 
     # Open without a Career-OS link: sign-in, settings, profiles and the link itself.
     for module in (

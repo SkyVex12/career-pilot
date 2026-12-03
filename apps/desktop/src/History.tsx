@@ -1,11 +1,12 @@
 // The selected workspace's past and active calls, including calls open on another device.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type LiveSession, type HistorySession } from "./api";
+import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type LiveSession, type HistorySession, type WorkspaceRequestScope } from "./api";
 import { useCatalog } from "./Applications";
 import { sessionDateTime, useOnShow } from "./shared";
+import { InlineInterviewTitle } from "./InlineInterviewTitle";
 import { SessionDetail } from "./SessionDetail";
 import { MockInterviewDetail } from "./MockInterviewDetail";
-import { canEditInterviewIdentity, historyStatus, InterviewContext, LiveNow, minutes, missingIdentityAction, SESSION_TYPES, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
+import { canEditInterviewIdentity, historyStatus, InterviewContext, LiveNow, minutes, hasIncompleteInterviewIdentity, SESSION_TYPES, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
 import { Button, EmptyState, Input, List, ListRow, ListState, PageHeader, SegmentedControl, Select } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./feature-pages.css";
@@ -28,7 +29,7 @@ function historyKey(item: HistorySession) {
 function needsInterviewLookup(session: Partial<HistorySession>) {
   // A current session's saved identity can include fields the user explicitly cleared.
   return (session.mode === "mock_interview" || (session.mode === "interview" && session.can_edit_interview_identity === undefined))
-    && Boolean(session.job_id || session.interview_id) && Boolean(missingIdentityAction(sessionIdentity(session)));
+    && Boolean(session.job_id || session.interview_id) && hasIncompleteInterviewIdentity(sessionIdentity(session));
 }
 
 export function History({
@@ -39,6 +40,7 @@ export function History({
   ready = true,
   onSignIn,
   focusMock,
+  workspaceScope,
 }: {
   /** Shown now: a kept-open tab refreshes when shown again and polls only while shown. */
   active?: boolean;
@@ -50,6 +52,7 @@ export function History({
   liveId: string | null;
   onOpenLive: (live: LiveSession) => Promise<void>;
   onSignIn?: () => void;
+  workspaceScope?: WorkspaceRequestScope;
   focusMock?: { id: string; n: number } | null;
 }) {
   const [sessions, setSessions] = useState<HistorySession[] | null>(null);
@@ -90,7 +93,14 @@ export function History({
   }, [catalog.applications, catalog.interviews, employers]);
   const labelsFor = useCallback((session: Partial<HistorySession>) => sessionLabels({ ...session, ...identityFor(session) }), [identityFor]);
   const resolving = (session: Partial<HistorySession>) => needsInterviewLookup(session) && missingCatalog && !catalog.error;
-  const [open, setOpen] = useState<{ id: string; mock: boolean; editIdentity?: boolean } | null>(null);
+  const [open, setOpen] = useState<{ id: string; mock: boolean } | null>(null);
+  const titleWrites = useRef(new Map<string, Promise<boolean>>());
+  const trackTitleWrite = useCallback((id: string, request: Promise<boolean> | null) => {
+    if (request) titleWrites.current.set(id, request);
+    else titleWrites.current.delete(id);
+  }, []);
+  const reviewIntent = useRef(0);
+  useEffect(() => () => { ++reviewIntent.current; }, [active]);
   const handledFocus = useRef<number | null>(null);
   // Returning to this tab always starts at the list; cached data and filters stay ready.
   useEffect(() => { if (!active) setOpen(null); }, [active]);
@@ -210,6 +220,20 @@ export function History({
   const loadedOnly = legacy && hasMore;
   const filtered = view.kind !== "all" || view.state !== "all";
 
+  async function openReview(session: HistorySession) {
+    const intent = ++reviewIntent.current;
+    // Clicking this row blurs its title field. Open the detail after the title has been saved.
+    const write = session.mode === "interview" && titleWrites.current.get(session.id);
+    if (write && !(await write)) return;
+    if (intent === reviewIntent.current) setOpen({ id: session.id, mock: session.mode === "mock_interview" });
+  }
+
+  function titleSaved(id: string, historyTitle: string | null) {
+    setSessions(previous => previous?.map(item => item.id === id && item.mode === "interview"
+      ? { ...item, history_title: historyTitle } : item) ?? null);
+    void read({ refresh: true });
+  }
+
   if (!ready) {
     return (
       <>
@@ -234,7 +258,8 @@ export function History({
         sessionId={open.id}
         identityFor={session => identityFor({ ...selected, ...session })}
         identityPending={session => resolving({ ...selected, ...session })}
-        editIdentity={open.editIdentity}
+        workspaceScope={workspaceScope}
+        onTitleSaved={title => titleSaved(open.id, title)}
         editableIdentity={selected?.can_edit_interview_identity}
         onIdentitySaved={identity => {
           setSessions(previous => previous?.map(item => item.id === open.id && item.mode === "interview" ? { ...item, ...identity } : item) ?? null);
@@ -296,21 +321,25 @@ export function History({
               const status = historyStatus(s.mode === "mock_interview" ? s.practice_status : s.status);
               const { title, context } = labelsFor(s);
               const names = identityFor(s);
-              const addIdentity = canEditInterviewIdentity(s) && !resolving(s) ? missingIdentityAction(names) : null;
+              const editable = canEditInterviewIdentity(s) && !resolving(s);
+              const icon = <span className="history-session-icon"><Icon name={s.mode === "mock_interview" ? "headphones" : s.mode === "interview" ? "briefcase" : "call"} /></span>;
+              const timestamp = s.started_at ? sessionDateTime(s.started_at) : "Date unavailable";
               return (
                 <ListRow
                   key={historyKey(s)}
-                  onClick={() => setOpen({ id: s.id, mock: s.mode === "mock_interview" })}
-                  leading={<span className="history-session-icon"><Icon name={s.mode === "mock_interview" ? "headphones" : s.mode === "interview" ? "briefcase" : "call"} /></span>}
-                  title={<span className="session-titled-badge"><span className="ui-truncate">{title}</span><SessionTypeBadge mode={s.mode} /></span>}
+                  onClick={editable ? undefined : () => void openReview(s)}
+                  className={editable ? "history-editable-row" : undefined}
+                  leading={editable ? <button type="button" className="history-open-review" onClick={() => void openReview(s)}
+                    aria-label={[`Open ${title}`, SESSION_TYPES[s.mode].name, context, timestamp].filter(Boolean).join(" · ")}>{icon}</button> : icon}
+                  title={<span className="session-titled-badge">{editable
+                    ? <InlineInterviewTitle sessionId={s.id} title={title} historyTitle={s.history_title ?? null}
+                        workspaceScope={workspaceScope} onSaved={value => titleSaved(s.id, value)} onWrite={trackTitleWrite} />
+                    : <span className="ui-truncate">{title}</span>}<SessionTypeBadge mode={s.mode} /></span>}
                   meta={context && (s.mode === "interview" || s.mode === "mock_interview" ? <InterviewContext company={names.company} context={context} /> : context)}
                   fullTitle={title}
-                  actions={addIdentity && <Button size="sm" variant="link"
-                    onClick={() => setOpen({ id: s.id, mock: false, editIdentity: true })}>{addIdentity}</Button>}
-                  className={addIdentity ? "history-missing-identity" : undefined}
                   trailing={
                     <>
-                      <time dateTime={s.started_at ?? undefined}>{s.started_at ? sessionDateTime(s.started_at) : "Date unavailable"}</time>
+                      <time dateTime={s.started_at ?? undefined}>{timestamp}</time>
                       <span className="history-row-status"><span className="ui-num">{minutes(s)}</span>{status && <span>{status}</span>}</span>
                     </>
                   }

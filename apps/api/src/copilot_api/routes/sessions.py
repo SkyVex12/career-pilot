@@ -43,7 +43,7 @@ LINKED_NAMES = (
     " coalesce(a.company, e.name) as company"
 )
 NAME_COLUMNS = (
-    "s.title, case when s.mode='interview' then s.interview_role"
+    "s.title, s.history_title, case when s.mode='interview' then s.interview_role"
     " else coalesce(a.role, nullif(e.title, '')) end as job_title,"
     " case when s.mode='interview' then s.interview_company"
     " else coalesce(a.company, e.name) end as company"
@@ -53,7 +53,11 @@ CONTEXT_JOINS = """
     left join app.applications a on a.id = coalesce(i.job_id, s.job_id) and a.user_id = s.user_id
     left join app.employers e on e.id = s.employer_id and e.user_id = s.user_id
 """
-SESSION_FROM = f"from app.sessions s {CONTEXT_JOINS}"
+SESSION_FROM = f"""from app.sessions s {CONTEXT_JOINS}
+    left join app.resume_revisions r on s.mode = 'interview'
+        and r.id = s.resume_revision_id and r.workspace_id = s.user_id
+    left join app.resume_versions v on v.id = r.resume_version_id and v.user_id = s.user_id
+"""
 CAN_EDIT_IDENTITY = (
     "s.mode='interview' and s.ended_at is not null and "
     "(select app.has_workspace_write(nullif(current_setting('app.user_id',true),'')::uuid))"
@@ -62,14 +66,14 @@ CAN_EDIT_IDENTITY = (
 SESSION_COLUMNS = (
     f"{NAME_COLUMNS}, s.id, s.mode, s.platform, s.job_id, s.interview_id, s.store_transcript,"
     " s.started_at, s.ended_at, s.billed_seconds, s.me_audio_status, s.outputs_ready_at,"
-    f" s.employer_id, s.spoken_language, {CAN_EDIT_IDENTITY}"
+    f" s.employer_id, s.spoken_language, v.kind as resume_kind, {CAN_EDIT_IDENTITY}"
 )
 
 
 async def session_header(conn: Conn, sid: UUID) -> asyncpg.Record | None:
     return await conn.fetchrow(
-        f"select s.ended_at, {NAME_COLUMNS}, {CAN_EDIT_IDENTITY} {SESSION_FROM}"
-        " where s.id=$1 for share of s",
+        f"select s.ended_at, {NAME_COLUMNS}, v.kind as resume_kind, {CAN_EDIT_IDENTITY}"
+        f" {SESSION_FROM} where s.id=$1 for share of s",
         sid,
     )
 
@@ -89,8 +93,10 @@ def _session(row: Any) -> dict[str, Any]:
         "id": str(row["id"]),
         "mode": row["mode"],
         "title": row["title"],
+        "history_title": row["history_title"],
         "job_title": row["job_title"],
         "company": row["company"],
+        "resume_kind": row["resume_kind"],
         "can_edit_interview_identity": row["can_edit_interview_identity"],
         "platform": row["platform"],
         "spoken_language": row["spoken_language"],
@@ -366,7 +372,9 @@ async def live_sessions(svc: SvcDep, user: UserDep, account: AccountDep) -> dict
             async with svc.tx(user) as conn:
                 parent = await session_header(conn, UUID(sid))
                 if parent is not None:
-                    names = {key: parent[key] for key in ("title", "job_title", "company")}
+                    names = {
+                        key: parent[key] for key in ("title", "job_title", "company", "resume_kind")
+                    }
                 elif _int(state.get("writer_generation"), 0) > 0:
                     return {"sessions": []}
                 else:
@@ -526,6 +534,41 @@ class InterviewIdentityIn(BaseModel):
     company: str | None = Field(default=None, max_length=200)
 
 
+class HistoryTitleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: str | None = Field(max_length=200)
+
+
+async def _lock_editable_interview(conn: Conn, account: Principal, session_id: UUID) -> None:
+    await _lock_private(conn, account, session_id, write=True)
+    session = await conn.fetchrow(
+        "select mode,ended_at,app.has_workspace_write(user_id) as writable"
+        " from app.sessions where id=$1 for update",
+        session_id,
+    )
+    if session is None:
+        raise HTTPException(404, "no such session")
+    if not session["writable"]:
+        raise HTTPException(403, "Workspace edit access is required.")
+    if session["mode"] != "interview" or session["ended_at"] is None:
+        raise HTTPException(409, "Only a finished job interview can be edited.")
+
+
+@router.patch("/sessions/{session_id}/title")
+async def patch_history_title(
+    session_id: UUID, body: HistoryTitleIn, svc: SvcDep, user: UserDep, account: AccountDep
+) -> dict[str, str | None]:
+    await _privacy(svc, user, account, session_id)
+    title = body.title or None
+    async with svc.tx(user) as conn:
+        await _lock_editable_interview(conn, account, session_id)
+        await conn.execute(
+            "update app.sessions set history_title=$2 where id=$1"
+            " and history_title is distinct from $2", session_id, title,
+        )  # fmt: skip
+    return {"history_title": title}
+
+
 @router.patch("/sessions/{session_id}/interview-identity")
 async def patch_interview_identity(
     session_id: UUID, body: InterviewIdentityIn, svc: SvcDep, user: UserDep, account: AccountDep
@@ -535,18 +578,7 @@ async def patch_interview_identity(
         raise HTTPException(422, "Provide an interview role or company.")
     await _privacy(svc, user, account, session_id)
     async with svc.tx(user) as conn:
-        await _lock_private(conn, account, session_id, write=True)
-        session = await conn.fetchrow(
-            "select mode,ended_at,app.has_workspace_write(user_id) as writable"
-            " from app.sessions where id=$1 for update",
-            session_id,
-        )
-        if session is None:
-            raise HTTPException(404, "no such session")
-        if not session["writable"]:
-            raise HTTPException(403, "Workspace edit access is required.")
-        if session["mode"] != "interview" or session["ended_at"] is None:
-            raise HTTPException(409, "Only a finished job interview can be edited.")
+        await _lock_editable_interview(conn, account, session_id)
         row = await conn.fetchrow(
             "update app.sessions set"
             " interview_role=case when $2 then $3 else interview_role end,"

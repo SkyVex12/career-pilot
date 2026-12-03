@@ -775,6 +775,101 @@ async def test_history_names_come_from_each_calls_saved_context(api: Api) -> Non
     assert clear.json() == {"job_title": "Lead Engineer", "company": None}
 
 
+async def test_history_title_preserves_the_session_topic_and_interview_identity(api: Api) -> None:
+    uid, headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    sid = await seed_session(api, uid, store_transcript=False, outputs=False)
+    await api.admin.execute(
+        "update app.sessions set title='Technical panel', interview_role='Engineer',"
+        " interview_company='Northwind' where id=$1", sid,
+    )  # fmt: skip
+    detail_url = f"/v1/sessions/{sid}"
+    title_url = detail_url + "/title"
+    original = await api.client.get(detail_url, headers=headers)
+    assert original.json()["history_title"] is None
+    result = await api.client.patch(title_url, headers=headers, json={"title": "  Round two  "})
+    assert result.status_code == 200
+    assert result.json() == {"history_title": "Round two"}
+    updated = await api.client.get(
+        detail_url, headers={**headers, "If-None-Match": original.headers["etag"]}
+    )
+    assert updated.status_code == 200
+    saved = updated.json()
+    assert (saved["history_title"], saved["title"], saved["job_title"], saved["company"]) == (
+        "Round two",
+        "Technical panel",
+        "Engineer",
+        "Northwind",
+    )
+    [listed] = (await api.client.get("/v1/sessions?include_mock=true", headers=headers)).json()[
+        "sessions"
+    ]
+    assert listed["history_title"] == "Round two"
+    assert (
+        await api.client.patch(title_url, headers=headers, json={"title": "Round two"})
+    ).status_code == 200
+    assert (
+        await api.client.get(
+            detail_url, headers={**headers, "If-None-Match": updated.headers["etag"]}
+        )
+    ).status_code == 304
+    for clear in ("  ", None):
+        assert (
+            await api.client.patch(title_url, headers=headers, json={"title": clear})
+        ).json() == {"history_title": None}
+    restored = (await api.client.get(detail_url, headers=headers)).json()
+    assert restored["history_title"] is None
+    assert restored["title"] == "Technical panel"
+    for invalid in ({}, {"title": "a" * 201}, {"title": "Example", "role": "other"}):
+        assert (await api.client.patch(title_url, headers=headers, json=invalid)).status_code == 422
+    _, other = api.user()
+    assert (
+        await api.client.patch(title_url, headers=other, json={"title": "hidden"})
+    ).status_code == 404
+
+
+async def test_history_uses_the_resume_pinned_when_the_interview_started(api: Api) -> None:
+    uid, headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    no_resume = await seed_session(api, uid, store_transcript=False, outputs=False)
+    app_id = uuid.uuid4()
+    await api.admin.execute(
+        "insert into app.applications(id,user_id,role,company,jd_text)"
+        " values($1,$2,'Analyst','Example','')", app_id, uid,
+    )  # fmt: skip
+    await api.admin.executemany(
+        "insert into app.resume_versions(id,user_id,kind,application_id,label,source,text_enc,"
+        " key_version,content_sha256) values($1,$2,$3,$4,'Resume','text',$5,1,'fixture')",
+        [
+            (uuid.uuid4(), uid, kind, job, b"fixture")
+            for kind, job in (("base", None), ("tailored", app_id))
+        ],
+    )
+    general = await seed_session(api, uid, store_transcript=False, outputs=False)
+    linked = uuid.uuid4()
+    await api.admin.execute(
+        "insert into app.sessions(id,user_id,job_id,mode,store_transcript,started_at,ended_at)"
+        " values($1,$2,$3,'interview',false,now(),now())", linked, uid, app_id,
+    )  # fmt: skip
+
+    rows = (await api.client.get("/v1/sessions?include_mock=true", headers=headers)).json()[
+        "sessions"
+    ]
+    assert {row["id"]: row["resume_kind"] for row in rows} == {
+        str(no_resume): None,
+        str(general): "base",
+        str(linked): "tailored",
+    }
+    path = f"/v1/sessions/{linked}"
+    detail = await api.client.get(path, headers=headers)
+    assert detail.json()["resume_kind"] == "tailored"
+    await api.admin.execute("delete from app.applications where id=$1", app_id)
+    after = await api.client.get(path, headers={**headers, "If-None-Match": detail.headers["etag"]})
+    assert after.status_code == 200
+    assert after.json()["resume_kind"] is None
+    assert after.json()["job_title"] == "Analyst"
+
+
 async def test_interview_identity_respects_workspace_and_private_session_access(api: Api) -> None:
     owner, owner_headers = api.user()
     member, member_headers = api.user()
@@ -801,6 +896,9 @@ async def test_interview_identity_respects_workspace_and_private_session_access(
     viewer = await api.client.get(detail, headers=member_profile)
     assert viewer.json()["can_edit_interview_identity"] is False
     assert (await api.client.patch(url, headers=member_profile, json=correction)).status_code == 403
+    assert (
+        await api.client.patch(detail + "/title", headers=member_profile, json={"title": "test"})
+    ).status_code == 403
     await api.admin.execute(
         "update app.workspace_memberships set role='editor'"
         " where workspace_id=$1 and account_id=$2",
@@ -821,5 +919,17 @@ async def test_interview_identity_respects_workspace_and_private_session_access(
     assert (
         await api.client.patch(url, headers=member_profile, json={"role": None})
     ).status_code == 404
+    assert (
+        await api.client.patch(detail + "/title", headers=member_profile, json={"title": "test"})
+    ).status_code == 404
     await api.admin.execute("update app.sessions set ended_at=null where id=$1", sid)
     assert (await api.client.patch(url, headers=owner_headers, json=correction)).status_code == 409
+    assert (
+        await api.client.patch(detail + "/title", headers=owner_headers, json={"title": "test"})
+    ).status_code == 409
+    await api.admin.execute(
+        "update app.sessions set ended_at=now(), mode='meeting' where id=$1", sid
+    )
+    assert (
+        await api.client.patch(detail + "/title", headers=owner_headers, json={"title": "test"})
+    ).status_code == 409

@@ -108,6 +108,9 @@ pub(crate) fn setup(_app: &AppHandle) {
 }
 
 #[cfg(windows)]
+pub(crate) use native::{clear_feedback, show_feedback};
+
+#[cfg(windows)]
 #[path = "calendar_reminder_actions.rs"]
 mod actions;
 
@@ -307,6 +310,48 @@ mod native {
             return Err("Enable notifications for CoRuby in Windows Settings.".into());
         }
         Ok(())
+    }
+
+    const FEEDBACK_GROUP: &str = "coruby-feedback";
+
+    pub(crate) fn show_feedback(
+        app: &AppHandle,
+        xml: &str,
+        tag: &str,
+        expires: i64,
+        current: impl FnOnce() -> bool,
+    ) -> Res<()> {
+        app.state::<Queue>().update(|| {
+            if !current() {
+                return Ok(());
+            }
+            let show = || -> windows::core::Result<()> {
+                let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+                    &app.config().identifier,
+                ))?;
+                let document = XmlDocument::new()?;
+                document.LoadXml(&HSTRING::from(xml))?;
+                let toast = ToastNotification::CreateToastNotification(&document)?;
+                toast.SetGroup(&HSTRING::from(FEEDBACK_GROUP))?;
+                toast.SetTag(&HSTRING::from(tag))?;
+                toast.SetExpirationTime(&expiration(expires)?)?;
+                notifier.Show(&toast)
+            };
+            show().map_err(|e| format!("Windows could not show session feedback ({:#x}).", e.code().0))
+        })
+    }
+
+    pub(crate) fn clear_feedback(app: &AppHandle) -> Res<()> {
+        app.state::<Queue>().update(|| {
+            ToastNotificationManager::History()
+                .and_then(|history| {
+                    history.RemoveGroupWithId(
+                        &HSTRING::from(FEEDBACK_GROUP),
+                        &HSTRING::from(&app.config().identifier),
+                    )
+                })
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn active_scope(app: &AppHandle) -> Option<u64> {

@@ -120,6 +120,8 @@ class DataCacheRoute(APIRoute):
                                     session_names = [
                                         row["job_title"],
                                         row["company"],
+                                        row["resume_kind"],
+                                        row["history_title"],
                                         row["can_edit_interview_identity"],
                                     ]
                             else:
