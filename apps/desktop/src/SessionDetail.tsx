@@ -5,7 +5,7 @@ import { openAsk } from "./Ask";
 // them; when the transcript was stored, also the call as the overlay showed it (Replay) and the
 // plain transcript (Transcript).
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
-import { rest, POLL_READ, type Replay, type SessionDetail as Detail } from "./api";
+import { rest, POLL_READ, type InterviewIdentity, type Replay, type SessionDetail as Detail } from "./api";
 import { useDataActivity } from "./usePolling";
 import { ConversationView, ViewControls } from "./ConversationView";
 import { useViewPrefs } from "./viewPreferences";
@@ -13,7 +13,8 @@ import { fromReplay } from "./session";
 import { when } from "./shared";
 import { OUTPUT_TITLES, isSummaryNotice, outputsInOrder, pollSession, transcriptRows, waitingText, type PollState, type TranscriptRow } from "./postcall";
 import { Banner, Button, Card, ConfirmDialog, EmptyState, Field, Menu, PageHeader, Skeleton, SkeletonList, Spinner, Tabs, Textarea, useToast } from "./ui";
-import { sessionLabels, SessionTypeBadge } from "./calls";
+import { canEditInterviewIdentity, InterviewContext, missingIdentityAction, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
+import { InterviewIdentityEditor } from "./InterviewIdentityEditor";
 import { Icon } from "./ui/Icon";
 
 export type TranscriptFocus = { sessionId: string; startMs?: number; channel?: "me" | "them"; segId?: number };
@@ -48,7 +49,11 @@ export function SessionDetail({
   sessionId,
   onDeleted,
   onClose,
-  labelsFor = sessionLabels,
+  identityFor = sessionIdentity,
+  identityPending,
+  editIdentity,
+  editableIdentity,
+  onIdentitySaved,
   justEnded = false,
   onNewCall,
   transcriptFocus,
@@ -56,7 +61,11 @@ export function SessionDetail({
   sessionId: string;
   onDeleted?: () => void;
   onClose?: () => void;
-  labelsFor?: (session: Detail) => ReturnType<typeof sessionLabels>;
+  identityFor?: (session: Detail) => InterviewIdentity;
+  identityPending?: (session: Detail) => boolean;
+  editIdentity?: boolean;
+  editableIdentity?: boolean;
+  onIdentitySaved?: (identity: InterviewIdentity) => void;
   /** The Call screen's view right after a call: "Session ended" and a New session button. */
   justEnded?: boolean;
   onNewCall?: () => void;
@@ -72,6 +81,7 @@ export function SessionDetail({
   const [replayError, setReplayError] = useState<string | null>(null);
   const [tab, setTab] = useState("primary");
   const [deleting, setDeleting] = useState(false);
+  const [editingIdentity, setEditingIdentity] = useState<string | null>(editIdentity ? sessionId : null);
   const [leaving, setLeaving] = useState<(() => void) | null>(null);
   const drafts = useSessionNoteDrafts();
   const [notes, setNotes] = useState<SessionNoteDraft>(() => drafts?.get(sessionId) ?? { id: sessionId, loaded: false, saved: "", draft: "" });
@@ -118,9 +128,13 @@ export function SessionDetail({
   }, [sessionId]);
 
   const session = state.phase === "gone" ? null : state.session;
-  const { title, context } = session ? labelsFor(session) : { title: "Session", context: "" };
+  const identity = session?.id === sessionId ? identityFor(session) : null;
+  const { title, context } = session ? sessionLabels({ ...session, ...identity }) : { title: "Session", context: "" };
+  const canEditIdentity = session && identity && editableIdentity !== false && canEditInterviewIdentity(session) && !identityPending?.(session);
+  const addIdentity = identity && missingIdentityAction(identity);
   const stored = Boolean(session?.store_transcript);
   const outputs = state.phase === "ready" ? outputsInOrder(state.session) : [];
+  const sessionFacts = session && facts(session);
   const matchingFocus = transcriptFocus?.sessionId === sessionId ? transcriptFocus : undefined;
   const wantsReplay = session?.id === sessionId && stored && state.phase === "ready" && (tab === "transcript" || tab === "replay" || !!matchingFocus);
   useEffect(() => {
@@ -274,9 +288,10 @@ export function SessionDetail({
         onClose={onClose && !justEnded ? () => leave(onClose) : undefined}
         mode={session?.mode}
         title={justEnded ? `Session ended${session ? ` · ${title}` : ""}` : title}
-        meta={session ? [context, facts(session)].filter(Boolean).join(" · ") : <Skeleton width={260} height={12} />}
+        meta={session ? <>{session.mode === "interview" ? <InterviewContext company={identity?.company} context={context} /> : context}{context && sessionFacts && " · "}{sessionFacts}</> : <Skeleton width={260} height={12} />}
         actions={
           <>
+            {canEditIdentity && <Button size="sm" onClick={() => setEditingIdentity(sessionId)}>{addIdentity || "Edit role and company"}</Button>}
             <Button onClick={() => openAsk({ kind: "call", id: sessionId })}>Ask about this session</Button>
             {justEnded && onNewCall && (
               <Button variant="primary" onClick={() => leave(onNewCall)}>
@@ -287,6 +302,12 @@ export function SessionDetail({
           </>
         }
       />
+      {canEditIdentity && editingIdentity === sessionId && <InterviewIdentityEditor key={sessionId} id={sessionId} initial={identity}
+        onClose={() => setEditingIdentity(null)} onSaved={names => {
+          setState(current => current.phase !== "gone" && current.session?.id === sessionId
+            ? { ...current, session: { ...current.session, ...names } } : current);
+          setEditingIdentity(null); setRound(previous => previous + 1); onIdentitySaved?.(names);
+        }} />}
       {state.phase === "ready" ? (
         <Tabs label="Session review" value={tab} onChange={setTab} items={[
           ...(outputTabs.length ? outputTabs : [{ value: "primary", label: "Summary", content: pendingOutput }]),

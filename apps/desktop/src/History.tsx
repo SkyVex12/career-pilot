@@ -1,11 +1,11 @@
 // The selected workspace's past and active calls, including calls open on another device.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type LiveSession, type HistorySession } from "./api";
-import { useCachedCatalog } from "./Applications";
+import { useCatalog } from "./Applications";
 import { useOnShow, when } from "./shared";
 import { SessionDetail } from "./SessionDetail";
 import { MockInterviewDetail } from "./MockInterviewDetail";
-import { LiveNow, minutes, mockStatusBadge, SESSION_TYPES, sessionLabels, SessionTypeBadge, statusBadge } from "./calls";
+import { canEditInterviewIdentity, InterviewContext, LiveNow, minutes, missingIdentityAction, mockStatusBadge, SESSION_TYPES, sessionIdentity, sessionLabels, SessionTypeBadge, statusBadge } from "./calls";
 import { Badge, Button, EmptyState, Input, List, ListRow, ListState, PageHeader, SegmentedControl, Select } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./feature-pages.css";
@@ -23,6 +23,12 @@ const DEFAULT_VIEW: HistoryView = { state: "all", kind: "all", order: "newest" }
 
 function historyKey(item: HistorySession) {
   return `${item.mode === "mock_interview" ? "mock" : "session"}:${item.id}`;
+}
+
+function needsInterviewLookup(session: Partial<HistorySession>) {
+  // A current session's saved identity can include fields the user explicitly cleared.
+  return (session.mode === "mock_interview" || (session.mode === "interview" && session.can_edit_interview_identity === undefined))
+    && Boolean(session.job_id || session.interview_id) && Boolean(missingIdentityAction(sessionIdentity(session)));
 }
 
 export function History({
@@ -54,23 +60,37 @@ export function History({
   const [counts, setCounts] = useState<HistoryCounts | null>(null);
   const [legacy, setLegacy] = useState(false);
   const [employers, setEmployers] = useState<Record<string, Employer>>({});
-  const catalog = useCachedCatalog();
-  const labelsFor = useMemo(() => {
-    const applications = new Map(catalog?.applications?.map(item => [item.id, item]));
-    const interviews = new Map(catalog?.interviews?.map(item => [item.id, item]));
+  const catalog = useCatalog(false);
+  const missingCatalog = !catalog.applications || !catalog.interviews;
+  const needsCatalog = sessions?.some(needsInterviewLookup);
+  useEffect(() => {
+    if (active && ready && needsCatalog && missingCatalog) void catalog.reload();
+  }, [active, ready, needsCatalog, missingCatalog, catalog.reload]);
+  const identityFor = useMemo(() => {
+    const applications = new Map(catalog.applications?.map(item => [item.id, item]));
+    const interviews = new Map(catalog.interviews?.map(item => [item.id, item]));
     return (session: Partial<HistorySession>) => {
-      if (session.job_title !== undefined && session.company !== undefined) return sessionLabels(session);
+      const names = sessionIdentity(session);
+      if (session.mode === "interview" && session.can_edit_interview_identity !== undefined) return names;
       const interview = session.interview_id ? interviews.get(session.interview_id) : undefined;
       const job = interview?.job_id || session.job_id;
       const application = job ? applications.get(job) : undefined;
+      if (session.mode === "interview" || session.mode === "mock_interview") {
+        return sessionIdentity({ ...session,
+          job_title: names.job_title ?? application?.role ?? interview?.title,
+          company: names.company ?? application?.company ?? interview?.company,
+        });
+      }
       const employer = session.employer_id ? employers[session.employer_id] : undefined;
-      return sessionLabels(session, {
+      return sessionIdentity(session, {
         job_title: application?.role ?? interview?.title ?? employer?.title,
         company: application?.company ?? interview?.company ?? employer?.name,
       });
     };
-  }, [catalog?.applications, catalog?.interviews, employers]);
-  const [open, setOpen] = useState<{ id: string; mock: boolean } | null>(null);
+  }, [catalog.applications, catalog.interviews, employers]);
+  const labelsFor = useCallback((session: Partial<HistorySession>) => sessionLabels({ ...session, ...identityFor(session) }), [identityFor]);
+  const resolving = (session: Partial<HistorySession>) => needsInterviewLookup(session) && missingCatalog && !catalog.error;
+  const [open, setOpen] = useState<{ id: string; mock: boolean; editIdentity?: boolean } | null>(null);
   const handledFocus = useRef<number | null>(null);
   // Returning to this tab always starts at the list; cached data and filters stay ready.
   useEffect(() => { if (!active) setOpen(null); }, [active]);
@@ -209,10 +229,19 @@ export function History({
       return <MockInterviewDetail key={open.id} sessionId={open.id} item={item} labelsFor={labelsFor}
         running={running} onClose={close} onDeleted={deleted} onChanged={() => void read({ refresh: true })} />;
     }
+    const selected = sessions?.find(s => s.id === open.id && s.mode !== "mock_interview");
     return (
       <SessionDetail
+        key={open.id}
         sessionId={open.id}
-        labelsFor={labelsFor}
+        identityFor={session => identityFor({ ...selected, ...session })}
+        identityPending={session => resolving({ ...selected, ...session })}
+        editIdentity={open.editIdentity}
+        editableIdentity={selected?.can_edit_interview_identity}
+        onIdentitySaved={identity => {
+          setSessions(previous => previous?.map(item => item.id === open.id && item.mode === "interview" ? { ...item, ...identity } : item) ?? null);
+          void read({ refresh: true });
+        }}
         onClose={close}
         onDeleted={deleted}
       />
@@ -268,14 +297,19 @@ export function History({
             {items.map((s) => {
               const b = s.mode === "mock_interview" ? mockStatusBadge(s.practice_status) : statusBadge(s.status);
               const { title, context } = labelsFor(s);
+              const names = identityFor(s);
+              const addIdentity = canEditInterviewIdentity(s) && !resolving(s) ? missingIdentityAction(names) : null;
               return (
                 <ListRow
                   key={historyKey(s)}
                   onClick={() => setOpen({ id: s.id, mock: s.mode === "mock_interview" })}
                   leading={<span className="history-session-icon"><Icon name={s.mode === "mock_interview" ? "headphones" : s.mode === "interview" ? "briefcase" : "call"} /></span>}
                   title={<span className="session-titled-badge"><span className="ui-truncate">{title}</span><SessionTypeBadge mode={s.mode} /></span>}
-                  meta={context}
+                  meta={context && (s.mode === "interview" || s.mode === "mock_interview" ? <InterviewContext company={names.company} context={context} /> : context)}
                   fullTitle={title}
+                  actions={addIdentity && <Button size="sm" variant="link"
+                    onClick={() => setOpen({ id: s.id, mock: false, editIdentity: true })}>{addIdentity}</Button>}
+                  className={addIdentity ? "history-missing-identity" : undefined}
                   trailing={
                     <>
                       <time dateTime={s.started_at ?? undefined}>{s.started_at ? when(s.started_at) : "Date unavailable"}</time>

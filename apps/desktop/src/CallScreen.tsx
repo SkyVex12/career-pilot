@@ -38,7 +38,7 @@ import { clock } from "./postcall";
 import { isMac } from "./platform";
 import { defaultEmployer, packLabel } from "./workday";
 import { plural, useShowCount } from "./shared";
-import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, EmptyState, Field, HelpTip, IconButton, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
+import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, EmptyState, Field, HelpTip, IconButton, Input, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
 
 import { GuestPicker } from "./GuestPicker";
 import { guestScope, invitePlannedGuests, type PlannedGuest } from "./guestStorage";
@@ -298,6 +298,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const reloadCatalog = catalog.reload;
   const [target, setTarget] = useState(initialContext?.mode === "interview" && initialContext.application_id ? `job:${initialContext.application_id}` : "");
   const targetInitialized = useRef(Boolean(initialContext));
+  const [interviewRole, setInterviewRole] = useState("");
+  const [interviewCompany, setInterviewCompany] = useState("");
   const appliedPreset = useRef<CallPreset | null>(null);
   const [addingApplication, setAddingApplication] = useState(false);
   const [consent, setConsent] = useState(initialContext?.store_transcript ?? true);
@@ -356,6 +358,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   useEffect(() => {
     if (!preset || preset.calendarEdit || appliedPreset.current === preset) return;
     appliedPreset.current = preset;
+    setInterviewRole("");
+    setInterviewCompany("");
     setMode(preset.mode ?? "interview"); setMeetingTitle(preset.meetingTitle ?? null); setTarget(preset.target);
     if (preset.calendarContext) {
       const context = preset.calendarContext;
@@ -412,11 +416,18 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       const workAgenda = calendar ? calendar.agenda : launchMode === "meeting" ? agenda : null;
       const focusDocuments = calendar ? calendar.material_ids ?? [] : materialIds;
       const launchDocuments = !calendar && launchMode === "interview" ? interviewDocumentIds : company ? focusDocuments : [];
+      const generalInterview = !calendar && launchMode === "interview" && !target;
       await api.startSession({ mode: launchMode, ...picked, meeting_title: calendar ? preset?.meetingTitle ?? null : meetingTitle,
+        ...(generalInterview && interviewRole.trim() && { interview_role: interviewRole.trim() }),
+        ...(generalInterview && interviewCompany.trim() && { interview_company: interviewCompany.trim() }),
         ...(calendar?.calendar_material_id && { calendar_material_id: calendar.calendar_material_id }),
         employer_id: company, agenda: launchMode === "interview" ? null : workAgenda?.trim() || null, material_ids: launchDocuments,
         platform: "other", store_transcript: calendar?.store_transcript ?? consent, answer_style: answers.style,
         response_length: answers.length, spoken_language: spokenLanguage, no_call: false });
+      if (generalInterview) {
+        setInterviewRole("");
+        setInterviewCompany("");
+      }
       const eventAnswers = calendar?.answer_style || calendar?.response_length ? answers : undefined;
       if (planned.length || eventAnswers) setPendingCall({ beforeId, scope, guests: planned, answers: eventAnswers });
       if (calendar) setGuests([]);
@@ -530,6 +541,11 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
                   <div className="call-row call-agenda-row"><label className="call-row-label" htmlFor={fieldId("agenda")}>Agenda</label><Textarea id={fieldId("agenda")} rows={3} maxLength={2000} placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} /></div>
                   {employerId && <details className="call-focus"><summary>Focus on documents{materialIds.length ? ` · ${materialIds.length}` : ""}</summary><MaterialPicker materials={materials} selected={materialIds} onChange={setMaterialIds} disabled={disabled} /></details>}
                 </> : <>
+                  {!editor && !target && <fieldset className="call-interview-identity" disabled={disabled}>
+                    <legend>Interview details (optional)</legend>
+                    <Field label="Role"><Input maxLength={200} value={interviewRole} onChange={e => setInterviewRole(e.target.value)} /></Field>
+                    <Field label="Company"><Input maxLength={200} value={interviewCompany} onChange={e => setInterviewCompany(e.target.value)} /></Field>
+                  </fieldset>}
                   {application && <>
                     <div className="call-jd-row">
                       <div className="call-jd-heading">

@@ -50,6 +50,8 @@ async fn speech_from_the_fake_source_reaches_the_gateway() {
             job_id: None,
             interview_id: None,
             meeting_title: None,
+            interview_role: None,
+            interview_company: None,
             employer_id: None,
             agenda: None,
             material_ids: vec![],

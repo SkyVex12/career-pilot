@@ -123,6 +123,14 @@ export interface SessionStart {
   interview_id?: string;
   meeting_title?: string;
   /**
+   * Job role entered for a general interview without a linked application.
+   */
+  interview_role?: string;
+  /**
+   * Company entered for a general interview without a linked application.
+   */
+  interview_company?: string;
+  /**
    * UUID (v7 for ids we generate), lowercase hex with dashes.
    */
   calendar_material_id?: string;

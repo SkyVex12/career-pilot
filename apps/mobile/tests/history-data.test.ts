@@ -4,6 +4,9 @@ import {
   parseCalls,
   historyDetailPath,
   historyLabels,
+  canEditInterviewIdentity,
+  interviewIdentityPatch,
+  parseInterviewIdentity,
   historyMetadata,
   parseHistoryDetail,
   sessionModeLabel,
@@ -111,6 +114,7 @@ test("History titles distinguish live job interviews from mocks and honor role a
     );
   const untitled = labels(null);
   assert.equal(untitled.title, "Job interview");
+  assert.equal(untitled.companyLine, "Company not recorded");
   assert.equal(untitled.type.badge, "Live");
   assert.equal(untitled.type.label, "Live job interview");
   assert.equal(untitled.type.tone, "success");
@@ -119,11 +123,13 @@ test("History titles distinguish live job interviews from mocks and honor role a
   assert.equal(labels(" Design round ", "Interview").title, "Design round");
   const role = labels("Design round", " Product engineer ", " Acme ");
   assert.equal(role.title, "Product engineer");
-  assert.equal(role.context, "Acme · Design round");
-  assert.equal(labels("Interview", "Engineer", "Acme").context, "Acme");
+  assert.equal(role.companyLine, "Acme");
+  assert.equal(role.context, "Design round");
+  assert.equal(labels("Interview", "Engineer", "Acme").context, "");
   const mock = labels("Design round", "Engineer", "Acme", "mock_interview");
   assert.equal(mock.title, "Design round");
   assert.equal(mock.context, "Acme · Engineer");
+  assert.equal(mock.companyLine, "");
   assert.equal(mock.type.tone, "info");
   assert.equal(
     labels(null, undefined, undefined, "meeting").title,
@@ -132,6 +138,69 @@ test("History titles distinguish live job interviews from mocks and honor role a
   assert.equal(
     labels("Standup", undefined, undefined, "standup").title,
     "Standup session",
+  );
+});
+
+test("interview corrections update only changed fields and use the confirmed server response", () => {
+  const original = { role: "Engineer", company: "Acme" };
+  assert.deepEqual(
+    interviewIdentityPatch(original, { role: " Engineer ", company: " Acme " }),
+    {},
+  );
+  assert.deepEqual(
+    interviewIdentityPatch(original, { role: "Architect", company: "Acme" }),
+    { role: "Architect" },
+  );
+  assert.deepEqual(
+    interviewIdentityPatch(original, { role: "Engineer", company: " " }),
+    { company: null },
+  );
+  assert.throws(
+    () =>
+      interviewIdentityPatch(original, {
+        role: "x".repeat(201),
+        company: "Acme",
+      }),
+    /200 characters/,
+  );
+  assert.deepEqual(
+    parseInterviewIdentity({ job_title: "Architect", company: null }),
+    { job_title: "Architect", company: undefined },
+  );
+  assert.throws(() => parseInterviewIdentity({}), /did not confirm/);
+  assert.throws(() =>
+    parseInterviewIdentity({ job_title: 4, company: "Acme" }),
+  );
+  const raw = {
+    id: "i",
+    mode: "interview",
+    status: "ready",
+    started_at: "2026-12-03T02:00:00Z",
+    title: "Interview",
+  };
+  const row = { ...raw, job_title: "Engineer", company: "Acme" };
+  assert.equal(canEditInterviewIdentity(row), true);
+  assert.equal(
+    canEditInterviewIdentity({ ...row, status: "processing" }),
+    true,
+  );
+  assert.equal(canEditInterviewIdentity({ ...row, status: "live" }), false);
+  assert.equal(
+    canEditInterviewIdentity({ ...row, mode: "mock_interview" }),
+    false,
+  );
+  assert.equal(
+    canEditInterviewIdentity(
+      parseCalls({ sessions: [{ ...row, can_edit_interview_identity: false }] })
+        .sessions[0],
+    ),
+    false,
+  );
+  assert.equal(historyLabels(parseHistoryDetail(row, raw)).title, "Engineer");
+  assert.equal(
+    historyLabels(parseHistoryDetail(row, { ...raw, company: null }))
+      .companyLine,
+    "Company not recorded",
   );
 });
 const item = {

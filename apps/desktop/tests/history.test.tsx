@@ -77,14 +77,16 @@ describe("History list", () => {
     expect(within(list).getByRole("button", { name: /Planning/ })).toHaveTextContent("Work");
     const mock = within(list).getByRole("button", { name: /Team leadership/ });
     expect(within(mock).getByText("Mock", { exact: true })).toBeVisible();
-    expect(within(mock).getByText("Northwind · Engineering lead", { exact: true })).toBeVisible();
+    expect(within(mock).getByText("Engineering lead", { exact: true })).toBeVisible();
+    expect(within(mock).getByText("Northwind", { exact: true })).toBeVisible();
+    expect(mock).toHaveTextContent("Northwind · Team leadership");
     expect(mock).toHaveAccessibleName(/Mock interview/);
     expect(mock).toHaveTextContent("2 min");
     expect(mock).toHaveTextContent("Completed");
     await chooseKind("Mock interviews");
     expect(within(list).queryByText("Planning")).toBeNull();
     await userEvent.click(mock);
-    await screen.findByRole("heading", { name: "Team leadership" });
+    await screen.findByRole("heading", { name: "Engineering lead" });
     expect(screen.getByTitle("Mock interview")).toBeVisible();
     expect(await screen.findByRole("tablist", { name: "Session review" })).toBeVisible();
     expect(screen.queryByRole("combobox", { name: /history/i })).toBeNull();
@@ -274,11 +276,11 @@ describe("History list", () => {
     expect(liveNow.getByTitle("Live job interview")).toBeVisible();
     const search = screen.getByRole("searchbox", { name: "Search sessions" });
     await userEvent.type(search, "mock");
-    expect(list.getAllByRole("button")).toHaveLength(1);
-    expect(list.getByRole("button", { name: /Interview Mock interview/ })).toBeVisible();
+    expect(list.getAllByRole("listitem")).toHaveLength(1);
+    expect(list.getByRole("button", { name: /Engineering lead Mock interview/ })).toBeVisible();
     await userEvent.clear(search);
     await userEvent.type(search, "live job interview");
-    expect(list.getAllByRole("button")).toHaveLength(1);
+    expect(list.getAllByRole("listitem")).toHaveLength(1);
     await userEvent.click(list.getByRole("button", { name: /Job interview/ }));
     expect(await screen.findByRole("heading", { name: "Job interview" })).toBeVisible();
     expect(screen.getByTitle("Live job interview")).toBeVisible();
@@ -306,7 +308,8 @@ describe("History list", () => {
     expect(within(list).getAllByRole("button")).toHaveLength(1);
     await userEvent.click(within(list).getByRole("button", { name: /Staff Engineer/ }));
     expect(await screen.findByRole("heading", { name: interview.job_title })).toBeVisible();
-    expect(screen.getByText(/Northwind · Technical panel/)).toBeVisible();
+    expect(screen.getByText("Northwind", { exact: true })).toBeVisible();
+    expect(screen.getByText(/Technical panel/)).toBeVisible();
     expect(screen.getByTitle("Live job interview")).toBeVisible();
   });
 
@@ -339,6 +342,122 @@ describe("History list", () => {
     expect(await screen.findByRole("heading", { name: "Senior Data Engineer" })).toBeVisible();
     const catalogReads = ipc.apiCalls("GET").filter(call => /^\/(applications|interviews)/.test(call.path));
     expect(catalogReads.map(call => call.path).sort()).toEqual(["/applications", "/interviews"]);
+  });
+
+  it("loads exact saved application names when opening History first and the session lacks role and company", async () => {
+    const linked = { ...call("linked", "interview", "Technical panel"), job_id: "app-2", job_title: null, company: null };
+    routes([linked]);
+    let finish!: (result: unknown) => void;
+    ipc.api("GET", /^\/applications$/, () => new Promise(resolve => { finish = resolve; }));
+    ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
+    view();
+    const list = within(await screen.findByRole("list", { name: "Session history" }));
+    expect(list.queryByRole("button", { name: "Add role and company" })).toBeNull();
+    await waitFor(() => expect(finish).toBeDefined());
+    await act(async () => finish({ applications: [
+      { id: "other", role: "Unrelated role", company: "Other employer" },
+      { id: "app-2", role: "Data engineer", company: "Fernhill" },
+    ] }));
+    expect(await list.findByTitle("Data engineer")).toBeVisible();
+    expect(list.getByText("Fernhill")).toBeVisible();
+    expect(list.queryByText("Unrelated role")).toBeNull();
+    expect(list.queryByRole("button", { name: /Add role/ })).toBeNull();
+  });
+
+  it("ignores a late application lookup after switching workspaces", async () => {
+    const row = { ...call("shared-session-id", "interview", "Panel"), job_id: "shared-app-id" };
+    routes([row]);
+    let first!: (data: unknown) => void;
+    ipc.api("GET", /^\/applications$/, () => new Promise(resolve => { first = resolve; }));
+    ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
+    const tree = (scope: string) => <ToastProvider><CatalogProvider key={scope} enabled={false}>
+      <History running={false} liveId={null} onOpenLive={async () => {}} />
+    </CatalogProvider></ToastProvider>;
+    const mounted = render(tree("first-profile"));
+    await waitFor(() => expect(first).toBeDefined());
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [{ id: row.job_id, role: "Workspace two role", company: "Workspace two company" }] }));
+    mounted.rerender(tree("second-profile"));
+    expect(await screen.findByTitle("Workspace two role")).toBeVisible();
+    await act(async () => first({ applications: [{ id: row.job_id, role: "Private first role", company: "Private first company" }] }));
+    expect(screen.queryByText(/Private first/)).toBeNull();
+    expect(screen.getByText("Workspace two company")).toBeVisible();
+  });
+
+  it("offers no identity writes for in-progress sessions or in a read-only workspace", async () => {
+    const row = { ...call("shared", "interview", "Panel"), can_edit_interview_identity: false };
+    routes([row, call("running", "interview", "Underway", "live")]);
+    ipc.api("GET", /^\/sessions\/shared$/, () => ({ ...row, questions: 0, outputs: {} }));
+    view();
+    const list = within(await screen.findByRole("list"));
+    expect(list.queryByRole("button", { name: /Add role|Add company/ })).toBeNull();
+    await userEvent.click(list.getByRole("button", { name: /Panel/ }));
+    expect(await screen.findByRole("heading", { name: "Panel" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /(?:Edit|Add) role/ })).toBeNull();
+    expect(ipc.apiCalls("PATCH")).toHaveLength(0);
+  });
+
+  it("honors an explicitly cleared current identity even when the application has a company", async () => {
+    const row = { ...call("corrected", "interview", null), job_title: "Analyst", company: null,
+      job_id: "app-1", can_edit_interview_identity: true };
+    routes([row]);
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [{ id: "app-1", role: "Analyst", company: "Former company" }] }));
+    view();
+    const list = within(await screen.findByRole("list"));
+    expect(list.getByTitle("Analyst")).toBeVisible();
+    expect(list.getByRole("button", { name: "Add company" })).toBeVisible();
+    expect(list.queryByText("Former company")).toBeNull();
+    expect(ipc.apiCalls().some(c => c.path === "/applications")).toBe(false);
+  });
+
+  it("corrects a missing company and reloads the selected history view without changing the role or session title", async () => {
+    const original = { ...call("missing", "interview", "Systems panel"), job_title: "Security engineer", company: null as string | null };
+    routes([original]);
+    ipc.api("GET", /^\/sessions\/missing$/, () => ({ ...original, questions: 0, outputs: {} }));
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [] }));
+    let fail = true;
+    ipc.api("PATCH", /^\/sessions\/missing\/interview-identity$/, (_path, body) => {
+      expect(body).toEqual({ company: "Northwind" });
+      if (fail) { fail = false; throw new Error("Please retry"); }
+      original.company = "Northwind"; return { job_title: original.job_title, company: original.company };
+    });
+    view();
+    await screen.findByRole("list");
+    await chooseKind("Live job interviews");
+    await userEvent.type(screen.getByRole("searchbox"), "Systems");
+    await userEvent.click(screen.getByRole("button", { name: "Add company" }));
+    const editor = within(await screen.findByRole("dialog", { name: "Interview role and company" }));
+    expect(editor.getByRole("textbox", { name: "Role" })).toHaveValue("Security engineer");
+    expect(editor.getByRole("button", { name: "Save" })).toBeDisabled();
+    await userEvent.type(editor.getByRole("textbox", { name: "Company" }), " Northwind ");
+    await userEvent.click(editor.getByRole("button", { name: "Save" }));
+    expect(await editor.findByRole("alert")).toHaveTextContent("Please retry");
+    await userEvent.click(editor.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("button", { name: "Edit role and company" })).toBeVisible();
+    expect(screen.getByText("Northwind")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "← Session history" }));
+    expect(screen.getByRole("searchbox")).toHaveValue("Systems");
+    expect(screen.getByRole("combobox", { name: "Session type" })).toHaveTextContent("Live job interviews");
+    expect(screen.getByTitle("Security engineer")).toBeVisible();
+    expect(screen.getByText("Northwind")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add company" })).toBeNull();
+  });
+
+  it("fills missing names only after an explicit application choice and allows cancelling without a write", async () => {
+    const unknown = call("old", "interview", null);
+    routes([unknown]);
+    ipc.api("GET", /^\/sessions\/old$/, () => ({ ...unknown, questions: 0, outputs: {} }));
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [{ id: "app-1", role: "Data engineer", company: "Fernhill" }] }));
+    view();
+    await userEvent.click(await screen.findByRole("button", { name: "Add role and company" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Interview role and company" }));
+    expect(dialog.getByRole("textbox", { name: "Role" })).toHaveValue("");
+    await userEvent.click(await dialog.findByRole("combobox", { name: "Fill from an application" }));
+    await userEvent.click(screen.getByRole("option", { name: "Fernhill · Data engineer" }));
+    expect(dialog.getByRole("textbox", { name: "Role" })).toHaveValue("Data engineer");
+    expect(dialog.getByRole("textbox", { name: "Company" })).toHaveValue("Fernhill");
+    await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(ipc.apiCalls("PATCH")).toHaveLength(0);
+    expect(screen.getByRole("heading", { name: "Job interview" })).toBeVisible();
   });
 
   it("keeps workspace totals across filtered pages and requests oldest calls from the start", async () => {

@@ -101,6 +101,8 @@ fn start_params(job_id: Option<Uuid>, interview_id: Option<Uuid>, store_transcri
         job_id,
         interview_id,
         meeting_title: None,
+        interview_role: None,
+        interview_company: None,
         employer_id: None,
         agenda: None,
         material_ids: vec![],

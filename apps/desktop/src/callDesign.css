@@ -70,6 +70,8 @@
 .call-application-resume { display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0;color:var(--text-3);font-size:12px;line-height:16px;overflow-wrap:anywhere; }
 .call-application-resume > .ui-btn { min-height:24px;padding:0; }
 .call-jd-row { display:flex;align-items:stretch;flex-direction:column;gap:8px;min-height:0; }
+.call-interview-identity { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:8px 12px;margin:0;padding:0;border:0;min-width:0; }
+.call-interview-identity legend { margin-bottom:8px;padding:0;color:var(--text-2);font-size:var(--text-xs); }
 .call-jd-heading { display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:32px; }
 .call-jd-heading > .ui-btn { min-width:56px; }
 /* Reading areas grow with their content, never stretch an empty state to fill the window. */

@@ -194,6 +194,8 @@ class SessionInfo:
     no_call: bool = False
     spoken_language: str = "en"
     interview_document_text: str = ""
+    interview_role: str | None = None
+    interview_company: str | None = None
 
 
 @dataclass
@@ -1868,6 +1870,8 @@ class Session:
             "job_id": str(self.info.job_id) if self.info.job_id else "",
             "interview_id": str(self.info.interview_id) if self.info.interview_id else "",
             "title": self.info.title or "",
+            "interview_role": self.info.interview_role or "",
+            "interview_company": self.info.interview_company or "",
             "platform": self.info.platform,
             "client_version": self.info.client_version,
             "store_transcript": "1" if self.info.store_transcript else "0",
@@ -3697,11 +3701,16 @@ class SessionManager:
             )
         ):
             pack = None
+        general_interview = (
+            msg.mode == "interview" and msg.job_id is None and msg.interview_id is None
+        )
         info = SessionInfo(
             mode=msg.mode,
             job_id=msg.job_id,
             interview_id=msg.interview_id,
             title=msg.meeting_title,
+            interview_role=(msg.interview_role or "").strip() if general_interview else None,
+            interview_company=(msg.interview_company or "").strip() if general_interview else None,
             platform=msg.platform,
             client_version=msg.client_version,
             store_transcript=msg.consent.store_transcript,
@@ -4005,6 +4014,8 @@ class SessionManager:
             job_id=UUID(state["job_id"]) if state.get("job_id") else None,
             interview_id=UUID(state["interview_id"]) if state.get("interview_id") else None,
             title=state.get("title") or None,
+            interview_role=state.get("interview_role") or None,
+            interview_company=state.get("interview_company") or None,
             platform=state.get("platform", ""),
             client_version=state.get("client_version", ""),
             store_transcript=state.get("store_transcript") == "1",

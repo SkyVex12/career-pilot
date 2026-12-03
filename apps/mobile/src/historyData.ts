@@ -6,6 +6,7 @@ export type Call = {
   title: string;
   job_title?: string;
   company?: string;
+  can_edit_interview_identity?: boolean;
   mode: string;
   status: string;
   started_at: string;
@@ -19,7 +20,7 @@ export type Call = {
 };
 export type HistorySelection = Pick<
   Call,
-  "id" | "mode" | "job_title" | "company"
+  "id" | "mode" | "job_title" | "company" | "can_edit_interview_identity"
 >;
 export type SavedSession = Call & { interview?: PracticeSession };
 
@@ -84,10 +85,60 @@ export function historyLabels(row: Call) {
   const [primary, secondary] =
     row.mode === "interview" ? [role, name] : [name, role];
   const title = primary || secondary || type.fallback;
-  const context = [...new Set([company, secondary])]
-    .filter((value) => value && value !== title)
+  const companyLine =
+    row.mode === "interview" ? company || "Company not recorded" : "";
+  const context = [...new Set([companyLine ? "" : company, secondary])]
+    .filter((value) => value && value !== title && value !== companyLine)
     .join(" · ");
-  return { title, context, type };
+  return {
+    title,
+    companyLine,
+    role: role ?? "",
+    company: company ?? "",
+    context,
+    type,
+  };
+}
+
+export type InterviewIdentity = { role: string; company: string };
+
+export function canEditInterviewIdentity(row: Call): boolean {
+  return (
+    row.mode === "interview" &&
+    row.can_edit_interview_identity !== false &&
+    (Boolean(row.ended_at) ||
+      row.status === "ready" ||
+      row.status === "processing")
+  );
+}
+
+export function interviewIdentityPatch(
+  before: InterviewIdentity,
+  draft: InterviewIdentity,
+) {
+  const changes: { role?: string | null; company?: string | null } = {};
+  for (const field of ["role", "company"] as const) {
+    const value = draft[field].trim();
+    if ([...value].length > 200)
+      throw new Error("Use up to 200 characters for each field.");
+    if (value !== before[field].trim()) changes[field] = value || null;
+  }
+  return changes;
+}
+
+export function parseInterviewIdentity(
+  value: unknown,
+): Pick<Call, "job_title" | "company"> {
+  const response = object(value);
+  if (
+    !Object.hasOwn(response, "job_title") ||
+    !Object.hasOwn(response, "company")
+  )
+    throw new Error("The server did not confirm the saved role and company.");
+  return {
+    job_title: nullable(response.job_title) ?? undefined,
+    company: nullable(response.company) ?? undefined,
+  };
 }
 
 export function sessionStatusLabel(row: Call): string {
@@ -150,6 +201,12 @@ export function parseHistoryDetail(
     throw new Error(
       "The server returned a different saved session. Please retry.",
     );
+  // Older detail endpoints may omit names already present in their history rows.
+  const response = object(value);
+  if (!Object.hasOwn(response, "job_title")) session.job_title = row.job_title;
+  if (!Object.hasOwn(response, "company")) session.company = row.company;
+  if (!Object.hasOwn(response, "can_edit_interview_identity"))
+    session.can_edit_interview_identity = row.can_edit_interview_identity;
   return session;
 }
 export type Segment = {
@@ -237,6 +294,9 @@ export function parseCall(value: unknown): Call {
     title: v.title == null ? "" : text(v.title),
     ...(v.job_title != null ? { job_title: text(v.job_title) } : {}),
     ...(v.company != null ? { company: text(v.company) } : {}),
+    ...(v.can_edit_interview_identity != null
+      ? { can_edit_interview_identity: bool(v.can_edit_interview_identity) }
+      : {}),
     mode: text(v.mode),
     status: text(v.status),
     started_at: date(v.started_at),

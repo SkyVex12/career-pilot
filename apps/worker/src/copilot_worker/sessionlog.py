@@ -174,12 +174,23 @@ async def ensure_session(
     # The client names a job and an interview from its start screen; keep them only if they
     # are this user's, since the references are foreign keys. Without an interview id the
     # interview is the one whose pack was loaded.
-    job_id = await conn.fetchval("select id from app.jobs where id = $1", _uuid(meta.get("job_id")))
-    interview_id = await conn.fetchval(
-        "select id from app.interviews where id = $1", _uuid(meta.get("interview_id"))
-    ) or await conn.fetchval(
-        "select id from app.interviews where pack_id = $1", _uuid(meta.get("pack_id"))
+    requested_job = _uuid(meta.get("job_id"))
+    job_id = await conn.fetchval(
+        "select id from app.jobs where id=$1 and user_id=$2", requested_job, uid
     )
+    interview_id = await conn.fetchval(
+        "select id from app.interviews where id=$1 and user_id=$2",
+        _uuid(meta.get("interview_id")), uid,
+    )
+    if not meta.get("interview_id") and (pack_id := _uuid(meta.get("pack_id"))):
+        # Older starts sometimes identified a round only by its prepared pack. A pack
+        # reused by multiple rounds cannot establish which one the person attended.
+        candidates = await conn.fetch(
+            "select id from app.interviews where pack_id=$1 and user_id=$2"
+            " and ($3::uuid is null or job_id=$3) limit 2", pack_id, uid, requested_job,
+        )  # fmt: skip
+        if len(candidates) == 1:
+            interview_id = candidates[0]["id"]
     mode = (
         meta.get("mode") if meta.get("mode") in ("interview", "standup", "meeting") else "meeting"
     )
@@ -187,12 +198,15 @@ async def ensure_session(
     employer_id = await conn.fetchval(
         "select id from app.employers where id = $1", _uuid(meta.get("employer_id"))
     )
+    general_interview = (
+        mode == "interview" and not meta.get("job_id") and not meta.get("interview_id")
+    )
     await conn.execute(
         "insert into app.sessions (id, user_id, mode, job_id, interview_id, platform, title,"
         " store_transcript, started_at, employer_id, spoken_language, private_context_account_id,"
-        " metering_version)"
+        " metering_version, interview_role, interview_company)"
         " values ($1, $2, $3, $4, $5, $6, $7, $8, $9,"
-        " $10, $11, $12, $13) on conflict (id) do nothing",
+        " $10, $11, $12, $13, $14, $15) on conflict (id) do nothing",
         sid,
         uid,
         mode,
@@ -206,6 +220,8 @@ async def ensure_session(
         meta.get("spoken_language") or None,
         _uuid(meta.get("private_context_account_id")),
         "connected-v1" if meta.get("metering_version") == "connected-v1" else "legacy-wall-v0",
+        meta.get("interview_role") if general_interview else None,
+        meta.get("interview_company") if general_interview else None,
     )
     agenda = str(meta.get("agenda") or "")
     if agenda and crypto is not None:

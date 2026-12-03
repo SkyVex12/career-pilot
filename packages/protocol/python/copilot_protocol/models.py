@@ -122,6 +122,14 @@ class SessionStart(BaseModel):
     The scheduled interview this call is; its session pack is loaded first. Send job_id too.
     """
     meeting_title: str | None = None
+    interview_role: Annotated[str | None, Field(max_length=200)] = None
+    """
+    Job role entered for a general interview without a linked application.
+    """
+    interview_company: Annotated[str | None, Field(max_length=200)] = None
+    """
+    Company entered for a general interview without a linked application.
+    """
     calendar_material_id: UUID | None = None
     """
     The signed-in account's calendar invitation and its attachments for this occurrence and profile.

@@ -283,19 +283,23 @@ describe("the Call setup design", () => {
     }));
   });
 
-  it("keeps an explicit base-resume choice after returning from another tab", async () => {
+  it("keeps base-resume interview names after returning from another tab and sends them without linking an application", async () => {
     routes();
     const view = render(tree());
     await screen.findByText("We build routing.");
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(screen.getByRole("option", { name: "General interview · Base resume" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Role" }), " Staff engineer ");
+    await userEvent.type(screen.getByRole("textbox", { name: "Company" }), " Northwind ");
     view.rerender(tree({ active: false }));
     view.rerender(tree({ active: true }));
     await waitFor(() => expect(ipc.apiCalls("GET").filter(call => call.path === "/applications").length).toBeGreaterThan(1));
     expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("");
     expect(screen.queryByText("Job description", { exact: true })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
-    expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: null, interview_id: null });
+    expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
+      job_id: null, interview_id: null, interview_role: "Staff engineer", interview_company: "Northwind",
+    });
   });
   it("sends selected guests once only after Start succeeds and the new host session exists", async () => {
     routes();

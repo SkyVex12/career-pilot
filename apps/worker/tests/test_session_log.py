@@ -15,10 +15,37 @@ from copilot_core import jobs, keys
 from copilot_core.crypto import DecryptError, open_sealed, segment_row_id
 from copilot_core.ids import uuid7
 from copilot_core.storage import me_audio_key
-from copilot_worker.sessionlog import answer_id
+from copilot_worker.sessionlog import answer_id, ensure_session
 from copilot_worker.testing import STARTED, GatewayLog, Stack
 
 pytestmark = pytest.mark.stack
+
+
+async def test_legacy_pack_only_resolves_one_round_in_the_selected_application(stack: Stack) -> None:
+    uid = await stack.new_user()
+    job, other, pack = uuid7(), uuid7(), uuid7()
+    await stack.admin.executemany(
+        "insert into app.applications(id,user_id,role,company,jd_text) values($1,$2,$3,'Sample','')",
+        [(job, uid, "Planner"), (other, uid, "Designer")],
+    )
+    chosen = uuid7()
+    for sid, application in ((chosen, job), (uuid7(), other)):
+        await stack.admin.execute(
+            "insert into app.interviews(id,user_id,job_id,round,starts_at,pack_id)"
+            " values($1,$2,$3,'technical',now(),$4)", sid, uid, application, pack,
+        )  # fmt: skip
+    for selected, expected in ((None, None), (str(job), chosen)):
+        session = uuid7()
+        async with stack.ctx.user(uid) as conn:
+            await ensure_session(conn, uid, session, {
+                "mode": "interview", "started_at": STARTED.isoformat(),
+                "job_id": selected, "pack_id": str(pack),
+            })
+        row = await stack.admin.fetchrow(
+            "select interview_id,interview_role from app.sessions where id=$1", session
+        )
+        assert row is not None
+        assert tuple(row) == (expected, "Planner" if selected else None)
 
 
 async def decrypt_all(stack: Stack, uid: UUID, sid: UUID) -> dict[str, list[str]]:
@@ -69,6 +96,10 @@ async def test_full_interview_log_to_postcall(stack: Stack) -> None:
     uid = await stack.new_user()
     log = GatewayLog(stack, uid)
     await log.start()
+    await stack.ctx.valkey.hset(
+        keys.sess_state(log.sid),
+        mapping={"interview_role": "Analyst", "interview_company": "North"},
+    )
     await log.segment("Tell me about a migration you led.", 1000, speaker_id=1)
     await log.segment("I'd like to hear about the rollout.", 3100, speaker_id=2)
     q1 = uuid7()
@@ -77,6 +108,11 @@ async def test_full_interview_log_to_postcall(stack: Stack) -> None:
     early = await log.answer(q1, "fast", "- Moved the ledger live [n:aaaa]")
     upto = early
     await stack.run(log.flush_job(upto))
+    identity = await stack.admin.fetchrow(
+        "select interview_role,interview_company from app.sessions where id=$1", log.sid
+    )
+    assert identity is not None
+    assert tuple(identity) == ("Analyst", "North")
     assert (
         await stack.admin.fetchval("select count(*) from app.answers where user_id = $1", uid) == 0
     )

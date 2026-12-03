@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { POLL_READ, request, type HistorySession, type ReadPolicy } from "./api";
-import { minutes, mockStatusBadge, sessionLabels } from "./calls";
+import { InterviewContext, minutes, mockStatusBadge, sessionLabels } from "./calls";
 import { openPractice } from "./Practice";
 import type { PracticeComparison, PracticeFeedbackData, PracticeQuestion, PracticeSession } from "./practiceReviewTypes";
 import { SessionReviewHeader, SessionTranscript } from "./SessionDetail";
@@ -77,7 +77,8 @@ export function MockInterviewDetail({ sessionId, item, labelsFor, running, onClo
 
   return <article className="session-detail">
     <SessionReviewHeader title={title} mode="mock_interview" meta={<>
-      {[context, started && when(started), duration, session?.spoken_language].filter(Boolean).join(" · ")}
+      <InterviewContext company={item?.company} context={context} />{context && (started || duration || session?.spoken_language) && " · "}
+      {[started && when(started), duration, session?.spoken_language].filter(Boolean).join(" · ")}
       {badge && <> <Badge tone={badge.tone}>{badge.text}</Badge></>}
     </>} onClose={onClose} actions={session && <>
       {!finished && <Button disabled={running || busy} onClick={() => resume()}>

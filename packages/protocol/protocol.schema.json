@@ -197,6 +197,14 @@
           "$ref": "#/$defs/Uuid"
         },
         "meeting_title": { "type": "string" },
+        "interview_role": {
+          "description": "Job role entered for a general interview without a linked application.",
+          "type": "string", "maxLength": 200
+        },
+        "interview_company": {
+          "description": "Company entered for a general interview without a linked application.",
+          "type": "string", "maxLength": 200
+        },
         "calendar_material_id": {
           "description": "The signed-in account's calendar invitation and its attachments for this occurrence and profile.",
           "$ref": "#/$defs/Uuid"
