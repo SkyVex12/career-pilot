@@ -9,12 +9,14 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import httpx2
+import jsonschema
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import ValidationError
 
 from copilot_api.deps import current_account, current_user, services
 from copilot_api.routes import personal_ai as routes
+from copilot_api.routes.personal_ai_oauth import BRIEF_SCOPES, SCOPES, mcp_account
 from copilot_core import personal_ai as context
 from copilot_core import profiles
 from copilot_core.auth import Principal
@@ -172,10 +174,12 @@ async def test_replaced_or_deleted_version_is_unavailable(store):
 
 
 @pytest.fixture
-def mcp_api():
+def mcp_api(request):
+    granted_scopes = getattr(request, "param", BRIEF_SCOPES)
     account = Principal(uuid4(), "Account", None)
     profile = Principal(uuid4(), "Shared profile", None)
     svc = MagicMock()
+    svc.settings.max_document_bytes = 10 * 1024 * 1024
     conn = MagicMock()
     conn.fetchrow = AsyncMock(return_value=None)
     conn.fetchval = AsyncMock(return_value=None)
@@ -192,12 +196,9 @@ def mcp_api():
     app = FastAPI()
     app.include_router(routes.router)
     app.include_router(routes.mcp_router)
-    from fastapi import Request
-
-    from copilot_api.routes.personal_ai_oauth import BRIEF_SCOPES, mcp_account
 
     async def fixture_mcp_account(request: Request):
-        request.state.mcp_scopes = BRIEF_SCOPES
+        request.state.mcp_scopes = granted_scopes
         if current_account in app.dependency_overrides:
             return app.dependency_overrides[current_account]()
         return await current_account(svc, None)
@@ -207,6 +208,37 @@ def mcp_api():
     app.dependency_overrides[current_account] = lambda: account
     app.dependency_overrides[current_user] = lambda: profile
     return app, svc, conn, account, profile
+
+
+@pytest.mark.parametrize("mcp_api", [SCOPES], indirect=True)
+async def test_mcp_directory_tool_titles_and_brief_schema(mcp_api):
+    app, _, _, _, _ = mcp_api
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/personal-ai/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+    response.raise_for_status()
+    tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
+    assert tools.keys() == routes.TOOL_SCOPES.keys()
+    for tool in tools.values():
+        title = tool["annotations"]["title"]
+        assert title == tool["title"]
+        assert " " in title
+        assert "_" not in title
+
+    schema = tools["publish_context_brief"]["inputSchema"]
+    assert schema["properties"]["brief"]["type"] == "object"
+    validator = jsonschema.Draft202012Validator(schema)
+    arguments = {
+        "request_id": str(uuid4()),
+        "request_revision": 1,
+        "idempotency_key": "directory-test",
+        "brief": brief(),
+    }
+    validator.validate(arguments)
+    assert not validator.is_valid({**arguments, "brief": brief(items=[{"id": "incomplete"}])})
 
 
 async def test_mcp_protocol_discovery_bounds_and_wrong_owner(mcp_api):
