@@ -4,11 +4,14 @@ import { describe, expect, it, vi } from "vitest";
 import type { Numbered } from "../src/api";
 import { AnswerText } from "../src/AnswerText";
 import { CodeAnswer } from "../src/CodeAnswer";
-import Overlay from "../src/Overlay";
+import Overlay, { ConversationView } from "../src/Overlay";
+import { initial, reduce } from "../src/session";
+import { transcriptBlocks } from "../src/transcript";
 import { ipc } from "./ipc";
 
 vi.mock("../src/AnswerText", { spy: true });
 vi.mock("../src/CodeAnswer", { spy: true });
+vi.mock("../src/transcript", { spy: true });
 let n = 0;
 const message = (m: Record<string, unknown>): Numbered => ({ n: n++, epoch: 1, event: { kind: "server", message: { seq: n, ...m } as never } });
 const detected = (id: string, text = id, speculative = false) => message({ type: "question.detected", question_id: id, text, question_type: "technical", confidence: 1, speculative, answer_strategy: "adaptive_on_demand" });
@@ -23,6 +26,33 @@ function start() {
 }
 
 describe("stream rendering", () => {
+  it("rebuilds the split transcript only when its content or question links change", () => {
+    let state = initial;
+    const apply = ({ event }: Numbered) => { state = reduce(state, { type: "event", event }); };
+    apply(message({ type: "transcript.final", channel: "them", seg_id: 1, text: "How did you test it?", start_ms: 0, end_ms: 1000 }));
+    apply(detected("q1"));
+    const view = (compact: boolean) => (
+      <ConversationView s={state} compact={compact} layout="split" showMe={false} live
+        textScale={1} emptyAnswers="Empty answers" emptyTranscript="Empty transcript" />
+    );
+    vi.mocked(transcriptBlocks).mockClear();
+    const ui = render(view(true));
+    expect(transcriptBlocks).not.toHaveBeenCalled();
+    ui.rerender(view(false));
+    expect(screen.getByRole("button", { name: "Suggestion →" })).toBeInTheDocument();
+    vi.mocked(transcriptBlocks).mockClear();
+
+    apply(delta("q1", "I replayed a request."));
+    ui.rerender(view(false));
+    expect(screen.getByText("I replayed a request.")).toBeInTheDocument();
+    expect(transcriptBlocks).not.toHaveBeenCalled();
+
+    apply(message({ type: "question.cancelled", question_id: "q1", reason: "superseded" }));
+    ui.rerender(view(false));
+    expect(screen.queryByRole("button", { name: "Suggestion →" })).not.toBeInTheDocument();
+    expect(screen.getByText("How did you test it?")).toBeInTheDocument();
+  });
+
   it("commits the next useful sentence without reparsing completed prose or historical code", async () => {
     start();
     await screen.findByRole("article", { name: "Now: Why Redis?" });

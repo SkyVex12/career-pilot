@@ -475,9 +475,11 @@ export function ConversationView({
   emptyAnswers: string;
   emptyTranscript: string;
 }) {
-  const items = useMemo(() => conversation(s).filter((i) => showMe || i.kind !== "me"), [s, showMe]);
-  const questions = useMemo(() => items.filter((i): i is Extract<ConversationItem, { kind: "question" }> => i.kind === "question").map((i) => i.question), [items]);
-  const blocks = useMemo(() => transcriptBlocks(s, { showMe }), [s, showMe]);
+  const questions = useMemo(() => s.questions.filter(q => !q.cancelled), [s.questions]);
+  const items = useMemo(
+    () => !compact && layout === "stacked" ? conversation(s).filter(i => showMe || i.kind !== "me") : [],
+    [compact, layout, s, showMe],
+  );
   const answersPane = useRef<HTMLDivElement>(null);
   const scale = { "--ov-scale": textScale } as CSSProperties;
   const nowId = live ? (questions[questions.length - 1]?.id ?? null) : null;
@@ -510,7 +512,7 @@ export function ConversationView({
   if (layout === "stacked") {
     // The conversation in order; live, the current question is pinned under it.
     const shown = live ? items.filter((i) => !(i.kind === "question" && i.question.id === nowId)) : items;
-    const now = live ? questions.find((q) => q.id === nowId) : undefined;
+    const now = live ? questions[questions.length - 1] : undefined;
     return (
       <div className="ov-body ov-stacked" style={scale}>
         <ScrollPane className="ov-pane-flow" size={contentSize(shown)} live={live} label="Conversation">
@@ -525,22 +527,36 @@ export function ConversationView({
     );
   }
 
-  const toCard = (id: string) => {
-    const el = Array.from(answersPane.current?.querySelectorAll<HTMLElement>("[data-q]") ?? []).find((card) => card.dataset.q === id);
-    el?.scrollIntoView({ block: "start", behavior: "smooth" });
-  };
-  const transcriptSize = `${blocks.length}:${blocks.reduce((n, b) => n + blockText(b).length, 0)}`;
   return (
     <div className="ov-body ov-split" style={scale}>
-      <ScrollPane className="ov-pane-transcript" title="Transcript" size={transcriptSize} live={live} label="Transcript">
-        {blocks.length === 0 ? <p className="ov-empty">{emptyTranscript}</p> : <Transcript blocks={blocks} onAsked={toCard} meLabel={meLabel} />}
-      </ScrollPane>
+      <TranscriptPane transcript={s.transcript} timeline={s.timeline} cancelledIds={s.cancelledIds}
+        showMe={showMe} live={live} meLabel={meLabel} empty={emptyTranscript} answersPane={answersPane} />
       <AnswersPane title="Suggestions" paneRef={answersPane} newestId={nowId}>
         {answersList(ordered)}
       </AnswersPane>
     </div>
   );
 }
+
+// Answer chunks change neither the transcript nor its question links.
+const TranscriptPane = memo(function TranscriptPane({
+  transcript, timeline, cancelledIds, showMe, live, meLabel, empty, answersPane,
+}: Pick<SessionView, "transcript" | "timeline" | "cancelledIds"> & {
+  showMe: boolean; live: boolean; meLabel?: string; empty: string;
+  answersPane: RefObject<HTMLDivElement | null>;
+}) {
+  const blocks = transcriptBlocks({ transcript, timeline, cancelledIds }, { showMe });
+  const size = `${blocks.length}:${blocks.reduce((n, b) => n + blockText(b).length, 0)}`;
+  const toCard = (id: string) => {
+    const el = Array.from(answersPane.current?.querySelectorAll<HTMLElement>("[data-q]") ?? []).find(card => card.dataset.q === id);
+    el?.scrollIntoView({ block: "start", behavior: "smooth" });
+  };
+  return (
+    <ScrollPane className="ov-pane-transcript" title="Transcript" size={size} live={live} label="Transcript">
+      {blocks.length === 0 ? <p className="ov-empty">{empty}</p> : <Transcript blocks={blocks} onAsked={toCard} meLabel={meLabel} />}
+    </ScrollPane>
+  );
+});
 
 /// Changes whenever anything shown grows, so a following pane can follow it.
 function contentSize(items: ConversationItem[]): string {
