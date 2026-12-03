@@ -7,22 +7,22 @@ import { buildInterviewReminderPlan, type InterviewReminder, type InterviewRemin
 import { isWindows } from "./platform";
 
 /** Keep Windows' scheduled notifications current even when no calendar screen is mounted. */
-export function useInterviewReminders(account: string | null) {
+export function useInterviewReminders(accountScope: string | null) {
   const [failedAccount, setFailedAccount] = useState<string | null>(null);
   useEffect(() => {
     // Native sign-out and credential changes clear the previous account's reminders. The
     // identity is unknown during startup, so leave schedules already held by Windows alone.
-    if (!inTauri || !isWindows() || !account) return;
+    if (!inTauri || !isWindows() || accountScope === null) return;
     let active = true, loading = false, dirty = false, resume = false;
     let lastSuccess = -Infinity;
     let savedPlan: InterviewReminder[] | undefined;
 
     const apply = async (reminders: InterviewReminder[]) => {
       try {
-        await invoke("sync_calendar_interview_reminders", { reminders, account });
+        await invoke("sync_calendar_interview_reminders", { reminders, accountScope });
         if (active) { lastSuccess = Date.now(); setFailedAccount(null); }
       } catch {
-        if (active) { lastSuccess = -Infinity; setFailedAccount(account); }
+        if (active) { lastSuccess = -Infinity; setFailedAccount(accountScope); }
       }
     };
     const refresh = async () => {
@@ -37,7 +37,9 @@ export function useInterviewReminders(account: string | null) {
           resume = false;
           let plan: InterviewReminder[];
           try {
-            const snapshot = await request<{ items: InterviewReminderEvent[] }>("GET", "/calendars/interview-reminders", undefined, POLL_READ);
+            const snapshot = await request<{ items: InterviewReminderEvent[] }>(
+              "GET", "/calendars/interview-reminders", undefined, { ...POLL_READ, accountScope },
+            );
             if (!active || dirty) continue;
             plan = await buildInterviewReminderPlan(snapshot.items, Date.now());
           } catch {
@@ -74,6 +76,6 @@ export function useInterviewReminders(account: string | null) {
       document.removeEventListener("visibilitychange", onFocus);
       for (const off of subscriptions) void off.then(unlisten => unlisten()).catch(() => {});
     };
-  }, [account]);
-  return account !== null && failedAccount === account;
+  }, [accountScope]);
+  return accountScope !== null && failedAccount === accountScope;
 }

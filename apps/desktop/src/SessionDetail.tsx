@@ -12,7 +12,7 @@ import { fromReplay } from "./session";
 import { when } from "./shared";
 import { OUTPUT_TITLES, isSummaryNotice, outputsInOrder, pollSession, transcriptRows, waitingText, type PollState, type TranscriptRow } from "./postcall";
 import { Banner, Button, Card, ConfirmDialog, EmptyState, Field, Menu, PageHeader, Skeleton, SkeletonList, Spinner, Tabs, Textarea, useToast } from "./ui";
-import { MODE_LABEL } from "./calls";
+import { sessionLabels } from "./calls";
 import { Icon } from "./ui/Icon";
 
 export type TranscriptFocus = { sessionId: string; startMs?: number; channel?: "me" | "them"; segId?: number };
@@ -21,7 +21,7 @@ export function SessionDetail({
   sessionId,
   onDeleted,
   onClose,
-  companies = {},
+  labelsFor = sessionLabels,
   justEnded = false,
   onNewCall,
   transcriptFocus,
@@ -29,7 +29,7 @@ export function SessionDetail({
   sessionId: string;
   onDeleted?: () => void;
   onClose?: () => void;
-  companies?: Record<string, string>;
+  labelsFor?: (session: Detail) => ReturnType<typeof sessionLabels>;
   /** The Call screen's view right after a call: "Call ended" and a New call button. */
   justEnded?: boolean;
   onNewCall?: () => void;
@@ -91,7 +91,7 @@ export function SessionDetail({
   }, [sessionId]);
 
   const session = state.phase === "gone" ? null : state.session;
-  const title = session ? heading(session, companies) : "Call";
+  const { title, context } = session ? labelsFor(session) : { title: "Call", context: "" };
   const stored = Boolean(session?.store_transcript);
   const outputs = state.phase === "ready" ? outputsInOrder(state.session) : [];
   const matchingFocus = transcriptFocus?.sessionId === sessionId ? transcriptFocus : undefined;
@@ -267,7 +267,7 @@ export function SessionDetail({
           ) : undefined
         }
         title={justEnded ? `Call ended${session ? ` · ${title}` : ""}` : title}
-        meta={session ? facts(session) : <Skeleton width={260} height={12} />}
+        meta={session ? [context, facts(session)].filter(Boolean).join(" · ") : <Skeleton width={260} height={12} />}
         actions={
           <>
             <Button onClick={() => openAsk({ kind: "call", id: sessionId })}>Ask about this call</Button>
@@ -342,12 +342,6 @@ function CallReplay({ replay }: { replay: Replay }) {
       />
     </div>
   );
-}
-
-function heading(s: Detail, companies: Record<string, string>): string {
-  const mode = s.mode ? (MODE_LABEL[s.mode] ?? s.mode) : "Call";
-  const company = s.employer_id ? companies[s.employer_id] : undefined;
-  return [mode, company, s.title].filter(Boolean).join(" · ");
 }
 
 function facts(s: Detail): string {

@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { rest, type UsageTotals } from "./api";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { accessRejected, rest, type SettingsView, type UsageTotals } from "./api";
 import type { SessionView } from "./session";
 import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
@@ -11,41 +11,60 @@ export function connectedMinutes(seconds: number): string {
 
 /** These are server snapshots, never a wall-clock estimate. The lifetime total
  * already includes this call, so no local elapsed time is added to either number. */
-export function useUsageTotals(sessionId: string | null = null, active = true, running = false, refreshKey = "", scope = sessionId ?? "account") {
-  const current = useRef(scope);
-  current.current = scope;
-  const [state, setState] = useState<{ scope: string; data: UsageTotals | null; error: boolean }>({ scope, data: null, error: false });
+export function useUsageTotals(sessionId: string | null = null, active = true, running = false, refreshKey = "", scope = sessionId ?? "account", wakeOnStart = false) {
+  const owner = useMemo(() => ({ scope }), [scope]);
+  const current = useRef(owner);
+  const lastRead = useRef<typeof owner | null>(null);
+  current.current = owner;
+  const empty = { owner, data: null, error: false, refused: false };
+  const [state, setState] = useState<{ owner: typeof owner; data: UsageTotals | null; error: boolean; refused: boolean }>(empty);
   usePolling(async () => {
+    // A visible workspace starts its first balance read alongside profile discovery.
+    // Later polls must let the server go back to sleep.
+    if (document.visibilityState === "hidden") return true;
+    const wake = wakeOnStart && lastRead.current !== owner;
+    lastRead.current = owner;
     try {
-      const data = await rest.usageTotals(sessionId, { wake: false });
-      if (current.current !== scope) return true;
+      const data = await rest.usageTotals(sessionId, { wake });
+      if (current.current !== owner) return true;
       if (data.session_id !== sessionId) throw new Error("Usage response belongs to another call");
-      setState({ scope, data, error: false });
+      setState({ owner, data, error: false, refused: false });
       return true;
-    } catch {
-      if (current.current === scope) setState(previous => ({ scope, data: previous.scope === scope ? previous.data : null, error: true }));
+    } catch (error) {
+      if (current.current === owner) {
+        const refused = accessRejected(error);
+        setState(previous => ({
+          owner, data: !refused && previous.owner === owner ? previous.data : null, error: true,
+          refused: refused || (previous.owner === owner && previous.refused),
+        }));
+      }
       return false;
     }
-  }, running ? 10_000 : 30_000, active, { immediate: true, timeoutMs: Infinity, key: `${scope}/${running}/${refreshKey}` });
-  return state.scope === scope ? state : { scope, data: null, error: false };
+  }, running ? 10_000 : 30_000, active, { immediate: true, timeoutMs: Infinity, key: `${running}/${refreshKey}`, scope: owner });
+  return state.owner === owner ? state : empty;
 }
 
-const AccountTotals = createContext<ReturnType<typeof useUsageTotals> | null>(null);
+const AccountTotals = createContext<(ReturnType<typeof useUsageTotals> & { lastKnown?: SettingsView["last_known_credits"] }) | null>(null);
 
 /** The title bar and account detail pages share one account-scoped poll. */
-export function AccountUsageProvider({ account, running, children }: { account?: string; running: boolean; children: ReactNode }) {
-  const usage = useUsageTotals(null, Boolean(account), running, "", account ?? "signed-out");
-  return <AccountTotals.Provider value={account ? usage : null}>{children}</AccountTotals.Provider>;
+export function AccountUsageProvider({ account, lastKnown, running, children }: { account?: string; lastKnown?: SettingsView["last_known_credits"]; running: boolean; children: ReactNode }) {
+  const usage = useUsageTotals(null, Boolean(account), running, "", account ?? "signed-out", true);
+  return <AccountTotals.Provider value={account ? { ...usage, lastKnown } : null}>{children}</AccountTotals.Provider>;
 }
 
 const compactBalanceOptions = { notation: "compact", maximumSignificantDigits: 2, roundingMode: "trunc" } as const;
 const compactBalanceFormat = new Intl.NumberFormat(undefined, compactBalanceOptions);
 
-export function RemainingMinutes() {
-  const usage = useContext(AccountTotals);
+export function useAccountCredits() {
+  return useContext(AccountTotals);
+}
+
+export function RemainingMinutes({ onOpen, current = false }: { onOpen: () => void; current?: boolean }) {
+  const usage = useAccountCredits();
   if (!usage) return null;
   const { data, error } = usage;
-  const remaining = data?.remaining_minutes;
+  const saved = !data && !usage.refused ? usage.lastKnown : null;
+  const remaining = data?.remaining_minutes ?? saved?.remaining_minutes;
   const state = remaining == null ? "unknown" : remaining === 0 ? "empty" : remaining < 1 ? "last-minute" : "available";
   const whole = Math.floor(remaining ?? 0);
   const minutes = remaining == null ? "—" : state === "last-minute" ? "<1" : whole.toLocaleString();
@@ -53,18 +72,22 @@ export function RemainingMinutes() {
   const status = remaining == null ? (data || error ? "Minutes unavailable" : "Loading minutes…") : null;
   const balance = status ?? (state === "last-minute" ? "Less than one minute left" : `${minutes} min left`);
   const assigned = data?.assigned_minutes;
-  const title = [balance, assigned == null ? null : `${assigned.toLocaleString()} minutes assigned to your account.`,
+  const title = [balance, saved ? `Last known balance as of ${new Date(saved.as_of).toLocaleString()}.` : null,
+    assigned == null ? null : `${assigned.toLocaleString()} minutes assigned to your account.`,
     error && remaining != null ? "Waiting for an update." : null].filter(Boolean).join("\n");
-  return <span className="desktop-minutes" data-balance={state} role="group" aria-label={`Meeting credits, ${balance}`} title={title}>
+  return <button type="button" id="workspace-credits" className="desktop-minutes" data-balance={state} onClick={onOpen}
+    aria-current={current ? "page" : undefined} aria-label={`Meeting credits, ${saved ? "last known balance, " : ""}${balance}`}
+    title={`View credits and usage\n${title}`}>
     <Icon name="clock" size={13} />
     <span className="desktop-minutes-label" aria-hidden="true">Credits</span>
     {status && <span className="desktop-minutes-status" aria-hidden="true">{data || error ? "Unavailable" : "Loading…"}</span>}
     <span className="desktop-minutes-copy" aria-hidden="true">
       <strong className={shortMinutes ? "desktop-minutes-full" : undefined}>{minutes}</strong>
       {shortMinutes && <strong className="desktop-minutes-short">{shortMinutes}</strong>}
-      <span>min left</span>
+      <span>{saved ? "min · last known" : "min left"}</span>
     </span>
-  </span>;
+    <span className="desktop-minutes-chevron" aria-hidden="true"><Icon name="chevronRight" size={13} /></span>
+  </button>;
 }
 
 export function AccountUsage({ active = true, running = false }: { active?: boolean; running?: boolean }) {

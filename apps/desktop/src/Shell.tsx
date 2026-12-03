@@ -1,7 +1,7 @@
 // The native workspace frame keeps navigation, the active profile and quick settings
 // in one stable header. Only an explicit Small or Medium action changes native bounds.
 import { useCardWindow } from "./cardWindow";
-import { inTauri } from "./api";
+import { inTauri, type SettingsView } from "./api";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CoRubyWordmark, RubyMark } from "./ui/RubyMark";
@@ -44,6 +44,7 @@ export function useWorkspaceCallBusy(busy: boolean) {
 const NavigationContext = createContext<ReactNode>(null);
 type ProfileSwitchProps = {
   state: ProfileState;
+  signedInAs?: string | null;
   running: boolean;
   onSwitch: (id: string | null) => void;
   error: string | null;
@@ -121,7 +122,7 @@ export function WorkspaceMenu() {
   </details>;
 }
 
-export type Tab = "start" | "calendar" | "applications" | "work" | "history" | "settings" | "debug";
+export type Tab = "start" | "calendar" | "applications" | "work" | "history" | "credits" | "settings" | "debug";
 
 interface NavItem {
   tab: Tab;
@@ -138,6 +139,8 @@ export function Shell({
   onSwitchProfile,
   profileError,
   usageAccount,
+  lastKnownCredits,
+  signedInAs,
   version,
   showDebug,
   pending,
@@ -151,6 +154,8 @@ export function Shell({
   onSwitchProfile: (id: string | null) => void;
   profileError: string | null;
   usageAccount?: string;
+  lastKnownCredits?: SettingsView["last_known_credits"];
+  signedInAs?: string | null;
   version: string | null;
   showDebug: boolean;
   /** Facts waiting for review across companies (Work's count). */
@@ -213,7 +218,7 @@ export function Shell({
         ))}
       </nav>;
   return (
-    <AccountUsageProvider account={usageAccount} running={live && !session.seat}>
+    <AccountUsageProvider account={usageAccount} lastKnown={lastKnownCredits} running={live && !session.seat}>
     <NavigationContext.Provider value={navigation}>
     <div className="shell">
       <main className="shell-main" id="main">
@@ -221,10 +226,10 @@ export function Shell({
           <div className="workspace-card-header" data-native-drag-region="header">
             <div className="desktop-titlebar" data-native-drag-region="header" onDoubleClick={e => { if (!(e.target as Element).closest("button")) void windowAction("maximize"); }}>
               <span className="desktop-brand" title={version ? `CoRuby ${version}` : "CoRuby"}><RubyMark /><CoRubyWordmark /></span>
-              <RemainingMinutes />
+              <RemainingMinutes onOpen={() => onTab("credits")} current={tab === "credits"} />
               <div className="desktop-title-actions">
                 <div className="desktop-command-tools">
-                  <ProfileSwitch state={profiles} running={live || callBusy} onSwitch={onSwitchProfile} error={profileError} inline avatar />
+                  <ProfileSwitch state={profiles} signedInAs={signedInAs} running={live || callBusy} onSwitch={onSwitchProfile} error={profileError} inline avatar />
                   <WorkspaceQuickSettings running={live} sessionId={session.sessionId} guest={Boolean(session.seat)} open={quickSettingsOpen} onOpenChange={setQuickSettingsOpen} />
                 </div>
                 <div className="desktop-window-actions">
@@ -239,7 +244,7 @@ export function Shell({
           </div>
           <div className="workspace-card-body" role="region" aria-label="Page content" tabIndex={tab === "start" ? undefined : 0}>
             {windowError && <p className="ui-field-error" role="alert">{windowError}</p>}
-            <ProfileSwitchContext.Provider value={{ state: profiles, running: live, onSwitch: onSwitchProfile, error: profileError }}>
+            <ProfileSwitchContext.Provider value={{ state: profiles, signedInAs, running: live, onSwitch: onSwitchProfile, error: profileError }}>
               <CompactWindowRegistration.Provider value={registerCompactWindow}>
                 <CallBusyContext.Provider value={setCallBusy}>
                 <WorkspaceQuickSettingsContext.Provider value={openQuickSettings}>
@@ -274,6 +279,7 @@ export function Shell({
  * profiles load, so nothing shifts; locked during a call, with the reason said. */
 function ProfileSwitch({
   state,
+  signedInAs,
   running,
   onSwitch,
   error,
@@ -284,11 +290,13 @@ function ProfileSwitch({
   if (!inline && !state.profiles.some((p) => !p.me)) return null;
   const unavailable = state.profiles.length === 0;
   const current = state.profiles.find(p => state.here ? p.id === state.here : p.me);
-  const words = current?.name.trim().split(/\s+/) ?? [];
+  const name = current?.name || (state.current === null ? signedInAs : null);
+  const words = name?.split("@")[0]?.trim().split(/\s+/).filter(Boolean) ?? [];
   const initials = words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0]?.slice(0, 2) ?? "?";
+  const profileStatus = state.loading ? "Loading profiles…" : "Profiles unavailable — check your server connection";
   const select = (
-    <Select className={avatar ? "desktop-profile-select" : undefined} displayValue={avatar ? <span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span> : undefined} aria-label="Profile" aria-describedby={error ? errorId : undefined} title={unavailable ? "Profiles unavailable — check your server connection" : running ? "Switch profiles when the call is stopped" : current?.name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable || state.switching} onChange={(e) => onSwitch(e.target.value || null)}>
-      {unavailable && <option value={state.here ?? ""}>Profile unavailable</option>}
+    <Select className={avatar ? "desktop-profile-select" : undefined} displayValue={avatar ? <span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span> : undefined} aria-label="Profile" aria-describedby={error ? errorId : undefined} title={unavailable ? [name, profileStatus].filter(Boolean).join(" · ") : running ? "Switch profiles when the call is stopped" : name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable || state.switching} onChange={(e) => onSwitch(e.target.value || null)}>
+      {unavailable && <option value={state.here ?? ""}>{name ?? profileStatus}</option>}
       {state.profiles.map((p) => (
         <option key={p.id} value={p.id}>
           {p.me ? `Me (${p.name})` : p.name}

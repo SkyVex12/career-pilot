@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 const require = createRequire(resolve(process.env.PW_DIR ?? process.cwd(), "package.json"));
 const { chromium } = require("playwright-core");
 const out = resolve(process.argv[2] ?? ".implementation/live-language-ui");
-const languages = JSON.parse(readFileSync(new URL("./languages.json", import.meta.url), "utf8"));
+const languages = JSON.parse(readFileSync(new URL("../../../apps/desktop/src/callLanguages.json", import.meta.url), "utf8"));
 const axe = readFileSync("apps/desktop/node_modules/axe-core/axe.min.js", "utf8");
 mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({ channel: process.env.PW_CHANNEL ?? "msedge", headless: true });

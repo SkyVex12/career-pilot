@@ -647,7 +647,8 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
                            'membership_self','operations_scope','outbox_scope')
                            or (c.relname='xruby_preparation_requests'
                                and p.polname='xruby_preparation_account')
-                           or (c.relname='account_minute_allocations' and p.polname='payer_reads')
+                           or (p.polname='payer_reads' and c.relname in
+                               ('account_minute_allocations','minute_allocation_changes'))
                            or (c.relname='account_minute_defaults' and p.polname='minute_admin')
                            or (c.relname='hubruby_account_delivery' and p.polname='migration_owner'
                                and p.polroles=array['app_owner'::regrole::oid])
@@ -670,6 +671,8 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
         "account_tombstones",
         "account_minute_allocations",
         "account_minute_defaults",
+        "overlay_notes",  # account isolation exercised by test_overlay_notes
+        "minute_allocation_changes",  # payer reads and denied direct writes in test_usage
         "workspace_memberships",
         "work_context_sync_receipts",  # covered by test_work_context_sync_facts
         "operations",

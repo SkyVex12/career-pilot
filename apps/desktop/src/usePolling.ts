@@ -21,6 +21,8 @@ type PollOptions = {
   whileHidden?: boolean;
   /** A different operation gets its own deadline. */
   key?: string;
+  /** Independent accounts or calls can refresh while the previous one's read settles. */
+  scope?: object;
   onTimeout?: () => void;
 };
 
@@ -31,8 +33,8 @@ export function usePolling(f: () => unknown, ms: number, active: boolean, option
   const enabled = useDataActivity(active, options.whileHidden);
   const latest = useRef(f); latest.current = f;
   const timeout = useRef(options.onTimeout); timeout.current = options.onTimeout;
-  const inFlight = useRef(false);
-  const { timeoutMs = 5 * 60_000, immediate = false, key = "" } = options;
+  const inFlight = useRef(new Set<object | undefined>());
+  const { timeoutMs = 5 * 60_000, immediate = false, key = "", scope } = options;
   useEffect(() => {
     if (!enabled) return;
     const deadline = Date.now() + timeoutMs;
@@ -40,15 +42,15 @@ export function usePolling(f: () => unknown, ms: number, active: boolean, option
     const tick = async () => {
       if (stopped) return;
       if (Date.now() >= deadline) { timeout.current?.(); return; }
-      if (!inFlight.current) {
-        inFlight.current = true;
+      if (!inFlight.current.has(scope)) {
+        inFlight.current.add(scope);
         try { failures = await latest.current() === false ? failures + 1 : 0; }
         catch { failures++; }
-        finally { inFlight.current = false; }
+        finally { inFlight.current.delete(scope); }
       }
       if (!stopped) timer = setTimeout(() => void tick(), Math.min(ms * 2 ** Math.min(failures, 4), 30_000, Math.max(0, deadline - Date.now())));
     };
     timer = setTimeout(() => void tick(), immediate ? 0 : ms);
     return () => { stopped = true; clearTimeout(timer); };
-  }, [enabled, ms, timeoutMs, immediate, key]);
+  }, [enabled, ms, timeoutMs, immediate, key, scope]);
 }

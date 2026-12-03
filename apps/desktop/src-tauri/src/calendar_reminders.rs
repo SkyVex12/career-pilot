@@ -16,7 +16,7 @@ pub(crate) struct Reminder {
 pub(crate) async fn sync_calendar_interview_reminders(
     window: WebviewWindow,
     reminders: Vec<Reminder>,
-    account: String,
+    account_scope: String,
 ) -> Res<()> {
     if window.label() != "main" {
         return Err("Manage calendar reminders from the main workspace.".into());
@@ -25,13 +25,13 @@ pub(crate) async fn sync_calendar_interview_reminders(
     {
         use tauri::Manager;
         let app = window.app_handle().clone();
-        tauri::async_runtime::spawn_blocking(move || native::sync(&app, reminders, account))
+        tauri::async_runtime::spawn_blocking(move || native::sync(&app, reminders, account_scope))
             .await
             .map_err(|_| "Windows calendar reminders are unavailable.".to_owned())?
     }
     #[cfg(not(windows))]
     {
-        let _ = (reminders, account);
+        let _ = (reminders, account_scope);
         Ok(())
     }
 }
@@ -242,40 +242,46 @@ mod native {
         update().map_err(|e| format!("Windows could not update calendar reminders ({:#x}).", e.code().0))
     }
 
-    // Decode accountOf(view)'s JSON tuple instead of comparing JSON text. This handles escaped
-    // and non-ASCII names and URLs identically across serde and the JavaScript serializer.
-    type Account = (Environment, String, String);
-
-    fn account_key(environment: Environment, origin: &str, signed_in_as: Option<String>) -> Account {
-        let origin = origin.trim();
-        (environment, origin.strip_suffix('/').unwrap_or(origin).to_owned(), signed_in_as.unwrap_or_default())
-    }
-
-    fn active_account(app: &AppHandle) -> Option<Account> {
+    fn active_scope(app: &AppHandle) -> Option<u64> {
         let state = app.state::<AppState>();
         if background::suggestions_paused(app) {
             return None;
         }
-        let (environment, origin) = {
-            let settings = state.settings.lock().unwrap();
-            (settings.environment, settings.active_urls().1.to_owned())
-        };
-        let who = state.signed_in().map(|(id, _)| id);
-        match environment {
-            Environment::Local if !state.dev_tokens.is_set() => None,
-            Environment::Cloud if who.is_none() => None,
-            _ => Some(account_key(environment, &origin, who)),
+        state.startup_credits.with_login(|scope| {
+            let revision = scope?;
+            let environment = state.settings.lock().unwrap().environment;
+            let signed_in = match environment {
+                Environment::Local => state.dev_tokens.is_set(),
+                Environment::Cloud => state.signed_in().is_some(),
+            };
+            signed_in.then_some(revision)
+        })
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum ScheduleChange {
+        Clear,
+        Keep,
+        Replace,
+    }
+
+    impl ScheduleChange {
+        fn for_request(active: Option<u64>, requested: u64) -> Self {
+            match active {
+                None => Self::Clear,
+                Some(current) if current == requested => Self::Replace,
+                Some(_) => Self::Keep,
+            }
         }
     }
 
-    pub(super) fn sync(app: &AppHandle, reminders: Vec<Reminder>, owner: String) -> Res<()> {
+    pub(super) fn sync(app: &AppHandle, reminders: Vec<Reminder>, account_scope: String) -> Res<()> {
+        let requested = account_scope.parse::<u64>().map_err(|_| "Invalid account scope.")?;
         let app_id = &app.config().identifier;
-        app.state::<Queue>().update(|| match active_account(app) {
-            None => reconcile(app_id, GROUP, Plan::new(), true),
-            Some(current) if serde_json::from_str::<Account>(&owner).ok().as_ref() == Some(&current) => {
-                reconcile(app_id, GROUP, desired(reminders, now_ms())?, false)
-            }
-            _ => Ok(()),
+        app.state::<Queue>().update(|| match ScheduleChange::for_request(active_scope(app), requested) {
+            ScheduleChange::Clear => reconcile(app_id, GROUP, Plan::new(), true),
+            ScheduleChange::Keep => Ok(()),
+            ScheduleChange::Replace => reconcile(app_id, GROUP, desired(reminders, now_ms())?, false),
         })
     }
 
@@ -285,7 +291,7 @@ mod native {
 
     pub(super) fn clear_if_inactive(app: &AppHandle) -> Res<()> {
         app.state::<Queue>().update(|| {
-            if active_account(app).is_none() {
+            if active_scope(app).is_none() {
                 reconcile(&app.config().identifier, GROUP, Plan::new(), true)?;
             }
             Ok(())
@@ -333,21 +339,20 @@ mod native {
         }
 
         #[test]
-        fn account_identity_matches_the_renderer_across_stages_and_unicode() {
-            let who = Some("会議@example.test".into());
-            let cloud = account_key(Environment::Cloud, " https://server.example/v1/ ", who.clone());
-            let rendered = serde_json::from_str::<Account>(
-                r#"["cloud","https://server.example/v1","会議@example.test"]"#,
-            )
-            .unwrap();
-            assert_eq!(rendered, cloud);
-            assert_ne!(account_key(Environment::Cloud, "https://another.example/v1", who.clone()), cloud);
-            assert_ne!(account_key(Environment::Local, "https://server.example/v1", who), cloud);
-            let local = account_key(Environment::Local, "http://localhost/v1//", None);
-            assert_eq!(
-                serde_json::from_str::<Account>(r#"["local","http://localhost/v1/",""]"#).unwrap(),
-                local
-            );
+        fn sign_in_changes_clear_old_reminders_and_late_updates_preserve_the_new_schedule() {
+            use crate::startup_credits::StartupCredits;
+            use copilot_client::auth::MemorySecretStore;
+            let login = StartupCredits::default();
+            let old = login.active_revision().unwrap();
+            assert_eq!(ScheduleChange::for_request(Some(old), old), ScheduleChange::Replace);
+            login.begin_change(&MemorySecretStore::default());
+            assert_eq!(ScheduleChange::for_request(login.active_revision(), old), ScheduleChange::Clear);
+            login.finish_change();
+            let new = login.active_revision().unwrap();
+            assert_eq!(ScheduleChange::for_request(Some(new), old), ScheduleChange::Keep);
+            assert_eq!(ScheduleChange::for_request(Some(new), new), ScheduleChange::Replace);
+            // While paused or signed out there is no active reminder scope.
+            assert_eq!(ScheduleChange::for_request(None, new), ScheduleChange::Clear);
         }
 
         #[test]

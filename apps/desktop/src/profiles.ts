@@ -9,6 +9,7 @@ import { useDataActivity } from "./usePolling";
 
 export interface ProfileState {
   profiles: Profile[];
+  loading?: boolean;
   /** settings.profile: the profile chosen, null for "Me". */
   current: string | null;
   /** The id of the profile the app acts for ("Me": the account's id); null until loaded. */
@@ -33,7 +34,8 @@ export function isStale(profiles: Profile[], current: string | null): boolean {
 export function accountOf(view: SettingsView | null): string {
   if (!view) return "";
   const origin = view.settings.environment === "cloud" ? view.settings.cloud_api_url : view.settings.api_url;
-  return JSON.stringify([view.settings.environment, origin?.trim().replace(/\/$/, "") ?? "", view.signed_in_as ?? ""]);
+  return JSON.stringify([view.settings.environment, origin?.trim().replace(/\/$/, "") ?? "",
+    view.account_scope ?? null, view.signed_in_with ?? null, view.signed_in_as ?? ""]);
 }
 
 /** Locked until a Career-OS link: the stage requires one and the account has no active link. */
@@ -53,7 +55,8 @@ export function showSwitch(profiles: Profile[]): boolean {
 
 export function useProfiles(ready: boolean, saved: string | null, account: string, onChange?: () => void) {
   const visible = useDataActivity(ready);
-  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [list, setList] = useState<{ owner: string; profiles: Profile[]; loaded: boolean }>({ owner: account, profiles: [], loaded: false });
+  const profiles = list.owner === account ? list.profiles : [];
   const [current, setCurrent] = useState<string | null>(saved);
   const currentRef = useRef(current);
   const onChangeRef = useRef(onChange);
@@ -77,7 +80,7 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
     try {
       const out = await rest.profiles();
       if (gen !== generation.current || pendingSwitch.current || current !== currentRef.current) return;
-      setProfiles(out.items);
+      setList({ owner: account, profiles: out.items, loaded: true });
       if (isStale(out.items, current)) {
         await api.setProfile(null);
         if (gen === generation.current && !pendingSwitch.current && current === currentRef.current) applyCurrent(null);
@@ -87,8 +90,11 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
       // A profile this account no longer has is refused (403 or 404): back to "Me". A slow
       // or failed call (Career-OS, a restart, the network) keeps the profile and the list, so
       // the screens do not switch to someone else's data; the next load fixes it.
-      if (!refusesProfile(String(e))) return;
-      setProfiles([]);
+      if (!refusesProfile(String(e))) {
+        setList(prev => prev.owner === account ? { ...prev, loaded: true } : { owner: account, profiles: [], loaded: true });
+        return;
+      }
+      setList({ owner: account, profiles: [], loaded: true });
       if (current !== null) {
         try {
           await api.setProfile(null);
@@ -96,14 +102,14 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
         } catch { /* A running call keeps its profile. */ }
       }
     }
-  }, [visible, current, applyCurrent]);
+  }, [visible, current, account, applyCurrent]);
 
   // Signed out, or another account signed in: forget the old account's profiles, then load.
   useEffect(() => {
     generation.current += 1;
     pendingSwitch.current = false;
     setSwitching(false);
-    setProfiles([]);
+    setList({ owner: account, profiles: [], loaded: false });
   }, [ready, account]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (visible) void reload(); }, [visible, ready, account]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -125,6 +131,6 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
     }
   };
 
-  const state: ProfileState = { profiles, current, here: hereOf(profiles, current), switching };
+  const state: ProfileState = { profiles, current, here: hereOf(profiles, current), switching, loading: ready && (list.owner !== account || !list.loaded) };
   return { state, reload, switchTo };
 }

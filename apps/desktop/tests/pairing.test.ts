@@ -1,8 +1,11 @@
+// @vitest-environment jsdom
 // The applications screens' logic (src/pairing.ts).
 import { describe, expect, it } from "vitest";
 import type { ApplicationDetail } from "../src/api";
 import { applicationOption, isTextFile, pairingChoices, pairingValue, pullState, resumeLabel } from "../src/pairing";
-import { queryString } from "../src/api";
+import { queryString, rest } from "../src/api";
+import { app as application, detail as applicationDetail, resume as resumeVersion } from "./fixtures";
+import { ipc } from "./ipc";
 
 const detail = (manual: boolean): Pick<ApplicationDetail, "versions" | "resume"> => ({
   resume: { version_id: "t1", kind: "tailored", label: "Globex cut", status: "extracted", manual },
@@ -29,6 +32,30 @@ describe("resume pairing", () => {
 });
 
 describe("HubRuby pull", () => {
+  it("displays generated labels from older imports throughout the catalog and keeps custom names", async () => {
+    const legacy = "Career-OS resume (2026-10-01)";
+    const imported = applicationDetail(application("a1", "Northwind", "Engineer"));
+    imported.career_os = { application_id: "external-1", pulled_at: "2026-10-01", content_hash: null };
+    imported.resume = { ...detail(false).resume!, label: legacy };
+    imported.versions = [
+      { id: "rt", kind: "tailored", label: legacy, status: "extracted" },
+      { id: "rb", kind: "base", label: "Career-OS resume for Northwind", status: "extracted" },
+    ];
+    const local = { ...imported, id: "a2", career_os: null };
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [imported, local] }));
+    ipc.api("GET", /^\/applications\/a1$/, () => imported);
+    ipc.api("GET", /^\/resumes$/, () => ({
+      base: { ...resumeVersion("rb", "base", legacy), source: "text" },
+      versions: [{ ...resumeVersion("rt", "tailored", "Career-OS base resume"), source: "career_os" }],
+    }));
+    expect((await rest.applications()).applications.map(a => a.resume?.label)).toEqual(["HubRuby resume (2026-10-01)", legacy]);
+    const picked = await rest.application("a1");
+    expect(picked.versions.map(v => v.label)).toEqual(["HubRuby resume (2026-10-01)", "Career-OS resume for Northwind"]);
+    const resumes = await rest.resumes();
+    expect(resumes.base?.label).toBe(legacy);
+    expect(resumes.versions[0].label).toBe("HubRuby base resume");
+  });
+
   it("offers a pull, a pull again after a change, or nothing", () => {
     expect(pullState({ pulled: null })).toEqual({ label: "", action: "Pull" });
     const pulled = { application_id: "a", pulled_at: "2026-10-22T10:00:00Z", changed: false };

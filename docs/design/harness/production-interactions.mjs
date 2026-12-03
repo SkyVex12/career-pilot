@@ -9,7 +9,7 @@ const out = resolve(process.argv[2] ?? "docs/design/screens/production-ui/intera
 mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({ channel: process.env.PW_CHANNEL ?? "msedge", headless: true });
 const results = [];
-const languages = JSON.parse(readFileSync(new URL("./languages.json", import.meta.url), "utf8"));
+const languages = JSON.parse(readFileSync(new URL("../../../apps/desktop/src/callLanguages.json", import.meta.url), "utf8"));
 try {
   for (const scheme of ["light", "dark"]) {
     const page = await browser.newPage({ viewport: { width: 720, height: 520 }, colorScheme: scheme, reducedMotion: "reduce" });

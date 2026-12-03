@@ -19,9 +19,10 @@ it after a call. Text is decrypted in memory only for the response.
 import base64
 import json
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
+import asyncpg
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -36,10 +37,27 @@ from copilot_core.valkey_client import text
 
 router = APIRouter(route_class=DataCacheRoute)
 
-SESSION_COLUMNS = (
-    "id, mode, title, platform, job_id, interview_id, store_transcript, started_at, ended_at,"
-    " billed_seconds, me_audio_status, outputs_ready_at, employer_id, spoken_language"
+NAME_COLUMNS = (
+    "s.title, coalesce(a.role, nullif(e.title, '')) as job_title,"
+    " coalesce(a.company, e.name) as company"
 )
+CONTEXT_JOINS = """
+    left join app.interviews i on i.id = s.interview_id and i.user_id = s.user_id
+    left join app.applications a on a.id = coalesce(i.job_id, s.job_id) and a.user_id = s.user_id
+    left join app.employers e on e.id = s.employer_id and e.user_id = s.user_id
+"""
+SESSION_FROM = f"from app.sessions s {CONTEXT_JOINS}"
+SESSION_COLUMNS = (
+    f"{NAME_COLUMNS}, s.id, s.mode, s.platform, s.job_id, s.interview_id, s.store_transcript,"
+    " s.started_at, s.ended_at, s.billed_seconds, s.me_audio_status, s.outputs_ready_at,"
+    " s.employer_id, s.spoken_language"
+)
+
+
+async def session_header(conn: Conn, sid: UUID) -> asyncpg.Record | None:
+    return await conn.fetchrow(
+        f"select s.ended_at, {NAME_COLUMNS} {SESSION_FROM} where s.id=$1 for share of s", sid
+    )
 
 
 def status_of(row: Any) -> str:
@@ -57,6 +75,8 @@ def _session(row: Any) -> dict[str, Any]:
         "id": str(row["id"]),
         "mode": row["mode"],
         "title": row["title"],
+        "job_title": row["job_title"],
+        "company": row["company"],
         "platform": row["platform"],
         "spoken_language": row["spoken_language"],
         "job_id": str(row["job_id"]) if row["job_id"] else None,
@@ -79,16 +99,30 @@ async def list_sessions(
     limit: int = 20,
     before: datetime | None = None,
     cursor: str | None = None,
+    order: Literal["newest", "oldest"] = "newest",
+    state: Literal["all", "active", "completed"] = "all",
+    kind: Literal["all", "interview", "work"] = "all",
+    include_counts: bool = False,
 ) -> dict[str, Any]:
     limit = max(1, min(limit, 100))
     before_id: UUID | None = None
+    selection = [order, state, kind]
     if cursor:
         try:
             if len(cursor) > 1024:
                 raise ValueError("oversized cursor")
-            value = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            if not isinstance(decoded, list) or not all(
+                isinstance(part, str) for part in cast(list[object], decoded)
+            ):
+                raise ValueError("invalid cursor fields")
+            value = cast(list[str], decoded)
             if value[:2] != [str(account.user_id), str(user.user_id)]:
                 raise ValueError("foreign cursor")
+            # Four-field cursors were issued for unfiltered, newest-first history.
+            bound = ["newest", "all", "all"] if len(value) == 4 else value[4:]
+            if bound != selection:
+                raise ValueError("different history selection")
             before, before_id = datetime.fromisoformat(value[2]), UUID(value[3])
             if before.tzinfo is None:
                 raise ValueError("cursor timestamp needs a time zone")
@@ -96,33 +130,62 @@ async def list_sessions(
             raise HTTPException(422, "invalid history cursor") from error
     elif before is not None and before.tzinfo is None:
         raise HTTPException(422, "before needs a time zone")
+    visible = (
+        "s.user_id=$1 and (s.private_context_account_id is null or s.private_context_account_id=$2)"
+    )
+    conditions = [visible]
+    if state != "all":
+        conditions.append("s.ended_at is null" if state == "active" else "s.ended_at is not null")
+    if kind != "all":
+        conditions.append(
+            "s.mode='interview'" if kind == "interview" else "s.mode in ('meeting','standup')"
+        )
+    direction, comparison = ("desc", "<") if order == "newest" else ("asc", ">")
+    args: list[Any] = [user.user_id, account.user_id, limit + 1]
+    if before is not None:
+        args.append(before)
+        if before_id is None:
+            conditions.append(f"s.started_at {comparison} $4")
+        else:
+            args.append(before_id)
+            conditions.append(f"(s.started_at,s.id) {comparison} ($4,$5)")
     # Parent privacy is committed before private context can be used. Hold one shared
     # lock per returned parent while constructing the response instead of performing
     # an extra transaction and cache request for every row in the page.
+    counts = None
     async with svc.tx(user) as conn:
         rows = await conn.fetch(
-            f"select {SESSION_COLUMNS} from app.sessions where user_id = $1"
-            " and ($2::timestamptz is null or started_at < $2"
-            " or ($5::uuid is not null and started_at=$2 and id<$5))"
-            " and (private_context_account_id is null or private_context_account_id=$4)"
-            " order by started_at desc,id desc limit $3 for share",
-            user.user_id,
-            before,
-            limit + 1,
-            account.user_id,
-            before_id,
+            f"select {SESSION_COLUMNS} {SESSION_FROM} where {' and '.join(conditions)}"
+            f" order by s.started_at {direction},s.id {direction} limit $3 for share of s",
+            *args,
         )
         items = [_session(row) for row in rows]
+        if include_counts and before is None:
+            count_row = await conn.fetchrow(
+                "select count(*) as total, count(*) filter (where s.ended_at is null) as active,"
+                f" count(s.ended_at) as completed from app.sessions s where {visible}",
+                user.user_id,
+                account.user_id,
+            )
+            assert count_row is not None  # Aggregation always returns a row.
+            counts = dict(count_row)
     more = len(items) > limit
     items = items[:limit]
     next_cursor = None
     if more:
-        value = [str(account.user_id), str(user.user_id), items[-1]["started_at"], items[-1]["id"]]
+        value = [
+            str(account.user_id),
+            str(user.user_id),
+            items[-1]["started_at"],
+            items[-1]["id"],
+            *selection,
+        ]
         next_cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
     return {
         "sessions": items,
         "next_before": items[-1]["started_at"] if more else None,
         "next_cursor": next_cursor,
+        **({"counts": counts} if counts is not None else {}),
     }
 
 
@@ -131,6 +194,23 @@ def _int(value: str | None, default: int = -1) -> int:
         return int(value) if value not in (None, "") else default
     except ValueError:
         return default
+
+
+async def _legacy_live_names(conn: Conn, uid: UUID, state: dict[str, str]) -> dict[str, Any]:
+    # Calls from before durable admission can exist only in the gateway's live state.
+    title = state.get("title") or None
+    links = [state.get(key) or None for key in ("interview_id", "job_id", "employer_id")]
+    if not any(links):
+        return {"title": title, "job_title": None, "company": None}
+    row = await conn.fetchrow(
+        f"select {NAME_COLUMNS} from (values ($1::uuid,$2::text,$3::uuid,$4::uuid,$5::uuid))"
+        f" as s(user_id,title,interview_id,job_id,employer_id) {CONTEXT_JOINS}",
+        uid,
+        title,
+        *links,
+    )
+    assert row is not None  # The VALUES row survives every left join.
+    return dict(row)
 
 
 @router.get("/sessions/live")
@@ -144,11 +224,6 @@ async def live_sessions(svc: SvcDep, user: UserDep, account: AccountDep) -> dict
         sid = text(sid)
         raw = await svc.valkey.hgetall(keys.sess_state(sid))
         state = {text(k): text(v) for k, v in raw.items()}
-        if _int(state.get("writer_generation"), 0) > 0:
-            async with svc.tx(user) as conn:
-                parent = await conn.fetchrow("select id from app.sessions where id=$1", UUID(sid))
-            if parent is None:
-                return {"sessions": []}
         if (
             state.get("private_context_account_id") in (None, "", str(account.user_id))
             and state.get("user_id") == str(user.user_id)
@@ -156,11 +231,19 @@ async def live_sessions(svc: SvcDep, user: UserDep, account: AccountDep) -> dict
             None,
             "ended",
         ):
+            async with svc.tx(user) as conn:
+                if _int(state.get("writer_generation"), 0) > 0:
+                    parent = await session_header(conn, UUID(sid))
+                    if parent is None:
+                        return {"sessions": []}
+                    names = {key: parent[key] for key in ("title", "job_title", "company")}
+                else:
+                    names = await _legacy_live_names(conn, user.user_id, state)
             items.append({
                 "id": sid,
                 "mode": state.get("mode"),
                 "spoken_language": state.get("spoken_language"),
-                "title": state.get("title") or None,
+                **names,
                 "platform": state.get("platform") or None,
                 "started_at": state.get("started_at"),
                 "connected": state.get("status") == "active",
@@ -222,8 +305,8 @@ async def get_session(
     async with svc.tx(user) as conn:
         await _lock_private(conn, account, session_id)
         row = await conn.fetchrow(
-            f"select {SESSION_COLUMNS}, notes_enc, notes_key_version"
-            " from app.sessions where id = $1",
+            f"select {SESSION_COLUMNS}, s.notes_enc, s.notes_key_version {SESSION_FROM}"
+            " where s.id = $1",
             session_id,
         )
         if row is None:
@@ -234,6 +317,7 @@ async def get_session(
                 "id": str(session_id),
                 "mode": state.get("mode"),
                 "spoken_language": state.get("spoken_language"),
+                **await _legacy_live_names(conn, user.user_id, state),
                 "status": "live",
                 "started_at": state.get("started_at"),
                 "outputs": {},

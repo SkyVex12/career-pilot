@@ -2,23 +2,37 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, onSettingsChanged, type Settings } from "./api";
 import { DevicePickers } from "./AudioDevices";
-import { useOverlayPopover } from "./overlayPopover";
+import { announceOverlayMenu, onOtherOverlayMenu, useOverlayPopover } from "./overlayPopover";
 import { Banner, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
+import { useHoverMenu } from "./ui/useHoverMenu";
 
 /** The host can switch inputs and call audio without leaving the conversation. */
 export function OverlayAudio() {
-  const [open, setOpen] = useState(false);
+  const [openedBy, setOpenedBy] = useState<"hover" | "activation" | null>(null);
+  const open = openedBy !== null;
   const [settings, setSettings] = useState<Settings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const id = useId();
-  const close = useCallback(() => setOpen(false), []);
+  const { onPointerEnter, onPointerLeave, cancel } = useHoverMenu({
+    onOpen: () => setOpenedBy(current => current ?? "hover"),
+    onClose: () => setOpenedBy(current => current === "hover" ? null : current),
+    keepOpen: () => Boolean(panel.current?.contains(document.activeElement)
+      || panel.current?.querySelector('[role="combobox"][aria-expanded="true"]')),
+  });
+  const close = useCallback(() => { cancel(); setOpenedBy(null); }, [cancel]);
   const position = useOverlayPopover(open, close, button, panel);
   useEffect(() => {
+    if (button.current) return onOtherOverlayMenu(button.current, close);
+  }, [close]);
+  useEffect(() => {
+    if (openedBy === "activation") panel.current?.focus({ preventScroll: true });
+  }, [openedBy]);
+  useEffect(() => {
     if (!open) return;
-    panel.current?.focus({ preventScroll: true });
+    if (button.current) announceOverlayMenu(button.current);
     setSettings(null);
     setError(null);
     let request = 0;
@@ -39,8 +53,11 @@ export function OverlayAudio() {
 
   return <>
     <IconButton ref={button} label="Live audio" icon={<Icon name="mic" size={16} />} size="sm"
-      aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(value => !value)} />
-    {open && createPortal(<div ref={panel} id={id} className="ov-menu ov-audio-menu" role="dialog" aria-label="Live audio" tabIndex={-1} style={position}>
+      aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
+      onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}
+      onClick={() => { cancel(); setOpenedBy(current => current === "activation" ? null : "activation"); }} />
+    {open && createPortal(<div ref={panel} id={id} className="ov-menu ov-audio-menu" role="dialog" aria-label="Live audio" tabIndex={-1} style={position}
+      onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}>
       {settings && <DevicePickers settings={settings} running layout="overlay" />}
       {!settings && !error && <span role="status">Loading audio devices…</span>}
       {error && <Banner tone="danger">{error}</Banner>}

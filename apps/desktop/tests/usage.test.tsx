@@ -9,27 +9,91 @@ import { ipc } from "./ipc";
 const live = (id = "s1"): SessionView => ({ ...initial, sessionId: id, running: true, connection: { state: "live", session_id: id, resumed: false } });
 const totals = (sessionId: string | null, seconds = 60, total = 600): UsageTotals => ({ tracking_only: true, measurement: "connected-v1", as_of: "2026-11-23T12:00:00Z", total_seconds: total, total_minutes: total / 60, total_sessions: 2, session_id: sessionId, session_seconds: sessionId ? seconds : null, session_minutes: sessionId ? seconds / 60 : null, last_connected_at: "2026-11-23T11:59:50Z" });
 const tick = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const openCredits = vi.fn();
 
 afterEach(() => vi.useRealTimers());
 
 describe("confirmed consumed minutes", () => {
+  it("waits for a visible window before starting the foreground balance read", async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      ipc.api("GET", /^\/usage\/totals$/, () => totals(null));
+      render(<AccountUsageProvider account="payer" running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
+      await tick(30_000);
+      expect(ipc.apiCalls()).toHaveLength(0);
+      await act(async () => { visibility.mockReturnValue("visible"); document.dispatchEvent(new Event("visibilitychange")); });
+      await tick();
+      expect(ipc.calls.filter(call => call.cmd === "api_call").map(call => call.args.wake)).toEqual([true]);
+    } finally { visibility.mockRestore(); }
+  });
+
+  it("shows the login's last confirmed balance while the first visible read waits for the server", async () => {
+    vi.useFakeTimers();
+    let finish!: (result: UsageTotals) => void;
+    ipc.api("GET", /^\/usage\/totals$/, () => new Promise<UsageTotals>(resolve => { finish = resolve; }));
+    render(<AccountUsageProvider account="first" lastKnown={{ remaining_minutes: 32, as_of: totals(null).as_of }} running={false}><RemainingMinutes onOpen={openCredits} /><AccountUsage /></AccountUsageProvider>);
+    expect(screen.getByRole("button", { name: "Meeting credits, last known balance, 32 min left" })).toHaveTextContent("last known");
+    expect(screen.getByRole("group", { name: "Lifetime account usage" })).toHaveTextContent("Loading total usage");
+    await tick();
+    expect(ipc.calls.filter(call => call.cmd === "api_call").map(call => call.args.wake)).toEqual([true]);
+    await act(async () => finish({ ...totals(null), remaining_minutes: 28 }));
+    expect(screen.getByRole("button", { name: "Meeting credits, 28 min left" })).not.toHaveTextContent("last known");
+    await tick(30_000);
+    expect(ipc.calls.filter(call => call.cmd === "api_call").map(call => call.args.wake)).toEqual([true, false]);
+  });
+
+  it("immediately reads a new account while the previous read is pending and drops saved credit on an authorization failure", async () => {
+    vi.useFakeTimers();
+    let finish!: (result: UsageTotals) => void;
+    let calls = 0;
+    ipc.api("GET", /^\/usage\/totals$/, () => {
+      if (++calls === 1) return new Promise<UsageTotals>(resolve => { finish = resolve; });
+      throw new Error(calls === 2 ? "the API rejected the token; check it in Settings" : "network unavailable");
+    });
+    const view = render(<AccountUsageProvider account="first" running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
+    await tick();
+    view.rerender(<AccountUsageProvider account="second" lastKnown={{ remaining_minutes: 5, as_of: totals(null).as_of }} running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
+    expect(screen.getByRole("button", { name: /Meeting credits/ })).toHaveTextContent("last known");
+    await tick();
+    await act(async () => finish({ ...totals(null), remaining_minutes: 900 }));
+    expect(screen.getByRole("button", { name: "Meeting credits, Minutes unavailable" })).not.toHaveTextContent("last known");
+    await tick(30_000);
+    expect(screen.getByRole("button", { name: /Meeting credits/ })).not.toHaveTextContent("last known");
+  });
+
+  it("keeps the saved balance through temporary native token-refresh failures and drops it when the login expires", async () => {
+    vi.useFakeTimers();
+    let failure = "not signed in: Could not reach the server: connection timed out";
+    ipc.api("GET", /^\/usage\/totals$/, () => { throw new Error(failure); });
+    render(<AccountUsageProvider account="payer" lastKnown={{ remaining_minutes: 12, as_of: totals(null).as_of }} running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
+    await tick();
+    expect(screen.getByRole("button", { name: /Meeting credits/ })).toHaveAccessibleName("Meeting credits, last known balance, 12 min left");
+    failure = "not signed in: Google refused the token request: HTTP 503 temporarily_unavailable";
+    await tick(30_000);
+    expect(screen.getByRole("button", { name: /Meeting credits/ })).toHaveAccessibleName("Meeting credits, last known balance, 12 min left");
+    failure = "not signed in: the sign-in expired; sign in again under Settings";
+    await tick(30_000);
+    expect(screen.getByRole("button", { name: /Meeting credits/ })).toHaveAccessibleName("Meeting credits, Minutes unavailable");
+  });
+
   it("shares the confirmed balance across the title bar and account details, including the final partial minute", async () => {
     vi.useFakeTimers();
     let remaining = 69.5;
     ipc.api("GET", /^\/usage\/totals$/, () => ({ ...totals(null), assigned_minutes: 80, remaining_minutes: remaining }));
-    const view = render(<AccountUsageProvider account="payer" running><RemainingMinutes /><AccountUsage /></AccountUsageProvider>);
+    const view = render(<AccountUsageProvider account="payer" running><RemainingMinutes onOpen={openCredits} /><AccountUsage /></AccountUsageProvider>);
     await tick();
-    const balance = screen.getByRole("group", { name: "Meeting credits, 69 min left" });
-    expect(balance).toHaveAttribute("title", "69 min left\n80 minutes assigned to your account.");
+    const balance = screen.getByRole("button", { name: "Meeting credits, 69 min left" });
+    expect(balance).toHaveAttribute("title", "View credits and usage\n69 min left\n80 minutes assigned to your account.");
     expect(balance).toHaveAttribute("data-balance", "available");
     expect(screen.getByRole("group", { name: "Lifetime account usage" })).toHaveTextContent("80 minutes assigned");
     expect(ipc.apiCalls()).toHaveLength(1);
     remaining = 0.5;
     await tick(10_000);
-    expect(screen.getByRole("group", { name: "Meeting credits, Less than one minute left" })).toHaveAttribute("data-balance", "last-minute");
+    expect(screen.getByRole("button", { name: "Meeting credits, Less than one minute left" })).toHaveAttribute("data-balance", "last-minute");
     remaining = 0;
     await tick(10_000);
-    expect(screen.getByRole("group", { name: "Meeting credits, 0 min left" })).toHaveAttribute("data-balance", "empty");
+    expect(screen.getByRole("button", { name: "Meeting credits, 0 min left" })).toHaveAttribute("data-balance", "empty");
     view.unmount();
   });
 
@@ -37,16 +101,16 @@ describe("confirmed consumed minutes", () => {
     vi.useFakeTimers();
     let recorded: UsageTotals = { ...totals(null), assigned_minutes: 50, remaining_minutes: 40 };
     ipc.api("GET", /^\/usage\/totals$/, () => recorded);
-    const view = render(<AccountUsageProvider account="first" running={false}><RemainingMinutes /></AccountUsageProvider>);
+    const view = render(<AccountUsageProvider account="first" running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
     await tick();
-    expect(screen.getByRole("group", { name: "Meeting credits, 40 min left" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Meeting credits, 40 min left" })).toBeInTheDocument();
     recorded = totals(null);
-    view.rerender(<AccountUsageProvider account="second" running={false}><RemainingMinutes /></AccountUsageProvider>);
-    expect(screen.queryByRole("group", { name: "Meeting credits, 40 min left" })).not.toBeInTheDocument();
+    view.rerender(<AccountUsageProvider account="second" running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
+    expect(screen.queryByRole("button", { name: "Meeting credits, 40 min left" })).not.toBeInTheDocument();
     await tick();
-    expect(screen.getByRole("group", { name: "Meeting credits, Minutes unavailable" })).toBeInTheDocument();
-    view.rerender(<AccountUsageProvider running={false}><RemainingMinutes /></AccountUsageProvider>);
-    expect(screen.queryByRole("group", { name: "Meeting credits, Minutes unavailable" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Meeting credits, Minutes unavailable" })).toBeInTheDocument();
+    view.rerender(<AccountUsageProvider running={false}><RemainingMinutes onOpen={openCredits} /></AccountUsageProvider>);
+    expect(screen.queryByRole("button", { name: "Meeting credits, Minutes unavailable" })).not.toBeInTheDocument();
     await tick(30_000);
     expect(ipc.apiCalls()).toHaveLength(2);
     view.unmount();

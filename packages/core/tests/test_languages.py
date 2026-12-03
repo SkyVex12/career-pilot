@@ -1,6 +1,8 @@
 """Provider routing and script handling for the distinct spoken-language catalog."""
 
+import json
 import unicodedata
+from pathlib import Path
 
 import pytest
 
@@ -24,6 +26,19 @@ def test_catalog_counts_distinct_languages_without_locale_padding():
     assert {code for code in CALL_LANGUAGES if "-" in code} == {"zh-HK"}
     assert CALL_LANGUAGES["zh-HK"].name == "Chinese (Cantonese)"
     assert all(item.name and item.native_name for item in CALL_LANGUAGES.values())
+
+
+def test_bundled_desktop_choices_match_every_supported_language():
+    path = Path(__file__).resolve().parents[3] / "apps/desktop/src/callLanguages.json"
+    assert json.loads(path.read_text(encoding="utf-8")) == [
+        {
+            "id": code,
+            "name": item.name,
+            "native_name": item.native_name,
+            "direction": item.direction,
+        }
+        for code, item in CALL_LANGUAGES.items()
+    ]
 
 
 @pytest.mark.parametrize("language", CALL_LANGUAGES)
