@@ -68,6 +68,7 @@ def engine_for(settings_factory, *, architecture="adaptive", call=None, profile=
         digest=digest,
         pack=None,
         company_memory=None,
+        calendar_materials=None,
         emit=lambda cls, **fields: events.append((cls.__name__, fields)),
         log_entry=logs.append,
         store_text=lambda: True,
