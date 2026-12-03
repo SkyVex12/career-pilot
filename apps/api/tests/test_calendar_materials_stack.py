@@ -246,7 +246,7 @@ async def test_calendar_invitation_and_attachments_private_import_live_call_and_
     assert not context["auto_import_materials"]
     before = event.await_count
     for method, body in (("GET", None), ("POST", {}), ("POST", {"automatic": True})):
-        masked = await request(method, **({"json": body} if body is not None else {}))
+        masked = await request(method, json=body)
         assert masked.status_code == 200
         assert not masked.json()["sync_invitation_materials"]
         assert not masked.json()["auto_import_materials"]

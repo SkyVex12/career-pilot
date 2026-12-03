@@ -6,6 +6,7 @@ SetFont "Segoe UI" 9
 ShowInstDetails nevershow
 
 !include "${__FILEDIR__}\compact.nsh"
+!include "${__FILEDIR__}\calendar-shortcut.nsh"
 Var CoRubyFailureReason
 Var CoRubyCancelCaption
 
@@ -98,10 +99,24 @@ SectionEnd
 
 !define CORUBY_CALENDAR_SCHEME "Software\Classes\coruby-calendar"
 
+!macro CoRubyRegisterCalendarShortcut shortcut
+  !insertmacro IsShortcutTarget "${shortcut}" "$INSTDIR\${MAINBINARYNAME}.exe"
+  Pop $0
+  ${If} $0 = 1
+    !insertmacro CoRubySetCalendarToastCLSID "${shortcut}"
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}" "" "URL:CoRuby Calendar"
   WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}" "URL Protocol" ""
   WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" --calendar-reminder "%1"'
+  ; The updater keeps existing shortcuts. Upgrade their notification property
+  ; here as well as the shortcut written by a fresh installation.
+  !insertmacro CoRubyRegisterCalendarShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  ${If} $AppStartMenuFolder != ""
+    !insertmacro CoRubyRegisterCalendarShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

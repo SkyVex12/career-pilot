@@ -155,11 +155,13 @@ async def appointment_reminders(
         from app.calendar_appointments a
         left join app.calendar_appointment_setups s
           on s.account_id=a.account_id and s.appointment_id=a.id
-        where a.account_id=$1 and a.starts_at between now()-interval '1 day'
-                                                  and now()+interval '14 days'
+        where a.account_id=$1 and a.starts_at <= now()+interval '14 days'
+          and case when $2::boolean then not a.all_day and a.ends_at > now()
+                   else a.starts_at >= now()-interval '1 day' end
         order by a.id
     """,
         account,
+        all_meetings,
     )
     by_id: dict[UUID, dict[str, Any]] = {}
     for row in rows:

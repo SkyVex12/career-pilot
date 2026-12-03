@@ -455,7 +455,8 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
     </>;
   };
   return <>{standalone && <PageHeader title="Calendar" hideTitle />}
-    {reminderError && <Banner tone="warning">CoRuby couldn’t update your meeting reminders. Check Windows notification settings and reopen CoRuby.</Banner>}
+    {reminderError && <Banner tone="warning" action={<IconButton label="Retry scheduling reminders" icon={<Icon name="refresh" size={17} />}
+      onClick={() => notifyCalendarChanged()} />}>CoRuby couldn’t update your calendar reminders. Check your connection and Windows notification settings.</Banner>}
     <details className={`ui-disclosure meeting-preparation${standalone ? " calendar-page" : ""}`}
     open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary><Icon name="calendar" size={18} /><span>Meeting preparation</span><span className="ui-disclosure-meta">{connected ? `${connected} calendar${connected === 1 ? "" : "s"} connected` : "Optional calendar"}</span></summary>
@@ -529,6 +530,7 @@ function Meeting({ item, provider, connectionId, applications, sessions, onSaved
         application_id: application || null, session_id: session || null,
         unfinished_actions: [...new Set(actions.split("\n").map(value => value.trim()).filter(Boolean))],
       });
+      notifyCalendarChanged();
       const refreshed = await onSaved();
       // A successful save is still authoritative if the subsequent read fails. Keep the
       // edited values until fresh props arrive instead of restoring the previous snapshot.

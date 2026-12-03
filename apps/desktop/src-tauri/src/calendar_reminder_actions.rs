@@ -91,7 +91,7 @@ pub(super) fn bind(previous: &Tickets, plan: BTreeMap<String, Reminder>, now: i6
         .iter()
         .filter(|(_, ticket)| {
             let fire = ticket.reminder.fire_at_ms;
-            fire <= now && now <= fire.saturating_add(300_000)
+            fire <= now && now < ticket.reminder.expires_at_ms
         })
         .map(|(k, t)| (k.clone(), t.clone()))
         .collect();
@@ -112,7 +112,7 @@ pub(super) fn bind(previous: &Tickets, plan: BTreeMap<String, Reminder>, now: i6
 pub(super) fn consume(tickets: &mut Tickets, token: Uuid, now: i64) -> Option<ReminderAction> {
     let key = tickets.iter().find(|(_, t)| t.token == token).map(|(key, _)| key.clone())?;
     let reminder = &tickets.get(&key)?.reminder;
-    if now < reminder.fire_at_ms || now > reminder.fire_at_ms.saturating_add(300_000) {
+    if now < reminder.fire_at_ms || now >= reminder.expires_at_ms {
         return None;
     }
     let (event_key, _) = key.rsplit_once('-')?;

@@ -30,6 +30,36 @@ def schedule():
     }
 
 
+async def test_timed_reminder_actions_include_an_ongoing_multiday_appointment(api: Api):
+    owner, home = api.user()
+    await ok(api, home, "GET", "/v1/me")
+    now = datetime.now(UTC).replace(microsecond=0)
+    spans = {
+        "ongoing": (now - timedelta(days=2), now + timedelta(hours=1)),
+        "ended": (now - timedelta(hours=4), now - timedelta(hours=1)),
+        "later": (now + timedelta(days=15), now + timedelta(days=16)),
+    }
+    for title, (start, end) in spans.items():
+        await ok(
+            api,
+            home,
+            "PUT",
+            f"{ROOT}/appointments/{uuid4()}",
+            json={
+                "title": title,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "call_context": {"mode": "meeting", "employer_id": None},
+            },
+        )
+    (action,) = (await ok(api, home, "GET", ROOT + "/reminders"))["items"]
+    assert action["title"] == "ongoing"
+    assert action["setup_profile_id"] == str(owner)
+    assert datetime.fromisoformat(action["end"]) == spans["ongoing"][1]
+    (legacy,) = (await ok(api, home, "GET", ROOT + "/interview-reminders"))["items"]
+    assert datetime.fromisoformat(legacy["start"]) == spans["ended"][0]
+
+
 async def test_account_appointments_without_connections_atomic_retry_and_concurrency(api: Api):
     owner, home = api.user()
     await ok(api, home, "GET", "/v1/me")

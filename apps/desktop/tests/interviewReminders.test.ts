@@ -20,6 +20,7 @@ describe("calendar reminders", () => {
     expect(await calendarReminderKey(event)).toBe(digest);
     expect(plan).toEqual([15, 10, 5].map(minutesBefore => ({
       key: `${digest}-${minutesBefore}`, fireAtMs: start - minutesBefore * minute, minutesBefore, action: "setup",
+      expiresAtMs: minutesBefore === 5 ? Date.parse(event.end) : start - (minutesBefore - 5) * minute,
     })));
     const wire = JSON.stringify(plan);
     for (const field of [event.connection_id, event.calendar_id, event.instance_id, event.title]) {
@@ -54,6 +55,7 @@ describe("calendar reminders", () => {
   it("skips all-day events, invalid instants and incomplete identities", async () => {
     const invalid = [
       { all_day: true }, { start: "2026-12-03" }, { start: "2026-12-03T10:00:00" }, { start: "invalid" },
+      { end: event.start }, { end: "2026-12-03T14:59:00Z" }, { end: "invalid" }, { end: "2026-12-04" },
       { connection_id: "" }, { calendar_id: "" }, { instance_id: "" },
     ];
     expect(await buildInterviewReminderPlan(invalid.map((data, i) => ({ ...event, instance_id: String(i), ...data })), now)).toEqual([]);
@@ -84,7 +86,8 @@ describe("calendar reminders", () => {
     const cancelled = { ...event, instance_id: "cancelled" };
     const original = await buildInterviewReminderPlan([event, cancelled], now);
     const originalEvent = await buildInterviewReminderPlan([event], now);
-    const moved = { ...event, title: "New title", setup_mode: "work" as const, setup_profile_id: profile, start: new Date(start + 90 * minute).toISOString() };
+    const moved = { ...event, title: "New title", setup_mode: "work" as const, setup_profile_id: profile,
+      start: new Date(start + 90 * minute).toISOString(), end: new Date(start + 120 * minute).toISOString() };
     const replacement = await buildInterviewReminderPlan([moved], now);
     expect(replacement.map(entry => entry.key)).toEqual(originalEvent.map(entry => entry.key));
     expect(replacement.map(entry => entry.fireAtMs)).toEqual(originalEvent.map(entry => entry.fireAtMs + 90 * minute));

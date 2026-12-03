@@ -4,6 +4,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { InterviewReminderEvent } from "../src/interviewReminders";
 import { useInterviewReminders } from "../src/useInterviewReminders";
+import { useProfiles } from "../src/profiles";
 import { ipc } from "./ipc";
 
 const host = vi.hoisted(() => ({ native: true }));
@@ -59,6 +60,7 @@ it.each([
   expect(plans()).toEqual([{ accountScope: scope, reminders: [15, 10, 5].map(minutesBefore => ({
     key: expect.stringMatching(new RegExp(`^[a-f0-9]{64}-${minutesBefore}$`)),
     fireAtMs: Date.parse(event.start) - minutesBefore * 60_000, minutesBefore, action: "start",
+    expiresAtMs: minutesBefore === 5 ? Date.parse(event.end) : Date.parse(event.start) - (minutesBefore - 5) * 60_000,
   })) }]);
 });
 
@@ -123,6 +125,37 @@ it("clears the scheduling-error indicator when Windows accepts a later reconcili
   await notify("online");
   await waitFor(() => expect(result.current).toBe(false));
   expect(plans()).toHaveLength(2);
+});
+
+it("shows an initial snapshot failure until a calendar refresh successfully schedules reminders", async () => {
+  ipc.api("GET", route, () => { throw Error("offline"); });
+  const { result } = renderHook(() => useInterviewReminders(accountScope));
+  await waitFor(() => expect(result.current).toBe(true));
+  expect(plans()).toHaveLength(0);
+  ipc.api("GET", route, () => ({ items: events() }));
+  await notify("copilot:calendar-changed");
+  await waitFor(() => expect(result.current).toBe(false));
+  expect(plans()).toHaveLength(1);
+});
+
+it("updates reminder actions in focus when access to the profile that owns the setup is revoked", async () => {
+  let hasAccess = true;
+  const me = { id: "me", me: true, name: "Me" }, work = { id: "work", me: false, name: "Work" };
+  ipc.api("GET", /^\/profiles$/, () => ({ items: hasAccess ? [me, work] : [me] }));
+  ipc.api("GET", route, () => ({ items: events().map(event => hasAccess ? event : { ...event, setup_profile_id: null }) }));
+  const { result } = renderHook(() => {
+    useInterviewReminders(accountScope);
+    return useProfiles(true, null, accountScope);
+  });
+  await waitFor(() => expect(result.current.state.profiles).toHaveLength(2));
+  await waitFor(() => expect(plans()).toHaveLength(1));
+  await act(async () => result.current.reload());
+  expect(reads()).toHaveLength(1);
+  hasAccess = false;
+  await act(async () => result.current.reload());
+  await waitFor(() => expect(plans()).toHaveLength(2));
+  expect(plans()[1].reminders).toEqual([15, 10, 5].map(minutesBefore =>
+    expect.objectContaining({ minutesBefore, action: "setup" })));
 });
 
 it("discards an empty response from the retired login revision when a new login is ready", async () => {

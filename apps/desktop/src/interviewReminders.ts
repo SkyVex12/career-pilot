@@ -19,6 +19,7 @@ export type InterviewReminderEvent = {
 export type InterviewReminder = {
   key: string;
   fireAtMs: number;
+  expiresAtMs: number;
   minutesBefore: (typeof leadMinutes)[number];
   action: "start" | "setup";
 };
@@ -58,13 +59,16 @@ export async function buildInterviewReminderPlan(events: readonly InterviewRemin
   const plans = await Promise.all(Array.from(occurrences.values(), async event => {
     if (event.all_day !== false) return [];
     const start = instant(event.start);
-    if (!Number.isFinite(start) || start - 5 * minuteMs <= nowMs) return [];
+    const end = instant(event.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || start - 5 * minuteMs <= nowMs) return [];
     const key = await calendarReminderKey(event);
     const action = calendarReminderAction(event);
     const reminders: InterviewReminder[] = [];
     for (const minutesBefore of leadMinutes) {
       const fireAtMs = start - minutesBefore * minuteMs;
-      if (fireAtMs > nowMs) reminders.push({ key: `${key}-${minutesBefore}`, fireAtMs, minutesBefore, action });
+      if (fireAtMs <= nowMs) continue;
+      const expiresAtMs = minutesBefore === 5 ? end : fireAtMs + 5 * minuteMs;
+      reminders.push({ key: `${key}-${minutesBefore}`, fireAtMs, expiresAtMs, minutesBefore, action });
     }
     return reminders;
   }));

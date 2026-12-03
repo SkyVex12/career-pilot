@@ -17,6 +17,7 @@ pub(crate) struct Reminder {
     key: String,
     fire_at_ms: i64,
     minutes_before: u8,
+    expires_at_ms: i64,
     action: Action,
 }
 
@@ -180,11 +181,18 @@ mod native {
             let Some((key, lead)) = reminder.key.rsplit_once('-') else {
                 return Err("Invalid calendar reminder.".into());
             };
+            let next_reminder = reminder.fire_at_ms.saturating_add(300_000);
+            let valid_expiry = match reminder.minutes_before {
+                5 => reminder.expires_at_ms > next_reminder,
+                10 | 15 => reminder.expires_at_ms == next_reminder,
+                _ => false,
+            };
             if key.len() != 64
                 || !key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 || lead != reminder.minutes_before.to_string()
-                || !matches!(reminder.minutes_before, 5 | 10 | 15)
+                || !valid_expiry
                 || windows_time(reminder.fire_at_ms.saturating_add(900_000)).is_none()
+                || windows_time(reminder.expires_at_ms).is_none()
             {
                 return Err("Invalid calendar reminder.".into());
             }
@@ -283,7 +291,7 @@ mod native {
                 };
                 toast.SetGroup(&group)?;
                 toast.SetTag(&HSTRING::from(tag))?;
-                toast.SetExpirationTime(&expiration(fire_at + 300_000)?)?;
+                toast.SetExpirationTime(&expiration(ticket.reminder.expires_at_ms)?)?;
                 // Windows delivers scheduled toasts even after the app exits and applies the
                 // user's system notification / Do Not Disturb settings at delivery time.
                 if let Err(error) = notifier.AddToSchedule(&toast)
@@ -434,6 +442,11 @@ mod native {
                 key: format!("{:x}-{minutes_before}", Sha256::digest(key)),
                 fire_at_ms,
                 minutes_before,
+                expires_at_ms: fire_at_ms.saturating_add(if minutes_before == 5 {
+                    3_900_000
+                } else {
+                    300_000
+                }),
                 action: Action::Setup,
             }
         }
@@ -482,9 +495,9 @@ mod native {
             assert!(actions::activation_token(&format!("{uri}?action=start")).is_none());
             assert!(actions::consume(&mut ready, ticket.token, 3000).is_none());
             assert!(actions::consume(&mut ready, start.token, 2999).is_none());
-            assert!(actions::consume(&mut ready, start.token, 303001).is_none());
-            let (mut delivered, _) = actions::bind(&ready, Plan::new(), 3500);
-            let intent = actions::consume(&mut delivered, start.token, 3500).unwrap();
+            assert!(actions::consume(&mut ready, start.token, event.expires_at_ms + 1).is_none());
+            let (mut delivered, _) = actions::bind(&ready, Plan::new(), 303001);
+            let intent = actions::consume(&mut delivered, start.token, 303001).unwrap();
             assert_eq!(intent.event_key, event.key.split('-').next().unwrap());
             assert_eq!(intent.start_ms, 303000);
             assert_eq!(intent.action, Action::Start);

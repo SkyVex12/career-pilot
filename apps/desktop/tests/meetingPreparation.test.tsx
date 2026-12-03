@@ -144,6 +144,13 @@ it("loads calendar context only when opened and applies a confirmed match withou
   expectActionIcon(apply);
   fireEvent.click(apply);
   expect(onChoose).toHaveBeenCalledWith("Acme interview","app");
+  const reschedule = vi.fn();
+  ipc.api("PUT", /^\/calendars\/google\/context$/, () => ({ saved: true }));
+  window.addEventListener("copilot:calendar-changed", reschedule, { once: true });
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Save meeting context" }));
+    await waitFor(() => expect(reschedule).toHaveBeenCalledOnce());
+  } finally { window.removeEventListener("copilot:calendar-changed", reschedule); }
   expect(ipc.calls.some(c => ["start_session","open_session"].includes(c.cmd))).toBe(false);
 });
 it.each([[false, false], [true, true]])("requests invitation access when connecting a new Outlook account (standalone=%s, additional=%s)", async (standalone, additional) => {
