@@ -10,7 +10,7 @@ import { useDataActivity } from "./usePolling";
 import { ConversationView, ViewControls } from "./ConversationView";
 import { useViewPrefs } from "./viewPreferences";
 import { fromReplay } from "./session";
-import { when } from "./shared";
+import { sessionDateTime } from "./shared";
 import { OUTPUT_TITLES, isSummaryNotice, outputsInOrder, pollSession, transcriptRows, waitingText, type PollState, type TranscriptRow } from "./postcall";
 import { Banner, Button, Card, ConfirmDialog, EmptyState, Field, Menu, PageHeader, Skeleton, SkeletonList, Spinner, Tabs, Textarea, useToast } from "./ui";
 import { canEditInterviewIdentity, InterviewContext, missingIdentityAction, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
@@ -372,11 +372,10 @@ function CallReplay({ replay }: { replay: Replay }) {
   );
 }
 
-function facts(s: Detail): string {
-  const parts: string[] = [];
-  if (s.started_at) parts.push(when(s.started_at));
-  if (s.billed_seconds != null && s.ended_at) parts.push(`${Math.max(1, Math.round(s.billed_seconds / 60))} min`);
-  return parts.join(" · ");
+function facts(s: Detail) {
+  const duration = s.billed_seconds != null && s.ended_at ? `${Math.max(1, Math.round(s.billed_seconds / 60))} min` : "";
+  if (!s.started_at) return duration;
+  return <><time dateTime={s.started_at}>{sessionDateTime(s.started_at)}</time>{duration && ` · ${duration}`}</>;
 }
 
 /** Format the stored output without interpreting HTML or inventing section content. */

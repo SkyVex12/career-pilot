@@ -156,18 +156,34 @@ export function sessionStatusLabel(row: Call): string {
   return labels[status] ?? status;
 }
 
-export function historyMetadata(row: Call): string {
+export function monthDayTime(value: string, locale?: string): string {
+  return new Date(value).toLocaleString(locale, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+export function historyMetadata(row: Call, locale?: string): string {
   const duration =
     row.mode === "mock_interview"
       ? row.elapsed_seconds
       : row.ended_at
         ? row.billed_seconds
         : undefined;
-  return duration == null
-    ? ""
-    : duration < 60
-      ? "Under 1 min"
-      : `${Math.round(duration / 60)} min`;
+  const durationText =
+    duration == null
+      ? ""
+      : duration < 60
+        ? "Under 1 min"
+        : `${Math.round(duration / 60)} min`;
+  const status = row.practice_status || row.status;
+  const progress =
+    status === "finished" || status === "ready" ? "" : sessionStatusLabel(row);
+  return [monthDayTime(row.started_at, locale), durationText, progress]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 export function historyDetailPath(row: HistorySelection): string {

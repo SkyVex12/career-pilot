@@ -48,8 +48,8 @@ test("ordinary sessions and mock interviews share history rows and open their ow
   });
   assert.equal(sessionModeLabel(work.mode), "Work");
   assert.equal(sessionModeLabel(mock.mode), "Mock interview");
-  assert.equal(historyMetadata(work), "5 min");
-  assert.equal(historyMetadata(mock), "2 min");
+  assert.match(historyMetadata(work), / · 5 min$/);
+  assert.match(historyMetadata(mock), / · 2 min$/);
   assert.equal(sessionStatusLabel(mock), "Completed");
   assert.equal(historyDetailPath(work), "/sessions/same-id");
   assert.equal(historyDetailPath(mock), "/practice/sessions/same-id");
@@ -91,6 +91,45 @@ test("ordinary sessions and mock interviews share history rows and open their ow
   assert.throws(
     () => parseHistoryDetail(work, { ...work, mode: "interview" }),
     /different saved session/,
+  );
+});
+
+test("history shows local month, day, and time with a duration or unfinished status", () => {
+  const started_at = new Date(2026, 11, 3, 8, 8).toISOString();
+  const ended_at = new Date(2026, 11, 3, 8, 13).toISOString();
+  const row = {
+    id: "s",
+    title: "",
+    mode: "interview",
+    status: "ready",
+    started_at,
+    ended_at,
+    billed_seconds: 300,
+  };
+  const timestamp = "Dec 3, 8:08 AM";
+  assert.equal(historyMetadata(row, "en-US"), timestamp + " · 5 min");
+  const mock = {
+    ...row,
+    mode: "mock_interview",
+    elapsed_seconds: 80,
+    practice_status: "finished",
+  };
+  assert.equal(historyMetadata(mock, "en-US"), timestamp + " · 1 min");
+  assert.equal(
+    historyMetadata({ ...row, status: "live", ended_at: null }, "en-US"),
+    timestamp + " · In progress",
+  );
+  assert.equal(
+    historyMetadata({ ...row, status: "processing" }, "en-US"),
+    timestamp + " · 5 min · Processing",
+  );
+  assert.equal(
+    historyMetadata({ ...mock, practice_status: "failed" }, "en-US"),
+    timestamp + " · 1 min · Needs attention",
+  );
+  assert.equal(
+    historyMetadata({ ...mock, practice_status: "paused" }, "en-US"),
+    timestamp + " · 1 min · Paused",
   );
 });
 

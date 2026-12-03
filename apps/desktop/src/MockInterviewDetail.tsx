@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { POLL_READ, request, type HistorySession, type ReadPolicy } from "./api";
-import { InterviewContext, minutes, mockStatusBadge, sessionLabels } from "./calls";
+import { historyStatus, InterviewContext, minutes, sessionLabels } from "./calls";
 import { openPractice } from "./Practice";
 import type { PracticeComparison, PracticeFeedbackData, PracticeQuestion, PracticeSession } from "./practiceReviewTypes";
 import { SessionReviewHeader, SessionTranscript } from "./SessionDetail";
-import { plural, when } from "./shared";
-import { Badge, Banner, Button, ConfirmDialog, Dialog, EmptyState, Menu, SkeletonList, Tabs } from "./ui";
+import { plural, sessionDateTime } from "./shared";
+import { Banner, Button, ConfirmDialog, Dialog, EmptyState, Menu, SkeletonList, Tabs } from "./ui";
 import { usePolling } from "./usePolling";
 
 export function MockInterviewDetail({ sessionId, item, labelsFor, running, onClose, onDeleted, onChanged }: {
@@ -67,7 +67,7 @@ export function MockInterviewDetail({ sessionId, item, labelsFor, running, onClo
     title: session?.setup.topic ?? item?.title, job_id: session?.setup.application_id ?? item?.job_id });
   const started = item?.started_at ?? session?.created_at;
   const duration = session ? minutes({ ended_at: null, billed_seconds: 0, elapsed_seconds: session.elapsed_seconds }) : "";
-  const badge = session && mockStatusBadge(session.status);
+  const details = [duration, session?.spoken_language, session && historyStatus(session.status)].filter(Boolean).join(" · ");
   const resume = (questionId?: string) => openPractice({ session_id: sessionId, ...(questionId && { question_id: questionId }) });
   const finished = session?.status === "finished";
   const transcript = session?.questions.flatMap((question, index) => [
@@ -77,9 +77,8 @@ export function MockInterviewDetail({ sessionId, item, labelsFor, running, onClo
 
   return <article className="session-detail">
     <SessionReviewHeader title={title} mode="mock_interview" meta={<>
-      <InterviewContext company={item?.company} context={context} />{context && (started || duration || session?.spoken_language) && " · "}
-      {[started && when(started), duration, session?.spoken_language].filter(Boolean).join(" · ")}
-      {badge && <> <Badge tone={badge.tone}>{badge.text}</Badge></>}
+      <InterviewContext company={item?.company} context={context} />{context && (started || details) && " · "}
+      {started && <time dateTime={started}>{sessionDateTime(started)}</time>}{started && details && " · "}{details}
     </>} onClose={onClose} actions={session && <>
       {!finished && <Button disabled={running || busy} onClick={() => resume()}>
         {session.status === "failed" ? "Retry interview" : "Resume interview"}

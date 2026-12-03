@@ -2,15 +2,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type LiveSession, type HistorySession } from "./api";
 import { useCatalog } from "./Applications";
-import { useOnShow, when } from "./shared";
+import { sessionDateTime, useOnShow } from "./shared";
 import { SessionDetail } from "./SessionDetail";
 import { MockInterviewDetail } from "./MockInterviewDetail";
-import { canEditInterviewIdentity, InterviewContext, LiveNow, minutes, missingIdentityAction, mockStatusBadge, SESSION_TYPES, sessionIdentity, sessionLabels, SessionTypeBadge, statusBadge } from "./calls";
-import { Badge, Button, EmptyState, Input, List, ListRow, ListState, PageHeader, SegmentedControl, Select } from "./ui";
+import { canEditInterviewIdentity, historyStatus, InterviewContext, LiveNow, minutes, missingIdentityAction, SESSION_TYPES, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
+import { Button, EmptyState, Input, List, ListRow, ListState, PageHeader, SegmentedControl, Select } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./feature-pages.css";
 
-export { MODE_LABEL, minutes, sessionLabels, statusBadge } from "./calls";
+export { MODE_LABEL, minutes, sessionLabels } from "./calls";
 
 const STATES = [
   ["all", "All"],
@@ -198,7 +198,7 @@ export function History({
       if (view.kind === "mock_interview" && s.mode !== "mock_interview") return false;
       if (view.kind === "work" && s.mode !== "meeting" && s.mode !== "standup") return false;
       const { title, context } = labelsFor(s);
-      const searchable = [title, context, SESSION_TYPES[s.mode]?.name, s.platform, s.started_at?.slice(0, 10), s.started_at && when(s.started_at)].join(" ").toLocaleLowerCase();
+      const searchable = [title, context, SESSION_TYPES[s.mode]?.name, s.platform, s.started_at?.slice(0, 10), s.started_at && sessionDateTime(s.started_at)].join(" ").toLocaleLowerCase();
       return words.every(word => searchable.includes(word));
     });
     return legacy && view.order === "oldest" ? matches.reverse() : matches;
@@ -213,10 +213,8 @@ export function History({
   if (!ready) {
     return (
       <>
-        <PageHeader title="Session history" />
-        <EmptyState icon={<Icon name="history" size={28} />} title="Sign in to see your sessions" action={onSignIn && <Button variant="primary" onClick={onSignIn}>Open settings</Button>}>
-          Your sessions, summaries, and transcripts appear here once you are signed in.
-        </EmptyState>
+        <PageHeader title="Session history" hideTitle />
+        <EmptyState icon={<Icon name="history" size={28} />} title="Sign in to see your sessions" action={onSignIn && <Button variant="primary" onClick={onSignIn}>Open settings</Button>} />
       </>
     );
   }
@@ -250,7 +248,7 @@ export function History({
 
   return (
     <div className="history-workspace feature-page">
-      <PageHeader title="Session history" />
+      <PageHeader title="Session history" hideTitle />
       <div className="history-summary-line">
         <div className="history-counts ui-num" role="group" aria-label={loadedOnly ? "Loaded session summary" : "Session summary"}>
           {total !== undefined && <>
@@ -295,7 +293,7 @@ export function History({
         {(items) => (
           <List label="Session history">
             {items.map((s) => {
-              const b = s.mode === "mock_interview" ? mockStatusBadge(s.practice_status) : statusBadge(s.status);
+              const status = historyStatus(s.mode === "mock_interview" ? s.practice_status : s.status);
               const { title, context } = labelsFor(s);
               const names = identityFor(s);
               const addIdentity = canEditInterviewIdentity(s) && !resolving(s) ? missingIdentityAction(names) : null;
@@ -312,8 +310,8 @@ export function History({
                   className={addIdentity ? "history-missing-identity" : undefined}
                   trailing={
                     <>
-                      <time dateTime={s.started_at ?? undefined}>{s.started_at ? when(s.started_at) : "Date unavailable"}</time>
-                      <span className="history-row-status"><span className="ui-num">{minutes(s)}</span><Badge tone={b.tone}>{b.text}</Badge></span>
+                      <time dateTime={s.started_at ?? undefined}>{s.started_at ? sessionDateTime(s.started_at) : "Date unavailable"}</time>
+                      <span className="history-row-status"><span className="ui-num">{minutes(s)}</span>{status && <span>{status}</span>}</span>
                     </>
                   }
                 />

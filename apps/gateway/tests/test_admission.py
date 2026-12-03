@@ -264,11 +264,11 @@ async def test_admission_links_loaded_interview_pack_only_in_selected_job(databa
         manual = await DurableSession.acquire(
             pool, uuid4(), workspace, actor, metadata={**metadata(), "mode": "interview", **entered}
         )
-        assert tuple(
-            await admin.fetchrow(
-                "select interview_role,interview_company from app.sessions where id=$1", manual.sid
-            )
-        ) == ("Planner", "Sample")
+        identity = await admin.fetchrow(
+            "select interview_role,interview_company from app.sessions where id=$1", manual.sid
+        )
+        assert identity is not None
+        assert (identity["interview_role"], identity["interview_company"]) == ("Planner", "Sample")
         for job_id, workspace_id in (
             (job, workspace),
             (other_job, workspace),

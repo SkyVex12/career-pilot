@@ -23,6 +23,7 @@ import {
 import {
   meetingContext,
   meetingKey,
+  monthDayTime as when,
   historyDetailPath,
   historyLabels,
   canEditInterviewIdentity,
@@ -54,13 +55,6 @@ import { CalendarConnections } from "./CalendarConnections";
 import { clearCalendarPreparation, type CalendarChange } from "./calendarData";
 import { FloatingNotice } from "./FloatingNotice";
 import { remoteSpeakerLabel } from "../shared/speaker";
-const when = (date: string) =>
-  new Date(date).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 const heading = { fontSize: 17, lineHeight: 24, fontWeight: "600" as const };
 
 export function History({
@@ -490,7 +484,7 @@ export function History({
         subtitle={
           selected
             ? call
-              ? [when(call.started_at), detail?.context, historyMetadata(call)]
+              ? [detail?.context, historyMetadata(call)]
                   .filter(Boolean)
                   .join(" · ")
               : "Loading your saved conversation"
@@ -527,10 +521,6 @@ export function History({
           {opening ? <Loading label="Opening saved session..." /> : null}
           {call ? (
             <>
-              <Badge
-                label={sessionStatusLabel(call)}
-                tone={call.status === "ready" ? "success" : "neutral"}
-              />
               {canEditIdentity && detail ? (
                 identityDraft ? (
                   <Card>
@@ -803,8 +793,7 @@ export function History({
                 type.label,
                 companyLine,
                 context,
-                sessionStatusLabel(c),
-                when(c.started_at),
+                historyMetadata(c),
               ]
                 .filter(Boolean)
                 .join(", ")}
@@ -821,17 +810,9 @@ export function History({
               {companyLine ? (
                 <Txt style={{ fontWeight: "600" }}>{companyLine}</Txt>
               ) : null}
-              <Row>
-                <Badge
-                  label={sessionStatusLabel(c)}
-                  tone={c.status === "ready" ? "success" : "neutral"}
-                />
-                <Txt muted style={{ fontSize: 13 }}>
-                  {[context, when(c.started_at), historyMetadata(c)]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Txt>
-              </Row>
+              <Txt muted style={{ fontSize: 13 }}>
+                {[context, historyMetadata(c)].filter(Boolean).join(" · ")}
+              </Txt>
             </ActionCard>
           ))}
           {cursor || before ? (

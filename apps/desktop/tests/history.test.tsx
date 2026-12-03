@@ -4,13 +4,24 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { HistorySession, SessionDetail as Detail, SessionItem } from "../src/api";
 import { CatalogProvider, useCatalog } from "../src/Applications";
-import { History, minutes, sessionLabels, statusBadge } from "../src/History";
+import { History, minutes, sessionLabels } from "../src/History";
+import { historyStatus } from "../src/calls";
 import { SessionNoteDrafts } from "../src/SessionNoteDrafts";
 import { SessionDetail } from "../src/SessionDetail";
 import { ToastProvider } from "../src/ui";
 import { ipc, pending } from "./ipc";
 
 const iso = "2026-10-29T19:29:00Z";
+const displayedDate = new Intl.DateTimeFormat(undefined, {
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+}).format(new Date(iso));
+
+function expectSessionTime(element: HTMLElement) {
+  const time = element.querySelector("time");
+  expect(time).toHaveAttribute("datetime", iso);
+  expect(time?.textContent).toBe(displayedDate);
+  expect(time).not.toHaveTextContent("2026");
+}
 const call = (id: string, mode: SessionItem["mode"], title: string | null, status: SessionItem["status"] = "ready", employer: string | null = null): SessionItem => ({
   id,
   mode,
@@ -82,13 +93,16 @@ describe("History list", () => {
     expect(mock).toHaveTextContent("Northwind · Team leadership");
     expect(mock).toHaveAccessibleName(/Mock interview/);
     expect(mock).toHaveTextContent("2 min");
-    expect(mock).toHaveTextContent("Completed");
+    expect(within(list).queryByText(/^(Ready|Completed)$/)).toBeNull();
+    expectSessionTime(mock);
     await chooseKind("Mock interviews");
     expect(within(list).queryByText("Planning")).toBeNull();
     await userEvent.click(mock);
     await screen.findByRole("heading", { name: "Engineering lead" });
     expect(screen.getByTitle("Mock interview")).toBeVisible();
     expect(await screen.findByRole("tablist", { name: "Session review" })).toBeVisible();
+    expect(screen.queryByText(/^(Ready|Completed)$/)).toBeNull();
+    expectSessionTime(screen.getByRole("article"));
     expect(screen.queryByRole("combobox", { name: /history/i })).toBeNull();
     expect(ipc.apiCalls("POST")).toHaveLength(0);
     await userEvent.click(screen.getByRole("button", { name: "View original transcript" }));
@@ -125,7 +139,7 @@ describe("History list", () => {
       expect(resume.mock.calls[1][0].detail).toEqual({ session_id: mockRow.id, question_id: "q1" });
       await userEvent.click(screen.getByRole("button", { name: "← Session history" }));
       mount.rerender(<ToastProvider><History running={false} liveId={null} onOpenLive={async () => {}} focusMock={{ id: mockRow.id, n: 1 }} /></ToastProvider>);
-      expect(await screen.findByRole("heading", { name: "Session history" })).toBeVisible();
+      expect(await screen.findByRole("heading", { name: "Session history" })).toHaveClass("ui-visually-hidden");
       expect(screen.queryByRole("tab", { name: "Transcript" })).toBeNull();
     } finally {
       window.removeEventListener("copilot:open-practice", resume);
@@ -173,7 +187,7 @@ describe("History list", () => {
     await userEvent.type(screen.getByRole("textbox", { name: "Session notes" }), "Follow up next week");
     result.rerender(tree(false));
     result.rerender(tree(true));
-    expect(await screen.findByRole("heading", { name: "Session history" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Session history" })).toHaveClass("ui-visually-hidden");
     expect(screen.queryByRole("tab", { name: "Notes" })).not.toBeInTheDocument();
     await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
     await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
@@ -226,7 +240,8 @@ describe("History list", () => {
     const list = await screen.findByRole("list", { name: "Session history" });
     expect(within(list).getByText("Northwind technical")).toBeInTheDocument();
     expect(await within(list).findByRole("button", { name: /Standup Fernhill Logistics/ })).toBeInTheDocument();
-    expect(within(list).getByText("Processing")).toBeInTheDocument();
+    expect(within(list).getByText("Processing")).toBeVisible();
+    expect(within(list).getByText("Processing").closest(".ui-badge")).toBeNull();
     const summary = screen.getByRole("group", { name: "Loaded session summary" });
     expect(summary).toHaveTextContent("2 sessions loaded");
     expect(summary).toHaveTextContent("2 completed");
@@ -272,8 +287,9 @@ describe("History list", () => {
     const work = within(list.getByRole("button", { name: /Planning Work/ }));
     expect(work.getByText("AssetPanda", { exact: true })).toBeVisible();
     const bannerTitle = await screen.findByText("Live now: Job interview");
-    const liveNow = within(bannerTitle.closest<HTMLElement>('[role="status"]')!);
-    expect(liveNow.getByTitle("Live job interview")).toBeVisible();
+    const liveNow = bannerTitle.closest<HTMLElement>('[role="status"]')!;
+    expect(within(liveNow).getByTitle("Live job interview")).toBeVisible();
+    expectSessionTime(liveNow);
     const search = screen.getByRole("searchbox", { name: "Search sessions" });
     await userEvent.type(search, "mock");
     expect(list.getAllByRole("listitem")).toHaveLength(1);
@@ -284,6 +300,19 @@ describe("History list", () => {
     await userEvent.click(list.getByRole("button", { name: /Job interview/ }));
     expect(await screen.findByRole("heading", { name: "Job interview" })).toBeVisible();
     expect(screen.getByTitle("Live job interview")).toBeVisible();
+    expectSessionTime(screen.getByRole("article"));
+  });
+
+  it("finds a session by its displayed local month, day and time", async () => {
+    routes([call("one", "meeting", "Operations review"), {
+      ...call("two", "meeting", "Design review"), started_at: "2026-11-05T09:08:00Z",
+    }]);
+    view();
+    const list = within(await screen.findByRole("list", { name: "Session history" }));
+    expectSessionTime(list.getByRole("button", { name: /Operations review/ }));
+    await userEvent.type(screen.getByRole("searchbox", { name: "Search sessions" }), displayedDate);
+    expect(list.getAllByRole("listitem")).toHaveLength(1);
+    expect(list.getByRole("button", { name: /Operations review/ })).toBeVisible();
   });
 
   it("shows and searches the exact role and meeting names for calls at the same company", async () => {
@@ -801,7 +830,10 @@ describe("History helpers", () => {
     expect(sessionLabels({ mode: "meeting", title: "  ", job_title: "Team Lead", company: "Fernhill" })).toEqual({ title: "Team Lead", context: "Fernhill" });
     expect(minutes(call("a", "interview", null))).toBe("52 min");
     expect(minutes(call("a", "interview", null, "live"))).toBe("");
-    expect(statusBadge("processing")).toEqual({ tone: "warning", text: "Processing" });
+    expect(historyStatus("ready")).toBeNull();
+    expect(historyStatus("finished")).toBeNull();
+    expect(historyStatus("processing")).toBe("Processing");
+    expect(historyStatus("failed")).toBe("Needs attention");
   });
 });
 

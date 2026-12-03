@@ -18,7 +18,7 @@ import { LiveUsage } from "./Usage";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
-import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type CompanyDocument, type DeviceInfo, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type WorkspaceRequestScope } from "./api";
+import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type DeviceInfo, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type WorkspaceRequestScope } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
@@ -37,8 +37,8 @@ import { STOPPED, stopMessage, postCallFor, type SessionView } from "./session";
 import { clock } from "./postcall";
 import { isMac } from "./platform";
 import { defaultEmployer, packLabel } from "./workday";
-import { plural, useShowCount } from "./shared";
-import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, EmptyState, Field, HelpTip, IconButton, Input, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
+import { useShowCount } from "./shared";
+import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, Field, HelpTip, IconButton, Input, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
 
 import { GuestPicker } from "./GuestPicker";
 import { guestScope, invitePlannedGuests, type PlannedGuest } from "./guestStorage";
@@ -180,7 +180,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
   const num = (step: "resume" | "audio") => (step === "resume" ? 2 : 3) + (showLink ? 1 : 0);
   return (
     <>
-      <PageHeader title="Get ready for your first session" meta="A few steps, once. Settings has all of them later." />
+      <PageHeader title="Get ready for your first session" />
       <ol className="setup">
         <Step n={1} done={tokenSet} title="Sign in" doneText={signedInAs ?? (browserSignIn ? "Signed in" : "Dev token set")}>
           {browserSignIn ? (
@@ -331,12 +331,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const [agenda, setAgenda] = useState(initialContext?.agenda ?? "");
   const setupMode = atWorkMode(mode) ? "meeting" : "interview";
   const atWork = setupMode === "meeting";
-  const materials = useMaterials(atWork && tokenSet && dataActive ? employerId : "", shown);
-  const [materialIds, setMaterialIds] = useState<string[]>(initialContext?.material_ids ?? []);
   const baseResume = useBaseResume(tokenSet && dataActive, shown);
-  useEffect(() => {
-    if (materials.documents) setMaterialIds(ids => ids.filter(id => materials.documents!.some(d => d.id === id)));
-  }, [materials.documents]);
   const companyChosen = useRef(Boolean(initialContext));
   useEffect(() => {
     if (!employerId && work.employers && !companyChosen.current) setEmployerId(defaultEmployer(work.employers, read(LAST_COMPANY)));
@@ -364,7 +359,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     if (preset.calendarContext) {
       const context = preset.calendarContext;
       if (context.mode !== "interview") setEmployerId(context.employer_id ?? "");
-      setMaterialIds(context.material_ids ?? []); setAgenda(context.agenda ?? ""); setGuests(context.guests ?? []);
+      setAgenda(context.agenda ?? ""); setGuests(context.guests ?? []);
       if (context.store_transcript !== undefined) setConsent(context.store_transcript);
     }
   }, [preset]);
@@ -414,8 +409,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       if (!mounted.current || (calendar && !canLaunch.current)) return;
       const answers = { style: calendar?.answer_style ?? answerStyle, length: calendar?.response_length ?? responseLength };
       const workAgenda = calendar ? calendar.agenda : launchMode === "meeting" ? agenda : null;
-      const focusDocuments = calendar ? calendar.material_ids ?? [] : materialIds;
-      const launchDocuments = !calendar && launchMode === "interview" ? interviewDocumentIds : company ? focusDocuments : [];
+      const launchDocuments = !calendar && launchMode === "interview" ? interviewDocumentIds : [];
       const generalInterview = !calendar && launchMode === "interview" && !target;
       await api.startSession({ mode: launchMode, ...picked, meeting_title: calendar ? preset?.meetingTitle ?? null : meetingTitle,
         ...(generalInterview && interviewRole.trim() && { interview_role: interviewRole.trim() }),
@@ -442,7 +436,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     const context: CalendarCallContext = mode === "interview"
       ? { mode, application_id: application?.id ?? null, ...options }
       : { mode: mode === "standup" ? "standup" : "meeting", employer_id: employerId || null, agenda: agenda.trim() || null,
-          material_ids: employerId ? materialIds : [], ...options };
+          material_ids: [], ...options };
     try {
       await saveEventCallContext(!remove && slot ? { ...editor, ...slot } : editor, remove ? null : context, setupScope, calendarWorkspace);
       if (mounted.current) onCalendarEditDone?.(true);
@@ -487,15 +481,15 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     <NotificationVisibility.Provider value={full && !mini.busy}><section className="call-design" hidden={!full}>
       {editingJd && detail ? <CallJdEditor app={detail} onBack={() => setEditingJd(false)} onSaved={savedDetail} /> : <>
         <div className="call-setup-scroll">
-          <header className="call-design-heading call-setup-heading">
-            {editor ? <div className="calendar-editor-heading">
+          {editor ? <header className="call-design-heading call-setup-heading">
+            <div className="calendar-editor-heading">
               <h1>{editor.creating ? "New calendar session" : editor.title || "Calendar event"}</h1>
               {editor.creating ? <p>CoRuby Calendar</p> : <p>{CALENDAR_EDIT_NOTICE[setupScope]}</p>}
-            </div> : <>
-              <h1>Start a session</h1>
-              <div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div>
-            </>}
-          </header>
+            </div>
+          </header> : <>
+            <h1 className="ui-visually-hidden">Session</h1>
+            <div className="call-design-heading session-assist-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div>
+          </>}
           <div className="call-design-body">
             <div className="call-notices" hidden={!full || mini.busy}>
               {mini.error && <Banner tone="danger">{mini.error}</Banner>}
@@ -514,11 +508,10 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
                       <div className="call-row call-company-row">
                         <label className="call-row-label" htmlFor={fieldId("company")}>Company</label>
                         <div className="call-application-field">
-                          <Select id={fieldId("company")} aria-describedby={employerId ? fieldId("company-context") : undefined} value={employerId} disabled={disabled} onChange={e => { companyChosen.current = true; setEmployerId(e.target.value); setMaterialIds([]); }}>
+                          <Select id={fieldId("company")} value={employerId} disabled={disabled} onChange={e => { companyChosen.current = true; setEmployerId(e.target.value); }}>
                             <option value="">Choose a company</option>
                             {work.employers?.filter(e => e.status === "active").map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
                           </Select>
-                          {employerId && <span className="call-application-resume" id={fieldId("company-context")}>Work log · {materials.documents ? plural(materials.documents.length, "document") : "Company documents"}</span>}
                         </div>
                         <Button className="call-row-action" size="sm" disabled={!onWork || disabled} onClick={onWork}>Manage</Button>
                       </div>
@@ -537,10 +530,9 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
                     </>}
                   </div>
                 </div>
-                {atWork ? <>
+                {atWork ?
                   <div className="call-row call-agenda-row"><label className="call-row-label" htmlFor={fieldId("agenda")}>Agenda</label><Textarea id={fieldId("agenda")} rows={3} maxLength={2000} placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} /></div>
-                  {employerId && <details className="call-focus"><summary>Focus on documents{materialIds.length ? ` · ${materialIds.length}` : ""}</summary><MaterialPicker materials={materials} selected={materialIds} onChange={setMaterialIds} disabled={disabled} /></details>}
-                </> : <>
+                : <>
                   {!editor && !target && <fieldset className="call-interview-identity" disabled={disabled}>
                     <legend>Interview details (optional)</legend>
                     <Field label="Role"><Input maxLength={200} value={interviewRole} onChange={e => setInterviewRole(e.target.value)} /></Field>
@@ -899,49 +891,6 @@ function useCompanies(ready: boolean, shown: number): { employers: Employer[] | 
     };
   }, [ready, shown]);
   return { employers, error };
-}
-
-/** A company's documents that have given facts: the ones a call can focus on. Asked again each
- * time `shown` changes; the list empties only when the company changes, so a refresh does not flicker. */
-function useMaterials(employerId: string, shown: number): { documents: CompanyDocument[] | null; error: string | null } {
-  const [documents, setDocuments] = useState<CompanyDocument[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    setDocuments(null);
-    setError(null);
-  }, [employerId]);
-  useEffect(() => {
-    if (!employerId) return;
-    let cancelled = false;
-    rest.companyDocuments(employerId).then(
-      (out) => !cancelled && setDocuments(out.documents.filter((d) => d.status === "ingested" && (d.approved_proposals ?? 0) > 0)),
-      (e) => !cancelled && setError(String(e)),
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [employerId, shown]);
-  return { documents, error };
-}
-
-function MaterialPicker({ materials, selected, onChange, disabled }: { materials: { documents: CompanyDocument[] | null; error: string | null }; selected: string[]; onChange: (ids: string[]) => void; disabled: boolean }) {
-  const { documents, error } = materials;
-  const toggle = useCallback((id: string, on: boolean) => onChange(on ? [...selected, id] : selected.filter((s) => s !== id)), [onChange, selected]);
-  return (
-    <fieldset className="material-pick" disabled={disabled}>
-      <legend className="ui-field-label">
-        Focus on <span className="ui-field-optional">(optional)</span>
-      </legend>
-      {error && <Banner tone="danger">{error}</Banner>}
-      {documents === null && !error && <Spinner size="sm" label="Loading the company's material" />}
-      {documents?.length === 0 && <EmptyState icon={<Icon name="document" size={28} />} title="No documents read yet">Upload or paste some under Work, Engineering context.</EmptyState>}
-      {documents?.map((d) => (
-        <Checkbox key={d.id} checked={selected.includes(d.id)} disabled={!selected.includes(d.id) && selected.length >= 20} onChange={(on) => toggle(d.id, on)} label={`${d.name} (${plural(d.approved_proposals ?? 0, "fact")})`} />
-      ))}
-      {selected.length >= 20 && <p className="ui-field-hint">You can focus on up to 20 documents.</p>}
-      <p className="ui-field-hint">Answers read the chosen documents' facts first; everything else the company has is still loaded and searched for each question.</p>
-    </fieldset>
-  );
 }
 
 function PackStateBadge({ state }: { state: PackState | null }) {

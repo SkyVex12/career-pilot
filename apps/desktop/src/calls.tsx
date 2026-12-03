@@ -3,7 +3,7 @@
 import { useCallback, useContext, useEffect, useState } from "react";
 import { api, rest, POLL_READ, type HistorySession, type InterviewIdentity, type LiveSession, type SessionItem } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
-import { when } from "./shared";
+import { sessionDateTime } from "./shared";
 import { ProfileContext } from "./profiles";
 import { Badge, Banner, Button, ConfirmDialog, type Tone } from "./ui";
 
@@ -26,10 +26,14 @@ export function SessionTypeBadge({ mode }: { mode: HistorySession["mode"] }) {
   </Badge>;
 }
 
-export function statusBadge(status: SessionItem["status"]): { tone: Tone; text: string } {
-  if (status === "ready") return { tone: "success", text: "Ready" };
-  if (status === "live") return { tone: "info", text: "In progress" };
-  return { tone: "warning", text: "Processing" };
+export function historyStatus(status: string): string | null {
+  switch (status) {
+    case "paused": return "Paused";
+    case "failed": return "Needs attention";
+    case "processing": case "preparing": return "Processing";
+    case "live": case "answering": return "In progress";
+    default: return null;
+  }
 }
 
 function cleanTitle(mode: HistorySession["mode"] | undefined, value?: string | null) {
@@ -73,16 +77,6 @@ export function sessionLabels(session: Partial<HistorySession>, fallback?: Parti
   const title = primary || secondary || type?.fallback || "Session";
   const context = [...new Set([company, secondary])].filter(value => value && value !== title).join(" · ");
   return { title, context };
-}
-
-export function mockStatusBadge(status: string): { tone: Tone; text: string } {
-  switch (status) {
-    case "finished": return { tone: "success", text: "Completed" };
-    case "paused": return { tone: "neutral", text: "Paused" };
-    case "failed": return { tone: "warning", text: "Needs attention" };
-    case "preparing": case "processing": return { tone: "warning", text: "Processing" };
-    default: return { tone: "info", text: "In progress" };
-  }
 }
 
 export function minutes(s: Pick<SessionItem, "ended_at" | "billed_seconds"> & { elapsed_seconds?: number }): string {
@@ -168,7 +162,7 @@ export function LiveNow({
           >
             {context && <div>{context}</div>}
             {here ? "Running in this app." : l.connected ? "Running on another computer." : "Waiting for an app to reconnect."}
-            {l.started_at ? ` Started ${when(l.started_at)}.` : ""}
+            {l.started_at && <> Started <time dateTime={l.started_at}>{sessionDateTime(l.started_at)}</time>.</>}
             {running && !here ? " End the session running here to open it." : ""}
           </Banner>
         );

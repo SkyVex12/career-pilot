@@ -414,17 +414,15 @@ describe("the Call setup design", () => {
     expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
   });
 
-  it("passes meeting context, focus and transcript preference to the real start command", async () => {
+  it("starts Work using the company and agenda without fetching a document checklist", async () => {
     routes();
     ipc.api("GET", /^\/employers$/, () => ({ employers: [employer("e1", "Fernhill")] }));
     ipc.api("POST", /^\/employers\/e1\/packs$/, () => ({ status: "ready" }));
-    ipc.api("GET", /^\/employers\/e1\/documents$/, () => ({ documents: [{ id: "d1", name: "Architecture", status: "ingested", approved_proposals: 3 }] }));
     render(tree());
     await userEvent.click(screen.getByRole("radio", { name: "Work" }));
     await userEvent.type(screen.getByRole("textbox", { name: "Agenda" }), "Discuss routing decisions");
-    await userEvent.click(screen.getByText("Focus on documents"));
-    await userEvent.click(await screen.findByRole("checkbox", { name: "Architecture (3 facts)" }));
-    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByText("Focus on documents")).not.toBeInTheDocument();
+    expect(ipc.apiCalls("GET").some(call => call.path === "/employers/e1/documents")).toBe(false);
     expect(screen.queryByRole("checkbox", { name: "Save transcript" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));
     const transcript = screen.getByRole("dialog", { name: "Transcript" });
@@ -434,7 +432,7 @@ describe("the Call setup design", () => {
     await userEvent.click(screen.getByRole("radio", { name: "Paragraphs" }));
     await userEvent.click(screen.getByRole("radio", { name: "Concise" }));
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
-    expect(ipc.calls.find(c => c.cmd === "start_session")?.args.request).toMatchObject({ mode: "meeting", employer_id: "e1", agenda: "Discuss routing decisions", material_ids: ["d1"], answer_style: "paragraph", response_length: "concise", store_transcript: false });
+    expect(ipc.calls.find(c => c.cmd === "start_session")?.args.request).toMatchObject({ mode: "meeting", employer_id: "e1", agenda: "Discuss routing decisions", material_ids: [], answer_style: "paragraph", response_length: "concise", store_transcript: false });
   });
 });
 
