@@ -454,7 +454,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
       </div>}
     </>;
   };
-  return <>{standalone && <PageHeader title="Calendar" />}
+  return <>{standalone && <PageHeader title="Calendar" hideTitle />}
     {reminderError && <Banner tone="warning">CoRuby couldn’t update your meeting reminders. Check Windows notification settings and reopen CoRuby.</Banner>}
     <details className={`ui-disclosure meeting-preparation${standalone ? " calendar-page" : ""}`}
     open={open} onToggle={e => setOpen(e.currentTarget.open)}>

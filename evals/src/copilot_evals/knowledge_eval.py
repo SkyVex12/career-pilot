@@ -28,6 +28,7 @@ next run) in a scratch database that is dropped afterwards. About $0.30 to $0.60
 
 import argparse
 import asyncio
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -205,6 +206,21 @@ async def prepare(conn: Any, label: str, items: list[dict[str, Any]], user: str,
     """The company's memory for this label: extracted now, or loaded from the last run."""
     path = RESULTS / label / "prepared.json"
     await seed_items(conn, items, today)
+    # Use real source metadata in this scratch database for both fresh and cached facts.
+    for name, text in documents():
+        raw = text.encode()
+        await conn.execute(
+            "insert into app.company_documents(id,user_id,employer_id,name_enc,key_version,s3_key,"
+            "sha256,content_type,size_bytes,status) values($1,$2,$3,$4,1,$5,$6,'text/markdown',"
+            "$7,'ingested') on conflict(id) do nothing",
+            doc_id(name),
+            EVAL_USER,
+            EVAL_EMPLOYER,
+            name.encode(),
+            f"eval/{name}",
+            hashlib.sha256(raw).hexdigest(),
+            len(raw),
+        )
     if path.exists():
         saved = json.loads(path.read_text("utf-8"))
         for n in saved["nodes"]:

@@ -117,7 +117,11 @@ class DataCacheRoute(APIRoute):
                             if path == "/sessions/{session_id}":
                                 row = await session_header(conn, UUID(sid))
                                 if row is not None:
-                                    session_names = [row["job_title"], row["company"]]
+                                    session_names = [
+                                        row["job_title"],
+                                        row["company"],
+                                        row["can_edit_interview_identity"],
+                                    ]
                             else:
                                 row = await conn.fetchrow(
                                     "select ended_at from app.sessions where id=$1 for share",

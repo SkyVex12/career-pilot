@@ -43,7 +43,7 @@ describe("work log and company picker", () => {
 
   it("says a missing pack does not block the call", () => {
     expect(packLabel(null).tone).toBe("off");
-    expect(packLabel({ mode: "meeting", status: "building" }).text).toMatch(/can start now/);
+    expect(packLabel({ mode: "meeting", status: "building" }).text).toBe("Preparing company context");
     expect(packLabel({ mode: "standup", status: "ready" }).tone).toBe("ok");
   });
 

@@ -26,6 +26,23 @@ def test_local_today_uses_the_users_time_zone() -> None:
     assert local_today({"timezone": "Mars/Base"}, late) == date(2026, 10, 20)
 
 
+def test_recent_document_prompt_stays_bounded_with_long_approved_facts() -> None:
+    from copilot_core.packs import render_item
+    from copilot_core.workplace import MAX_FOCUS_CHARS, MAX_FOCUS_DOCUMENTS, recent_material_facts
+
+    docs = [uuid.uuid4() for _ in range(MAX_FOCUS_DOCUMENTS + 5)]
+    nodes = [
+        {"id": uuid.uuid4(), "document_id": doc, "kind": "work_item", "title": "Runbook",
+         "summary": "Long fact " * 2_000, "body": {}, "valid_from": None}
+        for doc in docs for _ in range(4)
+    ]  # fmt: skip
+    focus = recent_material_facts(nodes)
+    assert [m.document_id for m in focus] == docs[:MAX_FOCUS_DOCUMENTS]
+    prompt = "\n".join(render_item(item) for material in focus for item in material.items)
+    assert len(prompt) <= MAX_FOCUS_CHARS
+    assert all(item.short_id for material in focus for item in material.items)
+
+
 def test_monday_standup_reads_fridays_log() -> None:
     from copilot_core.packs import EmployerRef
 

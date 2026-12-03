@@ -356,17 +356,6 @@
   color: var(--danger);
 }
 
-.material-pick {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-.material-pick legend {
-  margin-bottom: var(--space-3);
-}
 
 /* --- Applications --- */
 

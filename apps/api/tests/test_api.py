@@ -700,11 +700,10 @@ async def test_history_names_come_from_each_calls_saved_context(api: Api) -> Non
     updated = await api.client.get(
         path, headers={**headers, "If-None-Match": detail.headers["etag"]}
     )
-    assert updated.status_code == 200
-    assert (updated.json()["job_title"], updated.json()["company"]) == (
-        "Staff Engineer",
-        "SpinQuest",
-    )
+    assert updated.status_code == 304
+    assert (await api.client.get(path, headers=headers)).json()[
+        "job_title"
+    ] == "Senior Frontend Engineer"
 
     # A legacy live session may have only its gateway interview ID; resolve it for its owner.
     live = uuid.uuid4()
@@ -738,3 +737,89 @@ async def test_history_names_come_from_each_calls_saved_context(api: Api) -> Non
     _, other = api.user()
     assert (await api.client.get("/v1/sessions", headers=other)).json()["sessions"] == []
     assert (await api.client.get(path, headers=other)).status_code == 404
+
+    identity = path + "/interview-identity"
+    corrected = await api.client.patch(identity, headers=headers, json={"role": "  Lead Engineer "})
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json() == {"job_title": "Lead Engineer", "company": "SpinQuest"}
+    assert (
+        await api.client.patch(identity, headers=other, json={"role": "Hidden"})
+    ).status_code == 404
+    assert (await api.client.patch(identity, headers=headers, json={})).status_code == 422
+    assert (
+        await api.client.patch(identity, headers=headers, json={"company": "x" * 201})
+    ).status_code == 422
+    assert (
+        await api.client.patch(
+            f"/v1/sessions/{meeting}/interview-identity",
+            headers=headers,
+            json={"company": "Wrong mode"},
+        )
+    ).status_code == 409
+    fresh = await api.client.get(path, headers={**headers, "If-None-Match": detail.headers["etag"]})
+    assert fresh.status_code == 200
+    assert fresh.json()["job_title"] == "Lead Engineer"
+    assert fresh.json()["interview_id"] == str(interview)
+    await api.admin.execute("delete from app.applications where id=$1", application)
+    assert (await api.client.get(path, headers=headers)).json()["company"] == "SpinQuest"
+    rows = (await api.client.get("/v1/sessions?include_mock=true", headers=headers)).json()[
+        "sessions"
+    ]
+    kept = next(s for s in rows if s["id"] == str(direct))
+    assert (kept["job_title"], kept["company"], kept["job_id"]) == (
+        "Senior Frontend Engineer",
+        "SpinQuest",
+        None,
+    )
+    clear = await api.client.patch(identity, headers=headers, json={"company": "   "})
+    assert clear.json() == {"job_title": "Lead Engineer", "company": None}
+
+
+async def test_interview_identity_respects_workspace_and_private_session_access(api: Api) -> None:
+    owner, owner_headers = api.user()
+    member, member_headers = api.user()
+    for headers in [owner_headers, member_headers]:
+        assert (await api.client.get("/v1/me", headers=headers)).status_code == 200
+    await api.admin.execute(
+        "insert into app.profiles(id,user_id,career_os_user_id,name) values($1,$2,$3,'Shared')",
+        owner, member, f"shared-{owner}",
+    )  # fmt: skip
+    await api.admin.execute(
+        "insert into app.workspace_memberships(workspace_id,account_id,role)"
+        " values($1,$2,'viewer')",
+        owner, member,
+    )  # fmt: skip
+    sid = uuid.uuid4()
+    await api.admin.execute(
+        "insert into app.sessions(id,user_id,mode,store_transcript,started_at,ended_at)"
+        " values($1,$2,'interview',false,now(),now())", sid, owner,
+    )  # fmt: skip
+    member_profile = {**member_headers, "X-Copilot-Profile": str(owner)}
+    url = f"/v1/sessions/{sid}/interview-identity"
+    correction = {"role": "Planner", "company": "Example"}
+    detail = f"/v1/sessions/{sid}"
+    viewer = await api.client.get(detail, headers=member_profile)
+    assert viewer.json()["can_edit_interview_identity"] is False
+    assert (await api.client.patch(url, headers=member_profile, json=correction)).status_code == 403
+    await api.admin.execute(
+        "update app.workspace_memberships set role='editor'"
+        " where workspace_id=$1 and account_id=$2",
+        owner, member,
+    )  # fmt: skip
+    promoted = await api.client.get(
+        detail, headers={**member_profile, "If-None-Match": viewer.headers["etag"]}
+    )
+    assert promoted.status_code == 200
+    assert promoted.json()["can_edit_interview_identity"] is True
+    assert (await api.client.patch(url, headers=member_profile, json=correction)).json() == {
+        "job_title": "Planner",
+        "company": "Example",
+    }
+    await api.admin.execute(
+        "update app.sessions set private_context_account_id=$2 where id=$1", sid, owner
+    )
+    assert (
+        await api.client.patch(url, headers=member_profile, json={"role": None})
+    ).status_code == 404
+    await api.admin.execute("update app.sessions set ended_at=null where id=$1", sid)
+    assert (await api.client.patch(url, headers=owner_headers, json=correction)).status_code == 409

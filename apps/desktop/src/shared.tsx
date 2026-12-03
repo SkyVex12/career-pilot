@@ -21,6 +21,15 @@ export function when(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+const sessionDateFormat = new Intl.DateTimeFormat(undefined, {
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+});
+
+export function sessionDateTime(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "Date unavailable" : sessionDateFormat.format(date);
+}
+
 /** "today 11:15 PM (in 45 min)", "Sat 9:28 PM", "Oct 22, 2026". */
 export function relative(iso: string, now = Date.now()): string {
   const d = new Date(iso);

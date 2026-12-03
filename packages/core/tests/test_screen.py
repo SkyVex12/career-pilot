@@ -131,6 +131,10 @@ def test_fast_pass_puts_each_shot_with_its_title_and_the_call_in_an_interview() 
     assert "{user_name}" not in system
     assert "live technical interview" in system
     assert "**Say first:**" in system
+    assert "one concrete example" in system
+    assert "key steps in order" in system
+    assert "required deliverables and checks exactly as shown" in system
+    assert "- short: the answer in 1 to 3 sentences." not in system
     assert "With no language anywhere, python." in system
     assert req.system[0].cache
     content = blocks(req)
@@ -151,6 +155,8 @@ def test_assessment_has_no_call_and_a_pinned_language_wins() -> None:
     system = req.system[0].text
     assert "online coding assessment" in system
     assert "**Say first:**" not in system
+    assert "- short: the answer in 1 to 3 sentences." in system
+    assert "assignment brief" not in system
     assert "Ana chose java: all code is in java" in system
     assert "<transcript>" not in blocks(req)[-1]["text"]
 

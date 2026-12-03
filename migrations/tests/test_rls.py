@@ -35,11 +35,17 @@ APP_ROLES = ["app_api", "app_worker", "app_gateway"]
 # resume_versions and interview documents: metadata columns only.
 GATEWAY_TABLES = {"users", "applications", "jobs", "interviews", "memory_nodes", "memory_edges",
                   "employers", "resume_versions", "profiles", "integrations",
-                  "identities", "knowledge_chunks", "session_seats", "documents"}  # fmt: skip
+                  "identities", "knowledge_chunks", "session_seats", "documents",
+                  "company_documents"}  # fmt: skip
 # integrations: the Career-OS link's status only (a column grant), never the token.
 # Tables the gateway reads through a table-wide grant.
 GATEWAY_TABLES.add("companion_attachments")
-GATEWAY_TABLE_GRANTS = GATEWAY_TABLES - {"resume_versions", "integrations", "documents"}
+GATEWAY_TABLE_GRANTS = GATEWAY_TABLES - {
+    "resume_versions",
+    "integrations",
+    "documents",
+    "company_documents",
+}
 # Sign-in tables (migration 0014): the API's alone to write, and the workers get nothing.
 API_ONLY_TABLES = {"identities", "refresh_tokens"}
 # Tables without row-level security, on purpose (system table, workers only).
@@ -624,6 +630,13 @@ async def test_gateway_document_access_is_limited_to_interview_metadata(db: Db) 
         _, rows, err = await as_user(db, role, db.a, "select kind from app.documents")
         assert err is None
         assert {row["kind"] for row in rows} == {"resume", "interview_document"}
+
+
+@pytest.mark.parametrize("table", ["company_documents", "company_document_revisions"])
+async def test_work_document_metadata_grants_keep_raw_files_private(db: Db, table: str) -> None:
+    for column in ("name_enc", "s3_key", "key_version"):
+        _, _, err = await as_user(db, "app_gateway", db.a, f"select {column} from app.{table}")
+        assert err == INSUFFICIENT_PRIVILEGE
 
 
 @pytest.mark.parametrize("role", APP_ROLES)

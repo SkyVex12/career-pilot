@@ -23,6 +23,7 @@ import {
   Dialog,
   EmptyState,
   Field,
+  HelpTip,
   Input,
   List,
   ListRow,
@@ -147,7 +148,16 @@ export function filterApplications(list: ApplicationItem[], q: string): Applicat
   return list.filter((a) => words.every((w) => `${a.company} ${a.role}`.toLowerCase().includes(w)));
 }
 
-const mockInterviewNotice = "Your microphone captures replies. Raw audio is discarded after transcription. Your transcript and feedback stay in history until you delete the interview.";
+const mockInterviewNotice = "Microphone audio is discarded after transcription. Your transcript and feedback stay in Session history until you delete the interview.";
+
+function MockInterviewButton({ running, onStart, size }: { running: boolean; onStart: () => void; size?: "sm" }) {
+  const noticeId = useId();
+  return <span className="prep-mock-action">
+    <Button size={size} disabled={running} aria-describedby={noticeId} onClick={onStart}>Mock interview</Button>
+    <span id={noticeId} hidden>{mockInterviewNotice}</span>
+    <HelpTip label="mock interview privacy">{mockInterviewNotice}</HelpTip>
+  </span>;
+}
 
 export function Applications({
   active = true,
@@ -168,7 +178,6 @@ export function Applications({
 }) {
   const [practice, setPractice] = useState<{ visible: boolean; entry: PracticeEntry | null } | null>(null);
   const entrySequence = useRef(0);
-  const noticeId = useId();
   const practicing = practice?.visible === true;
   const openPractice = (entry: Omit<PracticeEntry, "n">) => {
     setPractice({ visible: true, entry: { ...entry, n: ++entrySequence.current } });
@@ -195,10 +204,9 @@ export function Applications({
 
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
-      <PageHeader title="Interview prep" meta={!selected && !practicing && <span id={noticeId}>{mockInterviewNotice}</span>} actions={<>
-        {practicing ? <Button variant="ghost" onClick={closePractice}>Back to applications</Button> : <>
-          {!selected && <Button disabled={running} aria-describedby={noticeId} onClick={() => launchMock()}>Mock interview</Button>}
-        </>}
+      <PageHeader title="Interview prep" hideTitle actions={<>
+        {practicing && <Button variant="ghost" onClick={closePractice}>Back to applications</Button>}
+        {!selected && !practicing && <MockInterviewButton running={running} onStart={() => launchMock()} />}
         {!practicing && conn?.connected && <Button onClick={() => setPulling(true)}>Pull from HubRuby…</Button>}
         {!practicing && <Button variant="primary" onClick={() => setAdding(true)}>+ Add application</Button>}
       </>} />
@@ -211,7 +219,7 @@ export function Applications({
           <Input type="search" aria-label="Search company or role" placeholder="Search applications" value={q} onChange={(e) => setQ(e.target.value)} />
           <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={applications?.length ?
             <EmptyState title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
-            <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding(true)}>Add application</Button>}>Keep the role, resume, and interview details together.</EmptyState>
+            <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding(true)}>Add application</Button>} />
           }>
             {(list) => <List label="All applications">{list.map((a) => <ListRow
               key={a.id} selected={a.id === selected} onClick={() => setSelected(a.id)} title={a.company}
@@ -228,7 +236,7 @@ export function Applications({
             running={running} onMockInterview={launchMock}
             onBack={() => setSelected(null)} onChanged={reload}
             onDeleted={() => { setSelected(null); void reload(); }}
-          /> : applications && applications.length > 0 ? <EmptyState icon={<Icon name="briefcase" size={28} />} title="Choose an application">Its resume and job description stay together here.</EmptyState> : null}
+          /> : applications && applications.length > 0 ? <EmptyState icon={<Icon name="briefcase" size={28} />} title="Choose an application" /> : null}
         </section>
       </div></DataActivity.Provider>
       <AddApplication open={adding} onOpenChange={setAdding} onAdded={(app) => { void reload(); setSelected(app.id); }} />
@@ -402,7 +410,6 @@ function ApplicationView({ id, stamp, running, onMockInterview, onBack, onChange
   onDeleted: () => void;
 }) {
   const [app, setApp] = useState<ApplicationDetail | null>(null);
-  const noticeId = useId();
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -424,14 +431,13 @@ function ApplicationView({ id, stamp, running, onMockInterview, onBack, onChange
       <header className="app-view-head prep-document-head">
         <div className="app-view-title"><h2>{app.company}</h2><p>{app.role}</p><div className="prep-document-status"><PackBadge pack={app.pack} /></div></div>
         <div className="prep-document-actions">
-          <Button size="sm" disabled={running} aria-describedby={noticeId} onClick={() => onMockInterview(app)}>Mock interview</Button>
+          <MockInterviewButton size="sm" running={running} onStart={() => onMockInterview(app)} />
           <Button size="sm" onClick={() => openAsk({ kind: "application", id: app.id })}>Ask about this role</Button>
           <Button size="sm" onClick={() => setEditing(!editing)} aria-expanded={editing} aria-label="Edit application">Edit</Button>
           <Menu label="Application actions" trigger="⋯" items={[
             { label: "Delete application…", danger: true, onSelect: () => setDeleting(true) },
           ]} />
         </div>
-        <span className="ui-field-hint" id={noticeId}>{mockInterviewNotice}</span>
       </header>
       {editing && <DetailsEditor app={app} onCancel={() => setEditing(false)} onSaved={a => { saved(a); setEditing(false); }} />}
       <ResumeSection app={app} onSaved={saved} />

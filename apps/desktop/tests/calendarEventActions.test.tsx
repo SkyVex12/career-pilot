@@ -84,7 +84,7 @@ it.each([true, false])("saves a local appointment's timing and full call setup t
   expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: localPath, body: {
     title: "Prepare for Friday", start: appointment.start, end: appointment.end, all_day: false,
     ...(creating ? {} : { expected_setup_version: "saved-revision" }),
-    call_context: creating ? expect.objectContaining({ mode: "interview", application_id: application.id }) : standup,
+    call_context: creating ? expect.objectContaining({ mode: "interview", application_id: application.id }) : { ...standup, material_ids: [] },
   } }]);
   expect(ipc.calls.find(c => c.cmd === "api_call" && c.args.path === localPath)?.args.workspaceScope).toEqual(scope);
   expect(starts()).toHaveLength(0);
@@ -162,7 +162,7 @@ describe.each([
     await waitFor(() => expect(done).toHaveBeenCalledWith(true));
     expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: writePath, body: {
       calendar_id: event.calendar_id, instance_id: event.instance_id, scope, expected_setup_version: "series-revision",
-      call_context: action === "Remove context" ? null : standup,
+      call_context: action === "Remove context" ? null : { ...standup, material_ids: [] },
     } }]);
     expect(starts()).toHaveLength(0);
     expect(invites()).toHaveLength(0);
@@ -246,7 +246,7 @@ it.each([
   expect(ipc.apiCalls()).toHaveLength(0);
 });
 
-it("edits a standup with its documents, language, transcript and planned assistants", async () => {
+it("edits an older standup with automatic document context and preserves its session settings", async () => {
   routes();
   ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
   const done = vi.fn();
@@ -270,14 +270,14 @@ it("edits a standup with its documents, language, transcript and planned assista
   expect(agenda).toHaveValue("Team updates");
   await userEvent.clear(agenda);
   await userEvent.type(agenda, "Review open work");
-  await userEvent.click(screen.getByText(/^Focus on documents/, { selector: "summary" }));
-  expect(await screen.findByRole("checkbox", { name: /Release plan/ })).toBeChecked();
+  expect(screen.queryByText(/^Focus on documents/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("checkbox", { name: /Release plan/ })).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("radio", { name: "Detailed" }));
   await userEvent.click(screen.getByRole("button", { name: "Save context" }));
   await waitFor(() => expect(done).toHaveBeenCalledWith(true));
   expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: writePath,
     body: { calendar_id: event.calendar_id, instance_id: event.instance_id,
-      call_context: { ...standup, agenda: "Review open work", response_length: "detailed" } } }]);
+      call_context: { ...standup, material_ids: [], agenda: "Review open work", response_length: "detailed" } } }]);
   expect(starts()).toHaveLength(0);
   expect(invites()).toHaveLength(0);
   expect(ipc.calls.some(c => c.cmd === "set_answer_style" || c.cmd === "set_response_length")).toBe(false);
@@ -393,7 +393,7 @@ it.each<CalendarCallContext>([
   expect(starts()[0].args.request).toMatchObject({
     mode: context.mode, job_id: context.mode === "interview" ? context.application_id : null,
     employer_id: context.mode === "interview" ? null : context.employer_id,
-    meeting_title: event.title, no_call: false, agenda: context.agenda ?? null, material_ids: context.material_ids ?? [],
+    meeting_title: event.title, no_call: false, agenda: context.agenda ?? null, material_ids: [],
     ...(context.calendar_material_id && { calendar_material_id: context.calendar_material_id }),
     ...(context.spoken_language && { spoken_language: context.spoken_language }),
     ...(context.answer_style && { answer_style: context.answer_style }),

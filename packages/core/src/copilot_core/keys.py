@@ -76,6 +76,11 @@ def knowledge(uid: Id, employer_id: Id) -> str:
     return f"kb:{{{uid}}}:{employer_id}"
 
 
+def knowledge_bodies(uid: Id, employer_id: Id) -> str:
+    """Older passage bodies, fetched by section ID. Shares the company's manifest hash slot."""
+    return f"{knowledge(uid, employer_id)}:bodies"
+
+
 def knowledge_ask(uid: Id, ask_id: Id) -> str:
     """The result of one "test a question" on a company's engineering context."""
     return f"kbask:{{{uid}}}:{ask_id}"

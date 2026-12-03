@@ -23,9 +23,13 @@ import {
 import {
   meetingContext,
   meetingKey,
+  monthDayTime as when,
   historyDetailPath,
   historyLabels,
+  canEditInterviewIdentity,
   historyMetadata,
+  interviewIdentityPatch,
+  parseInterviewIdentity,
   parseHistoryDetail,
   sessionStatusLabel,
   parseCalls,
@@ -34,6 +38,7 @@ import {
   parseTranscript,
   type Call,
   type HistorySelection,
+  type InterviewIdentity,
   type SavedSession,
   type PreparationData,
   type PreparationItem,
@@ -50,13 +55,6 @@ import { CalendarConnections } from "./CalendarConnections";
 import { clearCalendarPreparation, type CalendarChange } from "./calendarData";
 import { FloatingNotice } from "./FloatingNotice";
 import { remoteSpeakerLabel } from "../shared/speaker";
-const when = (date: string) =>
-  new Date(date).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 const heading = { fontSize: 17, lineHeight: 24, fontWeight: "600" as const };
 
 export function History({
@@ -89,7 +87,12 @@ export function History({
     [loading, setLoading] = useState(false),
     [opening, setOpening] = useState(false),
     [deleting, setDeleting] = useState(false),
-    [updatingQuestion, setUpdatingQuestion] = useState(false),
+    [savingChange, setSavingChange] = useState(false),
+    [identityDraft, setIdentityDraft] = useState<{
+      before: InterviewIdentity;
+      value: InterviewIdentity;
+    } | null>(null),
+    [identityError, setIdentityError] = useState(""),
     [query, setQuery] = useState(""),
     [foreground, setForeground] = useState(
       AppState.currentState !== "background" &&
@@ -148,6 +151,8 @@ export function History({
     selection.current.invalidate();
     transcriptRead.current.invalidate();
     setSelected(null);
+    setIdentityDraft(null);
+    setIdentityError("");
     setCall(null);
     setSegments([]);
     setTranscriptLoaded(false);
@@ -174,7 +179,7 @@ export function History({
   useEffect(() => {
     if (foreground) {
       void refresh();
-      if (selected) void open(selected, true);
+      if (selected && !identityDraft) void open(selected, true);
     } else {
       listing.current.invalidate();
       selection.current.invalidate();
@@ -249,6 +254,7 @@ export function History({
       !foreground ||
       !call ||
       call.interview ||
+      identityDraft ||
       !["processing", "live"].includes(call.status)
     )
       return;
@@ -300,7 +306,14 @@ export function History({
       clearTimeout(timer);
       scope.invalidate();
     };
-  }, [api, call?.id, call?.status, call?.revision, foreground]);
+  }, [
+    api,
+    call?.id,
+    call?.status,
+    call?.revision,
+    foreground,
+    Boolean(identityDraft),
+  ]);
   async function remove(row: HistorySelection) {
     setDeleting(true);
     setError("");
@@ -334,7 +347,7 @@ export function History({
   ) {
     if (updating.current || deleting) return;
     updating.current = true;
-    setUpdatingQuestion(true);
+    setSavingChange(true);
     setError("");
     const op = practiceOperation(
       questionOperation.current,
@@ -370,17 +383,78 @@ export function History({
       if (alive.current) setError(String(e));
     } finally {
       updating.current = false;
-      if (alive.current) setUpdatingQuestion(false);
+      if (alive.current) setSavingChange(false);
+    }
+  }
+  async function saveIdentity(row: SavedSession) {
+    if (
+      !canEditInterviewIdentity(row) ||
+      !identityDraft ||
+      updating.current ||
+      deleting
+    )
+      return;
+    updating.current = true;
+    setSavingChange(true);
+    setIdentityError("");
+    try {
+      const changes = interviewIdentityPatch(
+        identityDraft.before,
+        identityDraft.value,
+      );
+      if (!Object.keys(changes).length) {
+        setIdentityDraft(null);
+        return;
+      }
+      const saved = await mutation.current.run(async (signal) =>
+        parseInterviewIdentity(
+          await api.request(
+            `${historyDetailPath(row)}/interview-identity`,
+            changes,
+            "PATCH",
+            true,
+            signal,
+          ),
+        ),
+      );
+      if (!saved) return;
+      // An older foreground or page read must not replace the confirmed identity.
+      listing.current.invalidate();
+      selection.current.invalidate();
+      setCall((current) =>
+        current?.id === row.id && current.mode === row.mode
+          ? { ...current, ...saved }
+          : current,
+      );
+      setCalls((current) =>
+        current.map((item) =>
+          item.id === row.id && item.mode === row.mode
+            ? { ...item, ...saved }
+            : item,
+        ),
+      );
+      setSelected((current) =>
+        current?.id === row.id && current.mode === row.mode
+          ? { ...current, ...saved }
+          : current,
+      );
+      setIdentityDraft(null);
+    } catch (error) {
+      if (alive.current) setIdentityError(String(error));
+    } finally {
+      updating.current = false;
+      if (alive.current) setSavingChange(false);
     }
   }
   const filtered = calls
     .map((row) => ({ row, ...historyLabels(row) }))
-    .filter(({ row, title, context, type }) =>
-      `${title} ${context} ${type.label} ${sessionStatusLabel(row)}`
+    .filter(({ row, title, company, context, type }) =>
+      `${title} ${company} ${context} ${type.label} ${sessionStatusLabel(row)}`
         .toLocaleLowerCase()
         .includes(query.trim().toLocaleLowerCase()),
     );
   const detail = call ? historyLabels(call) : null;
+  const canEditIdentity = call && canEditInterviewIdentity(call);
   return (
     <Screen key={call?.id ?? "sessions"}>
       {selected ? (
@@ -388,7 +462,7 @@ export function History({
           label="Back to history"
           secondary
           compact
-          disabled={deleting || updatingQuestion}
+          disabled={deleting || savingChange}
           onPress={back}
         />
       ) : null}
@@ -406,10 +480,11 @@ export function History({
             />
           ) : undefined
         }
+        byline={detail?.companyLine}
         subtitle={
           selected
             ? call
-              ? [when(call.started_at), detail?.context, historyMetadata(call)]
+              ? [detail?.context, historyMetadata(call)]
                   .filter(Boolean)
                   .join(" · ")
               : "Loading your saved conversation"
@@ -446,15 +521,78 @@ export function History({
           {opening ? <Loading label="Opening saved session..." /> : null}
           {call ? (
             <>
-              <Badge
-                label={sessionStatusLabel(call)}
-                tone={call.status === "ready" ? "success" : "neutral"}
-              />
+              {canEditIdentity && detail ? (
+                identityDraft ? (
+                  <Card>
+                    <Field label="Job role">
+                      <Input
+                        accessibilityLabel="Job role"
+                        value={identityDraft.value.role}
+                        editable={!savingChange}
+                        onChangeText={(role) =>
+                          setIdentityDraft({
+                            ...identityDraft,
+                            value: { ...identityDraft.value, role },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label="Company">
+                      <Input
+                        accessibilityLabel="Company"
+                        value={identityDraft.value.company}
+                        editable={!savingChange}
+                        onChangeText={(company) =>
+                          setIdentityDraft({
+                            ...identityDraft,
+                            value: { ...identityDraft.value, company },
+                          })
+                        }
+                      />
+                    </Field>
+                    {identityError ? (
+                      <Notice tone="error">{identityError}</Notice>
+                    ) : null}
+                    <Row>
+                      <Button
+                        label="Save details"
+                        loading={savingChange}
+                        onPress={() => void saveIdentity(call)}
+                      />
+                      <Button
+                        label="Cancel"
+                        secondary
+                        disabled={savingChange}
+                        onPress={() => setIdentityDraft(null)}
+                      />
+                    </Row>
+                  </Card>
+                ) : (
+                  <Button
+                    label={
+                      detail.role && detail.company
+                        ? "Edit interview details"
+                        : "Add interview details"
+                    }
+                    secondary
+                    compact
+                    disabled={deleting}
+                    onPress={() => {
+                      const before = {
+                        role: detail.role,
+                        company: detail.company,
+                      };
+                      setIdentityError("");
+                      setIdentityDraft({ before, value: before });
+                    }}
+                  />
+                )
+              ) : null}
               {call.interview && call.interview.status !== "finished" ? (
                 <Button
                   label="Open mock interview"
                   icon="practice"
-                  disabled={deleting || updatingQuestion}
+                  disabled={deleting || savingChange}
                   onPress={() => onContinueInterview(call.id)}
                 />
               ) : null}
@@ -463,7 +601,7 @@ export function History({
                   label="Ask about this session"
                   icon="work"
                   secondary
-                  disabled={deleting}
+                  disabled={deleting || savingChange}
                   onPress={() => onAsk(call.id)}
                 />
               ) : null}
@@ -505,7 +643,7 @@ export function History({
                             }
                             secondary
                             compact
-                            disabled={deleting || updatingQuestion}
+                            disabled={deleting || savingChange}
                             onPress={() =>
                               void updateQuestion(call, question.id, "save")
                             }
@@ -517,7 +655,7 @@ export function History({
                             icon="refresh"
                             disabled={
                               deleting ||
-                              updatingQuestion ||
+                              savingChange ||
                               ["preparing", "processing"].includes(
                                 call.interview!.status,
                               )
@@ -595,7 +733,7 @@ export function History({
               ))}
               <Button
                 label="Delete saved session"
-                disabled={updatingQuestion}
+                disabled={savingChange}
                 secondary
                 danger
                 loading={deleting}
@@ -647,15 +785,15 @@ export function History({
               }
             />
           ) : null}
-          {filtered.map(({ row: c, title, context, type }) => (
+          {filtered.map(({ row: c, title, companyLine, context, type }) => (
             <ActionCard
               key={historyDetailPath(c)}
               label={[
                 `Read ${title}`,
                 type.label,
+                companyLine,
                 context,
-                sessionStatusLabel(c),
-                when(c.started_at),
+                historyMetadata(c),
               ]
                 .filter(Boolean)
                 .join(", ")}
@@ -669,17 +807,12 @@ export function History({
                   tone={type.tone}
                 />
               </Row>
-              <Row>
-                <Badge
-                  label={sessionStatusLabel(c)}
-                  tone={c.status === "ready" ? "success" : "neutral"}
-                />
-                <Txt muted style={{ fontSize: 13 }}>
-                  {[context, when(c.started_at), historyMetadata(c)]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Txt>
-              </Row>
+              {companyLine ? (
+                <Txt style={{ fontWeight: "600" }}>{companyLine}</Txt>
+              ) : null}
+              <Txt muted style={{ fontSize: 13 }}>
+                {[context, historyMetadata(c)].filter(Boolean).join(" · ")}
+              </Txt>
             </ActionCard>
           ))}
           {cursor || before ? (

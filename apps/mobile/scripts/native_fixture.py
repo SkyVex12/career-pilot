@@ -356,6 +356,20 @@ def create_app():
             raise HTTPException(404)
         return saved_call
 
+    @app.patch("/v1/sessions/{sid}/interview-identity")
+    async def interview_identity(sid: str, data: dict, request: Request):
+        await history_detail(sid, request)
+        fields = {"role": "job_title", "company": "company"}
+        if not data or set(data) - fields.keys():
+            raise HTTPException(422)
+        changes = {}
+        for field, raw in data.items():
+            if raw is not None and (not isinstance(raw, str) or len(raw.strip()) > 200):
+                raise HTTPException(422)
+            changes[fields[field]] = (raw or "").strip() or None
+        saved_call.update(changes)
+        return {field: saved_call.get(field) for field in fields.values()}
+
     @app.get("/v1/sessions/{sid}/transcript")
     async def transcript(sid: str, request: Request):
         await history_detail(sid, request)

@@ -260,6 +260,15 @@ async def test_admission_links_loaded_interview_pack_only_in_selected_job(databa
     pack, other_pack, foreign_pack = uuid4(), uuid4(), uuid4()
     admin = await asyncpg.connect(url)
     try:
+        entered = {"interview_role": " Planner ", "interview_company": " Sample "}
+        manual = await DurableSession.acquire(
+            pool, uuid4(), workspace, actor, metadata={**metadata(), "mode": "interview", **entered}
+        )
+        identity = await admin.fetchrow(
+            "select interview_role,interview_company from app.sessions where id=$1", manual.sid
+        )
+        assert identity is not None
+        assert (identity["interview_role"], identity["interview_company"]) == ("Planner", "Sample")
         for job_id, workspace_id in (
             (job, workspace),
             (other_job, workspace),
@@ -292,17 +301,19 @@ async def test_admission_links_loaded_interview_pack_only_in_selected_job(databa
                 actor,
                 metadata={
                     **metadata(),
+                    **entered,
                     "mode": "interview",
                     "job_id": str(job),
                     "pack_id": str(loaded_pack),
                 },
             )
-            assert (
-                await admin.fetchval(
-                    "select interview_id from app.sessions where id=$1", session.sid
-                )
-                == expected
+            row = await admin.fetchrow(
+                "select interview_id,interview_role,interview_company"
+                " from app.sessions where id=$1",
+                session.sid,
             )
+            assert row is not None
+            assert tuple(row) == (expected, "Engineer", "Example")
     finally:
         await admin.close()
 

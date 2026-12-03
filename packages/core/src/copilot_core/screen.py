@@ -246,7 +246,7 @@ near-identical text, compare characters at the same positions. For arithmetic, c
 units and recompute before choosing. Write "**Answer:** " once with the printed label and \
 identifying text (or the position of an unlabeled figure), then one short reason. Include \
 every correct option for select-all. If a crucial detail is illegible, ask for a closer shot.
-- short: the answer in 1 to 3 sentences.
+- short: {short_rule}
 - output: one line on what the code does; a second pass traces it for the exact output.
 - sql: the query itself in a ```sql block, in the dialect shown (else standard SQL), then one \
 line on the approach. The query is the whole answer, in either mode: no second pass writes it.
@@ -261,12 +261,23 @@ _FAST_MODE = {
     "interview": (
         "A call is on: {user_name} talks the interviewer through each task. What the "
         "interviewer said in <transcript> about this problem (a constraint, the language, "
-        '"no extra memory", an expected complexity) comes before what the screen shows.'
+        '"no extra memory", an expected complexity) comes before what the screen shows. '
+        "If an assignment brief depends on existing files or results you cannot see, use "
+        "kind short. Give the required deliverables and checks exactly as shown, including "
+        "paths and commands, then ask for the missing input."
     ),
     "assessment": (
         "An online assessment with no call: each answer first, ready to pick or paste; any "
         "explanation after it and short. No talking points."
     ),
+}
+_FAST_SHORT = {
+    "interview": (
+        "answer directly and keep simple answers brief. For a technical comparison, use one "
+        "concrete example to show the difference. When asked for a detailed explanation or "
+        "workflow, walk through the key steps in order and explain why they matter."
+    ),
+    "assessment": "the answer in 1 to 3 sentences.",
 }
 _FAST_CODE = {
     "interview": (
@@ -447,6 +458,7 @@ def fast_pass(
     rules = {
         "language_rule": _language_rule(language, default_language),
         "mode_rule": _FAST_MODE[mode],
+        "short_rule": _FAST_SHORT[mode],
         "code_rule": _FAST_CODE[mode],
         "fix_rule": _FAST_FIX,
     }

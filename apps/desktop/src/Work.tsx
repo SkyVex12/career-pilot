@@ -88,6 +88,7 @@ export function Work({ active = true, askEntry }: { active?: boolean; askEntry?:
     <div className="work-workspace feature-page">
       <PageHeader
         title="Work context"
+        hideTitle
         actions={
           <>
             <Button variant={asking ? "ghost" : "primary"} onClick={() => { setAsking(v => !v); setAskOpened(true); }}>{asking ? "Back to work context" : "Ask a question"}</Button>
@@ -124,9 +125,7 @@ export function Work({ active = true, askEntry }: { active?: boolean; askEntry?:
               Add company
             </Button>
           }
-        >
-          Standups and meetings answer from your work log and the company's engineering documents.
-        </EmptyState>
+        />
       ) : (
         <>
           <div className="work-company">

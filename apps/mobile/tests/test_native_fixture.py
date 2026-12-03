@@ -153,6 +153,26 @@ def test_ask_pending_done_source_and_deleted_source():
         assert c.get(source_path, headers=HEADERS).status_code == 404
 
 
+def test_completed_interview_identity_round_trip_in_shared_history():
+    with TestClient(fixture.create_app()) as c:
+        feed = "/v1/sessions?include_mock=true"
+        row = c.get(feed, headers=HEADERS).json()["sessions"][0]
+        path = f"/v1/sessions/{row['id']}"
+        edit = path + "/interview-identity"
+        assert c.patch(
+            edit, headers=HEADERS, json={"role": "Engineer", "company": " Acme "}
+        ).json() == {"job_title": "Engineer", "company": "Acme"}
+        assert c.patch(edit, headers=HEADERS, json={"company": None}).json() == {
+            "job_title": "Engineer",
+            "company": None,
+        }
+        listed = c.get(feed, headers=HEADERS).json()["sessions"][0]
+        assert listed == c.get(path, headers=HEADERS).json()
+        assert listed["job_title"] == "Engineer"
+        assert listed["company"] is None
+        assert listed["title"] == row["title"]
+
+
 def test_saved_transcript_import_practice_feedback_and_finish():
     from uuid import uuid4
 

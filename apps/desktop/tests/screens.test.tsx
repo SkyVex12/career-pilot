@@ -801,7 +801,9 @@ describe("Call", () => {
     expect(resumeNotice.closest(".ui-toast-viewport")).not.toBeNull();
     expect(resumeNotice.closest(".call-design")).toBeNull();
     expect(card).not.toBeNull();
-    expect(card.querySelector("header")).toContainElement(screen.getByRole("heading", { level: 1, name: "Start a session" }));
+    const sessionHeading = screen.getByRole("heading", { level: 1, name: "Session" });
+    expect(card).toContainElement(sessionHeading);
+    expect(sessionHeading).toHaveClass("ui-visually-hidden");
     expect(resumeNotice).toBeVisible();
     const liveLoads = ipc.apiCalls("GET").filter(call => call.path === "/sessions/live").length;
 
