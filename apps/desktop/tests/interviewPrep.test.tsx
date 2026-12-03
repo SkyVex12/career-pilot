@@ -61,6 +61,12 @@ describe("Interview prep workspace", () => {
     await screen.findByRole("heading", { name: application ? "Northwind" : "No applications yet" });
     const launch = screen.getByRole("button", { name: "Mock interview" });
     expect(launch).toHaveAccessibleDescription(/transcript/i);
+    const privacy = screen.getByRole("button", { name: "About mock interview privacy" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await userEvent.hover(privacy);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/audio is discarded after transcription/i);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).toBeNull();
     await userEvent.click(launch);
 
     expect(await screen.findByRole("region", { name: "Mock interview" })).toBeVisible();
@@ -100,7 +106,7 @@ describe("Interview prep workspace", () => {
   it("keeps the application, resume and job description together without nested tabs", async () => {
     routes(); wrap();
     expect(await screen.findByRole("heading", { name: "Northwind" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Interview prep" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Interview prep" })).toHaveClass("ui-visually-hidden");
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
     const application = within(screen.getByRole("region", { name: "Application" }));
     expect(application.getByRole("heading", { name: "Resume" })).toBeInTheDocument();

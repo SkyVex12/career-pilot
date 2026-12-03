@@ -437,12 +437,14 @@ export function Screen({ children, ...props }: ScrollViewProps) {
 export function ScreenTitle({
   title,
   titleBadge,
+  byline,
   subtitle,
   eyebrow,
   action,
 }: {
   title: string;
   titleBadge?: React.ReactNode;
+  byline?: string;
   subtitle?: string;
   eyebrow?: string;
   action?: React.ReactNode;
@@ -486,6 +488,9 @@ export function ScreenTitle({
       ) : (
         <Txt title>{title}</Txt>
       )}
+      {byline ? (
+        <Txt style={{ fontSize: 17, fontWeight: "600" }}>{byline}</Txt>
+      ) : null}
       {subtitle ? (
         <Txt muted style={{ maxWidth: 640 }}>
           {subtitle}

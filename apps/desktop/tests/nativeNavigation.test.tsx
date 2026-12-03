@@ -67,7 +67,7 @@ it("opens Credits from the title bar with the keyboard and returns to the previo
   expect(await screen.findByRole("heading", { name: "No credit activity yet" })).toBeVisible();
   expect(ipc.calls.filter(c => c.cmd === "api_call" && String(c.args.path).startsWith("/usage/history")).map(c => c.args.accountScope)).toEqual(["scope-a"]);
   await userEvent.click(screen.getByRole("button", { name: "Back" }));
-  expect(await screen.findByRole("heading", { name: "Session history" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "Session history" })).toHaveClass("ui-visually-hidden");
   expect(screen.getByRole("searchbox", { name: "Search sessions" })).toHaveValue("Northwind");
   expect(credits).not.toHaveAttribute("aria-current");
 });
@@ -303,7 +303,7 @@ it("places Calendar immediately after Call and loads calendar preparation", asyn
   expect(call.compareDocumentPosition(calendar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [] }));
   await userEvent.click(calendar);
-  expect(await screen.findByRole("heading", { name: "Calendar" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "Calendar" })).toHaveClass("ui-visually-hidden");
   expect(await screen.findByText("No synced events for this day.")).toBeVisible();
 });
 
@@ -368,7 +368,7 @@ it("opens the shared resume editor within Interview prep from an unpaired genera
   const dialog = await screen.findByRole("dialog", { name: "Add your base resume" });
   expect(within(dialog).getByLabelText("Resume text")).toBeVisible();
   await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-  expect(screen.getByRole("heading", { name: "Interview prep" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Interview prep" })).toHaveClass("ui-visually-hidden");
   expect(screen.getByRole("heading", { name: "Default resume" })).toBeVisible();
   expect(screen.queryByRole("heading", { name: "Resumes" })).not.toBeInTheDocument();
 });

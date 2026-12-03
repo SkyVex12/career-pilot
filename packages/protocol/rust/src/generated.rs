@@ -708,6 +708,12 @@ pub struct SessionStart {
     pub interview_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_title: Option<String>,
+    /// Job role entered for a general interview without a linked application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview_role: Option<String>,
+    /// Company entered for a general interview without a linked application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interview_company: Option<String>,
     /// The signed-in account's calendar invitation and its attachments for this occurrence and
     /// profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,8 +725,8 @@ pub struct SessionStart {
     /// The meeting's agenda or topic, as the user typed it; added to the meeting pack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agenda: Option<String>,
-    /// Documents selected for this call. Interviews use supporting documents from interview setup.
-    /// Company meetings and standups prioritize approved facts from the selected company documents.
+    /// Supporting documents selected in interview setup. Meetings and standups automatically use
+    /// eligible documents from the selected company.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_ids: Option<Vec<Uuid>>,
     /// Call platform, for example zoom, meet or teams.
@@ -746,6 +752,12 @@ impl Validate for SessionStart {
         if let Some(v) = &self.spoken_language {
             check::min_len("spoken_language", v, 2)?;
             check::max_len("spoken_language", v, 16)?;
+        }
+        if let Some(v) = &self.interview_role {
+            check::max_len("interview_role", v, 200)?;
+        }
+        if let Some(v) = &self.interview_company {
+            check::max_len("interview_company", v, 200)?;
         }
         if let Some(v) = &self.agenda {
             check::max_len("agenda", v, 2000)?;

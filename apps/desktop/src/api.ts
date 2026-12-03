@@ -257,11 +257,13 @@ export interface StartRequest {
   job_id: string | null;
   interview_id: string | null;
   meeting_title: string | null;
+  interview_role?: string;
+  interview_company?: string;
   calendar_material_id?: string;
   /** A standup or meeting at a company: its pack and its memory. */
   employer_id?: string | null;
   agenda?: string | null;
-  /** A standup or meeting at a company: the company documents to focus on. */
+  /** Supporting files selected for an interview. Work sessions resolve documents by company. */
   material_ids?: string[];
   platform: string;
   store_transcript: boolean;
@@ -705,6 +707,8 @@ interface SessionJob {
   company?: string | null;
 }
 
+export type InterviewIdentity = Required<SessionJob>;
+
 export interface SessionItem extends SessionJob {
   id: string;
   mode: Mode;
@@ -713,6 +717,7 @@ export interface SessionItem extends SessionJob {
   job_id: string | null;
   interview_id: string | null;
   employer_id?: string | null;
+  can_edit_interview_identity?: boolean;
   store_transcript: boolean;
   started_at: string | null;
   ended_at: string | null;
@@ -1111,6 +1116,8 @@ export const rest = {
     ),
   liveSessions: (policy?: ReadPolicy) => call<{ sessions: LiveSession[] }>("GET", "/sessions/live", undefined, policy),
   session: (id: string, policy?: ReadPolicy) => call<SessionDetail>("GET", `/sessions/${id}`, undefined, policy),
+  saveInterviewIdentity: (id: string, fields: { role?: string | null; company?: string | null }) =>
+    call<InterviewIdentity>("PATCH", `/sessions/${encodeURIComponent(id)}/interview-identity`, fields),
   sessionStatus: (id: string) => call<{ id: string; status: SessionDetail["status"]; revision: number }>("GET", `/sessions/${id}/status`, undefined, POLL_READ),
   saveSessionNotes: (id: string, text: string, expectedRevision?: number) => call<{ notes: string; revision?: number }>("PUT", `/sessions/${id}/notes`, { text, ...(expectedRevision === undefined ? {} : { expected_revision: expectedRevision }) }),
   transcript: (id: string) => call<{ stored: boolean; segments: Segment[] }>("GET", `/sessions/${id}/transcript`),

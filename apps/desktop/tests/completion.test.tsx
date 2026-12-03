@@ -102,6 +102,6 @@ it.each(["retention_failed", "end_unconfirmed"] as const)("renders the %s warnin
   await act(async () => ui.rerender(tree(state)));
   expect(await screen.findByText(reason === "retention_failed" ? "Session stopped; saving failed" : "Session stopped; saving not confirmed")).toBeVisible();
   expect(screen.getByText(stopMessage(reason)!)).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Start a session" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Session" })).toHaveClass("ui-visually-hidden");
   expect(ipc.apiCalls("GET").some(call => call.path === "/sessions/" + sid)).toBe(false);
 });

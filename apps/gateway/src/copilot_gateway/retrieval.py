@@ -35,6 +35,15 @@ from copilot_core.workplace import Hit, search, vector_literal
 log = logging.getLogger(__name__)
 
 type VectorSource = Callable[[], Awaitable[list[float] | None]]
+SECTION_CANDIDATE_TTL_S = 1.0
+
+
+@dataclass
+class SectionLookup:
+    text: str
+    ids: set[UUID]
+    started: float
+    task: asyncio.Task[dict[UUID, float]]
 
 
 @dataclass
@@ -75,6 +84,7 @@ class CompanyMemory:
         self.cache_size = cache_size
         self.lookups: OrderedDict[str, Lookup] = OrderedDict()
         self.failures = 0
+        self.pending_sections: SectionLookup | None = None
 
     def lookup(
         self, text: str, vector: VectorSource | None, *, refresh_completed: bool = False
@@ -151,9 +161,65 @@ class CompanyMemory:
         return [], stats
 
     def close(self) -> None:
+        if self.pending_sections is not None:
+            self.pending_sections.task.cancel()
+            self.pending_sections = None
         for item in self.lookups.values():
             item.cancel()
         self.lookups.clear()
+
+    def prepare_sections(self, text: str, ids: set[UUID]) -> None:
+        """Start the fast pass's scoped read with this turn's detector."""
+        if self.pending_sections is not None:
+            self.pending_sections.task.cancel()
+            self.pending_sections = None
+        if ids:
+            task = asyncio.create_task(self.section_sources(ids, int(self.budget_s * 1000)))
+            self.pending_sections = SectionLookup(text, ids, time.monotonic(), task)
+
+    async def fast_section_sources(
+        self, text: str, ids: set[UUID], wait_ms: int
+    ) -> dict[UUID, float]:
+        pending = self.pending_sections
+        if pending is None:
+            return await self.section_sources(ids, wait_ms)
+        self.pending_sections = None
+        if (
+            pending.text != text
+            or pending.ids != ids
+            or time.monotonic() - pending.started > SECTION_CANDIDATE_TTL_S
+        ):
+            pending.task.cancel()
+            return await self.section_sources(ids, wait_ms)
+        try:
+            async with asyncio.timeout(wait_ms / 1000):
+                return await pending.task
+        except TimeoutError:
+            return {}
+
+    async def section_sources(self, chunk_ids: set[UUID], wait_ms: int) -> dict[UUID, float]:
+        """Verify only candidates from the warm index against current approved source revisions."""
+        if not chunk_ids:
+            return {}
+        try:
+            async with asyncio.timeout(min(self.budget_s, wait_ms / 1000)):
+                async with user_tx(self.pool, self.user_id) as conn:
+                    rows = await conn.fetch(
+                        "select k.id, s.source_updated_at from app.knowledge_chunks k "
+                        "join app.work_session_documents($1,$2) s on s.document_id=k.document_id "
+                        "join app.company_documents d on d.id=k.document_id "
+                        " and d.current_revision_id=k.document_revision_id "
+                        "where k.user_id=$1 and k.employer_id=$2 and k.id=any($3::uuid[])",
+                        self.user_id,
+                        self.employer_id,
+                        list(chunk_ids),
+                    )
+        except TimeoutError:
+            return {}
+        except (OSError, asyncpg.PostgresError) as exc:
+            log.warning("section eligibility lookup failed: %s", exc)
+            return {}
+        return {r["id"]: r["source_updated_at"].timestamp() for r in rows}
 
     async def section_ids(
         self, vector: VectorSource | None, limit: int, wait_ms: int
@@ -171,7 +237,7 @@ class CompanyMemory:
                     return []
                 async with user_tx(self.pool, self.user_id) as conn:
                     rows = await conn.fetch(
-                        knowledge.VECTOR_SQL, self.user_id, self.employer_id,
+                        knowledge.SESSION_VECTOR_SQL, self.user_id, self.employer_id,
                         vector_literal(vec), self.embedding_model, limit,
                     )  # fmt: skip
         except TimeoutError:

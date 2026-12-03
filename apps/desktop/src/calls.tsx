@@ -1,9 +1,9 @@
 // Calls in words, and the profile's calls still running elsewhere ("Live now"), shared by the
 // Call screen and History.
 import { useCallback, useContext, useEffect, useState } from "react";
-import { api, rest, POLL_READ, type HistorySession, type LiveSession, type SessionItem } from "./api";
+import { api, rest, POLL_READ, type HistorySession, type InterviewIdentity, type LiveSession, type SessionItem } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
-import { when } from "./shared";
+import { sessionDateTime } from "./shared";
 import { ProfileContext } from "./profiles";
 import { Badge, Banner, Button, ConfirmDialog, type Tone } from "./ui";
 
@@ -26,41 +26,57 @@ export function SessionTypeBadge({ mode }: { mode: HistorySession["mode"] }) {
   </Badge>;
 }
 
-export function statusBadge(status: SessionItem["status"]): { tone: Tone; text: string } {
-  if (status === "ready") return { tone: "success", text: "Ready" };
-  if (status === "live") return { tone: "info", text: "In progress" };
-  return { tone: "warning", text: "Processing" };
+export function historyStatus(status: string): string | null {
+  switch (status) {
+    case "paused": return "Paused";
+    case "failed": return "Needs attention";
+    case "processing": case "preparing": return "Processing";
+    case "live": case "answering": return "In progress";
+    default: return null;
+  }
 }
 
-/** Interviews lead with the role. Work calls lead with the meeting name. */
-export function sessionLabels(
-  session: Partial<HistorySession>,
-  fallback?: Pick<SessionItem, "job_title" | "company">,
-) {
-  const type = session.mode && SESSION_TYPES[session.mode];
-  const cleanTitle = (value?: string | null) => {
-    const name = value?.trim();
-    const lower = name?.toLowerCase();
-    if (lower === type?.badge.toLowerCase() || (session.mode === "interview" && lower === "interview")) return undefined;
-    return name;
+function cleanTitle(mode: HistorySession["mode"] | undefined, value?: string | null) {
+  const name = value?.trim();
+  const lower = name?.toLowerCase();
+  if (mode && (lower === SESSION_TYPES[mode]?.badge.toLowerCase() || (mode === "interview" && lower === "interview"))) return null;
+  return name || null;
+}
+
+export function sessionIdentity(session: Partial<HistorySession>, fallback?: Partial<InterviewIdentity>): InterviewIdentity {
+  return {
+    job_title: cleanTitle(session.mode, session.job_title === undefined ? fallback?.job_title : session.job_title),
+    company: (session.company === undefined ? fallback?.company : session.company)?.trim() || null,
   };
-  const role = cleanTitle(session.job_title === undefined ? fallback?.job_title : session.job_title);
-  const meeting = cleanTitle(session.title);
-  const company = (session.company === undefined ? fallback?.company : session.company)?.trim();
-  const [primary, secondary] = session.mode === "interview" ? [role, meeting] : [meeting, role];
+}
+
+export function missingIdentityAction({ job_title, company }: InterviewIdentity) {
+  if (!job_title && !company) return "Add role and company";
+  if (!job_title) return "Add role";
+  if (!company) return "Add company";
+  return null;
+}
+
+export function canEditInterviewIdentity(session: Partial<HistorySession>) {
+  return session.mode === "interview" && (session.status === "ready" || session.status === "processing")
+    && session.can_edit_interview_identity !== false;
+}
+
+export function InterviewContext({ company, context }: { company?: string | null; context: string }) {
+  if (!company || (context !== company && !context.startsWith(company + " · "))) return <>{context}</>;
+  return <><strong className="session-company">{company}</strong>{context.slice(company.length)}</>;
+}
+
+/** Interviews lead with the role. A session's own title is retained as context. */
+export function sessionLabels(session: Partial<HistorySession>, fallback?: Partial<InterviewIdentity>) {
+  const type = session.mode && SESSION_TYPES[session.mode];
+  const { job_title: role, company } = sessionIdentity(session, fallback);
+  const meeting = cleanTitle(session.mode, session.title);
+  const interview = session.mode === "interview" || session.mode === "mock_interview";
+  const [primary, secondary] = interview ? [role, meeting] : [meeting, role];
   const title = primary || secondary || type?.fallback || "Session";
   const context = [...new Set([company, secondary])].filter(value => value && value !== title).join(" · ");
   return { title, context };
-}
-
-export function mockStatusBadge(status: string): { tone: Tone; text: string } {
-  switch (status) {
-    case "finished": return { tone: "success", text: "Completed" };
-    case "paused": return { tone: "neutral", text: "Paused" };
-    case "failed": return { tone: "warning", text: "Needs attention" };
-    case "preparing": case "processing": return { tone: "warning", text: "Processing" };
-    default: return { tone: "info", text: "In progress" };
-  }
 }
 
 export function minutes(s: Pick<SessionItem, "ended_at" | "billed_seconds"> & { elapsed_seconds?: number }): string {
@@ -146,7 +162,7 @@ export function LiveNow({
           >
             {context && <div>{context}</div>}
             {here ? "Running in this app." : l.connected ? "Running on another computer." : "Waiting for an app to reconnect."}
-            {l.started_at ? ` Started ${when(l.started_at)}.` : ""}
+            {l.started_at && <> Started <time dateTime={l.started_at}>{sessionDateTime(l.started_at)}</time>.</>}
             {running && !here ? " End the session running here to open it." : ""}
           </Banner>
         );

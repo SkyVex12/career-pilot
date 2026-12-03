@@ -210,6 +210,12 @@
 .session-titled-badge .ui-page-title { flex: 0 1 auto; }
 .session-titled-badge .ui-truncate { min-width: 0; }
 .session-type-badge { flex: none; }
+.session-company { color: var(--text-2); font-weight: 600; }
+@media (max-width: 640px) {
+  .history-missing-identity { flex-wrap: wrap; }
+  .history-missing-identity > .ui-row-hit { flex-basis: 100%; padding-bottom: 2px; }
+  .history-missing-identity > .ui-row-actions { margin-inline-start: 52px; }
+}
 .session-type-badge.session-type-mock_interview { color: #1e40af; background: #dbeafe; }
 [data-theme="dark"] .session-type-badge.session-type-mock_interview { color: #bfdbfe; background: #1e3a5f; }
 

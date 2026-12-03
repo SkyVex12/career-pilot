@@ -153,6 +153,30 @@ async def test_each_application_gets_its_own_versions_digest_and_pack(env, db: D
     assert BASE_FACT not in prompts[1]
 
 
+async def test_interview_history_names_follow_the_selected_context(env, db: Db) -> None:
+    await seed(env, db)
+    async with GatewayServer(env.services(env.settings(), pool=db.pool)) as gateway:
+        for job, expected in (
+            (None, ("Staff engineer", "Northwind")),
+            (db.on_base, ("Engineer", "Globex")),
+        ):
+            client = ProtocolClient(gateway.url)
+            await client.start(
+                **({"job_id": str(job)} if job else {}),
+                interview_role="  Staff engineer ",
+                interview_company=" Northwind ",
+            )
+            saved = await db.admin.fetchrow(
+                "select interview_role, interview_company, job_id from app.sessions where id=$1",
+                UUID(client.session_id),
+            )
+            assert saved is not None
+            assert (saved["interview_role"], saved["interview_company"]) == expected
+            assert saved["job_id"] == job
+            await client.send({"type": "session.end"})
+            assert await client.closed() == 1000
+
+
 async def test_a_pack_of_another_version_is_never_loaded(env, db: Db) -> None:
     _, tailored, base_pack, _ = await seed(env, db)
     vk = env.client()

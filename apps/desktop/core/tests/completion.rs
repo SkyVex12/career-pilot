@@ -50,6 +50,8 @@ fn params() -> StartParams {
         job_id: None,
         interview_id: None,
         meeting_title: None,
+        interview_role: None,
+        interview_company: None,
         employer_id: None,
         agenda: None,
         material_ids: vec![],

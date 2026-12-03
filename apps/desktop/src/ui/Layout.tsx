@@ -6,14 +6,15 @@ export const PageHeadingHost = createContext<HTMLElement | null>(null);
 export const PageHeadingActive = createContext(true);
 import { cx } from "./Button";
 
-export function PageHeader({ title, titleBadge, meta, actions, back }: { title: ReactNode; titleBadge?: ReactNode; meta?: ReactNode; actions?: ReactNode; back?: ReactNode }) {
+export function PageHeader({ title, titleBadge, meta, actions, back, hideTitle = false }: { title: ReactNode; titleBadge?: ReactNode; meta?: ReactNode; actions?: ReactNode; back?: ReactNode; hideTitle?: boolean }) {
   const host = useContext(PageHeadingHost);
   const active = useContext(PageHeadingActive);
-  const heading = <h1 className="ui-page-title" data-native-drag-region="header">{title}</h1>;
+  const heading = <h1 className={hideTitle ? "ui-visually-hidden" : "ui-page-title"} data-native-drag-region="header">{title}</h1>;
   const headingWithBadge = titleBadge ? <div className="session-titled-badge">{heading}{titleBadge}</div> : heading;
-  const docked = host !== null && active;
+  const docked = host !== null && active && !hideTitle;
+  if (hideTitle && !actions && !back && !meta && !titleBadge) return heading;
   return (
-    <header className="ui-page-head">
+    <header className={cx("ui-page-head", hideTitle && "ui-page-head-compact")}>
       {docked && createPortal(headingWithBadge, host)}
       {back && <div className="ui-page-back">{back}</div>}
       {(!docked || actions) && <div className="ui-page-head-row">

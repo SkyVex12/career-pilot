@@ -38,9 +38,15 @@ from copilot_core.valkey_client import text
 
 router = APIRouter(route_class=DataCacheRoute)
 
-NAME_COLUMNS = (
+LINKED_NAMES = (
     "s.title, coalesce(a.role, nullif(e.title, '')) as job_title,"
     " coalesce(a.company, e.name) as company"
+)
+NAME_COLUMNS = (
+    "s.title, case when s.mode='interview' then s.interview_role"
+    " else coalesce(a.role, nullif(e.title, '')) end as job_title,"
+    " case when s.mode='interview' then s.interview_company"
+    " else coalesce(a.company, e.name) end as company"
 )
 CONTEXT_JOINS = """
     left join app.interviews i on i.id = s.interview_id and i.user_id = s.user_id
@@ -48,16 +54,23 @@ CONTEXT_JOINS = """
     left join app.employers e on e.id = s.employer_id and e.user_id = s.user_id
 """
 SESSION_FROM = f"from app.sessions s {CONTEXT_JOINS}"
+CAN_EDIT_IDENTITY = (
+    "s.mode='interview' and s.ended_at is not null and "
+    "(select app.has_workspace_write(nullif(current_setting('app.user_id',true),'')::uuid))"
+    " as can_edit_interview_identity"
+)
 SESSION_COLUMNS = (
     f"{NAME_COLUMNS}, s.id, s.mode, s.platform, s.job_id, s.interview_id, s.store_transcript,"
     " s.started_at, s.ended_at, s.billed_seconds, s.me_audio_status, s.outputs_ready_at,"
-    " s.employer_id, s.spoken_language"
+    f" s.employer_id, s.spoken_language, {CAN_EDIT_IDENTITY}"
 )
 
 
 async def session_header(conn: Conn, sid: UUID) -> asyncpg.Record | None:
     return await conn.fetchrow(
-        f"select s.ended_at, {NAME_COLUMNS} {SESSION_FROM} where s.id=$1 for share of s", sid
+        f"select s.ended_at, {NAME_COLUMNS}, {CAN_EDIT_IDENTITY} {SESSION_FROM}"
+        " where s.id=$1 for share of s",
+        sid,
     )
 
 
@@ -78,6 +91,7 @@ def _session(row: Any) -> dict[str, Any]:
         "title": row["title"],
         "job_title": row["job_title"],
         "company": row["company"],
+        "can_edit_interview_identity": row["can_edit_interview_identity"],
         "platform": row["platform"],
         "spoken_language": row["spoken_language"],
         "job_id": str(row["job_id"]) if row["job_id"] else None,
@@ -314,9 +328,14 @@ async def _legacy_live_names(conn: Conn, uid: UUID, state: dict[str, str]) -> di
     title = state.get("title") or None
     links = [state.get(key) or None for key in ("interview_id", "job_id", "employer_id")]
     if not any(links):
-        return {"title": title, "job_title": None, "company": None}
+        interview = state.get("mode") == "interview"
+        return {
+            "title": title,
+            "job_title": (state.get("interview_role") or None) if interview else None,
+            "company": (state.get("interview_company") or None) if interview else None,
+        }
     row = await conn.fetchrow(
-        f"select {NAME_COLUMNS} from (values ($1::uuid,$2::text,$3::uuid,$4::uuid,$5::uuid))"
+        f"select {LINKED_NAMES} from (values ($1::uuid,$2::text,$3::uuid,$4::uuid,$5::uuid))"
         f" as s(user_id,title,interview_id,job_id,employer_id) {CONTEXT_JOINS}",
         uid,
         title,
@@ -345,11 +364,11 @@ async def live_sessions(svc: SvcDep, user: UserDep, account: AccountDep) -> dict
             "ended",
         ):
             async with svc.tx(user) as conn:
-                if _int(state.get("writer_generation"), 0) > 0:
-                    parent = await session_header(conn, UUID(sid))
-                    if parent is None:
-                        return {"sessions": []}
+                parent = await session_header(conn, UUID(sid))
+                if parent is not None:
                     names = {key: parent[key] for key in ("title", "job_title", "company")}
+                elif _int(state.get("writer_generation"), 0) > 0:
+                    return {"sessions": []}
                 else:
                     names = await _legacy_live_names(conn, user.user_id, state)
             items.append({
@@ -499,6 +518,45 @@ class SessionNotesIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(max_length=20_000)
     expected_revision: int | None = Field(default=None, ge=0)
+
+
+class InterviewIdentityIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    role: str | None = Field(default=None, max_length=200)
+    company: str | None = Field(default=None, max_length=200)
+
+
+@router.patch("/sessions/{session_id}/interview-identity")
+async def patch_interview_identity(
+    session_id: UUID, body: InterviewIdentityIn, svc: SvcDep, user: UserDep, account: AccountDep
+) -> dict[str, str | None]:
+    """Correct the saved interview label independently of its original application and resume."""
+    if not body.model_fields_set:
+        raise HTTPException(422, "Provide an interview role or company.")
+    await _privacy(svc, user, account, session_id)
+    async with svc.tx(user) as conn:
+        await _lock_private(conn, account, session_id, write=True)
+        session = await conn.fetchrow(
+            "select mode,ended_at,app.has_workspace_write(user_id) as writable"
+            " from app.sessions where id=$1 for update",
+            session_id,
+        )
+        if session is None:
+            raise HTTPException(404, "no such session")
+        if not session["writable"]:
+            raise HTTPException(403, "Workspace edit access is required.")
+        if session["mode"] != "interview" or session["ended_at"] is None:
+            raise HTTPException(409, "Only a finished job interview can be edited.")
+        row = await conn.fetchrow(
+            "update app.sessions set"
+            " interview_role=case when $2 then $3 else interview_role end,"
+            " interview_company=case when $4 then $5 else interview_company end"
+            " where id=$1 returning interview_role as job_title,interview_company as company",
+            session_id, "role" in body.model_fields_set, body.role or None,
+            "company" in body.model_fields_set, body.company or None,
+        )  # fmt: skip
+        assert row is not None
+        return {"job_title": row["job_title"], "company": row["company"]}
 
 
 @router.put("/sessions/{session_id}/notes")
