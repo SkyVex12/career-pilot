@@ -1,6 +1,5 @@
 """Answer helpfulness from completed live sessions and the staff-only summary."""
 
-import json
 from typing import Any, Literal
 from uuid import UUID
 
@@ -43,4 +42,4 @@ async def rate_session_answers(
 @router.get("/admin/session-feedback")
 async def get_session_feedback(svc: SvcDep, _actor: StaffActor) -> dict[str, Any]:
     async with svc.pool.acquire() as conn:
-        return json.loads(await conn.fetchval("select app.staff_session_answer_feedback()"))
+        return await conn.fetchval("select app.staff_session_answer_feedback()")
