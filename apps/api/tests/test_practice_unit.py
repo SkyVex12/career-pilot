@@ -16,11 +16,13 @@ from copilot_core.auth import Principal
 
 async def test_load_uses_account_key_and_explicit_profile_predicate():
     account, profile = Principal(uuid4(), "Account", None), Principal(uuid4(), "Profile", None)
+    sid = uuid4()
     conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value={"state_enc": b"sealed", "key_version": 2})
+    conn.fetchrow = AsyncMock(
+        return_value={"id": sid, "status": "paused", "state_enc": b"sealed", "key_version": 2}
+    )
     svc = MagicMock()
     svc.crypto.decrypt = AsyncMock(return_value='{"status":"paused"}')
-    sid = uuid4()
     _, state = await practice.load(conn, svc, account, profile, sid)
     assert state["status"] == "paused"
     assert "profile_id=$2" in conn.fetchrow.await_args.args[0]
