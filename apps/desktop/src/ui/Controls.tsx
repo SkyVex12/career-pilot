@@ -143,7 +143,7 @@ export interface MenuItem {
 
 /** A button that opens a list of actions: arrow keys move, Enter picks, Esc closes and
  * returns focus to the button. */
-export function MenuList({ label, id, items, button, close, align = "end", floating = false }: {
+export function MenuList({ label, id, items, button, close, align = "end", floating = false, matchButtonWidth = false }: {
   label: string;
   id: string;
   items: (MenuItem | "separator")[];
@@ -151,9 +151,10 @@ export function MenuList({ label, id, items, button, close, align = "end", float
   close: () => void;
   align?: "start" | "end";
   floating?: boolean;
+  matchButtonWidth?: boolean;
 }) {
   const list = useRef<HTMLDivElement>(null);
-  const position = useOverlayPopover(floating, close, button, list, align);
+  const position = useOverlayPopover(floating, close, button, list, align, matchButtonWidth);
   const focusItem = (i: number) => {
     const els = list.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]:not(:disabled)");
     if (!els?.length) return;
@@ -189,7 +190,7 @@ export function MenuList({ label, id, items, button, close, align = "end", float
     }
   };
   const menu = <div ref={list} id={id} role="menu" aria-label={label} onKeyDown={onKey}
-    className={cx("ui-menu", floating ? "ui-menu-floating" : `ui-menu-${align}`)} style={floating ? position : undefined}>
+    className={cx("ui-menu", floating ? "ui-menu-floating" : `ui-menu-${align}`, matchButtonWidth && "ui-menu-button-width")} style={floating ? position : undefined}>
     {items.map((item, index) => item === "separator" ? <div key={index} role="separator" className="ui-menu-sep" /> :
       <button key={index} type="button" role="menuitem" tabIndex={-1} disabled={item.disabled}
         className={cx("ui-menu-item", item.danger && "is-danger")} onClick={() => { close(); item.onSelect(); }}>

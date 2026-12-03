@@ -19,10 +19,13 @@ it("opens the scope menu inside event details and returns focus there when dismi
   </Dialog>);
   const dialog = screen.getByRole("dialog"), edit = within(dialog).getByRole("button", { name: "Edit setup" });
   vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue(new DOMRect(40, 70, 500, 360));
-  vi.spyOn(edit, "getBoundingClientRect").mockReturnValue(new DOMRect(220, 150, 90, 30));
+  const editBounds = vi.spyOn(edit, "getBoundingClientRect").mockReturnValue(new DOMRect(220, 150, 90, 30));
   await user.click(edit);
   const menu = await within(dialog).findByRole("menu", { name: "Call setup scope" });
-  expect(menu).toHaveStyle({ position: "absolute", top: "116px" });
+  expect(menu).toHaveStyle({ position: "absolute", top: "116px", left: "180px", width: "90px" });
+  editBounds.mockReturnValue(new DOMRect(180.5, 140, 125.5, 32));
+  act(() => { window.dispatchEvent(new Event("resize")); });
+  expect(menu).toHaveStyle({ top: "108px", left: "140.5px", width: "125.5px" });
   expect(edit).toHaveAttribute("aria-controls", menu.id);
   expect(within(menu).getAllByRole("menuitem").map(item => item.textContent)).toEqual(["This event", "Entire series"]);
   await waitFor(() => expect(within(menu).getByRole("menuitem", { name: "This event" })).toHaveFocus());
@@ -49,9 +52,11 @@ it("keeps the chosen agenda event active when an earlier edit request finishes l
     <CalendarEventActions event={{ ...event, instance_id: "tuesday", call_context: null }} onEdit={onEdit} />
   </>);
   const [first, second] = screen.getAllByRole("button", { name: "Add call context" });
+  vi.spyOn(second, "getBoundingClientRect").mockReturnValue(new DOMRect(200, 100, 32, 32));
   await user.click(first);
   await user.click(second);
-  await screen.findByRole("menu");
+  const menu = await screen.findByRole("menu");
+  expect(parseFloat(menu.style.width)).toBeGreaterThan(32);
   await act(async () => finishFirst(detail));
   expect(screen.getAllByRole("menu")).toHaveLength(1);
   expect(second).toHaveAttribute("aria-expanded", "true");

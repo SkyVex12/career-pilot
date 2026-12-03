@@ -8,6 +8,7 @@ export function useOverlayPopover(
   trigger: RefObject<HTMLElement | null>,
   panel: RefObject<HTMLElement | null>,
   align: "start" | "end" = "end",
+  matchButtonWidth = false,
 ): CSSProperties {
   const [position, setPosition] = useState<CSSProperties>({ position: "fixed", visibility: "hidden" });
   useLayoutEffect(() => {
@@ -16,7 +17,8 @@ export function useOverlayPopover(
       const button = trigger.current, content = panel.current;
       if (!button || !content) return;
       const anchor = button.getBoundingClientRect(), edge = 8, gap = 6;
-      const width = Math.min(content.getBoundingClientRect().width || 312, window.innerWidth - edge * 2);
+      const preferredWidth = matchButtonWidth ? anchor.width : content.getBoundingClientRect().width || 312;
+      const width = Math.min(preferredWidth, window.innerWidth - edge * 2);
       const below = window.innerHeight - anchor.bottom - gap - edge;
       const above = anchor.top - gap - edge;
       const up = below < Math.min(content.scrollHeight, 280) && above > below;
@@ -38,7 +40,7 @@ export function useOverlayPopover(
     if (trigger.current) observer?.observe(trigger.current);
     window.addEventListener("resize", fit);
     return () => { observer?.disconnect(); window.removeEventListener("resize", fit); };
-  }, [open, trigger, panel, align]);
+  }, [open, trigger, panel, align, matchButtonWidth]);
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => {

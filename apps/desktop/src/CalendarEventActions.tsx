@@ -140,7 +140,7 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
     {showLabels
       ? <Button variant={saved ? "secondary" : "primary"} {...edit}>{saved ? "Edit setup" : "Set up call"}{hasScopeMenu && <Icon name="chevronDown" size={13} />}</Button>
       : <IconButton label={saved ? "Edit call context" : "Add call context"} variant="subtle" {...edit} />}
-    {scopeTarget && onEdit && active && <MenuList floating label="Call setup scope" id={menuId} button={editButton} close={closeMenu}
+    {scopeTarget && onEdit && active && <MenuList floating matchButtonWidth={showLabels} label="Call setup scope" id={menuId} button={editButton} close={closeMenu}
       items={scopeOptions.map(([scope, label]) => ({ label, onSelect: () => onEdit({ ...scopeTarget, scope }) }))} />}
     {saved && (showLabels
       ? <Button variant="primary" {...start}>Start call</Button>
