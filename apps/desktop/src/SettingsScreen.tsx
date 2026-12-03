@@ -3,6 +3,7 @@
 // when it is valid; free-text fields (a development build's URLs and token) keep a Save button.
 import { useEffect, useState, type ComponentProps } from "react";
 import { BackgroundSettings } from "./BackgroundSettings";
+import { CalendarSettings } from "./CalendarSettings";
 import { MeetingPreparation } from "./MeetingPreparation";
 import { isMac } from "./platform";
 import { api, rest, type Settings, type SettingsView, type UpdateState } from "./api";
@@ -24,10 +25,11 @@ function Switch(props: ComponentProps<typeof BaseSwitch>) {
   return <BaseSwitch {...props} hintMode="tooltip" />;
 }
 
-type Section = "general" | "account" | "audio" | "background" | "overlay" | "advanced";
+type Section = "general" | "account" | "calendar" | "audio" | "background" | "overlay" | "advanced";
 const SECTIONS: [Section, string][] = [
   ["general", "General"],
   ["account", "Account"],
+  ["calendar", "Calendar"],
   ["audio", "Audio"],
   ["background", "Background"],
   ["overlay", "Shortcuts"],
@@ -89,8 +91,15 @@ export function SettingsScreen({
         </nav>
         <div className="settings-body">
           {section === "general" && <General view={view} save={save} update={update} check={check} />}
+          {section === "calendar" && <>{view.ready && view.account_scope
+            ? <CalendarSettings key={view.account_scope} accountScope={view.account_scope} />
+            : <Card title="Session materials"><p className="ui-field-hint">{view.ready
+              ? "Calendar settings are unavailable for this connection."
+              : "Sign in to manage calendar settings."}</p></Card>}
+            {view.ready && <MeetingPreparation key={profileScope ?? `${accountOf(view)}/${view.settings.profile ?? "me"}`} />}
+          </>}
           {section === "background" && <BackgroundSettings />}
-          {section === "account" && <Account view={view} onSaved={onSaved} profileScope={profileScope} />}
+          {section === "account" && <Account view={view} onSaved={onSaved} />}
           {section === "audio" && (
             <Card title="Audio">
               <DevicePickers settings={settings} running={running} onSaved={onSaved} showEcho />
@@ -199,7 +208,7 @@ function General({ view, save, update, check }: { view: SettingsView; save: Save
   );
 }
 
-function Account({ view, onSaved, profileScope }: { view: SettingsView; onSaved: () => void; profileScope?: string }) {
+function Account({ view, onSaved }: { view: SettingsView; onSaved: () => void }) {
   const toast = useToast();
   const settings = view.settings;
   const browser = Boolean(view.release) || settings.environment === "cloud";
@@ -272,7 +281,6 @@ function Account({ view, onSaved, profileScope }: { view: SettingsView; onSaved:
       <Card title="HubRuby">
         <CareerOsSettings key={accountOf(view)} ready={view.ready} />
       </Card>
-      {view.ready && <MeetingPreparation key={profileScope ?? `${accountOf(view)}/${view.settings.profile ?? "me"}`} />}
       {view.ready && <DeleteAccount />}
     </>
   );

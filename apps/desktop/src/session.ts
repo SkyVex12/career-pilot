@@ -2,7 +2,7 @@
 // same reducer; a window opened or reloaded mid-call replays the snapshot first, so the whole
 // conversation comes back (the core keeps the session's events, compacted; see
 // src-tauri/src/history.rs).
-import { useEffect, useReducer } from "react";
+import { useEffect, useReducer, useState } from "react";
 import type { Capability, MemoryRef, Mode, QuestionType, ScreenReading, SeatInfo, ServerMessage, TranscriptPartial } from "@copilot/protocol";
 import { speakerNumber, transcriptTurns } from "./transcript";
 import { api, inTauri, onEvent, type ConnectionState, type Numbered, type QuestionLatency, type Replay, type ReplayPass, type StopReason, type UiEvent } from "./api";
@@ -522,8 +522,9 @@ export function snapshotApplier(dispatch: (a: Action) => void) {
   };
 }
 
-export function useSession(): [SessionView, (a: Action) => void] {
+export function useSession(): [SessionView, (a: Action) => void, boolean] {
   const [state, dispatch] = useReducer(reduce, initial);
+  const [snapshotReady, setSnapshotReady] = useState(false);
   useEffect(() => {
     if (!inTauri) return;
     let unlisten: (() => void) | undefined;
@@ -534,14 +535,17 @@ export function useSession(): [SessionView, (a: Action) => void] {
       else unlisten = u;
     });
     api.snapshot().then(([events, running, next, epoch]) => {
-      if (!disposed) applier.snapshot(events, running, next, epoch);
-    });
+      if (!disposed) {
+        applier.snapshot(events, running, next, epoch);
+        setSnapshotReady(true);
+      }
+    }).catch(() => { /* Keep automatic launches on hold until the native session state is known. */ });
     return () => {
       disposed = true;
       unlisten?.();
     };
   }, []);
-  return [state, dispatch];
+  return [state, dispatch, snapshotReady];
 }
 
 /// Why a call stopped, in words.

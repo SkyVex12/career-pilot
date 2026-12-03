@@ -43,6 +43,8 @@ base64 = "0.22"
 # Tauri's own WebView2 (wry) uses.
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
 webview2-com = "0.39"
 windows-core = "0.62"
 # Native capture exclusion, window move/resize handling, monitor identity, and remote input.

@@ -6,6 +6,7 @@
 import { createContext, useCallback, useEffect, useRef, useState } from "react";
 import { api, rest, type CareerOsConnection, type Profile, type SettingsView } from "./api";
 import { useDataActivity } from "./usePolling";
+import { notifyCalendarChanged } from "./calendarEvents";
 
 export interface ProfileState {
   profiles: Profile[];
@@ -74,13 +75,23 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
   const pendingSwitch = useRef(false);
   const [switching, setSwitching] = useState(false);
 
+  // A saved calendar setup can become available or disappear with a workspace grant.
+  const membership = useRef<{ account: string; ids: string } | null>(null);
+  const acceptProfiles = useCallback((items: Profile[]) => {
+    const ids = items.map(item => item.id).sort().join(",");
+    const previous = membership.current;
+    membership.current = { account, ids };
+    setList({ owner: account, profiles: items, loaded: true });
+    if (previous?.account === account && previous.ids !== ids) notifyCalendarChanged();
+  }, [account]);
+
   const reload = useCallback(async () => {
     if (!visible) return;
     const gen = generation.current;
     try {
       const out = await rest.profiles();
       if (gen !== generation.current || pendingSwitch.current || current !== currentRef.current) return;
-      setList({ owner: account, profiles: out.items, loaded: true });
+      acceptProfiles(out.items);
       if (isStale(out.items, current)) {
         await api.setProfile(null);
         if (gen === generation.current && !pendingSwitch.current && current === currentRef.current) applyCurrent(null);
@@ -94,7 +105,7 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
         setList(prev => prev.owner === account ? { ...prev, loaded: true } : { owner: account, profiles: [], loaded: true });
         return;
       }
-      setList({ owner: account, profiles: [], loaded: true });
+      acceptProfiles([]);
       if (current !== null) {
         try {
           await api.setProfile(null);
@@ -102,7 +113,7 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
         } catch { /* A running call keeps its profile. */ }
       }
     }
-  }, [visible, current, account, applyCurrent]);
+  }, [visible, current, account, applyCurrent, acceptProfiles]);
 
   // Signed out, or another account signed in: forget the old account's profiles, then load.
   useEffect(() => {

@@ -48,6 +48,37 @@ export function SyncedCalendar({ refreshKey, workspaceScope, onRefresh, refreshi
   const selectedButton = useRef<HTMLButtonElement>(null);
   const followFocus = useRef(false);
   const [events, setEvents] = useState<CalendarEvent[]>([]);
+  const [now, setNow] = useState(Date.now);
+  const nextMeeting = useMemo(() => {
+    let next: CalendarEvent | undefined, nextStart = Infinity;
+    for (const event of events) {
+      const start = Date.parse(event.start);
+      if (event.all_day || !(start > now) || !(Date.parse(event.end) >= start)) continue;
+      if (start < nextStart || (next && start === nextStart && eventKey(event) < eventKey(next))) {
+        next = event; nextStart = start;
+      }
+    }
+    return next;
+  }, [events, now]);
+  useEffect(() => {
+    if (!active) return;
+    const refreshClock = () => setNow(Date.now());
+    const onVisible = () => { if (!document.hidden) refreshClock(); };
+    refreshClock();
+    window.addEventListener("focus", refreshClock);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", refreshClock);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [active]);
+  useEffect(() => {
+    if (!active) return;
+    const midnight = offsetDay(new Date(now), 1).getTime();
+    const changeAt = Math.min(midnight, nextMeeting ? Date.parse(nextMeeting.start) : Infinity);
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, changeAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [active, nextMeeting, now]);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -75,7 +106,14 @@ export function SyncedCalendar({ refreshKey, workspaceScope, onRefresh, refreshi
     const sources = Array.from(new Set(events.map(sourceKey))).sort();
     return new Map(sources.map((key, index) => [key, index % 5]));
   }, [events]);
-  const today = dateKey(new Date()), selectedKey = dateKey(selected);
+  const today = dateKey(new Date(now)), selectedKey = dateKey(selected);
+  const lastToday = useRef(today);
+  useEffect(() => {
+    const previous = lastToday.current;
+    if (previous === today) return;
+    lastToday.current = today;
+    setSelected(day => dateKey(day) === previous ? offsetDay(new Date(), 0) : day);
+  }, [today]);
   const agenda = byDay.get(selectedKey) ?? [];
   useEffect(() => {
     if (followFocus.current) {
@@ -176,10 +214,10 @@ export function SyncedCalendar({ refreshKey, workspaceScope, onRefresh, refreshi
         {loaded && !agenda.length && <p>No synced events for this day.</p>}
         {agenda.length > 0 && <ul>{agenda.map(event => <li key={eventKey(event)} data-color={colors.get(sourceKey(event))}>
           <time dateTime={event.start}>{eventTime(event, selected)}</time>
-          <div className="synced-event-copy"><button type="button" className="synced-event-title" aria-haspopup="dialog"
+          <div className="synced-event-copy"><div className="synced-event-heading"><button type="button" className="synced-event-title" aria-haspopup="dialog"
             aria-label={eventLabel(event)} title={event.is_recurring ? "Recurring event" : undefined} onClick={() => setDetailKey(eventKey(event))}>
             {event.is_recurring && <Icon name="repeat" size={13} />}<strong>{event.title || "Untitled event"}</strong>
-          </button>
+          </button>{event === nextMeeting && <span className="synced-up-next">Up next</span>}</div>
             <span className="synced-source">{eventSource(event)}</span>
           </div>
           <CalendarEventActions event={event} workspaceScope={scope} onStart={onStart} onEdit={onEdit} onSaved={refreshContext} />

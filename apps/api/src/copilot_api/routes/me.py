@@ -125,7 +125,9 @@ async def patch_settings(body: SettingsPatch, svc: SvcDep, user: AccountDep) -> 
     async with svc.tx(user) as conn:
         if changes:
             current: dict[str, Any] = dict(
-                await conn.fetchval("select settings from app.accounts where id = $1", user.user_id)
+                await conn.fetchval(
+                    "select settings from app.accounts where id = $1 for update", user.user_id
+                )
                 or {}
             )
             for key, value in changes.items():
