@@ -1112,7 +1112,11 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
         return await api.client.put(path, headers=headers, params=params, json={**event, **data})
 
     assert not (await api.client.get("/v1/meeting-preparation", headers=headers)).json()["items"]
-    assert all(row["call_context"] is None for row in (await agenda()).values())
+    initial_agenda = await agenda()
+    assert all(row["call_context"] is None for row in initial_agenda.values())
+    initial_version = initial_agenda[(str(connections[0]), "future")]["setup_version"]
+    assert isinstance(initial_version, str)
+    assert initial_version
     assert (await detail()) == {
         **event,
         "application_id": None,
@@ -1126,6 +1130,7 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
         "material_labels": [],
         "is_recurring": True,
         "supports_series_setup": True,
+        "setup_version": initial_version,
         "setup_scope": None,
     }
     assert not await api.admin.fetchval(
@@ -1160,6 +1165,7 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
     for mode in ("meeting", "standup"):
         target = {"mode": mode, "employer_id": str(employer)}
         assert (await save({"call_context": target})).status_code == 200
+        listed = (await agenda())[(str(connections[0]), "future")]
         assert (await detail()) == {
             **event,
             "application_id": str(app_id),
@@ -1173,9 +1179,11 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
             "material_labels": [],
             "is_recurring": True,
             "supports_series_setup": True,
+            "setup_version": listed["setup_version"],
             "setup_scope": "occurrence",
         }
-        assert (await agenda())[(str(connections[0]), "future")]["call_context"] == target
+        assert listed["call_context"] == target
+        assert listed["setup_version"] != initial_version
     # An old preparation form can edit the note without discarding a newer work-call choice.
     assert (
         await save({"application_id": str(app_id), "unfinished_actions": ["Revised"]})
@@ -1464,12 +1472,13 @@ async def test_outlook_read_consent_retry_is_bound_to_its_connection(api: Api, m
     assert completed["connected"]
     assert not completed["authorization_pending"]
 
-    # Closing an old consent window must eventually allow the account to sync again.
+    # An abandoned add-account window expires and its empty tile disappears.
     await api.admin.execute(
-        "update app.calendar_connections set updated_at=now()-interval '11 minutes' where id=$1",
+        "update app.calendar_connections set oauth_expires_at=now()-interval '1 second'"
+        " where id=$1",
         other,
     )
-    assert not (await connection_rows())[other]["authorization_pending"]
+    assert other not in await connection_rows()
 
     # Unconnected failed sign-ins stored by older servers opt into the same recovery.
     await api.admin.execute(

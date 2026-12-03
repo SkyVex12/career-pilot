@@ -5,7 +5,7 @@ import json
 import secrets
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 from uuid import UUID
 
 import httpx2
@@ -15,6 +15,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 from copilot_api.calendar_page import calendar_connected_page, calendar_error_page
 from copilot_api.calendar_series_setup import (
+    SeriesRules,
     call_context,
     effective_call_context,
     load_series_rules,
@@ -122,6 +123,18 @@ async def next_sync(svc: Services, connection_id: UUID) -> datetime | None:
     return datetime.now(UTC) + timedelta(milliseconds=ttl) if ttl > 0 else None
 
 
+async def pending_consent_expiry(svc: Services, row: Any) -> datetime | None:
+    if not (nonce := row["oauth_nonce"]):
+        return None
+    now = datetime.now(UTC)
+    expires = row["oauth_expires_at"]
+    if expires is None:
+        # An older server created this attempt. Its one-use state has the original deadline.
+        ttl = int(await svc.valkey.pttl(f"calendar:oauth:{nonce}"))
+        return now + timedelta(milliseconds=ttl) if ttl > 0 else None
+    return expires if expires > now else None
+
+
 async def cache_of(svc: Services, conn: Conn, account_id: UUID, row: Any) -> dict[str, Any]:
     if row["cache_enc"] is None:
         return {"calendars": [], "events": []}
@@ -164,6 +177,7 @@ async def mark_failed(
             "update app.calendar_connections set status=case when $6::boolean and status='active'"
             " and token_enc is not null and last_sync_at is not null then status else $2 end,"
             " oauth_nonce=case when $4::text is null then oauth_nonce else null end,"
+            " oauth_expires_at=case when $4::text is null then oauth_expires_at else null end,"
             " last_error=$3,updated_at=now()"
             " where id=$1 and ($4::text is null or oauth_nonce=$4)"
             " and ($5::timestamptz is null or updated_at=$5)",
@@ -228,7 +242,7 @@ async def list_connections(
 ) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     async with svc.tx(account) as conn:
-        rows = await connection_rows(conn, account.user_id, all_accounts)
+        rows = await connection_rows(conn, account.user_id, all_accounts=True)
         for provider in ("google", "outlook"):
             base: dict[str, Any] = {
                 "provider": provider,
@@ -238,7 +252,21 @@ async def list_connections(
                 "shared_calendars_granted": None,
                 "outlook_shared_consent_required": False,
             }
-            matches = [row for row in rows if row["provider"] == provider]
+            matches: list[tuple[Any, datetime | None]] = []
+            for row in rows:
+                if row["provider"] != provider:
+                    continue
+                expires = await pending_consent_expiry(svc, row)
+                if (
+                    not expires
+                    and row["status"] == "pending"
+                    and row["token_enc"] is None
+                    and not row["last_error"]
+                ):
+                    continue
+                matches.append((row, expires))
+                if not all_accounts:
+                    break
             if not matches:
                 items.append(
                     {
@@ -254,7 +282,7 @@ async def list_connections(
                         "selected_calendars": [],
                     }
                 )
-            for row in matches:
+            for row, expires in matches:
                 cache = await cache_of(svc, conn, account.user_id, row)
                 details_granted = None
                 shared_granted = None
@@ -270,14 +298,18 @@ async def list_connections(
                         "event_details_granted": details_granted,
                         "event_files_granted": file_access_granted(provider, tokens),
                         "shared_calendars_granted": shared_granted,
-                        "outlook_shared_consent_required": bool(
-                            cache.get("shared_consent_calendars")
-                        )
-                        and shared_granted is not True,
+                        "outlook_shared_consent_required": provider == "outlook"
+                        and shared_granted is not True
+                        and bool(
+                            set(row["selected_calendars"]).intersection(
+                                cache.get("shared_consent_calendars", [])
+                            )
+                        ),
                         "account_label": account_label(row, cache),
                         "connected": row["token_enc"] is not None,
-                        "authorization_pending": row["oauth_nonce"] is not None
-                        and row["updated_at"] + CONSENT_LIFETIME > datetime.now(UTC),
+                        "authorization_pending": expires is not None,
+                        "authorization_expires_at": expires,
+                        "authorization_attempt_id": row["oauth_nonce"] if expires else None,
                         "outlook_read_consent_required": outlook_read_retry(row)
                         and row["last_error"] != calendars.OUTLOOK_READ_DENIED,
                         "next_sync_at": await next_sync(svc, row["id"]),
@@ -364,6 +396,27 @@ async def visible_call_contexts(
     return result
 
 
+def setup_version(
+    connection_id: UUID,
+    profile_id: UUID,
+    event: dict[str, Any],
+    occurrence_revision: int,
+    rules: SeriesRules,
+) -> str:
+    calendar_id, instance_id = event["calendar_id"], event["instance_id"]
+    rule = rules.get((calendar_id, instance_id))
+    identity = [
+        str(connection_id),
+        str(profile_id),
+        calendar_id,
+        instance_id,
+        event.get("series_id"),
+        occurrence_revision,
+        rule.revision if rule else 0,
+    ]
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+
 @router.get("/calendars/events")
 async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
@@ -417,6 +470,10 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                         "calendar_id": calendar_id,
                         "calendar_name": names.get(calendar_id, calendar_id),
                         "call_context": target,
+                        "supports_series_setup": bool(event.get("series_id")),
+                        "setup_version": setup_version(
+                            row["id"], user.user_id, event, revision, rules
+                        ),
                         "instance_id": event["instance_id"],
                         "title": event["title"],
                         "start": start,
@@ -451,12 +508,12 @@ class ConnectionOptions(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def accept_event_reference(cls, data: Any) -> Any:
+    def accept_event_reference(cls, data: object) -> object:
         # Existing event views also pass their occurrence identifiers to account actions.
         if isinstance(data, dict):
             return {
                 key: value
-                for key, value in data.items()
+                for key, value in cast(dict[str, Any], data).items()
                 if key not in {"calendar_id", "instance_id"}
             }
         return data
@@ -518,23 +575,27 @@ async def connect(
             cache = await cache_of(svc, conn, account.user_id, row)
             previous_default = cached_primary_id(cache["calendars"])
         outlook_read = request_details or shared_calendars or outlook_read_retry(row)
+        expires = datetime.now(UTC) + CONSENT_LIFETIME
         if row is None:
             row_id = await conn.fetchval(
                 "insert into app.calendar_connections"
-                " (id,user_id,provider,oauth_nonce,account_number)"
-                " select $1,$2,$3,$4,coalesce(max(account_number),0)+1"
+                " (id,user_id,provider,oauth_nonce,oauth_expires_at,account_number)"
+                " select $1,$2,$3,$4,$5,coalesce(max(account_number),0)+1"
                 " from app.calendar_connections where user_id=$2 and provider=$3 returning id",
                 uuid7(),
                 account.user_id,
                 provider,
                 nonce,
+                expires,
             )
         else:
             row_id = row["id"]
             await conn.execute(
-                "update app.calendar_connections set oauth_nonce=$2,updated_at=now() where id=$1",
+                "update app.calendar_connections set oauth_nonce=$2,oauth_expires_at=$3,"
+                "updated_at=now() where id=$1",
                 row_id,
                 nonce,
+                expires,
             )
         # If consent state cannot be saved, roll back the pending connection/nonce.
         await svc.valkey.set(
@@ -567,7 +628,45 @@ async def connect(
             event_files=event_files,
         ),
         "connection_id": str(row_id),
+        "authorization_attempt_id": nonce,
+        "authorization_expires_at": expires.isoformat(),
     }
+
+
+class CancelAuthorization(BaseModel):
+    authorization_attempt_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/calendars/{provider}/authorization/cancel")
+async def cancel_authorization(
+    provider: Provider,
+    connection_id: UUID,
+    body: CancelAuthorization,
+    svc: SvcDep,
+    account: AccountDep,
+    user: UserDep,
+) -> dict[str, bool]:
+    async with svc.tx(account) as conn:
+        row = await conn.fetchrow(
+            "select status,token_enc is not null as connected,last_error"
+            " from app.calendar_connections"
+            " where id=$1 and provider=$2 and user_id=$3 and oauth_nonce=$4 for update",
+            connection_id,
+            provider,
+            account.user_id,
+            body.authorization_attempt_id,
+        )
+        if row is None:
+            return {"cancelled": False}
+        if row["status"] == "pending" and not row["connected"] and not row["last_error"]:
+            await conn.execute("delete from app.calendar_connections where id=$1", connection_id)
+        else:
+            await conn.execute(
+                "update app.calendar_connections set oauth_nonce=null,oauth_expires_at=null"
+                " where id=$1",
+                connection_id,
+            )
+    return {"cancelled": True}
 
 
 @router.get("/calendars/{provider}/callback", response_class=HTMLResponse)
@@ -609,7 +708,8 @@ async def complete_callback(
             raise HTTPException(403, "Calendar profile is no longer accessible") from failure
     async with user_tx(svc.pool, account_id) as conn:
         valid = await conn.fetchval(
-            "select id from app.calendar_connections where id=$1 and user_id=$2 and oauth_nonce=$3",
+            "select id from app.calendar_connections where id=$1 and user_id=$2 and oauth_nonce=$3"
+            " and (oauth_expires_at is null or oauth_expires_at > now())",
             row_id,
             account_id,
             pending["nonce"],
@@ -626,7 +726,7 @@ async def complete_callback(
         )
         async with user_tx(svc.pool, account_id) as conn:
             await conn.execute(
-                "update app.calendar_connections set oauth_nonce=null,"
+                "update app.calendar_connections set oauth_nonce=null,oauth_expires_at=null,"
                 "last_error=case when $4::boolean then last_error else $2 end"
                 " where id=$1 and oauth_nonce=$3",
                 row_id,
@@ -680,7 +780,8 @@ async def complete_callback(
             # Check nonce again under lock: disconnect/reconnect during provider exchange
             # cannot resurrect or replace a newer connection.
             row = await conn.fetchrow(
-                "select * from app.calendar_connections where id=$1 and oauth_nonce=$2 for update",
+                "select * from app.calendar_connections where id=$1 and oauth_nonce=$2"
+                " and (oauth_expires_at is null or oauth_expires_at > now()) for update",
                 row_id,
                 pending["nonce"],
             )
@@ -713,7 +814,8 @@ async def complete_callback(
                             cache_version,
                         )
                 await conn.execute(
-                    "update app.calendar_connections set status='active',oauth_nonce=null,"
+                    "update app.calendar_connections set status='active',"
+                    "oauth_nonce=null,oauth_expires_at=null,"
                     "token_enc=$2,token_key_version=$3,last_error=null,"
                     "updated_at=now() where id=$1",
                     row_id,
@@ -739,7 +841,8 @@ async def complete_callback(
                 json.dumps({"calendars": available, "events": []}),
             )
             await conn.execute(
-                "update app.calendar_connections set status='active',oauth_nonce=null,token_enc=$2,"
+                "update app.calendar_connections set status='active',"
+                "oauth_nonce=null,oauth_expires_at=null,token_enc=$2,"
                 "token_key_version=$3,cache_enc=$4,cache_key_version=$5,selected_calendars='{}',"
                 "last_sync_at=null,last_error=null,updated_at=now() where id=$1",
                 row_id,
@@ -753,7 +856,7 @@ async def complete_callback(
             # Clear only this attempt; a failed upgrade cannot alter the working original account.
             async with user_tx(svc.pool, account_id) as conn:
                 await conn.execute(
-                    "update app.calendar_connections set oauth_nonce=null"
+                    "update app.calendar_connections set oauth_nonce=null,oauth_expires_at=null"
                     " where id=$1 and oauth_nonce=$2",
                     row_id,
                     pending["nonce"],
@@ -1151,6 +1254,9 @@ class MeetingContext(BaseModel):
     model_config = ConfigDict(extra="forbid")
     calendar_id: str = Field(min_length=1, max_length=2000)
     instance_id: str = Field(min_length=1, max_length=2000)
+    expected_setup_version: str | None = Field(
+        default=None, min_length=1, max_length=128, exclude=True
+    )
     scope: Literal["occurrence", "following", "series"] = "occurrence"
     call_context: (
         Annotated[InterviewCallContext | WorkCallContext, Field(discriminator="mode")] | None
@@ -1374,6 +1480,8 @@ async def event_context_detail(
         "calendar_material_id": str(material["id"]) if material and material["imported"] else None,
         "auto_import_materials": material is None,
         "call_context": target,
+        "supports_series_setup": bool(event.get("series_id")),
+        "setup_version": setup_version(row["id"], user.user_id, event, revision, rules),
         "target_label": target_label,
         "material_labels": material_labels,
         "application_id": application if linked_app else None,
@@ -1382,7 +1490,6 @@ async def event_context_detail(
         **(
             {
                 "is_recurring": True,
-                "supports_series_setup": True,
                 "setup_scope": scope if target else None,
             }
             if event.get("series_id")
@@ -1452,8 +1559,6 @@ async def save_context(
         event = await selected_event(
             svc, conn, account.user_id, row, body.calendar_id, body.instance_id, cache=cache
         )
-        if body.scope != "occurrence" and not event.get("series_id"):
-            raise HTTPException(422, "Choose a recurring event to apply setup to a series")
         if boundary and cache is not None and not event.get("series_start"):
             if event["series_id"] != boundary.series_id:
                 raise HTTPException(409, "This meeting changed series; refresh the calendar")
@@ -1474,6 +1579,16 @@ async def save_context(
         rules = await load_series_rules(
             svc, conn, account.user_id, row["id"], user.user_id, [event]
         )
+        if body.expected_setup_version is not None and body.expected_setup_version != setup_version(
+            row["id"], user.user_id, event, revision, rules
+        ):
+            raise HTTPException(
+                409,
+                "The call setup changed. Reopen this event to review the latest setup "
+                "before saving.",
+            )
+        if body.scope != "occurrence" and not event.get("series_id"):
+            raise HTTPException(422, "Choose a recurring event to apply setup to a series")
         previous, _ = effective_call_context(event, saved, revision, rules)
         if body.scope != "occurrence":
             await save_series_rule(

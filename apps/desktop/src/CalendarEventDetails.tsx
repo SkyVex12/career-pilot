@@ -21,6 +21,7 @@ type OriginalEvent = {
 };
 type SavedSetup = {
   call_context: CalendarCallContext | null; target_label?: string | null; is_recurring?: boolean; supports_call_materials?: boolean;
+  supports_series_setup?: boolean; setup_version?: string;
 };
 type Props = {
   invitationAccess?: EventAccess; onAllowDetails?: (connectionId: string, permission?: EventPermission) => void; authorizingDisabled?: boolean;
@@ -227,16 +228,17 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
       <section className="event-detail-setup" aria-label="CoRuby call setup">
         <header className="event-detail-setup-heading">
           <h3>{context ? setupHeading(context, saved?.target_label) : "CoRuby call setup"}</h3>
-          <CalendarEventActions showLabels event={{ ...event, title, is_recurring: recurring, call_context: context }}
+          <CalendarEventActions showLabels event={{ ...event, title, is_recurring: recurring, call_context: context,
+            supports_series_setup: saved ? saved.supports_series_setup === true : event.supports_series_setup,
+            setup_version: saved ? saved.setup_version : event.setup_version }}
             onEdit={onEdit} onStart={!savingMaterials && onStart ? ((eventTitle, value) => { onClose(); onStart(eventTitle, value); }) : undefined}
             onSaved={() => { setup.retry(); onSaved(); }} />
         </header>
-        {setup.state.status === "loading" && <p role="status" className="event-detail-muted">Loading saved setup…</p>}
         {setup.state.status === "error" && <div className="event-detail-retry">
           <span>{context ? "Showing the last synced setup." : "Couldn’t load the saved setup."}</span>
           <IconButton size="sm" label="Retry saved setup" icon={<Icon name="refresh" size={16} />} onClick={setup.retry} />
         </div>}
-        {saved && !context && <p className="event-detail-muted">No call context saved for this event.</p>}
+        {!context && (saved || event.call_context === null) && <p className="event-detail-muted">No call context saved for this event.</p>}
       </section>
       {saved?.supports_call_materials && <CalendarEventMaterials event={event} access={invitationAccess}
         onSavingChange={setSavingMaterials} onRequestAccess={onAllowDetails} authorizingDisabled={authorizingDisabled} />}

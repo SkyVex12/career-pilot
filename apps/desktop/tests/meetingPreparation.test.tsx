@@ -422,6 +422,65 @@ it("expires consent polling and releases its focus listener", async () => {
   } finally { vi.useRealTimers(); }
 });
 
+it("cancels an unfinished Outlook upgrade from a reopened calendar without disconnecting the account", async () => {
+  const originalAttempt = "a".repeat(64);
+  let attempt: string | null = originalAttempt;
+  const expires = new Date(Date.now() + 120_000).toISOString();
+  calendarData(() => [{
+    ...googleAccount, provider: "outlook", connection_id: "office", account_label: "Office",
+    calendars: [{ id: "shared", name: "Team calendar" }], selected_calendars: ["shared"],
+    outlook_shared_consent_required: true, shared_calendars_granted: false,
+    authorization_pending: Boolean(attempt), authorization_attempt_id: attempt, authorization_expires_at: expires,
+  }]);
+  ipc.api("POST", /^\/calendars\/outlook\/authorization\/cancel$/, () => { attempt = null; return { cancelled: true }; });
+  ipc.api("POST", /^\/calendars\/outlook\/connect$/, () => {
+    attempt = "b".repeat(64);
+    return { connection_id: "office", authorization_url: "https://login.microsoftonline.com/authorize",
+      authorization_attempt_id: attempt, authorization_expires_at: expires };
+  });
+  render(<MeetingPreparation standalone />);
+  const tile = await screen.findByRole("button", { name: "Manage Outlook Calendar · Office" });
+  expect(tile).toHaveAccessibleDescription("Waiting for sign-in");
+  const panel = openAccount("Outlook", "Office");
+  expect(panel.queryByRole("button", { name: "Disconnect" })).toBeNull();
+  fireEvent.click(panel.getByRole("button", { name: "Cancel sign-in" }));
+  await waitFor(() => expect(tile).toHaveAccessibleDescription("Connected"));
+  expect(panel.getByRole("checkbox", { name: "Team calendar" })).toBeChecked();
+  expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path: "/calendars/outlook/authorization/cancel?connection_id=office",
+    body: { authorization_attempt_id: originalAttempt } }]);
+  expect(ipc.apiCalls("DELETE")).toHaveLength(0);
+  fireEvent.click(panel.getByRole("button", { name: "Allow access" }));
+  await waitFor(() => expect(tile).toHaveAccessibleDescription("Waiting for sign-in"));
+  expect(ipc.apiCalls("POST")[1].path).toBe("/calendars/outlook/connect?connection_id=office&shared_calendars=true");
+});
+
+it("uses the original sign-in deadline after reopening and ignores stale pending snapshots", async () => {
+  const now = Date.now();
+  calendarData(() => [{
+    ...googleAccount, authorization_pending: true, authorization_attempt_id: "c".repeat(64),
+    authorization_expires_at: new Date(now + 60_000).toISOString(),
+  }]);
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(now);
+    const view = render(<MeetingPreparation standalone />);
+    await act(async () => {});
+    const tile = screen.getByRole("button", { name: "Manage Google Calendar · Personal" });
+    expect(tile).toHaveAccessibleDescription("Waiting for sign-in");
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_001); });
+    expect(tile).toHaveAccessibleDescription("Connected");
+    view.unmount();
+    render(<MeetingPreparation standalone />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Manage Google Calendar · Personal" })).toHaveAccessibleDescription("Connected");
+    const polls = () => ipc.calls.filter(c => c.cmd === "api_call" && c.args.wake === false).length;
+    const before = polls();
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    expect(polls()).toBe(before);
+    expect(ipc.apiCalls("DELETE")).toHaveLength(0);
+  } finally { vi.useRealTimers(); }
+});
+
 it("ignores a late authorization check after leaving the profile", async () => {
   calendarData(() => [{ ...googleAccount, connected: false, status: "disconnected" }]);
   ipc.api("POST", /^\/calendars\/google\/connect$/, () => ({ connection_id: "first", authorization_url: "https://accounts.google.com/consent" }));

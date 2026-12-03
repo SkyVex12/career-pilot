@@ -174,12 +174,13 @@ it("keeps a shared-calendar selection after consent is declined and imports it w
   const manager = within(screen.getByRole("dialog", { name: "Manage Outlook Calendar" }));
   const sharedCheckbox = manager.getByRole("checkbox", { name: "Team calendar" });
   await waitFor(() => expect(sharedCheckbox).toBeEnabled());
+  expect(manager.queryByRole("button", { name: "Allow access" })).toBeNull();
   fireEvent.click(sharedCheckbox);
   expect(await manager.findByText(/selection saved.*shared Outlook/i)).toBeVisible();
   expect(sharedCheckbox).toBeChecked();
 
   const respondToConsent = async (approve: boolean) => {
-    await act(async () => { fireEvent.click(manager.getByRole("button", { name: "Allow shared calendars" })); });
+    await act(async () => { fireEvent.click(manager.getByRole("button", { name: "Allow access" })); });
     expect(manager.getByText("Waiting for sign-in")).toBeVisible();
     await act(async () => {
       pending = false;

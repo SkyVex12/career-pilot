@@ -415,8 +415,10 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     try {
       await saveEventCallContext(editor, remove ? null : context, setupScope);
       if (mounted.current) onCalendarEditDone?.(true);
-    } catch {
-      if (mounted.current) setMessage("Couldn’t save this event’s call context. Try again.");
+    } catch (error) {
+      if (mounted.current) setMessage(String(error).includes("HTTP 409")
+        ? "The call setup changed. Reopen this event to review the latest setup before saving."
+        : "Couldn’t save this event’s call context. Try again.");
     } finally {
       starting.current = false; if (mounted.current) setBusy(false);
     }

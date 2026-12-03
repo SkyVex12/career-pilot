@@ -1,5 +1,6 @@
 """Exercise recurring call setup through the public calendar endpoints and encrypted snapshots."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -139,6 +140,7 @@ async def test_recurring_setup_scopes_follow_the_original_slot_and_preserve_prep
         assert response.status_code == 200, response.text
         items = response.json()["items"]
         for item in items:
+            assert item["supports_series_setup"] is (item["instance_id"] != "one-off")
             if item["connection_id"] == str(second) or item["calendar_id"] == "shared":
                 assert item["call_context"] is None
         return {
@@ -148,6 +150,7 @@ async def test_recurring_setup_scopes_follow_the_original_slot_and_preserve_prep
         }
 
     await sync_snapshot()
+    assert (await detail("one-off"))["supports_series_setup"] is False
     session = uuid4()
     await api.admin.execute(
         "insert into app.sessions(id,user_id,mode,store_transcript,started_at,ended_at) "
@@ -240,6 +243,91 @@ async def test_recurring_setup_scopes_follow_the_original_slot_and_preserve_prep
         },
     )
     assert invalid.status_code == 422, invalid.text
+
+
+async def test_setup_version_blocks_concurrent_edits_and_changed_series(api: Api) -> None:
+    owner, headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    connection, _ = await seed_agenda_connections(api, owner)
+    params = {"connection_id": str(connection)}
+    path = "/v1/calendars/google/context"
+
+    async def listed():
+        result = await api.client.get("/v1/calendars/events", headers=headers)
+        assert result.status_code == 200, result.text
+        return {
+            row["instance_id"]: row
+            for row in result.json()["items"]
+            if row["connection_id"] == str(connection)
+        }
+
+    async def save(occurrence, **fields):
+        return await api.client.put(
+            path,
+            headers=headers,
+            params=params,
+            json={"calendar_id": "team", "instance_id": occurrence, **fields},
+        )
+
+    initial = await listed()
+    initial_version = initial["future"]["setup_version"]
+    assert initial_version != initial["all-day"]["setup_version"]
+    # Editing preparation notes does not change the setup the launch editor displayed.
+    assert (await save("future", unfinished_actions=["Review the budget"])).status_code == 200
+    assert (await listed())["future"]["setup_version"] == initial_version
+    setup = {"mode": "meeting", "employer_id": None}
+    writes = await asyncio.gather(
+        *(
+            save(
+                "future",
+                expected_setup_version=initial_version,
+                call_context={**setup, "agenda": agenda},
+            )
+            for agenda in ("First edit", "Second edit")
+        )
+    )
+    assert sorted(response.status_code for response in writes) == [200, 409]
+    loser = next(response for response in writes if response.status_code == 409)
+    assert "reopen" in loser.json()["detail"].lower()
+    latest = await listed()
+    assert latest["future"]["call_context"]["agenda"] == (
+        "First edit" if writes[0].status_code == 200 else "Second edit"
+    )
+    assert latest["future"]["setup_version"] != initial_version
+    assert latest["all-day"]["setup_version"] == initial["all-day"]["setup_version"]
+    series = {**setup, "agenda": "Whole team"}
+    assert (
+        await save(
+            "all-day",
+            scope="series",
+            call_context=series,
+            expected_setup_version=latest["all-day"]["setup_version"],
+        )
+    ).status_code == 200
+    inherited = await listed()
+    assert inherited["future"]["call_context"] == series
+    assert inherited["future"]["setup_version"] != latest["future"]["setup_version"]
+    stale = await save(
+        "future",
+        call_context=None,
+        scope="series",
+        expected_setup_version=latest["future"]["setup_version"],
+    )
+    assert stale.status_code == 409, stale.text
+    current = await api.client.get(
+        path, headers=headers, params={**params, "calendar_id": "team", "instance_id": "future"}
+    )
+    assert current.json()["setup_version"] == inherited["future"]["setup_version"]
+    assert current.json()["call_context"] == series
+    assert current.json()["unfinished_actions"] == ["Review the budget"]
+    assert (
+        await save(
+            "future", call_context=None, expected_setup_version=current.json()["setup_version"]
+        )
+    ).status_code == 200
+    cleared = (await listed())["future"]
+    assert cleared["call_context"] is None
+    assert cleared["setup_version"] not in {initial_version, current.json()["setup_version"]}
 
 
 async def test_legacy_form_can_clear_one_inherited_interview_or_save_only_notes(api: Api) -> None:
