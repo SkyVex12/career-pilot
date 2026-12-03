@@ -7,6 +7,8 @@ import json
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
+import pytest
+
 from copilot_core import keys
 from copilot_core.llm import LLMChunk, LLMRequest
 from copilot_gateway.testing import (
@@ -517,29 +519,36 @@ async def test_a_held_pass_is_kept_when_the_final_only_adds_a_courtesy_word(env)
     assert [bool(e.get("cancelled")) for e in decisions] == [True, False]
 
 
-async def test_a_final_with_other_words_or_the_setting_off_restarts_the_pass(env) -> None:
-    for suffix, keep in (
+@pytest.mark.parametrize(
+    ("suffix", "keep"),
+    [
         (" ledger for the payments team?", 2),
         (" ledger?", 2),
         (" ledger?", None),
-    ):
-        provider = use(env)
-        env.stt.final_suffix = suffix
-        env.stt.final_delay_s = 0.25
-        settings = env.settings(held_keep_added_words=keep)
-        async with GatewayServer(env.services(settings)) as gw:
-            c = ProtocolClient(gw.url)
-            await c.start()
-            await c.say("How did you scale the")
-            q = await c.wait_type("question.detected", speculative=False)
-            await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
-            session = next(iter(gw.manager.sessions.values()))
-            assert session.turns.held_kept == 0
-            await c.send({"type": "session.end"})
-            await c.closed()
-        requested = [req for job, req in provider.requests if job == "fast"]
-        assert f"): {q['text']}\n" in str(requested[-1].content)
-        assert [m["question_id"] for m in c.of_type("answer.done")] == [q["question_id"]]
+    ],
+)
+async def test_a_final_with_other_words_or_the_setting_off_restarts_the_pass(
+    env, suffix: str, keep: int | None
+) -> None:
+    provider = use(env)
+    env.stt.final_suffix = suffix
+    env.stt.final_delay_s = 0.25
+    settings = env.settings(held_keep_added_words=keep)
+    async with GatewayServer(env.services(settings)) as gw:
+        c = ProtocolClient(gw.url)
+        await c.start()
+        await c.say("How did you scale the")
+        q = await c.wait_type("question.detected", speculative=False)
+        fast = await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
+        session = next(iter(gw.manager.sessions.values()))
+        assert session.turns.held_kept == 0
+        await c.send({"type": "session.end"})
+        await c.closed()
+    requested = [req for job, req in provider.requests if job == "fast"]
+    assert fast["source"] == "model"
+    assert q["text"] == "How did you scale the" + suffix
+    assert f"): {q['text']}\n" in str(requested[-1].content)
+    assert [m["question_id"] for m in c.of_type("answer.done")] == [q["question_id"]]
 
 
 async def test_an_interview_question_is_decided_while_it_is_still_being_said(env) -> None:
