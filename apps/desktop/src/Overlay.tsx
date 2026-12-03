@@ -41,6 +41,10 @@ import { LiveUsage } from "./Usage";
 import { OverlayQuickSettings } from "./OverlayQuickSettings";
 import { startWindowResize } from "./windowDrag";
 
+import { MockInterviewOverlay } from "./MockInterviewOverlay";
+import type { MockInterviewCommand, MockInterviewSnapshot } from "./mockInterview";
+import { usePracticeOverlayClient } from "./practiceOverlayBridge";
+
 const COMPACT_KEY = "overlay.compact";
 
 function loadCompact(): boolean {
@@ -177,8 +181,47 @@ function OverlayInvitationNotices() {
   )), outlet);
 }
 
+// Closing the native mock should leave the shared window available for the next call.
+// Keep it visible while a pause is pending so the user can recover from a failed save.
+function useMockWindowClose(practice: MockInterviewSnapshot | null, onCommand: (command: MockInterviewCommand) => void) {
+  const latest = useRef({ practice, onCommand });
+  const minimizeAfterPause = useRef(false);
+  useLayoutEffect(() => {
+    latest.current = { practice, onCommand };
+    if (!practice || practice.error) minimizeAfterPause.current = false;
+    if (practice?.status === "paused" && minimizeAfterPause.current) {
+      minimizeAfterPause.current = false;
+      void api.minimizeOverlay().catch(() => undefined);
+    }
+  }, [practice, onCommand]);
+  const sessionId = practice?.sessionId;
+  useEffect(() => {
+    if (!inTauri || !sessionId) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWindow().onCloseRequested(event => {
+      if (!latest.current.practice) return;
+      event.preventDefault();
+      if (disposed) return;
+      const current = latest.current.practice;
+      if (["paused", "finished", "failed"].includes(current.status)) {
+        void api.minimizeOverlay().catch(() => undefined);
+      } else if (!current.busy) {
+        minimizeAfterPause.current = true;
+        latest.current.onCommand({ type: "pause" });
+      }
+    }).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      minimizeAfterPause.current = false;
+      unlisten?.();
+    };
+  }, [sessionId]);
+}
+
 function OverlayContent() {
   const [s, dispatch] = useSession();
+  const mock = usePracticeOverlayClient();
   const requestExpansion = useCallback((id: string) => dispatch({ type: "deep_requested", id }), [dispatch]);
   const { opacity, compact, clickThrough, onTop, hotkeys, setCompact, setOpacityLive, setOnTop } = useOverlayPrefs();
   const view = useViewPrefs();
@@ -197,6 +240,22 @@ function OverlayContent() {
   useEffect(() => { setTab("conversation"); }, [s.sessionId, guest]);
   useEffect(() => { if (!canViewScreen) setTab("conversation"); }, [canViewScreen]);
   const screenOpen = tab === "screen" && canViewScreen && !compact;
+  const practice = !s.running ? mock.snapshot : null;
+  useMockWindowClose(practice, mock.onCommand);
+  const windowControls = <>
+    <IconButton label={compact ? "Expand overlay" : practice ? "Compact interview" : "Compact: answers only"} icon={<Icon name={compact ? "expand" : "compact"} size={15} />} size="sm" pressed={compact} onClick={() => setCompact(!compact)} />
+    <OverlayQuickSettings opacity={opacity} onOpacity={setOpacityLive} onTop={onTop} onToggleOnTop={setOnTop} clickThrough={clickThrough} hotkeys={hotkeys} running={s.running} guest={guest} sessionId={s.sessionId} view={view} compact={compact} onCompact={setCompact} />
+  </>;
+  const minimize = <IconButton label="Minimize overlay" icon={<Icon name="minus" size={16} />} size="sm" onClick={() => inTauri && void api.minimizeOverlay().catch(() => undefined)} />;
+  const clickThroughNotice = clickThrough && <div className="ov-clickthrough" role="status">Click-through on · <Kbd>{offKey}</Kbd> turns it off</div>;
+  const grip = <span className="ov-grip" aria-hidden="true" onPointerDown={event => { if (event.button !== 0) return; event.preventDefault(); event.stopPropagation(); void startWindowResize("SouthEast").catch(error => console.warn("Could not resize overlay:", error)); }} />;
+  if (practice) return <div className="mock-overlay-window">
+    {clickThroughNotice}
+    <MockInterviewOverlay key={practice.sessionId} snapshot={practice} onCommand={mock.onCommand}
+      style={{ "--ov-alpha": opacity, "--ov-scale": view.textScale } as CSSProperties} compact={compact}
+      windowControls={<>{windowControls}{minimize}</>} />
+    {grip}
+  </div>;
   return (
     <div className={cx("ov", compact && "is-compact", guest && "is-guest")} style={{ "--ov-alpha": opacity } as CSSProperties}>
       <header className="ov-head ov-call-head" data-native-drag-region="header">
@@ -213,31 +272,13 @@ function OverlayContent() {
           <GuestsButton s={s} />
         </div>}
         <div className="ov-window-actions">
-          <IconButton label={compact ? "Expand overlay" : "Compact: answers only"} icon={<Icon name={compact ? "expand" : "compact"} size={15} />} size="sm" pressed={compact} onClick={() => setCompact(!compact)} />
-          <OverlayQuickSettings
-            opacity={opacity}
-            onOpacity={setOpacityLive}
-            onTop={onTop}
-            onToggleOnTop={setOnTop}
-            clickThrough={clickThrough}
-            hotkeys={hotkeys}
-            running={s.running}
-            guest={guest}
-            sessionId={s.sessionId}
-            view={view}
-            compact={compact}
-            onCompact={setCompact}
-          />
+          {windowControls}
           {guest
             ? <><IconButton label="Hide overlay" icon={<Icon name="minus" size={16} />} size="sm" onClick={() => inTauri && getCurrentWindow().hide()} /><GuestLeaveButton s={s} /></>
-            : <><IconButton label="Minimize overlay" icon={<Icon name="minus" size={16} />} size="sm" onClick={() => inTauri && void api.minimizeOverlay().catch(() => undefined)} /><OverlayPower running={s.running} sessionId={s.sessionId} /></>}
+            : <>{minimize}<OverlayPower running={s.running} sessionId={s.sessionId} /></>}
         </div>
       </header>
-      {clickThrough && (
-        <div className="ov-clickthrough" role="status">
-          Click-through on · <Kbd>{offKey}</Kbd> turns it off
-        </div>
-      )}
+      {clickThroughNotice}
       <GuestNotice s={s} />
       {!guest && <div className="ov-sharing-status"><ScreenChip s={s} /></div>}
       {guest && !compact && <div className="ov-toolbar">
@@ -279,7 +320,7 @@ function OverlayContent() {
           <AskBox disabled={!s.running} />
         </>
       )}
-      <span className="ov-grip" aria-hidden="true" onPointerDown={event => { if (event.button !== 0) return; event.preventDefault(); event.stopPropagation(); void startWindowResize("SouthEast").catch(error => console.warn("Could not resize overlay:", error)); }} />
+      {grip}
     </div>
   );
 }

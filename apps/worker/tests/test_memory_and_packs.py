@@ -1,12 +1,15 @@
 """Resume and job description ingest, the hot digest, and session packs (phase 1 answers)."""
 
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 
-from copilot_core import jobs, keys
+from copilot_core import interview_documents, jobs, keys
+from copilot_core.db import create_pool, user_tx
 from copilot_core.packs import SHORT_ID, Digest, SessionPack, cited_refs, ref_map, short_ids
+from copilot_core.teststack import as_role
 from copilot_worker.memory import load_digest_nodes, render_digest, replace_resume_nodes
 from copilot_worker.runtime import RetryLater
 from copilot_worker.testing import FIXTURES, Stack
@@ -37,6 +40,48 @@ async def ingest_resume(stack: Stack, uid: UUID) -> UUID:
     )
     await stack.drain("digest.rebuild", "pack.build")
     return doc
+
+
+async def test_selected_interview_files_are_readable_only_in_scope_and_recover_from_cache_loss(
+    stack: Stack, tmp_path: Path
+) -> None:
+    uid, outsider = await stack.new_user(), await stack.new_user()
+    role = uuid4()
+    await stack.admin.execute(
+        "insert into app.applications(id,user_id,company,role,jd_text)"
+        " values($1,$2,'Acme','Designer','Design products.')",
+        role,
+        uid,
+    )
+    source = tmp_path / "brief.md"
+    source.write_text("Interview panel will discuss packaging.", encoding="utf-8")
+    doc = await stack.upload(uid, "interview_document", source, "text/markdown")
+    await stack.admin.execute(
+        "update app.documents set application_id=$2, label='brief.md' where id=$1", doc, role
+    )
+    await stack.run(jobs.envelope("memory.extract", str(doc), uid, {"document_id": str(doc)}))
+    cache, queue = stack.ctx.valkey, jobs.MemoryJobQueue()
+    pool = await create_pool(as_role(stack.url, "app_gateway"))
+    try:
+        async with user_tx(pool, uid) as conn:
+            content = await interview_documents.load_selected(conn, uid, role, [doc], cache, queue)
+            assert content == "brief.md\nInterview panel will discuss packaging."
+            with pytest.raises(ValueError, match="unavailable"):
+                await interview_documents.load_selected(conn, uid, None, [doc], cache, queue)
+        async with user_tx(pool, outsider) as conn:
+            with pytest.raises(ValueError, match="unavailable"):
+                await interview_documents.load_selected(conn, outsider, role, [doc], cache, queue)
+        await cache.delete(keys.interview_document(uid, doc))
+        async with user_tx(pool, uid) as conn:
+            with pytest.raises(interview_documents.DocumentsPreparing, match="Preparing"):
+                await interview_documents.load_selected(conn, uid, role, [doc], cache, queue)
+        [rebuild] = queue.sent
+        await stack.run(rebuild)
+        async with user_tx(pool, uid) as conn:
+            restored = await interview_documents.load_selected(conn, uid, role, [doc], cache, queue)
+            assert restored == content
+    finally:
+        await pool.close()
 
 
 async def test_resume_becomes_memory_nodes_and_digest(stack: Stack) -> None:

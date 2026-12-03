@@ -1,6 +1,17 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { PracticeAudio, prepareForRealCall, registerPracticePause } from "../src/practiceAudio";
+import { AnswerSilenceDetector, PracticeAudio, prepareForRealCall, registerPracticePause } from "../src/practiceAudio";
 afterEach(() => vi.unstubAllGlobals());
+it("waits for speech and a three-second pause, including time to think before speaking", () => {
+  const detector = new AnswerSilenceDetector();
+  expect(detector.ended(0, 6000)).toBe(false);
+  expect(detector.ended(0.2, 6100)).toBe(false);
+  expect(detector.ended(0, 10000)).toBe(false);
+  for (const time of [10100, 10200, 10300]) expect(detector.ended(0.1, time)).toBe(false);
+  expect(detector.ended(0, 12000)).toBe(false);
+  expect(detector.ended(0.1, 12200)).toBe(false);
+  expect(detector.ended(0, 15100)).toBe(false);
+  expect(detector.ended(0, 15200)).toBe(true);
+});
 function devices(getUserMedia: () => Promise<MediaStream>) { vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } }); vi.stubGlobal("MediaRecorder", class { static isTypeSupported() { return true; } state = "inactive"; ondataavailable: unknown; onstop: unknown; start() { this.state = "recording"; } stop() { this.state = "inactive"; } }); }
 it("requests only microphone and releases every track on stop", async () => {
   const stop = vi.fn(); const track = { stop, onended: null }; const stream = { getTracks: () => [track] } as unknown as MediaStream;

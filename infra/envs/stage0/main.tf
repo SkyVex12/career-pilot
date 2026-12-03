@@ -303,7 +303,7 @@ module "api" {
   log_retention_days = var.log_retention_days
   memory_reservation = 128
   memory             = 384
-  environment = merge(local.common_env, local.data_env, {
+  environment = merge(local.common_env, local.data_env, local.model_env, {
     HOST = "127.0.0.1", PORT = "8080"
     COPILOT_MODEL_ROUTE_DEPLOYMENT = jsonencode({
       models   = var.openai_models, reasoning = var.openai_reasoning
@@ -311,8 +311,12 @@ module "api" {
       inherits = merge({ screen_code = "deep" }, contains(keys(var.openai_models), "summary") ? {} : { summary = "detector" })
     })
   })
-  secrets          = { COPILOT_API_DATABASE_URL = "${local.db}:api_url::" }
-  secret_arns      = [local.db]
+  secrets = {
+    COPILOT_API_DATABASE_URL = "${local.db}:api_url::"
+    OPENAI_API_KEY           = module.secrets.openai_arn
+    DEEPGRAM_API_KEY         = module.secrets.deepgram_arn
+  }
+  secret_arns      = [local.db, module.secrets.openai_arn, module.secrets.deepgram_arn]
   task_policy_json = data.aws_iam_policy_document.api.json
   health_check     = local.python_health["api"]
 }

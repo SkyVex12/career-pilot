@@ -30,6 +30,7 @@ from starlette.websockets import WebSocket, WebSocketState
 
 from copilot_core import (
     careeros,
+    interview_documents,
     jobs,
     keys,
     knowledge,
@@ -180,7 +181,7 @@ class SessionInfo:
     # A standup or meeting at a company (company workspaces), and the agenda typed for it.
     employer_id: UUID | None = None
     agenda: str | None = None
-    # The company documents chosen for this call: their facts are read first.
+    # Documents chosen for this call, scoped to its interview or employer.
     material_ids: list[UUID] = field(default_factory=list[UUID])
     calendar_material_id: UUID | None = None
     # An interview for an application: the resume version its digest and pack come from.
@@ -192,6 +193,7 @@ class SessionInfo:
     # An online test with no call (coding mode): no audio, nothing transcribed.
     no_call: bool = False
     spoken_language: str = "en"
+    interview_document_text: str = ""
 
 
 @dataclass
@@ -317,6 +319,9 @@ class Session:
         self.calendar_materials: str | None = None
         self.digest = digest
         self.pack = pack
+        self.interview_document_version = (
+            Digest.version_of(info.interview_document_text) if info.interview_document_text else ""
+        )
         restored = restored or {}
         self.metering_version = (
             restored.get("metering_version", "legacy-wall-v0") if restored else METERING_VERSION
@@ -725,6 +730,9 @@ class Session:
         return prompts.PromptContext(
             user_name=self.principal.display_name,
             calendar_materials=self.calendar_materials,
+            interview_documents=(
+                self.info.interview_document_text if self.info.mode == "interview" else None
+            ),
             spoken_language=self.spoken_language,
             mode=self.info.mode,
             digest_text=self.digest.text if self.digest else None,
@@ -1008,7 +1016,10 @@ class Session:
     def cache_version(self) -> str:
         digest = self.digest.version if self.digest else "-"
         pack = str(self.pack.pack_id) if self.pack else "-"
-        return f"{digest}|{pack}|{self.info.mode}|{self.spoken_language}"
+        version = f"{digest}|{pack}|{self.info.mode}|{self.spoken_language}"
+        if self.info.mode == "interview" and self.interview_document_version:
+            return f"{version}|{self.interview_document_version}"
+        return version
 
     async def qa_get(self, qhash: str) -> dict[str, Any] | None:
         if self.info.calendar_material_id:
@@ -1192,7 +1203,11 @@ class Session:
             )
         # Prepared answers have no language metadata; keep their evidence in the prompt,
         # but generate localized output instead of displaying unverified verbatim text.
-        if self.spoken_language != "en" or not self.matcher.enabled:
+        if (
+            self.spoken_language != "en"
+            or not self.matcher.enabled
+            or (self.info.mode == "interview" and self.info.interview_document_text)
+        ):
             return None
         match = self.matcher.match(utterance, self.embedding(utterance))
         return asyncio.create_task(match)  # pyright: ignore[reportReturnType]
@@ -3544,6 +3559,21 @@ class SessionManager:
     # Retain the old internal hook for existing embedders.
     _validate_recognition_language = validate_recognition_language
 
+    async def selected_interview_documents(
+        self, uid: UUID, job_id: UUID | None, interview_id: UUID | None, ids: list[UUID]
+    ) -> str:
+        svc = self.svc
+        if svc.pool is None:
+            raise ConnectionError("interview document storage is unavailable")
+        async with asyncio.timeout(svc.settings.pack_render_timeout_ms / 1000):
+            async with user_tx(svc.pool, uid) as conn:
+                application_id = await self._application_of(conn, job_id, interview_id)
+                if interview_id is not None and application_id is None:
+                    raise ValueError("The interview's application could not be found.")
+                return await interview_documents.load_selected(
+                    conn, uid, application_id, ids, svc.store.client, svc.jobs
+                )
+
     async def start(
         self,
         ws: WebSocket,
@@ -3575,6 +3605,26 @@ class SessionManager:
                 ws, CLOSE_SESSION_ACTIVE, "session_active", "another session is active"
             )
             return
+        material_ids = list(dict.fromkeys(msg.material_ids or []))
+        document_text = ""
+        if msg.mode == "interview" and material_ids:
+            try:
+                document_text = await self.selected_interview_documents(
+                    uid, msg.job_id, msg.interview_id, material_ids
+                )
+            except interview_documents.DocumentsPreparing as exc:
+                await self.reject(
+                    ws, CLOSE_RATE_LIMITED, "memory_not_ready", str(exc), retry_after_ms=5000
+                )
+                return
+            except ValueError as exc:
+                await self.reject(ws, CLOSE_NO_START, "invalid_message", str(exc))
+                return
+            except (*UNAVAILABLE, asyncpg.PostgresError, TimeoutError):
+                await self.reject(
+                    ws, CLOSE_INTERNAL, "unavailable", "Could not load interview documents. Retry."
+                )
+                return
         sid = uuid7()
         # Every line logged for this session from here on (and in the tasks it starts) names it.
         logs.set_ids(session_id=sid)
@@ -3605,11 +3655,8 @@ class SessionManager:
         at_work = msg.employer_id is not None and msg.mode in ("standup", "meeting")
         employer_id = msg.employer_id if at_work else None
         agenda = (msg.agenda or "").strip() or None
-        material_ids = (
-            list(dict.fromkeys(msg.material_ids or []))[: workplace.MAX_FOCUS_DOCUMENTS]
-            if employer_id is not None
-            else []
-        )
+        if at_work:
+            material_ids = material_ids[: workplace.MAX_FOCUS_DOCUMENTS]
         resume_version_id: UUID | None = None
         resume_is_base = False
         for_application = (
@@ -3661,7 +3708,8 @@ class SessionManager:
             started_at=datetime.now(UTC),
             employer_id=employer_id,
             agenda=agenda,
-            material_ids=material_ids if employer_id is not None else [],
+            material_ids=material_ids if employer_id is not None or document_text else [],
+            interview_document_text=document_text,
             calendar_material_id=msg.calendar_material_id,
             resume_version_id=resume_version_id,
             resume_is_base=resume_is_base,
@@ -3735,6 +3783,9 @@ class SessionManager:
             return
         self.sessions[sid] = session
         session.writer.set_state(**session.state_fields())
+        if document_text:
+            # Keep the call's references across reconnects. Only IDs go to the durable session log.
+            session.writer.set_state(interview_document_text=document_text)
         session.log_entry({"kind": "session.started", **session.state_fields()})
         # Which pack was loaded, so an analysis can find it after the next rebuild overwrites
         # it (twice after the 2026-10-26 and 2026-10-27 standups).
@@ -3750,9 +3801,8 @@ class SessionManager:
             digest is not None, loaded,
         )  # fmt: skip
         session.start_core()
-        if (session.durable or info.calendar_material_id) and not await session.writer.drain(
-            within_s=2
-        ):
+        persist_before_ready = session.durable or info.calendar_material_id or document_text
+        if persist_before_ready and not await session.writer.drain(within_s=2):
             await session.end("admission_failed", CLOSE_INTERNAL)
             await self.reject(
                 ws, CLOSE_INTERNAL, "unavailable", "session state could not be saved; retry"
@@ -3964,6 +4014,7 @@ class SessionManager:
             employer_id=UUID(state["employer_id"]) if state.get("employer_id") else None,
             agenda=state.get("agenda") or None,
             material_ids=[UUID(i) for i in (state.get("material_ids") or "").split(",") if i],
+            interview_document_text=state.get("interview_document_text", ""),
             calendar_material_id=UUID(mid) if (mid := state.get("calendar_material_id")) else None,
             resume_version_id=UUID(rv) if rv else None,
             resume_is_base=state.get("resume_base") == "1",

@@ -413,6 +413,10 @@ async def delete_application(application_id: UUID, svc: SvcDep, user: UserDep) -
         interviews = [r["id"] for r in await conn.fetch(
             "select id from app.interviews where job_id = $1", application_id
         )]  # fmt: skip
+        documents = await conn.fetch(
+            "select id from app.documents where application_id=$1 and kind='interview_document'",
+            application_id,
+        )
         try:
             status = await conn.execute(
                 "delete from app.applications where id = $1", application_id
@@ -425,6 +429,8 @@ async def delete_application(application_id: UUID, svc: SvcDep, user: UserDep) -
     await svc.valkey.hdel(keys.pack_index(uid), *fields)
     if versions:
         await svc.valkey.delete(*(keys.resume_digest(uid, v) for v in versions))
+    if documents:
+        await svc.valkey.delete(*(keys.interview_document(uid, row["id"]) for row in documents))
     return Response(status_code=204)
 
 

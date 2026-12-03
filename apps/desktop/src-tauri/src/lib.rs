@@ -845,8 +845,8 @@ async fn api_call(
         .map_err(|e| api_error(&app, e))
 }
 
-/// A resume or job description from the UI: the file's bytes as the raw body, its kind and
-/// name in the `x-kind` and `x-file-name` headers (URI-encoded).
+/// A resume, job description or interview document from the UI. The raw body contains the file
+/// bytes. The `x-kind` and `x-file-name` headers carry its URI-encoded kind and name.
 #[tauri::command]
 async fn upload_document(app: AppHandle, state: State<'_, AppState>, request: Request<'_>) -> Res<Value> {
     let InvokeBody::Raw(bytes) = request.body() else {
@@ -858,7 +858,7 @@ async fn upload_document(app: AppHandle, state: State<'_, AppState>, request: Re
         Ok(percent_decode(raw))
     };
     let kind = header("x-kind")?;
-    if !matches!(kind.as_str(), "resume" | "job_description") {
+    if !matches!(kind.as_str(), "resume" | "job_description" | "interview_document") {
         return Err(format!("cannot upload a {kind}"));
     }
     let file_name = header("x-file-name")?;

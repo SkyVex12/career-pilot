@@ -6,6 +6,8 @@
 - A job description becomes an application with the document's id (Sonnet reads the company,
   role and text), or fills the JD of the application it was uploaded for; then that
   application's session packs are built.
+- A supporting interview document supplies its original text to calls that select it.
+  Its live copy can be rebuilt from the verified upload after cache expiry.
 
 Claude reads PDFs directly for fact extraction. A separate bounded parser retains original file
 text for source citations. The object's SHA-256 must match
@@ -18,7 +20,8 @@ import logging
 from typing import Any
 from uuid import UUID
 
-from copilot_core import jobs, resumes
+from copilot_core import interview_documents, jobs, keys, resumes
+from copilot_core.document_limits import WORD_CONTENT_TYPES
 from copilot_worker import prompts
 from copilot_worker.context import Ctx
 from copilot_worker.llm import complete_json
@@ -30,9 +33,9 @@ log = logging.getLogger(__name__)
 
 
 def document_block(body: bytes, content_type: str, title: str) -> dict[str, Any]:
-    if content_type == "application/pdf":
+    if content_type == "application/pdf" or content_type in WORD_CONTENT_TYPES:
         data = base64.standard_b64encode(body).decode("ascii")
-        source: dict[str, Any] = {"type": "base64", "media_type": "application/pdf", "data": data}
+        source: dict[str, Any] = {"type": "base64", "media_type": content_type, "data": data}
     else:
         source = {"type": "text", "media_type": "text/plain", "data": body.decode("utf-8")}
     return {"type": "document", "title": title, "source": source}
@@ -53,7 +56,7 @@ async def memory_extract(job: Job, ctx: Ctx) -> None:
             " resume_version_id, label from app.documents where id = $1",
             doc_id,
         )
-    if doc is None or doc["status"] == "ingested":
+    if doc is None or (doc["status"] == "ingested" and doc["kind"] != "interview_document"):
         return
     if doc["kind"] == "resume":
         # Sent by an API from before resume versions, which did not attach the file to one.
@@ -72,6 +75,27 @@ async def memory_extract(job: Job, ctx: Ctx) -> None:
     content_type = doc["content_type"] or "text/plain"
     if doc["kind"] == "job_description":
         await ingest_job_description(ctx, uid, doc_id, body, content_type, doc["application_id"])
+    elif doc["kind"] == "interview_document":
+        try:
+            if content_type == "application/pdf" or content_type in WORD_CONTENT_TYPES:
+                text = await original_text(document_block(body, content_type, "Interview document"))
+            else:
+                text = body.decode("utf-8-sig").strip()
+        except UnicodeDecodeError:
+            text = ""
+        if not text:
+            await set_status(ctx, uid, doc_id, "failed")
+            return
+        async with ctx.cache_commit(uid) as conn:
+            updated = await conn.execute(
+                "update app.documents set status='ingested' where id=$1", doc_id
+            )
+            if updated == "UPDATE 1":
+                await ctx.valkey.set(
+                    keys.interview_document(uid, doc_id),
+                    text[: interview_documents.MAX_CONTEXT_CHARS],
+                    ex=ctx.settings.pack_ttl_s,
+                )
     else:
         log.warning("document %s: kind %s is not ingested in phase 1", doc_id, doc["kind"])
         await set_status(ctx, uid, doc_id, "failed")

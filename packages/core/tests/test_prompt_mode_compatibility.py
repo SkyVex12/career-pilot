@@ -160,8 +160,9 @@ def fingerprint(value: object) -> str:
 
 def v1_context(case: Case) -> dict[str, Any]:
     fields = asdict(context(case))
-    # The v1 capture predates calendar materials. Only its original input fields were hashed.
+    # The v1 capture predates calendar materials and interview documents.
     assert fields.pop("calendar_materials") is None
+    assert fields.pop("interview_documents") is None
     return fields
 
 

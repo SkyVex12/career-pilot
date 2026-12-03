@@ -16,6 +16,18 @@ html[data-window="overlay"] #root {
   height: 100%;
 }
 
+.mock-overlay-window {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.mock-overlay-window > .mock-interview {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+
 .ov {
   --ov-alpha: 1;
   --ov-scale: 1;

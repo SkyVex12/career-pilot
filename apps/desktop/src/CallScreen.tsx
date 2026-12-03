@@ -10,6 +10,7 @@ import { saveEventCallContext, type CalendarCallContext, type CalendarEditTarget
 // - live: the call running, its last question and levels, mode and answer style, End call;
 // - just ended: the call's summary as it is written (SessionDetail).
 import { CallLanguage } from "./CallLanguage";
+import { InterviewDocuments } from "./InterviewDocuments";
 import { CallTypePicker } from "./CallTypePicker";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
@@ -61,6 +62,7 @@ const CALENDAR_EDIT_NOTICE = {
 };
 
 const LAST_COMPANY = "copilot.lastCompany";
+const NO_DOCUMENT_IDS: string[] = [];
 
 function read(key: string): string | null {
   try {
@@ -356,6 +358,15 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   }, [preset]);
   const interview = target.startsWith("interview:") ? catalog.interviews?.find(i => `interview:${i.id}` === target) : undefined;
   const application = target.startsWith("job:") ? catalog.applications?.find(a => `job:${a.id}` === target) : interview ? catalog.applications?.find(a => a.id === interview.job_id) : undefined;
+  const documentScope = JSON.stringify([scope, application?.id ?? null]);
+  const [interviewSelection, setInterviewSelection] = useState({ scope: documentScope, ids: NO_DOCUMENT_IDS });
+  const interviewDocumentIds = interviewSelection.scope === documentScope ? interviewSelection.ids : NO_DOCUMENT_IDS;
+  const selectInterviewDocuments = useCallback((ids: string[]) => setInterviewSelection({ scope: documentScope, ids }), [documentScope]);
+  const [busyDocumentScope, setBusyDocumentScope] = useState<string | null>(null);
+  const onDocumentBusy = useCallback((pending: boolean) => {
+    setBusyDocumentScope(current => pending ? documentScope : current === documentScope ? null : current);
+  }, [documentScope]);
+  const documentsPending = !atWork && busyDocumentScope === documentScope;
   const [detail, setDetail] = useState<ApplicationDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [editingJd, setEditingJd] = useState(false);
@@ -375,7 +386,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const changeStyle = (value: AnswerStyle) => { if (editor) setEventStyle(value); else void setAnswerStyle(value).catch(error => setMessage(String(error))); };
   const changeLength = (value: ResponseLength) => { if (editor) setEventLength(value); else void setResponseLength(value).catch(error => setMessage(String(error))); };
   const start = async (calendar?: CalendarCallContext) => {
-    if (editor || starting.current || busy || joining || running) return;
+    if (editor || starting.current || busy || joining || running || (!calendar && documentsPending)) return;
     if (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage)) { toast({ tone: "error", text: "Choose an available language in Customize before starting." }); return; }
     starting.current = true; setBusy(true); setMessage(null); setPendingCall(null);
     const planned = (calendar ? calendar.guests ?? [] : guests).map(guest => ({ ...guest }));
@@ -392,9 +403,10 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       const answers = { style: calendar?.answer_style ?? answerStyle, length: calendar?.response_length ?? responseLength };
       const workAgenda = calendar ? calendar.agenda : launchMode === "meeting" ? agenda : null;
       const focusDocuments = calendar ? calendar.material_ids ?? [] : materialIds;
+      const launchDocuments = !calendar && launchMode === "interview" ? interviewDocumentIds : company ? focusDocuments : [];
       await api.startSession({ mode: launchMode, ...picked, meeting_title: calendar ? preset?.meetingTitle ?? null : meetingTitle,
         ...(calendar?.calendar_material_id && { calendar_material_id: calendar.calendar_material_id }),
-        employer_id: company, agenda: launchMode === "interview" ? null : workAgenda?.trim() || null, material_ids: company ? focusDocuments : [],
+        employer_id: company, agenda: launchMode === "interview" ? null : workAgenda?.trim() || null, material_ids: launchDocuments,
         platform: "other", store_transcript: calendar?.store_transcript ?? consent, answer_style: answers.style,
         response_length: answers.length, spoken_language: spokenLanguage, no_call: false });
       const eventAnswers = calendar?.answer_style || calendar?.response_length ? answers : undefined;
@@ -450,7 +462,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             {mini.mode === "toolbar" && inviteCount > 0 ? <Button className="window-mode-toggle" variant="ghost" aria-label={`Assist a call · ${inviteCount} invitation${inviteCount === 1 ? "" : "s"}`} title="Invitations to assist" onClick={async () => { if (await mini.change("full")) setJoinOpen(true); }} icon={<Icon name="users" size={16} />} /> : <Button className="window-mode-toggle" variant="ghost" disabled={mini.mode === "dot"} aria-label="Expand setup" title="Expand window" onClick={() => void mini.change("full")} icon={<Icon name="chevronDown" size={16} />} />}
       <RubyLauncher className="session-compact-ruby" label={mini.mode === "dot" ? "Expand compact toolbar" : "Keep medium window open"} title={mini.mode === "dot" ? "Hover to open · Drag to move" : "Click to keep open · Drag to move"} onOpen={() => void mini.change("toolbar")} onDrag={mini.drag} />
       {inviteCount > 0 && <span className="call-compact-invites" aria-label={`${inviteCount} invitations`}>{inviteCount}</span>}
-      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining} onClick={startFromButton}>Start call<Icon name="arrow" size={16} /></Button>
+      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start call<Icon name="arrow" size={16} /></Button>
         <WorkspaceQuickSettings running={running} sessionId={session.sessionId} compact open={mini.menuOpen} onOpenChange={open => { void mini.setMenuOpen(open); }} /></>}
     </header>
     <NotificationVisibility.Provider value={full && !mini.busy}><section className="call-design" hidden={!full}>
@@ -508,8 +520,21 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
                   <div className="call-row call-agenda-row"><label className="call-row-label" htmlFor={fieldId("agenda")}>Agenda</label><Textarea id={fieldId("agenda")} rows={3} maxLength={2000} placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} /></div>
                   {employerId && <details className="call-focus"><summary>Focus on documents{materialIds.length ? ` · ${materialIds.length}` : ""}</summary><MaterialPicker materials={materials} selected={materialIds} onChange={setMaterialIds} disabled={disabled} /></details>}
                 </> : <>
-                  <div className="call-jd-row"><div className="call-jd-heading"><span className="call-row-label">Job description</span><Button variant="ghost" size="sm" disabled={disabled || !detail} onClick={() => setEditingJd(true)}>{detail?.jd_text ? "Edit" : "Add"}</Button></div><div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview" tabIndex={0}>{detail?.jd_text.trim() ? detail.jd_text.trim() : application ? detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…" : "Choose a role to add a job description."}</div></div>
-                  {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
+                  {application && <>
+                    <div className="call-jd-row">
+                      <div className="call-jd-heading">
+                        <span className="call-row-label">Job description</span>
+                        <Button variant="ghost" size="sm" disabled={disabled || !detail} onClick={() => setEditingJd(true)}>{detail?.jd_text ? "Edit" : "Add"}</Button>
+                      </div>
+                      <div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview" tabIndex={0}>
+                        {detail?.jd_text.trim() || (detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…")}
+                      </div>
+                    </div>
+                    {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
+                  </>}
+                  {!editor && <InterviewDocuments key={documentScope} applicationId={application?.id ?? null}
+                    selectedIds={interviewDocumentIds} onSelectionChange={selectInterviewDocuments}
+                    onBusyChange={onDocumentBusy} active={active && tokenSet} disabled={disabled} />}
                 </>}
               </section>
               <div className="call-optional-settings">
@@ -534,7 +559,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             <IconButton label="Save context" className="calendar-save-context"
               icon={busy ? <Spinner size="sm" label={null} /> : <Icon name="save" size={17} />}
               aria-busy={busy || undefined} disabled={!canSave || disabled} onClick={() => void saveCalendar()} />
-          </> : <Button className="session-start" variant="primary" loading={busy} disabled={joining} onClick={startFromButton}>Start call<Icon name="arrow" size={16} /></Button>}
+          </> : <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start call<Icon name="arrow" size={16} /></Button>}
         </footer>
       </>}
       <AddApplication open={addingApplication} onOpenChange={setAddingApplication} onAdded={app => { catalog.includeApplication(app); setTarget(`job:${app.id}`); void reloadCatalog(); }} />

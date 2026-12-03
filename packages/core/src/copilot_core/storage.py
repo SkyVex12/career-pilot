@@ -13,9 +13,12 @@ from uuid import UUID
 
 from copilot_core.aws import boto3_client
 from copilot_core.config import DataSettings
+from copilot_core.document_limits import DOC_TYPE, DOCX_TYPE
 
 EXTENSIONS = {
     "application/pdf": ".pdf",
+    DOC_TYPE: ".doc",
+    DOCX_TYPE: ".docx",
     "text/plain": ".txt",
     "text/markdown": ".md",
     "audio/wav": ".wav",

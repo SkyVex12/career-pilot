@@ -1,10 +1,10 @@
-import { Practice, openPractice, type PracticeEntry } from "./Practice";
+import { Practice, type PracticeEntry } from "./Practice";
 import { openAsk } from "./Ask";
 import { listen } from "@tauri-apps/api/event";
 // Applications: what the user applied to (company, role, stage, JD), each paired with a resume
 // version (ARCHITECTURE.md, "Resume versions"); added by hand or pulled from HubRuby. The
 // application workspace keeps each role, resume and interview context together.
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, rest, POLL_READ, type ReadPolicy, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Round, type Stage } from "./api";
 import { STAGES, isTextFile, pairingChoices, pairingValue, resumeStatusLabel } from "./pairing";
 import { upcoming } from "./catalog";
@@ -158,6 +158,8 @@ export function filterApplications(list: ApplicationItem[], q: string): Applicat
   return list.filter((a) => words.every((w) => `${a.company} ${a.role}`.toLowerCase().includes(w)));
 }
 
+const mockInterviewNotice = "Your microphone captures replies. Raw audio is discarded after transcription. Your transcript and feedback stay in history until you delete the interview.";
+
 export function Applications({
   active = true,
   practiceEntry,
@@ -176,10 +178,20 @@ export function Applications({
   /** Start a call for an explicitly selected interview. */
   onStartInterview?: (interviewId: string) => void;
 }) {
-  const [practicing, setPracticing] = useState(false);
-  const [practiceOpened, setPracticeOpened] = useState(false);
-  useEffect(() => { if (practiceEntry) { setPracticing(true); setPracticeOpened(true); } }, [practiceEntry?.n]);
-  useEffect(() => { if (focus || baseResumeRequest) setPracticing(false); }, [focus?.n, baseResumeRequest]);
+  const [practice, setPractice] = useState<{ visible: boolean; entry: PracticeEntry | null } | null>(null);
+  const entrySequence = useRef(0);
+  const noticeId = useId();
+  const practicing = practice?.visible === true;
+  const openPractice = (entry: Omit<PracticeEntry, "n"> | null) => {
+    setPractice({ visible: true, entry: entry ? { ...entry, n: ++entrySequence.current } : null });
+  };
+  const closePractice = () => setPractice(panel => panel && { visible: false, entry: null });
+  const launchMock = (app?: Pick<ApplicationItem, "id" | "role">) => {
+    if (!active || running) return;
+    openPractice({ launch: true, ...(app ? { application_id: app.id, topic: `Interview for ${app.role}` } : { topic: "General interview preparation" }) });
+  };
+  useEffect(() => { if (practiceEntry) openPractice(practiceEntry); }, [practiceEntry?.n]);
+  useEffect(() => { if (focus || baseResumeRequest) closePractice(); }, [focus?.n, baseResumeRequest]);
   const { applications, interviews, error, reload } = useCatalog(active && !practicing);
   const [selected, setSelected] = useState<string | null>(focus?.id ?? null);
   const [adding, setAdding] = useState(false);
@@ -195,13 +207,16 @@ export function Applications({
 
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
-      <PageHeader title="Interview prep" actions={<>
-        {(!selected || practicing) && <Button variant={practicing ? "ghost" : "secondary"} onClick={() => { setPracticing(v => !v); setPracticeOpened(true); }}>{practicing ? "Back to applications" : "Practice interview"}</Button>}
+      <PageHeader title="Interview prep" meta={!selected && !practicing && <span id={noticeId}>{mockInterviewNotice}</span>} actions={<>
+        {practicing ? <Button variant="ghost" onClick={closePractice}>Back to applications</Button> : <>
+          {!selected && <Button disabled={running} aria-describedby={noticeId} onClick={() => launchMock()}>Mock interview</Button>}
+          <Button size="sm" variant="ghost" onClick={() => openPractice(null)}>Interview history</Button>
+        </>}
         {!practicing && conn?.connected && <Button onClick={() => setPulling(true)}>Pull from HubRuby…</Button>}
         {!practicing && <Button variant="primary" onClick={() => setAdding(true)}>+ Add application</Button>}
       </>} />
       {!practicing && error && !!applications?.length && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
-      {practiceOpened && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practiceEntry} /></div>}
+      {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry} /></div>}
       <DataActivity.Provider value={active && !practicing}><div hidden={practicing} className={selected ? "apps-split prep-split has-selection" : "apps-split prep-split"}>
         <section className="apps-list prep-sidebar" aria-label="Applications">
           <h2 className="prep-sidebar-heading">Applications <span>{applications?.length ?? ""}</span></h2>
@@ -223,6 +238,7 @@ export function Applications({
           {selected ? <ApplicationView key={selected} id={selected}
             stamp={listStamp(applications?.find((a) => a.id === selected))}
             interviews={(interviews ?? []).filter((i) => i.job_id === selected)}
+            running={running} onMockInterview={launchMock}
             onStartInterview={onStartInterview} onBack={() => setSelected(null)} onChanged={reload}
             onDeleted={() => { setSelected(null); void reload(); }}
           /> : applications && applications.length > 0 ? <EmptyState icon={<Icon name="briefcase" size={28} />} title="Choose an application">Its resume and job description stay together here.</EmptyState> : null}
@@ -389,16 +405,19 @@ export function listStamp(a: ApplicationItem | undefined): string {
   return JSON.stringify([a.updated_at, a.pack?.pack_id ?? null, a.pack?.available ?? null, a.resume?.version_id ?? null, a.resume?.label ?? null, a.resume?.status ?? null, a.career_os?.pulled_at ?? null]);
 }
 
-function ApplicationView({ id, stamp, interviews, onStartInterview, onBack, onChanged, onDeleted }: {
+function ApplicationView({ id, stamp, interviews, onStartInterview, running, onMockInterview, onBack, onChanged, onDeleted }: {
   id: string;
   stamp: string;
   interviews: InterviewItem[];
   onStartInterview?: (interviewId: string) => void;
+  running: boolean;
+  onMockInterview: (app: ApplicationDetail) => void;
   onBack: () => void;
   onChanged: () => void;
   onDeleted: () => void;
 }) {
   const [app, setApp] = useState<ApplicationDetail | null>(null);
+  const noticeId = useId();
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -421,7 +440,7 @@ function ApplicationView({ id, stamp, interviews, onStartInterview, onBack, onCh
       <header className="app-view-head prep-document-head">
         <div className="app-view-title"><h2>{app.company}</h2><p>{app.role}</p><div className="prep-document-status"><PackBadge pack={app.pack} /></div></div>
         <div className="prep-document-actions">
-          <Button size="sm" onClick={() => openPractice({ application_id: app.id, topic: `Interview for ${app.role}` })}>Practice interview</Button>
+          <Button size="sm" disabled={running} aria-describedby={noticeId} onClick={() => onMockInterview(app)}>Mock interview</Button>
           <Button size="sm" onClick={() => openAsk({ kind: "application", id: app.id })}>Ask about this role</Button>
           <Button size="sm" onClick={() => setEditing(!editing)} aria-expanded={editing} aria-label="Edit application">Edit</Button>
           <Menu label="Application actions" trigger="⋯" items={[
@@ -429,6 +448,7 @@ function ApplicationView({ id, stamp, interviews, onStartInterview, onBack, onCh
             { label: "Delete application…", danger: true, onSelect: () => setDeleting(true) },
           ]} />
         </div>
+        <span className="ui-field-hint" id={noticeId}>{mockInterviewNotice}</span>
       </header>
       {editing && <DetailsEditor app={app} onCancel={() => setEditing(false)} onSaved={a => { saved(a); setEditing(false); }} />}
       <ResumeSection app={app} onSaved={saved} />

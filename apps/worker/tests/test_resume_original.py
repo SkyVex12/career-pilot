@@ -1,15 +1,20 @@
+import base64
 import io
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+from copilot_core import interview_documents, jobs, keys
 from copilot_worker import documents
 from copilot_worker.resume_text import extract, original_text
+from copilot_worker.testing import Stack
 
 
 def pdf_block():
@@ -36,6 +41,29 @@ def pdf_block():
 async def test_original_pdf_text_is_extracted_in_isolated_process():
     assert "Original fictional resume" in extract(pdf_block())
     assert "Original fictional resume" in await original_text(pdf_block())
+
+
+@pytest.mark.stack
+async def test_general_interview_documents_ingest_text_pdf_and_reject_unreadable_pdf(
+    stack: Stack, tmp_path: Path
+):
+    uid = await stack.new_user()
+    source = tmp_path / "portfolio.pdf"
+    source.write_bytes(base64.b64decode(pdf_block()["source"]["data"]))
+    readable = await stack.upload(uid, "interview_document", source, "application/pdf")
+    source.write_bytes(b"%PDF-1.7\ntruncated")
+    unreadable = await stack.upload(uid, "interview_document", source, "application/pdf")
+    for doc in [readable, unreadable]:
+        await stack.run(jobs.envelope("memory.extract", str(doc), uid, {"document_id": str(doc)}))
+    async with stack.ctx.user(uid) as conn:
+        context = await interview_documents.load_selected(
+            conn, uid, None, [readable], stack.ctx.valkey, stack.jobs
+        )
+        assert "Original fictional resume" in context
+        assert await conn.fetchval("select status from app.documents where id=$1", unreadable) == (
+            "failed"
+        )
+    assert await stack.ctx.valkey.get(keys.interview_document(uid, unreadable)) is None
 
 
 async def test_malformed_pdf_and_oversized_input_are_unavailable_not_model_inferences():

@@ -24,6 +24,30 @@ use crate::auth::TokenProvider;
 
 const JSON_TIMEOUT: Duration = Duration::from_secs(30);
 const CALENDAR_IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
+const PRACTICE_AUDIO_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn json_timeout(method: &Method, path: &str) -> Duration {
+    let route = path.split('?').next().unwrap_or(path);
+    if method == Method::POST
+        && matches!(route, "/calendars/google/materials" | "/calendars/outlook/materials")
+    {
+        return CALENDAR_IMPORT_TIMEOUT;
+    }
+    let Some(resource) = route.strip_prefix("/practice/sessions/") else {
+        return JSON_TIMEOUT;
+    };
+    let parts: Vec<_> = resource.split('/').collect();
+    match (method.as_str(), parts.as_slice()) {
+        ("POST", [session, "transcribe-json"]) if !session.is_empty() => PRACTICE_AUDIO_TIMEOUT,
+        ("GET", [session, "questions", question, "speech-json"])
+            if !session.is_empty() && !question.is_empty() =>
+        {
+            PRACTICE_AUDIO_TIMEOUT
+        }
+        _ => JSON_TIMEOUT,
+    }
+}
+
 /// The header that names the app and its version to the API (protocol.schema.json,
 /// `ClientOutdated`).
 pub const CLIENT_HEADER: &str = "x-copilot-client";
@@ -98,13 +122,24 @@ pub struct PresignedUpload {
     pub headers: HashMap<String, String>,
 }
 
-/// The document kinds the API ingests, and the content type a file name implies.
+/// Content types accepted by resume, job description, and company uploads.
 pub fn document_content_type(file_name: &str) -> Result<&'static str, ApiError> {
+    upload_content_type(file_name, false)
+}
+
+fn upload_content_type(file_name: &str, interview_document: bool) -> Result<&'static str, ApiError> {
     let ext = file_name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "pdf" => Ok("application/pdf"),
         "md" | "markdown" => Ok("text/markdown"),
         "txt" => Ok("text/plain"),
+        "doc" if interview_document => Ok("application/msword"),
+        "docx" if interview_document => {
+            Ok("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        }
+        _ if interview_document => Err(ApiError::Invalid(format!(
+            "{file_name}: upload a Word (.doc or .docx), PDF, Markdown or text file"
+        ))),
         _ => Err(ApiError::Invalid(format!("{file_name}: upload a PDF, Markdown or text file"))),
     }
 }
@@ -170,14 +205,7 @@ impl ApiClient {
     /// One JSON request. `204` and empty bodies come back as `Value::Null`.
     pub async fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
         let url = format!("{}{path}", self.base);
-        let route = path.split('?').next().unwrap_or(path);
-        let timeout = if method == Method::POST
-            && matches!(route, "/calendars/google/materials" | "/calendars/outlook/materials")
-        {
-            CALENDAR_IMPORT_TIMEOUT
-        } else {
-            JSON_TIMEOUT
-        };
+        let timeout = json_timeout(&method, path);
         for attempt in 0..2 {
             let mut req = self
                 .named(self.http.request(method.clone(), &url))
@@ -250,11 +278,10 @@ impl ApiClient {
     pub async fn get_conditional(&self, path: &str, etag: Option<&str>) -> Result<ReadResponse, ApiError> {
         check_path(path)?;
         let url = format!("{}{path}", self.base);
+        let timeout = json_timeout(&Method::GET, path);
         for attempt in 0..2 {
-            let mut req = self
-                .named(self.http.get(&url))
-                .bearer_auth(self.token(attempt > 0).await?)
-                .timeout(JSON_TIMEOUT);
+            let mut req =
+                self.named(self.http.get(&url)).bearer_auth(self.token(attempt > 0).await?).timeout(timeout);
             if let Some(tag) = etag {
                 req = req.header(reqwest::header::IF_NONE_MATCH, tag);
             }
@@ -332,7 +359,7 @@ impl ApiClient {
         bytes: Vec<u8>,
         target: &serde_json::Map<String, Value>,
     ) -> Result<Value, ApiError> {
-        let content_type = document_content_type(file_name)?;
+        let content_type = upload_content_type(file_name, kind == "interview_document")?;
         if bytes.is_empty() {
             return Err(ApiError::Invalid(format!("{file_name} is empty")));
         }
@@ -418,12 +445,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn practice_audio_and_calendar_import_have_route_specific_timeouts() {
+        let transcription = "/practice/sessions/sid/transcribe-json";
+        let speech = "/practice/sessions/sid/questions/qid/speech-json";
+        assert_eq!(json_timeout(&Method::POST, transcription), PRACTICE_AUDIO_TIMEOUT);
+        assert_eq!(json_timeout(&Method::GET, speech), PRACTICE_AUDIO_TIMEOUT);
+        assert_eq!(json_timeout(&Method::GET, transcription), JSON_TIMEOUT);
+        assert_eq!(json_timeout(&Method::POST, speech), JSON_TIMEOUT);
+        assert_eq!(json_timeout(&Method::POST, "/practice/sessions/sid/actions"), JSON_TIMEOUT);
+        assert_eq!(json_timeout(&Method::GET, "/me?next=/questions/qid/speech-json"), JSON_TIMEOUT);
+        for import in ["/calendars/google/materials", "/calendars/outlook/materials"] {
+            assert_eq!(json_timeout(&Method::POST, import), CALENDAR_IMPORT_TIMEOUT);
+            assert_eq!(json_timeout(&Method::GET, import), JSON_TIMEOUT);
+        }
+    }
+
+    #[test]
     fn content_type_follows_the_extension() {
         assert_eq!(document_content_type("Resume.PDF").unwrap(), "application/pdf");
         assert_eq!(document_content_type("job.md").unwrap(), "text/markdown");
         assert_eq!(document_content_type("notes.txt").unwrap(), "text/plain");
+        assert!(document_content_type("resume.doc").is_err());
         assert!(document_content_type("resume.docx").is_err());
         assert!(document_content_type("README").is_err());
+        assert_eq!(upload_content_type("Team brief.DOC", true).unwrap(), "application/msword");
+        assert_eq!(
+            upload_content_type("Portfolio.DocX", true).unwrap(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert!(upload_content_type("notes.docm", true).is_err());
     }
 
     #[test]

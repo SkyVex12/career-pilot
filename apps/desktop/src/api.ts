@@ -501,7 +501,7 @@ export function onEvent(handler: (e: Numbered) => void): Promise<UnlistenFn> {
 
 // The Copilot API's responses (apps/api/src/copilot_api/routes).
 
-export type DocumentKind = "resume" | "job_description";
+export type DocumentKind = "resume" | "job_description" | "interview_document";
 
 export interface DocumentItem {
   id: string;
@@ -510,6 +510,8 @@ export interface DocumentItem {
   status: "uploaded" | "ingesting" | "ingested" | "failed";
   created_at: string;
   job_id: string | null;
+  application_id?: string | null;
+  label?: string | null;
   resume_version_id?: string | null;
 }
 
@@ -990,7 +992,8 @@ export const rest = {
   me: () => call<Me>("GET", "/me"),
   usage: (policy?: ReadPolicy) => call<Usage>("GET", "/usage", undefined, { ...policy, refresh: true }),
   usageTotals: (sessionId?: string | null, policy?: ReadPolicy) => call<UsageTotals>("GET", `/usage/totals${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`, undefined, { ...policy, refresh: true }),
-  documents: () => call<{ documents: DocumentItem[]; digest: DigestInfo | null }>("GET", "/documents"),
+  documents: (policy?: ReadPolicy) => call<{ documents: DocumentItem[]; digest: DigestInfo | null }>("GET", "/documents", undefined, policy),
+  deleteInterviewDocument: (id: string) => call<null>("DELETE", `/documents/${encodeURIComponent(id)}`),
   jobs: () => call<{ jobs: JobItem[] }>("GET", "/jobs"),
   interviews: (policy?: ReadPolicy) => call<{ interviews: InterviewItem[] }>("GET", "/interviews", undefined, policy),
   applications: (policy?: ReadPolicy) => call<{ applications: ApplicationItem[] }>("GET", "/applications", undefined, policy),

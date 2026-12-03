@@ -1172,8 +1172,6 @@ export function Practice({
                 >
                   {q.text}
                 </Txt>
-                {q.hint ? <Notice>Hint: {q.hint}</Notice> : null}
-                {q.sample ? <Notice>Coached example: {q.sample}</Notice> : null}
                 {session.status === "answering" ? (
                   phase === "speaking" ? (
                     <Button
@@ -1271,8 +1269,6 @@ export function Practice({
                     {optionsOpen ? (
                       <Row>
                         {[
-                          ["hint", "Give me a hint"],
-                          ["sample", "Show an example"],
                           [
                             "save",
                             q?.saved_for_later

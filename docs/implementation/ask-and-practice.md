@@ -1,18 +1,19 @@
 # Ask and interview practice
 
-Updated 2026-11-19. Both experiences use the existing signed-in account, selected profile and API. They do not start a live call.
+Updated 2026-12-02. Ask and mock interviews use the signed-in account, selected profile and API. Desktop practice uses the floating interview overlay with its own practice session and microphone controls.
 
 ## Desktop entry points
 
 - **Work context → Ask a question** opens the saved conversation workspace. Company, application and saved-call actions can preselect context. Main navigation stays Call, Interview prep, Work context and Past calls.
-- **Interview prep → Practice interview** opens setup and saved practice history. An application's Practice action preselects that application. Saved transcript questions can be imported from Past calls.
+- **Interview prep → Mock interview** starts a 15-minute behavioral interview directly in the floating overlay. Choosing **Mock interview** on an application uses that role and its saved context. The notice beside the button explains microphone use and how long transcripts and feedback are saved.
+- **Interview history** opens saved interviews and custom setup. Candidates can choose a different topic, interview type, duration or voice setting there.
 - Returning to the parent page retains the conversation draft or practice session. Leaving practice stops local audio and pauses its session; starting a real call waits for practice audio release and a successful pause. Account/profile changes remount private workspaces and discard their entry context.
 
 ## Configuration
 
 Apply migrations through 0026 using the existing migration runner. The API needs its usual configured model provider, account encryption and PostgreSQL permissions. Ask and practice use the existing model routing; no model keys are shipped to desktop or mobile.
 
-Set `DEEPGRAM_API_KEY` on the API for microphone transcription and generated interviewer speech. `COPILOT_PRACTICE_TTS_MODELS` is a JSON map of language IDs to supported provider voice IDs; the default contains supported English, Spanish, French, German, Italian and Japanese Aura voices. The shared 24-language capability catalog controls spoken selection. All 24 support text practice and Nova-3 microphone transcription; the other 18 use text interviewer questions. Provider capability is separate from speech/device quality certification. See [call-languages.md](call-languages.md).
+The API runs practice generation, speech and transcription. Its deployment needs the configured interview model and provider credentials, including `DEEPGRAM_API_KEY` for voice. Both Stage 0 workload definitions reference the existing provider secrets. `COPILOT_PRACTICE_TTS_MODELS` maps language IDs to voice models and includes English, Spanish, French, German, Italian and Japanese Aura voices by default. Desktop can use a matching local device voice when provider speech is unavailable. Practice offers transcription when the configured Deepgram model supports the selected language and the API enables it. See [call-languages.md](call-languages.md).
 
 The gateway's private-brief reuse additionally requires `COPILOT_PERSONAL_AI_API_URL`, as described in [personal-ai-context.md](personal-ai-context.md). Optional calendar preparation setup is in [calendar-provider-setup.md](calendar-provider-setup.md).
 
@@ -22,9 +23,9 @@ Ask stores encrypted account-owned conversations, questions, answers and bounded
 
 Generation streams through the configured model and persists encrypted partial text at most twice per second. Pending previews omit provisional citations; source buttons appear only with the validated final answer. Cancellation, failed/refused generation and retry clear obsolete previews. Requests use stable IDs. The UI polls only while a pending conversation is visible. Results arriving after a different selection cannot replace that conversation or clear its draft. A pending answer is not presented as a completed answer. Deletion removes the encrypted conversation and its messages.
 
-Practice uses a generated plan, one question at a time, answer-dependent follow-ups, bounded duration and rubric-based feedback. Hints and sample answers are explicit; retries retain coaching conditions so comparisons do not treat coached and independent attempts as equivalent. Comparisons show observed improvements, remaining and recurring gaps, and verified excerpts from both answers without another model call. Incompatible rubrics suppress numeric comparisons. Original saved questions retain their source; generated follow-ups are labeled. Setup previews the available profile/application sources. Corrections belong in the original profile/resume/application records, not invented practice facts.
+The mock interviewer asks one question at a time and uses the candidate's answer to choose the follow-up. The candidate supplies every answer. After the interview, the candidate can review their own words and rubric-based feedback on each attempt. Retries preserve earlier attempts and their coaching history. Comparisons show observed improvements, remaining and recurring gaps, and verified excerpts from both answers. Original saved questions retain their source. Setup previews the available profile and application records.
 
-Microphone capture is explicit and separate from live computer audio. Playback stops before microphone recording, and recording stops before playback. The browser audio path requests echo cancellation; no full-duplex or loudspeaker certification is claimed. Captured audio is bounded and transient, sent only for transcription, then released. Transcript and feedback retention requires consent; raw microphone recordings are never retained. Delete removes practice state and cached generated speech. Late permission, playback, transcription and start responses are guarded against leaving the view or starting a real call.
+The direct launch uses hands-free mode. After the interviewer finishes speaking, the microphone opens and a pause at the end of the candidate's answer triggers transcription and submission. Candidates can mute the microphone, finish their turn explicitly, repeat a question, or type their own answer. Playback and microphone capture take turns. Practice captures only the microphone and requests echo cancellation. Raw microphone recordings are transient and used only for transcription. The transcript and feedback stay in interview history until the candidate deletes the interview, which also removes its cached generated speech.
 
 ## Validation and remaining external checks
 

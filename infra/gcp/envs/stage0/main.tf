@@ -157,7 +157,7 @@ locals {
       HUBRUBY_BILLING_ORIGIN   = var.hubruby_billing_origin
       XRUBY_CORUBY_USAGE_TOKEN = local.secret["coruby-usage-token"]
     })
-    api = merge(local.data_env, local.personal_ai_oauth_env, local.google_calendar_env, local.outlook_calendar_env, {
+    api = merge(local.data_env, local.model_env, local.personal_ai_oauth_env, local.google_calendar_env, local.outlook_calendar_env, {
       COPILOT_MODEL_ROUTE_DEPLOYMENT = jsonencode({
         models   = var.openai_models, reasoning = var.openai_reasoning
         profiles = { expert = "terra-fast" }
