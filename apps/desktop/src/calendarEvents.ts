@@ -1,11 +1,17 @@
 import type { CalendarCallContext } from "./CalendarEventActions";
 
 export const calendarChangedEvent = "copilot:calendar-changed";
+export const calendarPreferencesChangedEvent = "copilot:calendar-preferences-changed";
+export function notifyCalendarPreferencesChanged(accountScope: string) {
+  window.dispatchEvent(new CustomEvent(calendarPreferencesChangedEvent, { detail: { accountScope } }));
+}
+
 export function notifyCalendarChanged(focusDate?: string) {
   window.dispatchEvent(new CustomEvent(calendarChangedEvent, { detail: { focusDate } }));
 }
 
 export type CalendarEvent = {
+  has_attachments?: boolean;
   provider: "google" | "outlook" | "coruby";
   connection_id: string;
   account_label: string;

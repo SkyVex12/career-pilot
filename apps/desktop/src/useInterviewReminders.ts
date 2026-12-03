@@ -38,7 +38,7 @@ export function useInterviewReminders(accountScope: string | null) {
           let plan: InterviewReminder[];
           try {
             const snapshot = await request<{ items: InterviewReminderEvent[] }>(
-              "GET", "/calendars/interview-reminders", undefined, { ...POLL_READ, accountScope },
+              "GET", "/calendars/reminders", undefined, { ...POLL_READ, accountScope },
             );
             if (!active || dirty) continue;
             plan = await buildInterviewReminderPlan(snapshot.items, Date.now());

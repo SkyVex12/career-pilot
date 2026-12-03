@@ -12,15 +12,16 @@ vi.mock("../src/api", async importOriginal => ({
   get inTauri() { return host.native; },
 }));
 
-const endpoint = "/calendars/interview-reminders";
-const route = /^\/calendars\/interview-reminders$/;
+const endpoint = "/calendars/reminders";
+const route = /^\/calendars\/reminders$/;
 const nativeCommand = "sync_calendar_interview_reminders";
 const accountScope = "7";
 const nextLoginScope = "8";
 const events = (instance_id = "private/invitation"): InterviewReminderEvent[] => [{
   provider: "outlook", connection_id: "private-account", calendar_id: "team@example.test", instance_id,
-  start: new Date(Date.now() + 60 * 60_000).toISOString(), all_day: false,
+  start: new Date(Date.now() + 60 * 60_000).toISOString(), end: new Date(Date.now() + 90 * 60_000).toISOString(), all_day: false,
   title: "Private recruiting discussion", setup_mode: "interview",
+  setup_profile_id: "8fe85bab-9031-4f63-8b1a-f5941afd4a47",
 }];
 const plans = () => ipc.calls.filter(call => call.cmd === nativeCommand).map(call => call.args);
 const reads = () => ipc.calls.filter(call => call.cmd === "api_call" && call.args.path === endpoint);
@@ -57,7 +58,7 @@ it.each([
   expect(reads().map(call => call.args)).toEqual([{ method: "GET", path: endpoint, body: null, refresh: true, wake: false, accountScope: scope }]);
   expect(plans()).toEqual([{ accountScope: scope, reminders: [15, 10, 5].map(minutesBefore => ({
     key: expect.stringMatching(new RegExp(`^[a-f0-9]{64}-${minutesBefore}$`)),
-    fireAtMs: Date.parse(event.start) - minutesBefore * 60_000, minutesBefore,
+    fireAtMs: Date.parse(event.start) - minutesBefore * 60_000, minutesBefore, action: "start",
   })) }]);
 });
 

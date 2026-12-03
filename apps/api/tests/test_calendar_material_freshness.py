@@ -76,6 +76,7 @@ async def test_prefetch_skips_opt_out_and_continues_past_one_denied_event_with_b
 
     svc = Mock(spec=Services)
     svc.tx.return_value = nullcontext(SimpleNamespace(cursor=cursor))
+    monkeypatch.setattr(materials, "material_sync_enabled", AsyncMock(return_value=True))
     monkeypatch.setattr(calendar, "connection", AsyncMock(return_value={"last_sync_at": None}))
     monkeypatch.setattr(calendar, "token_of", AsyncMock(return_value={}))
     events = [
@@ -99,6 +100,7 @@ async def test_permission_narrowing_during_an_import_discards_the_pending_snapsh
     ref = materials.EventRef(connection_id=uuid4(), calendar_id="cal", instance_id="event")
     svc = Mock(spec=Services)
     svc.tx.return_value = nullcontext(object())
+    monkeypatch.setattr(materials, "material_sync_enabled", AsyncMock(return_value=True))
     source = {"last_sync_at": datetime.now(UTC), "updated_at": datetime.now(UTC)}
     granted = {"access_token": "token", "event_files_granted": True}
     monkeypatch.setattr(calendar, "connection", AsyncMock(return_value=source))

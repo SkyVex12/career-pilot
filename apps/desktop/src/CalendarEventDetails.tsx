@@ -278,8 +278,6 @@ function EventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved
         </div>}
         {!context && (saved || event.call_context === null) && <p className="event-detail-muted">No session context saved for this event.</p>}
       </section>
-      {saved?.supports_call_materials && <CalendarEventMaterials event={event} workspaceScope={workspaceScope} access={invitationAccess}
-        onSavingChange={setSavingMaterials} onRequestAccess={onAllowDetails} authorizingDisabled={authorizingDisabled} />}
       <section className="event-detail-original" aria-label="Calendar invitation">
         <header className="event-detail-heading">
           <CalendarProviderIcon provider={event.provider} />
@@ -293,6 +291,9 @@ function EventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved
           <IconButton size="sm" label="Retry invitation" icon={<Icon name="refresh" size={16} />} onClick={original.retry} />
         </div>}
         {invitation && <Invitation original={invitation} hasSource={Boolean(sourceUrl)} />}
+        {saved?.supports_call_materials && <CalendarEventMaterials event={event} workspaceScope={workspaceScope} access={invitationAccess}
+          onSavingChange={setSavingMaterials} onRequestAccess={event.provider === "outlook" && invitation?.needs_detail_consent ? undefined : onAllowDetails}
+          authorizingDisabled={authorizingDisabled} />}
         {event.provider === "outlook" && invitation?.needs_detail_consent && onAllowDetails && <div className="event-detail-muted">
           <div className="event-detail-consent">
             <p id={consentDescriptionId}>Allow CoRuby to read the description when you open an Outlook invitation.</p>

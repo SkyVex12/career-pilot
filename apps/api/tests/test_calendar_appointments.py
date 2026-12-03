@@ -105,6 +105,7 @@ async def test_account_workspaces_have_separate_setup_and_revoke_immediately(api
     assert (await api.client.get(url, headers=colleague)).status_code == 404
     assert (await ok(api, colleague, "GET", ROOT + "/events"))["items"] == []
     assert (await ok(api, colleague, "GET", ROOT + "/interview-reminders"))["items"] == []
+    assert (await ok(api, colleague, "GET", ROOT + "/reminders"))["items"] == []
     await ok(
         api,
         working,
@@ -121,6 +122,13 @@ async def test_account_workspaces_have_separate_setup_and_revoke_immediately(api
         (reminder,) = (await ok(api, header, "GET", ROOT + "/interview-reminders"))["items"]
         assert reminder["setup_mode"] == "interview"
         assert reminder["title"] == ""
+        (action,) = (await ok(api, header, "GET", ROOT + "/reminders"))["items"]
+        assert action["provider"] == "coruby"
+        assert action["instance_id"] == str(identity)
+        assert action["setup_mode"] == "work"
+        assert action["setup_profile_id"] == str(owner)
+        assert action["title"] == body["title"]
+        assert datetime.fromisoformat(action["end"]) == datetime.fromisoformat(body["end"])
     await api.admin.execute(
         "update app.workspace_memberships set status='revoked'"
         " where account_id=$1 and workspace_id=$2",
@@ -140,6 +148,9 @@ async def test_account_workspaces_have_separate_setup_and_revoke_immediately(api
     (reminder,) = (await ok(api, home, "GET", ROOT + "/interview-reminders"))["items"]
     assert reminder["setup_mode"] is None
     assert reminder["title"] == body["title"]
+    (action,) = (await ok(api, home, "GET", ROOT + "/reminders"))["items"]
+    assert action["setup_mode"] is None
+    assert action["setup_profile_id"] is None
 
     # A guessed foreign UUID can never append a setup to another account's appointment.
     with pytest.raises(asyncpg.ForeignKeyViolationError):

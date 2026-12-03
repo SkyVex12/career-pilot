@@ -412,10 +412,25 @@ async def test_reminders_combine_only_accessible_personal_setups_across_profiles
 
     work_setup = {"mode": "standup", "employer_id": None, "agenda": "Private setup notes"}
     interview = {"mode": "interview", "application_id": None}
+    action_path = "/v1/calendars/reminders"
+
+    async def actions(headers):
+        return (await request(api, headers, "GET", action_path))["items"]
+
+    assert (await api.client.get(action_path)).status_code == 401
+    assert await actions(c.colleague) == []
     assert (await api.client.get(path)).status_code == 401
     assert await snapshot(c.colleague) == []
     initial = await snapshot(c.home)
     assert len(initial) == 4
+    initial_actions = await actions(c.home)
+    assert len(initial_actions) == len(initial)
+    for row in initial_actions:
+        assert row["title"]
+        assert not row["all_day"]
+        assert row["setup_mode"] is None
+        assert row["setup_profile_id"] is None
+        assert datetime.fromisoformat(row["end"]) > datetime.fromisoformat(row["start"])
     assert all(
         set(item)
         == {
@@ -435,10 +450,23 @@ async def test_reminders_combine_only_accessible_personal_setups_across_profiles
     # The selected profile does not affect reminder eligibility. A series Interview
     # beats Work on another profile, and one occurrence can opt out of the series.
     await save(c.work, "now", "series", interview)
+    assert {
+        (row["setup_mode"], row["setup_profile_id"])
+        for row in await actions(c.home)
+        if row["connection_id"] == c.primary
+    } == {("interview", str(c.workspace))}
     await save(c.home, "now", "series", work_setup)
     await save(c.work, "now", "occurrence", None)
     resolved = await snapshot(c.home)
     assert await snapshot(c.work) == resolved
+    actionable = await actions(c.work)
+    assert actionable == await actions(c.home)
+    assert [row["title"] for row in actionable] == [row["title"] for row in initial_actions]
+    assert {
+        (row["setup_mode"], row["setup_profile_id"])
+        for row in actionable
+        if row["connection_id"] == c.primary
+    } == {("work", str(c.owner))}
     assert all((row["title"] == "") == (row["setup_mode"] is not None) for row in resolved)
     assert {(row["connection_id"], row["instance_id"]): row["setup_mode"] for row in resolved} == {
         (c.primary, "now"): "work",
@@ -451,6 +479,7 @@ async def test_reminders_combine_only_accessible_personal_setups_across_profiles
     await finish(api, state, "main")
     await select_folders(api, c.colleague, own_grant, "team")
     separate = await snapshot(c.colleague)
+    assert all(row["setup_profile_id"] is None for row in await actions(c.colleague))
     assert len(separate) == 2
     assert all(row["connection_id"] == own_grant and row["setup_mode"] is None for row in separate)
 
@@ -492,6 +521,8 @@ async def test_reminders_drop_stale_targets_and_inaccessible_calendars(
     assert [r["setup_mode"] for r in first if r["setup_mode"]] == ["interview"]
     await api.admin.execute("delete from app.applications where id=$1", application)
     assert all(r["setup_mode"] is None for r in (await request(api, c.home, "GET", path))["items"])
+    actions = (await request(api, c.home, "GET", "/v1/calendars/reminders"))["items"]
+    assert all(row["setup_profile_id"] is None for row in actions)
     # Deselected calendars and revoked connections may have a previous sync on disk.
     await select_folders(api, c.home, c.primary)
     assert {r["connection_id"] for r in (await request(api, c.work, "GET", path))["items"]} == {
@@ -502,6 +533,7 @@ async def test_reminders_drop_stale_targets_and_inaccessible_calendars(
         UUID(c.secondary),
     )
     assert await request(api, c.work, "GET", path) == {"items": []}
+    assert await request(api, c.work, "GET", "/v1/calendars/reminders") == {"items": []}
 
 
 async def test_reminders_only_read_synced_available_sources_and_keep_all_day_dates(
@@ -540,6 +572,10 @@ async def test_reminders_only_read_synced_available_sources_and_keep_all_day_dat
         pytest.fail("Reading reminders must use the existing sync snapshot")
 
     monkeypatch.setattr(calendar, "provider_http", unexpected_request)
+    timed = await api.client.get("/v1/calendars/reminders", headers=c.home)
+    assert timed.status_code == 200, timed.text
+    assert timed.headers["cache-control"] == "private, no-store"
+    assert all(e["connection_id"] != c.primary and not e["all_day"] for e in timed.json()["items"])
     response = await api.client.get("/v1/calendars/interview-reminders", headers=c.home)
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "private, no-store"

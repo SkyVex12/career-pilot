@@ -13,6 +13,17 @@ FILE_CHARS = 6000
 MAX_IMPORTED_FILES = 4
 
 
+async def material_sync_enabled(conn: Conn, account_id: UUID, *, lock: bool = False) -> bool:
+    """Only the signed-in account can enable invitation use for its workspaces."""
+    return bool(
+        await conn.fetchval(
+            "select coalesce(settings->'sync_invitation_materials', 'true'::jsonb) = 'true'::jsonb"
+            " from app.accounts where id=$1" + (" for share" if lock else ""),
+            account_id,
+        )
+    )
+
+
 def file_access_granted(provider: str, tokens: dict[str, Any]) -> bool:
     return tokens.get("event_files_granted") is True or (
         provider == "outlook" and tokens.get("event_details_granted") is True
@@ -32,6 +43,8 @@ def render_material_context(snapshot: dict[str, Any]) -> str:
 async def read_calendar_material_context(
     conn: Conn, crypto: UserCrypto, account_id: UUID, profile_id: UUID, material_id: UUID
 ) -> str | None:
+    if not await material_sync_enabled(conn, account_id, lock=True):
+        return None
     row = await conn.fetchrow(
         "select m.content_enc,m.key_version,m.calendar_id,m.instance_id,c.id as connection_id,"
         "c.provider,c.cache_enc,c.cache_key_version,c.token_enc,c.token_key_version"

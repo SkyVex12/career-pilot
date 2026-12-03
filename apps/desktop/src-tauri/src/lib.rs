@@ -2490,6 +2490,7 @@ pub fn run() {
     // same microphone and speakers, under two profiles). A second launch brings the running
     // app's window forward instead.
     let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        calendar_reminders::handle_launch(app, &args);
         background::second_instance(app, &args);
     }));
     #[cfg(windows)]
@@ -2727,6 +2728,7 @@ pub fn run() {
             calendar_meeting::open_calendar_meeting_url,
             calendar_meeting::open_calendar_invitation_url,
             calendar_reminders::sync_calendar_interview_reminders,
+            calendar_reminders::take_calendar_reminder_action,
             background::background_start_pending,
             background::background_status,
             background::background_detection_status,

@@ -24,6 +24,7 @@ from copilot_core.calendar_material_context import (
     MAX_IMPORTED_FILES,
     TABLE,
     file_access_granted,
+    material_sync_enabled,
     read_calendar_material_context,
 )
 from copilot_core.calendar_materials import Attachment, CalendarMaterialsClient
@@ -70,6 +71,61 @@ class ImportMaterials(BaseModel):
     automatic: bool = False
 
 
+class CalendarPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sync_invitation_materials: bool = Field(strict=True)
+
+
+_EXCLUSIONS = (
+    "from app.calendar_event_materials where account_id=$1 and content_enc is null"
+    " and app.has_workspace_access(profile_id)"
+)
+
+
+async def preferences(conn: Conn, account_id: UUID) -> dict[str, bool | int]:
+    return {
+        "sync_invitation_materials": await material_sync_enabled(conn, account_id),
+        "excluded_event_count": await conn.fetchval(
+            "select count(distinct (connection_id,calendar_id,instance_id)) " + _EXCLUSIONS,
+            account_id,
+        ),
+    }
+
+
+@router.get("/calendars/preferences")
+async def get_preferences(
+    svc: SvcDep, account: AccountDep, response: Response
+) -> dict[str, bool | int]:
+    response.headers["Cache-Control"] = "private, no-store"
+    async with svc.tx(account) as conn:
+        return await preferences(conn, account.user_id)
+
+
+@router.put("/calendars/preferences")
+async def set_preferences(
+    body: CalendarPreferences, svc: SvcDep, account: AccountDep, response: Response
+) -> dict[str, bool | int]:
+    response.headers["Cache-Control"] = "private, no-store"
+    async with svc.tx(account) as conn:
+        await conn.execute(
+            "update app.accounts set settings=jsonb_set(settings, '{sync_invitation_materials}',"
+            " to_jsonb($2::boolean)) where id=$1",
+            account.user_id,
+            body.sync_invitation_materials,
+        )
+        return await preferences(conn, account.user_id)
+
+
+@router.delete("/calendars/preferences/exclusions")
+async def clear_exclusions(
+    svc: SvcDep, account: AccountDep, response: Response
+) -> dict[str, bool | int]:
+    response.headers["Cache-Control"] = "private, no-store"
+    async with svc.tx(account) as conn:
+        await conn.execute("delete " + _EXCLUSIONS, account.user_id)
+        return await preferences(conn, account.user_id)
+
+
 async def material_row(conn: Conn, ref: EventRef, account_id: UUID, profile_id: UUID) -> Any:
     return await conn.fetchrow(
         "select id,content_enc,key_version,revision from app.calendar_event_materials"
@@ -94,14 +150,22 @@ async def snapshot_of(svc: Services, conn: Conn, account_id: UUID, row: Any) -> 
 
 
 def material_status(
-    row: Any, snapshot: dict[str, Any], provider: Provider, tokens: dict[str, Any]
+    row: Any,
+    snapshot: dict[str, Any],
+    provider: Provider,
+    tokens: dict[str, Any],
+    *,
+    sync_enabled: bool = True,
 ) -> dict[str, Any]:
+    if not sync_enabled:
+        snapshot = {}
     can_files = file_access_granted(provider, tokens)
     files = snapshot.get("attachments", [])
     return {
         "imported": bool(snapshot),
         "calendar_material_id": str(row["id"]) if snapshot else None,
-        "auto_import_materials": row is None,
+        "auto_import_materials": sync_enabled and row is None,
+        "sync_invitation_materials": sync_enabled,
         "invitation_included": bool(snapshot.get("invitation")),
         "attachments": [
             {k: v for k, v in a.items() if k in {"name", "status", "reason"}}
@@ -278,6 +342,8 @@ async def status(
     async with svc.tx(account) as conn:
         source = await event_connection(svc, conn, account, provider, ref)
         tokens = await calendar.token_of(svc, conn, account.user_id, source)
+        if not await material_sync_enabled(conn, account.user_id):
+            return material_status(None, {}, provider, tokens, sync_enabled=False)
         row = await material_row(conn, ref, account.user_id, user.user_id)
         data = await snapshot_of(svc, conn, account.user_id, row)
     return material_status(row, data, provider, tokens)
@@ -403,7 +469,13 @@ async def clear(
         tokens = await calendar.token_of(svc, conn, account.user_id, source)
         previous = await material_row(conn, ref, account.user_id, user.user_id)
         row = await store_snapshot(svc, conn, account.user_id, user.user_id, ref, previous, None)
-    return material_status(row, {}, provider, tokens)
+        return material_status(
+            row,
+            {},
+            provider,
+            tokens,
+            sync_enabled=await material_sync_enabled(conn, account.user_id),
+        )
 
 
 @router.post("/calendars/{provider}/materials")
@@ -434,6 +506,8 @@ async def sync_occurrence(
         event = await calendar.selected_event(
             svc, conn, account.user_id, source, ref.calendar_id, ref.instance_id
         )
+        if not await material_sync_enabled(conn, account.user_id):
+            return material_status(None, {}, provider, {}, sync_enabled=False)
         prior = await material_row(conn, ref, account.user_id, user.user_id)
         old = await snapshot_of(svc, conn, account.user_id, prior)
         tokens = await calendar.token_of(svc, conn, account.user_id, source)
@@ -480,6 +554,9 @@ async def sync_occurrence(
     except CalendarError as failure:
         raise HTTPException(failure.status, str(failure)) from failure
     async with svc.tx(account) as conn:
+        # Serialize this commit against Settings, without holding a lock on the provider request.
+        if not await material_sync_enabled(conn, account.user_id, lock=True):
+            return material_status(None, {}, provider, {}, sync_enabled=False)
         final = await event_connection(svc, conn, account, provider, ref, lock=True)
         if final["updated_at"] != source["updated_at"]:
             raise HTTPException(409, "Calendar connection changed; reopen this event")
@@ -512,6 +589,8 @@ async def sync_selected_materials(
         remaining = {(event["calendar_id"], event["instance_id"]): event for event in events}
         candidates: list[tuple[str, tuple[str, str]]] = []
         async with svc.tx(account) as conn:
+            if not await material_sync_enabled(conn, account.user_id):
+                return
             source = await calendar.connection(conn, provider, account.user_id, connection_id)
             tokens = await calendar.token_of(svc, conn, account.user_id, source)
             # A full calendar may have thousands of encrypted snapshots. Stream a small

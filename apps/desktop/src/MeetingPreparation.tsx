@@ -202,15 +202,17 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
     const read = async () => {
       const [calendars, meetings] = await Promise.all([
         api<{ items: Connection[] }>("GET", connectionsPath, undefined, { refresh }),
-        api<PreparationResponse>("GET", "/meeting-preparation?all_accounts=true", undefined, { refresh }),
+        standalone ? null : api<PreparationResponse>("GET", "/meeting-preparation?all_accounts=true", undefined, { refresh }),
       ]);
       if (!current()) return null;
       const { sharedRefreshed } = await finishAuthorization(calendars.items);
-      const latestMeetings = sharedRefreshed
+      const latestMeetings = meetings && sharedRefreshed
         ? await api<PreparationResponse>("GET", "/meeting-preparation?all_accounts=true", undefined, { refresh: true })
         : meetings;
       if (!current()) return null;
-      setConnections(calendars.items); setPreparation(latestMeetings); setLoaded(true);
+      setConnections(calendars.items);
+      if (latestMeetings) setPreparation(latestMeetings);
+      setLoaded(true);
       return calendars.items;
     };
     try {
@@ -248,7 +250,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
         if (alive.current) setRefreshing(false);
       }
     }
-  }, [finishAuthorization, syncAccount]);
+  }, [finishAuthorization, standalone, syncAccount]);
   useEffect(() => {
     if (!open || !active) { setRefreshing(false); return; }
     const hasOtherAccount = () => currentConnections.current.some(c =>
@@ -395,14 +397,10 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
   const connected = connections.filter(c => c.connected && !["reauth_required", "error"].includes(c.status)).length;
   const meetingList = preparation.items.map(item => {
     const key = `${item.meeting.account_id}/${item.meeting.calendar_id}/${item.meeting.instance_id}`;
-    const form = <Meeting key={key} item={item} provider={providers[item.meeting.account_id]}
+    return <Meeting key={key} item={item} provider={providers[item.meeting.account_id]}
       connectionId={item.meeting.account_id}
       applications={preparation.applications ?? item.candidates} sessions={preparation.saved_sessions ?? []}
       onSaved={reload} onChoose={onChoose} />;
-    return standalone ? <details key={key} className="calendar-meeting-details">
-      <summary>{item.meeting.title} <time dateTime={item.meeting.start}>{new Date(item.meeting.start).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></summary>
-      {form}
-    </details> : form;
   });
   const isWaiting = (c: Connection) => waiting.current.has(accountKey(c));
   const connectionControls = (c: Connection) => {
@@ -457,7 +455,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
     </>;
   };
   return <>{standalone && <PageHeader title="Calendar" />}
-    {reminderError && <Banner tone="warning">CoRuby couldn’t update your Windows interview reminders. Check Windows notification settings and reopen CoRuby.</Banner>}
+    {reminderError && <Banner tone="warning">CoRuby couldn’t update your meeting reminders. Check Windows notification settings and reopen CoRuby.</Banner>}
     <details className={`ui-disclosure meeting-preparation${standalone ? " calendar-page" : ""}`}
     open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary><Icon name="calendar" size={18} /><span>Meeting preparation</span><span className="ui-disclosure-meta">{connected ? `${connected} calendar${connected === 1 ? "" : "s"} connected` : "Optional calendar"}</span></summary>
@@ -470,9 +468,9 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
         invitationAccess={invitationAccess} onAllowDetails={allowDetails}
         onRefresh={() => void reload(true, "manual")} onStart={onStart} onContextSaved={() => void reload(true)} />}
       {loading && !loaded && <SkeletonList rows={2} label="Loading calendars" />}
-      <div className={standalone ? "calendar-secondary" : "calendar-layout"}>
-        {(!standalone || meetingList.length > 0) && <section className="calendar-upcoming" aria-label="Upcoming meetings">
-          <h2 className="ui-section-title">{standalone ? "Meeting preparation" : "Upcoming meetings"}</h2>
+      <div className={standalone ? undefined : "calendar-layout"}>
+        {!standalone && <section className="calendar-upcoming" aria-label="Upcoming meetings">
+          <h2 className="ui-section-title">Upcoming meetings</h2>
           {meetingList}
           {loaded && !error && !loading && !meetingList.length && <p className="calendar-empty">{connected ? "No meetings in the next 30 minutes in your selected calendars." : "Calendar is optional. You can start a session whenever you’re ready."}</p>}
         </section>}

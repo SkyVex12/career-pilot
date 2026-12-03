@@ -95,3 +95,18 @@ SectionEnd
     StrCpy $PassiveMode 1
   ${EndIf}
 !macroend
+
+!define CORUBY_CALENDAR_SCHEME "Software\Classes\coruby-calendar"
+
+!macro NSIS_HOOK_POSTINSTALL
+  WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}" "" "URL:CoRuby Calendar"
+  WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}" "URL Protocol" ""
+  WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" --calendar-reminder "%1"'
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ReadRegStr $0 SHCTX "${CORUBY_CALENDAR_SCHEME}\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\${MAINBINARYNAME}.exe" --calendar-reminder "%1"'
+    DeleteRegKey SHCTX "${CORUBY_CALENDAR_SCHEME}"
+  ${EndIf}
+!macroend

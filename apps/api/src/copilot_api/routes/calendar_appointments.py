@@ -144,6 +144,8 @@ async def appointment_reminders(
     account: UUID,
     items: list[dict[str, Any]],
     candidates: dict[UUID, list[tuple[dict[str, Any], str, tuple[str, str] | None]]],
+    *,
+    all_meetings: bool,
 ) -> None:
     # The desktop schedules upcoming reminders. Match the provider snapshot horizon.
     # Only load accessible setups, then use the same workspace target checks as provider events.
@@ -169,6 +171,7 @@ async def appointment_reminders(
                 "calendar_id": "local",
                 "instance_id": str(appointment),
                 "start": event_time(row, "starts_at"),
+                **({"end": event_time(row, "ends_at")} if all_meetings else {}),
                 "all_day": row["all_day"],
                 "title": await read_title(svc, conn, row),
                 "setup_mode": None,

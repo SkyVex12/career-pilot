@@ -115,7 +115,8 @@ it("clears calendar settings immediately when the active profile changes", async
   ipc.handle("careeros_status", () => ({ connected: false }));
   ipc.api("GET", /^\/calendars$/, () => ({ items: [{ provider: "google", ...recentlySynced(), available: true, connected: true, status: "connected", calendars: [{ id: "cal", name: "First profile calendar" }], selected_calendars: ["cal"] }] }));
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
-  const props = { view: settingsView(), running: false, onSaved: () => {}, update: { state: "none" } as const, check: { busy: false, error: null, start: () => {} }, section: "account" as const };
+  ipc.api("GET", /^\/calendars\/preferences$/, () => ({ sync_invitation_materials: true }));
+  const props = { view: settingsView(), running: false, onSaved: () => {}, update: { state: "none" } as const, check: { busy: false, error: null, start: () => {} }, section: "calendar" as const };
   const view = render(<SettingsScreen {...props} profileScope="account/first" />); openPreparation();
   await screen.findByRole("group", { name: "Calendar accounts" });
   const account = openAccount("Google");
@@ -719,15 +720,10 @@ it("syncs a newly selected calendar only after its selection is saved", async ()
   await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/google/sync?connection_id=first"]));
 });
 
-it("edits preparation, selection and disconnect for the chosen account of the same provider", async () => {
+it("manages the chosen provider account without loading the duplicate preparation list on Calendar", async () => {
   let showWork = true;
   let selected: string[] = ["primary"];
   calendarData(() => showWork ? [googleAccount, { ...googleAccount, connection_id: "second", account_label: "Work", selected_calendars: selected }] : [googleAccount]);
-  ipc.api("GET", /^\/meeting-preparation$/, () => ({
-    connections: [{ connection_id: "second", provider: "google" }],
-    items: showWork ? [{ meeting: { account_id: "second", calendar_id: "primary", instance_id: "event", title: "Team review", start: "2026-12-02T18:00:00Z", end: "2026-12-02T19:00:00Z" }, candidates: [], selected_application_id: null, requires_confirmation: false, overlaps: false, previous: [] }] : [],
-  }));
-  ipc.api("PUT", /^\/calendars\/google\/context$/, () => ({ saved: true }));
   ipc.api("PATCH", /^\/calendars\/google\/selection$/, () => { selected = []; return {}; });
   ipc.api("DELETE", /^\/calendars\/google$/, () => { showWork = false; return {}; });
   render(<MeetingPreparation standalone />);
@@ -739,13 +735,7 @@ it("edits preparation, selection and disconnect for the chosen account of the sa
   expect(within(accounts).getAllByRole("button")).toEqual([personal, workTile, add]);
   expect(workTile).toHaveAttribute("aria-haspopup", "dialog");
   expect(screen.queryByRole("checkbox", { name: "My calendar" })).toBeNull();
-  const meeting = screen.getByText("Team review", { selector: "summary" }).closest("details")!;
-  expect(meeting.open).toBe(false);
-  meeting.open = true;
-  fireEvent(meeting, new Event("toggle"));
-  fireEvent.change(screen.getByRole("textbox", { name: "Unfinished actions" }), { target: { value: "Send notes" } });
-  fireEvent.click(screen.getByRole("button", { name: "Save meeting context" }));
-  await screen.findByText("Meeting context saved.");
+  expect(screen.queryByRole("region", { name: "Upcoming meetings" })).not.toBeInTheDocument();
   const work = openAccount("Google", "Work");
   await act(async () => { fireEvent.click(work.getByRole("checkbox", { name: "My calendar" })); });
   fireEvent.click(work.getByRole("button", { name: "Disconnect" }));
@@ -753,7 +743,7 @@ it("edits preparation, selection and disconnect for the chosen account of the sa
   await waitFor(() => expect(within(accounts).getAllByRole("button")).toEqual([personal, add]));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(personal).toBeVisible();
-  expect(ipc.apiCalls("PUT")[0].path).toBe("/calendars/google/context?connection_id=second");
+  expect(ipc.apiCalls("GET").some(call => call.path.startsWith("/meeting-preparation"))).toBe(false);
   expect(ipc.apiCalls("PATCH")[0].path).toBe("/calendars/google/selection?connection_id=second");
   expect(ipc.apiCalls("DELETE")[0].path).toBe("/calendars/google?connection_id=second");
   expect(screen.getByTestId("synced-calendar")).toHaveTextContent("2");

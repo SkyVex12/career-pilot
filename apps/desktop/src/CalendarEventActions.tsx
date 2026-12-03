@@ -91,10 +91,11 @@ function contextVersion(context: CalendarCallContext | null) {
     context.store_transcript, context.guests?.map(guest => [guest.email, guest.name, guest.screen, guest.control])]);
 }
 
-export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, onSaved, showLabels = false }: {
+export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, onSaved, showLabels = false, startFromReminder = false }: {
   event: Event;
   workspaceScope?: WorkspaceRequestScope;
   showLabels?: boolean;
+  startFromReminder?: boolean;
   onStart?: (title: string, context: CalendarCallContext) => void;
   onEdit?: (target: CalendarEditTarget) => void;
   onSaved?: () => void;
@@ -111,8 +112,8 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
   const saved = checked ? checked.context : current;
   const setupVersion = checked ? checked.revision : event.setup_version;
   const active = useDataActivity();
-  const latest = useRef({ active, onStart, onSaved });
-  latest.current = { active, onStart, onSaved };
+  const latest = useRef({ active, onStart, onSaved, onEdit });
+  latest.current = { active, onStart, onSaved, onEdit };
   const revision = useRef(0), checking = useRef(false);
   const [starting, setStarting] = useState(false), [notice, setNotice] = useState("");
   const [materialChoice, setMaterialChoice] = useState<"guests" | "unavailable" | null>(null);
@@ -149,7 +150,7 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
       ...(canEditSeries && scope && { supports_series_setup: true, scope }) });
   };
   const startCall = async (materialMode?: "private" | "without") => {
-    if (!active || checking.current || !saved || !onStart) return;
+    if (!active || checking.current || (!saved && !startFromReminder) || !onStart) return;
     const ticket = revision.current;
     checking.current = true; setStarting(true); setNotice(""); setMaterialChoice(null); closeMenu();
     try {
@@ -159,7 +160,16 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
       }>("GET", readPath, undefined, { refresh: true, workspaceScope });
       if (ticket !== revision.current || !latest.current.active) return;
       const fresh = setup.call_context;
-      if (!fresh || contextVersion(fresh) !== contextVersion(saved)) {
+      if (startFromReminder && !fresh) {
+        latest.current.onEdit?.({ ...event, title: setup.title ?? event.title, context: null, scope: "occurrence",
+          setup_version: setup.setup_version, supports_series_setup: setup.supports_series_setup });
+        return;
+      }
+      if (startFromReminder && fresh && !saved) {
+        setCheckedSetup({ path: readPath, sourceContext: version, sourceRevision: event.setup_version,
+          context: fresh, revision: setup.setup_version });
+      }
+      if (!fresh || (saved && contextVersion(fresh) !== contextVersion(saved))) {
         setCheckedSetup({ path: readPath, sourceContext: version, sourceRevision: event.setup_version,
           context: fresh, revision: setup.setup_version,
           ...(event.provider === "coruby" && { appointment: {
@@ -201,6 +211,19 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
       if (ticket === revision.current) { checking.current = false; setStarting(false); }
     }
   };
+  const startIntent = useRef(startCall);
+  startIntent.current = startCall;
+  const startedFromReminder = useRef(false);
+  useEffect(() => {
+    if (!startFromReminder || !active || !startAvailable) return;
+    let current = true;
+    queueMicrotask(() => {
+      if (!current || startedFromReminder.current) return;
+      startedFromReminder.current = true;
+      void startIntent.current();
+    });
+    return () => { current = false; };
+  }, [startFromReminder, active, startAvailable]);
   const edit = {
     ref: editButton,
     icon: <Icon name={saved ? "edit" : "plus"} size={16} />,
@@ -218,12 +241,12 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
     disabled: !onStart || starting, "aria-busy": starting || undefined, onClick: () => void startCall(),
   };
   return <span className="calendar-event-actions">
-    {showLabels
+    {(!startFromReminder || saved) && (showLabels
       ? <Button variant={saved ? "secondary" : "primary"} {...edit}>{saved ? "Edit setup" : "Set up session"}{canEditSeries && <Icon name="chevronDown" size={13} />}</Button>
-      : <IconButton label={saved ? "Edit session context" : "Add session context"} variant="subtle" {...edit} />}
+      : <IconButton label={saved ? "Edit session context" : "Add session context"} variant="subtle" {...edit} />)}
     {scopeOpen && <MenuList floating matchButtonWidth={showLabels} label="Session setup scope" id={menuId} button={editButton} close={closeMenu}
       items={scopeOptions.map(([scope, label]) => ({ label, onSelect: () => editSetup(scope) }))} />}
-    {saved && (showLabels
+    {(saved || startFromReminder) && (showLabels
       ? <Button variant="primary" {...start}>Start session</Button>
       : <IconButton label="Start session" className="calendar-start-call" {...start} />)}
     {notice && <span role="status">{notice}</span>}
