@@ -106,16 +106,23 @@ class DataCacheRoute(APIRoute):
                 try:
                     eligible = True
                     sid = request.path_params.get("session_id")
+                    session_names = None
                     try:
                         eid = request.path_params.get("employer_id")
                         if sid:
                             # Durable privacy and live privacy are both authoritative.
-                            from copilot_api.routes.sessions import session_privacy
+                            from copilot_api.routes.sessions import session_header, session_privacy
 
                             await session_privacy(svc, user, account, UUID(sid))
-                            row = await conn.fetchrow(
-                                "select ended_at from app.sessions where id=$1 for share", UUID(sid)
-                            )
+                            if path == "/sessions/{session_id}":
+                                row = await session_header(conn, UUID(sid))
+                                if row is not None:
+                                    session_names = [row["job_title"], row["company"]]
+                            else:
+                                row = await conn.fetchrow(
+                                    "select ended_at from app.sessions where id=$1 for share",
+                                    UUID(sid),
+                                )
                             eligible = row is not None and row["ended_at"] is not None
                         elif domain == "history":
                             # A live session's privacy marker can precede its DB flush.
@@ -155,6 +162,9 @@ class DataCacheRoute(APIRoute):
                         content_revision = await resource_revision(
                             conn, user.user_id, "history", "sessions", str(sid)
                         )
+                        # Renaming a linked employer/application does not update the session row.
+                        if session_names is not None:
+                            content_revision = [content_revision, session_names]
                         if path.endswith("/replay"):
                             content_revision = [
                                 content_revision,

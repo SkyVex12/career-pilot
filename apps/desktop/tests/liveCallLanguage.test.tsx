@@ -7,7 +7,6 @@ import { ipc } from "./ipc";
 
 afterEach(() => vi.useRealTimers());
 const live = (): SessionView => ({ ...initial, running: true, sessionId: "session-one", connection: { state: "live", session_id: "session-one", resumed: false }, spokenLanguage: "en", languageSwitching: true });
-function catalog() { ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }, { id: "vi", name: "Vietnamese", native_name: "Tiếng Việt" }, { id: "ar", name: "Arabic", native_name: "العربية", direction: "rtl" }] })); }
 async function pick() {
   const button = screen.getByRole("button", { name: "Call language" });
   await waitFor(() => expect(button).toBeEnabled());
@@ -18,8 +17,44 @@ async function pick() {
 }
 const sent = () => ipc.calls.filter(call => call.cmd === "set_spoken_language");
 
+it("previews compact language options on hover without changing the language or taking typing focus", async () => {
+  render(<><input aria-label="Question" /><LiveCallLanguage session={live()} compact /></>);
+  const button = screen.getByRole("button", { name: "Call language" });
+  await waitFor(() => expect(button).toBeEnabled());
+  const composer = screen.getByRole("textbox", { name: "Question" });
+  composer.focus();
+  vi.useFakeTimers();
+  const wait = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+  fireEvent.pointerEnter(button, { pointerType: "mouse" });
+  await wait(150);
+  const dialog = screen.getByRole("dialog", { name: "Call language" });
+  expect(composer).toHaveFocus();
+  fireEvent.pointerLeave(button, { pointerType: "mouse" });
+  await wait(75);
+  fireEvent.pointerEnter(dialog, { pointerType: "mouse" });
+  await wait(300);
+  expect(dialog).toBeVisible();
+  fireEvent.pointerLeave(dialog, { pointerType: "mouse" });
+  await wait(300);
+  expect(dialog).not.toBeInTheDocument();
+  expect(composer).toHaveFocus();
+  expect(sent()).toHaveLength(0);
+  fireEvent.pointerEnter(button, { pointerType: "mouse" });
+  await wait(150);
+  fireEvent.click(button);
+  const search = screen.getByRole("combobox", { name: "Search call languages" });
+  expect(search).toHaveFocus();
+  fireEvent.pointerLeave(button, { pointerType: "mouse" });
+  await wait(300);
+  expect(search).toHaveFocus();
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(button).toHaveFocus();
+  expect(button).toHaveTextContent("English");
+  expect(sent()).toHaveLength(0);
+});
+
 it("keeps the confirmed selection until a matching acknowledgement, then shows the new language", async () => {
-  catalog(); const session = live(); const view = render(<LiveCallLanguage session={session} />);
+  const session = live(); const view = render(<LiveCallLanguage session={session} />);
   const button = await pick();
   expect(sent()).toHaveLength(1);
   const requestId = sent()[0].args.requestId as string;
@@ -36,7 +71,7 @@ it("keeps the confirmed selection until a matching acknowledgement, then shows t
 });
 
 it("shows a correlated rejection without claiming the requested language is active", async () => {
-  catalog(); const session = live(); const view = render(<LiveCallLanguage session={session} compact />);
+  const session = live(); const view = render(<LiveCallLanguage session={session} compact />);
   const button = await pick();
   view.rerender(<LiveCallLanguage session={{ ...session, languageResult: { requestId: sent()[0].args.requestId as string, error: "The recognition provider is unavailable. Try again.", seq: 2 } }} compact />);
   expect(await screen.findByRole("alert")).toHaveTextContent("recognition provider is unavailable");
@@ -44,7 +79,7 @@ it("shows a correlated rejection without claiming the requested language is acti
 });
 
 it("handles native command failure and allows retry", async () => {
-  catalog(); ipc.handle("set_spoken_language", () => { throw new Error("Socket disconnected"); });
+  ipc.handle("set_spoken_language", () => { throw new Error("Socket disconnected"); });
   render(<LiveCallLanguage session={live()} />);
   const button = await pick();
   expect(await screen.findByRole("alert")).toHaveTextContent("Socket disconnected");
@@ -52,7 +87,7 @@ it("handles native command failure and allows retry", async () => {
 });
 
 it("clears pending after disconnect and accepts the authoritative resumed language", async () => {
-  catalog(); const session = live(); const view = render(<LiveCallLanguage session={session} />);
+  const session = live(); const view = render(<LiveCallLanguage session={session} />);
   const button = await pick();
   view.rerender(<LiveCallLanguage session={{ ...session, connection: { state: "reconnecting", attempt: 1, in_ms: 1000, close_code: null } }} />);
   expect(await screen.findByRole("alert")).toHaveTextContent("Connection interrupted");
@@ -64,20 +99,20 @@ it("clears pending after disconnect and accepts the authoritative resumed langua
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
-it("shows catalog errors and retries without sending a language command", async () => {
-  ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: null }] }));
-  render(<LiveCallLanguage session={live()} />);
-  expect(await screen.findByRole("alert")).toHaveTextContent("invalid language settings");
-  expect(screen.getByRole("button", { name: "Call language" })).toBeDisabled();
-  catalog(); await userEvent.click(screen.getByRole("button", { name: "Retry languages" }));
-  await waitFor(() => expect(screen.getByRole("button", { name: "Call language" })).toBeEnabled());
+it("opens the full bundled live catalog immediately without making an API request", async () => {
+  render(<LiveCallLanguage session={live()} compact />);
+  const button = screen.getByRole("button", { name: "Call language" });
+  expect(button).toBeEnabled();
+  await userEvent.click(button);
+  expect(screen.getAllByRole("option")).toHaveLength(96);
+  expect(ipc.apiCalls("GET")).toHaveLength(0);
   expect(sent()).toHaveLength(0);
 });
 
 it("does not enable changing against old gateways or while reconnecting", async () => {
-  catalog(); const session = live(); const view = render(<LiveCallLanguage session={{ ...session, languageSwitching: false }} />);
+  const session = live(); const view = render(<LiveCallLanguage session={{ ...session, languageSwitching: false }} />);
   expect(await screen.findByText("Update the server to change language during calls.")).toBeVisible();
-  await waitFor(() => expect(ipc.apiCalls("GET")).toHaveLength(1));
+  expect(ipc.apiCalls("GET")).toHaveLength(0);
   expect(screen.getByRole("button", { name: "Call language" })).toBeDisabled();
   view.rerender(<LiveCallLanguage session={{ ...session, connection: { state: "connecting", attempt: 1 } }} />);
   expect(screen.getByRole("button", { name: "Call language" })).toBeDisabled();
@@ -85,7 +120,7 @@ it("does not enable changing against old gateways or while reconnecting", async 
 });
 
 it("times out honestly and still accepts a late correlated acknowledgement", async () => {
-  catalog(); const session = live(); const view = render(<LiveCallLanguage session={session} />);
+  const session = live(); const view = render(<LiveCallLanguage session={session} />);
   const button = screen.getByRole("button", { name: "Call language" });
   await waitFor(() => expect(button).toBeEnabled());
   vi.useFakeTimers();

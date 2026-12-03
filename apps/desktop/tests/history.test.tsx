@@ -3,7 +3,8 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { SessionDetail as Detail, SessionItem } from "../src/api";
-import { History, minutes, sessionTitle, statusBadge } from "../src/History";
+import { CatalogProvider, useCatalog } from "../src/Applications";
+import { History, minutes, sessionLabels, statusBadge } from "../src/History";
 import { SessionNoteDrafts } from "../src/SessionNoteDrafts";
 import { SessionDetail } from "../src/SessionDetail";
 import { ToastProvider } from "../src/ui";
@@ -28,10 +29,13 @@ const call = (id: string, mode: SessionItem["mode"], title: string | null, statu
 
 function routes(sessions: SessionItem[], next: string | null = null) {
   ipc.api("GET", /^\/sessions$/, (path) => (path.includes("before=") ? { sessions: [call("old", "meeting", "Older one")], next_before: null } : { sessions, next_before: next }));
-  ipc.api("GET", /^\/usage$/, () => ({ period: "October", live_seconds: 9000, live_minutes: 150, sessions: sessions.length, measured_seconds: 9000, measured_sessions: sessions.length, legacy_estimated_seconds: 0, tracking_only: true, estimated_costs: [{ currency: "USD", estimated_minor: 1250, adjustment_minor: 0 }] }));
-  ipc.api("GET", /^\/usage\/totals$/, () => ({ tracking_only: true, measurement: "connected-v1", as_of: iso, total_seconds: 18000, total_minutes: 300, total_sessions: 10, session_id: null, session_seconds: null, session_minutes: null, last_connected_at: iso }));
   ipc.api("GET", /^\/employers$/, () => ({ employers: [{ id: "e1", name: "Fernhill Logistics" }] }));
   ipc.api("GET", /^\/sessions\/live$/, () => ({ sessions: [] }));
+}
+
+async function chooseKind(label: "Interviews" | "Work") {
+  await userEvent.click(screen.getByRole("combobox", { name: "Call type" }));
+  await userEvent.click(screen.getByRole("option", { name: label }));
 }
 
 const view = (props: Partial<Parameters<typeof History>[0]> = {}) =>
@@ -47,20 +51,20 @@ describe("History list", () => {
     ipc.api("GET", /^\/sessions\/s1$/, () => ({ ...call("s1", "interview", "Northwind technical"), questions: 6, notes: "", outputs: { summary: "It went well." } }));
     const tree = (active: boolean, scope = "account-a") => <ToastProvider><SessionNoteDrafts key={scope}><History active={active} running={false} liveId={null} onOpenLive={async () => {}} /></SessionNoteDrafts></ToastProvider>;
     const result = render(tree(true));
-    await userEvent.click(await screen.findByRole("button", { name: /Interview · Northwind technical/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
     await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
     await userEvent.type(screen.getByRole("textbox", { name: "Call notes" }), "Follow up next week");
     result.rerender(tree(false));
     result.rerender(tree(true));
     expect(await screen.findByRole("heading", { name: "Past calls" })).toBeVisible();
     expect(screen.queryByRole("tab", { name: "Notes" })).not.toBeInTheDocument();
-    await userEvent.click(await screen.findByRole("button", { name: /Interview · Northwind technical/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
     await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
     expect(screen.getByRole("textbox", { name: "Call notes" })).toHaveValue("Follow up next week");
     expect(ipc.apiCalls().some(c => c.method === "PUT")).toBe(false);
     // Drafts never cross an account/profile boundary.
     result.rerender(tree(true, "account-b"));
-    await userEvent.click(await screen.findByRole("button", { name: /Interview · Northwind technical/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
     await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
     expect(screen.getByRole("textbox", { name: "Call notes" })).toHaveValue("");
   });
@@ -82,7 +86,7 @@ describe("History list", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 502");
     fail = false;
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("button", { name: /Interview · Northwind technical/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Northwind technical/ })).toBeInTheDocument();
   });
 
   it("empty: says what will appear", async () => {
@@ -103,26 +107,27 @@ describe("History list", () => {
     routes([call("s1", "interview", "Northwind technical"), call("s2", "standup", null, "processing", "e1")], "cursor");
     view();
     const list = await screen.findByRole("list", { name: "Past calls" });
-    expect(within(list).getByText("Interview · Northwind technical")).toBeInTheDocument();
-    expect(within(list).getByText("Standup · Fernhill Logistics")).toBeInTheDocument();
+    expect(within(list).getByText("Northwind technical")).toBeInTheDocument();
+    expect(await within(list).findByRole("button", { name: /Standup Fernhill Logistics/ })).toBeInTheDocument();
     expect(within(list).getByText("Processing")).toBeInTheDocument();
-    expect(screen.getByRole("group", { name: "Account usage" })).toHaveTextContent(/150 connected minutes in October \(UTC\) · 2 calls/);
-    await waitFor(() => expect(screen.getByRole("group", { name: "Lifetime account usage" })).toHaveTextContent("300.0 total minutes used"));
-    expect(screen.queryByText(/estimated cost/)).not.toBeInTheDocument();
+    const summary = screen.getByRole("group", { name: "Loaded call summary" });
+    expect(summary).toHaveTextContent("2 calls loaded");
+    expect(summary).toHaveTextContent("2 completed");
+    expect(ipc.apiCalls().some(c => c.path.startsWith("/usage"))).toBe(false);
 
     expect(screen.queryByLabelText("Standups")).toBeNull();
     expect(screen.queryByLabelText("Meetings")).toBeNull();
-    await userEvent.click(screen.getByLabelText("Work"));
-    expect(screen.queryByText("Interview · Northwind technical")).not.toBeInTheDocument();
-    expect(screen.getByText("Standup · Fernhill Logistics")).toBeVisible();
+    await chooseKind("Work");
+    expect(screen.queryByText("Northwind technical")).not.toBeInTheDocument();
+    expect(screen.getByText("Standup")).toBeVisible();
 
     await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
-    expect(await screen.findByText("Meeting · Older one")).toBeInTheDocument();
-    expect(screen.getByText("Standup · Fernhill Logistics")).toBeVisible();
-    await userEvent.click(screen.getByLabelText("Interviews"));
-    expect(screen.getByText("Interview · Northwind technical")).toBeVisible();
-    expect(screen.queryByText("Standup · Fernhill Logistics")).toBeNull();
-    expect(screen.queryByText("Meeting · Older one")).toBeNull();
+    expect(await screen.findByText("Older one")).toBeInTheDocument();
+    expect(screen.getByText("Standup")).toBeVisible();
+    await chooseKind("Interviews");
+    expect(screen.getByText("Northwind technical")).toBeVisible();
+    expect(screen.queryByText("Standup")).toBeNull();
+    expect(screen.queryByText("Older one")).toBeNull();
   });
 
   it("opening a call shows its detail, and Back returns", async () => {
@@ -131,73 +136,151 @@ describe("History list", () => {
     ipc.api("GET", /^\/sessions\/s1\/replay$/, () => ({ session_id: "s1", stored: true, started_at: iso, segments: [], questions: [] }));
     view();
     await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
-    expect(await screen.findByRole("heading", { name: "Interview · Northwind technical" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Northwind technical" })).toBeInTheDocument();
     expect(await screen.findByText("It went well.")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "← Past calls" }));
     expect(await screen.findByRole("list", { name: "Past calls" })).toBeInTheDocument();
   });
 
-  it("keeps historical estimates separate from consumed minutes and always refreshes usage", async () => {
-    routes([]);
-    ipc.api("GET", /^\/usage$/, () => ({ period: "2026-11", live_seconds: 4200, live_minutes: 70, sessions: 3, measured_seconds: 600, measured_sessions: 1, legacy_estimated_seconds: 3600, tracking_only: true, estimated_costs: [{ currency: "USD", estimated_minor: 58, adjustment_minor: -25 }] }));
+  it("shows and searches the exact role and meeting names for calls at the same company", async () => {
+    const interview = { ...call("s1", "interview", "Technical panel"), company: "Northwind", job_title: "Staff Engineer, Data Platform" };
+    const meeting = { ...call("s2", "meeting", "Q4 design review"), company: "Northwind", job_title: "Staff Designer" };
+    routes([interview, meeting]);
+    ipc.api("GET", /^\/sessions\/s1$/, () => ({ ...interview, questions: 0, outputs: {} }));
+    ipc.api("GET", /^\/sessions\/live$/, () => ({ sessions: [{ ...meeting, connected: true }] }));
     view();
-    const summary = await screen.findByRole("group", { name: "Account usage" });
-    expect(summary).toHaveTextContent("10 connected minutes in 2026-11 (UTC) · 1 call");
-    expect(summary).toHaveTextContent("Historical estimate: 60 minutes · separate from recorded usage.");
-    expect(summary).not.toHaveTextContent(/cost|charges|adjustments/);
-    const usageReads = ipc.calls.filter(call => call.cmd === "api_call" && call.args.path === "/usage");
-    expect(usageReads.length).toBeGreaterThan(0);
-    expect(usageReads.every(call => call.args.refresh === true)).toBe(true);
+    const list = await screen.findByRole("list", { name: "Past calls" });
+    expect(within(list).getByTitle(interview.job_title)).toHaveTextContent(interview.job_title);
+    expect(within(list).getByTitle("Q4 design review")).toHaveTextContent("Q4 design review");
+    expect(await screen.findByText("Live now: Q4 design review")).toBeVisible();
+    expect(within(list).getByText("Northwind · Staff Designer · Meeting")).toBeVisible();
+
+    const search = screen.getByRole("searchbox", { name: "Search past calls" });
+    await userEvent.type(search, "designer northwind");
+    expect(within(list).getAllByRole("button")).toHaveLength(1);
+    expect(within(list).getByTitle("Q4 design review")).toBeVisible();
+    await userEvent.clear(search);
+    await userEvent.type(search, "panel platform");
+    expect(within(list).getAllByRole("button")).toHaveLength(1);
+    await userEvent.click(within(list).getByRole("button", { name: /Staff Engineer/ }));
+    expect(await screen.findByRole("heading", { name: interview.job_title })).toBeVisible();
+    expect(screen.getByText(/Northwind · Technical panel · Interview/)).toBeVisible();
   });
 
-  it("labels an older server's totals as historical instead of measured usage", async () => {
-    routes([]);
-    ipc.api("GET", /^\/usage$/, () => ({ period: "2026-11", live_seconds: 300, live_minutes: 5, sessions: 1 }));
-    view();
-    const summary = await screen.findByRole("group", { name: "Account usage" });
-    expect(summary).toHaveTextContent("0 connected minutes");
-    expect(summary).toHaveTextContent("Historical estimate: 5 minutes · separate from recorded usage.");
-  });
-
-  it("settles final usage after a local call ends and keeps remote usage fresh only while visible", async () => {
-    vi.useFakeTimers();
-    let mounted: ReturnType<typeof view> | undefined;
-    try {
-      routes([]);
-      let measuredSeconds = 60;
-      ipc.api("GET", /^\/usage$/, () => ({
-        period: "2026-11", live_seconds: measuredSeconds, live_minutes: Math.ceil(measuredSeconds / 60),
-        sessions: 1, measured_seconds: measuredSeconds, measured_sessions: 1,
-        legacy_estimated_seconds: 0, tracking_only: true,
-        estimated_costs: [{ currency: "USD", estimated_minor: Math.round(measuredSeconds * 500 / 3600), adjustment_minor: 0 }],
-      }));
-      await act(async () => { mounted = view({ running: true, liveId: "local-call" }); });
-      const summary = screen.getByRole("group", { name: "Account usage" });
-      expect(summary).toHaveTextContent("1 connected minutes");
-      measuredSeconds = 90;
-      await act(async () => vi.advanceTimersByTimeAsync(15_000));
-      expect(summary).toHaveTextContent("1.5 connected minutes");
-
-      mounted!.rerender(<ToastProvider><History running={false} liveId={null} onOpenLive={async () => {}} /></ToastProvider>);
-      // The final worker checkpoint becomes durable after the UI has stopped its call.
-      measuredSeconds = 120;
-      await act(async () => vi.advanceTimersByTimeAsync(30_000));
-      expect(summary).toHaveTextContent("2 connected minutes");
-
-      // Another device continues using the account while this desktop stays idle.
-      measuredSeconds = 180;
-      await act(async () => vi.advanceTimersByTimeAsync(30_000));
-      expect(summary).toHaveTextContent("3 connected minutes");
-      const reads = () => ipc.calls.filter(call => call.cmd === "api_call" && call.args.path === "/usage");
-      expect(reads().slice(1).every(call => call.args.wake === false && call.args.refresh === true)).toBe(true);
-      const beforeHide = reads().length;
-      mounted!.rerender(<ToastProvider><History active={false} running={false} liveId={null} onOpenLive={async () => {}} /></ToastProvider>);
-      await act(async () => vi.advanceTimersByTimeAsync(90_000));
-      expect(reads()).toHaveLength(beforeHide);
-    } finally {
-      mounted?.unmount();
-      vi.useRealTimers();
+  it("uses previously loaded workspace names for legacy calls and respects explicit empty server fields", async () => {
+    const job = { ...call("job", "interview", null), job_id: "a1" };
+    const interview = { ...call("round", "interview", "Panel"), interview_id: "i2" };
+    const work = call("work", "standup", null, "ready", "e1");
+    const unnamed = { ...work, id: "unnamed", title: "Private meeting", job_title: null, company: null };
+    routes([job, interview, work, unnamed]);
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [{ id: "a1", role: "Lead Product Designer", company: "Northwind" }] }));
+    ipc.api("GET", /^\/interviews$/, () => ({ interviews: [{ id: "i2", job_id: "a2", title: "Senior Data Engineer", company: "Northwind" }] }));
+    ipc.api("GET", /^\/employers$/, () => ({ employers: [{ id: "e1", title: "Support Lead", name: "Fernhill" }] }));
+    ipc.api("GET", /^\/sessions\/round$/, () => ({ ...interview, questions: 0, outputs: {} }));
+    function SetupCatalog() {
+      const catalog = useCatalog();
+      return <p>{catalog.applications && "Catalog loaded"}</p>;
     }
+    const tree = (setup: boolean) => <ToastProvider><CatalogProvider enabled={setup}>{setup ? <SetupCatalog /> :
+      <History running={false} liveId={null} onOpenLive={async () => {}} />}</CatalogProvider></ToastProvider>;
+    const result = render(tree(true));
+    await screen.findByText("Catalog loaded");
+    result.rerender(tree(false));
+    const list = await screen.findByRole("list", { name: "Past calls" });
+    expect(within(list).getByTitle("Lead Product Designer")).toBeVisible();
+    expect(await within(list).findByTitle("Support Lead")).toBeVisible();
+    expect(within(list).getByRole("button", { name: /Private meeting/ })).not.toHaveTextContent(/Fernhill|Support Lead/);
+    await userEvent.type(screen.getByRole("searchbox"), "engineer northwind");
+    expect(within(list).getAllByRole("button")).toHaveLength(1);
+    await userEvent.click(within(list).getByRole("button", { name: /Senior Data Engineer/ }));
+    expect(await screen.findByRole("heading", { name: "Senior Data Engineer" })).toBeVisible();
+    const catalogReads = ipc.apiCalls("GET").filter(call => /^\/(applications|interviews)/.test(call.path));
+    expect(catalogReads.map(call => call.path).sort()).toEqual(["/applications", "/interviews"]);
+  });
+
+  it("keeps workspace totals across filtered pages and requests oldest calls from the start", async () => {
+    routes([]);
+    const counts = { total: 80, completed: 78, active: 2 };
+    const newest = call("recent", "interview", "Recent interview");
+    const oldest = call("oldest", "standup", "Kickoff");
+    const live = call("live", "meeting", "Current call", "live");
+    ipc.api("GET", /^\/sessions$/, path => {
+      const params = new URLSearchParams(path.split("?")[1]);
+      const sessions = params.get("state") === "active" ? [live] :
+        params.get("order") === "oldest" || params.get("cursor") ? [oldest] : [newest];
+      return { sessions, next_before: null, next_cursor: params.get("cursor") ? null : "next",
+        counts: params.has("include_counts") ? counts : undefined };
+    });
+    view();
+    await screen.findByText("Recent interview");
+    const summary = screen.getByRole("group", { name: "Call summary" });
+    expect(summary).toHaveTextContent("80 calls");
+    expect(summary).toHaveTextContent("78 completed");
+    expect(summary).toHaveTextContent("2 active");
+    await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
+    await screen.findByText("Kickoff");
+    expect(summary).toHaveTextContent("80 calls");
+    await userEvent.click(screen.getByRole("radio", { name: "Active" }));
+    await screen.findByText("Current call");
+    expect(screen.queryByText("Kickoff")).toBeNull();
+    expect(summary).toHaveTextContent("80 calls");
+    await userEvent.click(screen.getByRole("radio", { name: "Completed" }));
+    await screen.findByText("Recent interview");
+    await userEvent.click(screen.getByRole("button", { name: "Sort by date: newest first" }));
+    await screen.findByText("Kickoff");
+    expect(screen.getByRole("button", { name: "Load newer calls" })).toBeVisible();
+    const requests = ipc.apiCalls().filter(c => c.path.startsWith("/sessions?"));
+    expect(requests[requests.length - 1].path).toContain("state=completed");
+    expect(requests[requests.length - 1].path).toContain("order=oldest");
+  });
+
+  it("keeps loaded legacy pages while filtering locally, then honors the same view after a server upgrade", async () => {
+    routes([]);
+    const newest = call("new", "meeting", "Budget review");
+    const older = call("old", "standup", "Planning", "processing");
+    const active = call("active", "meeting", "Live call", "live");
+    let upgraded = false;
+    ipc.api("GET", /^\/sessions$/, path => {
+      const q = new URLSearchParams(path.split("?")[1]);
+      const counts = upgraded && q.has("include_counts") ? { total: 3, active: 1, completed: 2 } : undefined;
+      if (upgraded && q.get("state") === "completed" && q.get("order") === "oldest") {
+        return { sessions: [older, newest], counts, next_before: null };
+      }
+      if (q.has("before")) return { sessions: [older], next_before: null };
+      return { sessions: [newest, active], counts, next_before: iso };
+    });
+    view();
+    await screen.findByText("Budget review");
+    await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
+    await screen.findByText("Planning");
+    await userEvent.click(screen.getByRole("radio", { name: "Completed" }));
+    await userEvent.click(screen.getByRole("button", { name: "Sort by date: newest first" }));
+    const rows = () => within(screen.getByRole("list", { name: "Past calls" })).queryAllByRole("button");
+    expect(rows()).toHaveLength(2);
+    expect(rows()[0]).toHaveTextContent("Planning");
+    expect(ipc.apiCalls().filter(c => c.path.startsWith("/sessions?"))).toHaveLength(2);
+    upgraded = true;
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(ipc.apiCalls().some(c => c.path.includes("order=oldest") && c.path.includes("state=completed"))).toBe(true));
+    await screen.findByText("Planning");
+    expect(rows()[0]).toHaveTextContent("Planning");
+  });
+
+  it("refreshes the visible history when the local call ends", async () => {
+    routes([]);
+    let ended = false;
+    ipc.api("GET", /^\/sessions$/, () => ({
+      sessions: [call("local", "meeting", "Local call", ended ? "processing" : "live")],
+      counts: { total: 1, active: ended ? 0 : 1, completed: ended ? 1 : 0 }, next_before: null,
+    }));
+    const mounted = view({ running: true, liveId: "local" });
+    await screen.findByText("Live");
+    ended = true;
+    mounted.rerender(<ToastProvider><History running={false} liveId={null} onOpenLive={async () => {}} /></ToastProvider>);
+    await screen.findByText("Processing");
+    expect(screen.getByRole("group", { name: "Call summary" })).toHaveTextContent("1 completed");
+    const reads = ipc.calls.filter(c => c.cmd === "api_call" && String(c.args.path).startsWith("/sessions?"));
+    expect(reads[reads.length - 1].args).toMatchObject({ refresh: true, wake: false });
   });
 
   it("uses opaque older-page cursors and preserves loaded pages during an explicit refresh", async () => {
@@ -206,14 +289,14 @@ describe("History list", () => {
       sessions: [call("old", "meeting", "Older call")], next_before: null, next_cursor: null,
     } : { sessions: [call("new", "meeting", "Newest call")], next_before: null, next_cursor: "opaque" });
     view();
-    await screen.findByText("Meeting · Newest call");
+    await screen.findByText("Newest call");
     await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
-    await screen.findByText("Meeting · Older call");
+    await screen.findByText("Older call");
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).not.toBeDisabled());
-    expect(screen.getByText("Meeting · Older call")).toBeVisible();
+    expect(screen.getByText("Older call")).toBeVisible();
     const reads = ipc.calls.filter(call => call.cmd === "api_call" && String(call.args.path).startsWith("/sessions?"));
-    expect(reads.map(call => call.args.path)).toEqual(["/sessions?limit=20", "/sessions?limit=20&cursor=opaque", "/sessions?limit=20", "/sessions?limit=20&cursor=opaque"]);
+    expect(reads.map(call => call.args.path)).toEqual(["/sessions?limit=20&include_counts=true", "/sessions?limit=20&cursor=opaque", "/sessions?limit=20&include_counts=true", "/sessions?limit=20&cursor=opaque"]);
     expect(reads.slice(-2).every(call => call.args.refresh === true)).toBe(true);
   });
 
@@ -222,15 +305,15 @@ describe("History list", () => {
     view();
     await screen.findByRole("list", { name: "Past calls" });
     await userEvent.type(screen.getByRole("searchbox", { name: "Search past calls" }), "Fernhill");
-    expect(screen.queryByText("Interview · Northwind technical")).not.toBeInTheDocument();
-    expect(screen.getByText("Standup · Fernhill Logistics")).toBeInTheDocument();
-    await userEvent.click(screen.getByLabelText("Interviews"));
+    expect(screen.queryByText("Northwind technical")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Standup Fernhill Logistics/ })).toBeInTheDocument();
+    await chooseKind("Interviews");
     expect(screen.getByRole("heading", { name: "No matching calls" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Load older calls" })).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
-    await userEvent.click(screen.getByLabelText("Work"));
+    await chooseKind("Work");
     await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
-    expect(await screen.findByText("Meeting · Older one")).toBeInTheDocument();
+    expect(await screen.findByText("Older one")).toBeInTheDocument();
   });
 });
 
@@ -448,8 +531,9 @@ describe("A call's detail", () => {
 
 describe("History helpers", () => {
   it("titles, minutes and status in words", () => {
-    expect(sessionTitle(call("a", "standup", null, "ready", "e1"), { e1: "Fernhill" })).toBe("Standup · Fernhill");
-    expect(sessionTitle(call("a", "interview", null), {})).toBe("Interview");
+    expect(sessionLabels(call("a", "standup", null, "ready", "e1"), { company: "Fernhill" })).toEqual({ title: "Standup", context: "Fernhill" });
+    expect(sessionLabels(call("a", "interview", null))).toEqual({ title: "Interview", context: "" });
+    expect(sessionLabels({ mode: "meeting", title: "  ", job_title: "Team Lead", company: "Fernhill" })).toEqual({ title: "Team Lead", context: "Fernhill · Meeting" });
     expect(minutes(call("a", "interview", null))).toBe("52 min");
     expect(minutes(call("a", "interview", null, "live"))).toBe("");
     expect(statusBadge("processing")).toEqual({ tone: "warning", text: "Processing" });

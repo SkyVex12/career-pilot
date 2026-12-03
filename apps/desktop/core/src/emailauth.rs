@@ -176,36 +176,58 @@ impl EmailTokenProvider {
 
     /// Trade the code for tokens and keep the refresh token. Returns the address signed in.
     pub async fn verify(&self, email: &str, code: &str) -> Result<String, EmailFailure> {
+        self.verify_with(email, code, || {}).await
+    }
+
+    pub async fn verify_with(
+        &self,
+        email: &str,
+        code: &str,
+        before_store: impl FnOnce(),
+    ) -> Result<String, EmailFailure> {
         let text = self.post("verify", serde_json::json!({ "email": email, "code": code })).await?;
         let tokens: TokenResponse =
             serde_json::from_str(&text).map_err(|e| EmailFailure::new("unavailable", e.to_string()))?;
         let signed_in =
             if tokens.email.is_empty() { email.trim().to_lowercase() } else { tokens.email.clone() };
-        let stored = self
-            .store
-            .set(&self.refresh_key(), &tokens.refresh_token)
-            .and_then(|()| self.store.set(&self.user_key(), &signed_in));
-        stored.map_err(|e| EmailFailure::new("unavailable", e.to_string()))?;
-        *self.cached.lock().await = Some(Cached { token: token_of(&tokens), at: Instant::now() });
+        let mut cached = self.cached.lock().await;
+        before_store();
+        *cached = None;
+        crate::auth::save_login(
+            self.store.as_ref(),
+            &self.refresh_key(),
+            &self.user_key(),
+            &tokens.refresh_token,
+            &signed_in,
+        )
+        .map_err(|e| EmailFailure::new("unavailable", e.to_string()))?;
+        *cached = Some(Cached { token: token_of(&tokens), at: Instant::now() });
         Ok(signed_in)
     }
 
-    /// Forget the tokens here and revoke the sign-in at the API (best effort: a server that is
-    /// asleep is not woken for it, and the refresh token is gone from this computer either way).
+    /// Forget the tokens here and then attempt to revoke the removed refresh token at the API.
     pub async fn sign_out(&self) -> Result<(), AuthError> {
-        let (refresh, cleared) = {
-            // Wait for any token rotation, then forget access, refresh and user together.
-            let mut cached = self.cached.lock().await;
-            let refresh = self.store.get(&self.refresh_key()).ok().flatten();
-            *cached = None;
-            let refresh_deleted = self.store.delete(&self.refresh_key());
-            let user_deleted = self.store.delete(&self.user_key());
-            (refresh, refresh_deleted.and(user_deleted))
-        };
+        let (refresh, cleared) = self.clear_sign_in().await;
         if let Some(refresh) = refresh {
-            let _ = self.post("signout", serde_json::json!({ "refresh_token": refresh })).await;
+            self.revoke_sign_in(refresh).await;
         }
         cleared
+    }
+
+    /// Remove local credentials after any in-flight rotation and return that sign-in's token for revocation.
+    pub async fn clear_sign_in(&self) -> (Option<String>, Result<(), AuthError>) {
+        // Wait for any token rotation, then forget access, refresh and user together.
+        let mut cached = self.cached.lock().await;
+        let refresh = self.store.get(&self.refresh_key()).ok().flatten();
+        *cached = None;
+        let refresh_deleted = self.store.delete(&self.refresh_key());
+        let user_deleted = self.store.delete(&self.user_key());
+        (refresh, refresh_deleted.and(user_deleted))
+    }
+
+    /// Revoke only the removed token. A subsequent local sign-in is independent of this request.
+    pub async fn revoke_sign_in(&self, refresh: String) {
+        let _ = self.post("signout", serde_json::json!({ "refresh_token": refresh })).await;
     }
 
     /// `force`: the caller's token was refused, so a cached one is no good unless it is newer
@@ -251,6 +273,10 @@ fn token_of(tokens: &TokenResponse) -> Token {
 }
 
 impl TokenProvider for EmailTokenProvider {
+    fn stored_login_id(&self) -> Option<String> {
+        crate::auth::stored_login_id(self.store.as_ref(), &self.refresh_key())
+    }
+
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
         Box::pin(self.token(false))
     }
@@ -343,6 +369,61 @@ mod tests {
         assert!(seen[0].contains("\"email\":\"Sam@Example.com\""));
         assert!(seen[1].starts_with("POST /v1/auth/email/verify "));
         assert!(seen[1].contains("\"code\":\"123456\""));
+    }
+
+    #[tokio::test]
+    async fn a_second_key_write_failure_restores_the_old_login_or_leaves_the_provider_signed_out() {
+        struct FailingStore {
+            inner: MemorySecretStore,
+            fail_rollback: bool,
+            failed_commit: std::sync::atomic::AtomicBool,
+        }
+        impl SecretStore for FailingStore {
+            fn get(&self, key: &str) -> Result<Option<String>, AuthError> {
+                self.inner.get(key)
+            }
+            fn delete(&self, key: &str) -> Result<(), AuthError> {
+                self.inner.delete(key)
+            }
+            fn set(&self, key: &str, value: &str) -> Result<(), AuthError> {
+                use std::sync::atomic::Ordering::SeqCst;
+                if value == "second-refresh" {
+                    // Even an ambiguous failure after the OS applied the write is recoverable.
+                    self.inner.set(key, value)?;
+                    self.failed_commit.store(true, SeqCst);
+                    return Err(AuthError::Store("could not confirm the second write".into()));
+                }
+                if self.fail_rollback && self.failed_commit.load(SeqCst) && value == "sam@example.com" {
+                    return Err(AuthError::Store("restore failed".into()));
+                }
+                self.inner.set(key, value)
+            }
+        }
+        for fail_rollback in [false, true] {
+            let store = Arc::new(FailingStore {
+                inner: MemorySecretStore::default(),
+                fail_rollback,
+                failed_commit: Default::default(),
+            });
+            let incoming = tokens("second-access", "second-refresh", 3600)
+                .replace("sam@example.com", "other@example.com");
+            let (url, _) =
+                fake_api(vec![(200, tokens("first-access", "first-refresh", 3600)), (200, incoming)]).await;
+            let provider = EmailTokenProvider::new("stage", Arc::new(FixedApi(url)), store.clone());
+            provider.verify("sam@example.com", "123456").await.unwrap();
+            assert_eq!(provider.current().await.unwrap().access_token, "first-access");
+            assert!(provider.verify("other@example.com", "123456").await.is_err());
+            assert!(provider.cached.lock().await.is_none());
+            let refresh = store.get(&provider.refresh_key()).unwrap();
+            if fail_rollback {
+                assert!(provider.signed_in_as().is_none());
+                assert!(refresh.is_none());
+                assert!(provider.current().await.is_err());
+            } else {
+                assert_eq!(provider.signed_in_as().as_deref(), Some("sam@example.com"));
+                assert_eq!(refresh.as_deref(), Some("first-refresh"));
+            }
+        }
     }
 
     #[tokio::test]

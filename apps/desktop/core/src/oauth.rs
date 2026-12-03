@@ -425,6 +425,15 @@ impl OAuthTokenProvider {
     /// The browser sign-in: `open` shows the URL in the user's browser; this waits for the
     /// redirect, exchanges the code and keeps the refresh token. Returns the user's email.
     pub async fn sign_in(&self, open: impl FnOnce(&str) -> Result<(), String>) -> Result<String, AuthError> {
+        self.sign_in_with(open, || {}).await
+    }
+
+    /// Notify the desktop immediately before a successful sign-in changes the local credentials.
+    pub async fn sign_in_with(
+        &self,
+        open: impl FnOnce(&str) -> Result<(), String>,
+        before_store: impl FnOnce(),
+    ) -> Result<String, AuthError> {
         let listener = TcpListener::bind(("127.0.0.1", self.port)).await.map_err(|e| {
             AuthError::NotSignedIn(format!(
                 "port {} is busy ({e}); close the other sign-in and retry",
@@ -451,35 +460,51 @@ impl OAuthTokenProvider {
         })?;
         let email = tokens.id_token.as_deref().and_then(email_of).unwrap_or_default();
         let token = self.token_of(&tokens)?;
-        self.store.set(&self.refresh_key(), &refresh)?;
-        self.store.set(&self.user_key(), &email)?;
-        *self.cached.lock().await = Some(token);
+        let mut cached = self.cached.lock().await;
+        before_store();
+        *cached = None;
+        crate::auth::save_login(
+            self.store.as_ref(),
+            &self.refresh_key(),
+            &self.user_key(),
+            &refresh,
+            &email,
+        )?;
+        *cached = Some(token);
         Ok(email)
     }
 
     /// Forget the tokens here and revoke the refresh token at the provider (best effort).
     pub async fn sign_out(&self) -> Result<(), AuthError> {
-        let (refresh, cleared) = {
-            // Refresh holds this lock through token rotation. Clear all local credentials
-            // together before revoking, so an in-flight refresh cannot restore the sign-in.
-            let mut cached = self.cached.lock().await;
-            let refresh = self.store.get(&self.refresh_key()).ok().flatten();
-            *cached = None;
-            let refresh_deleted = self.store.delete(&self.refresh_key());
-            let user_deleted = self.store.delete(&self.user_key());
-            (refresh, refresh_deleted.and(user_deleted))
-        };
+        let (refresh, cleared) = self.clear_sign_in().await;
         if let Some(refresh) = refresh {
-            let body = form(&[("token", &refresh), ("client_id", &self.cfg.client_id)]);
-            let _ = self
-                .http
-                .post(self.cfg.revoke_endpoint())
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(body)
-                .send()
-                .await;
+            self.revoke_sign_in(refresh).await;
         }
         cleared
+    }
+
+    /// Remove local credentials after any in-flight rotation and return that sign-in's token for revocation.
+    pub async fn clear_sign_in(&self) -> (Option<String>, Result<(), AuthError>) {
+        // Refresh holds this lock through token rotation. Clear all local credentials
+        // together before revoking, so an in-flight refresh cannot restore the sign-in.
+        let mut cached = self.cached.lock().await;
+        let refresh = self.store.get(&self.refresh_key()).ok().flatten();
+        *cached = None;
+        let refresh_deleted = self.store.delete(&self.refresh_key());
+        let user_deleted = self.store.delete(&self.user_key());
+        (refresh, refresh_deleted.and(user_deleted))
+    }
+
+    /// Revoke only the removed token. A subsequent local sign-in is independent of this request.
+    pub async fn revoke_sign_in(&self, refresh: String) {
+        let body = form(&[("token", &refresh), ("client_id", &self.cfg.client_id)]);
+        let _ = self
+            .http
+            .post(self.cfg.revoke_endpoint())
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await;
     }
 
     /// The bearer the services take: the access token (Cognito) or the ID token (Google).
@@ -558,6 +583,10 @@ impl OAuthTokenProvider {
 }
 
 impl TokenProvider for OAuthTokenProvider {
+    fn stored_login_id(&self) -> Option<String> {
+        crate::auth::stored_login_id(self.store.as_ref(), &self.refresh_key())
+    }
+
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
         Box::pin(self.token(false))
     }
@@ -885,7 +914,7 @@ mod tests {
         assert!(p.cached.try_lock().is_err(), "refresh must serialize its writes with sign-out");
         let mut signing_out = {
             let p = p.clone();
-            Box::pin(async move { p.sign_out().await })
+            Box::pin(async move { p.clear_sign_in().await })
         };
         tokio::select! {
             biased;
@@ -896,6 +925,14 @@ mod tests {
         refresh_tx.send(()).unwrap();
         assert_eq!(refreshing.await.unwrap().unwrap().access_token, refreshed_id);
 
+        // Local sign-out returns before the delayed revocation server receives a request.
+        let (refresh, cleared) =
+            tokio::time::timeout(Duration::from_secs(2), signing_out).await.unwrap().unwrap();
+        cleared.unwrap();
+        let revoking = {
+            let p = p.clone();
+            tokio::spawn(async move { p.revoke_sign_in(refresh.unwrap()).await })
+        };
         let revoke = revoked_rx.await.unwrap();
         assert!(revoke.starts_with("POST /oauth2/revoke "));
         assert!(revoke.contains("token=rt-2"));
@@ -905,10 +942,13 @@ mod tests {
         // Revocation is still waiting: local sign-out must already be complete and unlocked.
         let current = tokio::time::timeout(Duration::from_secs(1), p.current()).await.unwrap();
         assert!(matches!(current, Err(AuthError::NotSignedIn(_))));
+        store.set(&p.refresh_key(), "new-sign-in").unwrap();
+        store.set(&p.user_key(), "new@example.com").unwrap();
         finish_tx.send(()).unwrap();
-        signing_out.await.unwrap().unwrap();
+        revoking.await.unwrap();
         server.await.unwrap();
-        assert!(matches!(p.current().await, Err(AuthError::NotSignedIn(_))));
+        assert_eq!(p.signed_in_as().as_deref(), Some("new@example.com"));
+        assert_eq!(store.get(&p.refresh_key()).unwrap().as_deref(), Some("new-sign-in"));
     }
 
     #[tokio::test]

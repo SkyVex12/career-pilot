@@ -22,7 +22,7 @@ try {
     });
     try {
       await page.goto("http://127.0.0.1:1430/?call=midcall#overlay");
-      await page.getByRole("tablist", { name: "Call tools" }).waitFor();
+      await page.getByRole("button", { name: "Notes", exact: true }).waitFor();
       await page.waitForFunction(() => {
         const answer = document.querySelector(".ov-ask > .ov-ask-btn");
         return answer && !answer.disabled;

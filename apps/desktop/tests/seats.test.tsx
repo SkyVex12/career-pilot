@@ -399,9 +399,9 @@ describe("the guest panel", () => {
     ipc.api("GET", /^\/sessions\/s1\/seats$/, () => ({ seats: [], voice: false }));
     ipc.api("POST", /^\/sessions\/s1\/seats$/, () => ({ status: "sent" }));
     start(events());
-    await open();
-    expect(screen.queryByRole("button", { name: "Notes" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Voice" })).not.toBeInTheDocument();
+    const assistants = await open();
+    expect(within(assistants).queryByRole("button", { name: "Notes" })).not.toBeInTheDocument();
+    expect(within(assistants).queryByRole("button", { name: "Voice" })).not.toBeInTheDocument();
     await userEvent.type(screen.getByRole("textbox", { name: "Assistant email" }), "dana@example.com");
     await userEvent.click(screen.getByRole("button", { name: "Invite" }));
     expect(ipc.apiCalls("POST")[0].body).toEqual({ email: "dana@example.com", capabilities: ["view", "note"] });

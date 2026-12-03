@@ -648,3 +648,93 @@ async def test_session_notes_reject_long_invalid_and_live_requests(api: Api) -> 
             f"/v1/sessions/{uuid.uuid4()}/notes", headers=headers, json={"text": "missing"}
         )
     ).status_code == 404
+
+
+async def test_history_names_come_from_each_calls_saved_context(api: Api) -> None:
+    uid, headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    application, interview, employer = (uuid.uuid4() for _ in range(3))
+    await api.admin.execute(
+        "insert into app.applications(id,user_id,role,company,jd_text)"
+        " values($1,$2,'Senior Frontend Engineer','SpinQuest','')",
+        application,
+        uid,
+    )
+    await api.admin.execute(
+        "insert into app.interviews(id,user_id,job_id,round,starts_at)"
+        " values($1,$2,$3,'technical',now())",
+        interview,
+        uid,
+        application,
+    )
+    await api.admin.execute(
+        "insert into app.employers(id,user_id,title,name)"
+        " values($1,$2,'Product Designer','AssetPanda')",
+        employer,
+        uid,
+    )
+    direct, scheduled, meeting, unnamed = (uuid.uuid4() for _ in range(4))
+    await api.admin.executemany(
+        "insert into app.sessions(id,user_id,mode,job_id,interview_id,employer_id,title,"
+        " store_transcript,started_at,ended_at) values($1,$2,$3,$4,$5,$6,$7,false,now(),now())",
+        [
+            (direct, uid, "interview", application, None, None, None),
+            (scheduled, uid, "interview", None, interview, None, None),
+            (meeting, uid, "meeting", None, None, employer, "Design review"),
+            (unnamed, uid, "interview", None, None, None, None),
+        ],
+    )
+    rows = (await api.client.get("/v1/sessions", headers=headers)).json()["sessions"]
+    assert {s["id"]: (s["title"], s["job_title"], s["company"]) for s in rows} == {
+        str(direct): (None, "Senior Frontend Engineer", "SpinQuest"),
+        str(scheduled): (None, "Senior Frontend Engineer", "SpinQuest"),
+        str(meeting): ("Design review", "Product Designer", "AssetPanda"),
+        str(unnamed): (None, None, None),
+    }
+    path = f"/v1/sessions/{scheduled}"
+    detail = await api.client.get(path, headers=headers)
+    assert detail.json()["job_title"] == "Senior Frontend Engineer"
+    await api.admin.execute(
+        "update app.applications set role='Staff Engineer' where id=$1", application
+    )
+    updated = await api.client.get(
+        path, headers={**headers, "If-None-Match": detail.headers["etag"]}
+    )
+    assert updated.status_code == 200
+    assert (updated.json()["job_title"], updated.json()["company"]) == (
+        "Staff Engineer",
+        "SpinQuest",
+    )
+
+    # A legacy live session may have only its gateway interview ID; resolve it for its owner.
+    live = uuid.uuid4()
+    await api.svc.valkey.set(keys.user_active_session(uid), str(live))
+    await api.svc.valkey.hset(
+        keys.sess_state(live),
+        mapping={
+            "user_id": str(uid),
+            "status": "active",
+            "mode": "interview",
+            "interview_id": str(interview),
+        },
+    )
+    [active] = (await api.client.get("/v1/sessions/live", headers=headers)).json()["sessions"]
+    assert (active["job_title"], active["company"]) == ("Staff Engineer", "SpinQuest")
+    # A current live call uses its admitted parent, even without those links in gateway state.
+    await api.admin.execute("update app.sessions set ended_at=null where id=$1", meeting)
+    await api.svc.valkey.set(keys.user_active_session(uid), str(meeting))
+    await api.svc.valkey.hset(
+        keys.sess_state(meeting),
+        mapping={
+            "user_id": str(uid),
+            "status": "active",
+            "mode": "meeting",
+            "writer_generation": "1",
+        },
+    )
+    [active] = (await api.client.get("/v1/sessions/live", headers=headers)).json()["sessions"]
+    assert active["title"] == "Design review"
+    assert (active["job_title"], active["company"]) == ("Product Designer", "AssetPanda")
+    _, other = api.user()
+    assert (await api.client.get("/v1/sessions", headers=other)).json()["sessions"] == []
+    assert (await api.client.get(path, headers=other)).status_code == 404

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { ApplicationDetail } from "../src/api";
 import { Applications, CatalogProvider } from "../src/Applications";
 import { ToastProvider } from "../src/ui";
@@ -98,7 +98,7 @@ describe("Interview prep workspace", () => {
   });
 
   it("keeps the application, resume and job description together without nested tabs", async () => {
-    routes(); const start = vi.fn(); wrap({ onStartInterview: start });
+    routes(); wrap();
     expect(await screen.findByRole("heading", { name: "Northwind" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Interview prep" })).toBeInTheDocument();
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
@@ -108,8 +108,11 @@ describe("Interview prep workspace", () => {
     expect(application.getByRole("heading", { name: "Job description" })).toBeInTheDocument();
     expect(application.getByText("We build routing.")).toBeInTheDocument();
     expect(application.queryByRole("textbox")).not.toBeInTheDocument();
-    await userEvent.click(application.getByRole("button", { name: /Start a call for Northwind/ }));
-    expect(start).toHaveBeenCalledWith("i1");
+    expect(application.getByRole("button", { name: "Edit notes" })).toBeInTheDocument();
+    expect(application.queryByRole("region", { name: "Interviews" })).not.toBeInTheDocument();
+    await userEvent.click(application.getByRole("button", { name: "Application actions" }));
+    expect(await screen.findByRole("menuitem", { name: /Delete application/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Schedule interview/ })).not.toBeInTheDocument();
     expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Northwind backend.pdf")).toBeInTheDocument();
   });
   it("changes the paired resume inside the application and refreshes its summary", async () => {

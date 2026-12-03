@@ -147,7 +147,7 @@ APPLICATION_SQL = """
 select a.id, a.company, a.role, a.url, a.source_site, a.stage, a.note, a.created_at,
        a.updated_at, a.resume_version_id as manual_version, a.career_os_application_id,
        a.pulled_at, a.career_os_hash, p.rv, v.kind as rv_kind, v.label as rv_label,
-       v.status as rv_status, v.application_id as rv_application_id
+       v.status as rv_status, v.source as rv_source, v.application_id as rv_application_id
 from app.applications a
 cross join lateral (select app.paired_resume(a.id) as rv) p
 left join app.resume_versions v on v.id = p.rv
@@ -161,6 +161,7 @@ def _application(row: Any) -> dict[str, Any]:
             "version_id": str(row["rv"]),
             "kind": row["rv_kind"],
             "label": row["rv_label"],
+            "source": row["rv_source"],
             "status": row["rv_status"],
             "manual": row["manual_version"] is not None,
         }
@@ -207,9 +208,15 @@ async def application_out(
             "select jd_text from app.applications where id = $1", application_id
         )
         out["versions"] = [
-            {"id": str(r["id"]), "kind": r["kind"], "label": r["label"], "status": r["status"]}
+            {
+                "id": str(r["id"]),
+                "kind": r["kind"],
+                "label": r["label"],
+                "source": r["source"],
+                "status": r["status"],
+            }
             for r in await conn.fetch(
-                "select id, kind, label, status from app.resume_versions"
+                "select id, kind, label, source, status from app.resume_versions"
                 " where kind = 'base' or application_id = $1 order by kind, created_at desc",
                 application_id,
             )

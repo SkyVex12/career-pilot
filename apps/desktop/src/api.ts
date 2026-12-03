@@ -3,6 +3,7 @@
 // live in Rust. `rest` below is the API (ARCHITECTURE.md, "REST API") through `api_call`.
 import { invoke } from "@tauri-apps/api/core";
 import type { CodeSent } from "./emailCode";
+import { applicationResumeLabels, importedResumeLabel } from "./resumeLabels";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AnswerStyle, Channel, LatencyMs, Mode, ResponseLength, QuestionType, ServerMessage } from "@copilot/protocol";
 
@@ -192,6 +193,12 @@ export interface SettingsView {
   dev_token_set: boolean;
   /** The cloud environment's signed-in user (their email), if any. */
   signed_in_as: string | null;
+  /** Last confirmed balance for this login, supplied by the native credential store. */
+  last_known_credits?: { remaining_minutes: number; as_of: string } | null;
+  /** Opaque native scope for this login, including local development credentials. */
+  account_scope?: string | null;
+  /** The native app is retiring the previous login and temporarily hides private data. */
+  account_changing?: boolean;
   /** How they signed in: an emailed code, Career-OS, or the browser (Google or Cognito). */
   signed_in_with: "email" | "career_os" | "browser" | null;
   /** The current environment can make calls: the dev token is set, or the user signed in. */
@@ -285,8 +292,8 @@ export type UpdateState =
   | { state: "failed"; message: string };
 
 /** The Rust side changed the settings on its own (e.g. the sign-in settings at startup). */
-export function onSettingsChanged(handler: () => void): Promise<UnlistenFn> {
-  return listen("copilot://settings", () => handler());
+export function onSettingsChanged(handler: (accountScope?: string) => void): Promise<UnlistenFn> {
+  return listen<unknown>("copilot://settings", ({ payload }) => handler(typeof payload === "string" ? payload : undefined));
 }
 
 /** The audio test's result per side (audio::check in the Rust core). */
@@ -529,6 +536,7 @@ export interface PairedResume {
   version_id: string;
   kind: "base" | "tailored";
   label: string;
+  source?: ResumeVersion["source"];
   status: ResumeStatus;
   /** The user chose it; otherwise the automatic rule (its tailored version, else the base). */
   manual: boolean;
@@ -552,7 +560,7 @@ export interface ApplicationItem {
 export interface ApplicationDetail extends ApplicationItem {
   jd_text: string;
   /** The versions it may pair with: the base and its own tailored versions. */
-  versions: { id: string; kind: "base" | "tailored"; label: string; status: ResumeStatus }[];
+  versions: { id: string; kind: "base" | "tailored"; label: string; source?: ResumeVersion["source"]; status: ResumeStatus }[];
   pulled?: "new" | "again";
 }
 
@@ -679,7 +687,24 @@ export interface InterviewItem {
 
 export type SessionStatus = "live" | "processing" | "ready";
 
-export interface SessionItem {
+export interface HistoryCounts {
+  total: number;
+  active: number;
+  completed: number;
+}
+export interface HistoryOptions {
+  order?: "newest" | "oldest";
+  state?: "all" | "active" | "completed";
+  kind?: "all" | "interview" | "work";
+  includeCounts?: boolean;
+}
+
+interface SessionJob {
+  job_title?: string | null;
+  company?: string | null;
+}
+
+export interface SessionItem extends SessionJob {
   id: string;
   mode: Mode;
   title: string | null;
@@ -743,7 +768,7 @@ export interface MySeat {
 }
 
 /** GET /sessions/live: the profile's call still running on the gateway. */
-export interface LiveSession {
+export interface LiveSession extends SessionJob {
   id: string;
   mode: Mode;
   title: string | null;
@@ -834,6 +859,14 @@ export interface UsageTotals {
   session_seconds: number | null;
   session_minutes: number | null;
   last_connected_at: string | null;
+}
+
+export interface CreditHistoryItem {
+  id: string;
+  kind: "live_usage" | "allocation";
+  occurred_at: string;
+  delta_seconds: number;
+  mode: "interview" | "meeting" | "standup" | null;
 }
 
 export interface Me {
@@ -974,8 +1007,21 @@ export interface PackState {
 }
 
 export type ReadPolicy = { refresh?: boolean; wake?: boolean };
+export interface OverlayNote {
+  id: string;
+  title: string;
+  body: string;
+  revision: number;
+  updated_at: string;
+}
+export function accessRejected(error: unknown): boolean {
+  // Native token providers also prefix network and 5xx refresh errors with "not signed in".
+  const message = String(error);
+  return /\bHTTP 40[13]\b|rejected the token|\binvalid_(?:grant|refresh_token)\b/i.test(message)
+    || /sign in (?:again )?under settings|set the gateway dev token in settings/i.test(message);
+}
 export const POLL_READ: ReadPolicy = { refresh: true, wake: false };
-export const request = <T>(method: string, path: string, body?: unknown, policy?: ReadPolicy) =>
+export const request = <T>(method: string, path: string, body?: unknown, policy?: ReadPolicy & { accountScope?: string }) =>
   invoke<T>("api_call", { method, path, body: body ?? null,
     ...(method === "GET" && typeof document !== "undefined" && document.visibilityState === "hidden" ? { wake: false } : {}), ...policy });
 const call = request;
@@ -990,30 +1036,47 @@ export function queryString(query: object): string {
 
 export const rest = {
   me: () => call<Me>("GET", "/me"),
+  creditHistory: (accountScope: string, cursor?: string | null) =>
+    call<{ items: CreditHistoryItem[]; next_cursor: string | null }>("GET",
+      `/usage/history${queryString({ limit: 20, cursor })}`, undefined, { accountScope }),
+  overlayNotes: (accountScope: string, accountId?: string) =>
+    call<{ account_id: string; limit: number; notes: OverlayNote[] }>("GET", `/me/overlay-notes${queryString({ account_id: accountId })}`, undefined, { accountScope }),
+  createOverlayNote: (accountScope: string, accountId: string, note: Pick<OverlayNote, "id" | "title" | "body">) =>
+    call<OverlayNote>("POST", "/me/overlay-notes", { ...note, account_id: accountId }, { accountScope }),
+  updateOverlayNote: (accountScope: string, accountId: string, id: string, note: Pick<OverlayNote, "title" | "body" | "revision">) =>
+    call<OverlayNote>("PUT", `/me/overlay-notes/${encodeURIComponent(id)}`, { ...note, account_id: accountId }, { accountScope }),
+  deleteOverlayNote: (accountScope: string, accountId: string, id: string, revision: number) =>
+    call<{ deleted: boolean }>("DELETE", `/me/overlay-notes/${encodeURIComponent(id)}${queryString({ account_id: accountId, revision })}`, undefined, { accountScope }),
   usage: (policy?: ReadPolicy) => call<Usage>("GET", "/usage", undefined, { ...policy, refresh: true }),
   usageTotals: (sessionId?: string | null, policy?: ReadPolicy) => call<UsageTotals>("GET", `/usage/totals${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`, undefined, { ...policy, refresh: true }),
   documents: (policy?: ReadPolicy) => call<{ documents: DocumentItem[]; digest: DigestInfo | null }>("GET", "/documents", undefined, policy),
   deleteInterviewDocument: (id: string) => call<null>("DELETE", `/documents/${encodeURIComponent(id)}`),
   jobs: () => call<{ jobs: JobItem[] }>("GET", "/jobs"),
   interviews: (policy?: ReadPolicy) => call<{ interviews: InterviewItem[] }>("GET", "/interviews", undefined, policy),
-  applications: (policy?: ReadPolicy) => call<{ applications: ApplicationItem[] }>("GET", "/applications", undefined, policy),
+  applications: async (policy?: ReadPolicy) => {
+    const { applications } = await call<{ applications: ApplicationItem[] }>("GET", "/applications", undefined, policy);
+    return { applications: applications.map(applicationResumeLabels) };
+  },
   catalogStatus: () => call<{
     applications: { id: string; resume_status: ResumeStatus | null; pack: Pick<PackInfo, "available" | "availability" | "operation_state"> }[];
     interviews: { id: string; pack: Pick<PackInfo, "available" | "availability" | "operation_state"> }[];
     resumes: { id: string; status: ResumeStatus }[];
     documents: { id: string; status: string }[];
   }>("GET", "/applications/status", undefined, POLL_READ),
-  application: (id: string, policy?: ReadPolicy) => call<ApplicationDetail>("GET", `/applications/${id}`, undefined, policy),
+  application: (id: string, policy?: ReadPolicy) => call<ApplicationDetail>("GET", `/applications/${id}`, undefined, policy).then(applicationResumeLabels),
   createApplication: (fields: ApplicationFields & { resume_text?: string | null; resume_label?: string | null }) =>
-    call<ApplicationDetail>("POST", "/applications", fields),
+    call<ApplicationDetail>("POST", "/applications", fields).then(applicationResumeLabels),
   updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string }) =>
-    call<ApplicationDetail>("PATCH", `/applications/${id}`, fields),
+    call<ApplicationDetail>("PATCH", `/applications/${id}`, fields).then(applicationResumeLabels),
   deleteApplication: (id: string) => call<null>("DELETE", `/applications/${id}`),
-  resumes: (policy?: ReadPolicy) => call<{ base: ResumeVersion | null; versions: ResumeVersion[] }>("GET", "/resumes", undefined, policy),
-  resume: (id: string) => call<ResumeVersion>("GET", `/resumes/${id}`),
+  resumes: async (policy?: ReadPolicy) => {
+    const { base, versions } = await call<{ base: ResumeVersion | null; versions: ResumeVersion[] }>("GET", "/resumes", undefined, policy);
+    return { base: base && importedResumeLabel(base), versions: versions.map(importedResumeLabel) };
+  },
+  resume: (id: string) => call<ResumeVersion>("GET", `/resumes/${id}`).then(importedResumeLabel),
   createResume: (body: { kind: "base" | "tailored"; application_id?: string | null; label?: string | null; text: string }) =>
-    call<ResumeVersion>("POST", "/resumes", body),
-  updateResume: (id: string, body: { label?: string; text?: string }) => call<ResumeVersion>("PATCH", `/resumes/${id}`, body),
+    call<ResumeVersion>("POST", "/resumes", body).then(importedResumeLabel),
+  updateResume: (id: string, body: { label?: string; text?: string }) => call<ResumeVersion>("PATCH", `/resumes/${id}`, body).then(importedResumeLabel),
   deleteResume: (id: string) => call<null>("DELETE", `/resumes/${id}`),
   careerOs: () => call<CareerOsConnection>("GET", "/career-os/connection"),
   connectCareerOs: (code: string) => call<CareerOsConnection>("POST", "/career-os/connect", { code }),
@@ -1023,13 +1086,19 @@ export const rest = {
   searchCareerOs: (query: CareerOsQuery) =>
     call<{ items: CareerOsItem[]; next_cursor: string | null }>("GET", `/career-os/applications${queryString(query)}`),
   pullCareerOs: (id: string) =>
-    call<ApplicationDetail & { profile_id: string }>("POST", `/career-os/applications/${encodeURIComponent(id)}/pull`),
+    call<ApplicationDetail & { profile_id: string }>("POST", `/career-os/applications/${encodeURIComponent(id)}/pull`).then(applicationResumeLabels),
   scheduleInterview: (jobId: string, round: Round, startsAt: string) =>
     call<InterviewItem>("POST", "/interviews", { job_id: jobId, round, starts_at: startsAt }),
-  sessions: (before?: string | null, policy?: ReadPolicy, cursor?: string | null) =>
-    call<{ sessions: SessionItem[]; next_before: string | null; next_cursor?: string | null }>(
+  sessions: (before?: string | null, policy?: ReadPolicy, cursor?: string | null, options: HistoryOptions = {}) =>
+    call<{ sessions: SessionItem[]; next_before: string | null; next_cursor?: string | null; counts?: HistoryCounts }>(
       "GET",
-      `/sessions?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : before ? `&before=${encodeURIComponent(before)}` : ""}`, undefined, policy,
+      `/sessions${queryString({
+        limit: 20, cursor, before: cursor ? undefined : before,
+        order: options.order === "oldest" ? options.order : undefined,
+        state: options.state === "all" ? undefined : options.state,
+        kind: options.kind === "all" ? undefined : options.kind,
+        include_counts: options.includeCounts || undefined,
+      })}`, undefined, policy,
     ),
   liveSessions: (policy?: ReadPolicy) => call<{ sessions: LiveSession[] }>("GET", "/sessions/live", undefined, policy),
   session: (id: string, policy?: ReadPolicy) => call<SessionDetail>("GET", `/sessions/${id}`, undefined, policy),

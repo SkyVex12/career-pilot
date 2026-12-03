@@ -15,7 +15,7 @@ import { ToastProvider } from "./ui/Overlays";
 // The transcript pane (split) keeps following its newest line. Text size steps with A-/A+ or
 // Ctrl+plus/minus/0; compact shows the answers only. Window comfort settings are shared with
 // the main workspace; Ask and Answer remain available below the conversation.
-import { Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, inTauri, onOverlayPrefs, rest, type OverlayPrefs, type SessionDetail } from "./api";
@@ -36,6 +36,8 @@ export { textKeyStep, useViewPrefs, type ViewPrefs } from "./viewPreferences";
 import { Banner, Button, ConfirmDialog, IconButton, Kbd, cx } from "./ui";
 import { RubyMark } from "./ui/RubyMark";
 import { LiveCallLanguage } from "./LiveCallLanguage";
+import { OverlayNotes } from "./OverlayNotes";
+import { createWorkspaceSettings } from "./workspaceSettings";
 import { OverlayAudio } from "./OverlayAudio";
 import { LiveUsage } from "./Usage";
 import { OverlayQuickSettings } from "./OverlayQuickSettings";
@@ -219,6 +221,25 @@ function useMockWindowClose(practice: MockInterviewSnapshot | null, onCommand: (
   }, [sessionId]);
 }
 
+/** Mounted on the first Notes click. Only a verified local sign-in may open the account's editor. */
+function AccountNotes({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [settings] = useState(createWorkspaceSettings);
+  const { view, failed } = useSyncExternalStore(settings.subscribe, settings.getReadState);
+  useEffect(() => {
+    settings.start();
+    return settings.stop;
+  }, [settings]);
+  if (!failed && view?.ready && view.account_scope != null) return <OverlayNotes accountScope={view.account_scope} open={open} onClose={onClose} />;
+  if (!open) return null;
+  const unavailable = failed || (view?.ready && view.account_scope == null);
+  return <section id="overlay-notes" className="ov-notes-account" aria-label="Notes">
+    <strong>Notes</strong>
+    <span role="status">{unavailable ? "Couldn’t load your account." : view ? "Sign in to save notes." : "Loading account…"}</span>
+    {unavailable && <button type="button" className="ui-btn ui-btn-secondary ui-btn-sm" onClick={settings.reload}>Retry</button>}
+    <IconButton size="sm" label="Close notes" icon={<Icon name="close" size={15} />} onClick={onClose} />
+  </section>;
+}
+
 function OverlayContent() {
   const [s, dispatch] = useSession();
   const mock = usePracticeOverlayClient();
@@ -227,6 +248,13 @@ function OverlayContent() {
   const view = useViewPrefs();
   const stepText = view.stepText;
   const [tab, setTab] = useState<"conversation" | "screen">("conversation");
+  const [notesView, setNotesView] = useState<"unused" | "open" | "closed">("unused");
+  const notesTrigger = useRef<HTMLButtonElement>(null);
+  const closeNotes = useCallback(() => {
+    setNotesView("closed");
+    notesTrigger.current?.focus();
+  }, []);
+  const notesOpen = notesView === "open";
   // Sharing the screen runs in the window where the host clicked (screen.ts).
   useEffect(() => (inTauri ? startScreenHost() : undefined), []);
 
@@ -242,7 +270,11 @@ function OverlayContent() {
   const screenOpen = tab === "screen" && canViewScreen && !compact;
   const practice = !s.running ? mock.snapshot : null;
   useMockWindowClose(practice, mock.onCommand);
+  const notesPanel = notesView !== "unused" && <AccountNotes open={notesOpen} onClose={closeNotes} />;
   const windowControls = <>
+    <IconButton ref={notesTrigger} label="Notes" icon={<Icon name="notebook" size={16} />} size="sm"
+      aria-controls={notesOpen ? "overlay-notes" : undefined} aria-expanded={notesOpen}
+      onClick={() => setNotesView(current => current === "open" ? "closed" : "open")} />
     <IconButton label={compact ? "Expand overlay" : practice ? "Compact interview" : "Compact: answers only"} icon={<Icon name={compact ? "expand" : "compact"} size={15} />} size="sm" pressed={compact} onClick={() => setCompact(!compact)} />
     <OverlayQuickSettings opacity={opacity} onOpacity={setOpacityLive} onTop={onTop} onToggleOnTop={setOnTop} clickThrough={clickThrough} hotkeys={hotkeys} running={s.running} guest={guest} sessionId={s.sessionId} view={view} compact={compact} onCompact={setCompact} />
   </>;
@@ -253,7 +285,7 @@ function OverlayContent() {
     {clickThroughNotice}
     <MockInterviewOverlay key={practice.sessionId} snapshot={practice} onCommand={mock.onCommand}
       style={{ "--ov-alpha": opacity, "--ov-scale": view.textScale } as CSSProperties} compact={compact}
-      windowControls={<>{windowControls}{minimize}</>} />
+      windowControls={<>{windowControls}{minimize}</>} notesPanel={notesPanel} />
     {grip}
   </div>;
   return (
@@ -279,6 +311,7 @@ function OverlayContent() {
         </div>
       </header>
       {clickThroughNotice}
+      {notesPanel}
       <GuestNotice s={s} />
       {!guest && <div className="ov-sharing-status"><ScreenChip s={s} /></div>}
       {guest && !compact && <div className="ov-toolbar">

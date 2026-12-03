@@ -15,10 +15,19 @@ export function statusBadge(status: SessionItem["status"]): { tone: Tone; text: 
   return { tone: "warning", text: "Processing" };
 }
 
-/** "Interview · Northwind technical", "Standup · Fernhill Logistics". */
-export function sessionTitle(s: Pick<SessionItem, "mode" | "title" | "employer_id">, companies: Record<string, string>): string {
-  const company = s.employer_id ? companies[s.employer_id] : undefined;
-  return [MODE_LABEL[s.mode] ?? s.mode, company, s.title].filter(Boolean).join(" · ");
+/** Interviews lead with the role. Work calls lead with the meeting name. */
+export function sessionLabels(
+  session: Partial<SessionItem>,
+  fallback?: Pick<SessionItem, "job_title" | "company">,
+) {
+  const mode = session.mode ? MODE_LABEL[session.mode] ?? session.mode : "Call";
+  const role = (session.job_title === undefined ? fallback?.job_title : session.job_title)?.trim();
+  const meeting = session.title?.trim();
+  const company = (session.company === undefined ? fallback?.company : session.company)?.trim();
+  const [primary, secondary] = session.mode === "interview" ? [role, meeting] : [meeting, role];
+  const title = primary || secondary || mode;
+  const context = [...new Set([company, secondary, mode])].filter(value => value && value !== title).join(" · ");
+  return { title, context };
 }
 
 export function minutes(s: Pick<SessionItem, "ended_at" | "billed_seconds">): string {
@@ -82,7 +91,7 @@ export function LiveNow({
     <section className="live-now" aria-label="Live now">
       {live.map((l) => {
         const here = l.id === liveId;
-        const title = [MODE_LABEL[l.mode] ?? l.mode, l.title].filter(Boolean).join(" · ");
+        const { title, context } = sessionLabels(l);
         return (
           <Banner
             key={l.id}
@@ -101,6 +110,7 @@ export function LiveNow({
               </div>
             }
           >
+            {context && <div>{context}</div>}
             {here ? "Running in this app." : l.connected ? "Running on another computer." : "Waiting for an app to reconnect."}
             {l.started_at ? ` Started ${when(l.started_at)}.` : ""}
             {running && !here ? " End the call running here to open it." : ""}

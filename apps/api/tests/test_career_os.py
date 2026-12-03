@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from copilot_api.testing import Api, FakeCareerOs
+from copilot_core.teststack import MIGRATIONS
 
 pytestmark = pytest.mark.stack
 
@@ -362,3 +363,39 @@ async def test_accounts_linked_to_one_person_share_their_workspace(
     # A pull from Blair's own account lands there too, for all three.
     again = await pull(api, third, "app_other_1")
     assert again["pulled"] != "new"
+
+
+async def test_legacy_import_labels_upgrade_without_reimport_or_changing_user_labels(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    app = await pull(api, headers)
+    imported = uuid.UUID(app["resume"]["version_id"])
+    current_revision = await api.admin.fetchval(
+        "select current_revision_id from app.resume_versions where id=$1", imported
+    )
+    custom = await api.client.post(
+        "/v1/resumes",
+        headers=headers,
+        json={"kind": "base", "label": "Career-OS resume (2026-10-01)", "text": "My resume"},
+    )
+    assert custom.status_code == 201
+    migration = (MIGRATIONS / "0053_hubruby_resume_labels.sql").read_text("utf-8")
+    for legacy, expected in (
+        ("Career-OS resume (2026-10-01)", "HubRuby resume (2026-10-01)"),
+        ("Career-OS base resume", "HubRuby base resume"),
+        ("Career-OS resume for another role", "Career-OS resume for another role"),
+    ):
+        await api.admin.execute(
+            "update app.resume_versions set label=$2 where id=$1", imported, legacy
+        )
+        async with api.admin.transaction():
+            await api.admin.execute(migration)
+        detail = (await api.client.get(f"/v1/applications/{app['id']}", headers=headers)).json()
+        assert detail["resume"]["label"] == expected
+        assert detail["resume"]["source"] == "career_os"
+        resumes = (await api.client.get("/v1/resumes", headers=headers)).json()
+        assert resumes["base"]["label"] == "Career-OS resume (2026-10-01)"
+        assert resumes["versions"][0]["label"] == expected
+        assert resumes["versions"][0]["revision_id"] == str(current_revision)
