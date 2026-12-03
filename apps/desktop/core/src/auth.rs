@@ -30,10 +30,19 @@ pub enum AuthError {
 }
 
 pub trait TokenProvider: Send + Sync {
+    /// Identifies the local login that owns a saved display preference, without refreshing it.
+    fn stored_login_id(&self) -> Option<String> {
+        None
+    }
     /// The token to connect with.
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>>;
     /// A new token: before the current one expires, or after the gateway rejected it.
     fn refresh(&self) -> BoxFuture<'_, Result<Token, AuthError>>;
+}
+
+pub(crate) fn stored_login_id(store: &dyn SecretStore, key: &str) -> Option<String> {
+    let credential = store.get(key).ok().flatten()?;
+    Some(crate::api::sha256_hex(format!("{key}\n{credential}").as_bytes()))
 }
 
 /// Where secrets live. The OS store in the app, memory in tests.
@@ -131,6 +140,10 @@ impl DevTokenProvider {
 }
 
 impl TokenProvider for DevTokenProvider {
+    fn stored_login_id(&self) -> Option<String> {
+        stored_login_id(self.store.as_ref(), DEV_TOKEN_KEY)
+    }
+
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
         Box::pin(async move { self.read() })
     }

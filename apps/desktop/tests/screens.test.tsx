@@ -99,10 +99,9 @@ describe("Applications", () => {
     expect(await screen.findByRole("heading", { name: "No applications yet" })).toBeInTheDocument();
   });
 
-  it("lists every stage, filters by words, and starts a call for an upcoming interview", async () => {
+  it("lists every stage, filters by words, and opens the selected application", async () => {
     appRoutes();
-    let started: string | null = null;
-    wrap(<Applications onStartInterview={(id) => (started = id)} />);
+    wrap(<Applications />);
     const list = await screen.findByRole("list", { name: "All applications" });
     expect(within(list).getAllByRole("button")).toHaveLength(2);
     await userEvent.type(screen.getByRole("searchbox", { name: "Search company or role" }), "lum");
@@ -113,8 +112,7 @@ describe("Applications", () => {
     expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Northwind")).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: "Upcoming interviews" })).not.toBeInTheDocument();
     await userEvent.click(within(list).getByRole("button", { name: /^Northwind/ }));
-    await userEvent.click(screen.getByRole("button", { name: /Start a call for Northwind/ }));
-    expect(started).toBe("i1");
+    expect(await screen.findByRole("heading", { name: "Northwind" })).toBeInTheDocument();
   });
 
   it("the Add dialog checks fields inline and adds nothing until they pass", async () => {
@@ -137,12 +135,13 @@ describe("Applications", () => {
     expect(ipc.apiCalls("POST")[0].body).toMatchObject({ company: "Cedar", role: "Engineer", jd_text: "Build things." });
   });
 
-  it("deleting asks first", async () => {
+  it("confirms deletion from the application menu", async () => {
     appRoutes();
     ipc.api("DELETE", /^\/applications\/a1$/, () => null);
     wrap(<Applications />);
     await userEvent.click(await screen.findByRole("button", { name: /^Northwind/ }));
     await userEvent.click(await screen.findByRole("button", { name: "Application actions" }));
+    expect(screen.queryByRole("menuitem", { name: "Schedule interview…" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("menuitem", { name: "Delete application…" }));
     expect(ipc.apiCalls("DELETE")).toHaveLength(0);
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete application" }));

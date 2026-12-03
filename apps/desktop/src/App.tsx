@@ -6,8 +6,9 @@ import { invoke } from "@tauri-apps/api/core";
 // History, Settings, and the debug panel (hidden unless turned on in the settings, or with
 // Ctrl+Shift+D). Signing in and the Career-OS link, when the stage requires one, come first:
 // the Call screen walks through them, and the other screens wait.
-import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, inTauri, onOpenCall, onOpenSettings, onSettingsChanged, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type SettingsView, type UpdateState } from "./api";
+import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type UpdateState } from "./api";
+import { createWorkspaceSettings } from "./workspaceSettings";
 import { QuitNotification, ServerNotification, UpdateNotification } from "./AppNotifications";
 import { Applications, CatalogProvider } from "./Applications";
 import { DataActivity, useDataActivity } from "./usePolling";
@@ -32,6 +33,7 @@ import { Work } from "./Work";
 // Screens not needed at startup load when first opened: History (with the call replay, which
 // brings the overlay's components), Settings and the debug panel.
 const History = lazy(() => import("./History").then((m) => ({ default: m.History })));
+const Credits = lazy(() => import("./Credits").then(m => ({ default: m.Credits })));
 const SettingsScreen = lazy(() => import("./SettingsScreen").then((m) => ({ default: m.SettingsScreen })));
 const DebugPanel = lazy(() => import("./Debug").then((m) => ({ default: m.DebugPanel })));
 
@@ -60,7 +62,7 @@ export function useWorkspaceWindowOpacity() {
   }, []);
 }
 
-export default function App() {
+export default function App({ settingsStore }: { settingsStore?: ReturnType<typeof createWorkspaceSettings> } = {}) {
   useWorkspaceWindowOpacity();
   const { textScale, stepText } = useViewPrefs();
   useTextScaleKeys(stepText);
@@ -74,6 +76,7 @@ export default function App() {
   // Sharing the screen runs in the window where the host clicked (screen.ts).
   useEffect(() => (inTauri ? startScreenHost() : undefined), []);
   const [tab, setTab] = useState<Tab>("start");
+  const beforeCredits = useRef<Tab>("start");
   const contextKey = useRef("");
   const [practiceEntry, setPracticeEntry] = useState<(PracticeEntry & { owner: string }) | null>(null);
   useEffect(() => { const open = (event: Event) => { setPracticeEntry({ ...(event as CustomEvent).detail, n: Date.now(), owner: contextKey.current }); setTab("applications"); }; window.addEventListener("copilot:open-practice", open); return () => window.removeEventListener("copilot:open-practice", open); }, []);
@@ -104,8 +107,10 @@ export default function App() {
     setOpened((o) => (o.has(tab) ? o : new Set(o).add(tab)));
   }, [tab]);
   const keep = (t: Tab) => tab === t || opened.has(t);
-  const [view, setView] = useState<SettingsView | null>(null);
-  const [showDebug, setShowDebug] = useState(false);
+  const [settings] = useState(() => settingsStore ?? createWorkspaceSettings());
+  const view = useSyncExternalStore(settings.subscribe, settings.getSnapshot);
+  const [showDebug, setShowDebug] = useState(view?.settings.show_debug ?? false);
+  useEffect(() => { if (view) setShowDebug(view.settings.show_debug); }, [view]);
   const [profileError, setProfileError] = useState<string | null>(null);
   // Interview context and the application or shared resume to open in Interview prep.
   const [preset, setPreset] = useState<CallPreset | null>(null);
@@ -139,14 +144,14 @@ export default function App() {
     setBaseResumeRequest(0);
   }, [session.running, dispatch]);
   const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext);
-  const owner = `${account}/${profiles.state.here ?? "me"}`;
+  const owner = `${account}/${profiles.state.current ?? "me"}`;
   contextKey.current = owner;
   calendarOwner.current = tokenSet && !profiles.state.switching ? owner : null;
   const link = useLinkRequired(tokenSet, account);
   useEffect(() => {
     if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
   }, [tab, tokenSet, link.locked, session.running]);
-  const canKeepEditor = tab === "calendar" || tab === "work" || tab === "applications" || tab === "settings";
+  const canKeepEditor = tab === "credits" || tab === "calendar" || tab === "work" || tab === "applications" || tab === "settings";
   const editor = canKeepEditor && tokenSet && !link.locked && !session.running
     && calendarEditor?.owner === contextKey.current ? calendarEditor : null;
   useEffect(() => {
@@ -166,23 +171,20 @@ export default function App() {
   // Back from Settings (a Career-OS link made or removed): the profiles and the lock may have changed.
   const { reload: reloadProfiles } = profiles;
   const { reload: reloadLink } = link;
+  const previousTab = useRef(tab);
   useEffect(() => {
-    if (tab !== "settings") {
+    const leftSettings = previousTab.current === "settings" && tab !== "settings";
+    previousTab.current = tab;
+    if (leftSettings) {
       reloadProfiles();
       reloadLink();
     }
-  }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tab, reloadProfiles, reloadLink]);
 
-  const reload = () => {
-    api.getSettings().then((v) => {
-      setView(v);
-      setShowDebug(v.settings.show_debug);
-    });
-  };
+  const reload = settings.reload;
   useEffect(() => {
     if (!inTauri) return;
-    reload();
-    const off = onSettingsChanged(reload);
+    settings.start();
     let disposed = false;
     let navigating = false;
     let destination: Tab = "start";
@@ -212,7 +214,7 @@ export default function App() {
     return () => {
       disposed = true;
       window.removeEventListener("keydown", onKey);
-      off.then((f) => f());
+      settings.stop();
       offOpen.then((f) => f());
       offCall.then((f) => f());
     };
@@ -301,19 +303,24 @@ export default function App() {
       <HostControlRequests s={session} />
       <Shell
         tab={tab}
-        onTab={setTab}
+        onTab={next => {
+          if (next === "credits" && tab !== "credits") beforeCredits.current = tab;
+          setTab(next);
+        }}
         onWindowActionsChanged={registerWindowActions}
         session={session}
         profiles={profiles.state}
         onSwitchProfile={switchProfile}
         profileError={profileError}
         usageAccount={tokenSet ? account : undefined}
+        lastKnownCredits={tokenSet ? view?.last_known_credits : null}
+        signedInAs={tokenSet && environment === "cloud" ? view?.signed_in_as : null}
         version={view?.version ?? null}
         showDebug={showDebug}
       >
         <GuestInvitationProvider key={account} enabled={tokenSet && !locked} running={session.running} currentSeat={session.running ? session.seat?.seatId : undefined} onJoined={() => setTab("start")}>
         {/* A profile switch or another account remounts every screen, so each one loads its data. */}
-        <ProfileContext.Provider value={profiles.state} key={`${account}/${profiles.state.here ?? "me"}`}>
+        <ProfileContext.Provider value={profiles.state} key={owner}>
           <SessionNoteDrafts>
           <CatalogProvider enabled={tokenSet && !locked && (tab === "start" || tab === "applications" || showingEditor)}>
           {page(
@@ -344,10 +351,6 @@ export default function App() {
                 running={session.running}
                 focus={focusApp}
                 baseResumeRequest={baseResumeRequest}
-                onStartInterview={(id) => {
-                  setPreset({ target: `interview:${id}`, n: Date.now() });
-                  setTab("start");
-                }}
               />,
             ),
             true,
@@ -371,6 +374,16 @@ export default function App() {
           </CatalogProvider>
           </SessionNoteDrafts>
         </ProfileContext.Provider>
+        {tab === "credits" && <div className="shell-content">
+          <Suspense fallback={<SkeletonList rows={3} />}>
+            {tokenSet && view?.account_scope != null
+              ? <Credits key={account} accountScope={view.account_scope} onBack={() => {
+                setTab(beforeCredits.current);
+                document.getElementById("workspace-credits")?.focus();
+              }} />
+              : <EmptyState title="Sign in to view credits" action={<Button onClick={() => setTab("start")}>Go to setup</Button>} />}
+          </Suspense>
+        </div>}
         {tab === "settings" && view && (
           <div className="shell-content">
             <Suspense fallback={<SkeletonList rows={3} />}>

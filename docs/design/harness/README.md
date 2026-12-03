@@ -78,7 +78,7 @@ at 920px and 400px widths in both themes. A fictional IPC acknowledgement change
 displayed language; it does not open audio or contact a speech provider.
 
 `production.ts` provides fictional background/Hushed statuses. `?calendar=connected`
-adds one fictional meeting and connected Google Calendar. `languages.json` mirrors the
+adds one fictional meeting and connected Google Calendar. The bundled desktop language catalog mirrors the
 supported language catalog for rendering only. `?calendar=reauth` shows an expired calendar
 authorization with cached meeting data. These fixtures never execute ADB, access
 real calendars, start audio, or contact a production server. Native OS detection and

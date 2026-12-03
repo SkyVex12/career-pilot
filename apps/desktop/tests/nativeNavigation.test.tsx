@@ -4,17 +4,18 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { beforeAll, expect, it } from "vitest";
 import App from "../src/App";
+import type { CreditHistoryItem, UsageTotals } from "../src/api";
 import { app, detail, settingsView } from "./fixtures";
 import { ipc } from "./ipc";
 
 // Load the real lazy screen before interaction deadlines, outside cold CI transforms.
 beforeAll(async () => {
-  await Promise.all([import("../src/SettingsScreen"), import("../src/Debug")]);
+  await Promise.all([import("../src/SettingsScreen"), import("../src/Debug"), import("../src/Credits")]);
 });
 
-async function setup(applications: ReturnType<typeof app>[] = []) {
+async function setup(applications: ReturnType<typeof app>[] = [], getSettings = () => settingsView()) {
   mockWindows("main");
-  ipc.handle("get_settings", () => settingsView());
+  ipc.handle("get_settings", getSettings);
   ipc.handle("snapshot", () => [[], false, 0]);
   ipc.handle("update_status", () => ({ state: "none" }));
   ipc.handle("list_devices", () => ({ inputs: [], outputs: [] }));
@@ -39,6 +40,72 @@ async function setup(applications: ReturnType<typeof app>[] = []) {
   // Settle settings and profile bootstrap before polling the interactive controls.
   await act(async () => { render(<App />); });
 }
+
+function totals(remaining: number): UsageTotals {
+  return {
+    tracking_only: true, measurement: "connected-v1", as_of: "2026-12-01T10:00:00Z",
+    remaining_minutes: remaining, assigned_minutes: remaining + 6, total_minutes: 6, total_seconds: 360,
+    total_sessions: 1, session_id: null, session_seconds: null, session_minutes: null, last_connected_at: null,
+  };
+}
+
+it("opens Credits from the title bar with the keyboard and returns to the previous page", async () => {
+  ipc.api("GET", /^\/usage\/totals$/, () => totals(83));
+  ipc.api("GET", /^\/sessions$/, () => ({ sessions: [], next_before: null }));
+  ipc.api("GET", /^\/usage\/history$/, () => ({ items: [], next_cursor: null }));
+  await setup([], () => settingsView({ account_scope: "scope-a" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Past calls" }));
+  await userEvent.type(await screen.findByRole("searchbox", { name: "Search past calls" }), "Northwind");
+  expect(ipc.apiCalls().some(read => read.path.startsWith("/usage/history"))).toBe(false);
+
+  const credits = await screen.findByRole("button", { name: /Meeting credits, 83 min left/i });
+  expect(credits.tagName).toBe("BUTTON");
+  act(() => credits.focus());
+  await userEvent.keyboard("{Enter}");
+  expect(await screen.findByRole("heading", { name: "Credits" })).toBeVisible();
+  expect(credits).toHaveAttribute("aria-current", "page");
+  expect(await screen.findByRole("heading", { name: "No credit activity yet" })).toBeVisible();
+  expect(ipc.calls.filter(c => c.cmd === "api_call" && String(c.args.path).startsWith("/usage/history")).map(c => c.args.accountScope)).toEqual(["scope-a"]);
+  await userEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(await screen.findByRole("heading", { name: "Past calls" })).toBeVisible();
+  expect(screen.getByRole("searchbox", { name: "Search past calls" })).toHaveValue("Northwind");
+  expect(credits).not.toHaveAttribute("aria-current");
+});
+
+it("clears the previous account's balance and activity before the new account's history arrives", async () => {
+  let account = "a";
+  type Page = { items: CreditHistoryItem[]; next_cursor: string | null };
+  const firstPage: Page = {
+    items: [{ id: "old", kind: "live_usage", occurred_at: "2026-12-01T10:00:00Z", delta_seconds: -420, mode: "standup" }],
+    next_cursor: "older",
+  };
+  let completeOld!: (page: Page) => void;
+  let completeNew!: (page: Page) => void;
+  const oldPage = new Promise<Page>(resolve => { completeOld = resolve; });
+  const newPage = new Promise<Page>(resolve => { completeNew = resolve; });
+  ipc.api("GET", /^\/usage\/history$/, path => account === "b" ? newPage : path.includes("cursor=") ? oldPage : firstPage);
+  ipc.api("GET", /^\/usage\/totals$/, () => totals(account === "a" ? 83 : 4));
+  await setup([], () => settingsView({ signed_in_as: `${account}@example.com`, account_scope: `scope-${account}` }));
+  const button = await screen.findByRole("button", { name: /Meeting credits, 83 min left/i });
+  act(() => button.focus());
+  await userEvent.keyboard(" ");
+  expect(await screen.findByText("−7 min")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Load more activity" }));
+  account = "b";
+  await act(() => emit("copilot://settings", "scope-b"));
+  await screen.findByRole("button", { name: /Meeting credits, 4 min left/i });
+  expect(screen.queryByText("−7 min")).not.toBeInTheDocument();
+  expect(screen.queryByText("1 hr 23 min")).not.toBeInTheDocument();
+  await act(async () => { completeOld(firstPage); });
+  expect(screen.queryByText("−7 min")).not.toBeInTheDocument();
+  await act(async () => { completeNew({
+    items: [{ id: "new", kind: "allocation", occurred_at: "2026-12-01T12:00:00Z", delta_seconds: 240, mode: null }],
+    next_cursor: null,
+  }); });
+  expect(await screen.findByText("+4 min")).toBeVisible();
+  const scopes = ipc.calls.filter(c => c.cmd === "api_call" && String(c.args.path).startsWith("/usage/history")).map(c => c.args.accountScope);
+  expect(scopes).toEqual(["scope-a", "scope-a", "scope-b"]);
+});
 
 async function compact(mode: "toolbar" | "dot") {
   await waitFor(() => expect(screen.getByRole("combobox", { name: "Profile" })).toHaveTextContent("DA"));

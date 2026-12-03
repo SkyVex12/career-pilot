@@ -303,7 +303,7 @@ describe("the Call setup design", () => {
       expect(customize).toHaveAttribute("open");
       const language = within(customize).getByRole("button", { name: "Language" });
       await userEvent.click(language);
-      await userEvent.click(screen.getByRole("option", { name: "Spanish" }));
+      await userEvent.click(screen.getByRole("option", { name: "Español · Spanish" }));
       expect(language).toHaveTextContent("Spanish");
       await userEvent.click(within(customize).getByRole("radio", { name: "Paragraphs" }));
       expect(within(customize).getByRole("button", { name: "Add assistants" })).toBeVisible();

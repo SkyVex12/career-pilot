@@ -1,5 +1,20 @@
 import { useEffect, useLayoutEffect, useState, type CSSProperties, type RefObject } from "react";
 
+const OVERLAY_MENU_OPEN = "copilot:overlay-menu-open";
+
+/** Opening a top-level toolbar menu dismisses its sibling. Selects inside a panel stay local. */
+export function announceOverlayMenu(trigger: HTMLElement) {
+  document.dispatchEvent(new CustomEvent(OVERLAY_MENU_OPEN, { detail: trigger }));
+}
+
+export function onOtherOverlayMenu(trigger: HTMLElement, close: () => void) {
+  const otherOpened = (event: Event) => {
+    if ((event as CustomEvent<HTMLElement>).detail !== trigger) close();
+  };
+  document.addEventListener(OVERLAY_MENU_OPEN, otherOpened);
+  return () => document.removeEventListener(OVERLAY_MENU_OPEN, otherOpened);
+}
+
 /** A nonmodal panel anchored to its button. Outside clicks still reach their target;
  * Escape closes a nested select before the panel and returns focus to the opener. */
 export function useOverlayPopover(
@@ -52,8 +67,9 @@ export function useOverlayPopover(
       if ((event.target as Element | null)?.closest?.(".ui-dialog")) return;
       if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="combobox"][aria-expanded="true"]')) return;
       event.preventDefault();
+      const restoreFocus = document.activeElement === document.body || panel.current?.contains(document.activeElement);
       close();
-      trigger.current?.focus({ preventScroll: true });
+      if (restoreFocus) trigger.current?.focus({ preventScroll: true });
     };
     const scroll = (event: Event) => {
       const target = event.target;

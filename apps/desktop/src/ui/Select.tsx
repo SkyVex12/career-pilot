@@ -1,6 +1,8 @@
 import { Children, forwardRef, isValidElement, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type SelectHTMLAttributes } from "react";
 import { createPortal } from "react-dom";
 import { cx } from "./Button";
+import { useHoverMenu } from "./useHoverMenu";
+import { announceOverlayMenu, onOtherOverlayMenu } from "../overlayPopover";
 
 type Option = { value: string; label: string; disabled: boolean; group?: string; direction?: string; language?: string };
 function text(node: ReactNode): string {
@@ -39,15 +41,16 @@ function advanceFocus(trigger: HTMLButtonElement | null, backwards: boolean) {
 
 /** A themed select; searchLabel opts into an editable search popup for large catalogs.
  * A hidden native select preserves form values and the existing change-event API. */
-export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement> & { displayValue?: ReactNode; searchLabel?: string }>(function Select(props, forwardedRef) {
-  const { children, className, value, defaultValue, disabled, id, onChange, displayValue, searchLabel, ...rest } = props;
+export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement> & { displayValue?: ReactNode; searchLabel?: string; openOnHover?: boolean }>(function Select(props, forwardedRef) {
+  const { children, className, value, defaultValue, disabled, id, onChange, displayValue, searchLabel, openOnHover = false, ...rest } = props;
   const generated = useId();
   const listId = `${generated}-options`;
   const native = useRef<HTMLSelectElement | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
-  const [open, setOpen] = useState(false);
+  const [openMode, setOpenMode] = useState<"hover" | "active" | null>(null);
+  const open = openMode !== null;
   const [active, setActive] = useState(0);
   const [local, setLocal] = useState(defaultValue);
   const [query, setQuery] = useState("");
@@ -58,7 +61,18 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
   const enabled = options.map((o, i) => o.disabled ? -1 : i).filter(i => i >= 0);
   const visible = options.map((option, index) => ({ option, index })).filter(({ option }) => !searchLabel || searchText(`${option.label} ${option.value}`).includes(searchText(query)));
   const matching = visible.filter(({ option }) => !option.disabled).map(({ index }) => index);
-  const close = () => setOpen(false);
+  const hover = useHoverMenu({
+    onOpen: () => { if (!open) show(false, "hover"); },
+    onClose: () => { if (openMode === "hover") setOpenMode(null); },
+  }, openOnHover && !disabled);
+  const hoverEvents = openOnHover && !disabled ? { onPointerEnter: hover.onPointerEnter, onPointerLeave: hover.onPointerLeave } : {};
+  const close = () => { hover.cancel(); setOpenMode(null); };
+  useEffect(() => {
+    if (openOnHover && trigger.current) return onOtherOverlayMenu(trigger.current, () => {
+      hover.cancel();
+      setOpenMode(null);
+    });
+  }, [openOnHover, hover.cancel]);
   const choose = (index: number) => {
     const option = options[index];
     if (!option || option.disabled || !native.current) return;
@@ -68,11 +82,13 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
     close();
     trigger.current?.focus({ preventScroll: true });
   };
-  const show = (last = false) => {
+  const show = (last = false, mode: "active" | "hover" = "active") => {
     if (disabled || !enabled.length) return;
+    if (openOnHover && trigger.current) announceOverlayMenu(trigger.current);
     setQuery("");
     setActive(last ? enabled[enabled.length - 1] : enabled.includes(selected) ? selected : enabled[0]);
-    setOpen(true);
+    hover.cancel();
+    setOpenMode(mode);
   };
   useLayoutEffect(() => {
     if (!open) return;
@@ -113,7 +129,15 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
     };
   }, [open, options.length, searchLabel]);
   useEffect(() => { if (disabled) close(); }, [disabled]);
-  useEffect(() => { if (open && searchLabel) searchInput.current?.focus({ preventScroll: true }); }, [open, searchLabel]);
+  useEffect(() => { if (openMode === "active" && searchLabel) searchInput.current?.focus({ preventScroll: true }); }, [openMode, searchLabel]);
+  useEffect(() => {
+    if (openMode !== "hover") return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { hover.cancel(); setOpenMode(null); }
+    };
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+  }, [openMode, hover.cancel]);
   useEffect(() => {
     if (open) document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: "nearest" });
   }, [open, active, listId]);
@@ -137,7 +161,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
       aria-label={props["aria-label"]} aria-labelledby={props["aria-labelledby"]} aria-describedby={[props["aria-describedby"], searchLabel ? `${generated}-selected` : undefined].filter(Boolean).join(" ") || undefined}
       aria-invalid={props["aria-invalid"]} aria-required={searchLabel ? undefined : props.required} aria-expanded={open} aria-haspopup={searchLabel ? "dialog" : "listbox"}
       aria-controls={open ? searchLabel ? `${generated}-popup` : listId : undefined} aria-activedescendant={open && !searchLabel ? `${listId}-${active}` : undefined}
-      title={props.title ?? options[selected]?.label} onClick={() => open ? close() : show()}
+      {...hoverEvents} title={props.title ?? options[selected]?.label} onClick={() => openMode === "active" ? close() : show()}
       onBlur={event => { if (!searchLabel || !popup.current?.contains(event.relatedTarget)) close(); }} onKeyDown={event => {
         const { key } = event;
         if (key === "Escape") {
@@ -146,8 +170,8 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
         }
         if (["ArrowDown", "ArrowUp", "Home", "End", "Enter", " "].includes(key)) {
           event.preventDefault();
-          if (key === "Enter" || key === " ") { if (open) choose(active); else show(); return; }
-          if (!open) { show(key === "End"); return; }
+          if (!open || openMode === "hover") { show(key === "End"); return; }
+          if (key === "Enter" || key === " ") { choose(active); return; }
           const at = enabled.indexOf(active);
           const next = key === "Home" ? enabled[0] : key === "End" ? enabled[enabled.length - 1] : enabled[(at + (key === "ArrowDown" ? 1 : -1) + enabled.length) % enabled.length];
           if (next != null) setActive(next);
@@ -166,11 +190,13 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
         }
       }}><span id={searchLabel ? `${generated}-selected` : undefined}><bdi dir={options[selected]?.direction ?? "auto"} lang={options[selected]?.language}>{displayValue ?? options[selected]?.label ?? "Choose…"}</bdi></span></button>
     {open && createPortal(<div ref={popup} id={searchLabel ? `${generated}-popup` : listId} role={searchLabel ? "dialog" : "listbox"} aria-label={props["aria-label"]}
+      {...hoverEvents}
       aria-labelledby={props["aria-label"] ? undefined : id} className={cx("ui-select-menu", searchLabel && "ui-select-searchable")} style={position}
       onBlur={event => { if (searchLabel && !popup.current?.contains(event.relatedTarget) && !trigger.current?.contains(event.relatedTarget)) close(); }}
       onPointerDown={e => { if ((e.target as Element).closest('[role="option"]')) e.preventDefault(); }}>
       {searchLabel ? <>
         <div className="ui-select-search"><input ref={searchInput} type="text" role="combobox" className="ui-input" value={query}
+          onFocus={() => { if (openMode === "hover") setOpenMode("active"); }}
           aria-label={searchLabel} placeholder={searchLabel} aria-expanded="true" aria-autocomplete="list" aria-controls={listId}
           aria-activedescendant={matching.includes(active) ? `${listId}-${active}` : undefined} autoComplete="off" autoCorrect="off" spellCheck={false}
           onChange={event => {

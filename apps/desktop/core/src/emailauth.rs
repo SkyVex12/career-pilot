@@ -251,6 +251,10 @@ fn token_of(tokens: &TokenResponse) -> Token {
 }
 
 impl TokenProvider for EmailTokenProvider {
+    fn stored_login_id(&self) -> Option<String> {
+        crate::auth::stored_login_id(self.store.as_ref(), &self.refresh_key())
+    }
+
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
         Box::pin(self.token(false))
     }

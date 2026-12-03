@@ -9,7 +9,7 @@ type HoverMenuOptions = {
 };
 
 /** Share these handlers between a menu trigger and its panel, including portals. */
-export function useHoverMenu(options: HoverMenuOptions) {
+export function useHoverMenu(options: HoverMenuOptions, enabled = true) {
   const latest = useRef(options);
   latest.current = options;
   const opening = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -41,6 +41,7 @@ export function useHoverMenu(options: HoverMenuOptions) {
   }, [cancel]);
 
   useEffect(() => {
+    if (!enabled) return;
     const blur = () => {
       cancel();
       latest.current.onClose();
@@ -50,7 +51,7 @@ export function useHoverMenu(options: HoverMenuOptions) {
       cancel();
       window.removeEventListener("blur", blur);
     };
-  }, [cancel]);
+  }, [cancel, enabled]);
 
   return { onPointerEnter, onPointerLeave, cancel };
 }

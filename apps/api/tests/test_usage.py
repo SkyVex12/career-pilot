@@ -551,3 +551,125 @@ async def test_usage_totals_count_only_committed_connected_ranges(api: Api) -> N
     # Repeated reads cannot advance time without another accepted checkpoint.
     later = (await api.client.get(f"/v1/usage/totals?session_id={sid}", headers=headers)).json()
     assert later["session_seconds"] == data["session_seconds"]
+
+
+async def test_time_history_records_assignment_deltas_and_real_usage_with_stable_pages(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uid, headers = api.user()
+    other, other_headers = api.user()
+    path = "/v1/usage/history"
+    assert (await api.client.get(path)).status_code == 401
+    for auth in (headers, other_headers):
+        empty = await api.client.get(path, headers=auth)
+        assert empty.json() == {"items": [], "next_cursor": None}
+
+    monkeypatch.setattr(api.svc.settings, "usage_admin_token", SecretStr("test-time-admin"))
+    admin = {"Authorization": "Bearer test-time-admin"}
+    for minutes in (10, 10, 7):
+        edit = await api.client.put(
+            f"/v1/admin/accounts/{uid}/minutes", headers=admin, json={"assigned_minutes": minutes}
+        )
+        assert edit.status_code == 200
+    at = datetime(2020, 5, 8, 12, tzinfo=UTC)
+    sid = await measured_interval(api, uid, uid, at, at + timedelta(seconds=8.5))
+    other_sid = await measured_interval(api, uid, other, at, at + timedelta(seconds=12))
+    deleted = await measured_interval(api, uid, uid, at, at + timedelta(seconds=1.25))
+    await api.admin.execute("delete from app.sessions where id=$1", deleted)
+    async with api.admin.transaction():
+        await api.admin.execute("select set_config('app.user_id',$1,true)", str(uid))
+        # The checkpoint arrived late. Only the new 2.25 seconds count, and the
+        # existing row's chronological position stays anchored to its first event.
+        await usage.record_interval(
+            api.admin, workspace_id=uid, payer_account_id=uid, session_id=sid, event_id=uuid4(),
+            started_at=at-timedelta(seconds=2.25), ended_at=at+timedelta(seconds=1),
+            price=usage.UsagePrice(currency="USD", rate_minor_per_hour=500, version="live-usd-v1"),
+        )  # fmt: skip
+    # A wall-clock legacy estimate does not consume minutes.
+    await api.admin.execute(
+        "insert into app.sessions (id,user_id,mode,started_at,ended_at,store_transcript)"
+        " values ($1,$2,'interview',$3,$4,false)",
+        uuid4(),
+        uid,
+        at,
+        at + timedelta(minutes=20),
+    )
+
+    params = {"limit": "1", "account_id": str(uid)}
+    seen = []
+    while True:
+        response = await api.client.get(
+            path, headers={**headers, "X-Copilot-Profile": str(other)}, params=params
+        )
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "private, no-store"
+        page = response.json()
+        seen.extend(page["items"])
+        if not page["next_cursor"]:
+            break
+        if len(seen) == 1:
+            foreign = await api.client.get(
+                path, headers=other_headers, params={"cursor": page["next_cursor"]}
+            )
+            assert foreign.status_code == 422
+        params["cursor"] = page["next_cursor"]
+    assert [item["delta_seconds"] for item in seen[:2]] == [-180, 600]
+    assert all(item["kind"] == "allocation" and item["mode"] is None for item in seen[:2])
+    assert [row["id"] for row in seen[2:]] == sorted([str(sid), str(deleted)], reverse=True)
+    debits = {row["id"]: row for row in seen[2:]}
+    assert all(row["kind"] == "live_usage" for row in debits.values())
+    assert all(datetime.fromisoformat(row["occurred_at"]) == at for row in debits.values())
+    assert (debits[str(sid)]["delta_seconds"], debits[str(sid)]["mode"]) == (-10.75, "interview")
+    assert (debits[str(deleted)]["delta_seconds"], debits[str(deleted)]["mode"]) == (-1.25, None)
+    totals = (await api.client.get("/v1/usage/totals", headers=headers)).json()
+    assert sum(-row["delta_seconds"] for row in debits.values()) == totals["total_seconds"]
+
+    private = await api.admin.execute(
+        "update app.sessions set private_context_account_id=$2 where id=$1", sid, other
+    )
+    assert private == "UPDATE 1"
+    after = (await api.client.get(path, headers=headers)).json()["items"]
+    assert next(row for row in after if row["id"] == str(sid))["mode"] is None
+    [theirs] = (await api.client.get(path, headers=other_headers)).json()["items"]
+    assert (theirs["id"], theirs["mode"], theirs["delta_seconds"]) == (str(other_sid), None, -12)
+    assert (
+        await api.client.get(path, headers=headers, params={"account_id": str(other)})
+    ).status_code == 409
+    for malformed in ({"cursor": "%"}, {"cursor": ""}, {"limit": 0}, {"limit": 101}):
+        assert (await api.client.get(path, headers=headers, params=malformed)).status_code == 422
+    async with api.svc.tx(Principal(other, "Other", None)) as conn:
+        assert await conn.fetchval("select count(*) from app.minute_allocation_changes") == 0
+        assert not await conn.fetchval(
+            "select has_table_privilege(current_user,'app.minute_allocation_changes',"
+            "'INSERT,UPDATE,DELETE')"
+        )
+
+
+async def test_time_history_keeps_usage_after_linked_workspace_access_ends(api: Api) -> None:
+    payer, headers = api.user()
+    owner, owner_headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    await api.client.get("/v1/me", headers=owner_headers)
+    person = str(uuid4())
+    workspace = await profiles.ensure(
+        api.svc.pool, Principal(owner, "Owner", None), person, "Linked workspace"
+    )
+    assert (
+        await profiles.ensure(
+            api.svc.pool, Principal(payer, "Member", None), person, "Linked workspace"
+        )
+        == workspace
+    )
+    at = datetime(2022, 1, 1, tzinfo=UTC)
+    sid = await measured_interval(api, workspace, payer, at, at + timedelta(seconds=60))
+    await api.admin.execute("update app.sessions set mode='standup' where id=$1", sid)
+    [visible] = (await api.client.get("/v1/usage/history", headers=headers)).json()["items"]
+    assert (visible["mode"], visible["delta_seconds"]) == ("standup", -60)
+    await api.admin.execute(
+        "update app.workspace_memberships set status='revoked'"
+        " where workspace_id=$1 and account_id=$2",
+        workspace,
+        payer,
+    )
+    [redacted] = (await api.client.get("/v1/usage/history", headers=headers)).json()["items"]
+    assert redacted == {**visible, "mode": None}

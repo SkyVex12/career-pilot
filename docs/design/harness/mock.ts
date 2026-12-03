@@ -25,6 +25,13 @@ const usageStartedAt = Date.now();
 const long = data === "long";
 const empty = data === "empty";
 
+const fixtureAccounts = {
+  alex: { id: "7b5d7049-1a3b-45ce-bb95-adfa06049844", email: "alex@example.com" },
+  sam: { id: "afcf9e19-e0ef-48f3-9940-9c2f3793cb62", email: "sam@example.com" },
+};
+let signedIn: keyof typeof fixtureAccounts | null = data === "signedout" ? null : "alex";
+let accountRevision = 0;
+
 // The overlay's view prefs live in localStorage; set them before the app reads them.
 try {
   localStorage.setItem("overlay.layout", q.get("layout") ?? "split");
@@ -144,6 +151,11 @@ async function play(wordMs = 45): Promise<void> {
 }
 (window as unknown as { __harness: unknown }).__harness = {
   play,
+  switchAccount: async (account: keyof typeof fixtureAccounts | null) => {
+    signedIn = account;
+    accountRevision++;
+    await emit("copilot://settings", String(accountRevision));
+  },
   end: () => emit("copilot://event", ev({ kind: "stopped", reason: "ended" })),
   server: (state: ServerState) => emit("copilot://server", state),
   update: (state: UpdateState) => emit("copilot://update", state),
@@ -156,7 +168,7 @@ const audioSettings: Pick<SettingsView["settings"], AudioPreference["key"]> = {
 };
 
 function settingsView(): SettingsView {
-  const ready = data !== "signedout";
+  const ready = signedIn !== null;
   const dev = q.get("dev") === "1";
   return {
     settings: {
@@ -189,7 +201,9 @@ function settingsView(): SettingsView {
     version: "0.1.16",
     release: dev ? null : { stage: "stage0", api_url: "http://stage.example.com/v1" },
     dev_token_set: dev,
-    signed_in_as: ready ? "alex@example.com" : null,
+    account_scope: String(accountRevision),
+    signed_in_as: signedIn ? fixtureAccounts[signedIn].email : null,
+    signed_in_with: signedIn ? "email" : null,
     ready,
     warnings: [],
     updates: { enabled: !dev, checked_at: Date.now() - 3_600_000 },
@@ -200,6 +214,81 @@ function settingsView(): SettingsView {
 const never = () => new Promise<never>(() => {});
 
 const savedNotes = new Map<string, string>();
+
+type FixtureNote = { id: string; title: string; body: string; revision: number; updated_at: string };
+
+// The fictional server survives a harness reload, within this browser tab.
+function overlayNotes(method: string, path: string, body: unknown) {
+  const url = new URL(path, location.origin);
+  if (!signedIn) throw "Sign in to access notes (HTTP 401)";
+  const accountId = fixtureAccounts[signedIn].id;
+  const input = (body ?? {}) as Partial<FixtureNote> & { account_id?: string };
+  const expected = input.account_id ?? url.searchParams.get("account_id");
+  if (expected && expected !== accountId) throw "Account changed (HTTP 409)";
+  const key = `harness.overlayNotes.${accountId}`;
+  const notes: FixtureNote[] = JSON.parse(sessionStorage.getItem(key) ?? "[]");
+  const id = url.pathname.split("/")[3];
+  if (method === "GET") return { account_id: accountId, limit: 30, notes };
+  const current = notes.find(note => note.id === (id ?? input.id));
+  if (method === "POST" && current) {
+    if (input.title === current.title && input.body === current.body) return current;
+    throw "Note already exists (HTTP 409)";
+  }
+  if (method === "POST" && notes.length >= 30) throw "Note limit reached (HTTP 409)";
+  if (method !== "POST" && !current) throw "Note not found (HTTP 404)";
+  if (current && current.revision !== Number(input.revision ?? url.searchParams.get("revision"))) {
+    throw "Note changed (HTTP 409)";
+  }
+  const others = notes.filter(note => note !== current);
+  if (method === "DELETE") {
+    sessionStorage.setItem(key, JSON.stringify(others));
+    return { deleted: true };
+  }
+  const note = {
+    id: id ?? input.id, title: input.title ?? "", body: input.body ?? "",
+    revision: (current?.revision ?? 0) + 1, updated_at: new Date().toISOString(),
+  };
+  sessionStorage.setItem(key, JSON.stringify([note, ...others]));
+  return note;
+}
+
+function sessionHistory(path: string) {
+  const params = new URL(path, location.origin).searchParams;
+  const sessions = empty ? [] : fx.sessions(long);
+  if (sessions.length && ["midcall", "stream", "degraded", "reconnecting"].includes(call)) {
+    sessions.unshift({ ...sessions[0], id: "live-1", started_at: new Date(usageStartedAt - 90_000).toISOString(), ended_at: null, billed_seconds: 0, status: "live" });
+  }
+  const active = sessions.filter(s => !s.ended_at).length;
+  const counts = { total: sessions.length, active, completed: sessions.length - active };
+  const state = params.get("state");
+  const kind = params.get("kind");
+  const oldest = params.get("order") === "oldest";
+  const ordered = sessions
+    .filter(s => state === "active" ? !s.ended_at : state === "completed" ? !!s.ended_at : true)
+    .filter(s => kind === "work" ? s.mode !== "interview" : kind === "interview" ? s.mode === "interview" : true)
+    .sort((a, b) => {
+      const byDate = (a.started_at ?? "").localeCompare(b.started_at ?? "") || a.id.localeCompare(b.id);
+      return oldest ? byDate : -byDate;
+    });
+  const cursor = params.get("cursor");
+  const before = params.get("before");
+  const remaining = cursor ? ordered.slice(ordered.findIndex(s => s.id === cursor) + 1)
+    : before ? ordered.filter(s => s.started_at && (oldest ? s.started_at > before : s.started_at < before)) : ordered;
+  const page = remaining.slice(0, Number(params.get("limit") ?? 20));
+  const next = page.length < remaining.length ? page[page.length - 1] : undefined;
+  const applications = fx.applications(long);
+  const employers = fx.employers(long);
+  return {
+    sessions: page.map(s => {
+      const job = applications.find(a => a.id === s.job_id);
+      const employer = employers.find(e => e.id === s.employer_id);
+      return { ...s, job_title: job?.role ?? employer?.title ?? null, company: job?.company ?? employer?.name ?? null };
+    }),
+    next_before: next?.started_at ?? null,
+    next_cursor: next?.id ?? null,
+    ...(params.get("include_counts") === "true" && !cursor && !before ? { counts } : {}),
+  };
+}
 
 function rest(method: string, path: string, body?: unknown): unknown {
   if (data === "loading") return never();
@@ -222,6 +311,16 @@ function rest(method: string, path: string, body?: unknown): unknown {
     return {};
   }
   if (p === "/me") return { id: "u1", email: "alex@example.com", display_name: "Alex Rivera", plan: "beta" };
+  if (p === "/usage/history") {
+    if (!signedIn) throw "Sign in to access credit activity (HTTP 401)";
+    const items = [
+      { id: "ledger-4", kind: "live_usage", occurred_at: "2026-12-01T16:30:00Z", delta_seconds: -90, mode: "interview" },
+      { id: "ledger-3", kind: "live_usage", occurred_at: "2026-11-30T17:00:00Z", delta_seconds: -3600, mode: "meeting" },
+      { id: "ledger-2", kind: "live_usage", occurred_at: "2026-11-29T15:30:00Z", delta_seconds: -5400, mode: "standup" },
+      { id: "ledger-1", kind: "allocation", occurred_at: "2026-11-28T16:00:00Z", delta_seconds: 18_000, mode: null },
+    ];
+    return { items: empty ? [] : items, next_cursor: null };
+  }
   if (p === "/usage/totals") {
     const sessionId = new URLSearchParams(path.split("?")[1]).get("session_id");
     const seconds = 90 + (["midcall", "stream", "degraded"].includes(call) ? Math.floor((Date.now() - usageStartedAt) / 1000) : 0);
@@ -245,7 +344,7 @@ function rest(method: string, path: string, body?: unknown): unknown {
   if (m(/^\/applications\/([^/]+)$/)) return fx.applicationDetail(m(/^\/applications\/([^/]+)$/)![1], long);
   if (p === "/interviews") return { interviews: empty ? [] : fx.interviews(long) };
   if (p === "/resumes") return empty ? { base: null, versions: [] } : fx.resumes(long);
-  if (p === "/sessions") return { sessions: empty ? [] : fx.sessions(long), next_before: long ? "x" : null };
+  if (p === "/sessions") return sessionHistory(path);
   if (p === "/sessions/live") return { sessions: [] };
   if (m(/^\/sessions\/([^/]+)\/replay$/)) return fx.replay(m(/^\/sessions\/([^/]+)\/replay$/)![1]);
   if (m(/^\/sessions\/([^/]+)\/transcript$/)) return { stored: true, segments: fx.replay("x").segments };
@@ -313,6 +412,12 @@ mockIPC(
       case "set_window_click_through":
       case "set_click_through": return updateWindowPrefs({ click_through: Boolean(a.on) });
       case "api_call":
+        if (/^\/me\/overlay-notes(?:[/?]|$)/.test(String(a.path))) {
+          if (a.accountScope !== String(accountRevision)) throw "Account changed";
+          if (data === "loading") return never();
+          if (data === "error") throw "The API did not answer (HTTP 502)";
+          return overlayNotes(String(a.method), String(a.path), a.body);
+        }
         return rest(String(a.method), String(a.path), a.body);
       default:
         // Every other command (start, end, hotkeys, feedback…) succeeds and does nothing.
