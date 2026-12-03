@@ -17,6 +17,34 @@ const event = {
   account_label: "Work account", instance_id: "review", title: "Design review",
 };
 
+it("schedules a CoRuby call from a day or a half-hour slot without a connected provider", async () => {
+  const onCreate = vi.fn();
+  ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [] }));
+  render(<SyncedCalendar refreshKey={0} onRefresh={vi.fn()} refreshing={false} onCreate={onCreate} />);
+  const user = userEvent.setup();
+  const day = localDay(), label = new Intl.DateTimeFormat(undefined, { dateStyle: "full" }).format(day);
+  const expected = (hour: number, minute: number) => {
+    const start = localDay(0, hour);
+    start.setMinutes(minute);
+    return { start: start.toISOString(), end: new Date(start.getTime() + 30 * 60000).toISOString() };
+  };
+  await user.click(screen.getByRole("button", { name: "Schedule a call" }));
+  expect(onCreate).toHaveBeenLastCalledWith(expected(9, 0));
+  await user.dblClick(screen.getByRole("button", { name: label + ", 0 events" }));
+  expect(onCreate).toHaveBeenCalledTimes(2);
+  await user.click(screen.getByRole("button", { name: "Week" }));
+  const choices = within(screen.getByRole("group", { name: label }));
+  const halfHour = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+  const slot = (hour: number, minute: number) => choices.getByRole("button", {
+    name: "Schedule a call on " + label + " at " + halfHour.format(new Date(expected(hour, minute).start)),
+  });
+  await user.click(slot(13, 30));
+  expect(onCreate).toHaveBeenLastCalledWith(expected(13, 30));
+  await user.keyboard("{ArrowDown}{Enter}");
+  expect(onCreate).toHaveBeenLastCalledWith(expected(14, 0));
+  expect(ipc.apiCalls("POST")).toHaveLength(0);
+});
+
 it("combines selected accounts in the day agenda and respects exclusive end dates", async () => {
   ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [
     { ...event, start: localDay(0, 10).toISOString(), end: localDay(0, 11).toISOString(), all_day: false, is_recurring: true },

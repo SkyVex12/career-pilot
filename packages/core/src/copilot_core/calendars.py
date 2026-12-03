@@ -3,10 +3,12 @@
 import base64
 import hashlib
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from itertools import groupby
 from typing import Any, Literal, NotRequired, TypedDict, cast
@@ -91,6 +93,7 @@ class CalendarError(Exception):
         self.temporary = temporary
         self.reauthorize = reauthorize
         self.status = status
+        self.retry_after: int | None = None
 
 
 @dataclass(frozen=True)
@@ -287,6 +290,13 @@ def normalize_event(
         result["end_date"] = str(end_time.get("date") or end_time["dateTime"])[:10]
     if result["series_id"] and (original := _original_series_start(provider, event)):
         result["series_start"] = original
+    version = event.get("etag" if provider == "google" else "changeKey")
+    if isinstance(version, str) and 0 < len(version) <= 1024:
+        result["source_version"] = version
+    if provider == "google" and ("attachments" in event or version):
+        result["has_attachments"] = bool(event.get("attachments"))
+    elif provider == "outlook" and isinstance(event.get("hasAttachments"), bool):
+        result["has_attachments"] = event["hasAttachments"]
     return result
 
 
@@ -397,9 +407,9 @@ def _provider_error(provider: Provider, stage: Stage, response: httpx2.Response)
         aadsts,
         reason,
     )
-    if provider == "google" and stage == "event_list":
+    if provider == "google" and stage in ("calendar_list", "event_list", "event_detail"):
         google_error = _google_event_list_error(status, body, reason)
-        if google_error is not None:
+        if google_error is not None and (stage == "event_list" or google_error.status == 429):
             return google_error
     if stage == "event_detail" and status in (404, 410):
         return CalendarError("This event is no longer available in the calendar.", status=404)
@@ -746,6 +756,22 @@ def provider_object(raw: object) -> dict[str, Any]:
     return cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
 
 
+def _retry_delay(value: str) -> int | None:
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        seconds = int(value)
+    elif 0 < len(value) <= 128:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                return None
+            seconds = math.ceil((date - datetime.now(UTC)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    else:
+        return None
+    return max(1, min(seconds, 2**31 - 1))
+
+
 def _contact_label(raw: object, google: bool) -> str | None:
     contact = (
         provider_object(raw)
@@ -772,7 +798,10 @@ class CalendarClient:
                 "Calendar provider is unavailable; cached meetings remain available", temporary=True
             ) from None
         if response.status_code >= 400:
-            raise _provider_error(self.config.provider, stage, response)
+            failure = _provider_error(self.config.provider, stage, response)
+            if failure.status == 429:
+                failure.retry_after = _retry_delay(response.headers.get("Retry-After", ""))
+            raise failure
         try:
             body = response.json()
         except ValueError as error:
@@ -980,7 +1009,7 @@ class CalendarClient:
             {
                 "fields": (
                     "nextPageToken,items(id,status,summary,start,end,recurringEventId,originalStartTime,"
-                    "attendees(self,responseStatus))"
+                    "attendees(self,responseStatus),etag,attachments(fileId))"
                 ),
                 "timeMin": start.isoformat(),
                 "timeMax": end.isoformat(),
@@ -995,7 +1024,7 @@ class CalendarClient:
                 "$top": "250",
                 "$select": (
                     "id,subject,start,end,isAllDay,isCancelled,responseStatus,seriesMasterId,"
-                    "originalStart,originalStartTimeZone"
+                    "originalStart,originalStartTimeZone,changeKey,hasAttachments"
                 ),
             }
         )

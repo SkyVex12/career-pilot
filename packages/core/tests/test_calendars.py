@@ -192,6 +192,66 @@ async def test_pagination_expands_recurrence_deduplicates_cancellation_and_escap
     assert all(request.method == "GET" for request in calls)
 
 
+@pytest.mark.parametrize(
+    ("provider", "data", "field"),
+    [
+        (
+            "google",
+            {"etag": "rev", "attachments": [{"fileId": "private-file"}]},
+            "attachments(fileId)",
+        ),
+        ("outlook", {"changeKey": "rev", "hasAttachments": True}, "hasAttachments"),
+    ],
+)
+async def test_sync_requests_only_attachment_hint_and_revision(provider, data, field) -> None:
+    def handle(request):
+        assert field in request.url.params.get("fields", request.url.params.get("$select"))
+        return httpx2.Response(
+            200, json={"items" if provider == "google" else "value": [event(**data)]}
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        now = datetime.now(UTC)
+        rows = await CalendarClient(config(provider), http).events(
+            "token", "selected", now, now + timedelta(days=1)
+        )
+    assert rows[0]["has_attachments"]
+    assert rows[0]["source_version"] == "rev"
+    assert "private-file" not in repr(rows)
+
+
+@pytest.mark.parametrize(("header", "expected"), [("71", 71), ("invalid", None), ("", None)])
+async def test_provider_retry_after_supplied_only_for_valid_throttle(header, expected) -> None:
+    def handle(request):
+        return httpx2.Response(429, headers={"Retry-After": header})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        with pytest.raises(CalendarError) as failure:
+            await CalendarClient(config(), http).calendars("token")
+    assert failure.value.status == 429
+    assert failure.value.retry_after == expected
+
+
+async def test_google_calendar_list_quota_403_retains_grant_and_honors_retry_after() -> None:
+    def limited(request):
+        return httpx2.Response(
+            403,
+            headers={"Retry-After": "18"},
+            json={
+                "error": {
+                    "errors": [{"reason": "userRateLimitExceeded"}],
+                }
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(limited)) as http:
+        with pytest.raises(CalendarError) as failure:
+            await CalendarClient(config(), http).calendars("token")
+    assert failure.value.status == 429
+    assert not failure.value.reauthorize
+    assert failure.value.retry_after == 18
+
+
 async def test_single_google_event_plain_text_details_and_video_entry() -> None:
     requests = []
 

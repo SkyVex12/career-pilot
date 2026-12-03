@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 
+from copilot_api import calendar_sync
 from copilot_api.calendar_page import calendar_connected_page
 from copilot_api.deps import Services
 from copilot_api.routes import calendar
@@ -65,6 +66,18 @@ async def test_disconnected_callback_cannot_exchange_code(monkeypatch) -> None:
     provider.assert_not_called()
 
 
+async def test_long_running_duplicate_sync_reports_pending_without_starting_provider(monkeypatch):
+    monkeypatch.setattr(calendar_sync, "JOIN_SECONDS", 0.01)
+    store = SimpleNamespace(
+        eval=AsyncMock(return_value=[b"join", b"inflight"]), get=AsyncMock(return_value=None)
+    )
+    refresh = AsyncMock()
+    assert await calendar_sync.run_sync(store, uuid4(), True, ["cal"], refresh) == {
+        "sync_in_progress": True
+    }
+    refresh.assert_not_awaited()
+
+
 async def test_removed_profile_cannot_finish_authorization(monkeypatch) -> None:
     svc = cast(Services, SimpleNamespace(valkey=OneUseStore(pending()), pool=object()))
     monkeypatch.setattr(profiles, "resolve", AsyncMock(side_effect=profiles.ProfileError("gone")))
@@ -105,7 +118,9 @@ async def test_disconnect_commits_deletion_before_failed_remote_revocation(monke
 
 
 async def test_sync_rate_limit_never_calls_provider(monkeypatch) -> None:
-    conn = SimpleNamespace(fetchrow=AsyncMock(return_value={"id": uuid4()}))
+    conn = SimpleNamespace(
+        fetchrow=AsyncMock(return_value={"id": uuid4(), "selected_calendars": []})
+    )
 
     @asynccontextmanager
     async def tx(*args):
@@ -115,9 +130,7 @@ async def test_sync_rate_limit_never_calls_provider(monkeypatch) -> None:
         Services,
         SimpleNamespace(
             tx=tx,
-            valkey=SimpleNamespace(
-                set=AsyncMock(return_value=None), ttl=AsyncMock(return_value=47)
-            ),
+            valkey=SimpleNamespace(eval=AsyncMock(return_value=[b"cooldown", 47])),
         ),
     )
     owner = Principal(uuid4(), "owner", None)
@@ -129,7 +142,7 @@ async def test_sync_rate_limit_never_calls_provider(monkeypatch) -> None:
     provider = AsyncMock()
     monkeypatch.setattr(calendar, "provider_http", provider)
     with pytest.raises(HTTPException) as failure:
-        await calendar.sync("google", svc, owner, owner)
+        await calendar.sync("google", svc, owner, owner, BackgroundTasks())
     assert failure.value.status_code == 429
     assert failure.value.headers == {"Retry-After": "47"}
     provider.assert_not_called()

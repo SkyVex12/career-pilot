@@ -50,6 +50,8 @@ PRIVATE_API_TABLES = {
     "calendar_meeting_context",
     "calendar_series_setup",
     "calendar_event_materials",
+    "calendar_appointments",
+    "calendar_appointment_setups",
     "companion_attachments",
 }
 NO_RLS_TABLES = {"job_runs", "career_os_people"}
@@ -78,6 +80,7 @@ class World:
     context_id: uuid.UUID = field(default_factory=uuid.uuid4)
     context_version_id: uuid.UUID = field(default_factory=uuid.uuid4)
     calendar_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    appointment_id: uuid.UUID = field(default_factory=uuid.uuid4)
 
 
 NOW = datetime(2026, 10, 5, 15, 0, tzinfo=UTC)
@@ -391,6 +394,21 @@ ROWS.update(
             "content_enc": b"ciphertext",
             "key_version": 1,
         },
+        "calendar_appointments": lambda w, n: {
+            "account_id": w.user_id,
+            "id": _id(w, n, w.appointment_id),
+            "title_enc": b"ciphertext",
+            "key_version": 1,
+            "starts_at": NOW,
+            "ends_at": NOW + timedelta(hours=1),
+        },
+        "calendar_appointment_setups": lambda w, n: {
+            "account_id": w.user_id,
+            "appointment_id": w.appointment_id,
+            "profile_id": w.user_id,
+            "context_enc": b"ciphertext",
+            "key_version": 1,
+        },
         "companion_attachments": lambda w, n: {
             "id": uuid.uuid4(),
             "user_id": w.user_id,
@@ -442,6 +460,8 @@ def tenant_column(table: str) -> str:
                 "context_brief_versions",
                 "calendar_series_setup",
                 "calendar_event_materials",
+                "calendar_appointments",
+                "calendar_appointment_setups",
             }
             else "user_id"
         )
@@ -879,6 +899,7 @@ REFERENCES = [
     ("calendar_meeting_context", "connection_id", "calendar_connections"),
     ("calendar_series_setup", "connection_id", "calendar_connections"),
     ("calendar_event_materials", "connection_id", "calendar_connections"),
+    ("calendar_appointment_setups", "appointment_id", "calendar_appointments"),
     ("interviews", "job_id", "applications"),
     ("memory_edges", "src", "memory_nodes"),
     ("memory_edges", "dst", "memory_nodes"),
@@ -915,6 +936,7 @@ def parent_id(w: World, parent: str) -> uuid.UUID:
         "ask_conversations": w.conversation_id,
         "practice_sessions": w.practice_id,
         "calendar_connections": w.calendar_id,
+        "calendar_appointments": w.appointment_id,
         "applications": w.job_id,
         "resume_versions": w.resume_version_id,
         "documents": w.document_id,
@@ -945,7 +967,14 @@ async def test_cannot_insert_reference_to_another_users_row(
     db: Db, role: str, child: str, column: str, parent: str
 ) -> None:
     own = ROWS[child](db.a, 3) | {column: parent_id(db.a, parent)}
-    _, _, err = await as_user(db, role, db.a, insert_sql(child, own), *own.values())
+    sql = insert_sql(child, own)
+    if child == "calendar_appointment_setups":
+        # The seeded appointment already has its one allowed setup in this profile.
+        sql += (
+            " on conflict(account_id,appointment_id,profile_id)"
+            " do update set context_enc=excluded.context_enc"
+        )
+    _, _, err = await as_user(db, role, db.a, sql, *own.values())
     if not can_write(role, child):
         assert err == INSUFFICIENT_PRIVILEGE
         return

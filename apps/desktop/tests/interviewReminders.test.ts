@@ -35,6 +35,12 @@ describe("interview reminders", () => {
     expect(await buildInterviewReminderPlan([{ ...event, title, setup_mode }], now)).toHaveLength(expected ? 3 : 0);
   });
 
+  it("schedules reminders for a CoRuby interview before any external calendar is connected", async () => {
+    const local: InterviewReminderEvent = { ...event, provider: "coruby", calendar_id: "local",
+      title: "Panel with hiring team", setup_mode: "interview" };
+    expect((await buildInterviewReminderPlan([local], now)).map(item => item.minutesBefore)).toEqual([15, 10, 5]);
+  });
+
   it.each([
     [16, [15, 10, 5]], [15, [10, 5]], [12, [10, 5]], [10, [5]], [5, []], [0, []], [-10, []],
   ] as const)("plans only still-future alerts when refreshed %i minutes before the interview", async (remaining, leads) => {

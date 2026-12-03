@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { request } from "./api";
+import { request, type WorkspaceRequestScope } from "./api";
 import type { CalendarEvent } from "./calendarEvents";
-import { Button, IconButton } from "./ui";
+import { Button, IconButton, Switch } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./calendarEventMaterials.css";
 
@@ -17,6 +17,7 @@ type MaterialStatus = {
 };
 type Props = {
   event: CalendarEvent; access?: EventAccess; authorizingDisabled?: boolean;
+  workspaceScope?: WorkspaceRequestScope;
   onRequestAccess?: (connectionId: string, permission: EventPermission) => void;
   onSavingChange: (saving: boolean) => void;
 };
@@ -25,94 +26,90 @@ const fileStatusLabels: Record<FileStatus, string> = {
   imported: "Included", unavailable: "Couldn’t read file", unsupported: "Unsupported format",
 };
 
-function invitationStatus(materials: MaterialStatus) {
-  if (materials.invitation_included) return "Invitation included in this call.";
-  if (materials.auto_import_materials) return "The invitation will be imported when you start this call.";
-  return materials.imported ? "Invitation text unavailable." : "Automatic import is off for this event.";
+function automaticEnabled(materials: MaterialStatus) {
+  return materials.imported || materials.auto_import_materials;
 }
 
-function MaterialControls({ event, access, onRequestAccess, authorizingDisabled, onSavingChange }: Props) {
+export function CalendarEventMaterials({ event, access, workspaceScope, onRequestAccess, authorizingDisabled, onSavingChange }: Props) {
   const query = new URLSearchParams({ connection_id: event.connection_id, calendar_id: event.calendar_id, instance_id: event.instance_id });
   const path = `/calendars/${event.provider}/materials?${query}`;
   const [manifest, setManifest] = useState<MaterialStatus | null>(null);
-  const [saving, setSaving] = useState(false), [pendingRead, setPendingRead] = useState(true);
-  const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState(true), [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const writing = useRef(false), alive = useRef(true);
+  const generation = useRef(0);
+  const preferenceWrite = useRef<Promise<MaterialStatus> | null>(null);
   const filesRevision = (access?.event_files?.revision ?? 0) + (event.provider === "outlook" ? access?.invitation?.revision ?? 0 : 0);
-  useEffect(() => {
-    alive.current = true;
-    return () => { alive.current = false; if (writing.current) onSavingChange(false); };
-  }, [onSavingChange]);
-  useEffect(() => {
-    let current = true;
-    setPendingRead(true); setError(null);
-    void request<MaterialStatus>("GET", path, undefined, { refresh: true }).then(value => {
-      if (current) setManifest(value);
-    }).catch(() => {
-      if (current) setError("Couldn’t load call materials. Try again.");
-    }).finally(() => {
-      if (current) setPendingRead(false);
-    });
-    return () => { current = false; };
-  }, [path, attempt, filesRevision]);
 
-  const update = async (method: "POST" | "DELETE") => {
-    if (writing.current || pendingRead) return;
-    writing.current = true; setSaving(true); onSavingChange(true); setError(null);
+  useEffect(() => {
+    const ticket = ++generation.current;
+    const current = () => generation.current === ticket;
+    setBusy(true); onSavingChange(true); setError(null);
+    const sync = async () => {
+      try {
+        // Consent may complete while an opt-out is being saved. Read the committed preference.
+        if (preferenceWrite.current) await preferenceWrite.current.catch(() => {});
+        if (!current()) return;
+        const saved = await request<MaterialStatus>("GET", path, undefined, { refresh: true, workspaceScope });
+        if (!current()) return;
+        setManifest(saved);
+        if (!automaticEnabled(saved)) return;
+        const latest = await request<MaterialStatus>("POST", path, { automatic: true }, { workspaceScope });
+        if (current()) setManifest(latest);
+      } catch {
+        if (current()) setError("Couldn’t sync call materials.");
+      } finally {
+        if (current()) { setBusy(false); onSavingChange(false); }
+      }
+    };
+    void sync();
+    return () => { generation.current++; onSavingChange(false); };
+  }, [path, filesRevision, attempt, onSavingChange, workspaceScope]);
+
+  const changePreference = async (enable: boolean) => {
+    if (busy || preferenceWrite.current) return;
+    const ticket = generation.current;
+    setBusy(true); onSavingChange(true); setError(null);
+    const pending = request<MaterialStatus>(enable ? "POST" : "DELETE", path, enable ? {} : undefined, { workspaceScope });
+    preferenceWrite.current = pending;
     try {
-      const updated = await request<MaterialStatus>(method, path, method === "POST" ? {} : undefined);
-      if (alive.current) setManifest(updated);
+      const saved = await pending;
+      if (generation.current === ticket) setManifest(saved);
     } catch {
-      if (alive.current) setError("Couldn’t update call materials. Try again.");
+      if (generation.current === ticket) setError("Couldn’t change automatic sync. Try the switch again.");
     } finally {
-      writing.current = false;
-      if (alive.current) { setSaving(false); onSavingChange(false); }
+      preferenceWrite.current = null;
+      if (generation.current === ticket) { setBusy(false); onSavingChange(false); }
     }
   };
-  const consentWaiting = Object.values(access ?? {}).some(result => result?.status === "waiting");
-  const disabled = pendingRead || saving || Boolean(authorizingDisabled) || consentWaiting;
-  return <div className="event-materials-body">
-    {pendingRead && <p role="status">Loading call materials…</p>}
-    {error && <div className="event-materials-row"><p role="alert">{error}</p>
-      {!saving && <IconButton size="sm" label="Reload call materials" icon={<Icon name="refresh" size={15} />} onClick={() => setAttempt(a => a + 1)} />}
-    </div>}
-    {manifest && <>
-      <div className="event-materials-row">
-        <h4>Invitation and files</h4>
-        <div className="event-materials-actions">
-          {manifest.imported ? <IconButton size="sm" label="Refresh call materials" disabled={disabled} icon={<Icon name="refresh" size={15} />} onClick={() => void update("POST")} />
-            : <Button size="sm" disabled={disabled} icon={<Icon name="plus" size={15} />} onClick={() => void update("POST")}>Import</Button>}
-          {manifest.imported && <IconButton size="sm" label="Remove call materials"
-            disabled={disabled} icon={<Icon name="trash" size={15} />} onClick={() => void update("DELETE")} />}
-        </div>
-      </div>
-      <div className="event-materials-row"><p>{invitationStatus(manifest)}</p>
-        {manifest.auto_import_materials && <Button size="sm" variant="link" aria-label="Turn off automatic import for this event"
-          disabled={disabled} onClick={() => void update("DELETE")}>Turn off</Button>}
-      </div>
-      {manifest.attachments.length > 0 && <ul className="event-materials-files" aria-label="Invitation attachments">{manifest.attachments.map((file, i) => <li key={`${i}-${file.name}`}>
-        <Icon name="document" size={15} /><span title={file.name}>{file.name}</span><small>{file.reason || fileStatusLabels[file.status]}</small>
-      </li>)}</ul>}
-      {manifest.attachment_warning && <p role="status">{manifest.attachment_warning}</p>}
-      {!manifest.event_files_granted && onRequestAccess && <div className="event-materials-file-access">
-        <Button size="sm" disabled={disabled} icon={<Icon name="shield" size={15} />} onClick={() => onRequestAccess(event.connection_id, "event_files")}>
-          {event.provider === "google" ? "Allow Drive files" : "Allow Outlook attachments"}
-        </Button>
-        {access?.event_files?.status === "waiting" && <p role="status">Waiting for file access…</p>}
-        {access?.event_files?.status === "failed" && <p role="alert">{access.event_files.message}</p>}
-      </div>}
-      {access?.event_files?.status === "granted" && manifest.imported && !manifest.attachments.length && <p>Refresh call materials to check for invitation files.</p>}
-      {saving && <p role="status">Updating call materials…</p>}
-      <p className="event-materials-private"><Icon name="shield" size={14} />Calls using imported materials are private to your CoRuby account.</p>
-    </>}
-  </div>;
-}
 
-export function CalendarEventMaterials(props: Props) {
-  const [visited, setVisited] = useState(false);
-  return <details className="event-materials" onToggle={e => { if (e.currentTarget.open) setVisited(true); }}>
+  const consentWaiting = Object.values(access ?? {}).some(result => result?.status === "waiting");
+  const disabled = busy || Boolean(authorizingDisabled) || consentWaiting;
+  const enabled = manifest && automaticEnabled(manifest);
+  return <details className="event-materials">
     <summary><Icon name="document" size={16} /><span>Call materials</span><Icon name="chevronDown" size={15} /></summary>
-    {visited && <MaterialControls {...props} />}
+    <div className="event-materials-body">
+      {manifest && <Switch label="Sync invitation and files automatically" checked={Boolean(enabled)} disabled={disabled}
+        onChange={on => void changePreference(on)} />}
+      {busy && <p role="status">Syncing call materials…</p>}
+      {error && <div className="event-materials-row"><p role="alert">{error}</p>
+        {!busy && <IconButton size="sm" label="Retry material sync" icon={<Icon name="refresh" size={15} />} onClick={() => setAttempt(a => a + 1)} />}
+      </div>}
+      {manifest && <>
+        {manifest.invitation_included && <p>Invitation included in this call.</p>}
+        {enabled && manifest.imported && !manifest.invitation_included && <p>Invitation text unavailable.</p>}
+        {manifest.attachments.length > 0 && <ul className="event-materials-files" aria-label="Invitation attachments">{manifest.attachments.map((file, i) => <li key={`${i}-${file.name}`}>
+          <Icon name="document" size={15} /><span title={file.name}>{file.name}</span><small>{file.reason || fileStatusLabels[file.status]}</small>
+        </li>)}</ul>}
+        {manifest.attachment_warning && <p role="status">{manifest.attachment_warning}</p>}
+        {enabled && !manifest.event_files_granted && onRequestAccess && <div className="event-materials-file-access">
+          <Button size="sm" disabled={disabled} icon={<Icon name="shield" size={15} />} onClick={() => onRequestAccess(event.connection_id, "event_files")}>
+            {event.provider === "google" ? "Allow Drive files" : "Allow Outlook attachments"}
+          </Button>
+          {access?.event_files?.status === "waiting" && <p role="status">Waiting for file access…</p>}
+          {access?.event_files?.status === "failed" && <p role="alert">{access.event_files.message}</p>}
+        </div>}
+        {enabled && <p className="event-materials-private"><Icon name="shield" size={14} />Calls using imported materials are private to your CoRuby account.</p>}
+      </>}
+    </div>
   </details>;
 }

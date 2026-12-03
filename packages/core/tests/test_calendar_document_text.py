@@ -145,3 +145,35 @@ async def test_csv_unicode_and_plain_text_are_bounded():
     assert len(await extract_calendar_document("Notes.md", "", b"text " * 4000)) <= 6000
     with pytest.raises(ValueError, match="format"):
         await extract_calendar_document("Binary.zip", "application/zip", b"PK")
+
+
+@pytest.mark.parametrize(
+    ("name", "mime"),
+    [
+        ("Interview.HTML", "application/octet-stream"),
+        ("brief.htm", "text/plain"),
+        ("Notes", "Text/HTML; charset=utf-8"),
+        ("Notes.xhtml", "application/xhtml+xml"),
+    ],
+)
+async def test_html_invitation_files_extract_document_text(name, mime):
+    document = """
+      <html><head><title>Metadata</title><style>body {color:red}</style></head><body>
+      <h1>Interview &amp; agenda</h1><p>Meet <strong>Renée</strong> at noon.</p>
+      <table><tr><th>Role</th><th>Topic</th></tr><tr><td>React</td><td>State</td></tr></table>
+      <div hidden>private</div><script>script contents</script><img src="https://invalid.test/pixel">
+      </body></html>
+    """
+    assert supports_calendar_document(name, mime)
+    assert await extract_calendar_document(name, mime, document.encode("utf-16")) == (
+        "Interview & agenda\nMeet Renée at noon.\nRole\tTopic\nReact\tState"
+    )
+
+
+async def test_html_import_respects_output_bounds_and_empty_visible_text():
+    html = b"<style>" + b"x" * 9000 + b"</style><p>" + b"agenda " * 3000 + b"</p>"
+    body = await extract_calendar_document("Notes.html", "", html)
+    assert body.startswith("agenda ")
+    assert len(body) <= 6000
+    with pytest.raises(ValueError, match="No readable text"):
+        await extract_calendar_document("Notes.htm", "", b"<script>ignored</script>")

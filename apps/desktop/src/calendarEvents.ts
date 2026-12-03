@@ -1,12 +1,12 @@
 import type { CalendarCallContext } from "./CalendarEventActions";
 
 export const calendarChangedEvent = "copilot:calendar-changed";
-export function notifyCalendarChanged() {
-  window.dispatchEvent(new Event(calendarChangedEvent));
+export function notifyCalendarChanged(focusDate?: string) {
+  window.dispatchEvent(new CustomEvent(calendarChangedEvent, { detail: { focusDate } }));
 }
 
 export type CalendarEvent = {
-  provider: "google" | "outlook";
+  provider: "google" | "outlook" | "coruby";
   connection_id: string;
   account_label: string;
   calendar_id: string;
@@ -26,6 +26,19 @@ export const monthFormat = new Intl.DateTimeFormat(undefined, { month: "long", y
 export const dayFormat = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
 export const weekdayFormat = new Intl.DateTimeFormat(undefined, { weekday: "short" });
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+
+export type CalendarSlot = { start: string; end: string };
+
+export function calendarSlot(day: Date, minute = 9 * 60): CalendarSlot {
+  const start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, minute);
+  return { start: start.toISOString(), end: new Date(start.getTime() + 30 * 60000).toISOString() };
+}
+
+export function eventSource(event: CalendarEvent) {
+  if (event.provider === "coruby") return "CoRuby calendar";
+  const account = event.account_label || (event.provider === "google" ? "Google" : "Outlook");
+  return [event.calendar_name, account].filter(Boolean).join(" · ");
+}
 
 export function dateKey(date: Date) {
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -51,8 +64,7 @@ export function eventLabel(event: CalendarEvent, day?: Date) {
   const parts = [event.title || "Untitled event"];
   if (event.is_recurring) parts.push("Recurring event");
   if (day) {
-    const account = event.account_label || (event.provider === "google" ? "Google" : "Outlook");
-    parts.push(eventTime(event, day), dayFormat.format(day), event.calendar_name, account);
+    parts.push(eventTime(event, day), dayFormat.format(day), eventSource(event));
   }
   return parts.filter(Boolean).join(" · ");
 }
