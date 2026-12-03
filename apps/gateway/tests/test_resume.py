@@ -43,6 +43,8 @@ async def test_resume_same_task_replays_after_last_seq(env) -> None:
         c = ProtocolClient(gw.url)
         await c.start()
         await c.say("How does the ledger work?", capture_ms=0)
+        primary = await c.wait_type("answer.done", pass_="fast")
+        await c.send({"type": "answer.expand", "question_id": primary["question_id"]})
         await c.wait(lambda m: m["type"] == "answer.delta" and m["pass"] == "deep")
         seen_before_drop = c.last_seq
         await c.drop()
@@ -70,6 +72,8 @@ async def test_resume_on_another_task(env) -> None:
         c = ProtocolClient(a.url)
         await c.start()
         await c.say("How does the ledger work?", capture_ms=0)
+        primary = await c.wait_type("answer.done", pass_="fast")
+        await c.send({"type": "answer.expand", "question_id": primary["question_id"]})
         await c.wait_type("answer.done", pass_="deep")
         await c.drop()
         await asyncio.sleep(0.3)  # let task A's writer catch up

@@ -263,7 +263,8 @@ async def test_valkey_unavailable_keeps_the_session_going(env) -> None:
         await asyncio.sleep(0.2)
         env.valkey_server.connected = False
         await c.say("How do you handle incidents?", capture_ms=0)
-        await c.wait_type("answer.done", pass_="fast")
+        primary = await c.wait_type("answer.done", pass_="fast")
+        await c.send({"type": "answer.expand", "question_id": primary["question_id"]})
         await c.wait_type("answer.done", pass_="deep")
         # A new attachment must verify ownership, even on the same task. The already
         # accepted session remains buffered, but no new service time starts in an outage.

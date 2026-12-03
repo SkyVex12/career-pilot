@@ -352,9 +352,7 @@ class OfflineSessionProvider(ScriptedProvider):
             await stream.aclose()
 
 
-def _prepared_violations(
-    events: list[dict[str, Any]], *, stale_source: bool, legacy: bool
-) -> list[str]:
+def _prepared_violations(events: list[dict[str, Any]], *, stale_source: bool) -> list[str]:
     detected: dict[str, int] = {}
     context_update: int | None = None
     done: list[tuple[int, dict[str, Any]]] = []
@@ -374,8 +372,6 @@ def _prepared_violations(
     initial_sources = [m.get("source") for _, m in done if m.get("question_id") == initial_qid]
     if not stale_source and initial_sources[:1] != ["prepared"]:
         violations.append("missing_initial_prepared_fast_path")
-    if legacy:
-        return violations
     if stale_source:
         # The prepared fixture's source version was invalid before any question.
         invalid = any(m.get("source") == "prepared" for _, m in done)
@@ -1079,7 +1075,6 @@ async def replay_session(
                 _prepared_violations(
                     events,
                     stale_source=bool(scenario.get("stale_prepared_source")),
-                    legacy=settings.answer_architecture == "legacy_dual",
                 )
             )
         if scenario.get("must_question") and not any(
@@ -1141,6 +1136,8 @@ async def replay_session(
 
 
 def replay_settings(live: bool, strategy: str) -> Settings:
+    if strategy == "legacy_dual":
+        raise ValueError("Use the frozen historical runtime to measure legacy answer routing")
     settings = Settings() if live else Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
     overrides: dict[str, Any] = {
         "env": "test",
@@ -1724,7 +1721,7 @@ def run() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--live", action="store_true")
-    parser.add_argument("--architectures", choices=list(STRATEGIES), nargs="+", default=["A", "D"])
+    parser.add_argument("--architectures", choices=["B", "C", "D"], nargs="+", default=["B", "D"])
     parser.add_argument("--scenarios", nargs="+")
     parser.add_argument("--turn-experiments", choices=list(TURN_EXPERIMENTS), nargs="+")
     parser.add_argument("--reps", type=int, default=1)

@@ -105,8 +105,39 @@ def test_technical_deep_answer_keeps_its_full_shape() -> None:
     request = prompts.deep_pass(
         ctx, "", "How do serializable transactions work?", "technical", 800, style="paragraph"
     )
-    assert "120 to 180 words" in str(request.content)
-    assert "main tradeoff or pitfall" in str(request.content)
+    assert "the requested depth; preserve reasons and qualifications" in str(request.content)
+    assert "This overrides shape line counts and word limits" in str(request.content)
+    assert any(
+        instruction in str(request.content)
+        for instruction in (
+            "Trace relevant inputs, state, timing",
+            "shorten wording, not mechanisms, timing or failure limits",
+            "Explain each requested causal step",
+            "Explain causal links; tie advice to conditions and supported or explicitly "
+            "conditional causes",
+        )
+    )
+    assert "failure" in str(
+        request.content
+    ) or "rollback/fallback actions and diagnostic observations" in str(request.content)
+    assert "enforcing mechanism" in str(request.content) or "enforcing primitive" in str(
+        request.content
+    )
+    assert (
+        "relevant limits" in str(request.content)
+        or "Bound resources and time" in str(request.content)
+        or "Bound time and resources" in str(request.content)
+        or "Bound time/resources when correctness needs it" in str(request.content)
+    )
+    assert any(
+        instruction in str(request.content)
+        for instruction in (
+            "expected results",
+            "After the mechanism, give an adverse-case check and expected result if requested "
+            "or materially useful",
+        )
+    )
+    assert "main tradeoff or pitfall" not in str(request.content)
     assert "at most 25 words in all" not in str(request.content)
 
 

@@ -24,7 +24,7 @@ def configuration(architecture="adaptive_on_demand"):
     return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue] - BaseSettings runtime keyword.
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
+        adaptive_interview_grounding=False,
         llm_providers=["openai"],
         answer_architecture=architecture,
         openai_detector_model="offline-fast",
@@ -172,13 +172,12 @@ async def test_failed_reservation_checkpoint_prevents_actual_provider_dispatch(
     assert not raw.calls
 
 
-@pytest.mark.parametrize(
-    "architecture", ["legacy_dual", "adaptive", "adaptive_hybrid", "adaptive_on_demand"]
-)
+@pytest.mark.parametrize("architecture", ["adaptive", "adaptive_hybrid", "adaptive_on_demand"])
 @pytest.mark.parametrize("depth", ["brief", "deep"])
 async def test_scripted_actual_engine_replay_matches_legacy_storage(tmp_path, architecture, depth):
     case = {**load_cases()[0], "depth": depth}
     config = configuration(architecture)
+    assert config.answer_architecture == architecture
     observations = []
     for name, sharded in (("legacy", False), ("records", True)):
         directory = tmp_path / name
@@ -247,7 +246,7 @@ async def test_new_run_exports_after_drain_and_resume_ignores_stale_arrays(tmp_p
 
     monkeypatch.setattr(BufferedRecordStore, "export", export)
     args = Namespace(
-        architectures=["A", "B", "C", "D"],
+        architectures=["B", "C", "D"],
         reps=1,
         seed=1,
         concurrency=2,
@@ -260,7 +259,8 @@ async def test_new_run_exports_after_drain_and_resume_ignores_stale_arrays(tmp_p
     await replay.execute_live(args, cases, configuration(), None, None, tmp_path)
     first_trials = json.loads((tmp_path / "trials.json").read_text())
     first_cost = json.loads((tmp_path / "cost.json").read_text())
-    assert len(first_trials) == 8
+    expected_trials = len(cases) * len(args.architectures)
+    assert len(first_trials) == expected_trials
     assert raw_runs[0].calls
     assert set(exported) >= {
         "trials.json",
@@ -271,10 +271,12 @@ async def test_new_run_exports_after_drain_and_resume_ignores_stale_arrays(tmp_p
     assert json.loads((tmp_path / "identity.json").read_text())["checkpoint_policy"] == ASYNC_POLICY
     for name in ("trials.json", "cost.json", "attempt-events.json", "request-identities.json"):
         (tmp_path / name).write_text("stale incomplete export")
-    (tmp_path / "progress.json").write_text('{"completed":7,"in_flight":1}')
+    (tmp_path / "progress.json").write_text(
+        json.dumps({"completed": expected_trials - 1, "in_flight": 1})
+    )
     await replay.execute_live(args, cases, configuration(), None, None, tmp_path)
     progress = json.loads((tmp_path / "progress.json").read_text())
-    assert progress["completed"] == progress["total"] == 8
+    assert progress["completed"] == progress["total"] == expected_trials
     assert progress["in_flight"] == progress["not_started"] == 0
     assert not raw_runs[1].calls
     assert json.loads((tmp_path / "trials.json").read_text()) == first_trials

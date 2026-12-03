@@ -24,7 +24,7 @@ def configuration():
     return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue] - BaseSettings runtime keyword.
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
+        adaptive_interview_grounding=False,
         llm_providers=["openai"],
         answer_architecture="adaptive_on_demand",
         openai_detector_model="offline-fast",

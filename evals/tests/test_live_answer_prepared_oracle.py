@@ -19,10 +19,8 @@ def update():
     return event("transcript.final", channel="me")
 
 
-def check(events, **kwargs):
-    return prepared_violations(
-        events, stale_source=kwargs.get("stale_source", False), legacy=kwargs.get("legacy", False)
-    )
+def check(events, *, stale_source=False):
+    return prepared_violations(events, stale_source=stale_source)
 
 
 def test_old_global_sources_oracle_falsely_flags_new_question_failure():
@@ -89,8 +87,8 @@ def test_stale_source_fixture_rejects_any_prepared():
     ]
 
 
-def test_legacy_fixture_preserves_existing_baseline_exemption():
-    assert check([detected("old"), done("old", "prepared")], stale_source=True, legacy=True) == []
+def test_model_answer_is_allowed_when_the_initial_prepared_source_is_stale():
+    assert check([detected("old"), done("old", "model")], stale_source=True) == []
 
 
 def test_event_order_wins_over_identical_rounded_timestamps():

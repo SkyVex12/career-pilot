@@ -514,6 +514,22 @@ html[data-window="overlay"] #root {
   font-size: var(--fs-deep);
   line-height: 1.5;
 }
+.ov-answer-markers {
+  margin-top: 0.5rem;
+  color: var(--ov-text-3);
+  font-size: 0.8em;
+  overflow-wrap: anywhere;
+}
+.ov-answer-markers summary { cursor: pointer; }
+.ov-answer-confirmation {
+  margin-block-start: 0.55em;
+  border-inline-start: 2px solid var(--ov-line);
+  padding-inline-start: 0.7em;
+}
+.card .pass .ov-answer-confirmation .prose {
+  color: var(--ov-text-2);
+  font-size: var(--fs-deep);
+}
 .ov-caret {
   display: inline-block;
   width: 0.5em;

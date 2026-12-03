@@ -6,6 +6,7 @@ import { randomUUID } from "expo-crypto";
 import { withDeadline } from "./requestScope";
 import { Api } from "./api";
 import { HostAssistants } from "./HostAssistants";
+import { GuidanceText } from "./GuidanceText";
 import { MediaEpoch } from "./mediaEpoch";
 import { pcmFrame, sessionURL } from "./pcm";
 import {
@@ -1023,7 +1024,7 @@ export function InPerson({
       {live.items.map((q) => (
         <Card key={q.id}>
           <Txt style={{ fontWeight: "700" }}>{q.question}</Txt>
-          <Txt selectable>{q.deep || q.fast || "Preparing guidance…"}</Txt>
+          <GuidanceText question={q} />
         </Card>
       ))}
     </Screen>

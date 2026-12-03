@@ -26,6 +26,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import math
 import re
 import time
 import uuid
@@ -43,8 +44,10 @@ from openai.types.responses import (
     ResponseErrorEvent,
     ResponseFailedEvent,
     ResponseIncompleteEvent,
+    ResponseOutputItemAddedEvent,
     ResponseOutputMessage,
     ResponseOutputRefusal,
+    ResponseOutputText,
     ResponseRefusalDeltaEvent,
     ResponseTextDeltaEvent,
 )
@@ -145,6 +148,10 @@ class RefusedError(Exception):
     def __init__(self, job: str, done: "LLMDone") -> None:
         super().__init__(f"{job}: refused by {done.provider}:{done.model}")
         self.done = done
+
+
+class StreamIdleTimeoutError(TimeoutError):
+    """A selected route stopped producing chunks after its first response."""
 
 
 _ROUTE_PREFIX = re.compile(r"^(?:(?:us|eu|apac|global)\.)?(?:anthropic\.)?")
@@ -368,6 +375,37 @@ def _openai_usage(raw: Any, *, include_output: bool = True) -> LLMUsage:
     )
 
 
+def _openai_text_suffix(final: Response, emitted: list[tuple[tuple[int, str, int], str]]) -> str:
+    """Recover only an appendable suffix of the same visible message parts, in order."""
+    chunks = iter(emitted)
+    chunk = next(chunks, None)
+    suffix: list[str] = []
+    for output_index, item in enumerate(final.output):
+        if not isinstance(item, ResponseOutputMessage) or item.phase not in (None, "final_answer"):
+            continue
+        if not item.id or item.role != "assistant" or item.status != "completed":
+            return ""
+        for content_index, part in enumerate(item.content):
+            if not isinstance(part, ResponseOutputText):
+                continue
+            # The SDK constructs terminal payloads non-strictly.
+            text = getattr(part, "text", None)
+            if not isinstance(text, str):
+                return ""
+            key = (output_index, item.id, content_index)
+            offset = 0
+            while chunk is not None and chunk[0] == key:
+                if not text.startswith(chunk[1], offset):
+                    return ""
+                offset += len(chunk[1])
+                chunk = next(chunks, None)
+            if offset < len(text):
+                if chunk is not None:  # Filling a gap before text already shown would reorder it.
+                    return ""
+                suffix.append(text[offset:])
+    return "".join(suffix) if chunk is None else ""
+
+
 class OpenAIProvider:
     """OpenAI through the Responses API, streaming.
 
@@ -470,16 +508,30 @@ class OpenAIProvider:
         kwargs = self.request(model, req, params)
         final: Response | None = None
         refused = False
+        completed = False
+        emitted: list[tuple[tuple[int, str, int], str]] = []
+        commentary_items: set[tuple[int, str]] = set()
         stream = await self.client.responses.create(**kwargs, stream=True)
         try:
             async for event in stream:
-                if isinstance(event, ResponseTextDeltaEvent):
-                    if event.delta:
+                if isinstance(event, ResponseOutputItemAddedEvent):
+                    item = event.item
+                    if isinstance(item, ResponseOutputMessage) and item.phase not in (
+                        None,
+                        "final_answer",
+                    ):
+                        commentary_items.add((event.output_index, item.id))
+                elif isinstance(event, ResponseTextDeltaEvent):
+                    if event.delta and (event.output_index, event.item_id) not in commentary_items:
+                        emitted.append(
+                            ((event.output_index, event.item_id, event.content_index), event.delta)
+                        )
                         yield event.delta
                 elif isinstance(event, ResponseRefusalDeltaEvent):
                     refused = True  # the refusal text is never shown as an answer
                 elif isinstance(event, ResponseCompletedEvent | ResponseIncompleteEvent):
                     final = event.response
+                    completed = isinstance(event, ResponseCompletedEvent)
                 elif isinstance(event, ResponseFailedEvent):
                     error = event.response.error
                     code = str(error.code) if error is not None else "unknown"
@@ -509,6 +561,13 @@ class OpenAIProvider:
             stop_reason = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}.get(
                 reason, reason
             )
+        elif (
+            completed
+            and final.status == "completed"
+            and final.error is None
+            and (suffix := _openai_text_suffix(final, emitted))
+        ):
+            yield suffix
         u = final.usage
         tier = str(final.service_tier or "default")
         yield LLMDone(
@@ -536,6 +595,8 @@ def error_chain(error: BaseException) -> tuple[str, ...]:
 
 
 def error_category(error: BaseException) -> str:
+    if isinstance(error, StreamIdleTimeoutError):
+        return "stream_idle_timeout"
     names = error_chain(error)
     for name, category in (
         ("ConnectTimeout", "connect_timeout"),
@@ -655,6 +716,20 @@ class _Attempt:
             await self.agen.aclose()
 
 
+type _OpeningTask = asyncio.Task[tuple[AsyncGenerator[LLMChunk], LLMChunk, int]]
+
+
+async def _finish_losing_attempts(
+    tasks: Sequence[_OpeningTask], states: Sequence[_Attempt]
+) -> None:
+    """Join canceled openings and close streams that had already returned a first chunk."""
+    try:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        for state in states:
+            await state.close()
+
+
 class ModelRouter:
     def __init__(
         self,
@@ -663,9 +738,16 @@ class ModelRouter:
         on_fallback: FallbackHook | None = None,
         hedge_after_s: Mapping[str, float] | None = None,
         on_attempt: AttemptHook | None = None,
+        stream_idle_timeout_s: float | None = None,
     ) -> None:
+        if stream_idle_timeout_s is not None and (
+            not math.isfinite(stream_idle_timeout_s) or stream_idle_timeout_s <= 0
+        ):
+            raise ValueError("stream_idle_timeout_s must be finite and positive")
         self.routes = routes
         self.first_token_timeout_s = first_token_timeout_s
+        # Gateway streams opt in; offline jobs retain their caller's deadline policy.
+        self.stream_idle_timeout_s = stream_idle_timeout_s
         self.on_fallback = on_fallback
         self.on_attempt = on_attempt
         # Per job: when the first route has no first token after this long, the next route
@@ -716,7 +798,8 @@ class ModelRouter:
         on_attempt: AttemptHook | None = None,
     ) -> AsyncGenerator[LLMChunk]:
         attempts: list[_Attempt] = []
-        inner = self._stream(job, req, on_fallback, on_attempt, attempts)
+        cleanups: list[asyncio.Task[None]] = []
+        inner = self._stream(job, req, on_fallback, on_attempt, attempts, cleanups)
         try:
             async for chunk in inner:
                 yield chunk
@@ -724,9 +807,15 @@ class ModelRouter:
             try:
                 await inner.aclose()
             finally:
-                # Includes a winning stream canceled while a losing hedge is closing.
-                for attempt in attempts:
-                    await attempt.close()
+                try:
+                    # Cleanup overlaps winner delivery but remains owned by this stream.
+                    # It is joined on completion, consumer close, and cancellation.
+                    if cleanups:
+                        await asyncio.gather(*cleanups)
+                finally:
+                    # Includes a winner canceled while a losing hedge is closing.
+                    for attempt in attempts:
+                        await attempt.close()
 
     async def _stream(
         self,
@@ -735,6 +824,7 @@ class ModelRouter:
         on_fallback: FallbackHook | None,
         on_attempt: AttemptHook | None,
         attempts: list[_Attempt],
+        cleanups: list[asyncio.Task[None]],
     ) -> AsyncGenerator[LLMChunk]:
         request_id, request_started = uuid.uuid4().hex, time.monotonic()
         attempt_hooks = [h for h in (self.on_attempt, on_attempt) if h is not None]
@@ -805,17 +895,24 @@ class ModelRouter:
                             refused.add(model_family(r.model))
                             failed(r, "refusal")
                             continue
-                        if won is None:
-                            won = (a, r, agen, first, first_ms, state)
-                        else:
-                            await state.close("hedge_lost")
+                        won = (a, r, agen, first, first_ms, state)
+                        # Other completed openings stay in racing and are closed with the
+                        # pending losers, without withholding the winner's first token.
+                        break
             finally:
                 for task, (_, _, state) in racing.items():
                     state.close_reason = "hedge_lost" if won is not None else "caller_cancelled"
                     task.cancel()
-                await asyncio.gather(*racing, return_exceptions=True)
-                for _, _, state in racing.values():
-                    await state.close()
+                if racing:
+                    cleanups.append(
+                        asyncio.create_task(
+                            _finish_losing_attempts(
+                                tuple(racing), tuple(state for _, _, state in racing.values())
+                            )
+                        )
+                    )
+                    if won is None:
+                        await cleanups[-1]
             if won is None:
                 continue
             attempt, route, agen, first, first_ms, state = won
@@ -836,7 +933,19 @@ class ModelRouter:
                         )
                         return
                     yield chunk
-                    chunk = await anext(agen)
+                    if self.stream_idle_timeout_s is None:
+                        chunk = await anext(agen)
+                    else:
+                        idle = asyncio.timeout(self.stream_idle_timeout_s)
+                        try:
+                            async with idle:
+                                chunk = await anext(agen)
+                        except TimeoutError as error:
+                            if idle.expired():
+                                raise StreamIdleTimeoutError(
+                                    f"{job}: no stream chunk for {self.stream_idle_timeout_s:g}s"
+                                ) from error
+                            raise
             except BaseException as error:
                 if isinstance(error, asyncio.CancelledError):
                     state.emit("cancelled", error=error, category="caller_cancelled")

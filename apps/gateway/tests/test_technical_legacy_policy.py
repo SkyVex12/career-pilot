@@ -1,4 +1,4 @@
-"""Selected technical exception: real request contracts and obsolete task ownership."""
+"""Adaptive routing, compatibility with older settings, and ownership of retired work."""
 
 import asyncio
 import json
@@ -51,11 +51,11 @@ def clean_config_env(monkeypatch):
         ["openai", "openai"],
     ],
 )
-def test_defaults_promote_only_evaluated_topology(clean_config_env, providers):
+def test_adaptive_defaults_keep_the_expert_profile_provider_specific(clean_config_env, providers):
     s = Settings(_env_file=None, llm_providers=providers)  # pyright: ignore[reportCallIssue]
     selected = providers == ["openai"]
-    assert s.answer_architecture == ("adaptive" if selected else "legacy_dual")
-    assert s.adaptive_technical_legacy is selected
+    assert s.answer_architecture == "adaptive"
+    assert s.adaptive_technical_legacy is False
     assert (s.adaptive_expert_route is not None) is selected
     if s.adaptive_expert_route:
         assert s.adaptive_expert_route.model_dump() == {
@@ -75,25 +75,26 @@ def test_environment_and_constructor_overrides_and_copy_snapshot(clean_config_en
     monkeypatch.setenv("COPILOT_ADAPTIVE_TECHNICAL_LEGACY", "false")
     s = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
     assert (s.answer_architecture, s.adaptive_expert_route, s.adaptive_technical_legacy) == (
-        "legacy_dual",
+        "adaptive",
         None,
         False,
     )
-    explicit = Settings(
-        _env_file=None,  # pyright: ignore[reportCallIssue]
-        answer_architecture="adaptive",
-        adaptive_technical_legacy=True,
-        adaptive_expert_route={"model": "explicit-model", "hedge_ms": 900},
+    explicit = Settings.model_validate(
+        {
+            "answer_architecture": "adaptive",
+            "adaptive_technical_legacy": True,
+            "adaptive_expert_route": {"model": "explicit-model", "hedge_ms": 900},
+        }
     )
     assert explicit.answer_architecture == "adaptive"
-    assert explicit.adaptive_technical_legacy
+    assert explicit.adaptive_technical_legacy is False
     assert explicit.adaptive_expert_route
     assert explicit.adaptive_expert_route.model == "explicit-model"
     # model_copy is a resolved settings snapshot, not a request to recompute defaults.
     moved = explicit.model_copy(update={"llm_providers": ["anthropic"]})
     assert moved.answer_architecture == "adaptive"
     assert moved.adaptive_expert_route == explicit.adaptive_expert_route
-    assert moved.adaptive_technical_legacy
+    assert moved.adaptive_technical_legacy is False
 
 
 class Provider:
@@ -108,7 +109,7 @@ def routes(s):
     }, router.hedge_after_s
 
 
-def test_explicit_legacy_and_null_profile_keep_baseline_routes(clean_config_env):
+def test_older_architecture_setting_uses_current_adaptive_routes(clean_config_env):
     kwargs = dict(
         llm_providers=["openai"],
         openai_fast_model="gpt-6-luna",
@@ -123,16 +124,17 @@ def test_explicit_legacy_and_null_profile_keep_baseline_routes(clean_config_env)
         _env_file=None,  # pyright: ignore[reportCallIssue]
         answer_architecture="legacy_dual",
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
         **kwargs,
     )
     assert legacy.adaptive_expert_route is not None
-    assert routes(legacy) == routes(baseline)
+    assert legacy.answer_architecture == "adaptive"
+    current = Settings(_env_file=None, answer_architecture="adaptive", **kwargs)  # pyright: ignore[reportCallIssue]
+    assert routes(legacy) == routes(current)
+    assert baseline.adaptive_expert_route is None
     restored = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         answer_architecture="adaptive",
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
         **kwargs,
     )
     assert routes(restored) == routes(baseline)
@@ -239,7 +241,7 @@ def configured(settings_factory, **changes):
 
 
 @pytest.mark.parametrize("depth", [None, "light"])
-async def test_standard_technical_requests_equal_existing_legacy(settings_factory, depth):
+async def test_standard_technical_request_stays_adaptive_with_old_settings(settings_factory, depth):
     s = configured(settings_factory)
     result = []
     for settings in (s, s.model_copy(update={"answer_architecture": "legacy_dual"})):
@@ -249,10 +251,10 @@ async def test_standard_technical_requests_equal_existing_legacy(settings_factor
         engine.confirm(q.qid, q.text, 0)
         await engine.wait_idle()
         await asyncio.gather(*engine._background)
-        assert engine.strategy(q) == "legacy_dual"
-        assert [req.max_tokens for _, req in router.requests] == [250, 800]
-        assert "Current primary." in str(router.requests[1][1].content)
-        assert len([x for x in events if x[0] == "AnswerDone"]) == 2
+        assert engine.strategy(q) == "adaptive"
+        assert [(job, req.max_tokens) for job, req in router.requests] == [("fast", 400)]
+        assert TEXT in str(router.requests[0][1].content)
+        assert len([x for x in events if x[0] == "AnswerDone"]) == 1
         result.append((router.requests, memory_calls))
     assert result[0] == result[1]
 
@@ -295,12 +297,15 @@ async def test_expert_and_nontechnical_precedence(settings_factory, qtype, text,
     assert router.requests[0][0] == expected.job
 
 
-def test_screens_remain_legacy(settings_factory):
+def test_screen_work_keeps_its_separate_evidence_path(settings_factory):
     engine, *_ = make_engine(configured(settings_factory))
     q = question(screen=ScreenAsk((), "interview", None, "python"))
-    assert engine.strategy(q) == "legacy_dual"
+    assert engine.strategy(q) == "adaptive"
+    assert not engine._adaptive_evidence(q)
     engine.problem = screen.Problem(uuid4(), (), None, "prior", "", time.monotonic())
-    assert engine.strategy(question(qtype="technical")) == "legacy_dual"
+    followup = question(qtype="technical")
+    assert engine.strategy(followup) == "adaptive"
+    assert not engine._adaptive_evidence(followup)
 
 
 @pytest.mark.parametrize(
@@ -328,6 +333,7 @@ async def test_unexposed_replacement_owns_outputs_and_retains_cancelled_usage(
         assert not old.answer_exposed
     released_at = old.released_at
     old.qtype = "technical"
+    old.depth = "deep"
     engine.host.call_context = lambda: prompts.CallContext(recent="Later unrelated speaker.")
     replacement = engine.reconcile_strategy(old)
     assert replacement is not old
@@ -343,7 +349,7 @@ async def test_unexposed_replacement_owns_outputs_and_retains_cancelled_usage(
     assert replacement.delta_counts == {}
     assert replacement.fast_text == ""
     assert not replacement.fast_ended
-    assert replacement.plans == {}
+    assert replacement.plans["fast"] == AnswerPlan("expert", "deep", 1200)
     assert replacement.logged == set()
     assert replacement.released_at == released_at
     assert not replacement.released.is_set()
@@ -356,15 +362,14 @@ async def test_unexposed_replacement_owns_outputs_and_retains_cancelled_usage(
     await engine.wait_idle()
     await asyncio.gather(match, *engine._background)
     assert [data["text"] for kind, data in events if kind == "AnswerDelta"] == [
-        "Current primary. ",
         "Dependent detail. ",
     ]
-    assert [data["sequence"] for kind, data in events if kind == "AnswerDelta"] == [0, 0]
+    assert [data["sequence"] for kind, data in events if kind == "AnswerDelta"] == [0]
     assert not [x for x in events if x[0] in {"QuestionCancelled", "AnswerError"}]
-    assert len([x for x in events if x[0] == "AnswerDone"]) == 2
-    assert len([x for x in logs if x["kind"] == "answer"]) == 2
+    assert len([x for x in events if x[0] == "AnswerDone"]) == 1
+    assert len([x for x in logs if x["kind"] == "answer"]) == 1
     assert all("Obsolete" not in str(x) for x in writes)
-    assert len(router.requests) == 3
+    assert [job for job, _ in router.requests] == ["fast", "deep"]
     assert "Original speaker" in str(router.requests[1][1].content)
     assert "Later unrelated speaker" not in str(router.requests[1][1].content)
     cancelled = [x for x in logs if x["kind"] == "pass_cancelled"]
@@ -399,6 +404,7 @@ async def test_late_lookup_cannot_dispatch_or_store_after_replacement(settings_f
     engine.add(old)
     await asyncio.wait_for(entered.wait(), 1)
     old.qtype = "technical"
+    old.depth = "deep"
     new = engine.reconcile_strategy(old)
     engine.release(new.qid)
     engine.confirm(new.qid, new.text, 0)
@@ -406,9 +412,9 @@ async def test_late_lookup_cannot_dispatch_or_store_after_replacement(settings_f
     release.set()
     await engine.wait_idle()
     await asyncio.gather(*engine._background)
-    assert len(router.requests) == 2
+    assert [job for job, _ in router.requests] == ["deep"]
     assert not [x for x in events if x[0] == "AnswerError"]
-    assert len([x for x in logs if x["kind"] == "answer"]) == 2
+    assert len([x for x in logs if x["kind"] == "answer"]) == 1
     assert len([x for x in logs if x["kind"] == "pass_cancelled"]) == 1
 
 
@@ -423,6 +429,7 @@ async def test_visible_generation_is_stable_after_late_technical_type(
     q.exposed = True
     q.answer_exposed = True  # A prior answer event, even without readable text, is final.
     q.qtype = "technical"
+    q.depth = "deep"
     assert engine.reconcile_strategy(q) is q
     assert engine.reconcile_strategy(q) is q
     assert engine.strategy(q) == "adaptive"
@@ -475,7 +482,7 @@ async def wire(session):
     return [json.loads(fields[b"m"]) for _, fields in rows]
 
 
-async def test_actual_session_initial_legacy_metadata_and_auto_deep(session):
+async def test_actual_session_standard_technical_uses_one_adaptive_answer(session):
     qid = session.begin_question(
         TEXT, Detection("answer", "technical"), speculative=False, t0=time.monotonic(), match=None
     )
@@ -483,17 +490,17 @@ async def test_actual_session_initial_legacy_metadata_and_auto_deep(session):
     await session.answers.wait_idle()
     messages = await wire(session)
     detected = [m for m in messages if m["type"] == "question.detected"]
-    assert detected[0]["answer_strategy"] == "legacy_dual"
-    assert {m["pass"] for m in messages if m["type"] == "answer.done"} == {"fast", "deep"}
-    assert session.deep_auto_types() == ["technical"]
+    assert detected[0]["answer_strategy"] == "adaptive"
+    assert [m["pass"] for m in messages if m["type"] == "answer.done"] == ["fast"]
+    assert session.deep_auto_types() == []
 
 
-async def test_actual_session_held_replacement_release_and_confirmation(session):
+async def test_actual_session_held_standard_question_keeps_its_generation(session):
     qid = session.start_held(TEXT, time.monotonic(), None)
     old = session.answers.questions[qid]
     session.release_question(qid, TEXT, Detection("answer", "technical"), speculative=False)
     new = session.answers.questions[qid]
-    assert new is not old
+    assert new is old
     assert new.exposed
     assert not new.held
     session.confirm_question(qid, TEXT, 0, 0)
@@ -501,10 +508,10 @@ async def test_actual_session_held_replacement_release_and_confirmation(session)
     messages = await wire(session)
     assert not [m for m in messages if m["type"] == "question.cancelled"]
     assert [m["answer_strategy"] for m in messages if m["type"] == "question.detected"] == [
-        "legacy_dual"
+        "adaptive"
     ]
     assert {m["question_id"] for m in messages if m["type"].startswith("answer.")} == {str(qid)}
-    assert {m["pass"] for m in messages if m["type"] == "answer.done"} == {"fast", "deep"}
+    assert [m["pass"] for m in messages if m["type"] == "answer.done"] == ["fast"]
 
 
 async def test_forced_takeover_retains_anchor_and_frozen_generation(session):
@@ -546,6 +553,7 @@ async def test_stop_after_hidden_replacement_drains_both_generations(settings_fa
     engine.add(old)
     await asyncio.wait_for(router.entered.wait(), 1)
     old.qtype = "technical"
+    old.depth = "deep"
     new = engine.reconcile_strategy(old)
     assert not await engine.shutdown(within_s=0.01)
     router.release_old.set()
@@ -589,10 +597,10 @@ async def test_session_blank_detection_retypes_before_any_answer(session, forced
     assert not old.answer_exposed
     released_at = old.released_at
     if forced:
-        detection.set_result(Detection("answer", "technical", latency_ms=500))
+        detection.set_result(Detection("answer", "technical", depth="deep", latency_ms=500))
         await asyncio.gather(*session._forced)
     else:
-        session.retype_question(qid, Detection("answer", "technical", latency_ms=500))
+        session.retype_question(qid, Detection("answer", "technical", depth="deep", latency_ms=500))
         session.confirm_question(qid, TEXT, 500, 300)
     new = session.answers.questions[qid]
     assert new is not old
@@ -603,11 +611,12 @@ async def test_session_blank_detection_retypes_before_any_answer(session, forced
     assert new.first_shown == old.first_shown
     assert new.forced is forced
     assert new.confidence == (1 if forced else old.confidence)
-    assert session.answers.strategy(new) == "legacy_dual"
+    assert session.answers.strategy(new) == "adaptive"
+    assert new.plans["fast"] == AnswerPlan("expert", "deep", 1200)
     before_body = await wire(session)
     detections = [m for m in before_body if m["type"] == "question.detected"]
     assert detections[0]["answer_strategy"] == "adaptive"
-    assert all(m["answer_strategy"] == "legacy_dual" for m in detections[1:])
+    assert all(m["answer_strategy"] == "adaptive" for m in detections[1:])
     assert not [m for m in before_body if m["type"].startswith("answer.")]
     if forced:
         assert all(m["speculative"] is False for m in detections)
@@ -617,7 +626,7 @@ async def test_session_blank_detection_retypes_before_any_answer(session, forced
     assert not [m for m in messages if m["type"] == "question.cancelled"]
     first_output = next(m["seq"] for m in messages if m["type"].startswith("answer."))
     assert detections[1]["seq"] < first_output
-    assert {m["pass"] for m in messages if m["type"] == "answer.done"} == {"fast", "deep"}
+    assert [m["pass"] for m in messages if m["type"] == "answer.done"] == ["fast"]
     assert all(
         m["latency_ms"].get("release_ms") is not None
         for m in messages
@@ -655,7 +664,7 @@ async def test_session_answer_or_expert_boundary_prevents_replacement(session, b
         session.emit(models.AnswerError, question_id=qid, **{"pass": "fast"}, code="internal")
     else:
         assert session.answers.expand(qid)
-    session.retype_question(qid, Detection("answer", "technical"))
+    session.retype_question(qid, Detection("answer", "technical", depth="deep"))
     assert session.answers.questions[qid] is q
     assert session.answers.strategy(q) == "adaptive"
     assert q.answer_exposed is (boundary != "expand")
@@ -669,21 +678,20 @@ async def test_session_answer_or_expert_boundary_prevents_replacement(session, b
 
 
 @pytest.mark.parametrize("held", [False, True])
-async def test_legacy_to_adaptive_replacement_only_while_unexposed(settings_factory, held):
+async def test_expert_upgrade_before_any_answer_output(settings_factory, held):
     engine, router, events, _, _, _ = make_engine(configured(settings_factory))
     q = question(held=held)
     engine.add(q)
     q.depth = "deep"
     result = engine.reconcile_strategy(q)
-    assert (result is not q) is held
-    assert engine.strategy(result) == ("adaptive" if held else "legacy_dual")
+    assert result is not q
+    assert engine.strategy(result) == "adaptive"
     engine.release(result.qid)
     engine.confirm(result.qid, result.text, 0)
     await engine.wait_idle()
     assert not [x for x in events if x[0] == "QuestionCancelled"]
-    if held:
-        assert len(router.requests) == 1
-        assert router.requests[0][1].max_tokens == 1200
+    assert len(router.requests) == 1
+    assert router.requests[0][1].max_tokens == 1200
 
 
 async def test_replacement_revised_text_keeps_original_context_and_preferences(settings_factory):
@@ -702,6 +710,7 @@ async def test_replacement_revised_text_keeps_original_context_and_preferences(s
     snapshot = old.snapshots["fast"]
     old.text = "Why do transaction retries need an idempotency key after a timeout?"
     old.qtype = "technical"
+    old.depth = "deep"
     engine.host.call_context = lambda: prompts.CallContext(recent="Later unrelated speaker")
     engine.host.prompt_context = lambda: prompts.PromptContext(
         "Alex", "standup", "New profile", None
@@ -727,7 +736,7 @@ async def test_replacement_revised_text_keeps_original_context_and_preferences(s
 
 
 @pytest.mark.parametrize("change", ["version", "conversation", "suggested"])
-async def test_category_legacy_keeps_prepared_freshness_guards(settings_factory, change):
+async def test_adaptive_technical_keeps_prepared_freshness_guards(settings_factory, change):
     engine, router, events, _, _, _ = make_engine(configured(settings_factory))
     prepared = PreparedAnswer(
         question=TEXT,
@@ -761,7 +770,7 @@ async def test_category_legacy_keeps_prepared_freshness_guards(settings_factory,
     engine.release(q.qid)
     engine.confirm(q.qid, q.text, 0)
     await engine.wait_idle()
-    assert len(router.requests) == 2
+    assert [job for job, _ in router.requests] == ["fast"]
     assert all(data["source"] == "model" for kind, data in events if kind == "AnswerDone")
     assert all(
         "Previously verified" not in data["text"] for kind, data in events if kind == "AnswerDelta"

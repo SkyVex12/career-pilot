@@ -155,6 +155,7 @@ async def test_questions_pair_with_what_the_user_said() -> None:
     conv.add(Line("me", 16100, 18000, "Sure, the launch in May."))
     conv.question("q3", "Tell me about a failure.", 16000)
     assert conv.asked[2].said == ["Sure, the launch in May."]
+    assert conv.asked[1].said == ["Reads were 90% of the load."]
     # The session pairs a detected question from where the other side stopped.
     assert conv.them_end == 16000
 
@@ -174,6 +175,83 @@ async def test_earlier_answers_are_the_users_words_never_suggestions() -> None:
     for i in range(31, 40):
         conv.add(line(i))
     assert "Any questions" not in conv.context().answers
+
+
+def test_detached_confirmations_and_reordered_speech_assign_each_reply_once() -> None:
+    conv = Conversation("Alex", Budget())
+    for i, text in enumerate(("First", "Second", "Third"), start=1):
+        conv.add(Line("them", i * 1000 - 100, i * 1000, f"{text} question?"))
+    conv.question("q3", "Third question?", 3000)
+    for start, end, text in (
+        (3100, 3200, "Same words"),
+        (2400, 2500, "Second part"),
+        (1200, 1300, "First reply"),
+        (2200, 2300, "Same words"),
+        (2800, 3000, "Ends at the third question"),
+    ):
+        conv.add(Line("me", start, end, text))
+    conv.question("q1", "First question?", 1000)
+    conv.question("q2", "Second question?", 2000)
+    assert [(a.qid, a.said) for a in conv.asked] == [
+        ("q1", ["First reply"]),
+        ("q2", ["Same words", "Second part", "Ends at the third question"]),
+        ("q3", ["Same words"]),
+    ]
+    state = conv.to_state()
+    resumed = Conversation("Alex", Budget())
+    resumed.restore(state)
+    assert resumed.to_state() == state
+
+
+def test_reassign_already_folded_reply_after_new_format_resume() -> None:
+    conv = Conversation("Alex", SMALL)
+    conv.question("q1", "Why did you leave the school?", 1000)
+    conv.add(Line("me", 1100, 1200, "The term ended."))
+    conv.add(Line("them", 2000, 2100, "Why did you leave the library?"))
+    conv.add(Line("me", 2200, 2300, "The library closed."))
+    for i in range(5, 30):
+        conv.add(line(i))
+    assert all(ln.channel == "them" for ln in conv.lines)
+    resumed = Conversation("Alex", SMALL)
+    resumed.restore(conv.to_state())
+    resumed.question("q2", "Why did you leave the library?", 2100)
+    assert [a.said for a in resumed.asked] == [["The term ended."], ["The library closed."]]
+
+
+@pytest.mark.parametrize("recent", [True, False])
+def test_legacy_spoken_history_uses_available_capture_evidence(recent: bool) -> None:
+    conv = Conversation("Alex", SMALL)
+    state = {
+        "lines": [
+            {"channel": channel, "start_ms": start, "end_ms": end, "text": text}
+            for channel, start, end, text in (
+                ("them", 0, 500, "School?"),
+                ("me", 600, 700, "The term ended."),
+                ("them", 1000, 1200, "Library?"),
+                ("me", 1250, 1500, "The library closed."),
+            )
+        ]
+        if recent
+        else [],
+        "asked": [
+            {
+                "qid": "1",
+                "at_ms": 500,
+                "text": "School?",
+                "said": ["The term ended.", "The library closed."],
+            },
+            {"qid": "2", "at_ms": 1200, "text": "Library?", "said": ["The library closed."]},
+        ],
+    }
+    conv.restore(state)
+    assert conv.asked[0].said == (["The term ended."] if recent else state["asked"][0]["said"])
+    assert conv.asked[1].said == ["The library closed."]
+    assert set(conv.to_state()["asked"][0]) == {"qid", "at_ms", "text", "said"}
+
+    if recent:
+        state["asked"][0]["said"].insert(0, "Previously folded words.")
+        conv.restore(state)
+        assert conv.asked[0].said == ["Previously folded words.", "The term ended."]
 
 
 async def test_without_live_stt_the_user_still_has_timed_turns() -> None:

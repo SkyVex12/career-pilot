@@ -48,6 +48,7 @@ async def harness(settings_factory):
                 "llm_providers": ["openai"],
                 "answer_architecture": "adaptive",
                 "adaptive_technical_legacy": True,
+                "adaptive_interview_grounding": True,
                 "adaptive_expert_route": {
                     "model": "gpt-6.2-sol",
                     "reasoning": "low",
@@ -157,7 +158,10 @@ async def test_hidden_selection_matches_normal_release_request(harness, depth):
         old = await held(lab)
         snapshot = old.snapshots["fast"]
         lab.session.call_context = lambda: prompts.CallContext(recent="Later unrelated speaker.")
-        if select_early:
+        if select_early and depth != "deep":
+            assert not Session.classify_held(lab.session, old.qid, TEXT, detection)
+            assert lab.engine.questions[old.qid] is old
+        elif select_early:
             assert Session.classify_held(lab.session, old.qid, TEXT, detection)
             current = lab.engine.questions[old.qid]
             assert current is not old
@@ -194,7 +198,7 @@ async def test_hidden_selection_matches_normal_release_request(harness, depth):
         model = lab.provider.calls[0][1]
         request = lab.provider.requests[0][1]
         assert model == ("gpt-6.2-sol" if depth == "deep" else "gpt-6-luna")
-        assert request.max_tokens == (1200 if depth == "deep" else 250)
+        assert request.max_tokens == (1200 if depth == "deep" else 400)
         assert EVIDENCE in str(request.content)
         assert "Original speaker." in str(request.content)
         assert "Later unrelated speaker." not in str(request.content)
@@ -231,7 +235,7 @@ async def test_unchanged_route_restores_metadata_and_frozen_request(harness, qty
         await asyncio.wait_for(lab.provider.text_consumed.wait(), 1)
         assert old.held_text
         request = lab.provider.requests[0][1]
-        assert lab.provider.calls[0][1] == lab.session.settings.openai_fast_model
+        assert lab.provider.calls[0][1] == "gpt-6.2-sol"
         assert "Question (unclassified)" in str(request.content)
         assert not lab.events
         lab.engine.release(old.qid)
@@ -302,7 +306,9 @@ async def test_hidden_selection_matches_continued_question_text(harness):
     lab.session._continued = lambda text: "Earlier context. " + text
     q = await held(lab)
     assert q.text == "Earlier context. " + TEXT
-    assert Session.classify_held(lab.session, q.qid, TEXT, Detection("answer", "technical"))
+    assert Session.classify_held(
+        lab.session, q.qid, TEXT, Detection("answer", "technical", depth="deep")
+    )
     assert lab.engine.questions[q.qid].text == q.text
     assert not lab.events
 
@@ -349,7 +355,10 @@ async def test_forced_takeover_restores_original_request_contract(harness, mode,
         lab = harness(mode=mode)
         old = await held(lab)
         snapshot, preferences = old.snapshots["fast"], dict(old.preferences)
-        if early:
+        if early and depth != "deep":
+            assert not Session.classify_held(lab.session, old.qid, TEXT, detection)
+            assert lab.engine.questions[old.qid] is old
+        elif early:
             assert Session.classify_held(lab.session, old.qid, TEXT, detection)
             selected = lab.engine.questions[old.qid]
             assert selected.hidden_original == ("adaptive", old.plans["fast"])
@@ -414,7 +423,9 @@ async def test_forced_respond_never_releases_retired_classified_text(harness):
 async def test_provisional_restore_cannot_cross_exposure_or_retirement(harness, boundary):
     lab = harness()
     old = await held(lab)
-    assert Session.classify_held(lab.session, old.qid, TEXT, Detection("answer", "technical"))
+    assert Session.classify_held(
+        lab.session, old.qid, TEXT, Detection("answer", "technical", depth="deep")
+    )
     q = lab.engine.questions[old.qid]
     if boundary == "released":
         lab.engine.release(q.qid)

@@ -36,6 +36,8 @@ async def test_latency_ms_has_every_stage_and_the_route(env) -> None:
         await c.start()
         await c.say("How did you scale the ledger?")
         fast = await c.wait_type("answer.done", pass_="fast")
+        await c.wait_type("question.detected", question_id=fast["question_id"], speculative=False)
+        await c.send({"type": "answer.expand", "question_id": fast["question_id"]})
         deep = await c.wait_type("answer.done", pass_="deep")
         await c.send({"type": "session.end"})
         assert await c.closed() == 1000

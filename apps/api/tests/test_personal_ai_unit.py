@@ -309,11 +309,15 @@ async def test_live_private_context_commits_sticky_marker_before_return(mcp_api,
         "mode": "interview",
         "started_at": datetime.now(UTC).isoformat(),
     }
-    monkeypatch.setattr(context, "latest_briefs", AsyncMock(return_value=[{"id": "version"}]))
+    load_briefs = AsyncMock(return_value=[{"id": "version"}])
+    monkeypatch.setattr(context, "latest_briefs", load_briefs)
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.get("/personal-ai/live-context", params={"session_id": str(sid)})
+    load_briefs.assert_awaited_once_with(
+        conn, svc.crypto, account.user_id, profile.user_id, None, None, for_live_answer=True
+    )
     assert response.json() == {"briefs": [{"id": "version"}]}
     assert "returning id" in conn.fetchval.await_args.args[0]
     assert svc.valkey.eval.await_args.args[-4:] == (
@@ -471,3 +475,191 @@ async def test_private_claim_lua_never_overwrites_changed_or_missing_ownership()
     assert await client.hget(key, "private_context_account_id") == account.encode()
     assert await client.hget(key, "sharing") == b"0"
     await client.aclose()
+
+
+@pytest.mark.parametrize("all_corrected", [False, True])
+async def test_long_brief_renders_the_current_owner_correction_first(store, all_corrected):
+    conn, crypto, account, profile, request_id, _, _ = store
+    detail = {
+        "kind": "progress",
+        "text": "Background information. " * 47,
+        "provenance": "inference",
+    }
+    imported = [
+        {**detail, "id": f"background-{index}", "text": f"Detail {index}. " + detail["text"]}
+        for index in range(10)
+    ]
+    guess = {**detail, "id": "departure", "text": "Compensation might have been the reason."}
+    original = context.Brief.model_validate(brief(items=[*imported, guess]))
+    updates: dict[str, str | None] = (
+        {item["id"]: item["text"] for item in imported} if all_corrected else {}
+    )
+    updates["departure"] = "My fixed-term appointment ended."
+    corrected = context.apply_corrections(original, updates)
+    # The import order places the corrected fact outside the rendering budget.
+    assert updates["departure"] not in context.brief_content(corrected)
+    version_id = uuid4()
+    conn.fetchrow.return_value = {
+        "id": version_id,
+        "request_id": request_id,
+        "origin": "correction",
+        "body_enc": b"sealed",
+        "key_version": 1,
+    }
+    crypto.decrypt.return_value = json.dumps(
+        {
+            "brief": corrected.model_dump(mode="json"),
+            "corrections": updates,
+        }
+    )
+    version = await context.read_version(conn, crypto, account, profile, version_id)
+    assert [item["id"] for item in version["brief"]["items"]] == [i.id for i in original.items]
+    assert version["content"].splitlines()[1] == "[user_report] My fixed-term appointment ended."
+    assert guess["text"] not in version["content"]
+    assert len(version["content"]) <= 10_000
+    if all_corrected:
+        assert imported[0]["text"].strip() not in version["content"]
+
+
+async def test_reediting_a_fact_replaces_its_older_reason_and_preserves_editor_order(store):
+    conn, crypto, account, profile, request_id, row, _ = store
+    first = "I moved because the office closed."
+    final = "I completed my fixed-term appointment."
+    raw = [
+        {"id": "departure", "kind": "example", "text": first, "provenance": "user_report"},
+        {"id": "title", "kind": "term", "text": "Analyst", "provenance": "user_report"},
+    ]
+    original = context.Brief.model_validate(brief(items=raw))
+    version_id = uuid4()
+    row["active_version_id"] = version_id
+    conn.fetchrow.side_effect = [row, {"id": version_id, "body_enc": b"old", "key_version": 1}]
+    crypto.decrypt.return_value = json.dumps(
+        {
+            "brief": original.model_dump(mode="json"),
+            "corrections": {"departure": first, "title": "Analyst"},
+        }
+    )
+    await context.correct_item(
+        conn,
+        crypto,
+        account,
+        profile,
+        request_id,
+        "departure",
+        context.Correction(expected_version_id=version_id, text=final),
+    )
+    saved = json.loads(crypto.encrypt.await_args.args[-1])
+    assert list(saved["corrections"]) == ["title", "departure"]
+    assert saved["corrections"]["departure"] == final
+    assert [item["id"] for item in saved["brief"]["items"]] == ["departure", "title"]
+    assert first not in json.dumps(saved)
+    # Even a later import containing the superseded answer keeps the owner's final edit.
+    refreshed = context.apply_corrections(original, saved["corrections"])
+    assert refreshed.items[0].text == final
+
+
+@pytest.mark.parametrize(
+    "case", ["fits", "overflow", "edits_over_budget", "single_overflow", "legacy"]
+)
+async def test_live_briefs_keep_surviving_owner_edits_across_current_versions(store, case):
+    conn, crypto, account, profile, request_id, _, _ = store
+    ids = [uuid4() for _ in range(1 if case == "single_overflow" else 3)]
+    bodies = {}
+    texts = []
+    edits_by_brief = []
+    for number, vid in enumerate(ids):
+        edits = {}
+        payload = []
+        padding = "Café rehearsals. " * (4 if case == "fits" else 65)
+        for i in range(10):
+            entry = f"Entry {number}/{i}. " + padding
+            payload.append(
+                {"id": f"i{i}", "kind": "term", "text": entry, "provenance": "inference"}
+            )
+            if case in ("edits_over_budget", "single_overflow"):
+                edits[f"i{i}"] = entry + "\nI only handled the morning shift."
+        if number == 2:
+            for key in ("departure", "former_title", "removed"):
+                payload.append(
+                    {
+                        "id": key,
+                        "kind": "example",
+                        "text": f"Suggestion {key}",
+                        "provenance": "inference",
+                    }
+                )
+            edits.update(
+                departure="I left when the season ended.\nI retained my other role.",
+                former_title="I worked under the title deputy.",
+                removed=None,
+            )
+        if case == "legacy":
+            edits = {}
+        corrected = context.apply_corrections(
+            context.Brief.model_validate(brief(items=payload)), edits
+        )
+        data = {"brief": corrected.model_dump(mode="json")}
+        if case != "legacy":
+            data["corrections"] = edits
+        bodies[vid] = json.dumps(data)
+        texts.append(context.brief_content(corrected, tuple(edits)))
+        edits_by_brief.append(edits)
+    conn.fetch = AsyncMock(return_value=[{"active_version_id": vid} for vid in ids])
+    conn.fetchrow.side_effect = lambda _, vid, *_args: {
+        "id": vid,
+        "request_id": request_id,
+        "origin": "mcp",
+        "body_enc": bodies[vid],
+        "key_version": 1,
+    }
+    crypto.decrypt.side_effect = lambda *args: args[-2]
+    regular = await context.latest_briefs(conn, crypto, account, profile, job_id=uuid4())
+    assert [r["content"] for r in regular] == texts
+    live = await context.latest_briefs(
+        conn, crypto, account, profile, job_id=uuid4(), for_live_answer=True
+    )
+    assert [r["id"] for r in live] == list(map(str, ids))
+    result = (
+        context.context_text(live)
+        .removeprefix("<private_context_data>\n")
+        .removesuffix("\n</private_context_data>")
+    )
+    assert len(result) <= 16000
+    if case in ("legacy", "fits"):
+        assert context.context_text(live) == context.context_text(regular)
+    if case == "legacy":
+        return
+    if case == "single_overflow":
+        assert len(regular[0]["content"]) == 10000
+        ordered = list(reversed(edits_by_brief[0].values()))
+        retained = [text for text in ordered if "[user_report] " + text in result]
+        assert 0 < len(retained) < len(ordered)
+        assert retained == ordered[: len(retained)]
+        assert live[0]["content"].split("\n", 1)[1] == "\n".join(
+            "[user_report] " + text for text in retained
+        )
+        assert len(live[0]["content"]) < len(regular[0]["content"]) < 16000
+        return
+    assert "Suggestion departure" not in result
+    assert "Suggestion removed" not in result
+    first = "[user_report] " + edits_by_brief[2]["former_title"]
+    second = "[user_report] " + edits_by_brief[2]["departure"]
+    assert result.index(first) < result.index(second)
+    if case == "overflow":
+        assert second not in context.context_text(regular)
+        assert "Entry 0/7." in live[0]["content"]
+        assert "Entry 1/0." in live[1]["content"]
+    if case == "edits_over_budget":
+        # Under extreme contention every selected brief gets its newest owner edit.
+        for i in (0, 1):
+            assert "[user_report] " + edits_by_brief[i]["i9"] in result
+        for version, edits in zip(live, edits_by_brief, strict=True):
+            kept = [t for t in reversed(edits.values()) if t is not None]
+            body = version["content"].split("\n", 1)[1]
+            retained = [t for t in kept if "[user_report] " + t in body]
+            assert retained == kept[: len(retained)]
+            assert body == "\n".join("[user_report] " + t for t in retained)
+        again = await context.latest_briefs(
+            conn, crypto, account, profile, job_id=uuid4(), for_live_answer=True
+        )
+        assert live == again

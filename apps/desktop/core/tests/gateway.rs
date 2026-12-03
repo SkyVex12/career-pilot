@@ -282,7 +282,7 @@ async fn a_call_with_questions_answers_and_a_dropped_socket() {
     let (sid, resumed) = call.live().await;
     assert!(!resumed);
 
-    // A spoken behavioral question: talking points, then the deep answer on its own.
+    // The spoken behavioral question gets a primary answer. Request its independent expansion.
     call.say("Tell me about a time you scaled a system?");
     let (q1, text) = call.question().await;
     assert_eq!(text, "Tell me about a time you scaled a system?");
@@ -292,6 +292,14 @@ async fn a_call_with_questions_answers_and_a_dropped_socket() {
     )
     .await;
     call.answer_done(q1, Pass::Fast).await;
+    // A fast answer may finish before the detector confirms its provisional question.
+    let confirmed = |m: &ServerMessage| matches!(m, ServerMessage::QuestionDetected(q) if q.question_id == q1 && !q.speculative);
+    if !call.server_messages().into_iter().any(confirmed) {
+        call.server("first question confirmation", confirmed).await;
+    }
+    call.handle
+        .send(ClientMessage::AnswerExpand(copilot_client::protocol::AnswerExpand { question_id: q1 }))
+        .await;
     call.answer_done(q1, Pass::Deep).await;
 
     // The user answers: session.ready asked for the mic's audio, and the gateway's own STT
@@ -311,8 +319,7 @@ async fn a_call_with_questions_answers_and_a_dropped_socket() {
     let ServerMessage::TranscriptFinal(mine) = mine else { unreachable!() };
     assert_eq!(mine.text, "We sharded the ledger by account");
 
-    // A typed question: type "other", which gets its deep pass on its own too; an expand
-    // tap meanwhile changes nothing.
+    // A typed question also supports expansion after its primary answer.
     tokio::time::sleep(Duration::from_millis(1_100)).await; // question.force: at most 1/s
     call.handle
         .send(ClientMessage::QuestionForce(QuestionForce {

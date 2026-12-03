@@ -35,6 +35,28 @@ _STORY = re.compile(
 )
 
 
+_PERSONAL_GROUNDING = re.compile(
+    r"\b(?:your (?:background|career|experience|role|work|projects?|contribution|"
+    r"certifications?|credentials?|degrees?|education|motivation)|"
+    r"have you (?:ever )?(?:used|worked|managed|built|led|earned|obtained|completed|deployed)|"
+    r"experience (?:do|did) you have|(?:are you|do you hold).{0,40}certif\w*|"
+    r"did you|why (?:did|have|are|do) you|you (?:left|said|mentioned|described)|"
+    r"tell (?:me|us) about yourself|reason for (?:leaving|departing))\b",
+    re.I,
+)
+
+
+def needs_interview_grounding(text: str, qtype: str | None) -> bool:
+    """Identify answers that reconcile personal claims with supplied background.
+
+    Keep this separate from depth: a concise personal answer can still require
+    careful source attribution. The detector's behavioral/other interview categories
+    cover personal questions with many phrasings; text cues cover technical or
+    not-yet-classified personal questions. No model call or prompt text is added.
+    """
+    return qtype in {"behavioral", "other"} or bool(_PERSONAL_GROUNDING.search(text))
+
+
 _CODE_LANGUAGE = r"(?:Python|JavaScript|TypeScript|Java|C\+\+|C\#|Rust|Go|Ruby|Kotlin|Swift|SQL)"
 _CODE_ACTION = r"\b(?:write|implement|code)\s+(?:(?:me|us)\s+)?(?:(?:a|an|the)\s+)?"
 _EXPLICIT_CODE = re.compile(

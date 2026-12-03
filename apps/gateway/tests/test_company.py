@@ -357,7 +357,7 @@ async def test_a_current_stored_pack_is_used_as_it_is(env: Env, db: Db, mode: st
     assert not [j for j in env.jobs.sent if j["type"] == "pack.build"]
     [fast] = cap.of("fast")
     assert "## Standup on" in fast.system[2].text
-    assert "standup section of <session_pack>" in fast.system[0].text
+    assert f"can say live in a {mode}" in fast.system[0].text
 
 
 async def test_without_a_database_the_stored_pack_still_loads(env: Env, db: Db) -> None:
@@ -458,6 +458,7 @@ async def test_a_standup_answers_from_the_companys_documents(env: Env, db: Db) -
             await c.say("How many parcels does a route take before it is full?")
             shown = await c.wait_type("question.detected")
             fast_done = await c.wait_type("answer.done", pass_="fast")
+            await c.send({"type": "answer.expand", "question_id": shown["question_id"]})
             await c.wait_type("answer.done", pass_="deep")
             await c.send({"type": "session.end"})
             await c.closed()
@@ -478,7 +479,7 @@ async def test_a_standup_answers_from_the_companys_documents(env: Env, db: Db) -
         found.group(1)
     )
     assert "Question (how_it_works): " in str(deep.content)
-    assert "Shape: How it works here, from the entries" in str(deep.content)
+    assert "Give an independent expert response using the original question" in str(deep.content)
     for request in (fast, deep):
         assert "Old Corp" not in str(request.content) + "".join(b.text for b in request.system)
     # The citation is a source the app can show: the file and its section.

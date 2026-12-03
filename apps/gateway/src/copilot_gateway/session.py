@@ -47,7 +47,7 @@ from copilot_core.db import actor_account, user_tx
 from copilot_core.embed import Embedder
 from copilot_core.identities import Identities
 from copilot_core.ids import uuid7
-from copilot_core.llm import LLMDone, LLMProvider, LLMRequest, ModelRouter, prompt_cache_key
+from copilot_core.llm import LLMDone, LLMProvider, ModelRouter, prompt_cache_key
 from copilot_core.model_routes import ModelRoutePolicy, apply_model_routes
 from copilot_core.packs import (
     PREPARED_DIGEST_POLICY,
@@ -389,7 +389,7 @@ class Session:
             carry_gap_ms=self.settings.continuation_gap_ms,
             first_show_min_words=self.settings.first_show_min_words,
             keep_added_words=self.settings.held_keep_added_words,
-            strict_extensions=self.settings.answer_architecture != "legacy_dual",
+            strict_extensions=True,
             early_all_modes=self.settings.early_decision_all_modes,
             early_route_selection=self.settings.early_route_selection,
             early_stable_partial_ms=self.settings.early_stable_partial_ms,
@@ -510,13 +510,7 @@ class Session:
                 q.exposed = True
             fields.setdefault(
                 "answer_strategy",
-                (
-                    self.answers.strategy(q)
-                    if q is not None
-                    else "legacy_dual"
-                    if fields.get("screen") is not None or self.answers.open_problem()
-                    else self.settings.answer_architecture
-                ),
+                self.answers.strategy(q) if q is not None else self.settings.answer_architecture,
             )
         automatic = self._automatic_questions.get(qid) if isinstance(qid, UUID) else None
         pass_ = fields.get("pass")
@@ -725,13 +719,7 @@ class Session:
             spoken_language=self.spoken_language,
             mode=self.info.mode,
             digest_text=self.digest.text if self.digest else None,
-            pack_text=(
-                render_pack(
-                    self.pack, include_prepared=self.settings.answer_architecture == "legacy_dual"
-                )
-                if self.pack
-                else None
-            ),
+            pack_text=render_pack(self.pack, include_prepared=False) if self.pack else None,
             company=employer.name if at_work and employer else None,
             role=(employer.title or None) if at_work and employer else None,
             company_digest=(
@@ -915,7 +903,7 @@ class Session:
         s = self.settings
         wait = s.memory_deep_wait_ms if deep else s.memory_fast_wait_ms
         sections: list[str] | None = None
-        if deep and s.answer_architecture != "legacy_dual":
+        if deep:
             # Both lookups share the same preloaded embedding, but are independent.
             # Their 150 ms waits overlap instead of serially adding up to 300 ms.
             (hits, stats), sections = await asyncio.gather(
@@ -926,13 +914,19 @@ class Session:
             hits, stats = await mem.hits(text, self._vector(text), deep, wait)
         if not deep:
             hits = hits[: s.memory_fast_hits]
+        if sections is None:
+            sections = await self.section_lines(text, deep, call=call)
         in_pack = {i.node_id for i in pack_items(self.pack)} if self.pack else set[UUID]()
         if self.pack is not None and self.pack.knowledge is not None:
             in_pack |= {r.node_id for r in self.pack.knowledge.refs.values()}
-        lines = workplace.memory_lines(hits, self._refs, in_pack)
+        lines = workplace.memory_lines(
+            hits,
+            self._refs,
+            in_pack,
+            detail_slots=s.rerank_keep if deep else s.memory_fast_hits,
+            sections=sections,
+        )
         stats["memory_hits"] = len(lines)
-        if sections is None:
-            sections = await self.section_lines(text, deep, call=call)
         if sections:
             stats["memory_sections"] = len(sections)
         return lines + sections, stats
@@ -1138,7 +1132,7 @@ class Session:
             self.company_memory.lookup(
                 utterance,
                 self._vector(utterance),
-                refresh_completed=self.settings.answer_architecture != "legacy_dual",
+                refresh_completed=True,
             )
         # Prepared answers have no language metadata; keep their evidence in the prompt,
         # but generate localized output instead of displaying unverified verbatim text.
@@ -1205,7 +1199,7 @@ class Session:
         self.answers.confirm(qid, text, turn_end_ms, final_ms)
         # Paired with what the user says after the question's own words, which may already
         # have started by the time the turn is confirmed.
-        self.conv.question(str(qid), text, self.conv.them_end)
+        self.conv.question(str(qid), text, self._automatic_questions[qid].at_ms)
 
     def cancel_question(self, qid: UUID) -> None:
         self.answers.cancel_speculative(qid)
@@ -1324,6 +1318,9 @@ class Session:
 
     def discard_question(self, qid: UUID) -> None:
         self.answers.discard(qid)
+
+    def ready_prompt_type(self, qid: UUID, text: str) -> str | None:
+        return self.turns.ready_prompt_type(qid, text)
 
     def retime_held(self, qid: UUID, t0: float) -> None:
         q = self.answers.questions.get(qid)
@@ -1775,24 +1772,10 @@ class Session:
 
     # Lifecycle.
 
-    def deep_auto_types(self) -> list[str]:
-        s = self.settings
-        if s.answer_architecture != "legacy_dual":
-            # Each card's frozen strategy gates UI prediction; expert technical questions
-            # remain adaptive even though standard technical cards use legacy detail.
-            return (
-                ["technical"]
-                if (
-                    s.adaptive_technical_legacy
-                    and s.deep_pass_auto
-                    and "technical" in s.deep_pass_auto_types
-                )
-                else []
-            )
-        # The client knows no "follow": a follow card reaches it as "other". Nor the types
-        # used at work, which reach it as the protocol types of prompts.WIRE_TYPES.
-        types = [t for t in s.deep_pass_auto_types if t in prompts.QUESTION_TYPES]
-        return types if s.deep_pass_auto else []
+    @staticmethod
+    def deep_auto_types() -> list[str]:
+        """Adaptive expert work is announced by the server when it starts."""
+        return []
 
     def state_fields(self) -> dict[str, Any]:
         return {
@@ -2108,53 +2091,36 @@ class Session:
         mode change; the default cache lives 30 minutes on OpenAI and 5 on Claude, and the
         questions that follow keep it warm."""
         ctx = self._prompt_ctx
-        adaptive = self.settings.answer_architecture != "legacy_dual"
         warmed: list[tuple[object, str, Mapping[str, Any], str]] = []
-        targets: list[tuple[str, str, str, LLMRequest]] = []
         for job in self.settings.prewarm_jobs:
-            if adaptive:
-                route_job = (
-                    "adaptive_expert"
-                    if job == "deep" and self.settings.adaptive_expert_route is not None
-                    else job
-                )
-                expert = job in ("deep", "deep_light")
-                req = prompts.adaptive_pass(
-                    ctx, "", "(warm-up)", "other", self.settings.adaptive_max_tokens,
-                    depth="expert" if expert else "standard", expert=expert,
-                )  # fmt: skip
-                targets.append((job, route_job, "adaptive", req))
-            # The category-specific rollback uses different rules, and its deep route
-            # can use a different model. Warm the actual prefixes on configured jobs.
-            if not adaptive or self.settings.adaptive_technical_legacy:
-                req = prompts.fast_pass(
-                    ctx, "", "(warm-up)", None, self.settings.fast_pass_max_tokens
-                )
-                if job in ("deep", "deep_light"):
-                    req = prompts.deep_pass(
-                        ctx, "", "(warm-up)", "other", self.settings.deep_pass_max_tokens
-                    )
-                targets.append((job, job, "legacy_dual", req))
-        for job, route_job, architecture, req in targets:
             if not self._warm_current():
                 return
+            route_job = (
+                "adaptive_expert"
+                if job == "deep" and self.settings.adaptive_expert_route is not None
+                else job
+            )
+            expert = job in ("deep", "deep_light")
+            req = prompts.adaptive_pass(
+                ctx, "", "(warm-up)", "other", self.settings.adaptive_max_tokens,
+                depth="expert" if expert else "standard", expert=expert,
+            )  # fmt: skip
             target = None
-            if adaptive:
-                route = next(
-                    (r for r in self.router.routes.get(route_job, ()) if not r.refusal_only), None
-                )
-                key = prompt_cache_key(req.system)
-                if route is not None and key is not None:
-                    # A failed warm never suppresses a later attempt; snapshot nested params.
-                    if any(
-                        provider is route.provider
-                        and model == route.model
-                        and params == route.params
-                        and prefix == key
-                        for provider, model, params, prefix in warmed
-                    ):
-                        continue
-                    target = (route.provider, route.model, deepcopy(route.params), key)
+            route = next(
+                (r for r in self.router.routes.get(route_job, ()) if not r.refusal_only), None
+            )
+            key = prompt_cache_key(req.system)
+            if route is not None and key is not None:
+                # A failed warm never suppresses a later attempt; snapshot nested params.
+                if any(
+                    provider is route.provider
+                    and model == route.model
+                    and params == route.params
+                    and prefix == key
+                    for provider, model, params, prefix in warmed
+                ):
+                    continue
+                target = (route.provider, route.model, deepcopy(route.params), key)
             started = time.monotonic()
             done = await self.router.prewarm(route_job, req)
             if done is None:
@@ -2173,7 +2139,7 @@ class Session:
                 {
                     "kind": "prewarm",
                     "pass": job,
-                    "prompt_architecture": architecture,
+                    "prompt_architecture": "adaptive",
                     **({"request_job": route_job} if route_job != job else {}),
                     "model": done.model,
                     "tier": done.service_tier,
@@ -2994,7 +2960,7 @@ class Session:
             question_type=q.qtype,
             confidence=1.0,
             speculative=False,
-            answer_strategy="legacy_dual",
+            answer_strategy=self.answers.strategy(q),
         )
         self.answers.add(q)
         self.answers.confirm(qid, q.text, None)

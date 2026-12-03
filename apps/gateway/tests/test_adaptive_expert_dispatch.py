@@ -215,9 +215,11 @@ async def test_isolated_expert_matches_final_b_request_and_actual_usage_telemetr
 
 
 @pytest.mark.parametrize("architecture", ["adaptive", "adaptive_hybrid", "adaptive_on_demand"])
-async def test_simple_primary_stays_fast_and_explicit_expert_keeps_deep_public_pass(
+@pytest.mark.parametrize("grounding", [None, False, True])
+async def test_simple_primary_grounding_policy_preserves_explicit_expert_public_pass(
     settings_factory: Any,
     architecture: str,
+    grounding: bool | None,
 ) -> None:
     provider = Provider()
     engine, _, logs = make_engine(
@@ -225,22 +227,27 @@ async def test_simple_primary_stays_fast_and_explicit_expert_keeps_deep_public_p
             settings_factory,
             answer_architecture=architecture,
             adaptive_expert_route=profile(),
+            **({} if grounding is None else {"adaptive_interview_grounding": grounding}),
         ),
         provider,
     )
     q = question(text="Where are you based?", qtype="other", depth="light")
     await run_pass(engine, q)
     await run_pass(engine, q, "deep")
-    assert [model for model, _, _ in provider.calls] == ["gpt-6-luna", "gpt-6.2-sol"]
+    enabled = grounding is not False  # OpenAI-only settings now default to grounding.
+    assert [model for model, _, _ in provider.calls] == [
+        "gpt-6.2-sol" if enabled else "gpt-6-luna",
+        "gpt-6.2-sol",
+    ]
     assert [(row["pass"], row["request_job"]) for row in logs if row["kind"] == "answer"] == [
-        ("fast", "fast"),
+        ("fast", "adaptive_expert" if enabled else "fast"),
         ("deep", "adaptive_expert"),
     ]
     assert q.plans["deep"].job == "deep"
 
 
 @pytest.mark.parametrize("scenario", ["legacy", "screen", "screen_followup"])
-async def test_legacy_and_screenshot_requests_are_identical_with_retained_opt_in(
+async def test_spoken_expansion_uses_expert_profile_and_screens_keep_vision_jobs(
     settings_factory: Any,
     scenario: str,
 ) -> None:
@@ -267,11 +274,13 @@ async def test_legacy_and_screenshot_requests_are_identical_with_retained_opt_in
                     uuid4(), (), None, "Merge intervals", "def merge(xs): ...", time.monotonic()
                 )
             await run_pass(engine, q, "deep")
-            expected_jobs = {"deep"}
-        assert q.plans == {}
+            expected_jobs = {"adaptive_expert" if enabled else "deep"}
+        assert set(q.plans) == (set() if scenario == "screen" else {"deep"})
         assert len(provider.calls) == len(expected_jobs)
         assert {row["request_job"] for row in logs if row["kind"] == "answer"} == expected_jobs
-        records.append(provider.calls)
+        if scenario != "screen":
+            assert provider.calls[0][0] == ("gpt-6.2-sol" if enabled else "gpt-6.1-sol")
+        records.append([request for _, request, _ in provider.calls])
     assert records[0] == records[1]
 
 
@@ -361,7 +370,9 @@ async def test_prewarm_uses_real_expert_prefix_and_dedups_only_success(
     )
 
 
-async def test_prewarm_legacy_rollback_is_exact(settings_factory: Any) -> None:
+async def test_prewarm_migrates_old_settings_and_honors_the_expert_profile(
+    settings_factory: Any,
+) -> None:
     snapshots = []
     for enabled in (False, True):
         provider = Provider()
@@ -373,8 +384,11 @@ async def test_prewarm_legacy_rollback_is_exact(settings_factory: Any) -> None:
         )
         obj = warm_session(settings, provider)
         await warm(obj)
-        assert all("request_job" not in row for row in obj.records)
-        snapshots.append(provider.warms)
+        assert [row.get("request_job") for row in obj.records if row["pass"] == "deep"] == [
+            "adaptive_expert" if enabled else None
+        ]
+        assert provider.warms[-1][0] == ("gpt-6.2-sol" if enabled else "gpt-6.1-sol")
+        snapshots.append([request for _, request, _ in provider.warms])
     assert snapshots[0] == snapshots[1]
 
 

@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-from copilot_core import prompts
 from copilot_core.llm import Decided, LLMChunk, LLMDone, LLMRequest, LLMUsage
 from copilot_gateway import session as session_module
 from copilot_gateway.adaptive import plan_answer
@@ -222,24 +221,20 @@ async def test_actual_held_code_keeps_plan_and_confirmation_ownership(
             assert all(EVIDENCE in str(req.content) for _, req in p.requests)
 
 
-@pytest.mark.parametrize(("length", "budget"), [("default", 180), ("concise", 108)])
-async def test_legacy_untyped_coding_request_preserves_existing_budget(
-    env, monkeypatch, length, budget
+@pytest.mark.parametrize("length", ["default", "concise"])
+async def test_retired_setting_routes_typed_code_to_one_full_expert_answer(
+    env, monkeypatch, length
 ):
     async with live_session(env, monkeypatch, "legacy_dual", length) as (session, client, p, _):
         await client.send({"type": "question.force", "text": QUESTION})
         await asyncio.wait_for(p.primary_started.wait(), 2)
         q = next(iter(session.answers.questions.values()))
-        assert not q.plans
-        assert p.requests[0][0] == "fixture-fast"
-        assert p.requests[0][1].max_tokens == budget
-        snapshot = session.answers._request_snapshot(q)
-        expected = prompts.fast_pass(
-            snapshot.context, snapshot.transcript, QUESTION, "other", 180, [EVIDENCE]
-        )
-        if length == "concise":
-            expected = prompts.with_response_length(expected, "concise", max_tokens=108)
-        assert p.requests[0][1] == expected
+        assert q.plans["fast"].depth == "expert"
+        model, request = p.requests[0]
+        assert model == "fixture-deep"
+        assert request.max_tokens == 1200
+        assert QUESTION in str(request.content)
+        assert EVIDENCE in str(request.content)
         p.allow_primary.set()
         await session.answers.wait_idle()
         assert len(p.requests) == 1

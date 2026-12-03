@@ -12,8 +12,10 @@ import pytest
 
 from copilot_core import prompts, screen
 from copilot_core.llm import LLMDone, LLMUsage, ModelRouter, Route
+from copilot_gateway import courtesy
 from copilot_gateway.adaptive import SentenceBoundary, plan_answer
 from copilot_gateway.answer import AnswerEngine, AnswerHost, Question, ScreenAsk
+from copilot_gateway.pay_history import PayHistoryReply, asks_pay_history
 from copilot_gateway.testing import (
     GatewayServer,
     ProtocolClient,
@@ -104,6 +106,291 @@ def question(text="Why did you choose Redis?", qtype="technical", **extra):
     return Question(**fields)
 
 
+def _courtesy_provider(router, raw, verdict, *, stop="end_turn", wait=None):
+    generated = asyncio.Event()
+    checked = asyncio.Event()
+    calls = []
+
+    async def stream(job, req, on_fallback, *, on_attempt=None):
+        calls.append(("answer", job))
+        for offset in range(0, len(raw), 3):
+            yield raw[offset : offset + 3]
+        generated.set()
+        yield LLMDone(LLMUsage(48, 0, 15), stop, "test", "gpt-6-luna")
+
+    async def complete(job, req):
+        calls.append(("courtesy", job))
+        assert json.loads(req.content) == {"utterance": verdict[0]}
+        assert req.json_schema
+        assert "Verified profile" not in str(req.system)
+        checked.set()
+        if wait:
+            await wait.wait()
+        return verdict[1], LLMDone(LLMUsage(8, 0, 6), "end_turn", "test", "gpt-6-luna")
+
+    router.stream = stream
+    router.complete = complete
+    return generated, checked, calls
+
+
+@pytest.mark.parametrize("style", ["paragraph", "bullets"])
+@pytest.mark.parametrize("length", ["concise", "default", "detailed"])
+async def test_courtesy_stream_matches_final_history_and_cache(settings_factory, style, length):
+    engine, router, events, logs, cache = make_engine(
+        settings_factory(answer_architecture="adaptive")
+    )
+    engine.host.answer_style = lambda: style
+    engine.host.response_length = lambda: length
+    ask = "Thanks, that helped me understand the change."
+    prefix = "- " if style == "bullets" else ""
+    raw = (
+        prefix
+        + "Glad that helped. I can bring the incident record and revisit that tomorrow. [n:ab12]"
+    )
+    gate = asyncio.Event()
+    _, checked, calls = _courtesy_provider(
+        router,
+        raw,
+        (ask, json.dumps({"label": "helped", "quote": "helped me understand"})),
+        wait=gate,
+    )
+    for source in ("model", "cache"):
+        engine.questions.clear()
+        events.clear()
+        q = question(ask, "small_talk")
+        engine.add(q)
+        engine.confirm(q.qid, q.text, 0)
+        if source == "model":
+            await asyncio.wait_for(checked.wait(), 1)
+            partial = "".join(v["text"] for name, v in events if name == "AnswerDelta")
+            assert partial == prefix + "Glad that helped."
+            gate.set()
+        await engine.wait_idle()
+        await asyncio.gather(*engine._background)
+        deltas = [v["text"] for name, v in events if name == "AnswerDelta"]
+        done = next(v for name, v in events if name == "AnswerDone")
+        assert "".join(deltas) == q.fast_text == prefix + "Glad that helped."
+        assert done["source"] == source
+        assert done["memory_refs"] == []
+        assert done["delta_count"] == len(deltas)
+    assert cache
+    assert [v["result"] for v in logs if v["kind"] == "courtesy_check"] == ["shortened"]
+    assert calls == [("answer", "fast"), ("courtesy", "fast")]
+
+
+@pytest.mark.parametrize(
+    ("ask", "kind", "raw", "verdict", "checked"),
+    [
+        ("Good morning!", "small_talk", "Morning. [n:ab12]", "", False),
+        (
+            "Thanks, what did the flags show?",
+            "technical",
+            "Two flags were active. [n:ab12]",
+            "",
+            False,
+        ),
+        ("Thanks for your time.", "small_talk", "You're welcome.", "", False),
+        (
+            "Thanks for your time.",
+            "small_talk",
+            "Note to you: Keep that deadline. [n:ab12]",
+            "",
+            False,
+        ),
+        (
+            "Thanks, could you send the slides?",
+            "small_talk",
+            "I can send them. [n:ab12]",
+            '{"label":"other","quote":""}',
+            True,
+        ),
+        (
+            "Thanks for your time.",
+            "small_talk",
+            "I can send the files. [n:ab12]",
+            '{"label":"thanks","quote":"words the speaker never said"}',
+            True,
+        ),
+    ],
+)
+async def test_courtesy_keeps_other_turns_intact(
+    settings_factory, ask, kind, raw, verdict, checked
+):
+    engine, router, events, _, _ = make_engine(settings_factory(answer_architecture="adaptive"))
+    _, _, calls = _courtesy_provider(router, raw, (ask, verdict))
+    q = question(ask, kind)
+    engine.add(q)
+    engine.confirm(q.qid, q.text, 0)
+    await engine.wait_idle()
+    assert "".join(v["text"] for name, v in events if name == "AnswerDelta") == raw == q.fast_text
+    assert (("courtesy", "fast") in calls) == checked
+
+
+async def test_held_courtesy_discard_does_not_call_classifier(settings_factory):
+    engine, router, events, _, cache = make_engine(settings_factory(answer_architecture="adaptive"))
+    ask = "Thanks, that helped."
+    generated, _, calls = _courtesy_provider(router, "Glad that helped. [n:ab12]", (ask, ""))
+    q = question(ask, "small_talk", held=True, speculative=True)
+    engine.add(q)
+    await asyncio.wait_for(generated.wait(), 1)
+    engine.discard(q.qid)
+    await engine.wait_idle()
+    assert calls == [("answer", "fast")]
+    assert not cache
+    assert not any(name.startswith("Answer") for name, _ in events)
+
+
+@pytest.mark.parametrize("finish", ["timeout", "cancel", "reclassify"])
+async def test_interrupted_courtesy_reader_preserves_question_lifecycle(
+    settings_factory, monkeypatch, finish
+):
+    engine, router, events, logs, cache = make_engine(
+        settings_factory(answer_architecture="adaptive")
+    )
+    ask = "Thanks, that helped me understand it."
+    raw = "I can bring the project report to tomorrow's meeting. [n:ab12]"
+    gate = asyncio.Event()
+    _, checked, _ = _courtesy_provider(
+        router, raw, (ask, json.dumps({"label": "helped", "quote": "helped"})), wait=gate
+    )
+    if finish == "timeout":
+        monkeypatch.setattr(courtesy, "CHECK_TIMEOUT_S", 0.03)
+    q = question(ask, "small_talk")
+    engine.add(q)
+    engine.confirm(q.qid, q.text, 0)
+    await asyncio.wait_for(checked.wait(), 1)
+    assert not any(name == "AnswerDelta" for name, _ in events)
+    if finish == "cancel":
+        engine.cancel_speculative(q.qid)
+    elif finish == "reclassify":
+        q.qtype = "respond"
+        gate.set()
+    await engine.wait_idle()
+    assert not cache
+    if finish == "cancel":
+        assert not any(name in {"AnswerDone", "AnswerDelta"} for name, _ in events)
+    else:
+        assert q.fast_text == raw
+        assert any(name == "AnswerDone" for name, _ in events)
+        assert [v["result"] for v in logs if v["kind"] == "courtesy_check"] == [
+            "timeout" if finish == "timeout" else "unavailable"
+        ]
+
+
+@pytest.mark.parametrize("marker", ["Note to you:", "**Note to you:**", "**Note to you**:"])
+def test_private_salary_question_can_follow_spoken_reply_across_any_chunk_boundary(marker):
+    raw = f"  {marker} What\u2019s your current base salary?\r\n"
+    for end in range(len(raw) + 1):
+        reply = PayHistoryReply("bullets")
+        assert reply.feed(raw[:end]) + reply.feed(raw[end:]) == ""
+        assert reply.finish(True) == (
+            "- Could we leave my current pay out of it and focus on compensation for this role?"
+            "\n\n" + raw
+        )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "What sort of pay are you looking for now?",
+        "What hourly rate would you charge a customer?",
+        "What is your current rate of conversion?",
+        "What do you make of our pay scale?",
+        "What is your current salary and what would you expect here?",
+        "What is your current pay schedule?",
+    ],
+)
+def test_salary_history_selector_leaves_other_questions_alone(text):
+    assert not asks_pay_history(text)
+
+
+@pytest.mark.parametrize(
+    ("raw", "complete"),
+    [
+        ("Note to you: What is your current salary of $72,000?", True),
+        ("Note to you: What's your current pay?\n\nHere is what I would say.", True),
+        ("Note to you: What's your current pay?", False),
+        ("Note to you: How much pay are you hoping for?", True),
+        ("I make $22 an hour.\n\nNote to you: Confirm your rate.", True),
+        ("Note to yourself that the range is negotiable.", True),
+    ],
+)
+def test_salary_recovery_preserves_other_or_unfinished_text(raw, complete):
+    reply = PayHistoryReply("paragraph")
+    assert "".join(reply.feed(c) for c in raw) + reply.finish(complete) == raw
+
+
+@pytest.mark.parametrize("style", ["paragraph", "bullets"])
+async def test_private_salary_note_through_gateway_and_repeat_cache(settings_factory, style):
+    engine, router, events, _, _ = make_engine(settings_factory(answer_architecture="adaptive"))
+    engine.host.answer_style = lambda: style
+    calls = []
+    raw = "Note to you: What\u2019s your current hourly rate at your last job?"
+
+    async def stream(job, req, on_fallback, *, on_attempt=None):
+        calls.append(job)
+        for chunk in ("No", "te to you: ", raw.partition(": ")[2]):
+            yield chunk
+        yield LLMDone(LLMUsage(10, 5), "end_turn", "test", "gpt-6-luna")
+
+    router.stream = stream
+    expected = (
+        ("- " if style == "bullets" else "")
+        + "Could we leave my current pay out of it and focus on compensation for this role?\n\n"
+        + raw
+    )
+    for source in ("model", "cache"):
+        # A second client can reuse the same answer with the same evidence. Within the
+        # first call the conversation carries the prior suggestion and has a new cache key.
+        if source == "cache":
+            engine = AnswerEngine(engine.host)
+        q = question("Our range is $28 to $34. What was your previous hourly rate?", "other")
+        engine.add(q)
+        engine.confirm(q.qid, q.text, 0)
+        await engine.wait_idle()
+        await asyncio.gather(*engine._background)
+        received = [(kind, data) for kind, data in events if data.get("question_id") == q.qid]
+        delivered = [data for kind, data in received if kind == "AnswerDelta"]
+        done = next(data for kind, data in received if kind == "AnswerDone")
+        assert "".join(row["text"] for row in delivered) == q.fast_text == expected
+        assert done["source"] == source
+        assert done["delta_count"] == len(delivered)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("kind", [*prompts.QUESTION_TYPES, *prompts.WORK_TYPES, "unknown"])
+def test_coding_contract_is_selected_by_confirmed_question_type(settings_factory, kind):
+    engine, *_ = make_engine(settings_factory(answer_architecture="adaptive"))
+    cue = "make the implementation directly usable with the stated interface"
+    q = question(text="How would you implement this JavaScript callback?", qtype=kind)
+    assert (cue in str(engine._request(q, "fast", []).content)) == (kind == "coding")
+    q.held = True
+    assert cue not in str(engine._request(q, "fast", []).content)
+    q.hidden_classified = True
+    assert (cue in str(engine._request(q, "fast", []).content)) == (kind == "coding")
+
+
+@pytest.mark.parametrize(
+    ("text", "has_reminder"),
+    [
+        ("Write the callback in TypeScript.", True),
+        ("In C#, implement the method on this interface.", True),
+        ("Implement deduplicate<T>(records: readonly T[]): T[].", True),
+        ("Please fix the callback in timer.mjs.", True),
+        ("Implement this in TS.", True),
+        ("PostgreSQL has a TS column. Write the query.", False),
+        ("Write a Go function using an io.Reader.", False),
+        ("Implement this in Python.", False),
+        ("What would you do here?", False),
+    ],
+)
+def test_coding_reminder_uses_requested_language(settings_factory, text, has_reminder):
+    engine, *_ = make_engine(settings_factory(answer_architecture="adaptive"))
+    q = question(text=text, qtype="coding")
+    request = engine._request(q, "fast", [])
+    assert ("make the implementation directly usable" in str(request.content)) == has_reminder
+
+
 @pytest.mark.parametrize("strategy", ["adaptive", "adaptive_hybrid", "adaptive_on_demand"])
 async def test_simple_question_is_one_bounded_grounded_stream(settings_factory, strategy):
     engine, router, events, logs, _ = make_engine(settings_factory(answer_architecture=strategy))
@@ -116,7 +403,8 @@ async def test_simple_question_is_one_bounded_grounded_stream(settings_factory, 
     assert job == "fast"
     assert req.max_tokens == 100
     assert "<shown_cues>" not in str(req.content)
-    assert "Personal particulars and commitments are not drafting details" in req.system[0].text
+    assert "Answer known personal facts." in req.system[0].text
+    assert "Never guess either way" in req.system[0].text
     assert "suggest specific details that are probably true" not in req.system[0].text
     deltas = [data for kind, data in events if kind == "AnswerDelta"]
     done = next(data for kind, data in events if kind == "AnswerDone")
@@ -234,8 +522,7 @@ def test_candidate_cache_does_not_read_legacy_fragment_or_leak_current_answer(se
     assert q.fast_text not in str(req.content)
     assert "independent expert response" in str(req.content)
     assert (
-        engine.strategy(question(screen=ScreenAsk((), "interview", None, "Python")))
-        == "legacy_dual"
+        engine.strategy(question(screen=ScreenAsk((), "interview", None, "Python"))) == "adaptive"
     )
 
 
@@ -269,7 +556,7 @@ def test_sentence_boundary_split_decimal_filler_and_abbreviation():
 
 async def test_real_gateway_candidate_strategy_and_single_completion(env):
     def reply(job, req):
-        if req.system[0].text.startswith("You help Alex answer live"):
+        if "Opening and depth:\n" in req.system[0].text:
             return Reply(["I would verify the source. ", "Then check the cache."])
         return default_reply(job, req)
 
@@ -382,7 +669,7 @@ async def test_adaptive_final_revision_restarts_held_generation(env):
     requests = []
 
     def reply(job, req):
-        if req.system[0].text.startswith("You help Alex answer live"):
+        if "Opening and depth:\n" in req.system[0].text:
             requests.append(str(req.content))
             return Reply(["Use a verified authentication flow. "], first_delay_s=0.2)
         return default_reply(job, req)
@@ -421,13 +708,14 @@ async def test_adaptive_cache_ignores_legacy_fragments(settings_factory):
     )
 
 
-async def test_wait_idle_includes_dependent_legacy_deep_pass(settings_factory):
+async def test_confirmed_default_answer_finishes_after_one_primary(settings_factory):
     engine, router, _, _, _ = make_engine(settings_factory())
     q = question()
     engine.add(q)
     engine.confirm(q.qid, q.text, 0)
     await engine.wait_idle()
-    assert len(router.requests) == 2
+    assert [job for job, _ in router.requests] == ["fast"]
+    assert set(q.tasks) == {"fast"}
     assert all(task.done() for task in q.tasks.values())
 
 
@@ -507,7 +795,7 @@ async def test_candidate_cache_identity_changes_with_conversation_and_evidence(s
     assert len(router.requests) == 3
 
 
-async def test_candidate_rejects_speculative_prepared_cues_but_baseline_is_unchanged(
+async def test_all_live_settings_reject_speculative_prepared_cues(
     settings_factory,
 ):
     from copilot_core.packs import PreparedAnswer
@@ -525,7 +813,7 @@ async def test_candidate_rejects_speculative_prepared_cues_but_baseline_is_uncha
         q = question()
         q.match = asyncio.create_task(matched())
         await q.match
-        assert (engine._prepared(q) is None) == (strategy == "adaptive")
+        assert engine._prepared(q) is None
 
 
 @pytest.mark.parametrize(
@@ -557,20 +845,20 @@ def test_default_length_keeps_prompt_and_request_budget_identical(settings_facto
 
 @pytest.mark.parametrize("pass_", ["fast", "deep"])
 @pytest.mark.parametrize(
-    ("strategy", "mode", "surface", "drafting"),
+    ("strategy", "mode", "surface", "interview_policy"),
     [
         ("adaptive", "interview", "spoken", True),
         ("adaptive_hybrid", "interview", "spoken", True),
         ("adaptive_on_demand", "interview", "spoken", True),
-        ("legacy_dual", "interview", "spoken", False),
+        ("legacy_dual", "interview", "spoken", True),
         ("adaptive", "standup", "spoken", False),
         ("adaptive", "meeting", "spoken", False),
         ("adaptive", "interview", "screen", False),
-        ("adaptive", "interview", "screen_followup", False),
+        ("adaptive", "interview", "screen_followup", True),
     ],
 )
-def test_detailed_preference_respects_interview_and_screen_policy(
-    settings_factory, strategy, mode, surface, drafting, pass_
+def test_detailed_preference_preserves_grounding_in_every_mode_and_surface(
+    settings_factory, strategy, mode, surface, interview_policy, pass_
 ):
     engine, _, _, _, _ = make_engine(settings_factory(answer_architecture=strategy))
     engine.host.response_length = lambda: "detailed"
@@ -582,12 +870,12 @@ def test_detailed_preference_respects_interview_and_screen_policy(
         engine.problem = screen.Problem(
             qid=uuid4(), shots=(), reading=None, answer="Read input", code="", at=time.monotonic()
         )
-    instruction = engine._request(q, pass_).system[-1].text
+    request = engine._request(q, pass_)
+    instruction = request.system[-1].text
     assert "User response-length preference: detailed." in instruction
-    assert ("Follow the interview drafting policy." in instruction) is drafting
-    assert ("invent personal experience, metrics or unsupported facts" in instruction) is (
-        not drafting
-    )
+    assert "or invent facts to make it longer." in instruction
+    assert "Follow the interview drafting policy." not in instruction
+    assert ("Evidence and interview drafting:" in request.system[0].text) is interview_policy
 
 
 @pytest.mark.parametrize("initial_mode", ["interview", "standup"])
@@ -607,9 +895,10 @@ def test_detailed_policy_uses_frozen_context_after_mode_change(settings_factory,
     system = "\n".join(block.text for block in request.system)
     assert "Original profile" in system
     assert "New profile" not in system
-    assert ("Follow the interview drafting policy." in request.system[-1].text) is (
+    assert ("Evidence and interview drafting:" in request.system[0].text) is (
         initial_mode == "interview"
     )
+    assert "or invent facts to make it longer." in request.system[-1].text
 
 
 @pytest.mark.parametrize("strategy", ["legacy_dual", "adaptive"])
@@ -740,18 +1029,15 @@ def test_candidate_strict_grounding_preserves_missing_facts_and_task_provenance(
     ]
     req = engine._request(q, pass_, evidence)
     policy = " ".join(req.system[0].text.split())
-    assert "Missing evidence never establishes either experience or lack of experience." in policy
-    assert "unsupported positive or negative personal experience" in policy
-    assert "keep that private note separate from the speakable answer" in policy
-    assert "supported adjacent experience and a clearly hypothetical approach" in policy
-    assert "bind every claim to its own project, task, speaker, time and environment" in policy
-    assert (
-        "Do not transfer ownership, implementation status, tests, deployments or outcomes" in policy
-    )
-    assert (
-        "A validation result for one task does not establish "
-        "that another task was validated in the same environment" in policy
-    )
+    assert "Missing facts stay unknown, not false or absent." in policy
+    assert "separate 'Note to you:' for confirmation" in policy
+    assert "proposed action as 'I'd...'" in policy
+    assert 'Before using "I", check that the source actor is Alex' in policy
+    assert "otherwise name that actor" in policy
+    assert "system, environment, time, conditions, exceptions, pending checks" in policy
+    assert "Tested does not mean passed" in policy
+    assert "silence does not mean 'not done.'" in policy
+    assert "Keep stated owners, recipients, conditions and deadlines." in policy
     assert "Epic" not in policy
     assert "carrier report preview" not in policy
     content = str(req.content)
@@ -760,9 +1046,6 @@ def test_candidate_strict_grounding_preserves_missing_facts_and_task_provenance(
     assert "Jamie: I checked retry logging" in content
     assert "Alex: The carrier report preview is still in development." in content
     assert "UNSUPPORTED:" not in content
-    # Baseline compatibility: candidate-specific correction is not inserted into A.
-    assert "Missing evidence never establishes" not in prompts.FAST_SYSTEM
-    assert "Preserve source provenance" not in prompts.DEEP_SYSTEM
 
 
 async def test_candidate_prompt_revision_invalidates_prior_cached_answer(
@@ -891,9 +1174,9 @@ async def test_candidate_question_preload_refreshes_completed_memory_and_shares_
     await asyncio.gather(first.fts, first.full)
     Session.start_match(host, "What is the carrier report status?")
     second = retrieval.lookups["What is the carrier report status?"]
-    assert (second is first) == (strategy == "legacy_dual")
+    assert second is not first
     await asyncio.gather(second.fts, second.full)
-    assert calls == (1 if strategy == "legacy_dual" else 2)
+    assert calls == 2
     await retrieval.hits("What is the carrier report status?", None, True, 100)
     assert retrieval.lookups["What is the carrier report status?"] is second
     retrieval.close()
@@ -1233,13 +1516,17 @@ async def test_partial_or_citation_buffered_output_never_recovers(settings_facto
 
 
 @pytest.mark.parametrize("strategy", ["legacy_dual", "adaptive_hybrid"])
-async def test_other_architectures_do_not_gain_failure_recovery(settings_factory, strategy):
+async def test_migrated_adaptive_settings_preserve_opted_in_failure_recovery(
+    settings_factory, strategy
+):
     engine, _, expert, _, _, _ = recovery_engine(settings_factory, answer_architecture=strategy)
     q = question()
     engine.questions[q.qid] = q
-    engine.start_pass(q, "fast")  # Unconfirmed: no unrelated automatic legacy/hybrid deep pass.
+    engine.start_pass(q, "fast")
     await engine.wait_idle()
-    assert expert.calls == []
+    assert [model for _, model in expert.calls] == (
+        ["gpt-6.2-sol"] if strategy == "legacy_dual" else []
+    )
 
 
 async def test_adaptive_direct_expert_plan_does_not_retry_as_recovery(settings_factory):
@@ -1643,7 +1930,7 @@ async def test_prefetch_waits_for_fresh_evidence_before_reuse(settings_factory, 
         await engine.shutdown(within_s=1)
 
 
-async def test_legacy_cache_lookup_still_precedes_memory(settings_factory):
+async def test_migrated_settings_fetch_current_evidence_during_cache_lookup(settings_factory):
     engine, router, _, _, _ = make_engine(settings_factory(answer_architecture="legacy_dual"))
     engine.host.store_text = lambda: False
     reading, retrieving, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -1662,7 +1949,7 @@ async def test_legacy_cache_lookup_still_precedes_memory(settings_factory):
     try:
         engine.add(question(forced=True))
         await asyncio.wait_for(reading.wait(), 1)
-        assert not retrieving.is_set()
+        await asyncio.wait_for(retrieving.wait(), 1)
         release.set()
         await asyncio.wait_for(engine.wait_idle(), 1)
         assert retrieving.is_set()
@@ -1883,4 +2170,43 @@ async def test_exact_answer_cache_respects_model_and_reasoning_policy(settings_f
     [answer] = [row for row in logs if row["kind"] == "answer"]
     assert answer["source"] == ("cache" if change == "same" else "model")
     assert len(router.requests) == int(change != "same")
+    await engine.shutdown(within_s=1)
+
+
+@pytest.mark.parametrize("style", ["paragraph", "bullets"])
+@pytest.mark.parametrize("length", ["concise", "default", "detailed"])
+async def test_javascript_contract_stream_history_and_cache(settings_factory, style, length):
+    engine, router, events, logs, cache = make_engine(
+        settings_factory(answer_architecture="adaptive_on_demand")
+    )
+    engine.host.answer_style = lambda: style
+    engine.host.response_length = lambda: length
+    ask = "Write a JavaScript wrapper that forwards the exact caller's this and arguments."
+    source = "function wrap(f) {\n  return function (...xs) { return f.apply(this, xs); };\n}"
+    expected = source.replace("  return", '  "use strict";\n  return', 1)
+    calls = []
+
+    async def stream(job, req, on_fallback, *, on_attempt=None):
+        calls.append(job)
+        for i in range(0, len(source), 3):
+            yield source[i : i + 3]
+        yield LLMDone(LLMUsage(48, 0, 15), "end_turn", "test", "gpt-6-terra")
+
+    router.stream = stream
+    for origin in ("model", "cache"):
+        engine.questions.clear()
+        events.clear()
+        q = question(ask, "coding", forced=True)
+        engine.add(q)
+        await engine.wait_idle()
+        await asyncio.gather(*engine._background)
+        deltas = [v["text"] for name, v in events if name == "AnswerDelta"]
+        done = next(v for name, v in events if name == "AnswerDone")
+        assert "".join(deltas) == q.fast_text == expected
+        assert done["source"] == origin
+        assert done["delta_count"] == len(deltas)
+        stored = [row for row in logs if row["kind"] == "answer"][-1]
+        assert stored["text"] == expected
+    assert len(calls) == 1
+    assert cache
     await engine.shutdown(within_s=1)

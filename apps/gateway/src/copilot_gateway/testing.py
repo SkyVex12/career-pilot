@@ -175,6 +175,10 @@ def job_of(req: LLMRequest) -> str:
         return "screen_code"
     if "with the tasks on their screen" in system:
         return "screen_fast"
+    if system.startswith("Draft what "):
+        # The adaptive primary and the independent expansion share a system prompt.
+        expansion = "\n\nGive an independent expert response using the original question"
+        return "deep" if expansion in str(req.content) else "fast"
     return "fast" if "talking" in system else "deep"
 
 

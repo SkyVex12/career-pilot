@@ -106,11 +106,15 @@ def test_opt_in_preserves_every_original_route_and_does_not_mutate_settings(
     assert baseline.adaptive_expert_route is None
 
 
-def test_legacy_rollback_ignores_retained_opt_in_including_warm_targets(
+def test_migrated_architecture_retains_the_configured_adaptive_expert(
     settings_factory: Any,
 ) -> None:
     provider = InertProvider("openai")
-    baseline = configured(settings_factory, answer_architecture="legacy_dual")
+    baseline = configured(
+        settings_factory,
+        answer_architecture="adaptive",
+        adaptive_expert_route=profile(hedge_ms=500),
+    )
     retained = configured(
         settings_factory,
         answer_architecture="legacy_dual",
@@ -119,7 +123,9 @@ def test_legacy_rollback_ignores_retained_opt_in_including_warm_targets(
     first, second = build_router(baseline, [provider]), build_router(retained, [provider])
     assert first.routes == second.routes
     assert first.hedge_after_s == second.hedge_after_s
-    assert "adaptive_expert" not in second.routes
+    assert retained.answer_architecture == "adaptive"
+    assert second.routes["adaptive_expert"][0].model == profile()["model"]
+    assert second.hedge_after_s["adaptive_expert"] == 0.5
 
 
 def test_explicit_profile_has_same_model_wire_params_and_deadline_as_final_b_deep(

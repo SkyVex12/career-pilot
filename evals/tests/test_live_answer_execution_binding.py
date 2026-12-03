@@ -60,7 +60,7 @@ def fixture(tmp_path, monkeypatch):
         schedule_file=tmp_path / "schedule.json",
         reps=2,
         seed=20261125,
-        architectures=["A", "D"],
+        architectures=["B", "D"],
         concurrency=2,
         timeout=90,
         max_provider_inflight=8,
@@ -89,7 +89,7 @@ def fixture(tmp_path, monkeypatch):
         "repetitions": 2,
         "execution": execution,
         "blocks": [
-            {"case_id": c["id"], "rep": r, "conditions": ["A", "D"]}
+            {"case_id": c["id"], "rep": r, "conditions": ["B", "D"]}
             for r in range(2)
             for c in cases
         ],
@@ -296,7 +296,7 @@ def adaptive_expert_profile():
     }
 
 
-@pytest.mark.parametrize("field", ["adaptive_expert_route", "adaptive_technical_legacy"])
+@pytest.mark.parametrize("field", ["adaptive_expert_route", "adaptive_interview_grounding"])
 async def test_explicit_product_policy_drift_fails_before_provider_or_preflight(fixture, field):
     args, *_ = fixture
     # Product defaults are intentionally excluded. Mutating an explicit condition still
@@ -307,7 +307,7 @@ async def test_explicit_product_policy_drift_fails_before_provider_or_preflight(
             {
                 "schema": 1,
                 "variants": [
-                    {"label": "A", "architecture": "legacy_dual"},
+                    {"label": "B", "architecture": "adaptive"},
                     {
                         "label": "D",
                         "architecture": "adaptive_on_demand",

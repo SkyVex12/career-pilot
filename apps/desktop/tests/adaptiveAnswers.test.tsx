@@ -19,6 +19,24 @@ function start(strategy: string, chunks: (() => Numbered[]) = () => []) {
 }
 
 describe("adaptive answers", () => {
+  it("separates an interview confirmation as the label arrives and on expert review", async () => {
+    start("adaptive_hybrid", () => [delta("fast", "- I completed the handover.\n\nNo")]);
+    const answer = await screen.findByRole("group", { name: "Answer" });
+    expect(within(answer).queryByRole("note")).toBeNull();
+    await act(() => emit("copilot://event", delta("fast", "te to you: Was the commute why you left?", 1)));
+    const note = within(answer).getByRole("note");
+    expect(note).toHaveTextContent("Note to you: Was the commute why you left?");
+    expect(within(answer).getByRole("listitem")).toHaveTextContent("I completed the handover.");
+    expect(note.querySelector(".ov-caret")).not.toBeNull();
+    await act(() => emit("copilot://event", done("fast", 2)));
+    expect(note.querySelector(".ov-caret")).toBeNull();
+    await act(() => emit("copilot://event", delta("deep", "**Note to you:** What prompted the move?")));
+    await act(() => emit("copilot://event", done("deep")));
+    await userEvent.click(screen.getByRole("button", { name: "Review expert response" }));
+    const expert = screen.getByRole("group", { name: "Expert response" });
+    expect(within(expert).getByRole("note")).toHaveTextContent("Note to you: What prompted the move?");
+  });
+
   it("streams one reading surface and keeps a short question short", async () => {
     start("adaptive", () => [delta("fast", "I am based in Austin.")]);
     const answer = await screen.findByRole("group", { name: "Answer" });

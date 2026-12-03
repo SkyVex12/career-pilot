@@ -397,10 +397,7 @@ def _sentence(text: str) -> str:
     return text if not text or text[-1] in ".!?" else text + "."
 
 
-def digest_line(row: Any) -> str:
-    """One fact as the digest and the `<memory>` block show it: what it is, then the fields
-    its kind carries (a decision's reason, what was rejected and the tradeoff; a component's
-    neighbours; a flow's steps)."""
+def _fact_parts(row: Any) -> list[str]:
     title, summary, body, kind = str(row["title"]), str(row["summary"]), _body(row), row["kind"]
     parts = [_sentence(title if not summary or summary == title else f"{title}: {summary}")]
     if kind == "system":
@@ -417,10 +414,50 @@ def digest_line(row: Any) -> str:
             parts.append(_sentence(f"Tradeoff: {tradeoff}"))
     elif kind == "flow":
         steps = _strs(body.get("steps"))
-        if steps:
-            parts.append(" ".join(f"{n}) {_sentence(s)}" for n, s in enumerate(steps, 1)))
-    line = " ".join(parts)
+        parts.extend(f"{n}) {_sentence(s)}" for n, s in enumerate(steps, 1))
+    return parts
+
+
+def digest_line(row: Any) -> str:
+    """A bounded title, summary and structured facts for the company's cached digest."""
+    line = " ".join(_fact_parts(row))
     return line if len(line) <= DIGEST_LINE_CHARS else line[: DIGEST_LINE_CHARS - 3] + "..."
+
+
+def retrieved_detail(row: Any, question: str, compact: str) -> tuple[str, ...]:
+    """The title and whole fields beyond the displayed prefix of a directly retrieved fact."""
+    if len(compact) != DIGEST_LINE_CHARS or not compact.endswith("..."):
+        return ()
+    parts = _fact_parts(row)
+    if not " ".join(parts).startswith(compact[:-3]):
+        return ()
+    offset = len(parts[0])
+    missing: list[tuple[int, str]] = []
+    for index, part in enumerate(parts[1:]):
+        offset += 1 + len(part)
+        if offset > DIGEST_LINE_CHARS - 3:
+            missing.append((index, part))
+    if offset <= DIGEST_LINE_CHARS or not missing:
+        return ()
+    wanted = set(tokens(question))
+    title = " ".join(str(row["title"]).split())
+    if not title:
+        return ()
+    name = set(tokens(title))
+    shared = wanted & set(tokens(" ".join(part for _, part in missing)))
+    if not (name and name <= wanted) and len(shared | (name & wanted)) < 2:
+        return ()
+    # Favour the speaker's actual words. On a tie the end complements the existing prefix.
+    ranked = sorted(
+        missing, key=lambda item: (len(wanted.intersection(tokens(item[1]))), item[0]), reverse=True
+    )
+    room = DIGEST_LINE_CHARS - len(title) - 1
+    selected: list[tuple[int, str]] = []
+    for index, part in ranked:
+        if len(part) + 1 <= room:
+            selected.append((index, part))
+            room -= len(part) + 1
+    return (title, *(part for _, part in sorted(selected))) if selected else ()
 
 
 def _rank(row: Any) -> tuple[int, str, str]:

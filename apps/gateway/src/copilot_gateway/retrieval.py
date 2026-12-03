@@ -43,8 +43,8 @@ class Lookup:
 
     text: str
     started: float
-    fts: "asyncio.Task[list[Hit]]"
-    full: "asyncio.Task[list[Hit]]"
+    fts: "asyncio.Task[list[Hit] | None]"
+    full: "asyncio.Task[list[Hit] | None]"
     ms: dict[str, int] = field(default_factory=dict[str, int])
 
     def cancel(self) -> None:
@@ -93,7 +93,7 @@ class CompanyMemory:
         started = time.monotonic()
         fts = asyncio.create_task(self._query(text, None, "memory_fts_ms", started))
 
-        async def full() -> list[Hit]:
+        async def full() -> list[Hit] | None:
             vec = None
             if vector is not None and self.embedding_model:
                 with contextlib.suppress(Exception):
@@ -111,7 +111,7 @@ class CompanyMemory:
 
     async def _query(
         self, text: str, vector: list[float] | None, name: str, started: float
-    ) -> list[Hit]:
+    ) -> list[Hit] | None:
         t = time.monotonic()
         try:
             async with asyncio.timeout(self.budget_s):
@@ -123,11 +123,11 @@ class CompanyMemory:
         except TimeoutError:
             self.failures += 1
             log.warning("memory search over its %d ms budget", int(self.budget_s * 1000))
-            return []
+            return None
         except (OSError, asyncpg.PostgresError) as e:
             self.failures += 1
             log.warning("memory search failed: %s", e)
-            return []
+            return None
         lookup = self.lookups.get(text)
         if lookup is not None:
             lookup.ms[name] = int((time.monotonic() - t) * 1000)
@@ -139,16 +139,23 @@ class CompanyMemory:
         the deep pass if it is in, else the full-text one, else nothing."""
         item = self.lookup(text, vector)
         waited = time.monotonic()
-        first = item.full if deep else item.fts
-        if not first.done():
-            # wait() never raises for the task, and a cancel of this pass still goes through.
-            await asyncio.wait({first}, timeout=wait_ms / 1000)
+        deadline = waited + wait_ms / 1000
+        hits: list[Hit] = []
+        for task in (item.full, item.fts) if deep else (item.fts,):
+            remaining = deadline - time.monotonic()
+            if not task.done() and remaining > 0:
+                # Shared searches survive a timed-out or cancelled answer.
+                await asyncio.wait({task}, timeout=remaining)
+            if task.done() and not task.cancelled() and task.exception() is None:
+                result = task.result()
+                # A successful empty query is authoritative. Only a failed or
+                # unavailable search can fall back to this lookup's keyword result.
+                if result is not None:
+                    hits = result
+                    break
         stats = dict(item.ms)
         stats["memory_wait_ms"] = int((time.monotonic() - waited) * 1000)
-        for task in (first, item.fts):
-            if task.done() and not task.cancelled() and task.exception() is None:
-                return task.result(), stats
-        return [], stats
+        return hits, stats
 
     def close(self) -> None:
         for item in self.lookups.values():

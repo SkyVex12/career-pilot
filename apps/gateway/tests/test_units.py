@@ -580,26 +580,26 @@ def test_the_deep_answer_develops_the_cues_in_the_chosen_style() -> None:
     """After the 2026-10-28 interview the user found the deep answer nearly the same as the
     talking points, and its lines unconnected; after 2026-10-29, that the two were unrelated:
     told to go beyond the cues, the deep pass switched to other points. It now develops the
-    cues on screen in their order, says more than each, and replaces a wrong one, as deeper
-    bullets or one connected paragraph (the Session tab's choice)."""
+    useful cues on screen, develops their reasoning, and corrects unsupported suggestions,
+    as deeper bullets or connected paragraphs (the Session tab's choice)."""
     ctx = prompts.PromptContext("Alex", "interview", "# digest", "Mode: interview")
     cues = "- Proposed HubSpot workflows [n:93b7]"
     bullets = prompts.deep_pass(ctx, "", "q?", "technical", 800, shown=cues)
     content = str(bullets.content)
     assert "<shown_cues>" in content
     assert "- Proposed HubSpot workflows [n:93b7]" in content
-    assert "Style: bullets. 6 to 10 lines" in content
+    assert "one needed point with its explanation per bullet" in content
+    assert "Match the requested depth" in content
+    assert "no repeated summary" in content
     system = bullets.system[0].text
-    assert (
-        "Your answer is the same answer, developed: take their points in their\n  order" in system
-    )
-    assert "never switch to other points" in system
-    assert "If a cue is wrong" in system
+    assert "connect cause,\n  mechanism and outcome" in system
+    assert "These cues are generated suggestions, not evidence" in system
+    assert "correct errors against the sources" in system
+    assert "omit irrelevant or\n  repeated points" in system
     assert "Go beyond them" not in system
-    assert "in the order of the cues on screen" in content
     paragraph = prompts.deep_pass(ctx, "", "q?", "technical", 800, style="paragraph")
-    assert "Style: paragraph. One or two connected paragraphs" in str(paragraph.content)
-    assert "in the order of the cues on screen" in str(paragraph.content)
+    assert "Style: connected spoken paragraphs" in str(paragraph.content)
+    assert "preserve reasons and qualifications" in str(paragraph.content)
     fast = prompts.fast_pass(ctx, "", "q?", None, 250).system[0].text
     assert "These cues are the answer's outline" in fast
     assert "<shown_cues>\n(none yet)\n</shown_cues>" in str(paragraph.content)
@@ -622,7 +622,8 @@ def test_a_standup_gets_a_short_detailed_answer() -> None:
     )
     meeting = prompts.PromptContext("Alex", "meeting", "# digest", "Mode: meeting")
     content = str(prompts.deep_pass(meeting, "", "q?", "technical", 800, style="paragraph").content)
-    assert "120 to 180 words" in content
+    assert "the requested depth; preserve reasons and qualifications" in content
+    assert "120 to 180 words" not in content
     assert set(prompts.STANDUP_DEEP_STYLES) == set(prompts.DEEP_STYLES)
 
 
@@ -637,24 +638,21 @@ def test_live_prompts_split_personal_facts_from_knowledge() -> None:
     work = prompts.PromptContext("Alex", "standup", "# digest", "pack", company="Acme")
     standup = prompts.fast_pass(work, "", "q?", None, 250).system[0].text
     for system in (fast, deep.system[0].text, standup):
-        assert "come only from <digest>, <session_pack> or <memory>" in system
+        assert 'Use "I" only for Alex' in system
+        assert "not a nearby entry" in system
         assert "phrased as Alex's thinking" in system
         assert "never as something Alex did, built or used" in system
-        assert "Answer the question that was asked, fully and correctly, first" in system
+        assert "answer each, in the order asked" in system
         assert "Name no pay\n  figure unless" in system
-    # 2026-10-28, the user's call: a resume never holds all of someone's experience, so in an
-    # interview the answer suggests close details, aimed at the job, each marked [~] for the
-    # user to check; at work a made-up status misleads the team, and the strict rule stays.
+    # The approved source-boundary rewrite supplies useful proposed approaches, while
+    # neither a thin resume nor a generated suggestion establishes personal history.
     for system in (fast, deep.system[0].text):
-        assert "Suggestions: a resume never holds all of Alex's experience" in system
-        assert "what the job asks for" in system
-        assert "End every cue or line that holds one with [~]" in system
-        assert "never a new employer, title, degree or date" in system
-        assert "What Alex has said in this call is a fact" in system
-        assert "suggest a close story built on Alex's real roles" in system
-        assert "two hands-on details from their own past work with it" in system
+        assert "Unknown personal history is neither confirmed nor denied." in system
+        assert "concrete proposed approaches, mechanisms and trade-offs" in system
+        assert "Do not create a past incident, action, collaborator or result." in system
+        assert "or generated text into something Alex did" in system
+        assert "[~]" not in system
         assert 'No bracketed placeholder ever ("[your location]")' in system
-        assert "never embellish" not in system
     assert "never embellish" in standup
     assert "Never make up a situation, an action or an outcome" in standup
     assert "Suggestions:" not in standup
@@ -715,13 +713,16 @@ def test_live_prompts_show_fluency_with_a_named_tool_and_write_no_placeholders()
     fast = prompts.fast_pass(ctx, "", "q?", None, 250).system[0].text
     deep = prompts.deep_pass(ctx, "", "Your experience with Kafka?", "technical", 800)
     for system in (fast, deep.system[0].text):
-        assert "experience with a named platform, product or technology" in system
-        assert "its real APIs, objects, auth, limits" in system
-        assert 'Never frame X as\n  new to Alex ("I\'d start from the docs"' in system
-        assert "with no remark on the gap" in system
-        assert 'Never write a placeholder or a fill-in bracket ("[your city]"' in system
-        assert "whether an offered range suits them) is theirs to\n  say" in system
-    assert "the user's facts on it first, as written" in str(deep.content)
+        rules = " ".join(system.split())
+        assert "For experience with a named platform, preserve what the supplied facts say" in rules
+        assert "explain useful APIs, auth, limits and pitfalls" in rules
+        assert "Neither claim nor deny use; do not frame it as new to Alex" in rules
+        assert "connect relevant real work to a concrete approach for that platform" in rules
+        assert "Never narrate what the notes lack" in rules
+        assert 'Never write a placeholder or a fill-in bracket ("[your city]"' in rules
+        assert "whether an offered range suits them) is theirs to say: never infer it" in rules
+    assert "Proposed solutions need an enforcing mechanism" in str(deep.content)
+    assert "explanations need no biography" in str(deep.content)
     # Standups and meetings keep their own technical shape; the rules apply there too.
     work = prompts.PromptContext("Alex", "meeting", "# digest", "pack", company="Acme")
     work_fast = prompts.fast_pass(work, "", "q?", None, 250).system[0].text
@@ -1025,4 +1026,5 @@ def test_fast_cues_never_talk_about_the_notes_or_hand_the_question_back() -> Non
     fast = prompts.fast_pass(ctx, "", "q?", "standup_status", 250).system[0].text
     assert "Never a cue about the notes or the data" in fast
     assert "never hands the other side's question back" in fast
-    assert '"[n: n/a]"' in fast
+    assert "Copy complete citation markers from the entry supporting each clause" in fast
+    assert "uncited material gets no marker" in fast

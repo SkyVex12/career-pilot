@@ -52,15 +52,19 @@ from copilot_core.llm import (
 )
 from copilot_core.packs import NodeRef, PreparedAnswer, cited_refs, cosine
 from copilot_core.pricing import cost_usd
+from copilot_gateway import courtesy
 from copilot_gateway.adaptive import (
     AnswerPlan,
     Architecture,
     SentenceBoundary,
     bounded_chunks,
     is_explicit_coding_request,
+    needs_interview_grounding,
     plan_answer,
 )
 from copilot_gateway.config import PreparedThreshold, Settings
+from copilot_gateway.javascript_answer import javascript_answer
+from copilot_gateway.pay_history import pay_history_reply
 from copilot_protocol import models
 
 log = logging.getLogger(__name__)
@@ -426,6 +430,8 @@ class AnswerHost(Protocol):
 
     def prompt_context(self) -> prompts.PromptContext: ...
 
+    def ready_prompt_type(self, qid: UUID, text: str) -> str | None: ...
+
     def refs(self) -> dict[str, NodeRef]: ...
 
     def prepared_source_version(self, policy: str) -> str | None:
@@ -525,7 +531,7 @@ class AnswerEngine:
     # Question lifecycle, driven by the turn detector and client messages.
 
     def add(self, q: Question) -> None:
-        q.answer_strategy = q.answer_strategy or self._selected_strategy(q)
+        q.answer_strategy = self.strategy(q)
         q.exposed = q.exposed or not q.held
         self.questions[q.qid] = q
         while len(self.questions) > 100:
@@ -577,8 +583,7 @@ class AnswerEngine:
         self._auto_deep(q)
 
     def _auto_deep(self, q: Question) -> None:
-        """The deep pass starts on its own once the question is confirmed and its fast pass
-        has ended, for the auto types; never for a question a newer one has replaced."""
+        """Start the screenshot's code pass or a confirmed hybrid question's expert."""
         if self.questions.get(q.qid) is not q:
             return
         s = self.host.settings
@@ -589,22 +594,13 @@ class AnswerEngine:
                 self.start_pass(q, "deep")
             return
         strategy = self.strategy(q)
-        if strategy != "legacy_dual":
-            # An independent hybrid expert can start at confirmation, without waiting
-            # for the primary. B and D run a second request only on explicit expansion.
-            if (
-                q.confirmed
-                and s.deep_pass_auto
-                and not (q.superseded or q.cancelled or q.discarded)
-                and plan_answer(q.text, q.qtype, q.depth, strategy).auto_expert
-            ):
-                self.start_pass(q, "deep")
-            return
-        if not s.deep_pass_auto or q.qtype not in s.deep_pass_auto_types:
-            return
-        if not (q.confirmed and q.fast_ended) or q.superseded or q.cancelled or q.discarded:
-            return
-        self.start_pass(q, "deep")
+        if (
+            q.confirmed
+            and s.deep_pass_auto
+            and not (q.superseded or q.cancelled or q.discarded)
+            and plan_answer(q.text, q.qtype, q.depth, strategy).auto_expert
+        ):
+            self.start_pass(q, "deep")
 
     def _on_read(self, q: Question, reading: dict[str, Any] | None) -> None:
         """The fast pass's reading of the screen arrived: shown with the question, kept for
@@ -793,8 +789,8 @@ class AnswerEngine:
     def start_pass(self, q: Question, pass_: str) -> None:
         if self._closing or pass_ in q.tasks or q.cancelled or q.discarded or q.superseded:
             return
-        q.answer_strategy = q.answer_strategy or self._selected_strategy(q)
-        if self.strategy(q) != "legacy_dual" and pass_ not in q.plans:
+        q.answer_strategy = self.strategy(q)
+        if q.screen is None and pass_ not in q.plans:
             q.plans[pass_] = plan_answer(
                 q.text, q.qtype, q.depth, self.strategy(q), expert=pass_ == "deep"
             )
@@ -803,30 +799,14 @@ class AnswerEngine:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def _selected_strategy(self, q: Question) -> Architecture:
-        # Screenshot reading/code and follow-ups retain their specialized prompts.
-        if q.screen is not None or self.open_problem() is not None:
-            return "legacy_dual"
-        settings = self.host.settings
-        strategy = settings.answer_architecture
-        if (
-            strategy != "legacy_dual"
-            and settings.adaptive_technical_legacy
-            and q.qtype == "technical"
-            and plan_answer(q.text, q.qtype, q.depth, strategy).depth == "standard"
-        ):
-            return "legacy_dual"
-        return strategy
-
     def strategy(self, q: Question) -> Architecture:
-        return q.answer_strategy or self._selected_strategy(q)
+        strategy = q.answer_strategy or self.host.settings.answer_architecture
+        return "adaptive" if strategy == "legacy_dual" else strategy
 
     def reconcile_strategy(self, q: Question, *, restore_provisional: bool = False) -> Question:
         """Replace a generation before answer content or terminal state is exposed.
 
-        Once any answer event or expert request exists, retain the frozen generation.
-        An exposed legacy card cannot become adaptive: the client may already predict its
-        dependent detail. No classifier, question cancellation or protocol reset is added.
+        Once an answer event or expert request exists, retain the frozen generation.
         """
         if self.questions.get(q.qid) is not q or q.cancelled or q.discarded or q.superseded:
             return q
@@ -842,7 +822,7 @@ class AnswerEngine:
             ):
                 return q
             original = q.hidden_original
-        desired = original[0] if original is not None else self._selected_strategy(q)
+        desired = original[0] if original is not None else self.host.settings.answer_architecture
         current = self.strategy(q)
         primary = q.plans.get("fast")
         # A delayed classifier may identify an expert question after the provisional
@@ -863,7 +843,7 @@ class AnswerEngine:
             or "deep" in q.tasks
             or q.fast_ended
             or q.logged
-            or (shown and not upgrade and (current == "legacy_dual" or desired != "legacy_dual"))
+            or (shown and not upgrade)
         ):
             if q.retained_strategy != desired:
                 q.retained_strategy = desired
@@ -947,22 +927,17 @@ class AnswerEngine:
         return replacement
 
     def _adaptive_evidence(self, q: Question) -> bool:
-        # A category-specific legacy prompt must not bypass adaptive deployment freshness.
-        # Explicit legacy rollback and specialized screenshot workflows stay unchanged.
-        return (
-            self.host.settings.answer_architecture != "legacy_dual"
-            and q.screen is None
-            and self.open_problem() is None
-        )
+        return q.screen is None and self.open_problem() is None
 
     def _fresh_cache_slot(
         self,
         strategy: Architecture,
-        plan: AnswerPlan | None,
+        plan: AnswerPlan,
         slot: str,
         style: str,
         version: str,
         request: LLMRequest | None,
+        job: str,
     ) -> str:
         # A model/reasoning policy change must not keep serving the old model's answer.
         # Include fallback policy too; only hashes leave this scope, never private text.
@@ -985,10 +960,40 @@ class AnswerEngine:
                 + repr(request)
                 + "\n"
                 + repr(routing)
+                + "\nrequest_job="
+                + job
+                + "\ninterview_grounding="
+                + str(self.host.settings.adaptive_interview_grounding)
             ).encode()
         ).hexdigest()[:24]
-        scope = f"{strategy}:{plan.depth}:{plan.job}" if plan is not None else "legacy-policy"
+        scope = f"{strategy}:{plan.depth}:{plan.job}"
         return f"{scope}:{slot}:style={style}:{identity}"
+
+    def _adaptive_job(
+        self, job: str, plan: AnswerPlan | None, snapshot: RequestSnapshot, qtype: str | None
+    ) -> str:
+        """Select the provider without changing the frozen depth, budget or public pass."""
+        settings = self.host.settings
+        if plan is None or settings.adaptive_expert_route is None:
+            return job
+        if job == "deep":
+            return "adaptive_expert"
+        if (
+            job == "fast"
+            and settings.adaptive_interview_grounding
+            and snapshot.context.mode == "interview"
+            and needs_interview_grounding(snapshot.text, qtype)
+        ):
+            return "adaptive_expert"
+        return job
+
+    def _request_job(
+        self, q: Question, pass_: str, plan: AnswerPlan | None, snapshot: RequestSnapshot
+    ) -> str:
+        if q.screen is not None:
+            return "screen" if pass_ == "fast" else "screen_code"
+        assert plan is not None, "A spoken answer requires an adaptive plan"
+        return self._adaptive_job(plan.job, plan, snapshot, q.qtype)
 
     def _emit_delta(self, q: Question, pass_: str, text: str) -> None:
         if (
@@ -1011,9 +1016,55 @@ class AnswerEngine:
         q.delta_counts[pass_] = sequence + 1
 
     async def wait_idle(self) -> None:
-        # Completion of a primary may enqueue a dependent legacy deep pass.
+        # A screenshot reading can enqueue its code pass while we wait.
         while tasks := [task for task in self._tasks if not task.done()]:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _courtesy_answer(
+        self, q: Question, pass_: str, snapshot: RequestSnapshot, style: str, raw: str
+    ) -> tuple[str, bool]:
+        def still_courtesy() -> bool:
+            return (
+                q.confirmed
+                and not q.superseded
+                and not q.discarded
+                and not q.cancelled
+                and q.qtype == "small_talk"
+                and q.text == snapshot.text
+            )
+
+        if not still_courtesy():
+            return raw, False
+        started = time.monotonic()
+        chosen, reason = raw, "unavailable"
+        result = None
+        try:
+            async with asyncio.timeout(courtesy.CHECK_TIMEOUT_S):
+                decision, result = await self.host.router.complete(
+                    "fast", courtesy.courtesy_request(snapshot.text)
+                )
+            if result.stop_reason == "end_turn" and still_courtesy():
+                label = courtesy.decision_label(snapshot.text, decision)
+                if label:
+                    if label != "other":
+                        chosen = courtesy.spoken_reply(label, raw, style)
+                    reason = "shortened" if chosen != raw else "original"
+        except TimeoutError:
+            reason = "timeout"
+        except Exception as exc:
+            log.info("Courtesy check unavailable: %s", type(exc).__name__)
+        self.host.log_entry(
+            {
+                "kind": "courtesy_check",
+                "question_id": str(q.qid),
+                "pass": pass_,
+                "result": reason,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "model": result.model if result else None,
+                "cost_usd": self._cost(result),
+            }
+        )
+        return chosen, reason in {"shortened", "original"}
 
     # One pass.
 
@@ -1035,7 +1086,7 @@ class AnswerEngine:
         boundary = SentenceBoundary()
         strategy = self.strategy(q)
         plan = None
-        if strategy != "legacy_dual":
+        if q.screen is None:
             plan = q.plans.get(pass_) or plan_answer(
                 q.text, q.qtype, q.depth, strategy, expert=pass_ == "deep"
             )
@@ -1280,11 +1331,40 @@ class AnswerEngine:
             slot = pass_ if pass_ == "fast" or style == "bullets" else f"{pass_}_{style}"
             if response_length != "default":
                 slot += f":length={response_length}"
+            code_reply = javascript_answer(snapshot.text, q.qtype) if q.screen is None else None
+            if code_reply is not None:
+                slot += ":js-contract-v1"
+            pay_reply = None
+            if q.screen is None:
+                pay_reply = pay_history_reply(
+                    snapshot.text,
+                    q.qtype,
+                    snapshot.context.mode,
+                    snapshot.context.spoken_language,
+                    style,
+                )
+            if pay_reply is not None:
+                # Older cache entries may contain only the private question. Distinguish
+                # this display and its style without changing the provider request.
+                slot += f":pay-history-v2:{style}"
+            courtesy_reply = None
+            if (
+                q.screen is None
+                and self.open_problem() is None
+                and courtesy.potential_courtesy(
+                    snapshot.text, q.qtype, snapshot.context.mode, snapshot.context.spoken_language
+                )
+            ):
+                courtesy_reply = courtesy.CourtesyReply(style)
+                slot += f":courtesy-v1:{style}"
+            courtesy_cacheable = True
             memory_pass = "deep" if plan is not None else pass_
             memory: list[str] | None = None
             candidate_req: LLMRequest | None = None
+            job: str | None = None
             fresh_cache = self._adaptive_evidence(q)
             if fresh_cache:
+                assert plan is not None
                 if reuse:
 
                     async def prefetch_cache() -> None:
@@ -1318,8 +1398,12 @@ class AnswerEngine:
                     state["stages"]["prompt_build_ms"] = round(
                         (time.monotonic() - prompt_started) * 1000
                     )
+                # Classification can change while the prefetched cache read waits.
+                # Freeze the actual provider job with the request identity, then dispatch
+                # that same job even if the detector subsequently updates the question.
+                job = self._request_job(q, pass_, plan, snapshot)
                 slot = self._fresh_cache_slot(
-                    strategy, plan, slot, style, cache_version, candidate_req
+                    strategy, plan, slot, style, cache_version, candidate_req, job
                 )
             if cache_read is not None:
                 await asyncio.shield(cache_read)
@@ -1344,21 +1428,8 @@ class AnswerEngine:
             self.stats["model_passes"] += 1
             if not fresh_cache:
                 state["start_at"] = time.monotonic()
-            if q.screen is not None:
-                job = "screen" if pass_ == "fast" else "screen_code"
-            else:
-                job = (
-                    plan.job
-                    if plan is not None
-                    else (self.deep_job(q) if pass_ == "deep" else pass_)
-                )
-            # Keep the frozen plan/public pass; isolate only the actual adaptive expert route.
-            if (
-                plan is not None
-                and job == "deep"
-                and host.settings.adaptive_expert_route is not None
-            ):
-                job = "adaptive_expert"
+            if job is None:
+                job = self._request_job(q, pass_, plan, snapshot)
             state["job"] = job
             if job == "deep_light":
                 self.stats["deep_light"] += 1
@@ -1500,7 +1571,12 @@ class AnswerEngine:
 
                 def shown_text(chunk: str) -> str:
                     if q.screen is None:
-                        return cites.feed(chunk)
+                        text = cites.feed(chunk)
+                        if text and code_reply is not None:
+                            return code_reply.feed(text)
+                        if text and courtesy_reply is not None:
+                            return courtesy_reply.feed(text)
+                        return pay_reply.feed(text) if text and pay_reply is not None else text
                     if reader is None or reader.done:
                         return chunk
                     text = reader.feed(chunk)
@@ -1513,25 +1589,47 @@ class AnswerEngine:
                     if host.settings.adaptive_failure_recovery
                     else host.router.stream(job, req, on_fallback, on_attempt=on_attempt)
                 )
-                if strategy != "legacy_dual":
+                if q.screen is None:
                     chunks = bounded_chunks(
                         chunks,
                         host.settings.adaptive_stream_idle_timeout_s,
                         host.settings.adaptive_stream_total_timeout_s,
                     )
                 state["router_started_at"] = time.monotonic()
-                async for chunk in chunks:
-                    if isinstance(chunk, LLMDone):
-                        finished = chunk
-                        state["done"] = chunk
-                    else:
-                        require_current()
-                        if chunk and state["raw_first_chunk_at"] is None:
-                            state["raw_first_chunk_at"] = time.monotonic()
-                        if text := shown_text(chunk):
-                            delta(text)
+                try:
+                    async for chunk in chunks:
+                        if isinstance(chunk, LLMDone):
+                            finished = chunk
+                            state["done"] = chunk
+                        else:
+                            require_current()
+                            if chunk and state["raw_first_chunk_at"] is None:
+                                state["raw_first_chunk_at"] = time.monotonic()
+                            if text := shown_text(chunk):
+                                delta(text)
+                except Exception:
+                    if (
+                        code_reply is not None
+                        and current()
+                        and not q.superseded
+                        and (remainder := code_reply.finish(False))
+                    ):
+                        delta(remainder)
+                    raise
                 require_current()
                 rest = cites.flush() if q.screen is None else (reader.flush() if reader else "")
+                if code_reply is not None:
+                    tail = code_reply.feed(rest) if rest else ""
+                    rest = tail + code_reply.finish(
+                        finished is not None and finished.stop_reason == "end_turn"
+                    )
+                if pay_reply is not None:
+                    tail = pay_reply.feed(rest) if rest else ""
+                    rest = tail + pay_reply.finish(
+                        finished is not None and finished.stop_reason == "end_turn"
+                    )
+                if courtesy_reply is not None:
+                    rest = courtesy_reply.feed(rest) if rest else ""
                 if rest:
                     delta(rest)
                 assert finished is not None
@@ -1539,33 +1637,6 @@ class AnswerEngine:
 
             model = asyncio.ensure_future(stream())
             state["model"] = model
-            match = q.match
-            if (
-                strategy == "legacy_dual"
-                and pass_ == "fast"
-                and match is not None
-                and not match.done()
-            ):
-                # Candidates keep already-dispatched model progress rather than cancel it
-                # for a late prepared hit that could become stale before held release.
-                # The model does not wait for the prepared match (a forced question's match
-                # starts with it; an OpenAI embedding takes 0.5 s or more). A hit that comes
-                # before any of the model's text reached the client takes the slot over.
-                await asyncio.wait({match, model}, return_when=asyncio.FIRST_COMPLETED)
-                answer = self._prepared(q) if response_length == "default" else None
-                if answer is not None and not state["emitted"]:
-                    model.cancel()
-                    await asyncio.gather(model, return_exceptions=True)
-                    self._log_cancelled(q, pass_, state, reason="prepared")
-                    state.update(first_delta_at=None, first_sentence_at=None, parts=[])
-                    state.update(router_started_at=None, raw_first_chunk_at=None, stages={})
-                    boundary = SentenceBoundary()
-                    for key in ("req", "done", "model"):
-                        state.pop(key, None)
-                    q.held_text.clear()
-                    self.stats["model_passes"] -= 1
-                    await prepared(answer)
-                    return
             done_info = await model
             await shown()
             if done_info.attempt == 0:
@@ -1573,6 +1644,16 @@ class AnswerEngine:
             if done_info.stop_reason == "refusal":
                 error("refused")
                 return
+            if courtesy_reply is not None:
+                raw = courtesy_reply.raw
+                chosen = raw
+                if done_info.stop_reason == "end_turn" and courtesy.needs_check(raw):
+                    chosen, courtesy_cacheable = await self._courtesy_answer(
+                        q, pass_, snapshot, style, raw
+                    )
+                require_current()
+                if suffix := courtesy_reply.remainder(chosen):
+                    delta(suffix)
             text = "".join(state["parts"])
             refs = cited_refs(text, host.refs()) if q.screen is None else []
             done("model", refs, done_info, done_info.first_token_ms)
@@ -1581,6 +1662,7 @@ class AnswerEngine:
                 and not q.superseded
                 and host.store_text()
                 and reuse
+                and courtesy_cacheable
                 and not state["recovery"]
             ):
                 task = asyncio.create_task(self._cache_put(qhash, slot, text, refs, cache_version))
@@ -1734,12 +1816,10 @@ class AnswerEngine:
         # Local recognition uses this request's snapshot and never changes detector state.
         limit = req.max_tokens
         if q.screen is None and self.open_problem() is None:
-            coding = q.qtype == "coding" or (
-                self.strategy(q) != "legacy_dual" and is_explicit_coding_request(snapshot.text)
-            )
+            coding = q.qtype == "coding" or is_explicit_coding_request(snapshot.text)
             if length == "concise" and not coding:
                 limit = min(limit, max(100, round(limit * 0.6)))
-            elif length == "detailed" and self.strategy(q) != "legacy_dual":
+            elif length == "detailed":
                 limit = min(self.host.settings.adaptive_max_tokens, round(limit * 1.5))
         return prompts.with_response_length(
             req,
@@ -1747,7 +1827,6 @@ class AnswerEngine:
             max_tokens=limit,
             interview_drafting=(
                 snapshot.context.mode == "interview"
-                and self.strategy(q) != "legacy_dual"
                 and q.screen is None
                 and self.open_problem() is None
             ),
@@ -1800,35 +1879,34 @@ class AnswerEngine:
             return replace(
                 req, system=[*req.system, SystemBlock(language_instruction(ctx.spoken_language))]
             )
+        expert = pass_ == "deep"
+        qtype = None if q.held and not q.hidden_classified else q.qtype
         problem = self.open_problem()
-        if self.strategy(q) != "legacy_dual":
-            plan = q.plans.get(pass_) or plan_answer(
-                text, q.qtype, q.depth, self.strategy(q), expert=pass_ == "deep"
-            )
-            return prompts.adaptive_pass(
-                ctx,
-                transcript,
-                text,
-                None if q.held and not q.hidden_classified else q.qtype,
-                min(plan.max_tokens, s.adaptive_max_tokens),
-                memory,
-                depth=plan.depth,
-                style=self._preferences(q, pass_)[0],
-                expert=pass_ == "deep",
-            )
-        if pass_ == "fast":
-            # A held pass starts before the detector has typed the question.
-            qtype = None if q.held and not q.hidden_classified else q.qtype
-            follow = screen.follow_up(problem, ctx.user_name, deep=False) if problem else None
-            return prompts.fast_pass(
-                ctx, transcript, text, qtype, s.fast_pass_max_tokens, memory, problem=follow
-            )
-        return prompts.deep_pass(
-            ctx, transcript, text, q.qtype, s.deep_pass_max_tokens, memory,
-            style=self._preferences(q, pass_)[0], shown=q.fast_text,
-            problem=screen.follow_up(problem, ctx.user_name, deep=True) if problem else None,
-            images=screen.shot_blocks(problem.shots) if problem else (),
+        provisional = qtype is None or (q.speculative and q.first_shown and qtype == "other")
+        if (
+            provisional
+            and problem is None
+            and not q.forced
+            and not q.confirmed
+            and not q.answer_exposed
+            and self.questions.get(q.qid) is q
+            and q.text == text
+        ):
+            # Keep the provider, budget and displayed metadata on their original plan.
+            # A result already available at request freeze affects only prompt content.
+            ready = getattr(self.host, "ready_prompt_type", None)
+            if ready is not None:
+                qtype = ready(q.qid, text) or qtype
+        plan = q.plans.get(pass_) or plan_answer(
+            text, q.qtype, q.depth, self.strategy(q), expert=expert
+        )
+        req = prompts.adaptive_pass(
+            ctx, transcript, text, qtype, min(plan.max_tokens, s.adaptive_max_tokens), memory,
+            depth=plan.depth, style=self._preferences(q, pass_)[0], expert=expert,
         )  # fmt: skip
+        if problem is not None:
+            req = screen.with_problem_context(req, problem, text, qtype, expert=expert)
+        return req
 
     def _prior_cues(self, q: Question) -> list[Question]:
         """Only completed cues that were visible before this question started. A newer
@@ -1908,7 +1986,7 @@ class AnswerEngine:
     def _prepared(self, q: Question) -> PreparedAnswer | None:
         """The prepared answer, if the question's match has finished with a hit. A reply to a
         remark (respond) is never a prepared standup answer."""
-        if self.host.settings.personal_ai_api_url:
+        if self.host.settings.personal_ai_api_url or q.screen is not None or self.open_problem():
             return None
         if q.qtype in ("respond", "follow", *prompts.WORK_TYPES):
             return None  # nor is a question about a decision, a mechanism or an estimate

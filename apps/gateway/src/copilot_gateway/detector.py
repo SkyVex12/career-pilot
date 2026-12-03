@@ -42,7 +42,7 @@ from copilot_gateway.turn import Detection
 log = logging.getLogger(__name__)
 
 NO_QUESTION = Detection("none", "other")
-NAMED = Detection("answer", "respond")
+NAMED = Detection("answer", "respond", named_fallback=True)
 _running: "set[asyncio.Future[Detection]]" = set()
 
 

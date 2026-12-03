@@ -25,9 +25,10 @@ import contextlib
 import logging
 import re
 import time
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any
 
 from copilot_core.prompts import CallContext
@@ -191,10 +192,29 @@ class Asked:
     qid: str
     text: str
     at_ms: int  # capture ms when the question ended
-    said: list[str] = field(default_factory=list[str])
+    replies: list[Line] = field(default_factory=list[Line])
 
-    def said_words(self) -> int:
-        return sum(len(s.split()) for s in self.said)
+    @property
+    def said(self) -> list[str]:
+        return [line.text for line in self.replies]
+
+    def remember(self, lines: Iterable[Line]) -> None:
+        # On confirmation the same final may already be attached to the previous question
+        # and still appear in the transcript. Match its capture interval, not just its words.
+        # Unknown times belong to historical sessions whose transcript has already folded.
+        history = [line for line in self.replies if line.start_ms < 0]
+        timed = {
+            (line.start_ms, line.end_ms, line.text): line
+            for line in [*self.replies, *lines]
+            if line.start_ms >= 0
+        }
+        self.replies = history
+        count = sum(len(line.text.split()) for line in history)
+        for line in sorted(timed.values(), key=lambda ln: (ln.start_ms, ln.end_ms)):
+            if count >= SAID_WORDS * 2:
+                break
+            self.replies.append(line)
+            count += len(line.text.split())
 
 
 @dataclass(frozen=True)
@@ -258,8 +278,8 @@ class Conversation:
         self.lines.insert(i, line)
         if line.channel == "me" and line.text:
             for asked in reversed(self.asked):
-                if asked.at_ms <= line.end_ms:
-                    self._said(asked, line.text)
+                if asked.at_ms < line.end_ms:
+                    asked.remember([line])
                     break
         self._cap()
         self._changed()
@@ -270,11 +290,24 @@ class Conversation:
         if any(a.qid == qid for a in self.asked):
             return
         asked = Asked(qid, " ".join(text.split()), at_ms)
-        for line in self.lines:
-            if line.channel == "me" and line.text and line.end_ms > at_ms:
-                self._said(asked, line.text)
-        # The previous question's answer ends where this one starts.
-        self.asked.append(asked)
+        # Slow detectors can confirm in a different order from the actual questions.
+        i = bisect_right(self.asked, at_ms, key=lambda q: q.at_ms)
+        next_at = self.asked[i].at_ms if i < len(self.asked) else None
+        replies = [
+            line
+            for line in self.lines
+            if line.channel == "me"
+            and line.text
+            and line.end_ms > at_ms
+            and (next_at is None or line.end_ms <= next_at)
+        ]
+        if i:
+            previous = self.asked[i - 1]
+            # Includes reply lines that have already left the verbatim transcript.
+            replies.extend(line for line in previous.replies if line.end_ms > at_ms)
+            previous.replies = [line for line in previous.replies if line.end_ms <= at_ms]
+        asked.remember(replies)
+        self.asked.insert(i, asked)
         del self.asked[:-ASKED_KEEP]
         self._changed()
 
@@ -303,11 +336,6 @@ class Conversation:
         if " ".join(words(said)) in " ".join(words(prev.text)):
             return prev.text
         return " ".join(f"{prev.text} {said}".split()[-CONTINUED_WORDS:])
-
-    @staticmethod
-    def _said(asked: Asked, text: str) -> None:
-        if asked.said_words() < SAID_WORDS * 2:
-            asked.said.append(text)
 
     def _changed(self) -> None:
         if self.on_change is not None:
@@ -480,7 +508,15 @@ class Conversation:
                 if ln.speaker_id is not None
             },
             "summary": self.summary,
-            "asked": [asdict(a) for a in self.asked[-20:]],
+            "asked": [
+                {"qid": a.qid, "text": a.text, "at_ms": a.at_ms, "said": a.said}
+                for a in self.asked[-20:]
+            ],
+            # Leave the historical asked shape readable by an older gateway during rollout.
+            "reply_times": {
+                a.qid: [[line.start_ms, line.end_ms] for line in a.replies]
+                for a in self.asked[-20:]
+            },
         }
 
     def restore(self, state: Mapping[str, Any]) -> None:
@@ -491,4 +527,37 @@ class Conversation:
                 for i, ln in enumerate(state.get("lines", []))
             ]
             self.summary = str(state.get("summary", ""))
-            self.asked = [Asked(**a) for a in state.get("asked", [])]
+            self.asked = []
+            timing = state.get("reply_times", {})
+            records = sorted(state.get("asked", []), key=lambda a: a["at_ms"])
+            for i, a in enumerate(records):
+                asked = Asked(a["qid"], a["text"], a["at_ms"])
+                texts = a.get("said", [])
+                times = timing.get(asked.qid)
+                if times is not None and len(times) == len(texts):
+                    asked.replies = [
+                        Line("me", start, end, text)
+                        for (start, end), text in zip(times, texts, strict=True)
+                    ]
+                elif self.lines and self.lines[0].start_ms <= asked.at_ms:
+                    # Match old-format speech to verbatim lines. A late STT final may have
+                    # arrived after intervening lines were folded, so preserve any older
+                    # words the surviving transcript cannot account for.
+                    next_at = records[i + 1]["at_ms"] if i + 1 < len(records) else None
+                    retained = [
+                        line
+                        for line in self.lines
+                        if line.channel == "me" and line.text and line.end_ms > asked.at_ms
+                    ]
+                    remaining = Counter(line.text for line in retained)
+                    for text in texts:
+                        if remaining[text]:
+                            remaining[text] -= 1
+                        else:
+                            asked.replies.append(Line("me", -1, -1, text))
+                    asked.remember(
+                        line for line in retained if next_at is None or line.end_ms <= next_at
+                    )
+                else:
+                    asked.replies = [Line("me", -1, -1, text) for text in texts]
+                self.asked.append(asked)

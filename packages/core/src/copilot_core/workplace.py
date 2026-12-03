@@ -561,6 +561,7 @@ class Hit:
     day: str | None
     score: float
     hop: bool = False
+    detail: tuple[str, ...] = ()  # title followed by omitted, query-relevant fields
 
 
 # Ticket and PR ids that tie a work item's entries on different days together.
@@ -630,17 +631,22 @@ def vector_literal(vector: Sequence[float]) -> str:
     return "[" + ",".join(f"{x:.7g}" for x in vector) + "]"
 
 
-def _hit(row: Row, hop: bool = False) -> Hit:
+def _hit(row: Row, hop: bool = False, question: str = "") -> Hit:
     day = _day(row)
+    text = item_text(row)
+    detail: tuple[str, ...] = ()
+    if question and row["kind"] in ("decision", "flow", "system") and not hop:
+        detail = knowledge.retrieved_detail(row, question, text)
     return Hit(
         node_id=row["id"],
         kind=str(row["kind"]),
-        text=item_text(row),
+        text=text,
         day=day.isoformat()
         if day and row["kind"] in ("work_item", "decision", "commitment")
         else None,
         score=float(row.get("rank") or 0.0),
         hop=hop,
+        detail=detail,
     )
 
 
@@ -662,7 +668,9 @@ async def search(
         )
     else:
         rows = await conn.fetch(FTS_SQL, user_id, text, employer_id, limit)
-    hits = await newest_in_threads(conn, user_id, employer_id, [_hit(r) for r in rows])
+    hits = await newest_in_threads(
+        conn, user_id, employer_id, [_hit(r, question=text) for r in rows]
+    )
     if hits and hops:
         extra = await conn.fetch(HOPS_SQL, [h.node_id for h in hits], employer_id, hops)
         hits += [_hit(r, hop=True) for r in extra]
@@ -710,17 +718,45 @@ async def material_facts(
 
 
 def memory_lines(
-    hits: Sequence[Hit], refs: dict[str, NodeRef], skip: set[UUID] | None = None
+    hits: Sequence[Hit],
+    refs: dict[str, NodeRef],
+    skip: set[UUID] | None = None,
+    *,
+    detail_slots: int | None = None,
+    sections: Sequence[str] = (),
 ) -> list[str]:
-    """The `<memory>` block's lines for search hits, minus those already shown (`skip`). Each
-    gets a short id the session's `refs` now map, so an answer's citation is a memory ref."""
+    """Keep every existing hit first. Spend unused compact-hit space on omitted source facts."""
+    shown = skip or set()
+    slots = len(hits) if detail_slots is None else detail_slots
+    room = slots * knowledge.DIGEST_LINE_CHARS - sum(
+        len(h.text) for h in hits if h.node_id not in shown
+    )
     lines: list[str] = []
     for h in hits:
-        if skip and h.node_id in skip:
+        text = "" if h.node_id in shown else h.text
+        if h.detail and room > 0:
+            title, *fields = h.detail
+            separator = ") " if h.kind == "flow" else ": "
+            matching_sections = [section for section in sections if title in section]
+            fields = [
+                field
+                for field in fields
+                if not any(
+                    field.partition(separator)[2] in section for section in matching_sections
+                )
+            ]
+            if fields:
+                detail = f"{title}: {' '.join(fields)}"
+                size = len(detail) + bool(text)
+                if size <= room:
+                    text = f"{text} {detail}" if text else detail
+                    room -= size
+        if not text:
             continue
         sid = assign_short_id(h.node_id, refs)
-        refs[sid] = NodeRef(node_id=h.node_id, label=h.text[:120])
+        if h.node_id not in shown or sid not in refs:
+            refs[sid] = NodeRef(node_id=h.node_id, label=h.text[:120])
         when = f", {h.day}" if h.day else ""
         kind = h.kind.replace("_", " ")
-        lines.append(f"[{sid}] ({kind}{when}) {h.text}")
+        lines.append(f"[{sid}] ({kind}{when}) {text}")
     return lines

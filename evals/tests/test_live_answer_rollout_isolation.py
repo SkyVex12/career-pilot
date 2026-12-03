@@ -41,7 +41,7 @@ def product_settings() -> Settings:
             retry_tier="fast",
             first_token_timeout_ms=20000,
         ),
-        adaptive_technical_legacy=True,
+        adaptive_interview_grounding=True,
     )
 
 
@@ -51,10 +51,17 @@ def manifest(tmp_path: Path, entries: list[dict[str, Any]]) -> Path:
     return path
 
 
+def test_cli_refuses_a_live_run_labeled_as_the_historical_architecture() -> None:
+    with pytest.raises(ValueError, match="frozen historical runtime"):
+        replay.configured_conditions(
+            argparse.Namespace(architectures=["A"]), product_settings(), None
+        )
+
+
 def test_cli_conditions_use_explicit_global_models_not_product_profile() -> None:
     base = product_settings()
     args = argparse.Namespace(
-        architectures=["A", "B"],
+        architectures=["B", "D"],
         expert_model="cli-expert-fixture",
         expert_reasoning="high",
         expert_tier="priority",
@@ -63,6 +70,7 @@ def test_cli_conditions_use_explicit_global_models_not_product_profile() -> None
     conditions = replay.configured_conditions(args, configured, None)
     for variant in conditions.values():
         assert variant.settings.adaptive_expert_route is None
+        assert not variant.settings.adaptive_interview_grounding
         assert not variant.settings.adaptive_technical_legacy
         router = build_router(variant.settings, [InertProvider()])
         replay.tier_overrides(router, args)
@@ -74,7 +82,8 @@ def test_cli_conditions_use_explicit_global_models_not_product_profile() -> None
         assert identity["settings"]["adaptive_expert_route"] is None
         assert identity["settings"]["adaptive_technical_legacy"] is False
     assert base.adaptive_expert_route is not None
-    assert base.adaptive_technical_legacy
+    assert base.adaptive_interview_grounding is True
+    assert base.adaptive_technical_legacy is False
 
 
 def test_schema_one_policy_is_per_condition_and_is_bound(tmp_path: Path) -> None:
@@ -96,7 +105,7 @@ def test_schema_one_policy_is_per_condition_and_is_bound(tmp_path: Path) -> None
                 "architecture": "adaptive",
                 "settings": {
                     "adaptive_expert_route": base.adaptive_expert_route.model_dump(mode="json"),
-                    "adaptive_technical_legacy": True,
+                    "adaptive_interview_grounding": True,
                 },
             },
             {
@@ -116,6 +125,7 @@ def test_schema_one_policy_is_per_condition_and_is_bound(tmp_path: Path) -> None
     assert router.routes["deep"][0].model == "manifest-expert-fixture"
     assert router.routes["deep"][0].params["reasoning"]["effort"] == "high"
     assert baseline.settings.adaptive_expert_route is None
+    assert not baseline.settings.adaptive_interview_grounding
     assert not baseline.settings.adaptive_technical_legacy
     assert variants["explicit-null"].settings.adaptive_expert_route is None
     promoted = variants["product"]
@@ -125,7 +135,8 @@ def test_schema_one_policy_is_per_condition_and_is_bound(tmp_path: Path) -> None
     assert router.routes["deep"][0].model == "global-deep-fixture"
     identity = promoted.identity(replay.CONFIG_FIELDS)["settings"]
     assert identity["adaptive_expert_route"]["model"] == "isolated-expert-fixture"
-    assert identity["adaptive_technical_legacy"] is True
+    assert identity["adaptive_technical_legacy"] is False
+    assert identity["adaptive_interview_grounding"] is True
     assert base.adaptive_expert_route.model == "isolated-expert-fixture"
 
 
@@ -187,7 +198,7 @@ async def test_execute_rejects_cli_profile_conflict_before_dispatch(
     with pytest.raises(ValueError, match="profile cannot use eval expert route overrides"):
         await replay.execute(args)
     assert seen["adaptive_expert_route"] is None
-    assert seen["adaptive_technical_legacy"] is False
+    assert seen["adaptive_interview_grounding"] is False
 
 
 async def test_offline_cli_preflight_uses_the_same_policy_as_live_conditions(
@@ -198,6 +209,7 @@ async def test_offline_cli_preflight_uses_the_same_policy_as_live_conditions(
 
     def checked_router(settings: Settings, providers: list[Any]) -> Any:
         assert settings.adaptive_expert_route is None
+        assert settings.adaptive_interview_grounding is False
         assert settings.adaptive_technical_legacy is False
         router = actual_build(settings, providers)
         assert "adaptive_expert" not in router.routes
@@ -208,4 +220,4 @@ async def test_offline_cli_preflight_uses_the_same_policy_as_live_conditions(
     monkeypatch.setattr(replay, "build_router", checked_router)
     case = next(case for case in replay.load_cases() if case["type"] == "technical")
     await replay.preflight([case])
-    assert seen == list(replay.STRATEGIES.values())
+    assert seen == [replay.STRATEGIES[label] for label in ("B", "C", "D")]

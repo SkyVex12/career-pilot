@@ -106,13 +106,12 @@ def complete_host() -> Any:
         store=SimpleNamespace(get_knowledge=AsyncMock()),
         jobs=SimpleNamespace(send=AsyncMock()),
     )
-    obj.router = SimpleNamespace(warm=AsyncMock(), prewarm=AsyncMock())
+    obj.router = SimpleNamespace(warm=AsyncMock(), prewarm=AsyncMock(), routes={})
     obj._prompt_ctx = prompts.PromptContext("Alex", "standup", None, None)
     obj.settings = SimpleNamespace(
-        answer_architecture="legacy_dual",
+        adaptive_expert_route=None,
         prewarm_jobs=["fast", "deep", "deep_light"],
-        fast_pass_max_tokens=50,
-        deep_pass_max_tokens=100,
+        adaptive_max_tokens=100,
     )
     obj.records = []
     obj.log_entry = obj.records.append

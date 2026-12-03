@@ -84,6 +84,7 @@ async def asked(host: ProtocolClient, text: str) -> str:
         lambda m: m["type"] == "question.detected" and not m["speculative"], start=start
     )
     qid = q["question_id"]
+    await host.send({"type": "answer.expand", "question_id": qid})
     for p in ("fast", "deep"):
         await host.wait(
             lambda m, p=p: (

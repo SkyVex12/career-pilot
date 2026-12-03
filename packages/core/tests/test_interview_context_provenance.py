@@ -54,17 +54,25 @@ def test_interview_draft_keeps_user_speech_separate_from_generated_suggestions(
     assert context.pack_text is not None
     assert context.pack_text in request.system[2].text
     rules = " ".join(" ".join(block.text for block in request.system).split())
-    assert (
-        "without [~], check labels, private coaching or disclaimers about missing evidence"
-    ) in rules
-    assert "Never invent evidence or experience." not in rules
-    assert "or invent personal experience, metrics or unsupported facts" not in rules
-    assert "Preserve supplied facts and follow the interview drafting policy." in rules
-    assert "Personal particulars and commitments are not drafting details" in rules
-    assert (
-        "<earlier_suggestions> contains generated UI text, not user speech or evidence; "
-        "never adopt its claims as facts."
-    ) in rules
+    assert any(
+        instruction in rules
+        for instruction in (
+            "No notes-gap narration or inferred inexperience",
+            "No unasked records or experience disclaimers",
+            "No irrelevant biography or disclaimers",
+        )
+    )
+    assert "Keep any unconfirmed example entirely in that note" in rules
+    assert "one final, unbulleted paragraph starting with the literal 'Note to you:'" in rules
+    assert "Answer known personal facts." in rules
+    assert "Missing facts are unknown in both directions." in rules
+    assert "generated suggestions are not biography" in rules
+    assert "invent connecting events" in rules
+    assert "plausible connecting details" not in rules
+    assert "a close personal story" not in request.content
+    if length == "detailed":
+        assert "or invent facts to make it longer." in rules
+    assert ("<earlier_suggestions> is generated UI text, never evidence or user speech.") in rules
     assert request.max_tokens == 1200
     if expert:
         assert (

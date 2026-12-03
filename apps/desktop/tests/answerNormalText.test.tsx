@@ -10,6 +10,36 @@ function expectNormal(container: HTMLElement) {
 }
 
 describe("normal answer presentation", () => {
+  const providerMarker = "\uE200cite\uE202n:ab12\uE201";
+  const privateMarker = "\uE200filecite\uE202s2\uE201";
+  const plain = "My contract ended in June.";
+
+  it("moves a complete provider marker out of spoken prose and leaves the private note intact", () => {
+    const text = plain + " " + providerMarker + "\n\nNote to you: Check this date. " + privateMarker;
+    const { container, getByRole } = render(<AnswerText text={text} showConfirmation />);
+    expect(container.querySelector(".prose p")?.textContent).toBe(plain);
+    expect(getByRole("note")).toHaveTextContent(privateMarker);
+    const details = container.querySelector("details");
+    expect(details).not.toHaveAttribute("open");
+    expect(details?.textContent).toContain("Unverified answer markers");
+    expect(details?.textContent).toContain("Citation · n:ab12");
+    expect(details?.textContent).not.toContain("s2");
+  });
+
+  it("preserves partial and literal markers while the stream changes", () => {
+    const incomplete = plain + " " + providerMarker.slice(0, -1);
+    const { container, rerender } = render(<AnswerText text={incomplete} streaming />);
+    expect(container.querySelector(".prose p")?.textContent).toBe(incomplete);
+    expect(container.querySelector("details")).toBeNull();
+    rerender(<AnswerText text={plain + " " + providerMarker} streaming />);
+    expect(container.querySelector(".prose p")?.textContent).toBe(plain);
+    expect(container.querySelectorAll(".ov-caret")).toHaveLength(1);
+    const literal = "The literal marker is " + providerMarker + ".";
+    rerender(<AnswerText text={literal} />);
+    expect(container.querySelector(".prose p")?.textContent).toBe(literal);
+    expect(container.querySelector("details")).toBeNull();
+  });
+
   it.each([
     ["I would compare both options. [~]", "I would compare both options."],
     ["[~] I would compare both options.", "I would compare both options."],

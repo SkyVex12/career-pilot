@@ -7,7 +7,7 @@ environment (prefix COPILOT_) or a .env file for now; AWS AppConfig replaces tha
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, computed_field, field_validator
 from pydantic_settings import NoDecode
 
 from copilot_core.config import CoreSettings, ReasoningEffort, split_list
@@ -222,10 +222,7 @@ class Settings(CoreSettings):
         default_factory=lambda: dict(DEFAULT_PREPARED_THRESHOLDS)
     )
     prepared_answer_min_similarity: float = 0.85
-    # Defaults select the evaluated OpenAI-only system; explicit legacy remains rollback.
-    answer_architecture: Literal[
-        "legacy_dual", "adaptive", "adaptive_hybrid", "adaptive_on_demand"
-    ] = Field(default_factory=lambda data: "adaptive" if _openai_only(data) else "legacy_dual")
+    answer_architecture: Literal["adaptive", "adaptive_hybrid", "adaptive_on_demand"] = "adaptive"
     # Experimental: one independent expert attempt after a typed transient primary failure,
     # only before any answer text. Off until paired failure-recovery evidence supports it.
     adaptive_failure_recovery: bool = False
@@ -234,9 +231,11 @@ class Settings(CoreSettings):
     adaptive_expert_route: Annotated[AdaptiveExpertRoute | None, NoDecode] = Field(
         default_factory=_default_adaptive_expert
     )
-    # Standard technical answers retain the dependent legacy detail that won full-view
-    # review. Expert/coding/design plans keep precedence; False restores pure adaptive.
-    adaptive_technical_legacy: bool = Field(default_factory=_openai_only)
+    # OpenAI-only interview grounding retains adaptive length and public pass. Held
+    # provisional and normal forced questions start as other and may select the expert
+    # route; late classification or discard can cancel that attempt. Personal
+    # technical asks can use the same expert route. Explicit False disables grounding routing.
+    adaptive_interview_grounding: bool = Field(default_factory=_openai_only)
     adaptive_max_tokens: int = Field(default=1200, ge=100, le=4000)
     adaptive_stream_idle_timeout_s: float = Field(default=30.0, gt=0, le=120)
     adaptive_stream_total_timeout_s: float = Field(default=90.0, gt=0, le=300)
@@ -461,6 +460,18 @@ class Settings(CoreSettings):
     def prepared_threshold(self, model_id: str | None) -> PreparedThreshold:
         found = self.prepared_answer_thresholds.get(model_id or "")
         return found or PreparedThreshold(min_similarity=self.prepared_answer_min_similarity)
+
+    @computed_field
+    @property
+    def adaptive_technical_legacy(self) -> bool:
+        """Historical replay metadata. Live technical questions use adaptive prompts."""
+        return False
+
+    @field_validator("answer_architecture", mode="before")
+    @classmethod
+    def _migrate_legacy_architecture(cls, value: Any) -> Any:
+        # Older installations can keep serving sessions while their environment is updated.
+        return "adaptive" if value == "legacy_dual" else value
 
     @field_validator("adaptive_expert_route", mode="before")
     @classmethod

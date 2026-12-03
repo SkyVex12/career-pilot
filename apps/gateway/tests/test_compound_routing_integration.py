@@ -64,7 +64,6 @@ def make_engine(mode: str):
         embedder="none",
         answer_architecture=mode,
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
         adaptive_max_tokens=1200,
         fast_pass_max_tokens=180,
         deep_pass_max_tokens=900,
@@ -246,25 +245,19 @@ async def test_cancel_held_compound_drains_provider_and_prevents_late_start(
         assert await engine.shutdown(within_s=1)
 
 
-async def test_legacy_requests_are_exactly_unchanged(candidate, monkeypatch):
-    def forbidden_legacy_planner(*args: Any, **kwargs: Any):
-        raise AssertionError("Legacy path must not consult adaptive depth policy")
-
+async def test_retired_setting_produces_the_same_adaptive_design_request():
     captured = []
-    for planner in (forbidden_legacy_planner, candidate.plan_answer):
-        monkeypatch.setattr(answer, "plan_answer", planner)
-        engine, provider, events, _, _, settings = make_engine("legacy_dual")
+    for architecture in ("adaptive", "legacy_dual"):
+        engine, provider, events, _, _, settings = make_engine(architecture)
         q = question(DESIGN, "system_design", depth="deep")
         try:
             engine.add(q)
             engine.confirm(q.qid, DESIGN, 0)
             await idle(engine)
             assert [req.max_tokens for _, req in provider.recorded] == [
-                settings.fast_pass_max_tokens,
-                settings.deep_pass_max_tokens,
+                settings.adaptive_max_tokens
             ]
-            assert len(provider.recorded) == 2
-            assert not q.plans
+            assert q.plans["fast"].job == "deep"
             assert not any(kind == "AnswerError" for kind, _ in events)
             captured.append([(model, asdict(req)) for model, req in provider.recorded])
         finally:
