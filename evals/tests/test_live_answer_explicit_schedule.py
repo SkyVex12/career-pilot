@@ -203,7 +203,7 @@ async def test_offline_preflight_validates_schedule_before_any_provider(tmp_path
         schedule_file=tmp_path / "schedule.json",
         reps=2,
         seed=10,
-        architectures=["A", "D"],
+        architectures=["B", "D"],
         concurrency=2,
         timeout=90,
         max_cost=None,
@@ -230,7 +230,7 @@ async def test_offline_preflight_validates_schedule_before_any_provider(tmp_path
             v.label: fingerprint(v.identity(replay.CONFIG_FIELDS)) for v in conditions.values()
         },
         "blocks": [
-            {"case_id": case["id"], "rep": rep, "conditions": ["D", "A"]}
+            {"case_id": case["id"], "rep": rep, "conditions": ["D", "B"]}
             for rep in range(2)
             for case in reversed(cases)
         ],

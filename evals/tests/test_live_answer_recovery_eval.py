@@ -20,7 +20,7 @@ def settings(recovery=False):
     return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue] - BaseSettings runtime keyword.
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
+        adaptive_interview_grounding=False,
         llm_providers=["openai"],
         answer_architecture="adaptive_on_demand",
         adaptive_failure_recovery=recovery,
@@ -93,9 +93,13 @@ def test_fault_manifest_is_explicit_archived_and_does_not_mutate_base(tmp_path):
     condition = load_variants(path, base, tmp_path)["E"]
     assert not base.adaptive_failure_recovery
     assert condition.identity(replay.CONFIG_FIELDS)["synthetic_fault"] == item["synthetic_fault"]
-    item["architecture"] = "legacy_dual"
+    item["architecture"] = "adaptive"
     path.write_text(json.dumps({"schema": 1, "variants": [item]}))
     with pytest.raises(ValueError, match="adaptive_on_demand"):
+        load_variants(path, base, tmp_path)
+    item["architecture"] = "legacy_dual"
+    path.write_text(json.dumps({"schema": 1, "variants": [item]}))
+    with pytest.raises(ValueError, match="frozen historical runtime"):
         load_variants(path, base, tmp_path)
 
 

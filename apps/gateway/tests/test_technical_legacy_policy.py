@@ -79,11 +79,12 @@ def test_environment_and_constructor_overrides_and_copy_snapshot(clean_config_en
         None,
         False,
     )
-    explicit = Settings(
-        _env_file=None,  # pyright: ignore[reportCallIssue]
-        answer_architecture="adaptive",
-        adaptive_technical_legacy=True,
-        adaptive_expert_route={"model": "explicit-model", "hedge_ms": 900},
+    explicit = Settings.model_validate(
+        {
+            "answer_architecture": "adaptive",
+            "adaptive_technical_legacy": True,
+            "adaptive_expert_route": {"model": "explicit-model", "hedge_ms": 900},
+        }
     )
     assert explicit.answer_architecture == "adaptive"
     assert explicit.adaptive_technical_legacy is False
@@ -123,7 +124,6 @@ def test_older_architecture_setting_uses_current_adaptive_routes(clean_config_en
         _env_file=None,  # pyright: ignore[reportCallIssue]
         answer_architecture="legacy_dual",
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
         **kwargs,
     )
     assert legacy.adaptive_expert_route is not None
@@ -135,7 +135,6 @@ def test_older_architecture_setting_uses_current_adaptive_routes(clean_config_en
         _env_file=None,  # pyright: ignore[reportCallIssue]
         answer_architecture="adaptive",
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
         **kwargs,
     )
     assert routes(restored) == routes(baseline)

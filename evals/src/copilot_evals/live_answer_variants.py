@@ -335,13 +335,13 @@ def load_variants(path: Path, settings: Settings, root: Path) -> dict[str, Varia
             or set(cast(dict[str, Any], overrides)) - SETTINGS_FIELDS
         ):
             raise ValueError("Unsupported variant settings")
+        overrides = cast(dict[str, Any], overrides)
         # Schema-1 conditions opt into product expert/category policies explicitly.
         # Otherwise deployment defaults could silently override a chosen deep model.
         effective = Settings.model_validate(
             {
                 **settings.model_dump(),
                 "adaptive_expert_route": None,
-                "adaptive_technical_legacy": False,
                 "adaptive_interview_grounding": False,
                 **overrides,
                 "answer_architecture": item["architecture"],

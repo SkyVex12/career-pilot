@@ -319,7 +319,7 @@ async def test_automatic_departure_requests_keep_source_and_candidate_note_separ
     )
     engine.host.call_context = lambda: prompts.CallContext(recent=speech, suggestions=earlier)
 
-    async def no_other_evidence(_text: str, _pass: str) -> tuple[list[str], dict[str, Any]]:
+    async def no_other_evidence(text: str, pass_: str) -> tuple[list[str], dict[str, int]]:
         return [], {}
 
     engine.host.memory_lines = no_other_evidence

@@ -642,7 +642,7 @@ def test_live_prompts_split_personal_facts_from_knowledge() -> None:
         assert "not a nearby entry" in system
         assert "phrased as Alex's thinking" in system
         assert "never as something Alex did, built or used" in system
-        assert "Answer each asked part" in system
+        assert "answer each, in the order asked" in system
         assert "Name no pay\n  figure unless" in system
     # The approved source-boundary rewrite supplies useful proposed approaches, while
     # neither a thin resume nor a generated suggestion establishes personal history.
@@ -713,14 +713,16 @@ def test_live_prompts_show_fluency_with_a_named_tool_and_write_no_placeholders()
     fast = prompts.fast_pass(ctx, "", "q?", None, 250).system[0].text
     deep = prompts.deep_pass(ctx, "", "Your experience with Kafka?", "technical", 800)
     for system in (fast, deep.system[0].text):
-        assert "experience with a named platform, product or technology" in system
-        assert "its real APIs, objects, auth, limits" in system
-        assert 'Never frame X as\n  new to Alex ("I\'d start from the docs"' in system
-        assert "with no remark on the gap" in system
-        assert 'Never write a placeholder or a fill-in bracket ("[your city]"' in system
-        assert "whether an offered range suits them) is theirs to\n  say" in system
-    assert "Personal experience only as sourced" in str(deep.content)
-    assert "a proposed approach needs no biography recap" in str(deep.content)
+        rules = " ".join(system.split())
+        assert "For experience with a named platform, preserve what the supplied facts say" in rules
+        assert "explain useful APIs, auth, limits and pitfalls" in rules
+        assert "Neither claim nor deny use; do not frame it as new to Alex" in rules
+        assert "connect relevant real work to a concrete approach for that platform" in rules
+        assert "Never narrate what the notes lack" in rules
+        assert 'Never write a placeholder or a fill-in bracket ("[your city]"' in rules
+        assert "whether an offered range suits them) is theirs to say: never infer it" in rules
+    assert "Proposed solutions need an enforcing mechanism" in str(deep.content)
+    assert "explanations need no biography" in str(deep.content)
     # Standups and meetings keep their own technical shape; the rules apply there too.
     work = prompts.PromptContext("Alex", "meeting", "# digest", "pack", company="Acme")
     work_fast = prompts.fast_pass(work, "", "q?", None, 250).system[0].text
@@ -1024,4 +1026,5 @@ def test_fast_cues_never_talk_about_the_notes_or_hand_the_question_back() -> Non
     fast = prompts.fast_pass(ctx, "", "q?", "standup_status", 250).system[0].text
     assert "Never a cue about the notes or the data" in fast
     assert "never hands the other side's question back" in fast
-    assert "Uncited material gets no marker; never invent an id." in fast
+    assert "Copy complete citation markers from the entry supporting each clause" in fast
+    assert "uncited material gets no marker" in fast

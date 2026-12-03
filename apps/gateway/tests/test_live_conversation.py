@@ -1,6 +1,6 @@
 """The whole conversation, live, through a real server with scripted STT and models: the user's
 own words from the mic stream, echo, consent, the conversation in the prompts, the automatic
-deep pass and its cancellation, and resume. No network, no stack."""
+expert response, cancellation, and resume. No network, no stack."""
 
 import asyncio
 import json
@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from copilot_core import keys, prompts
+from copilot_core import keys
 from copilot_core.llm import LLMRequest
 from copilot_gateway.stt import SpeakerRun, STTResult
 from copilot_gateway.testing import (
@@ -128,8 +128,7 @@ async def test_ready_tells_the_client_to_send_mic_audio(env) -> None:
         c = ProtocolClient(gw.url)
         ready = await c.start()
         assert ready["me_audio"] is True
-        assert "other" in ready["deep_auto_types"]
-        assert "small_talk" not in ready["deep_auto_types"]
+        assert ready["deep_auto_types"] == []  # Expert work is announced per question.
         await c.send({"type": "session.end"})
         await c.closed()
     async with GatewayServer(env.services(env.settings(me_stt=False, deep_pass_auto=False))) as gw:
@@ -147,7 +146,7 @@ async def test_the_users_words_are_transcribed_and_reach_both_passes(env) -> Non
         await c.start()
         await c.say("How did you scale the ledger?", capture_ms=0)
         q1 = await c.wait_type("question.detected", speculative=False)
-        await c.wait_type("answer.done", question_id=q1["question_id"], pass_="deep")
+        await c.wait_type("answer.done", question_id=q1["question_id"], pass_="fast")
         await c.say_me("We sharded it by account", capture_ms=3000, end_ms=3500)
         mine = await c.wait(lambda m: m["type"] == "transcript.final" and m["channel"] == "me")
         assert mine["text"] == "We sharded it by account"
@@ -160,6 +159,8 @@ async def test_the_users_words_are_transcribed_and_reach_both_passes(env) -> Non
                 and m["question_id"] != q1["question_id"]
             )
         )
+        await c.wait_type("answer.done", question_id=q2["question_id"], pass_="fast")
+        await c.send({"type": "answer.expand", "question_id": q2["question_id"]})
         await c.wait_type("answer.done", question_id=q2["question_id"], pass_="deep")
         await c.send({"type": "session.end"})
         await c.closed()
@@ -239,33 +240,29 @@ async def test_an_older_client_without_mic_audio_still_shows_turns(env) -> None:
     assert "(Alex spoke for 3 s)" in str(requests_for(provider, "fast")[-1].content)
 
 
-async def test_deep_pass_starts_on_its_own_after_the_fast_pass(env) -> None:
+async def test_hybrid_starts_an_independent_expert_only_for_the_harder_question(env) -> None:
     provider = ScriptedProvider("anthropic")
-    order: list[str] = []
-
-    def reply(job: str, req: Any) -> Reply:
-        order.append(job)
-        if job == "fast":
-            return Reply(["- one\n", "- two\n"], chunk_delay_s=0.1)
-        return default_reply(job, req)
-
-    provider.reply = reply
     env.providers = [provider]
-    async with GatewayServer(env.services()) as gw:
+    async with GatewayServer(
+        env.services(env.settings(answer_architecture="adaptive_hybrid"))
+    ) as gw:
         c = ProtocolClient(gw.url)
         await c.start()
-        # "other" (no longer only behavioral, technical, system design) gets a deep answer too.
         await c.send({"type": "question.force", "text": "Do you have questions for us?"})
-        q = await c.wait_type("question.detected")
-        assert q["question_type"] == "other"
-        deep_done = await c.wait_type("answer.done", question_id=q["question_id"], pass_="deep")
-    fast_done = next(
-        m for m in c.of_type("answer.done") if m["pass"] == "fast"
-    )  # the deep pass starts only after this
-    first_deep = next(m for m in c.of_type("answer.delta") if m["pass"] == "deep")
-    assert first_deep["seq"] > fast_done["seq"]
-    assert deep_done["seq"] > fast_done["seq"]
-    assert order.index("deep") > order.index("fast")
+        simple = await c.wait_type("question.detected")
+        assert simple["question_type"] == "other"
+        await c.wait_type("answer.done", question_id=simple["question_id"], pass_="fast")
+        text = "How would you design a ledger for two regions?"
+        await c.say(text, capture_ms=8000)
+        hard = await c.wait_type("question.detected", text=text, speculative=False)
+        await c.wait_type("answer.done", question_id=hard["question_id"], pass_="fast")
+        await c.wait_type("answer.done", question_id=hard["question_id"], pass_="deep")
+    assert [m["question_id"] for m in c.of_type("answer.done") if m["pass"] == "deep"] == [
+        hard["question_id"]
+    ]
+    (expert,) = requests_for(provider, "deep")
+    assert text in str(expert.content)
+    assert "<shown_cues>" not in str(expert.content)
     assert not c.of_type("error")
 
 
@@ -313,17 +310,16 @@ async def test_a_newer_question_means_no_deep_tokens_for_the_old_one(env) -> Non
             )
         )
         err = await c.wait_type("answer.error", question_id=q1["question_id"])
-        await c.wait_type("answer.done", question_id=q2["question_id"], pass_="deep")
+        await c.wait_type("answer.done", question_id=q2["question_id"], pass_="fast")
         await asyncio.sleep(0.2)
     assert (err["pass"], err["code"]) == ("fast", "cancelled")
-    # The first question's deep pass never started: one deep call, the second question's.
-    assert [j for j, _ in provider.calls].count("deep") == 1
+    assert not requests_for(provider, "deep")
     assert not [
         m
         for m in c.messages
         if m["type"] in ("answer.delta", "answer.done")
         and m["question_id"] == q1["question_id"]
-        and m["pass"] == "deep"
+        and (m["pass"] == "deep" or m["seq"] > err["seq"])
     ]
 
 
@@ -466,7 +462,6 @@ async def test_the_answer_follows_the_user_when_no_question_fired(env) -> None:
         assert q["question_type"] == "other"  # "follow" on the gateway; the protocol has none
         assert q["text"] == "So each client pod has one integrations engineer on it"
         await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
-        await c.wait_type("answer.done", question_id=q["question_id"], pass_="deep")
         # One card per turn of the other side, however long the user keeps talking.
         await c.say_me(
             "and I wrote the field mappings and the retry jobs for every one of those accounts",
@@ -478,9 +473,7 @@ async def test_the_answer_follows_the_user_when_no_question_fired(env) -> None:
     content = str(fast.content)
     assert "Question (follow): So each client pod has one integrations engineer" in content
     assert "I owned the CRM sync for four client accounts" in content
-    assert "type follow" in fast.system[0].text
-    deep = requests_for(provider, "deep")[-1]
-    assert "continue from where their lines in the transcript" in str(deep.content)
+    assert not requests_for(provider, "deep")
 
 
 async def test_a_mhmm_from_the_other_side_does_not_start_a_second_follow_card(env) -> None:
@@ -572,16 +565,15 @@ async def test_no_follow_card_on_a_turn_that_was_answered(env) -> None:
             capture_ms=2000, end_ms=5000,
         )  # fmt: skip
         await c.wait(lambda m: m["type"] == "transcript.final" and m["channel"] == "me")
-        await c.wait_type("answer.done", question_id=q1["question_id"], pass_="deep")
         await asyncio.sleep(0.6)
         ids = {m["question_id"] for m in c.of_type("question.detected")}
         assert ids == {q1["question_id"]}
     assert not any("Question (follow)" in str(r.content) for r in requests_for(provider, "fast"))
 
 
-async def test_the_detailed_answer_follows_the_chosen_style_and_the_shown_cues(env) -> None:
-    # The Session tab's choice: paragraph from the start, then bullets mid-call. The deep pass
-    # sees the talking points already on screen, so it goes beyond them.
+async def test_both_answers_follow_a_style_change_and_the_expert_uses_original_evidence(
+    env,
+) -> None:
     provider = ScriptedProvider("anthropic")
     env.providers = [provider]
     async with GatewayServer(env.services()) as gw:
@@ -589,6 +581,8 @@ async def test_the_detailed_answer_follows_the_chosen_style_and_the_shown_cues(e
         await c.start(answer_style="paragraph")
         await c.say("How did you scale the ledger?", capture_ms=0)
         q1 = await c.wait_type("question.detected", speculative=False)
+        await c.wait_type("answer.done", question_id=q1["question_id"], pass_="fast")
+        await c.send({"type": "answer.expand", "question_id": q1["question_id"]})
         await c.wait_type("answer.done", question_id=q1["question_id"], pass_="deep")
         await c.send({"type": "answer_style.set", "answer_style": "bullets"})
         await c.say("What did you change in the payout service?", capture_ms=8000)
@@ -599,34 +593,39 @@ async def test_the_detailed_answer_follows_the_chosen_style_and_the_shown_cues(e
                 and m["question_id"] != q1["question_id"]
             )
         )
+        await c.wait_type("answer.done", question_id=q2["question_id"], pass_="fast")
+        await c.send({"type": "answer.expand", "question_id": q2["question_id"]})
         await c.wait_type("answer.done", question_id=q2["question_id"], pass_="deep")
         await c.send({"type": "session.end"})
         await c.closed()
-    first, second = [str(r.content) for r in requests_for(provider, "deep")][:2]
-    assert prompts.DEEP_STYLES["paragraph"] in first
-    assert prompts.DEEP_STYLES["bullets"] not in first
-    assert prompts.DEEP_STYLES["bullets"] in second
-    assert prompts.DEEP_STYLES["paragraph"] not in second
-    assert "<shown_cues>\n- Led the payments migration [n:3f2a]" in first
+    for job in ("fast", "deep"):
+        first, second = [str(r.content) for r in requests_for(provider, job)]
+        assert "Use connected paragraphs." in first
+        assert "complete-sentence bullets" not in first
+        assert "complete-sentence bullets" in second
+        assert "Use connected paragraphs." not in second
+    first_expert = str(requests_for(provider, "deep")[0].content)
+    assert "How did you scale the ledger?" in first_expert
+    assert "<shown_cues>" not in first_expert
+    assert "Led the payments migration" not in first_expert
     log = await session_log(env, c.session_id)
     assert {"kind": "answer_style", "answer_style": "bullets"}.items() <= next(
         e for e in log if e["kind"] == "answer_style"
     ).items()
 
 
-async def test_a_reply_gets_its_detailed_answer_without_a_tap(env) -> None:
-    # 2026-10-28: the HubSpot question went in as a Respond, which was not an automatic deep
-    # type, so the detailed answer waited behind "Get the detailed answer".
+async def test_a_reply_gets_its_answer_without_requesting_an_expansion(env) -> None:
     async with GatewayServer(env.services()) as gw:
         c = ProtocolClient(gw.url)
         ready = await c.start()
-        assert "respond" in ready["deep_auto_types"]
-        assert "follow" not in ready["deep_auto_types"]  # the client knows no such type
+        assert ready["deep_auto_types"] == []
         await c.say("Remember to send the numbers by Friday", capture_ms=0)
         await c.wait(lambda m: m["type"] == "transcript.final" and "Friday" in m["text"])
         await c.send({"type": "question.force", "kind": "respond"})
         q = await c.wait_type("question.detected")
-        await c.wait_type("answer.done", question_id=q["question_id"], pass_="deep")
+        assert q["question_type"] == "respond"
+        await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
+        assert [m["pass"] for m in c.of_type("answer.done")] == ["fast"]
 
 
 async def test_distinct_questions_after_a_pause_are_answered_separately(env) -> None:
@@ -649,7 +648,8 @@ async def test_distinct_questions_after_a_pause_are_answered_separately(env) -> 
             )
         )
         assert q2["text"] == "And how would you watch them, which tool is your favorite?"
-        await c.wait_type("answer.done", question_id=q2["question_id"], pass_="deep")
+        assert q2["question_type"] == "technical"
+        await c.wait_type("answer.done", question_id=q2["question_id"], pass_="fast")
         # Once the user answers, the next question stands on its own again.
         await c.say_me("I'd use ECS with one pipeline per service", capture_ms=4000, end_ms=6000)
         await c.wait(lambda m: m["type"] == "transcript.final" and m["channel"] == "me")
@@ -671,8 +671,15 @@ async def test_distinct_questions_after_a_pause_are_answered_separately(env) -> 
             )
         )
         assert q3["question_id"] != q2["question_id"]
-    deep = [str(r.content) for r in requests_for(provider, "deep")]
-    assert any("Question (technical): And how would you watch them" in d for d in deep)
+    # The initial request can start before classification. Its question must still be the
+    # new utterance alone, even when the previous question is present in the transcript.
+    questions = [
+        line.partition("): ")[2]
+        for req in requests_for(provider, "fast")
+        for line in str(req.content).splitlines()
+        if line.startswith("Question (")
+    ]
+    assert q2["text"] in questions
 
 
 # 2026-10-29: a session outlived its interview by an hour (the next call started 7.2 minutes

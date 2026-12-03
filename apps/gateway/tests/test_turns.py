@@ -322,7 +322,7 @@ async def test_forced_question_does_not_wait_for_the_prepared_match(env) -> None
     assert fast["latency_ms"]["start_ms"] < 100, fast["latency_ms"]
 
 
-async def test_a_prepared_hit_before_the_first_token_takes_the_slot(env) -> None:
+async def test_a_late_prepared_hit_does_not_replace_the_dispatched_answer(env) -> None:
     await seed_memory(env, [scaled_answer()], embedding_model=SlowEmbedder.model_id)
     provider = use(env, model_first_token_after(0.8))
     async with GatewayServer(env.services(embedder=SlowEmbedder(0.3))) as gw:
@@ -332,17 +332,12 @@ async def test_a_prepared_hit_before_the_first_token_takes_the_slot(env) -> None
         fast = await c.wait_type("answer.done", pass_="fast")
         await c.send({"type": "session.end"})
         await c.closed()
-    assert fast["source"] == "prepared"
-    assert fast["latency_ms"]["first_delta_ms"] < 700, fast["latency_ms"]
+    assert fast["source"] == "model"
     deltas = [m["text"] for m in c.of_type("answer.delta") if m["pass"] == "fast"]
-    assert deltas == ["- Scaled the ledger 10x [n:3f2a]\n- Zero downtime cutover\n"]
-    assert provider.cancelled >= 1  # the model call it replaced was stopped
+    [request] = [req for job, req in provider.requests if job == "fast"]
+    assert "".join(deltas) == "".join(scripted_reply("fast", request).chunks)
     log = await session_log(env, c.session_id)
-    # This assertion concerns the fast model displaced by the prepared hit. A detailed
-    # answer can still be running when session.end arrives and is legitimately stopped.
-    assert [e["reason"] for e in log if e["kind"] == "pass_cancelled" and e["pass"] == "fast"] == [
-        "prepared"
-    ]
+    assert not [e for e in log if e["kind"] == "pass_cancelled" and e["pass"] == "fast"]
 
 
 async def test_the_prompt_cache_is_written_at_session_start(env) -> None:
@@ -501,24 +496,21 @@ async def test_an_early_decision_is_dropped_when_the_speaker_goes_on(env) -> Non
     assert [job for job, _ in provider.calls].count("detector") >= 2
 
 
-async def test_a_held_pass_is_kept_when_the_final_only_adds_a_word(env) -> None:
-    """2026-11-16 baseline: the final changed the words of most utterances, almost always by
-    adding the last one to three, and every change restarted the held fast pass, so its first
-    token counted from the final. Now only the detector decides again; the pass stays."""
+async def test_a_held_pass_is_kept_when_the_final_only_adds_a_courtesy_word(env) -> None:
     provider = use(env)
-    env.stt.final_suffix = " ledger?"
+    env.stt.final_suffix = " please?"
     env.stt.final_delay_s = 0.25
     async with GatewayServer(env.services()) as gw:
         c = ProtocolClient(gw.url)
         await c.start()
-        await c.say("How did you scale the")
+        await c.say("How did you scale the ledger")
         q = await c.wait_type("question.detected", speculative=False)
         fast = await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
         session = next(iter(gw.manager.sessions.values()))
         assert session.turns.held_kept == 1
         await c.send({"type": "session.end"})
         await c.closed()
-    assert q["text"] == "How did you scale the ledger?"
+    assert q["text"] == "How did you scale the ledger please?"
     assert [job for job, _ in provider.calls].count("fast") == 1
     assert fast["latency_ms"]["start_ms"] < 150, fast["latency_ms"]  # from the speech end
     decisions = [e for e in await session_log(env, c.session_id) if e["kind"] == "detector"]
@@ -526,7 +518,11 @@ async def test_a_held_pass_is_kept_when_the_final_only_adds_a_word(env) -> None:
 
 
 async def test_a_final_with_other_words_or_the_setting_off_restarts_the_pass(env) -> None:
-    for suffix, keep in ((" ledger for the payments team?", 2), (" ledger?", None)):
+    for suffix, keep in (
+        (" ledger for the payments team?", 2),
+        (" ledger?", 2),
+        (" ledger?", None),
+    ):
         provider = use(env)
         env.stt.final_suffix = suffix
         env.stt.final_delay_s = 0.25
@@ -541,7 +537,9 @@ async def test_a_final_with_other_words_or_the_setting_off_restarts_the_pass(env
             assert session.turns.held_kept == 0
             await c.send({"type": "session.end"})
             await c.closed()
-        assert [job for job, _ in provider.calls].count("fast") == 2, suffix
+        requested = [req for job, req in provider.requests if job == "fast"]
+        assert f"): {q['text']}\n" in str(requested[-1].content)
+        assert [m["question_id"] for m in c.of_type("answer.done")] == [q["question_id"]]
 
 
 async def test_an_interview_question_is_decided_while_it_is_still_being_said(env) -> None:

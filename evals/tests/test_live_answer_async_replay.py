@@ -29,7 +29,7 @@ def configuration():
     return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue] - BaseSettings runtime keyword.
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
+        adaptive_interview_grounding=False,
         llm_providers=["openai"],
         answer_architecture="adaptive_on_demand",
         openai_detector_model="offline-fast",
@@ -241,7 +241,7 @@ async def test_generation_replay_exports_drains_and_resume_calls_no_provider(tmp
     monkeypatch.setattr(replay, "make_providers", scripted)
     monkeypatch.setattr(replay, "experiment_identity", lambda *args: {"code": {}, "test": "fixed"})
     args = Namespace(
-        architectures=["A", "D"],
+        architectures=["B", "D"],
         reps=1,
         seed=1,
         concurrency=2,

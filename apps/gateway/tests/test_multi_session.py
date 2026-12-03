@@ -222,7 +222,9 @@ async def seed_standup_pack(env: Any, mode: str = "standup") -> None:
 
 
 @pytest.mark.parametrize("mode", ["standup", "meeting"])
-async def test_a_work_update_gets_the_prepared_card_as_the_user_starts(env, mode: str) -> None:
+async def test_a_work_update_uses_the_current_conversation_as_the_user_starts(
+    env, mode: str
+) -> None:
     # In 3 of 8 real standups the hand-off was a pause, the user gave yesterday and today
     # with nothing on screen, and a follow card came 5 to 9 s later on the teammate's topic.
     provider = ScriptedProvider("anthropic")
@@ -241,14 +243,12 @@ async def test_a_work_update_gets_the_prepared_card_as_the_user_starts(env, mode
         q = await c.wait_type("question.detected")
         assert (q["question_type"], q["text"]) == ("standup_status", "What's your update?")
         fast = await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
-        assert fast["source"] == "prepared"
-        shown = "".join(
-            m["text"] for m in c.of_type("answer.delta") if m["question_id"] == q["question_id"]
-        )
-        assert "Label retry logging" in shown
-        assert "Carrier status report export" in shown
-        # No model wrote the short answer; the detailed one develops it.
-        assert not [r for r in requests_for(provider, "fast") if "your update?" in str(r.content)]
+        assert fast["source"] == "model"
+        [primary] = [r for r in requests_for(provider, "fast") if "your update?" in str(r.content)]
+        assert "So that is it from my side." in str(primary.content)
+        assert "Label retry logging" in primary.system[-1].text
+        assert "Carrier status report export" in primary.system[-1].text
+        await c.send({"type": "answer.expand", "question_id": q["question_id"]})
         await c.wait_type("answer.done", question_id=q["question_id"], pass_="deep")
         # Once per call, and no follow card on the same turn.
         await c.say_me(

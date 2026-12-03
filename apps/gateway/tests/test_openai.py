@@ -315,7 +315,10 @@ async def test_openai_router_keeps_streamed_commentary_out_of_answer_text(
         detected = await Detector(router, "Robin", 80).detect("Can you pass the notes along?", "")
     final = "".join(final_parts)
     assert chunks[:-1] == (final_parts if stream_final else [final])
-    assert parse_detection("".join(chunks[:-1])).qtype == "respond"
+    assert (
+        parse_detection("".join(part for part in chunks if isinstance(part, str))).qtype
+        == "respond"
+    )
     assert isinstance(chunks[-1], LLMDone)
     assert chunks[-1].stop_reason == "end_turn"
     assert detected.error is None

@@ -172,7 +172,21 @@ async def test_replay_reports_first_word_latency(drop: float | None) -> None:
             assert q["first_word_s"] is None
             assert q["audio_attribution"] == "ambiguous_segments"
         assert q["server_first_delta_ms"] is not None
-    assert s["stages"]["turn_end_ms"]["n"] == 2
+    # This scripted adaptive primary can finish before the detector confirms the turn.
+    # Only a completion that carries the server measurement contributes to its percentile.
+    reported = 0
+    for observed, row in zip(r.questions.values(), report["questions"], strict=True):
+        assert observed.confirmed_at is not None
+        assert list(observed.done) == ["fast"]
+        turn_end = observed.done["fast"]["latency_ms"].get("turn_end_ms")
+        if observed.done_at["fast"] < observed.confirmed_at:
+            assert turn_end is None
+        assert row["turn_end_ms"] == turn_end
+        reported += int(turn_end is not None)
+    if reported:
+        assert s["stages"]["turn_end_ms"]["n"] == reported
+    else:
+        assert s["stages"]["turn_end_ms"] is None
     assert r.closed.result() == 1000
     if drop:
         assert s["reconnects"] == 1
@@ -217,6 +231,32 @@ def delta(replay: rp.Replay, qid: str, at: float, text: str, pass_: str = "fast"
 
 def done(replay: rp.Replay, qid: str, at: float, pass_: str = "fast") -> None:
     replay._on_message(at, {"type": "answer.done", "question_id": qid, "pass": pass_})
+
+
+async def test_replay_reports_turn_end_only_when_the_server_supplies_it() -> None:
+    replay = measured_replay()
+    detected(replay, "early", 101.0, speculative=True)
+    done(replay, "early", 101.1)
+    detected(replay, "early", 101.2)
+    detected(replay, "confirmed", 102.0)
+    replay._on_message(
+        102.4,
+        {
+            "type": "answer.done",
+            "question_id": "confirmed",
+            "pass": "fast",
+            "latency_ms": {"turn_end_ms": 275},
+        },
+    )
+    report = rp.summarize(replay)
+    assert [q["turn_end_ms"] for q in report["questions"]] == [None, 275]
+    assert report["summary"]["stages"]["turn_end_ms"] == {
+        "n": 1,
+        "missing": 1,
+        "p50": 275,
+        "p90": 275,
+        "p95": 275,
+    }
 
 
 async def test_early_question_links_started_segment_before_end_flag() -> None:

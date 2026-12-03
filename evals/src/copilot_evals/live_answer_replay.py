@@ -1,4 +1,4 @@
-"""Reproducible generation-only A/B/C/D replay, using the shipped AnswerEngine.
+"""Reproducible generation-only replay using the shipped adaptive AnswerEngine.
 
 Default invocation performs an offline preflight only. --live explicitly enables the
 configured providers with a finite schedule and optional reservation budget. Output must be private.
@@ -26,7 +26,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast, get_args
 from urllib.request import getproxies
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx2
 
@@ -412,6 +412,10 @@ class Host:
             spoken_language=self.case.get("spoken_language", "en"),
         )
 
+    def ready_prompt_type(self, qid: UUID, text: str) -> str | None:
+        # Generation-only cases already supply their type and have no pending detector result.
+        return None
+
     def prepared_source_version(self, policy: str) -> str | None:
         return None  # Generation-only cases have no prepared answer cache.
 
@@ -660,7 +664,7 @@ async def preflight(
             else Settings(
                 _env_file=None,  # pyright: ignore[reportCallIssue]
                 adaptive_expert_route=None,
-                adaptive_technical_legacy=False,
+                adaptive_interview_grounding=False,
                 llm_providers=["openai"],
                 answer_architecture=strategy,  # pyright: ignore[reportArgumentType]
                 openai_detector_model="offline-fast",
@@ -1691,7 +1695,7 @@ def configured_conditions(
                 update={
                     "answer_architecture": STRATEGIES[label],
                     "adaptive_expert_route": None,
-                    "adaptive_technical_legacy": False,
+                    "adaptive_interview_grounding": False,
                 }
             ),
             fast_tier=getattr(args, "fast_tier", None),
@@ -1757,7 +1761,7 @@ async def execute(args: argparse.Namespace) -> None:
             case["response_length"] = getattr(args, "response_length", "default")
     settings = Settings(
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
+        adaptive_interview_grounding=False,
         openai_detector_retry_tier=None,
         openai_fast_retry_tier=None,
         openai_deep_retry_tier=None,

@@ -24,7 +24,7 @@ def configuration(architecture="adaptive_on_demand"):
     return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue] - BaseSettings runtime keyword.
         adaptive_expert_route=None,
-        adaptive_technical_legacy=False,
+        adaptive_interview_grounding=False,
         llm_providers=["openai"],
         answer_architecture=architecture,
         openai_detector_model="offline-fast",
@@ -172,13 +172,12 @@ async def test_failed_reservation_checkpoint_prevents_actual_provider_dispatch(
     assert not raw.calls
 
 
-@pytest.mark.parametrize(
-    "architecture", ["legacy_dual", "adaptive", "adaptive_hybrid", "adaptive_on_demand"]
-)
+@pytest.mark.parametrize("architecture", ["adaptive", "adaptive_hybrid", "adaptive_on_demand"])
 @pytest.mark.parametrize("depth", ["brief", "deep"])
 async def test_scripted_actual_engine_replay_matches_legacy_storage(tmp_path, architecture, depth):
     case = {**load_cases()[0], "depth": depth}
     config = configuration(architecture)
+    assert config.answer_architecture == architecture
     observations = []
     for name, sharded in (("legacy", False), ("records", True)):
         directory = tmp_path / name

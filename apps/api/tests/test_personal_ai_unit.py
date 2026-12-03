@@ -315,7 +315,9 @@ async def test_live_private_context_commits_sticky_marker_before_return(mcp_api,
         transport=httpx2.ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.get("/personal-ai/live-context", params={"session_id": str(sid)})
-    assert load_briefs.await_args.kwargs == {"for_live_answer": True}
+    load_briefs.assert_awaited_once_with(
+        conn, svc.crypto, account.user_id, profile.user_id, None, None, for_live_answer=True
+    )
     assert response.json() == {"briefs": [{"id": "version"}]}
     assert "returning id" in conn.fetchval.await_args.args[0]
     assert svc.valkey.eval.await_args.args[-4:] == (
@@ -489,7 +491,9 @@ async def test_long_brief_renders_the_current_owner_correction_first(store, all_
     ]
     guess = {**detail, "id": "departure", "text": "Compensation might have been the reason."}
     original = context.Brief.model_validate(brief(items=[*imported, guess]))
-    updates = {item["id"]: item["text"] for item in imported} if all_corrected else {}
+    updates: dict[str, str | None] = (
+        {item["id"]: item["text"] for item in imported} if all_corrected else {}
+    )
     updates["departure"] = "My fixed-term appointment ended."
     corrected = context.apply_corrections(original, updates)
     # The import order places the corrected fact outside the rendering budget.

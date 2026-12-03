@@ -93,7 +93,9 @@ async def test_ready_type_changes_only_prompt_and_exact_repeat_cache_identity(se
 
         engine, provider, events, _, _, _ = make_engine(settings_factory())
         engine.host.qa_get, engine.host.qa_put = lookup, put
-        q = question("How should we implement a Python function to count repeated values?", "other")
+        q = question(
+            "How should we implement a JavaScript function to count repeated values?", "other"
+        )
         q.held, q.speculative, q.forced = True, True, False
 
         def ready(qid, text):

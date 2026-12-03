@@ -24,7 +24,8 @@ async def test_new_session_picks_up_change_but_cross_task_resume_keeps_original(
         openai_fast_reasoning="none",
         openai_detector_model="test-detector",
         openai_deep_model="test-deep",
-        answer_architecture="legacy_dual",
+        answer_architecture="adaptive",
+        adaptive_interview_grounding=False,
         openai_fast_service_tier="fast",
         llm_providers=["openai"],
     )
