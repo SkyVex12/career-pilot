@@ -7,6 +7,9 @@ alter table app.documents add constraint documents_kind_check
 alter table app.documents force row level security;
 
 -- The gateway checks the scope of selected documents before reading their live text.
+-- Combine the kind restriction with the existing tenant and workspace membership policies.
+create policy gateway_interview_documents on app.documents as restrictive for select to app_gateway
+  using (kind = 'interview_document');
 grant select(id, user_id, application_id, label, kind, status) on app.documents to app_gateway;
 
 -- Other upload kinds retain their established ON DELETE SET NULL behavior. A role's

@@ -32,14 +32,14 @@ INSUFFICIENT_PRIVILEGE = "42501"  # both "permission denied" and RLS policy viol
 
 APP_ROLES = ["app_api", "app_worker", "app_gateway"]
 # Tables each role may read, from the role table in ARCHITECTURE.md.
-# resume_versions: metadata columns only (a column grant), never the text or file.
+# resume_versions and interview documents: metadata columns only.
 GATEWAY_TABLES = {"users", "applications", "jobs", "interviews", "memory_nodes", "memory_edges",
                   "employers", "resume_versions", "profiles", "integrations",
-                  "identities", "knowledge_chunks", "session_seats"}  # fmt: skip
+                  "identities", "knowledge_chunks", "session_seats", "documents"}  # fmt: skip
 # integrations: the Career-OS link's status only (a column grant), never the token.
-# Tables the gateway reads through a table-wide grant (the other two have column grants).
+# Tables the gateway reads through a table-wide grant.
 GATEWAY_TABLES.add("companion_attachments")
-GATEWAY_TABLE_GRANTS = GATEWAY_TABLES - {"resume_versions", "integrations"}
+GATEWAY_TABLE_GRANTS = GATEWAY_TABLES - {"resume_versions", "integrations", "documents"}
 # Sign-in tables (migration 0014): the API's alone to write, and the workers get nothing.
 API_ONLY_TABLES = {"identities", "refresh_tokens"}
 # Tables without row-level security, on purpose (system table, workers only).
@@ -515,6 +515,8 @@ async def db() -> AsyncIterator[Db]:
                         )
                     if table == "memory_nodes":
                         await insert(conn, table, make(w, 1))
+                    if table == "documents":
+                        await insert(conn, table, {**make(w, 1), "kind": "interview_document"})
                 for table, make in PREPARATION_ROWS.items():
                     await insert(conn, table, make(w, 0))
         yield Db(url, conn, a, b)
@@ -585,6 +587,23 @@ async def test_cannot_insert_for_another_user(db: Db, role: str, table: str) -> 
         db, role, db.a, f"insert into app.{table} ({cols}) values ({params})", *row.values()
     )
     assert err == INSUFFICIENT_PRIVILEGE, f"{role} inserted a row for user B into {table}"
+
+
+async def test_gateway_document_access_is_limited_to_interview_metadata(db: Db) -> None:
+    _, rows, err = await as_user(
+        db,
+        "app_gateway",
+        db.a,
+        "select user_id, kind, id, application_id, label, status from app.documents",
+    )
+    assert err is None
+    assert [(row["user_id"], row["kind"]) for row in rows] == [(db.a.user_id, "interview_document")]
+    _, _, err = await as_user(db, "app_gateway", db.a, "select s3_key from app.documents")
+    assert err == INSUFFICIENT_PRIVILEGE
+    for role in ("app_api", "app_worker"):
+        _, rows, err = await as_user(db, role, db.a, "select kind from app.documents")
+        assert err is None
+        assert {row["kind"] for row in rows} == {"resume", "interview_document"}
 
 
 @pytest.mark.parametrize("role", APP_ROLES)
@@ -828,6 +847,13 @@ async def test_role_attributes_and_privileges(db: Db) -> None:
     )
     assert {(c["column_name"], c["privilege_type"]) for c in columns} == {
         (c, "SELECT") for c in ("user_id", "provider", "status", "external_id", "external_kind")
+    }
+    columns = await db.conn.fetch(
+        "select column_name, privilege_type from information_schema.column_privileges"
+        " where grantee = 'app_gateway' and table_schema = 'app' and table_name = 'documents'"
+    )
+    assert {(c["column_name"], c["privilege_type"]) for c in columns} == {
+        (c, "SELECT") for c in ("id", "user_id", "application_id", "label", "kind", "status")
     }
     # job_runs: workers and system jobs only.
     for role, allowed in (("app_api", False), ("app_gateway", False), ("app_worker", True)):

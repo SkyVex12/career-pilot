@@ -345,7 +345,7 @@ def test_session_prompt_uses_source_evidence_without_rejected_prepared_claims(
 ):
     _, host, _, _ = engine_for(settings_factory, architecture=architecture)
     host.pack = pack_with(StandupBrief(), prepared(talking_points=["Old generated location"]))
-    host.info = SimpleNamespace(employer_id=None, mode="interview")
+    host.info = SimpleNamespace(employer_id=None, mode="interview", interview_document_text="")
     host.principal = SimpleNamespace(display_name="Alex")
     host.spoken_language = "en"
     context = Session._build_prompt_ctx(cast(Session, host))
