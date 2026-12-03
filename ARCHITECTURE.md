@@ -839,7 +839,7 @@ Aurora PostgreSQL 16 or later with pgvector, one schema `app`. Valkey for live s
 | --- | --- | --- |
 | `app_owner` | Migrations only | Owns all tables |
 | `app_api` | Copilot API | Read and write user tables, under row-level security |
-| `app_gateway` | Gateway | Read only: `users`, `profiles` (to check a session's profile), `applications` (and the `jobs` view), `interviews`, `memory_nodes`, `memory_edges`, `employers`, `knowledge_chunks` (ids and vectors; it cannot open the sealed text), `session_seats` (to check a guest's seat), and the metadata columns of `resume_versions` (never the raw work logs, documents, resume text or files) |
+| `app_gateway` | Gateway | Read only: `users`, `profiles` (to check a session's profile), `applications` (and the `jobs` view), `interviews`, `memory_nodes`, `memory_edges`, `employers`, `knowledge_chunks` (ids and vectors; it cannot open the sealed text), `session_seats` (to check a guest's seat), the metadata columns of `resume_versions` (never the raw work logs, documents, resume text or files), and the IDs, label, kind and status of interview attachments in the current workspace |
 | `app_worker` | Workers | Read and write user tables, under row-level security |
 | `app_system` | Workers, system jobs only (usage report, user delete) | `BYPASSRLS`, used by no other code path |
 

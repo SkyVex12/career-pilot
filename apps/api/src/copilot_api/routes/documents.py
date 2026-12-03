@@ -9,7 +9,9 @@ A resume upload is a resume version's content (ARCHITECTURE.md, "Resume versions
 `application_id` a new tailored version of that application, with `resume_version_id` new
 content for that version, with neither the base. Ingest attaches it to its version and
 enqueues `resume.extract`. A job description upload with `application_id` fills that
-application's JD; without, it becomes a new application.
+application's JD; without, it becomes a new application. Interview documents retain their
+filename and are scoped to the selected application, or to general interviews when the
+application is omitted. They can be removed with `DELETE /documents/{id}`.
 
 `GET /documents` also says what the documents have produced so far: the base resume's hot
 digest, and for each job description the application it became. Packs are on
@@ -19,24 +21,31 @@ digest, and for each job description the application it became. Packs are on
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from copilot_api.deps import SvcDep, UserDep
 from copilot_core import keys, resumes
+from copilot_core.document_limits import MAX_OFFICE_BYTES, MAX_PDF_BYTES, WORD_CONTENT_TYPES
 from copilot_core.ids import uuid7
 from copilot_core.packs import Digest
 from copilot_core.storage import document_key
 
 router = APIRouter()
 
-INGESTED_KINDS = ("resume", "job_description")  # phase 1; LinkedIn exports come later
+INGESTED_KINDS = ("resume", "job_description", "interview_document")
 
 
 class DocumentIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["resume", "job_description", "linkedin_export", "other"]
-    content_type: Literal["application/pdf", "text/plain", "text/markdown"]
+    kind: Literal["resume", "job_description", "interview_document", "linkedin_export", "other"]
+    content_type: Literal[
+        "application/pdf",
+        "text/plain",
+        "text/markdown",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ]
     size_bytes: int = Field(gt=0)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     application_id: UUID | None = None
@@ -45,14 +54,15 @@ class DocumentIn(BaseModel):
 
 
 def _doc(row: Any) -> dict[str, Any]:
-    job_id = row.get("job_id")  # asyncpg records have .get too
+    job_id = row.get("job_id") or row.get("application_id")
     return {
         "id": str(row["id"]),
         "kind": row["kind"],
         "content_type": row["content_type"],
+        "label": row.get("label"),
         "status": row["status"],
         "created_at": row["created_at"].isoformat(),
-        "job_id": str(job_id) if job_id else None,  # a job description's application
+        "job_id": str(job_id) if job_id else None,
         "application_id": str(job_id) if job_id else None,
         "resume_version_id": str(row["resume_version_id"])
         if row.get("resume_version_id")
@@ -60,16 +70,25 @@ def _doc(row: Any) -> dict[str, Any]:
     }
 
 
+def _upload_limit(kind: str, content_type: str | None, configured_limit: int) -> int:
+    if content_type in WORD_CONTENT_TYPES:
+        if kind != "interview_document":
+            raise HTTPException(422, "Word uploads are supported for interview documents")
+        return min(configured_limit, MAX_OFFICE_BYTES)
+    if kind == "interview_document" and content_type == "application/pdf":
+        return min(configured_limit, MAX_PDF_BYTES)
+    return configured_limit
+
+
 @router.post("/documents", status_code=201)
 async def create_document(body: DocumentIn, svc: SvcDep, user: UserDep) -> dict[str, Any]:
-    if body.size_bytes > svc.settings.max_document_bytes:
-        raise HTTPException(413, f"documents are at most {svc.settings.max_document_bytes} bytes")
-    if body.kind not in ("resume", "job_description") and (
-        body.application_id or body.resume_version_id
-    ):
-        raise HTTPException(422, "only a resume or a job description is for an application")
-    if body.kind == "job_description" and body.resume_version_id:
-        raise HTTPException(422, "a job description is not a resume version's content")
+    limit = _upload_limit(body.kind, body.content_type, svc.settings.max_document_bytes)
+    if body.size_bytes > limit:
+        raise HTTPException(413, f"documents are at most {limit} bytes")
+    if body.application_id and body.kind not in INGESTED_KINDS:
+        raise HTTPException(422, "this document kind cannot be attached to an application")
+    if body.resume_version_id and body.kind != "resume":
+        raise HTTPException(422, "only a resume can supply a resume version's content")
     doc_id = uuid7()
     key = document_key(user.user_id, doc_id, body.content_type)
     async with svc.tx(user) as conn:
@@ -108,7 +127,7 @@ async def create_document(body: DocumentIn, svc: SvcDep, user: UserDep) -> dict[
 async def list_documents(svc: SvcDep, user: UserDep) -> dict[str, Any]:
     async with svc.tx(user) as conn:
         rows = await conn.fetch(
-            "select d.id, d.kind, d.content_type, d.status, d.created_at,"
+            "select d.id, d.kind, d.content_type, d.status, d.created_at, d.label,"
             " coalesce(a.id, d.application_id) as job_id, d.resume_version_id"
             " from app.documents d left join app.applications a on a.id = d.id"
             " where d.user_id = $1 order by d.id desc",
@@ -120,6 +139,21 @@ async def list_documents(svc: SvcDep, user: UserDep) -> dict[str, Any]:
         d = Digest.model_validate_json(raw)
         digest = {"version": d.version, "built_at": d.built_at, "facts": len(d.refs)}
     return {"documents": [_doc(r) for r in rows], "digest": digest}
+
+
+@router.delete("/documents/{document_id}", status_code=204)
+async def delete_interview_document(document_id: UUID, svc: SvcDep, user: UserDep) -> Response:
+    async with svc.tx(user) as conn:
+        result = await conn.execute(
+            "delete from app.documents where id=$1 and user_id=$2 and kind='interview_document'",
+            document_id, user.user_id,
+        )  # fmt: skip
+        if result != "DELETE 1":
+            raise HTTPException(404, "no such interview document")
+        # Serialize with worker publication. The SQL delete also queues the underlying
+        # object for removal through the existing document retention trigger.
+        await svc.valkey.delete(keys.interview_document(user.user_id, document_id))
+    return Response(status_code=204)
 
 
 @router.post("/documents/{document_id}/ingest", status_code=202)
@@ -141,7 +175,8 @@ async def ingest(document_id: UUID, svc: SvcDep, user: UserDep) -> dict[str, Any
     head = await svc.store.head(row["s3_key"])
     if head is None:
         raise HTTPException(409, "the document has not been uploaded yet")
-    if int(head.get("ContentLength", 0)) > svc.settings.max_document_bytes:
+    limit = _upload_limit(row["kind"], row["content_type"], svc.settings.max_document_bytes)
+    if int(head.get("ContentLength", 0)) > limit:
         raise HTTPException(413, "the uploaded document is too large")
     async with svc.tx(user) as conn:
         updated = await conn.execute(

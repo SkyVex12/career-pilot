@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { StrictMode } from "react";
 import { describe, expect, it } from "vitest";
 import type { ApplicationDetail } from "../src/api";
-import { Applications } from "../src/Applications";
+import { Applications, CatalogProvider } from "../src/Applications";
 import { ToastProvider } from "../src/ui";
 import { app, detail, interview, resume } from "./fixtures";
 import { ipc } from "./ipc";
@@ -32,6 +33,70 @@ function routes() {
 const wrap = (props: React.ComponentProps<typeof Applications> = {}) => render(<ToastProvider><Applications {...props} /></ToastProvider>);
 
 describe("Interview prep workspace", () => {
+  const interviewSession = {
+    id: "mock-1", status: "answering", setup: { topic: "General interview preparation" },
+    questions: [{ id: "q1", text: "Which project are you proudest of?", kind: "experience", attempts: [], assistance: [], saved_for_later: false }],
+    current_question_id: "q1", elapsed_seconds: 0, sources: [], spoken_language: "en",
+    voice_available: false, speech_available: false,
+  };
+  function mockInterviewRoutes(withRole: boolean) {
+    routes();
+    if (!withRole) {
+      ipc.api("GET", /^\/applications$/, () => ({ applications: [] }));
+      ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
+    }
+    ipc.api("GET", /^\/ask\/context-options$/, () => ({ options: [] }));
+    ipc.api("GET", /^\/practice\/context$/, () => ({ sources: [], notice: "" }));
+    ipc.api("GET", /^\/practice\/sessions$/, () => ({ sessions: [] }));
+    ipc.api("POST", /^\/practice\/sessions$/, (_path, body) => ({ ...interviewSession, setup: body }));
+    ipc.api("POST", /^\/practice\/sessions\/mock-1\/actions$/, () => ({ ...interviewSession, status: "paused" }));
+  }
+
+  it.each([
+    { entry: "general", application: null, topic: "General interview preparation" },
+    { entry: "role", application: "a1", topic: "Interview for Backend engineer" },
+  ])("starts a $entry mock interview from its entry button with one click", async ({ application, topic }) => {
+    mockInterviewRoutes(application !== null);
+    render(<StrictMode><ToastProvider><CatalogProvider enabled><Applications /></CatalogProvider></ToastProvider></StrictMode>);
+    await screen.findByRole("heading", { name: application ? "Northwind" : "No applications yet" });
+    const launch = screen.getByRole("button", { name: "Mock interview" });
+    expect(launch).toHaveAccessibleDescription(/transcript/i);
+    await userEvent.click(launch);
+
+    expect(await screen.findByRole("region", { name: "Mock interview" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Start mock interview" })).not.toBeInTheDocument();
+    const creates = ipc.apiCalls("POST").filter(call => call.path === "/practice/sessions");
+    expect(creates).toHaveLength(1);
+    expect(creates[0].body).toMatchObject({
+      application_id: application, topic, interview_type: "behavioral", duration_minutes: 15, retain_audio: false,
+    });
+    await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "show_overlay", args: { show: true } }));
+  });
+
+  it.each([true, false])("disables the mock interview entry during a real call (selected application: %s)", async withRole => {
+    mockInterviewRoutes(withRole);
+    wrap({ running: true });
+    await screen.findByRole("heading", { name: withRole ? "Northwind" : "No applications yet" });
+    const launch = screen.getByRole("button", { name: "Mock interview" });
+    expect(launch).toBeDisabled();
+    await userEvent.click(launch);
+    expect(ipc.apiCalls("POST")).toHaveLength(0);
+  });
+
+  it("opens saved mock interviews without creating a session", async () => {
+    mockInterviewRoutes(true);
+    const saved = { ...interviewSession, status: "finished", setup: { topic: "Previous interview" } };
+    ipc.api("GET", /^\/practice\/sessions$/, () => ({ sessions: [saved] }));
+    ipc.api("GET", /^\/practice\/sessions\/mock-1$/, () => saved);
+    wrap();
+    await screen.findByRole("heading", { name: "Northwind" });
+    await userEvent.click(screen.getByRole("button", { name: /interview history/i }));
+    await screen.findByText(/Previous interview/, { selector: "option" });
+    fireEvent.change(screen.getByLabelText(/history/i, { selector: "select" }), { target: { value: saved.id } });
+    expect(await screen.findByRole("heading", { name: "Previous interview" })).toBeVisible();
+    expect(ipc.apiCalls("POST")).toHaveLength(0);
+  });
+
   it("keeps the application, resume and job description together without nested tabs", async () => {
     routes(); wrap();
     expect(await screen.findByRole("heading", { name: "Northwind" })).toBeInTheDocument();

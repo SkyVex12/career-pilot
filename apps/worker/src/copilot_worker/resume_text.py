@@ -7,7 +7,9 @@ import json
 import sys
 from typing import Any
 
-MAX_FILE_BYTES = 8 * 1024 * 1024
+from copilot_core.document_limits import MAX_OFFICE_BYTES, MAX_PDF_BYTES, WORD_CONTENT_TYPES
+
+MAX_FILE_BYTES = max(MAX_PDF_BYTES, MAX_OFFICE_BYTES)
 MAX_TEXT = 60000
 
 
@@ -15,12 +17,21 @@ def extract(block: dict[str, Any]) -> str:
     source = block["source"]
     if source.get("type") == "text":
         return str(source.get("data", ""))[:MAX_TEXT].strip()
+    content_type = source.get("media_type")
+    if content_type != "application/pdf" and content_type not in WORD_CONTENT_TYPES:
+        return ""
+    limit = MAX_PDF_BYTES if content_type == "application/pdf" else MAX_OFFICE_BYTES
     encoded = source.get("data", "")
-    if not isinstance(encoded, str) or len(encoded) > MAX_FILE_BYTES * 4 // 3 + 8:
+    if not isinstance(encoded, str) or len(encoded) > limit * 4 // 3 + 8:
         return ""
     raw = base64.b64decode(encoded, validate=True)
-    if len(raw) > MAX_FILE_BYTES or source.get("media_type") != "application/pdf":
+    if len(raw) > limit:
         return ""
+    if content_type in WORD_CONTENT_TYPES:
+        from copilot_worker.word_text import word_text
+
+        return word_text(raw, content_type, MAX_TEXT)
+
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(raw), strict=True)

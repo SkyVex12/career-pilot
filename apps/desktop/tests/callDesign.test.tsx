@@ -21,6 +21,7 @@ function routes() {
   ipc.api("GET", /^\/applications\/a1$/, () => role);
   ipc.api("GET", /^\/interviews$/, () => ({ interviews: [interview("i1", "a1", "Northwind", 60)] }));
   ipc.api("GET", /^\/resumes$/, () => ({ base: resume("rb", "base", "Base"), versions: [] }));
+  ipc.api("GET", /^\/documents$/, () => ({ documents: [], digest: null }));
   ipc.api("GET", /^\/employers$/, () => ({ employers: [] }));
   ipc.api("GET", /^\/sessions\/live$/, () => ({ sessions: [] }));
   ipc.api("GET", /^\/seats$/, () => ({ seats: [] }));
@@ -224,9 +225,52 @@ describe("the Call setup design", () => {
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(screen.getByRole("option", { name: "General interview · Base resume" }));
     expect(await screen.findByText("No resume attached")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Job description preview" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Add resume" }));
     expect(onResumes).toHaveBeenCalledOnce();
     expect(screen.queryByText("Role-specific")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
+    await userEvent.click(screen.getByRole("option", { name: "Northwind · Backend" }));
+    expect(await screen.findByText("We build routing.")).toBeVisible();
+  });
+
+  it.each(["application", "general"])("starts the %s interview with only its selected documents", async target => {
+    routes();
+    const roleDoc = { id: "doc-role", application_id: "a1", kind: "interview_document", label: "Team brief.docx", status: "ingested" };
+    const generalDoc = { ...roleDoc, id: "doc-general", application_id: null, label: "Portfolio.doc" };
+    ipc.api("GET", /^\/documents$/, () => ({ documents: [roleDoc, generalDoc], digest: null }));
+    render(tree());
+    await screen.findByText("We build routing.");
+    await userEvent.click(await screen.findByRole("checkbox", { name: roleDoc.label }));
+    expect(screen.queryByRole("checkbox", { name: generalDoc.label })).not.toBeInTheDocument();
+    if (target === "general") {
+      await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
+      await userEvent.click(screen.getByRole("option", { name: "General interview · Base resume" }));
+      expect(screen.queryByRole("checkbox", { name: roleDoc.label })).not.toBeInTheDocument();
+      await userEvent.click(await screen.findByRole("checkbox", { name: generalDoc.label }));
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
+      mode: "interview",
+      job_id: target === "general" ? null : "a1",
+      material_ids: [target === "general" ? generalDoc.id : roleDoc.id],
+    });
+  });
+
+  it("uses the calendar interview's own materials even when the manual draft has selected files", async () => {
+    routes();
+    const draft = { id: "draft-file", application_id: "a1", kind: "interview_document", label: "Draft.doc", status: "ingested" };
+    ipc.api("GET", /^\/documents$/, () => ({ documents: [draft], digest: null }));
+    const view = render(tree());
+    await screen.findByText("We build routing.");
+    await userEvent.click(await screen.findByRole("checkbox", { name: draft.label }));
+    view.rerender(tree({
+      claimCalendarStart: vi.fn().mockReturnValueOnce(true),
+      preset: { target: "job:a1", n: 42, calendarContext: { mode: "interview", application_id: "a1", calendar_material_id: "event-files" } },
+    }));
+    await waitFor(() => expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
+      job_id: "a1", calendar_material_id: "event-files", material_ids: [],
+    }));
   });
 
   it("keeps an explicit base-resume choice after returning from another tab", async () => {
@@ -239,6 +283,7 @@ describe("the Call setup design", () => {
     view.rerender(tree({ active: true }));
     await waitFor(() => expect(ipc.apiCalls("GET").filter(call => call.path === "/applications").length).toBeGreaterThan(1));
     expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("");
+    expect(screen.queryByText("Job description", { exact: true })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Start call" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: null, interview_id: null });
   });

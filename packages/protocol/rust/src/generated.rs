@@ -719,9 +719,8 @@ pub struct SessionStart {
     /// The meeting's agenda or topic, as the user typed it; added to the meeting pack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agenda: Option<String>,
-    /// A standup or meeting at a company: the company documents to focus on. Their approved facts
-    /// are put in the session pack, read first; live search still covers all of the company's
-    /// memory. The gateway uses the first 20.
+    /// Documents selected for this call. Interviews use supporting documents from interview setup.
+    /// Company meetings and standups prioritize approved facts from the selected company documents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_ids: Option<Vec<Uuid>>,
     /// Call platform, for example zoom, meet or teams.

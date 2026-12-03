@@ -17,6 +17,7 @@ from copilot_api.testing import Api
 from copilot_core import jobs, keys
 from copilot_core.auth import Principal
 from copilot_core.crypto import segment_row_id
+from copilot_core.document_limits import DOC_TYPE, DOCX_TYPE, MAX_OFFICE_BYTES
 from copilot_core.logs import ContextFilter
 from copilot_core.storage import me_audio_key
 
@@ -89,12 +90,14 @@ async def test_patch_settings(api: Api) -> None:
     assert (await api.client.get("/v1/me", headers=h)).json()["display_name"] == "Alex D."
 
 
-async def upload_document(api: Api, h: dict[str, str], body: bytes, kind: str = "resume") -> str:
+async def upload_document(
+    api: Api, h: dict[str, str], body: bytes, kind: str = "resume", **metadata: str
+) -> str:
     r = await api.client.post(
         "/v1/documents",
         headers=h,
         json={"kind": kind, "content_type": "text/markdown", "size_bytes": len(body),
-              "sha256": hashlib.sha256(body).hexdigest()},
+              "sha256": hashlib.sha256(body).hexdigest(), **metadata},
     )  # fmt: skip
     assert r.status_code == 201, r.text
     data = r.json()
@@ -104,6 +107,84 @@ async def upload_document(api: Api, h: dict[str, str], body: bytes, kind: str = 
         put = await s3.put(upload["url"], content=body, headers=upload["headers"])
         assert put.status_code == 200, put.text
     return data["document_id"]
+
+
+async def test_interview_documents_stay_in_their_setup_and_can_be_removed(api: Api) -> None:
+    _, owner = api.user()
+    _, other = api.user()
+    role = await api.client.post(
+        "/v1/applications",
+        headers=owner,
+        json={"company": "Acme", "role": "Designer", "jd_text": "Design new products."},
+    )
+    assert role.status_code == 201, role.text
+    role_id = role.json()["id"]
+    api.take("pack.build")  # The new application's background build uses the shared test queue.
+    body = b"Discuss the portfolio and project constraints."
+    general = await upload_document(api, owner, body, "interview_document", label="Portfolio.md")
+    scoped = await upload_document(
+        api, owner, body, "interview_document", label="Brief.md", application_id=role_id
+    )
+    uploads = [(scoped, "Brief.md", role_id), (general, "Portfolio.md", None)]
+    for doc_id, label, role_scope in uploads:
+        response = await api.client.post(f"/v1/documents/{doc_id}/ingest", headers=owner)
+        assert response.status_code == 202
+        doc = response.json()
+        assert doc["status"] == "ingesting"
+        assert (doc["label"], doc["application_id"]) == (label, role_scope)
+        assert doc["resume_version_id"] is None
+    assert (await api.client.get("/v1/documents", headers=other)).json()["documents"] == []
+    assert (await api.client.delete(f"/v1/documents/{scoped}", headers=other)).status_code == 404
+    removed = await api.client.delete(f"/v1/applications/{role_id}", headers=owner)
+    assert removed.status_code == 204, removed.text
+    listed = (await api.client.get("/v1/documents", headers=owner)).json()["documents"]
+    assert [(d["id"], d["label"], d["application_id"]) for d in listed] == [
+        (general, "Portfolio.md", None)
+    ]
+    assert (await api.client.delete(f"/v1/documents/{general}", headers=owner)).status_code == 204
+    assert (await api.client.get("/v1/documents", headers=owner)).json()["documents"] == []
+
+
+@pytest.mark.parametrize(("content_type", "extension"), [(DOC_TYPE, "doc"), (DOCX_TYPE, "docx")])
+async def test_word_interview_upload_preserves_file_type_and_schedules_extraction(
+    api: Api, content_type: str, extension: str
+) -> None:
+    uid, headers = api.user()
+    body = b"\x00\x01\xffInterview briefing"
+    label = f"Panel notes.{extension}"
+    doc = await upload_document(
+        api, headers, body, "interview_document", content_type=content_type, label=label
+    )
+    key = f"uploads/{uid}/documents/{doc}.{extension}"
+    obj = await api.svc.store.head(key)
+    assert obj is not None
+    assert obj["ContentType"] == content_type
+    assert await api.svc.store.get(key) == body
+    response = await api.client.post(f"/v1/documents/{doc}/ingest", headers=headers)
+    assert response.status_code == 202, response.text
+    assert response.json()["content_type"] == content_type
+    assert response.json()["label"] == label
+    assert any(job["payload"] == {"document_id": doc} for job in api.take("memory.extract"))
+
+
+async def test_word_upload_kind_and_actual_size_are_checked(api: Api) -> None:
+    uid, headers = api.user()
+    body = {"content_type": DOC_TYPE, "size_bytes": 1, "sha256": "0" * 64}
+    for kind in ("resume", "job_description", "other", "linkedin_export"):
+        r = await api.client.post("/v1/documents", headers=headers, json={**body, "kind": kind})
+        assert r.status_code == 422, r.text
+    body["kind"] = "interview_document"
+    r = await api.client.post(
+        "/v1/documents", headers=headers, json={**body, "size_bytes": MAX_OFFICE_BYTES + 1}
+    )
+    assert r.status_code == 413
+    r = await api.client.post("/v1/documents", headers=headers, json=body)
+    assert r.status_code == 201
+    doc = r.json()["document_id"]
+    key = f"uploads/{uid}/documents/{doc}.doc"
+    await api.svc.store.put(key, bytes(MAX_OFFICE_BYTES + 1), DOC_TYPE)
+    r = await api.client.post(f"/v1/documents/{doc}/ingest", headers=headers)
+    assert r.status_code == 413
 
 
 async def test_document_upload_and_ingest(api: Api) -> None:

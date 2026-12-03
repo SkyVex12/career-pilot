@@ -1,0 +1,48 @@
+.interview-documents {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.interview-documents-heading,
+.interview-document-load-error {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.interview-documents-heading {
+  justify-content: space-between;
+}
+
+.interview-document-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.interview-document-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  padding-block: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.interview-document-list .ui-check {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.interview-document-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.interview-document-load-error {
+  flex-wrap: wrap;
+}

@@ -77,6 +77,22 @@ def test_answer_is_saved_before_generation_and_followup_sees_actual_words():
     assert "accent" in req.system[0].text
 
 
+def test_mock_interview_feedback_never_generates_a_candidate_response():
+    state = active()
+    practice.reduce(state, action("answer", answer="I measured latency"))
+    prompt = practice.request(state).system[0].text
+    assert "Never supply or rewrite the candidate's answer" in prompt
+    assert "suggested_wording" not in prompt
+    result = feedback()
+    result.pop("suggested_wording")
+    assert practice.validate_feedback(result, "I measured latency")["suggested_wording"] == ""
+    result["suggested_wording"] = "Here is an unsolicited replacement answer"
+    practice.apply_result(state, {"feedback": result, "question": "Which metric did you choose?"})
+    saved_feedback = state["questions"][0]["attempts"][0]["feedback"]
+    assert saved_feedback["suggested_wording"] == ""
+    assert saved_feedback["excerpts"] == ["I measured latency"]
+
+
 def test_pause_resume_keeps_completed_answers_and_excludes_paused_time():
     state = active()
     turn(state)

@@ -33,6 +33,10 @@ def digest(uid: Id) -> str:
     return f"digest:{{{uid}}}"
 
 
+def interview_document(uid: Id, doc_id: Id) -> str:
+    return f"interview-document:{{{uid}}}:{doc_id}"
+
+
 def resume_digest(uid: Id, resume_version_id: Id) -> str:
     """One resume version's hot digest. `digest(uid)` stays the base version's (standups,
     meetings, and gateways from before resume versions)."""
