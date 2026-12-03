@@ -266,10 +266,10 @@ async def test_repeated_stop_does_not_recancel_returned_prewarm_usage() -> None:
             return returned
         raise AssertionError("the authored provider only completes during cancellation cleanup")
 
-    obj.router = SimpleNamespace(prewarm=prewarm)
+    obj.router = SimpleNamespace(prewarm=prewarm, routes={})
     obj._prompt_ctx = prompts.PromptContext("Alex", "interview", None, None)
     obj.settings = SimpleNamespace(
-        answer_architecture="legacy_dual", prewarm_jobs=["fast"], fast_pass_max_tokens=50
+        adaptive_expert_route=None, prewarm_jobs=["fast"], adaptive_max_tokens=50
     )
     obj._cost = lambda _: 0.001
     obj.log_entry = records.append

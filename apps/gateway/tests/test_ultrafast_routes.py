@@ -84,7 +84,7 @@ def test_terra_live_and_screen_jobs_send_fast_without_reasoning_on_every_attempt
 
 @pytest.mark.parametrize("tier", [None, "default", "fast", "ultrafast"])
 def test_explicit_deep_tier_overrides_and_rollback(config, tier):
-    settings = config(answer_architecture="legacy_dual", openai_deep_service_tier=tier)
+    settings = config(adaptive_expert_route=None, openai_deep_service_tier=tier)
     router = build_router(settings, [ScriptedProvider("openai")])
     assert "adaptive_expert" not in router.routes
     for job in ("deep", "screen_code"):

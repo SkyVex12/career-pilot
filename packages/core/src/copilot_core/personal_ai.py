@@ -5,6 +5,7 @@ Every function requires an account transaction; profile access alone grants noth
 
 import hashlib
 import json
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -368,6 +369,9 @@ async def correct_item(
     if item_id not in {i.id for i in brief.items}:
         raise ContextError(404, "Brief item not found")
     corrections = dict(old.get("corrections", {}))
+    # Encrypted JSON preserves insertion order. A repeat edit is the latest owner
+    # correction, including when many corrected facts compete for the live budget.
+    corrections.pop(item_id, None)
     corrections[item_id] = correction.text
     updated = apply_corrections(brief, corrections)
     vid = await _store_version(
@@ -391,22 +395,30 @@ async def delete_request(conn: Conn, account_id: UUID, profile_id: UUID, request
     )
 
 
-def brief_content(brief: Brief) -> str:
+def _brief_parts(brief: Brief, corrected_ids: Sequence[str]) -> list[str]:
     sources = {s.id: s for s in brief.sources}
     lines = [f"{brief.title} (prepared {brief.prepared_at.isoformat()})"]
-    for item in brief.items:
+    # Keep the owner's explicit corrections ahead of imported detail in the bounded
+    # model context. The editable brief retains its original item order.
+    priority = {item_id: position for position, item_id in enumerate(reversed(corrected_ids))}
+    items = sorted(brief.items, key=lambda item: priority.get(item.id, len(priority)))
+    for item in items:
         refs = "; ".join(
             f"{sources[s].title}: {sources[s].url or sources[s].attribution}"
             for s in item.source_ids
         )
         lines.append(f"[{item.provenance}] {item.text}" + (f" Sources: {refs}" if refs else ""))
     lines.extend(f"Coverage gap: {g}" for g in brief.coverage_gaps)
-    return "\n".join(lines)[:10000]
+    return lines
 
 
-async def read_version(
+def brief_content(brief: Brief, corrected_ids: Sequence[str] = ()) -> str:
+    return "\n".join(_brief_parts(brief, corrected_ids))[:10000]
+
+
+async def _read_version(
     conn: Conn, crypto: UserCrypto, account_id: UUID, profile_id: UUID, version_id: UUID
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[str], int]:
     row = await conn.fetchrow(
         "select v.* from app.context_brief_versions v join "
         "app.context_requests r on r.id=v.request_id and r.active_version_id=v.id "
@@ -419,15 +431,87 @@ async def read_version(
         raise ContextError(404, "Brief is removed, replaced, or not available to this account")
     data = await _open(conn, crypto, account_id, "context_brief_versions", dict(row))
     brief = Brief.model_validate(data["brief"])
-    return {
-        "id": str(version_id),
-        "request_id": str(row["request_id"]),
-        "title": brief.title,
-        "prepared_at": brief.prepared_at.isoformat(),
-        "origin": row["origin"],
-        "brief": brief.model_dump(mode="json"),
-        "content": brief_content(brief),
-    }
+    corrections = data.get("corrections", {})
+    parts = _brief_parts(brief, tuple(corrections))
+    correction_count = sum(
+        item.id in corrections and corrections[item.id] is not None for item in brief.items
+    )
+    return (
+        {
+            "id": str(version_id),
+            "request_id": str(row["request_id"]),
+            "title": brief.title,
+            "prepared_at": brief.prepared_at.isoformat(),
+            "origin": row["origin"],
+            "brief": brief.model_dump(mode="json"),
+            "content": "\n".join(parts)[:10000],
+        },
+        parts,
+        correction_count,
+    )
+
+
+async def read_version(
+    conn: Conn, crypto: UserCrypto, account_id: UUID, profile_id: UUID, version_id: UUID
+) -> dict[str, Any]:
+    version, _, _ = await _read_version(conn, crypto, account_id, profile_id, version_id)
+    return version
+
+
+LIVE_CONTEXT_CHARS = 16000
+
+
+def _live_size(text: str) -> int:
+    return len(text) + text.count("</")  # context_text escapes each closing delimiter.
+
+
+def _fit_live_briefs(records: list[tuple[dict[str, Any], list[str], int]]) -> None:
+    # Preserve the usual newest-first rendering unless its cutoff would hide an
+    # explicit owner edit. Only structured, surviving correction IDs receive priority.
+    headers = [len(f"[private_brief:{v['id']}] ") for v, _, _ in records]
+    cursor = 0
+    for header, (version, parts, corrected) in zip(headers, records, strict=True):
+        cursor += header
+        if corrected:
+            priority_text = "\n".join(parts[: 1 + corrected])
+            if (
+                len(priority_text) > 10000
+                or cursor + _live_size(priority_text) > LIVE_CONTEXT_CHARS
+            ):
+                break
+        cursor += _live_size(version["content"]) + 2
+    else:
+        return
+
+    used = sum(headers) + 2 * max(0, len(records) - 1)
+    taken = [0] * len(records)
+    for version, parts, _ in records:
+        version["content"] = parts[0]
+        used += _live_size(parts[0])
+
+    def append(i: int, part: str) -> bool:
+        nonlocal used
+        version = records[i][0]
+        cost = 1 + _live_size(part)
+        if used + cost > LIVE_CONTEXT_CHARS or len(version["content"]) + len(part) + 1 > 10000:
+            return False
+        version["content"] += "\n" + part
+        used += cost
+        taken[i] += 1
+        return True
+
+    # Give each selected brief a turn per correction, newest edit first. A long
+    # corrected history in one brief cannot consume every other brief's allowance.
+    for index in range(max(corrected for _, _, corrected in records)):
+        for i, (_, parts, corrected) in enumerate(records):
+            if index == taken[i] and index < corrected:
+                append(i, parts[1 + index])
+    # Retain per-brief order, then give remaining room to the most recent material.
+    for i, (_, parts, corrected) in enumerate(records):
+        if taken[i] == corrected:
+            for part in parts[1 + corrected :]:
+                if not append(i, part):
+                    break
 
 
 async def latest_briefs(
@@ -437,6 +521,8 @@ async def latest_briefs(
     profile_id: UUID,
     employer_id: UUID | None = None,
     job_id: UUID | None = None,
+    *,
+    for_live_answer: bool = False,
 ) -> list[dict[str, Any]]:
     if employer_id is not None and job_id is not None:
         return []
@@ -450,12 +536,19 @@ async def latest_briefs(
         employer_id,
         job_id,
     )
-    return [
-        await read_version(conn, crypto, account_id, profile_id, r["active_version_id"])
+    records = [
+        await _read_version(conn, crypto, account_id, profile_id, r["active_version_id"])
         for r in rows
     ]
+    if for_live_answer:
+        _fit_live_briefs(records)
+    return [version for version, _, _ in records]
 
 
 def context_text(briefs: list[dict[str, Any]]) -> str:
-    data = "\n\n".join(f"[private_brief:{b['id']}] {b['content']}" for b in briefs)[:16000]
-    return "<private_context_data>\n" + data.replace("</", "< /") + "\n</private_context_data>"
+    data = "\n\n".join(f"[private_brief:{b['id']}] {b['content']}" for b in briefs)
+    return (
+        "<private_context_data>\n"
+        + data.replace("</", "< /")[:LIVE_CONTEXT_CHARS]
+        + "\n</private_context_data>"
+    )

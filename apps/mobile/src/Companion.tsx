@@ -12,6 +12,7 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import { randomUUID } from "expo-crypto";
 import { Api, ApiError } from "./api";
 import { HostAssistants } from "./HostAssistants";
+import { GuidanceText } from "./GuidanceText";
 import { companionDeviceName } from "./companionDevice";
 import { findReusableCompanionAttachment } from "./companionAttachment";
 import { RequestScope, ConnectionGate, withDeadline } from "./requestScope";
@@ -1012,9 +1013,7 @@ export function Companion({
               {q.question}
             </Txt>
             <View style={{ height: 1, backgroundColor: c.line }} />
-            <Txt selectable style={{ fontSize: size, lineHeight: size * 1.6 }}>
-              {q.deep || q.fast || "Preparing guidance…"}
-            </Txt>
+            <GuidanceText question={q} style={{ fontSize: size, lineHeight: size * 1.6 }} />
           </Card>
         ))}
         {live.memory ? (

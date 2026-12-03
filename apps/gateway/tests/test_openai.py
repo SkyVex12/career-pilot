@@ -20,6 +20,7 @@ from copilot_core.llm import (
     LLMDone,
     ModelRouter,
     OpenAIProvider,
+    OpenAIResponseError,
     RefusedError,
     Route,
 )
@@ -79,12 +80,13 @@ def fixture_for(body: dict[str, Any]) -> str:
 
 
 def openai_client(
-    captured: list[dict[str, Any]], pick: Callable[[dict[str, Any]], str] = fixture_for
+    captured: list[dict[str, Any]], pick: Callable[[dict[str, Any]], str | bytes] = fixture_for
 ) -> openai.AsyncOpenAI:
     def handler(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         captured.append({"headers": dict(request.headers), "json": body})
-        content = (FIXTURES / pick(body)).read_bytes()
+        fixture = pick(body)
+        content = (FIXTURES / fixture).read_bytes() if isinstance(fixture, str) else fixture
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=content)
 
     http = openai.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
@@ -171,6 +173,181 @@ async def test_openai_deep_pass_reasoning_gets_output_headroom() -> None:
     assert sent["max_output_tokens"] == 800 + 2048
     assert "max_output_tokens_extra" not in sent
     assert "".join(c for c in chunks if isinstance(c, str)) == expected("openai_deep.sse")["text"]
+
+
+@pytest.mark.parametrize(
+    ("streamed", "terminal", "extra", "expected_tail", "stop"),
+    [
+        ([(2, "m1", 0, "The office")], "completed", "", " is open. At noon. Welcome.", "end_turn"),
+        ([], "completed", "", "The office is open. At noon. Welcome.", "end_turn"),
+        (
+            [(2, "m1", 0, "The office is open."), (2, "m1", 1, " At noon.")],
+            "completed",
+            "",
+            " Welcome.",
+            "end_turn",
+        ),
+        ([(2, "m1", 0, "The office is shut.")], "completed", "", "", "end_turn"),
+        ([(2, "other", 0, "The office")], "completed", "", "", "end_turn"),
+        ([(2, "m1", 0, "The office"), (2, "m1", 1, " At noon.")], "completed", "", "", "end_turn"),
+        ([(2, "m1", 0, "The office")], "incomplete", "", "", "max_tokens"),
+        ([(2, "m1", 0, "The office")], "completed", "refusal", "", "refusal"),
+        ([(2, "m1", 0, "The office")], "completed", "missing_text", "", "end_turn"),
+    ],
+    ids=[
+        "suffix",
+        "snapshot_only",
+        "later_message",
+        "divergent",
+        "wrong_id",
+        "gap",
+        "token_limit",
+        "refusal",
+        "missing_text",
+    ],
+)
+async def test_completed_snapshot_only_appends_verified_answer_text(
+    streamed, terminal, extra, expected_tail, stop
+):
+    original = events("openai_deep.sse")
+    completion = original[-1]
+    response = completion["response"]
+    reasoning, template = response["output"]
+    reasoning["summary"] = [{"type": "summary_text", "text": "Private reasoning."}]
+    tool = {
+        "id": "f",
+        "type": "function_call",
+        "name": "clock",
+        "call_id": "c",
+        "arguments": "private tool arguments",
+    }
+    part = template["content"][0]
+    first = {
+        **template,
+        "id": "m1",
+        "content": [{**part, "text": "The office is open."}, {**part, "text": " At noon."}],
+    }
+    second = {**template, "id": "m2", "content": [{**part, "text": " Welcome."}]}
+    second.pop("phase", None)  # Older models return ordinary assistant text without a phase.
+    commentary = {
+        **template,
+        "id": "comment",
+        "phase": "commentary",
+        "content": [{**part, "text": "Intermediate commentary."}],
+    }
+    if extra == "refusal":
+        second["content"].append({"type": "refusal", "refusal": "Declined."})
+    if extra == "missing_text":
+        second["content"][0].pop("text")
+    response["output"] = [reasoning, tool, first, commentary, second]
+    response["status"] = terminal
+    completion["type"] = f"response.{terminal}"
+    if terminal == "incomplete":
+        response["incomplete_details"] = {"reason": "max_output_tokens"}
+    delta = next(e for e in original if e["type"] == "response.output_text.delta")
+    evs = [
+        {**delta, "output_index": oi, "item_id": item, "content_index": ci, "delta": text}
+        for oi, item, ci, text in streamed
+    ] + [completion]
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in evs).encode()
+    calls = []
+    async with openai_client(calls, lambda _: body) as client:
+        provider = OpenAIProvider("openai", client)
+        req = prompts.deep_pass(ctx(), "", "When is the office open?", "technical", 800)
+        chunks = [
+            c async for c in provider.stream("gpt-6.1-sol", req, {"reasoning": {"effort": "low"}})
+        ]
+    assert chunks[:-1] == [d[-1] for d in streamed] + ([expected_tail] if expected_tail else [])
+    done = chunks[-1]
+    assert isinstance(done, LLMDone)
+    assert done.stop_reason == stop
+    assert done.usage.output_tokens == response["usage"]["output_tokens"]
+    assert len(calls) == 1
+    assert calls[0]["json"]["max_output_tokens"] == 800
+
+
+@pytest.mark.parametrize("final_phase", ["final_answer", None])
+@pytest.mark.parametrize("stream_final", [True, False])
+async def test_openai_router_keeps_streamed_commentary_out_of_answer_text(
+    final_phase, stream_final
+):
+    recorded = events("openai_fast.sse")
+    terminal = recorded[-1]
+    response = terminal["response"]
+    template = next(item for item in response["output"] if item["type"] == "message")
+    delta = next(event for event in recorded if event["type"] == "response.output_text.delta")
+    final_parts = ['{"answer":', '"respond"}']
+    items = []
+    outgoing = []
+    for index, (phase, parts) in enumerate(
+        [("commentary", ['{"answer":"none"}']), (final_phase, final_parts)]
+    ):
+        item_id = f"message-{index}"
+        item = {
+            **template,
+            "id": item_id,
+            "content": [{**template["content"][0], "text": "".join(parts)}],
+        }
+        if phase is None:
+            item.pop("phase", None)
+        else:
+            item["phase"] = phase
+        items.append(item)
+        outgoing.append(
+            {
+                "type": "response.output_item.added",
+                "sequence_number": len(outgoing),
+                "output_index": index,
+                "item": {**item, "status": "in_progress", "content": []},
+            }
+        )
+        if index == 0 or stream_final:
+            for text in parts:
+                outgoing.append({**delta, "output_index": index, "item_id": item_id, "delta": text})
+    response["output"] = items
+    outgoing.append(terminal)
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in outgoing).encode()
+    calls = []
+    async with openai_client(calls, lambda _: body) as client:
+        router = build_router(openai_settings(), [OpenAIProvider("openai", client)])
+        req = prompts.fast_pass(ctx(), "", "Can you pass the notes along?", "respond", 250)
+        chunks = [part async for part in router.stream("fast", req)]
+        detected = await Detector(router, "Robin", 80).detect("Can you pass the notes along?", "")
+    final = "".join(final_parts)
+    assert chunks[:-1] == (final_parts if stream_final else [final])
+    assert parse_detection("".join(chunks[:-1])).qtype == "respond"
+    assert isinstance(chunks[-1], LLMDone)
+    assert chunks[-1].stop_reason == "end_turn"
+    assert detected.error is None
+    assert detected.qtype == "respond"
+    assert len(calls) == 2
+    assert calls[1]["json"]["text"]["format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize("ending", ["close", "failed", "missing_terminal"])
+async def test_unfinished_openai_stream_never_appends_a_provisional_snapshot(ending):
+    recorded = events("openai_fast.sse")
+    first = next(e for e in recorded if e["type"] == "response.output_text.delta")
+    provisional = next(e for e in recorded if e["type"] == "response.output_text.done")
+    evs = [first, provisional]
+    if ending == "close":
+        evs.append(recorded[-1])  # The caller closes before reading the remaining events.
+    elif ending == "failed":
+        evs.append(events("openai_failed.sse")[-1])
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in evs).encode()
+    calls = []
+    async with openai_client(calls, lambda _: body) as client:
+        req = prompts.fast_pass(ctx(), "", "When is the office open?", "other", 100)
+        stream = OpenAIProvider("openai", client).stream("gpt-6-luna", req, {})
+        assert await anext(stream) == first["delta"]
+        if ending == "close":
+            await stream.aclose()
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+        else:
+            with pytest.raises(OpenAIResponseError):
+                await anext(stream)
+    assert len(calls) == 1
 
 
 async def test_openai_detector_structured_output() -> None:

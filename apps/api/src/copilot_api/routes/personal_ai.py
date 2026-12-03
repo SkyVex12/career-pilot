@@ -450,7 +450,13 @@ async def live_context(
         raise HTTPException(409, "Session context scope does not match")
     async with svc.tx(account) as conn:
         briefs = await context.latest_briefs(
-            conn, svc.crypto, account.user_id, user.user_id, employer_id, job_id
+            conn,
+            svc.crypto,
+            account.user_id,
+            user.user_id,
+            employer_id,
+            job_id,
+            for_live_answer=True,
         )
     if not briefs:
         return {"briefs": []}

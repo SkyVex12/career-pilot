@@ -273,7 +273,7 @@ def test_the_light_detailed_answer_runs_on_the_fast_model() -> None:
     assert claude["deep_light"][0].model == claude["fast"][0].model
 
 
-async def test_a_session_routes_the_detailed_answer_by_its_depth(env) -> None:
+async def test_a_session_routes_the_primary_answer_by_its_depth(env) -> None:
     class Routed(OpenAIScripted):
         async def decide(self, model, input, questions):  # type: ignore[no-untyped-def]
             text = str(input[1]["content"][0]["text"])
@@ -293,11 +293,13 @@ async def test_a_session_routes_the_detailed_answer_by_its_depth(env) -> None:
         for text in ("How would you design a rate limiter?", "How did your day go so far?"):
             await c.say(text)
             q = await c.wait_type("question.detected", speculative=False, text=text)
-            await c.wait_type("answer.done", question_id=q["question_id"], pass_="deep")
+            await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
         await c.send({"type": "session.end"})
         await c.closed()
-    deep_models = [model for job, model in provider.calls if job == "deep"]
-    assert deep_models == ["gpt-6.1-sol", "gpt-6-luna"]
+    assert [model for job, model in provider.calls if job in ("fast", "deep")] == [
+        "gpt-6.1-sol",
+        "gpt-6-luna",
+    ]
 
 
 async def test_a_session_warms_the_light_detailed_answers_cache_too(env) -> None:

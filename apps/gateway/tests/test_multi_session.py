@@ -305,10 +305,12 @@ async def test_a_plain_interview_question_shows_before_the_detector_decides(env)
         await c.say(PLAIN, capture_ms=0)
         first = await c.wait_type("question.detected")
         assert first["speculative"] is True
+        assert first["answer_strategy"] == "adaptive"
         assert loop.time() - started < 0.5  # the detector takes 0.6 s
         await c.wait_type("answer.delta", question_id=first["question_id"], pass_="fast")
         confirmed = await c.wait_type("question.detected", speculative=False)
         assert confirmed["question_id"] == first["question_id"]
+        assert confirmed["answer_strategy"] == "adaptive"
         assert confirmed["question_type"] == "technical"
         await c.wait_type("answer.done", question_id=first["question_id"], pass_="fast")
         assert not c.of_type("question.cancelled")

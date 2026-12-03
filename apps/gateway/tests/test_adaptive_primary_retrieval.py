@@ -286,29 +286,30 @@ async def test_real_shared_lookup_is_bounded_and_survives_answer_cancellation(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def test_legacy_keeps_fast_then_deep_memory_and_two_requests(settings_factory):
+async def test_old_architecture_setting_gets_one_adaptive_answer_with_rich_memory(settings_factory):
     engine, provider, _, _, calls, _ = make_engine(
         settings_factory(answer_architecture="legacy_dual")
     )
     try:
         await generate(engine, question())
-        assert calls == [
-            ("Why did you choose Redis?", "fast"),
-            ("Why did you choose Redis?", "deep"),
-        ]
-        assert len(provider.requests) == 2
+        assert calls == [("Why did you choose Redis?", "deep")]
+        assert len(provider.requests) == 1
+        assert "Authored current source" in str(provider.requests[0][1].content)
     finally:
         assert await engine.shutdown(within_s=1)
 
 
 @pytest.mark.parametrize("architecture", ["legacy_dual", *ARCHITECTURES])
-async def test_screens_keep_legacy_strategy_and_never_fetch_memory(settings_factory, architecture):
+async def test_screens_use_configured_adaptive_strategy_and_skip_memory(
+    settings_factory, architecture
+):
     engine, provider, _, _, calls, _ = make_engine(
         settings_factory(answer_architecture=architecture)
     )
     q = question(screen=ScreenAsk((), "interview", None, "Python"))
     try:
-        assert engine.strategy(q) == "legacy_dual"
+        expected = "adaptive" if architecture == "legacy_dual" else architecture
+        assert engine.strategy(q) == expected
         await generate(engine, q)
         assert calls == []
         assert len(provider.requests) == 1

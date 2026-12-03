@@ -134,6 +134,7 @@ CONFIG_FIELDS = {
     "deep_pass_max_tokens",
     "adaptive_expert_route",
     "adaptive_technical_legacy",
+    "adaptive_interview_grounding",
     "adaptive_failure_recovery",
     "adaptive_max_tokens",
     "adaptive_stream_idle_timeout_s",
@@ -651,7 +652,8 @@ async def preflight(
         ): case
         for case in cases
     }
-    for strategy in variants if variants else STRATEGIES.values():
+    active = [strategy for strategy in STRATEGIES.values() if strategy != "legacy_dual"]
+    for strategy in variants if variants else active:
         settings = (
             variants[strategy].settings
             if variants
@@ -1668,14 +1670,18 @@ def configured_conditions(
     settings: Settings,
     custom_variants: dict[str, Variant] | None,
 ) -> dict[str, Variant]:
-    labels = getattr(args, "architectures", ["A", "D"])
+    labels = getattr(args, "architectures", ["B", "D"])
     if (
         not labels
         or len(set(labels)) != len(labels)
         or any(label not in STRATEGIES for label in labels)
     ):
         raise ValueError("Select distinct architecture labels")
-    return custom_variants or {
+    if custom_variants:
+        return custom_variants
+    if "A" in labels:
+        raise ValueError("Use the frozen historical runtime to measure legacy answer routing")
+    return {
         STRATEGIES[label]: Variant(
             label,
             STRATEGIES[label],
@@ -1742,9 +1748,13 @@ async def execute(args: argparse.Namespace) -> None:
     )
     if not args.cases and getattr(args, "corpus", "original") == "representative":
         cases = validate_cases(representative_cases(cases, root_directory()))
-    for case in cases:
-        case["answer_style"] = getattr(args, "answer_style", "bullets")
-        case["response_length"] = getattr(args, "response_length", "default")
+    if getattr(args, "case_preferences", False):
+        if any("answer_style" not in case or "response_length" not in case for case in cases):
+            raise ValueError("Per-case preferences require style and length on every case")
+    else:
+        for case in cases:
+            case["answer_style"] = getattr(args, "answer_style", "bullets")
+            case["response_length"] = getattr(args, "response_length", "default")
     settings = Settings(
         adaptive_expert_route=None,
         adaptive_technical_legacy=False,
@@ -1926,8 +1936,11 @@ async def execute_live_owned(
     identity["max_provider_inflight"] = admission.limit
     identity["provider_admission_policy"] = "bounded-v1-stop-on-rate-auth-config"
     identity["connectivity_check"] = not getattr(args, "skip_connectivity_check", False)
-    identity["answer_style"] = getattr(args, "answer_style", "bullets")
-    identity["response_length"] = getattr(args, "response_length", "default")
+    per_case = getattr(args, "case_preferences", False)
+    identity["answer_style"] = "per_case" if per_case else getattr(args, "answer_style", "bullets")
+    identity["response_length"] = (
+        "per_case" if per_case else getattr(args, "response_length", "default")
+    )
     identity_path = directory / "identity.json"
     use_records = (
         directory / "checkpoint-records" / "manifest.json"
@@ -2552,8 +2565,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--write-cases", type=Path, help="Freeze the selected corpus without billed calls"
     )
-    parser.add_argument("--architectures", nargs="+", choices=tuple(STRATEGIES), default=["A", "D"])
+    parser.add_argument("--architectures", nargs="+", choices=("B", "C", "D"), default=["B", "D"])
     parser.add_argument("--answer-style", choices=("bullets", "paragraph"), default="bullets")
+    parser.add_argument(
+        "--case-preferences",
+        action="store_true",
+        help="Preserve explicit style and length from every case",
+    )
     parser.add_argument(
         "--response-length", choices=("default", "concise", "detailed"), default="default"
     )

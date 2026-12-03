@@ -48,6 +48,7 @@ async def harness(settings_factory):
                 "llm_providers": ["openai"],
                 "answer_architecture": "adaptive",
                 "adaptive_technical_legacy": True,
+                "adaptive_interview_grounding": True,
                 "adaptive_expert_route": {
                     "model": "gpt-6.2-sol",
                     "reasoning": "low",
@@ -231,7 +232,7 @@ async def test_unchanged_route_restores_metadata_and_frozen_request(harness, qty
         await asyncio.wait_for(lab.provider.text_consumed.wait(), 1)
         assert old.held_text
         request = lab.provider.requests[0][1]
-        assert lab.provider.calls[0][1] == lab.session.settings.openai_fast_model
+        assert lab.provider.calls[0][1] == "gpt-6.2-sol"
         assert "Question (unclassified)" in str(request.content)
         assert not lab.events
         lab.engine.release(old.qid)

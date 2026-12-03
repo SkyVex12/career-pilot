@@ -36,6 +36,7 @@ SETTINGS_FIELDS = {
     "deep_pass_max_tokens",
     "adaptive_expert_route",
     "adaptive_technical_legacy",
+    "adaptive_interview_grounding",
     "adaptive_failure_recovery",
     "adaptive_max_tokens",
     "adaptive_stream_idle_timeout_s",
@@ -151,6 +152,42 @@ def adaptive_constant(source: str) -> str:
     return literal(assignments["ADAPTIVE_SYSTEM"], {"ADAPTIVE_SYSTEM"})
 
 
+class FrozenRules(str):
+    """String-compatible instructions carrying inert, snapshot-specific mode rules."""
+
+    modes: dict[str, dict[str, str]] | None
+
+    def __new__(cls, value: str, source: str) -> FrozenRules:
+        instance = super().__new__(cls, value)
+        nodes = [
+            node.value
+            for node in ast.parse(source).body
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "ADAPTIVE_MODE_RULES"
+        ]
+        instance.modes = None
+        if nodes:
+            modes = ast.literal_eval(nodes[-1])
+            placeholders = {"{adaptive_evidence}", "{adaptive_platform}", "{adaptive_story}"}
+            if (
+                not isinstance(modes, dict)
+                or set(cast(dict[str, Any], modes)) != {"strict", "interview"}
+                or any(
+                    not isinstance(rules, dict)
+                    or set(cast(dict[str, Any], rules)) != placeholders
+                    or any(
+                        not isinstance(value, str) for value in cast(dict[str, Any], rules).values()
+                    )
+                    for rules in cast(dict[str, Any], modes).values()
+                )
+            ):
+                raise ValueError("Pinned mode rules must be literal placeholder strings")
+            instance.modes = modes
+        return instance
+
+
 def pinned_prompt(root: Path, ref: str) -> tuple[str, dict[str, str], str]:
     if not re.fullmatch(r"[a-fA-F0-9]{7,40}", ref):
         raise ValueError("Prompt commit must be an explicit Git commit SHA")
@@ -170,7 +207,7 @@ def pinned_prompt(root: Path, ref: str) -> tuple[str, dict[str, str], str]:
         capture_output=True,
         check=True,
     ).stdout
-    rules = adaptive_constant(source.decode("utf-8"))
+    rules = FrozenRules(adaptive_constant(source.decode("utf-8")), source.decode("utf-8"))
     return (
         rules,
         {
@@ -178,7 +215,9 @@ def pinned_prompt(root: Path, ref: str) -> tuple[str, dict[str, str], str]:
             "path": SOURCE_PATH,
             "source_sha256": hashlib.sha256(source).hexdigest(),
             "rules_sha256": hashlib.sha256(rules.encode()).hexdigest(),
-            "scope": "adaptive instructions only; current depth, routing, evidence and formatting",
+            "scope": "adaptive instructions and captured mode rules; current depth and formatting"
+            if rules.modes is not None
+            else "adaptive instructions only; current mode rules",
         },
         source.decode("utf-8"),
     )
@@ -189,7 +228,7 @@ def file_prompt(path: Path) -> tuple[str, dict[str, str], str]:
     source = path.read_bytes()
     if len(source) > 262144:
         raise ValueError("Draft prompt file exceeds 256 KiB")
-    rules = adaptive_constant(source.decode("utf-8"))
+    rules = FrozenRules(adaptive_constant(source.decode("utf-8")), source.decode("utf-8"))
     if not rules.strip():
         raise ValueError("Draft prompt must not be empty")
     return (
@@ -198,7 +237,9 @@ def file_prompt(path: Path) -> tuple[str, dict[str, str], str]:
             "version": "explicit-private-draft",
             "source_sha256": hashlib.sha256(source).hexdigest(),
             "rules_sha256": hashlib.sha256(rules.encode()).hexdigest(),
-            "scope": "adaptive instructions only; current depth, routing, evidence and formatting",
+            "scope": "adaptive instructions and captured mode rules; current depth and formatting"
+            if rules.modes is not None
+            else "adaptive instructions only; current mode rules",
         },
         source.decode("utf-8"),
     )
@@ -301,10 +342,16 @@ def load_variants(path: Path, settings: Settings, root: Path) -> dict[str, Varia
                 **settings.model_dump(),
                 "adaptive_expert_route": None,
                 "adaptive_technical_legacy": False,
+                "adaptive_interview_grounding": False,
                 **overrides,
                 "answer_architecture": item["architecture"],
             }
         )
+        if (
+            effective.answer_architecture != item["architecture"]
+            or overrides.get("adaptive_technical_legacy", False) is not False
+        ):
+            raise ValueError("Use the frozen historical runtime to measure legacy answer routing")
         options: dict[str, Any] = {}
         if item.get("synthetic_fault") is not None:
             if item["architecture"] != "adaptive_on_demand":
@@ -369,7 +416,12 @@ class EvaluationEngine(AnswerEngine):
         ):
             return request
         # Keep the pinned rules on the same pre-retrieval evidence snapshot as the body.
+        rules = self.rules
+        if isinstance(rules, FrozenRules) and rules.modes is not None:
+            mode = "interview" if snapshot.context.mode == "interview" else "strict"
+            for placeholder, value in rules.modes[mode].items():
+                rules = rules.replace(placeholder, value)
         replacement = prompts._system(  # pyright: ignore[reportPrivateUsage]
-            self.rules, snapshot.context, strict=True
+            rules, snapshot.context, strict=True
         )
         return replace(request, system=[replacement[0], *request.system[1:]])

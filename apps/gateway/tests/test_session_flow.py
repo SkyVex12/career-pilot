@@ -8,7 +8,14 @@ from typing import Any
 from copilot_core import keys
 from copilot_core.ids import uuid7
 from copilot_core.jobs import embedding_tag
-from copilot_core.packs import Digest, NodeRef, PreparedAnswer, SessionPack, encode_embedding
+from copilot_core.packs import (
+    PREPARED_DIGEST_POLICY,
+    Digest,
+    NodeRef,
+    PreparedAnswer,
+    SessionPack,
+    encode_embedding,
+)
 from copilot_core.pricing import DEFAULT_PRICES, DEFAULT_TIERS, cost_usd
 from copilot_gateway.auth import Principal
 from copilot_gateway.testing import (
@@ -21,17 +28,20 @@ from copilot_gateway.testing import (
 
 NODE = uuid7()
 STORY = uuid7()
+DIGEST_TEXT = (
+    "# Career digest\n[n:7c1e] Senior Backend Engineer, Acme.\n"
+    "[n:3f2a] Scaled the ledger 10x with a zero downtime cutover."
+)
 
 
 async def seed_memory(
     env: Any, prepared: list[PreparedAnswer] | None = None, embedding_model: str | None = None
 ) -> SessionPack:
     vk = env.client()
-    digest_text = "# Career digest\n[n:7c1e] Senior Backend Engineer, Acme."
     digest = Digest.model_validate(
         {
-            "version": Digest.version_of(digest_text),
-            "text": digest_text,
+            "version": Digest.version_of(DIGEST_TEXT),
+            "text": DIGEST_TEXT,
             "refs": {"n:7c1e": NodeRef(node_id=NODE, label="Senior Backend Engineer, Acme")},
         }
     )
@@ -60,7 +70,7 @@ async def seed_memory(
     return pack
 
 
-async def test_question_flow_streams_fast_and_deep(env) -> None:
+async def test_question_flow_streams_one_answer_then_an_explicit_expansion(env) -> None:
     await seed_memory(env)
     async with GatewayServer(env.services()) as gw:
         c = ProtocolClient(gw.url)
@@ -80,6 +90,8 @@ async def test_question_flow_streams_fast_and_deep(env) -> None:
         assert fast["memory_refs"] == [{"node_id": str(STORY), "label": "Payments migration"}]
         assert fast["usage"] == {"input_tokens": 1000, "cached_tokens": 900, "output_tokens": 16}
         assert "first_delta_ms" in fast["latency_ms"]
+        assert not any(m["pass"] == "deep" for m in c.of_type("answer.done"))
+        await c.send({"type": "answer.expand", "question_id": confirmed["question_id"]})
         await c.wait_type("answer.done", pass_="deep")
         seqs = [m["seq"] for m in c.messages]
         assert seqs == list(range(1, len(seqs) + 1))
@@ -173,6 +185,7 @@ async def test_new_question_cancels_previous_generation(env) -> None:
         await c.start()
         await c.say("How does the ledger work?", capture_ms=0)
         q1 = await c.wait_type("question.detected", speculative=False)
+        await c.send({"type": "answer.expand", "question_id": q1["question_id"]})
         await c.wait(lambda m: m["type"] == "answer.delta" and m["pass"] == "deep")
         await c.say("What would you change?", capture_ms=5000)
         q2 = await c.wait(
@@ -362,6 +375,8 @@ def scaled_answer() -> PreparedAnswer:
         embedding_b64=encode_embedding(VEC),
         talking_points=["Scaled the ledger 10x [n:3f2a]", "Zero downtime cutover"],
         node_ids=[STORY],
+        grounding_policy=PREPARED_DIGEST_POLICY,
+        evidence_version=Digest.version_of(DIGEST_TEXT),
     )
 
 
@@ -401,6 +416,11 @@ async def test_respond_during_a_question_takes_over_its_turn(env) -> None:
         fast = await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
         assert fast["source"] == "prepared"
         assert time.monotonic() - pressed < 1.0
+        session = next(iter(gw.manager.sessions.values()))
+        async with asyncio.timeout(2):
+            await asyncio.gather(*session._forced)
+        assert any(item.qtype == "technical" for item in session.answers.questions.values())
+        await c.send({"type": "answer.expand", "question_id": q["question_id"]})
         await c.wait_type("answer.done", question_id=q["question_id"], pass_="deep", timeout=5.0)
         # One question, not the held one plus a new one.
         assert {m["question_id"] for m in c.of_type("question.detected")} == {q["question_id"]}
@@ -452,7 +472,7 @@ async def test_vectors_from_another_embedding_model_are_never_compared(env) -> N
     assert rebuilds[0]["idempotency_key"].endswith(":" + embedding_tag(FixedEmbedder.model_id))
 
 
-async def test_exact_repeat_served_from_cache(env) -> None:
+async def test_exact_repeat_with_new_conversation_context_is_regenerated(env) -> None:
     await seed_memory(env)
     provider = env.providers[0]
     async with GatewayServer(env.services()) as gw:
@@ -462,7 +482,7 @@ async def test_exact_repeat_served_from_cache(env) -> None:
         first = await c.wait_type("answer.done", pass_="fast")
         assert first["source"] == "model"
         await asyncio.sleep(1.1)
-        await c.send({"type": "question.force", "text": "how do you handle on call"})
+        await c.send({"type": "question.force", "text": "How do you handle on-call?"})
         second = await c.wait(
             lambda m: (
                 m["type"] == "answer.done"
@@ -470,9 +490,9 @@ async def test_exact_repeat_served_from_cache(env) -> None:
                 and m["question_id"] != first["question_id"]
             )
         )
-        assert second["source"] == "cache"
+        assert second["source"] == "model"
         assert second["memory_refs"] == first["memory_refs"]
-    assert sum(1 for job, _ in provider.calls if job == "fast") == 1
+    assert sum(1 for job, _ in provider.calls if job == "fast") == 2
     assert await env.client().keys("qa:*")
 
 
@@ -661,6 +681,8 @@ async def test_no_text_stored_without_transcript_consent(env) -> None:
         await c.start(consent={"store_transcript": False})
         await c.say(question)
         q = await c.wait_type("question.detected", speculative=False)
+        await c.wait_type("answer.done", question_id=q["question_id"], pass_="fast")
+        await c.send({"type": "answer.expand", "question_id": q["question_id"]})
         await c.wait_type("answer.done", question_id=q["question_id"], pass_="deep")
         await c.send({"type": "question.force", "text": typed})
         q2 = await c.wait(lambda m: m["type"] == "question.detected" and m["text"] == typed)

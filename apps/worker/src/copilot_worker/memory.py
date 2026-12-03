@@ -162,15 +162,15 @@ async def replace_resume_nodes(
 
 
 async def memory_version(conn: Conn, user_id: UUID, resume_version_id: UUID | None = None) -> str:
-    """Changes whenever an active node (of the version, if given) is added, changed or
-    archived."""
+    """Identify the current renderer and active nodes for a digest rebuild job."""
     rows = await conn.fetch(
         "select id, updated_at from app.memory_nodes where user_id = $1 and status = 'active'"
         " and ($2::uuid is null or resume_version_id = $2) order by id",
         user_id,
         resume_version_id,
     )
-    h = hashlib.sha256()
+    # Existing schedules also rebuild untouched resumes once when the projection changes.
+    h = hashlib.sha256(b"career-digest-renderer-v2\0")
     for r in rows:
         h.update(f"{r['id']}:{r['updated_at'].isoformat()};".encode())
     return h.hexdigest()[:16]
@@ -237,6 +237,7 @@ def render_digest(
     day = today or datetime.now(UTC).date().isoformat()
     lines = [f"# Career digest (version {day})", f"Name: {display_name}"]
     refs: dict[str, NodeRef] = {}
+    details: dict[int, list[tuple[str, Any]]] = {}
 
     def cite(n: Any) -> str:
         refs[sids[n["id"]]] = NodeRef(node_id=n["id"], label=n["title"])
@@ -270,6 +271,7 @@ def render_digest(
                 extra += f" Stack: {', '.join(b['stack'])}."
             if b.get("metrics"):
                 extra += f" Metrics: {'; '.join(b['metrics'])}."
+            details[len(lines)] = [("Outcome", b.get("outcome"))]
             lines.append(f"{cite(n)} {n['title']}: {n['summary']}{extra}")
     if by_kind.get("story"):
         lines.append("## Top stories")
@@ -282,6 +284,10 @@ def render_digest(
                     parts.append(f"{label}: {b[key]}")
             if b.get("competencies"):
                 parts.append(f"Competencies: {', '.join(b['competencies'])}.")
+            facts = [("Task", b.get("task"))]
+            if isinstance(b.get("metrics"), list):
+                facts.extend(("Metric", metric) for metric in b["metrics"])
+            details[len(lines)] = facts
             lines.append(" ".join(parts))
     if by_kind.get("skill"):
         lines.append("## Skills")
@@ -290,12 +296,34 @@ def render_digest(
             years = float(_body(n).get("years") or 0)
             skills.append(f"{n['title']} ({years:g} y)" if years else n["title"])
         lines.append(", ".join(skills))
-    text = ""
-    for line in lines:  # keep whole lines within the size limit
-        if len(text) + len(line) + 1 > DIGEST_MAX_CHARS:
+    kept_lines: list[str] = []
+    remaining = DIGEST_MAX_CHARS
+    for line in lines:
+        cost = len(line) + 1
+        if cost > remaining:
             break
-        text += line + "\n"
-    kept = {k: v for k, v in refs.items() if f"[{k}]" in text}
+        kept_lines.append(line)
+        remaining -= cost
+    plain_text = "".join(f"{line}\n" for line in kept_lines)
+    kept = {k: v for k, v in refs.items() if f"[{k}]" in plain_text}
+    # Reserve the original lines and citations first. Add complete, attributable
+    # details in the remaining space without displacing another role, story or skill.
+    for index, facts in details.items():
+        if index >= len(kept_lines):
+            break
+        seen: set[tuple[str, str]] = set()
+        for label, value in facts:
+            if not isinstance(value, str):
+                continue
+            value = " ".join(value.split())
+            if not value or (label, value) in seen:
+                continue
+            seen.add((label, value))
+            suffix = f" {label}: {value}"
+            if len(suffix) <= remaining:
+                kept_lines[index] += suffix
+                remaining -= len(suffix)
+    text = "".join(f"{line}\n" for line in kept_lines)
     return Digest.model_validate({"version": Digest.version_of(text), "text": text, "refs": kept})
 
 

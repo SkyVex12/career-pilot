@@ -86,6 +86,7 @@ class Detection:
     # How much reasoning the detailed answer needs, "deep" or "light" (the Decisions API's
     # third question); None when the detector did not say, and the type decides.
     depth: str | None = None
+    named_fallback: bool = False  # Name-address timeout, without a model classification.
 
     def fires(self) -> bool:
         return self.decision == "answer"
@@ -614,6 +615,39 @@ class TurnDetector:
 
     def utterance(self) -> str:
         return " ".join([*self.finals, self.interim]).strip()
+
+    def ready_prompt_type(self, qid: UUID, text: str) -> str | None:
+        """Read an already-decided, exact-text type without advancing or releasing the turn."""
+        if not self.early_route_selection or self.utterance() != text:
+            return None
+        early = self.early
+        candidate = None
+        if not self.speaking:
+            turn = self.turn
+            if (
+                turn is None
+                or turn.taken
+                or self.task is None
+                or self.task.done()
+                or self.task.cancelling()
+            ):
+                return None
+            early = turn.early  # speech ended and the task has not adopted its partial yet
+            if qid in (turn.held_qid, turn.first_qid):
+                candidate = turn.cand
+        if early is not None and early.held == qid:
+            candidate = early.cand
+        if candidate is None or candidate.text != text:
+            return None
+        future = candidate.detection
+        if not future.done() or future.cancelled() or future.exception() is not None:
+            return None
+        decision = future.result()
+        return (
+            decision.qtype
+            if decision.fires() and not (decision.error or decision.named_fallback)
+            else None
+        )
 
     def reset(self) -> None:
         self._cancel_stable()

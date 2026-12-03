@@ -54,7 +54,7 @@ def manifest(tmp_path: Path, entries: list[dict[str, Any]]) -> Path:
 def test_cli_conditions_use_explicit_global_models_not_product_profile() -> None:
     base = product_settings()
     args = argparse.Namespace(
-        architectures=["A", "B"],
+        architectures=["B", "D"],
         expert_model="cli-expert-fixture",
         expert_reasoning="high",
         expert_tier="priority",
@@ -208,4 +208,4 @@ async def test_offline_cli_preflight_uses_the_same_policy_as_live_conditions(
     monkeypatch.setattr(replay, "build_router", checked_router)
     case = next(case for case in replay.load_cases() if case["type"] == "technical")
     await replay.preflight([case])
-    assert seen == list(replay.STRATEGIES.values())
+    assert seen == [replay.STRATEGIES[label] for label in ("B", "C", "D")]

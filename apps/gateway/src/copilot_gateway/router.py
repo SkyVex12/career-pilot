@@ -140,9 +140,7 @@ def build_routes(settings: Settings, providers: Sequence[LLMProvider]) -> dict[s
         "screen_code": settings.screen_code_first_token_timeout_ms / 1000,
     }
     jobs = dict(JOBS)
-    expert = (
-        settings.adaptive_expert_route if settings.answer_architecture != "legacy_dual" else None
-    )
+    expert = settings.adaptive_expert_route
     if expert is not None:
         jobs["adaptive_expert"] = "sonnet"
         retry_tiers["adaptive_expert"] = expert.retry_tier
@@ -225,7 +223,7 @@ def build_router(
         "deep": settings.deep_hedge_ms,
         "deep_light": settings.fast_hedge_ms,
     }
-    if settings.answer_architecture != "legacy_dual" and settings.adaptive_expert_route is not None:
+    if settings.adaptive_expert_route is not None:
         hedges["adaptive_expert"] = settings.adaptive_expert_route.hedge_ms
     return ModelRouter(
         build_routes(settings, providers),
@@ -233,6 +231,7 @@ def build_router(
         on_fallback=on_fallback,
         on_attempt=on_attempt,
         hedge_after_s={job: ms / 1000 for job, ms in hedges.items() if ms} or None,
+        stream_idle_timeout_s=settings.adaptive_stream_idle_timeout_s,
     )
 
 

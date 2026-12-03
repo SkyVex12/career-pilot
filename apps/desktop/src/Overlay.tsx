@@ -670,9 +670,9 @@ const QuestionCard = memo(function QuestionCard({
       {screen && <ShotStrip questionId={q.id} />}
       {q.screen && <ScreenTasks reading={q.screen} />}
 
-      {adaptive ? <AdaptiveAnswer q={q} onExpand={requestExpansion} canExpand={!past && !readOnly} compact={compact} /> : <>
+      {adaptive ? <AdaptiveAnswer q={q} onExpand={requestExpansion} canExpand={!past && !readOnly} showConfirmation={!readOnly} compact={compact} /> : <>
       <div role="group" className={cx("points pass pass-fast", holdFast && "is-held", screen && "is-code")} aria-label={screen ? "Answer" : "Talking points"}>
-        {q.fast.text && <FastText text={q.fast.text} streaming={!q.fast.done} />}
+        {q.fast.text && <FastText text={q.fast.text} streaming={!q.fast.done} showConfirmation={!readOnly} />}
         <PassStatus state={fast} />
       </div>
 
@@ -682,7 +682,7 @@ const QuestionCard = memo(function QuestionCard({
             {screen ? "Code" : "Detailed"}
           </span>
           {q.deep.text ? (
-            <DeepText text={q.deep.text} streaming={!q.deep.done} />
+            <DeepText text={q.deep.text} streaming={!q.deep.done} showConfirmation={!readOnly} />
           ) : (
             !q.deep.done && (
               <div className="ov-reserve" aria-hidden="true">
@@ -718,7 +718,7 @@ const QuestionCard = memo(function QuestionCard({
 
 /** One reading surface. An independent expert response is reviewed explicitly; it never
  * silently overwrites or splices potentially conflicting claims into the answer. */
-function AdaptiveAnswer({ q, onExpand, canExpand, compact }: { q: QuestionView; onExpand: () => void; canExpand: boolean; compact: boolean }) {
+function AdaptiveAnswer({ q, onExpand, canExpand, showConfirmation, compact }: { q: QuestionView; onExpand: () => void; canExpand: boolean; showConfirmation: boolean; compact: boolean }) {
   const [reviewing, setReviewing] = useState(false);
   const [requestError, setRequestError] = useState<string | null>(null);
   const [requesting, setRequesting] = useState(false);
@@ -742,7 +742,7 @@ function AdaptiveAnswer({ q, onExpand, canExpand, compact }: { q: QuestionView; 
   return <>
     <div role="group" className="points pass pass-fast pass-adaptive" aria-label={expert ? "Expert response" : "Answer"}>
       {expert && <span className="pass-title">Independent expert response</span>}
-      {shown.text && <Text text={shown.text} streaming={!shown.done} />}
+      {shown.text && <Text text={shown.text} streaming={!shown.done} showConfirmation={showConfirmation} />}
       <PassStatus state={passState(shown, "fast")} />
     </div>
     <div className={permitsExpert ? "ov-expert-controls" : undefined}>

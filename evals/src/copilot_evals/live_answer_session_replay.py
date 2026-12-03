@@ -1141,6 +1141,8 @@ async def replay_session(
 
 
 def replay_settings(live: bool, strategy: str) -> Settings:
+    if strategy == "legacy_dual":
+        raise ValueError("Use the frozen historical runtime to measure legacy answer routing")
     settings = Settings() if live else Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
     overrides: dict[str, Any] = {
         "env": "test",
@@ -1724,7 +1726,7 @@ def run() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--live", action="store_true")
-    parser.add_argument("--architectures", choices=list(STRATEGIES), nargs="+", default=["A", "D"])
+    parser.add_argument("--architectures", choices=["B", "C", "D"], nargs="+", default=["B", "D"])
     parser.add_argument("--scenarios", nargs="+")
     parser.add_argument("--turn-experiments", choices=list(TURN_EXPERIMENTS), nargs="+")
     parser.add_argument("--reps", type=int, default=1)

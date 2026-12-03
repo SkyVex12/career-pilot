@@ -17,8 +17,33 @@ export type Guidance = {
   question: string;
   fast: string;
   deep: string;
+  fastResult?: "complete" | "interrupted";
+  deepResult?: "complete" | "interrupted";
+  fastSourceLabels?: string[];
+  deepSourceLabels?: string[];
   done: boolean;
 };
+
+export const unavailableGuidance = "Guidance unavailable. Ask again when the connection is ready.";
+
+/** Keep a complete answer readable while its independently streamed alternative is unfinished. */
+export function displayedGuidance(question: Guidance): { text: string; notice?: string; sourceLabels?: string[] } {
+  const responses = [
+    { text: question.deep, result: question.deepResult, labels: question.deepSourceLabels },
+    { text: question.fast, result: question.fastResult, labels: question.fastSourceLabels },
+  ].filter((response) => response.text.trim());
+  const chosen =
+    responses.find((response) => response.result === "complete") ??
+    responses.find((response) => response.result !== "interrupted") ??
+    responses[0];
+  if (!chosen) return { text: question.done ? unavailableGuidance : "Preparing guidance…" };
+  const shown = { text: chosen.text, ...(chosen.labels?.length ? { sourceLabels: chosen.labels } : {}) };
+  if (chosen.result === "interrupted") return { ...shown, notice: "Answer interrupted." };
+  if (question.deepResult === "interrupted" && question.fastResult === "complete") {
+    return { ...shown, notice: "Expert response unavailable." };
+  }
+  return shown;
+}
 export type LiveState = {
   seq: number;
   items: Guidance[];
@@ -187,12 +212,15 @@ export function event(state: LiveState, message: Event): LiveState {
     if (message.pass === "deep") question.deep += message.text ?? "";
     else question.fast += message.text ?? "";
   }
-  if (message.type === "answer.done") question.done = true;
-  if (message.type === "answer.error") {
+  if (message.type === "answer.done" || message.type === "answer.error") {
+    const field = message.pass === "deep" ? "deepResult" : "fastResult";
+    if (!question[field] && message.type === "answer.done" && Array.isArray(message.memory_refs)) {
+      const labels = message.memory_refs.flatMap((ref: unknown) =>
+        ref && typeof ref === "object" && "label" in ref && typeof ref.label === "string" && ref.label.trim() ? [ref.label] : []);
+      if (labels.length) question[message.pass === "deep" ? "deepSourceLabels" : "fastSourceLabels"] = [...new Set(labels)];
+    }
+    question[field] ??= message.type === "answer.done" ? "complete" : "interrupted";
     question.done = true;
-    if (!question.fast && !question.deep)
-      question.fast =
-        "Guidance unavailable. Ask again when the connection is ready.";
   }
   return next;
 }

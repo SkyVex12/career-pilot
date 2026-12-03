@@ -8,6 +8,7 @@ import {
   seatGateway,
   type SeatSocket,
 } from "./assistantState";
+import { unavailableGuidance } from "./liveState";
 import { AssistantScreen, AssistantVoice } from "./AssistantMedia";
 import {
   Badge,
@@ -322,7 +323,7 @@ function AssistView({
                 : state.live.items.map((item) => ({
                     id: item.id,
                     title: item.question,
-                    body: item.fast,
+                    body: item.fast || (!item.deep && item.done ? unavailableGuidance : ""),
                     detail: item.deep,
                   }))
             }

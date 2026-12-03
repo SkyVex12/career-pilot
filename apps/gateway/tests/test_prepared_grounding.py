@@ -156,14 +156,14 @@ async def test_candidate_rejects_unversioned_unknown_or_stale_provenance(
     assert engine._prepared(await matched(prepared(**overrides))) is None
 
 
-async def test_legacy_prepared_eligibility_does_not_require_new_metadata(settings_factory):
+async def test_old_architecture_setting_requires_current_prepared_evidence(settings_factory):
     engine, _, _, _ = engine_for(
         settings_factory,
         architecture="legacy_dual",
         call=prompts.CallContext(recent="Alex: I moved to Austin."),
     )
     answer = prepared(grounding_policy=None, evidence_version=None)
-    assert engine._prepared(await matched(answer)) is answer
+    assert engine._prepared(await matched(answer)) is None
 
 
 @pytest.mark.parametrize(
@@ -349,6 +349,4 @@ def test_session_prompt_uses_source_evidence_without_rejected_prepared_claims(
     host.spoken_language = "en"
     context = Session._build_prompt_ctx(cast(Session, host))
     assert context.digest_text == PROFILE
-    assert ("Old generated location" in (context.pack_text or "")) == (
-        architecture == "legacy_dual"
-    )
+    assert "Old generated location" not in (context.pack_text or "")

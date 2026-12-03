@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from copilot_core import keys
+from copilot_core import keys, prompts
 from copilot_core.llm import LLMRequest
 from copilot_gateway.stt import SpeakerRun, STTResult
 from copilot_gateway.testing import (
@@ -603,8 +603,10 @@ async def test_the_detailed_answer_follows_the_chosen_style_and_the_shown_cues(e
         await c.send({"type": "session.end"})
         await c.closed()
     first, second = [str(r.content) for r in requests_for(provider, "deep")][:2]
-    assert "Style: paragraph" in first
-    assert "Style: bullets" in second
+    assert prompts.DEEP_STYLES["paragraph"] in first
+    assert prompts.DEEP_STYLES["bullets"] not in first
+    assert prompts.DEEP_STYLES["bullets"] in second
+    assert prompts.DEEP_STYLES["paragraph"] not in second
     assert "<shown_cues>\n- Led the payments migration [n:3f2a]" in first
     log = await session_log(env, c.session_id)
     assert {"kind": "answer_style", "answer_style": "bullets"}.items() <= next(

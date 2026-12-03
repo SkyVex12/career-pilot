@@ -142,9 +142,12 @@ async def test_gate_cancels_queued_work_without_dispatch_or_reserving_cost(tmp_p
     assert budget.entries[0]["status"] == "reserved"
 
 
-@pytest.mark.parametrize(
-    "architecture", ["legacy_dual", "adaptive", "adaptive_hybrid", "adaptive_on_demand"]
-)
+def test_historical_session_condition_requires_its_frozen_runtime():
+    with pytest.raises(ValueError, match="frozen historical runtime"):
+        replay_settings(False, "legacy_dual")
+
+
+@pytest.mark.parametrize("architecture", ["adaptive", "adaptive_hybrid", "adaptive_on_demand"])
 @pytest.mark.parametrize("scenario", scenarios(cycles=3), ids=lambda row: row["id"])
 async def test_real_session_scenarios_preserve_question_and_terminal_invariants(
     architecture, scenario, tmp_path
@@ -215,12 +218,6 @@ async def test_real_session_scenarios_preserve_question_and_terminal_invariants(
             )
             assert "shown_cues" not in str(expert.content)
             assert "I would make each operation idempotent." not in str(expert.content)
-        if architecture == "legacy_dual":
-            expert = next(
-                r for model, r in raw.routed_requests if model == settings.openai_deep_model
-            )
-            assert "shown_cues" in str(expert.content)
-            assert "I would make each operation idempotent." in str(expert.content)
         if architecture == "adaptive_on_demand":
             assert route["started_passes"] == ["fast"]
     if scenario["id"] == "missing-personal-context":
@@ -237,7 +234,7 @@ async def test_real_session_scenarios_preserve_question_and_terminal_invariants(
         assert "I have not deployed it to production" in content
         assert "Them:" in content
         assert "Alex:" in content
-    if scenario["id"] == "prepared-source-mismatch" and architecture != "legacy_dual":
+    if scenario["id"] == "prepared-source-mismatch":
         assert result["prepared_sources"] == ["model"]
     if scenario["id"] == "changing-context":
         assert any(
@@ -247,9 +244,8 @@ async def test_real_session_scenarios_preserve_question_and_terminal_invariants(
         )
     if scenario["id"] == "prepared-context-change":
         assert result["prepared_sources"][0] == "prepared"
-        if settings.answer_architecture != "legacy_dual":
-            assert result["prepared_sources"][-1] != "prepared"
-            assert any("Austin" in str(request.content) for _, request in raw.requests)
+        assert result["prepared_sources"][-1] != "prepared"
+        assert any("Austin" in str(request.content) for _, request in raw.requests)
     if scenario["id"] == "outage-recovery":
         assert result["synthetic_faults"] > 0
         assert any(entry["status"] == "failed_before_submission" for entry in budget.entries)
@@ -492,8 +488,8 @@ async def test_eight_workers_bound_sessions_without_scheduling_every_trial(tmp_p
 
     freeze_session_test_identity(monkeypatch)
     args = session_args(tmp_path)
-    args.architectures = ["A", "B", "C", "D"]
-    args.reps = 3
+    args.architectures = ["B", "C", "D"]
+    args.reps = 4
     args.concurrency = 8
     args.max_inflight = 4
     active = peak = 0

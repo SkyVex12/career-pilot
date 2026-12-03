@@ -98,8 +98,8 @@ def test_prior_cues_are_separate_from_user_speech_and_current_cues(settings_fact
     assert block(content, "transcript") == call.recent
     assert block(content, "call_summary") == call.summary
     assert call.suggestions == ""
-    if pass_ == "deep":
-        assert block(content, "shown_cues") == FRESH
+    assert "<shown_cues>" not in content
+    assert FRESH not in content
 
 
 def test_prior_cues_have_a_small_bound_and_apply_to_regular_meeting_answers(
@@ -149,7 +149,13 @@ async def test_prepared_repeat_uses_new_generation_but_forced_repeat_keeps_the_m
     old = question(1)
     current = question(2)
     engine.questions[old.qid] = old
-    prepared = PreparedAnswer(question=old.text, talking_points=[PRIOR.removeprefix("- ")])
+    engine.host.prepared_source_version = lambda policy: "current"
+    prepared = PreparedAnswer(
+        question=old.text,
+        talking_points=[PRIOR.removeprefix("- ")],
+        grounding_policy="digest",
+        evidence_version="current",
+    )
 
     async def matched() -> MatchResult:
         return MatchResult(prepared, 1, 0)

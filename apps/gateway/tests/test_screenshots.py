@@ -39,6 +39,14 @@ def requests_for(provider: ScriptedProvider, job: str) -> list[LLMRequest]:
     return [req for j, req in provider.requests if j == job]
 
 
+def spoken_request(provider: ScriptedProvider, question: str) -> LLMRequest:
+    return next(
+        req
+        for _, req in reversed(provider.requests)
+        if req.json_schema is None and f"): {question}" in str(req.content)
+    )
+
+
 def blocks(req: LLMRequest) -> list[Mapping[str, Any]]:
     assert not isinstance(req.content, str)
     return list(req.content)
@@ -65,10 +73,13 @@ async def test_a_screen_is_read_answered_and_its_code_written(env) -> None:
         await c.send({"type": "screenshot", "question_id": qid, "images": shots})
         first = await c.wait_type("question.detected", question_id=qid)
         assert first["question_type"] == "coding"
+        assert first["answer_strategy"] == "adaptive"
+        assert c.of_type("session.ready")[0]["deep_auto_types"] == []
         assert "screen" not in first
         read = await c.wait(
             lambda m: m["type"] == "question.detected" and m["question_id"] == qid and "screen" in m
         )
+        assert read["answer_strategy"] == first["answer_strategy"]
         assert read["screen"]["tasks"][1] == {
             "n": 2, "kind": "code", "title": "Two sum", "language": "python"
         }  # fmt: skip
@@ -129,7 +140,7 @@ async def test_an_assessment_has_no_call_and_a_screen_without_code_gets_no_code_
         # A prior call question may finish before the screenshot on a busy runner.
         # Exercise that ordering explicitly; its answer is independent of the assessment.
         greeting = await c.wait_type("question.detected")
-        await c.wait_type("answer.done", question_id=greeting["question_id"], pass_="deep")
+        await c.wait_type("answer.done", question_id=greeting["question_id"], pass_="fast")
         await c.send(
             {
                 "type": "screenshot",
@@ -148,7 +159,7 @@ async def test_an_assessment_has_no_call_and_a_screen_without_code_gets_no_code_
     # the reading showed nothing needs code: no deep text, and no error for the client.
     [early] = requests_for(provider, "screen_code")
     assert "read the tasks from the shots yourself" in blocks(early)[-1]["text"]
-    assert text_of(c, greeting["question_id"], "deep")
+    assert text_of(c, greeting["question_id"], "fast")
     assert text_of(c, q["question_id"], "deep") == ""
     errors = [m for m in c.messages if m["type"] == "answer.error"]
     assert [m for m in errors if m["question_id"] == q["question_id"]] == []
@@ -273,23 +284,41 @@ async def test_follow_ups_are_answered_against_the_last_problem(env) -> None:
         await c.send({"type": "screenshot", "question_id": qid, "images": [image(title="P")]})
         await c.wait_type("answer.done", question_id=qid, pass_="deep")
         await asyncio.sleep(1.1)
-        await c.send({"type": "question.force", "text": "Can you write it in Java instead?"})
+        rewrite = "Can you write it in Java instead?"
+        await c.send({"type": "question.force", "text": rewrite})
         follow = await c.wait(
             lambda m: m["type"] == "question.detected" and m["question_id"] != qid
         )
+        assert follow["answer_strategy"] == "adaptive"
+        await c.wait_type("answer.done", question_id=follow["question_id"], pass_="fast")
+        changed = str(spoken_request(provider, rewrite).content)
+        assert "<last_problem>" in changed
+        assert "Two sum" in changed
+        assert "def two_sum(nums, target)" in changed
+        assert "return nums[n:]" in changed
+        assert "complete working code" in changed
+        await next(iter(gw.manager.sessions.values())).answers.wait_idle()
+        assert not any(
+            m["question_id"] == follow["question_id"] and m["pass"] == "deep"
+            for m in c.of_type("answer.done")
+        )
+        previous_request_count = len(provider.requests)
+        await c.send({"type": "answer.expand", "question_id": follow["question_id"]})
         await c.wait_type("answer.done", question_id=follow["question_id"], pass_="deep")
+        [(_, expert)] = provider.requests[previous_request_count:]
+        parts = blocks(expert)
+        assert parts[1]["source"]["data"] == WEBP
+        assert "return nums[n:]" in parts[-1]["text"]
+        assert rewrite in parts[-1]["text"]
+        assert text_of(c, follow["question_id"], "fast") not in parts[-1]["text"]
+        await asyncio.sleep(1.1)
+        visual = "Which input is shown in the image?"
+        await c.send({"type": "question.force", "text": visual})
+        detail = await c.wait_type("question.detected", text=visual)
+        await c.wait_type("answer.done", question_id=detail["question_id"], pass_="fast")
+        assert any(part["type"] == "image" for part in blocks(spoken_request(provider, visual)))
         await c.send({"type": "session.end"})
         await c.closed()
-    fast = str(requests_for(provider, "fast")[-1].content)
-    assert "<last_problem>" in fast
-    assert "Two sum" in fast  # the reading
-    assert "return nums[n:]" in fast  # the code given
-    deep = requests_for(provider, "deep")[-1]
-    parts = blocks(deep)
-    assert parts[1]["type"] == "image"  # the problem's shot, to read the statement again
-    assert "give the whole code again" in parts[-1]["text"]
-    # A follow-up may need new code: the deep model writes it.
-    assert dict(provider.calls)["deep"] == gw.services.router.routes["deep"][0].model
 
 
 async def test_no_follow_up_context_once_the_problem_is_old_or_unreadable(env) -> None:
@@ -317,14 +346,14 @@ async def test_no_follow_up_context_once_the_problem_is_old_or_unreadable(env) -
         await c.send({"type": "question.force", "text": "What about duplicates in the input?"})
         dup = await c.wait_type("question.detected", text="What about duplicates in the input?")
         await c.wait_type("answer.done", question_id=dup["question_id"], pass_="fast")
-        assert "Two sum" in str(requests_for(provider, "fast")[-1].content)
+        assert "Two sum" in str(spoken_request(provider, dup["text"]).content)
         await asyncio.sleep(2.6)  # past screen_followup_s
         await c.send({"type": "question.force", "text": "How do you test your services?"})
         late = await c.wait_type("question.detected", text="How do you test your services?")
         await c.wait_type("answer.done", question_id=late["question_id"], pass_="fast")
         await c.send({"type": "session.end"})
         await c.closed()
-    assert "<last_problem>" not in str(requests_for(provider, "fast")[-1].content)
+    assert "<last_problem>" not in str(spoken_request(provider, late["text"]).content)
 
 
 async def test_an_online_test_has_no_call(env) -> None:

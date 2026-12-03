@@ -209,9 +209,11 @@ def test_at_work_the_digest_is_its_own_cached_block_and_a_gap_gets_the_safe_answ
     assert all(b.cache for b in req.system[1:])
     rules = req.system[0].text
     assert "come only from <company_digest>, <session_pack> or <memory>" in rules
-    assert "they will confirm the rest and follow up" in rules
-    assert "never how Fernhill's does" in rules
-    assert "is not a status question" in rules
+    assert "Company-specific details require supplied facts." in rules
+    assert "A proposed check is not an accepted assignment" in rules
+    assert "retain the named owner and any stated dependency" in rules
+    assert "post it today" not in rules
+    assert "needs an explanation from <company_digest> and <memory>, not a status recap" in rules
     # Without a digest, and in an interview, the prompt has no such block.
     plain = prompts.fast_pass(ctx("standup", None), "", "q", None, 200)
     assert len(plain.system) == 3
@@ -248,25 +250,24 @@ def test_work_questions_have_their_own_types_and_shapes() -> None:
         assert words in str(deep.content)
 
 
-def test_a_standup_answer_is_never_told_about_the_suggestion_marker() -> None:
+def test_answers_are_not_told_to_mark_general_reasoning_as_suggested_history() -> None:
     # 2026-11-13: the standup style named the marker, and the model put it on cited facts.
-    for mode in ("standup", "meeting"):
+    for mode in ("standup", "meeting", "interview"):
         for style in ("bullets", "paragraph"):
             deep = prompts.deep_pass(ctx(mode), "", "q", "decision", 800, style=style)
             assert "[~]" not in str(deep.content).split("Style:")[1]
-    interview = prompts.deep_pass(ctx("interview"), "", "q", "technical", 800)
-    assert "[~]" in str(interview.content)
 
 
 def test_work_meeting_can_request_daily_status_without_losing_technical_shapes() -> None:
     meeting = ctx("meeting")
     rules = prompts.fast_pass(meeting, "", "What are your plans?", "standup_status", 200)
-    assert "use the standup section of <session_pack>" in rules.system[0].text
-    assert "today's plan, blockers and commitments" in rules.system[0].text
+    assert "Work meetings include daily updates and technical discussion" in rules.system[0].text
+    assert "preserve the supplied chronology, progress and commitments" in rules.system[0].text
     detector = prompts.detector("Alex Rivera", "", "What's your update?", 20, "meeting")
     assert "whole update or plan in either work mode" in detector.system[0].text
     assert "standup_status in a standup, else respond" not in detector.system[0].text
     daily = prompts.deep_pass(meeting, "", "What's your update?", "standup_status", 800)
-    assert "From the standup section only" in str(daily.content)
+    assert "Sourced progress, plans, blockers and commitments" in str(daily.content)
+    assert "preserving the stated chronology" in str(daily.content)
     technical = prompts.deep_pass(meeting, "", "Why did we choose SQS?", "decision", 800)
     assert "what was rejected and why not" in str(technical.content)

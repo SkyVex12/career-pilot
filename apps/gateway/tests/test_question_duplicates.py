@@ -228,11 +228,18 @@ async def test_a_successful_deep_answer_is_usable_when_the_fast_answer_failed(en
 
     provider = ScriptedProvider("anthropic", failed_fast)
     env.providers = [provider]
-    async with GatewayServer(env.services()) as gw:
+    async with GatewayServer(env.services(env.settings(deep_pass_auto=False))) as gw:
         client = ProtocolClient(gw.url)
         await client.start()
         await client.say("How do you deploy services?")
-        first = await client.wait_type("answer.done", pass_="deep")
+        failed = await client.wait_type("answer.error", pass_="fast")
+        await client.wait_type(
+            "question.detected", question_id=failed["question_id"], speculative=False
+        )
+        await client.send({"type": "answer.expand", "question_id": failed["question_id"]})
+        first = await client.wait_type(
+            "answer.done", question_id=failed["question_id"], pass_="deep"
+        )
         await client.say("How do you deploy services?", capture_ms=1000)
         await client.wait(lambda m: m["type"] == "transcript.final" and m["start_ms"] >= 1000)
         await asyncio.sleep(0.45)
@@ -315,6 +322,7 @@ async def test_a_slow_detector_keeps_the_original_question_context_anchor(
             q for q in session.answers.questions.values() if str(q.qid) == first["question_id"]
         )
         assert session._automatic_questions[question.qid].at_ms == 300
+        assert next(a.at_ms for a in session.conv.asked if a.qid == str(question.qid)) == 300
         if not overlap:
             await say("Why?", 1000)
         await client.wait(
@@ -335,6 +343,8 @@ async def test_a_slow_detector_keeps_the_original_question_context_anchor(
 async def test_a_fresh_brief_reply_or_contracted_ask_does_not_repeat_the_prior_question(
     env, text: str, qtype: str
 ) -> None:
+    prior = "How do you deploy services?"
+
     def reply(job: str, req: LLMRequest) -> Reply:
         if job == "detector":
             utterance = str(req.content).split("<utterance>")[-1].split("</utterance>")[0].strip()
@@ -346,7 +356,7 @@ async def test_a_fresh_brief_reply_or_contracted_ask_does_not_repeat_the_prior_q
     async with GatewayServer(env.services(env.settings(deep_pass_auto=False))) as gw:
         client = ProtocolClient(gw.url)
         await client.start()
-        await client.say("How do you deploy services?")
+        await client.say(prior)
         first = await client.wait_type("question.detected", speculative=False)
         await client.wait_type("answer.done", question_id=first["question_id"], pass_="fast")
         await client.say(text, capture_ms=1000)
@@ -357,6 +367,12 @@ async def test_a_fresh_brief_reply_or_contracted_ask_does_not_repeat_the_prior_q
         await client.wait_type("answer.done", question_id=second["question_id"], pass_="fast")
         assert len(cards(client)) == 2
     request = [req for job, req in provider.requests if job == "fast"][-1]
-    question = str(request.content).splitlines()[-1]
-    assert question.startswith("Question")
-    assert question.split(": ", 1)[1] == text
+    _, boundary, instruction = str(request.content).partition("</transcript>\n\n")
+    assert boundary
+    questions = [
+        part.partition(": ")[2]
+        for part in instruction.split("\n\n")
+        if part.startswith("Question (")
+    ]
+    assert questions == [text]
+    assert prior not in instruction

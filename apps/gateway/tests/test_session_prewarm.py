@@ -131,26 +131,33 @@ async def test_warm_prefix_matches_actual_primary_and_expert_requests(
 
 
 @pytest.mark.parametrize("jobs", [[], ["deep"], ["deep_light", "fast", "deep", "fast"]])
-async def test_legacy_requests_and_configured_calls_remain_exact(settings_factory, jobs) -> None:
+async def test_old_setting_warms_adaptive_prefixes_once_per_target(settings_factory, jobs) -> None:
     provider = WarmProvider()
     obj = session(
-        settings_factory(answer_architecture="legacy_dual", prewarm_jobs=jobs),
+        settings_factory(
+            answer_architecture="legacy_dual", adaptive_expert_route=None, prewarm_jobs=jobs
+        ),
         {
-            job: [Route(provider, "same-model", {"reasoning": {"effort": "low"}})]
+            job: [Route(provider, job + "-model", {"reasoning": {"effort": "low"}})]
             for job in ("fast", "deep", "deep_light")
         },
     )
     await warm(obj)
+    unique_jobs = list(dict.fromkeys(jobs))
     expected = [
-        prompts.fast_pass(obj._prompt_ctx, "", "(warm-up)", None, obj.settings.fast_pass_max_tokens)
-        if job == "fast"
-        else prompts.deep_pass(
-            obj._prompt_ctx, "", "(warm-up)", "other", obj.settings.deep_pass_max_tokens
+        prompts.adaptive_pass(
+            obj._prompt_ctx,
+            "",
+            "(warm-up)",
+            "other",
+            obj.settings.adaptive_max_tokens,
+            depth="standard" if job == "fast" else "expert",
+            expert=job != "fast",
         )
-        for job in jobs
+        for job in unique_jobs
     ]
     assert [req for _, req, _ in provider.calls] == expected
-    assert [record["pass"] for record in obj.records] == jobs
+    assert [record["pass"] for record in obj.records] == unique_jobs
 
 
 @pytest.mark.parametrize("difference", ["same", "provider", "model", "params"])
@@ -294,12 +301,11 @@ async def test_adaptive_uses_only_configured_targets_in_order(settings_factory, 
     assert [record["pass"] for record in obj.records] == jobs
 
 
-async def test_retained_technical_prompts_warm_actual_models_and_prefixes(settings_factory):
+async def test_fast_and_isolated_expert_warm_their_actual_adaptive_prefixes(settings_factory):
     provider = WarmProvider()
     obj = session(
         settings_factory(
             answer_architecture="adaptive",
-            adaptive_technical_legacy=True,
             prewarm_jobs=["fast", "deep"],
             adaptive_expert_route={"model": "gpt-6.2-sol", "reasoning": "low"},
         ),
@@ -312,17 +318,10 @@ async def test_retained_technical_prompts_warm_actual_models_and_prefixes(settin
     await warm(obj)
     expected = [
         ("gpt-6-luna", prompts.adaptive_pass(obj._prompt_ctx, "", "q", None, 100)),
-        ("gpt-6-luna", prompts.fast_pass(obj._prompt_ctx, "", "q", None, 100)),
         ("gpt-6.2-sol", prompts.adaptive_pass(obj._prompt_ctx, "", "q", None, 100)),
-        ("gpt-6.1-sol", prompts.deep_pass(obj._prompt_ctx, "", "q", "technical", 100)),
     ]
     assert [(model, cached_prefix(req)) for model, req, _ in provider.calls] == [
         (model, cached_prefix(req)) for model, req in expected
     ]
-    assert [row["prompt_architecture"] for row in obj.records] == [
-        "adaptive",
-        "legacy_dual",
-        "adaptive",
-        "legacy_dual",
-    ]
-    assert obj.records[2]["request_job"] == "adaptive_expert"
+    assert [row["prompt_architecture"] for row in obj.records] == ["adaptive", "adaptive"]
+    assert obj.records[1]["request_job"] == "adaptive_expert"
