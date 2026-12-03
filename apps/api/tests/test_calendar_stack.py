@@ -59,6 +59,7 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
                 json={
                     "id": "same",
                     "subject": owner,
+                    "type": "exception" if owner == "outlook-0" else "singleInstance",
                     "body": {"contentType": "text", "content": owner + " original agenda"},
                     "location": {"displayName": "Board room"},
                 },
@@ -71,6 +72,7 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
                     {
                         "id": "same",
                         "subject": owner,
+                        "seriesMasterId": "series" if owner == "outlook-0" else None,
                         "start": {"dateTime": now.isoformat()},
                         "end": {"dateTime": (now + timedelta(hours=1)).isoformat()},
                     }
@@ -114,12 +116,15 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
     events = (await api.client.get("/v1/calendars/events", headers=headers)).json()["items"]
     assert {e["account_label"] for e in events} == {f"outlook-{i}@example.test" for i in range(3)}
     assert all("description" not in event for event in events)
+    assert all(e["is_recurring"] is (e["title"] == "outlook-0") for e in events)
+    assert all("series_id" not in e for e in events)
     detail_path = "/v1/calendars/outlook/event-details"
     for i, row_id in enumerate(ids):
         params = {"calendar_id": "default", "instance_id": "same", "connection_id": row_id}
         detail = await api.client.get(detail_path, headers=headers, params=params)
         assert detail.status_code == 200, detail.text
         assert detail.json()["description"] == f"outlook-{i} original agenda"
+        assert detail.json()["is_recurring"] is (i == 0)
         assert detail.json()["location"] == "Board room"
         assert "no-store" in detail.headers["cache-control"]
     selected_event = {"calendar_id": "default", "instance_id": "same", "connection_id": ids[0]}
@@ -432,6 +437,7 @@ async def test_multiple_calendar_accounts_keep_events_and_settings_separate(api:
                         {
                             "id": "same",
                             "summary": account,
+                            "recurringEventId": "weekly",
                             "start": {"dateTime": start.isoformat()},
                             "end": {"dateTime": (start + timedelta(hours=1)).isoformat()},
                         },
@@ -506,6 +512,7 @@ async def test_multiple_calendar_accounts_keep_events_and_settings_separate(api:
         e["start"] == "2026-12-04" and e["end"] == "2026-12-06" for e in events if e["all_day"]
     )
     assert len(events) == 4
+    assert all(e["is_recurring"] is (e["instance_id"] == "same") for e in events)
     assert all(e["calendar_name"] == "Team meetings" for e in events)
     assert (await api.client.get("/v1/calendars/events", headers=other_headers)).json()[
         "items"
@@ -1109,6 +1116,9 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
         "call_context": None,
         "target_label": None,
         "material_labels": [],
+        "is_recurring": True,
+        "supports_series_setup": True,
+        "setup_scope": None,
     }
     assert not await api.admin.fetchval(
         "select count(*) from app.calendar_meeting_context where user_id=$1", owner
@@ -1150,6 +1160,9 @@ async def test_agenda_event_call_context_is_per_instance_and_rechecks_access(api
             "call_context": target,
             "target_label": "Work company",
             "material_labels": [],
+            "is_recurring": True,
+            "supports_series_setup": True,
+            "setup_scope": "occurrence",
         }
         assert (await agenda())[(str(connections[0]), "future")]["call_context"] == target
     # An old preparation form can edit the note without discarding a newer work-call choice.

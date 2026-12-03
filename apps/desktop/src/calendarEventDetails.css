@@ -1,5 +1,7 @@
 .calendar-event-detail { display: grid; gap: 16px; min-width: 0; color: var(--text); }
 .calendar-event-detail h3 { margin: 0; font: inherit; font-weight: 650; font-size: var(--text-md); }
+.event-detail-schedule { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; }
+.event-detail-recurring { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .event-detail-original { min-width: 0; }
 .event-detail-heading { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 9px; }
 .event-detail-source, .event-detail-muted, .event-detail-retry { color: var(--text-2); font-size: var(--text-sm); line-height: 1.5; }

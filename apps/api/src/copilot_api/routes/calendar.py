@@ -3,7 +3,7 @@
 import hashlib
 import json
 import secrets
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
@@ -14,6 +14,13 @@ from fastapi.responses import HTMLResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from copilot_api.calendar_page import calendar_connected_page, calendar_error_page
+from copilot_api.calendar_series_setup import (
+    call_context,
+    effective_call_context,
+    load_series_rules,
+    next_setup_revision,
+    save_series_rule,
+)
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.routes.consent_view import prefers_html
 from copilot_core import calendars, profiles, seats, workplace
@@ -282,15 +289,6 @@ async def decrypted_context(
     )
 
 
-def call_context(saved: dict[str, Any]) -> dict[str, Any] | None:
-    if "call_context" in saved:
-        return saved["call_context"]
-    # Earlier clients explicitly saved an interview application in this field.
-    if saved.get("application_id"):
-        return {"mode": "interview", "application_id": saved["application_id"]}
-    return None
-
-
 def target_key(target: dict[str, Any]) -> tuple[str, str] | None:
     field = "application_id" if target["mode"] == "interview" else "employer_id"
     return (field, target[field]) if target[field] is not None else None
@@ -364,21 +362,27 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                 continue
             # Fetch only contexts belonging to the exact instances in this snapshot.
             records = await conn.fetch(
-                "select id,calendar_id,instance_id,context_enc,key_version"
+                "select id,calendar_id,instance_id,context_enc,key_version,setup_revision"
                 " from app.calendar_meeting_context where connection_id=$1"
                 " and (calendar_id,instance_id) in (select * from unnest($2::text[],$3::text[]))",
                 row["id"],
                 [e["calendar_id"] for e in events],
                 [e["instance_id"] for e in events],
             )
-            targets = {
-                (record["calendar_id"], record["instance_id"]): call_context(
-                    await decrypted_context(svc, conn, account.user_id, record)
+            occurrence_setups = {
+                (record["calendar_id"], record["instance_id"]): (
+                    await decrypted_context(svc, conn, account.user_id, record),
+                    record["setup_revision"],
                 )
                 for record in records
             }
+            rules = await load_series_rules(svc, conn, account.user_id, row["id"], events)
             for event in events:
                 calendar_id = event["calendar_id"]
+                saved, revision = occurrence_setups.get(
+                    (calendar_id, event["instance_id"]), ({}, 0)
+                )
+                target, _ = effective_call_context(event, saved, revision, rules)
                 start, end = event["start"], event["end"]
                 if event["all_day"]:
                     start = (
@@ -392,12 +396,13 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                         "account_label": label,
                         "calendar_id": calendar_id,
                         "calendar_name": names.get(calendar_id, calendar_id),
-                        "call_context": targets.get((calendar_id, event["instance_id"])),
+                        "call_context": target,
                         "instance_id": event["instance_id"],
                         "title": event["title"],
                         "start": start,
                         "end": end,
                         "all_day": event["all_day"],
+                        "is_recurring": bool(event["series_id"]) if "series_id" in event else None,
                     }
                 )
     if any(item["call_context"] for item in items):
@@ -660,6 +665,9 @@ async def complete_callback(
             # Regular reauthorization can pick another provider account. Clear its old associations.
             await conn.execute(
                 "delete from app.calendar_meeting_context where connection_id=$1", row_id
+            )
+            await conn.execute(
+                "delete from app.calendar_series_setup where connection_id=$1", row_id
             )
             cache_enc, cache_version = await svc.crypto.encrypt(
                 conn,
@@ -1084,6 +1092,7 @@ class MeetingContext(BaseModel):
     model_config = ConfigDict(extra="forbid")
     calendar_id: str = Field(min_length=1, max_length=2000)
     instance_id: str = Field(min_length=1, max_length=2000)
+    scope: Literal["occurrence", "following", "series"] = "occurrence"
     call_context: (
         Annotated[InterviewCallContext | WorkCallContext, Field(discriminator="mode")] | None
     ) = None
@@ -1095,14 +1104,65 @@ class MeetingContext(BaseModel):
 
 
 async def selected_event(
-    svc: Services, conn: Conn, account_id: UUID, row: Any, calendar_id: str, instance_id: str
+    svc: Services,
+    conn: Conn,
+    account_id: UUID,
+    row: Any,
+    calendar_id: str,
+    instance_id: str,
+    *,
+    cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if row["status"] == "active" and calendar_id in row["selected_calendars"]:
-        cache = await cache_of(svc, conn, account_id, row)
+        if cache is None:
+            cache = await cache_of(svc, conn, account_id, row)
         for event in cache.get("events", []):
             if event["calendar_id"] == calendar_id and event["instance_id"] == instance_id:
                 return event
     raise HTTPException(404, "Meeting is not in the selected calendar cache")
+
+
+@dataclass(frozen=True)
+class FollowingBoundary:
+    connection_id: UUID
+    updated_at: datetime
+    series_id: str
+    original_start: str
+
+
+async def following_boundary(
+    svc: Services,
+    account: Principal,
+    user: Principal,
+    provider: Provider,
+    connection_id: UUID | None,
+    body: MeetingContext,
+) -> FollowingBoundary:
+    async with svc.tx(account) as conn:
+        row = await connection(conn, provider, user.user_id, connection_id)
+        event = await selected_event(
+            svc, conn, account.user_id, row, body.calendar_id, body.instance_id
+        )
+    series_id = event.get("series_id")
+    if not series_id:
+        raise HTTPException(422, "Choose a recurring event to apply setup to a series")
+    original_start = event.get("series_start")
+    if not original_start:
+        # Older snapshots only know the displayed time, which the organizer may have moved.
+        try:
+            async with provider_http() as http:
+                client = CalendarClient(config_of(provider), http)
+                token, current, *_ = await access_token(svc, account, user, client, row["id"])
+                if current["updated_at"] != row["updated_at"]:
+                    raise HTTPException(409, "Calendar connection changed; reopen this event")
+                live_series, original_start = await client.occurrence_series_position(
+                    token, body.calendar_id, body.instance_id
+                )
+        except CalendarError as failure:
+            raise HTTPException(failure.status, str(failure)) from failure
+        if live_series != series_id:
+            raise HTTPException(409, "This meeting changed series; refresh the calendar")
+    return FollowingBoundary(row["id"], row["updated_at"], series_id, original_start)
 
 
 @router.get("/calendars/{provider}/event-details")
@@ -1143,17 +1203,21 @@ async def original_event_details(
 
 async def saved_event_context(
     svc: Services, conn: Conn, account_id: UUID, row_id: UUID, calendar_id: str, instance_id: str
-) -> tuple[UUID | None, dict[str, Any]]:
+) -> tuple[UUID | None, dict[str, Any], int]:
     record = await conn.fetchrow(
-        "select id,context_enc,key_version from app.calendar_meeting_context where connection_id=$1"
-        " and calendar_id=$2 and instance_id=$3",
+        "select id,context_enc,key_version,setup_revision from app.calendar_meeting_context"
+        " where connection_id=$1 and calendar_id=$2 and instance_id=$3",
         row_id,
         calendar_id,
         instance_id,
     )
     if record is None:
-        return None, {}
-    return record["id"], await decrypted_context(svc, conn, account_id, record)
+        return None, {}, 0
+    return (
+        record["id"],
+        await decrypted_context(svc, conn, account_id, record),
+        record["setup_revision"],
+    )
 
 
 async def context_labels(
@@ -1204,17 +1268,19 @@ async def event_context_detail(
 ) -> dict[str, Any]:
     async with svc.tx(account) as conn:
         row = await connection(conn, provider, user.user_id, connection_id)
-        await selected_event(svc, conn, account.user_id, row, calendar_id, instance_id)
-        _, saved = await saved_event_context(
+        event = await selected_event(svc, conn, account.user_id, row, calendar_id, instance_id)
+        _, saved, revision = await saved_event_context(
             svc, conn, account.user_id, row["id"], calendar_id, instance_id
         )
+        rules = await load_series_rules(svc, conn, account.user_id, row["id"], [event])
+        target, scope = effective_call_context(event, saved, revision, rules)
     application = saved.get("application_id")
     linked_session = saved.get("session_id")
     async with svc.tx(user) as conn:
         target, linked_app = await visible_call_contexts(
             conn,
             [
-                call_context(saved),
+                target,
                 {"mode": "interview", "application_id": application} if application else None,
             ],
         )
@@ -1235,6 +1301,15 @@ async def event_context_detail(
         "application_id": application if linked_app else None,
         "session_id": linked_session,
         "unfinished_actions": saved.get("unfinished_actions", []),
+        **(
+            {
+                "is_recurring": True,
+                "supports_series_setup": True,
+                "setup_scope": scope if target else None,
+            }
+            if event.get("series_id")
+            else {}
+        ),
     }
 
 
@@ -1247,6 +1322,12 @@ async def save_context(
     user: UserDep,
     connection_id: UUID | None = None,
 ) -> dict[str, bool]:
+    updating_launch = "call_context" in body.model_fields_set
+    if body.scope != "occurrence" and (
+        not updating_launch
+        or body.model_fields_set & {"application_id", "session_id", "unfinished_actions"}
+    ):
+        raise HTTPException(422, "Only call setup can be applied to a series")
     submitted = (
         body.call_context.model_dump(mode="json", exclude_unset=True) if body.call_context else None
     )
@@ -1278,31 +1359,87 @@ async def save_context(
             account.user_id,
         ):
             raise HTTPException(404, "Session does not belong to this profile")
+    boundary = (
+        await following_boundary(svc, account, user, provider, connection_id, body)
+        if body.scope == "following"
+        else None
+    )
     async with svc.tx(account) as conn:
         row = await connection(conn, provider, user.user_id, connection_id, lock=True)
+        if boundary and (
+            boundary.connection_id != row["id"] or boundary.updated_at != row["updated_at"]
+        ):
+            raise HTTPException(409, "Calendar connection changed; reopen this event")
+        cache = await cache_of(svc, conn, account.user_id, row) if boundary else None
         event = await selected_event(
-            svc, conn, account.user_id, row, body.calendar_id, body.instance_id
+            svc, conn, account.user_id, row, body.calendar_id, body.instance_id, cache=cache
         )
-        context_id, saved = await saved_event_context(
+        if body.scope != "occurrence" and not event.get("series_id"):
+            raise HTTPException(422, "Choose a recurring event to apply setup to a series")
+        if boundary and cache is not None and not event.get("series_start"):
+            if event["series_id"] != boundary.series_id:
+                raise HTTPException(409, "This meeting changed series; refresh the calendar")
+            event["series_start"] = boundary.original_start
+            sealed_cache, cache_version = await svc.crypto.encrypt(
+                conn, account.user_id, TABLE + ":cache", str(row["id"]), json.dumps(cache)
+            )
+            await conn.execute(
+                "update app.calendar_connections set cache_enc=$2,cache_key_version=$3,"
+                "updated_at=now() where id=$1",
+                row["id"],
+                sealed_cache,
+                cache_version,
+            )
+        context_id, saved, revision = await saved_event_context(
             svc, conn, account.user_id, row["id"], body.calendar_id, body.instance_id
         )
-        context_id = context_id or uuid7()
-        updating_launch = "call_context" in body.model_fields_set
+        rules = await load_series_rules(svc, conn, account.user_id, row["id"], [event])
+        previous, _ = effective_call_context(event, saved, revision, rules)
+        if body.scope != "occurrence":
+            await save_series_rule(
+                svc,
+                conn,
+                account.user_id,
+                row["id"],
+                event,
+                body.scope,
+                merge_call_context(previous, submitted),
+            )
+            return {"saved": True}
         if updating_launch:
             # A launch-only edit must preserve notes, call links and recurring action state.
-            saved["call_context"] = merge_call_context(call_context(saved), submitted)
-            saved.update(body.model_dump(mode="json", exclude_unset=True, exclude={"call_context"}))
+            saved["call_context"] = merge_call_context(previous, submitted)
+            saved.update(
+                body.model_dump(mode="json", exclude_unset=True, exclude={"call_context", "scope"})
+            )
             if submitted and submitted["mode"] == "interview":
                 saved["application_id"] = submitted["application_id"]
+            revision = await next_setup_revision(conn)
         else:
             # Original clients replace all preparation fields when they submit their form.
-            saved.update(body.model_dump(mode="json", exclude={"call_context"}))
-            previous = saved.get("call_context")
-            if previous and previous["mode"] == "interview":
-                if saved["application_id"] is not None:
-                    previous["application_id"] = saved["application_id"]
-                elif previous["application_id"] is not None:
-                    saved.pop("call_context")  # The preparation form removed its application.
+            previous_application = (
+                previous["application_id"]
+                if previous and previous["mode"] == "interview"
+                else saved.get("application_id")
+            )
+            saved.update(body.model_dump(mode="json", exclude={"call_context", "scope"}))
+            application = saved["application_id"]
+            if (
+                "application_id" in body.model_fields_set
+                and application != previous_application
+                and (previous is None or previous["mode"] == "interview")
+            ):
+                if application:
+                    saved["call_context"] = {
+                        **(previous or {}),
+                        "mode": "interview",
+                        "application_id": application,
+                    }
+                elif previous and previous.get("application_id"):
+                    saved["call_context"] = None
+                if call_context(saved) != previous:
+                    revision = await next_setup_revision(conn)
+        context_id = context_id or uuid7()
         sealed, version = await svc.crypto.encrypt(
             conn,
             account.user_id,
@@ -1312,11 +1449,11 @@ async def save_context(
         )
         await conn.execute(
             "insert into app.calendar_meeting_context"
-            "(id,user_id,connection_id,calendar_id,instance_id,series_id,context_enc,key_version)"
-            " values($1,$2,$3,$4,$5,$6,$7,$8) on conflict(connection_id,calendar_id,instance_id)"
+            "(id,user_id,connection_id,calendar_id,instance_id,series_id,context_enc,key_version,setup_revision)"
+            " values($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict(connection_id,calendar_id,instance_id)"
             " do update set context_enc=excluded.context_enc,key_version=excluded.key_version,"
-            "series_id=excluded.series_id,updated_at=case when $9 then now()"
-            " else app.calendar_meeting_context.updated_at end",
+            "series_id=excluded.series_id,setup_revision=excluded.setup_revision,"
+            "updated_at=case when $10 then now() else app.calendar_meeting_context.updated_at end",
             context_id,
             account.user_id,
             row["id"],
@@ -1325,6 +1462,7 @@ async def save_context(
             event.get("series_id"),
             sealed,
             version,
+            revision,
             not updating_launch or "unfinished_actions" in body.model_fields_set,
         )
     return {"saved": True}
@@ -1343,15 +1481,36 @@ async def preparation(
     async with svc.tx(account) as conn:
         rows = await connection_rows(conn, user.user_id, all_accounts)
         for row in rows:
+            cache = await cache_of(svc, conn, account.user_id, row)
+            events = [
+                event
+                for event in cache.get("events", [])
+                if row["status"] == "active" and event["calendar_id"] in row["selected_calendars"]
+            ]
+            # Bound historical notes without dropping an older setup for a current occurrence.
             context_rows = await conn.fetch(
-                "select * from app.calendar_meeting_context where connection_id=$1"
-                " order by updated_at desc limit 1000",
+                """
+                select c.* from app.calendar_meeting_context c
+                join (
+                    (select id from app.calendar_meeting_context where connection_id=$1
+                     order by updated_at desc, id desc limit 1000)
+                    union
+                    select id from app.calendar_meeting_context where connection_id=$1
+                      and (calendar_id,instance_id) in (select * from unnest($2::text[],$3::text[]))
+                ) included using (id)
+                order by c.updated_at desc, c.id desc
+                """,
                 row["id"],
+                [e["calendar_id"] for e in events],
+                [e["instance_id"] for e in events],
             )
-            event_context: dict[tuple[str, str], dict[str, Any]] = {}
+            event_context: dict[tuple[str, str], tuple[dict[str, Any], int]] = {}
             for context_row in context_rows:
                 content = await decrypted_context(svc, conn, account.user_id, context_row)
-                event_context[(context_row["calendar_id"], context_row["instance_id"])] = content
+                event_context[(context_row["calendar_id"], context_row["instance_id"])] = (
+                    content,
+                    context_row["setup_revision"],
+                )
                 current_contexts[
                     (str(row["id"]), context_row["calendar_id"], context_row["instance_id"])
                 ] = content
@@ -1370,7 +1529,6 @@ async def preparation(
                         "instance_id": context_row["instance_id"],
                     }
                 )
-            cache = await cache_of(svc, conn, account.user_id, row)
             connection_id = str(row["id"])
             selected.update(
                 (connection_id, calendar_id) for calendar_id in row["selected_calendars"]
@@ -1387,7 +1545,17 @@ async def preparation(
             )
             if row["status"] != "active":
                 continue
-            for event in cache.get("events", []):
+            rules = await load_series_rules(svc, conn, account.user_id, row["id"], events)
+            for event in events:
+                saved, revision = event_context.get(
+                    (event["calendar_id"], event["instance_id"]), ({}, 0)
+                )
+                setup, _ = effective_call_context(event, saved, revision, rules)
+                application_id = (
+                    setup["application_id"]
+                    if setup and setup["mode"] == "interview"
+                    else saved.get("application_id")
+                )
                 meetings.append(
                     CalendarMeeting(
                         account_id=connection_id,
@@ -1398,9 +1566,7 @@ async def preparation(
                         end=datetime.fromisoformat(event["end"]),
                         all_day=event["all_day"],
                         series_id=event.get("series_id"),
-                        application_id=event_context.get(
-                            (event["calendar_id"], event["instance_id"]), {}
-                        ).get("application_id"),
+                        application_id=application_id,
                     )
                 )
     async with svc.tx(user) as conn:

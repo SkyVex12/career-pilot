@@ -11,7 +11,7 @@ import { IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import {
   dayFormat, monthFormat, weekdayFormat, dateKey, offsetDay, eventTime,
-  eventKey, sourceKey, eventsByDay, type CalendarEvent,
+  eventKey, eventLabel, sourceKey, eventsByDay, type CalendarEvent,
 } from "./calendarEvents";
 
 const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
@@ -135,11 +135,12 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onE
             </button>
             <div className="synced-chips">
               {items.slice(0, 2).map(event => {
-                const title = event.title || "Untitled event";
-                const name = [title, eventTime(event, day), label, event.calendar_name, event.account_label].filter(Boolean).join(" · ");
+                const name = eventLabel(event, day);
                 return <button type="button" key={eventKey(event)} className="synced-chip"
                   data-color={colors.get(sourceKey(event))} title={name} aria-label={name} aria-haspopup="dialog"
-                  tabIndex={selectedDay ? 0 : -1} onClick={() => openAgenda(day, event)}>{title}</button>;
+                  tabIndex={selectedDay ? 0 : -1} onClick={() => openAgenda(day, event)}>
+                  {event.is_recurring && <Icon name="repeat" size={12} />}<span>{event.title || "Untitled event"}</span>
+                </button>;
               })}
               {count > 2 && <button className="synced-more" type="button" tabIndex={selectedDay ? 0 : -1}
                 aria-label={`Show ${count - 2} more ${count === 3 ? "event" : "events"} for ${label}`}
@@ -155,7 +156,10 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onE
         {loaded && !agenda.length && <p>No synced events for this day.</p>}
         {agenda.length > 0 && <ul>{agenda.map(event => <li key={eventKey(event)} data-color={colors.get(sourceKey(event))}>
           <time dateTime={event.start}>{eventTime(event, selected)}</time>
-          <div className="synced-event-copy"><button type="button" className="synced-event-title" aria-haspopup="dialog" onClick={() => setDetailKey(eventKey(event))}><strong>{event.title || "Untitled event"}</strong></button>
+          <div className="synced-event-copy"><button type="button" className="synced-event-title" aria-haspopup="dialog"
+            aria-label={eventLabel(event)} title={event.is_recurring ? "Recurring event" : undefined} onClick={() => setDetailKey(eventKey(event))}>
+            {event.is_recurring && <Icon name="repeat" size={13} />}<strong>{event.title || "Untitled event"}</strong>
+          </button>
             <span className="synced-source">{event.calendar_name} · {event.account_label || (event.provider === "google" ? "Google" : "Outlook")}</span>
           </div>
           <CalendarEventActions event={event} onStart={onStart} onEdit={onEdit} onSaved={refreshContext} />

@@ -31,6 +31,20 @@
   gap: var(--space-3);
 }
 
+.calendar-setup-scope {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  width: min(100%, 18.5rem);
+  min-width: 0;
+}
+
+.calendar-setup-scope label {
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+
 .calendar-editor-footer .calendar-remove-context:hover:not(:disabled) {
   color: var(--danger);
   background: var(--danger-soft);

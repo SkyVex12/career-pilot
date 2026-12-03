@@ -226,6 +226,18 @@ def _unavailable_event(provider: Provider, event: dict[str, Any]) -> bool:
     )
 
 
+def _original_series_start(provider: Provider, event: dict[str, Any]) -> str | None:
+    original = (
+        _object(event.get("originalStartTime"))
+        if provider == "google"
+        else {"dateTime": event.get("originalStart")}
+    )
+    try:
+        return _timestamp(original)
+    except ValueError:
+        return None
+
+
 def normalize_event(
     provider: Provider, event: dict[str, Any], calendar_id: str
 ) -> dict[str, Any] | None:
@@ -263,7 +275,14 @@ def normalize_event(
         # retained for existing cached-event consumers.
         result["start_date"] = str(start_time.get("date") or start_time["dateTime"])[:10]
         result["end_date"] = str(end_time.get("date") or end_time["dateTime"])[:10]
+    if result["series_id"] and (original := _original_series_start(provider, event)):
+        result["series_start"] = original
     return result
+
+
+def occurrence_series_start(event: dict[str, Any]) -> datetime:
+    """Order moved occurrences by their original slot, falling back for older snapshots."""
+    return datetime.fromisoformat(event.get("series_start") or event["start"]).astimezone(UTC)
 
 
 def _google_event_list_error(
@@ -932,7 +951,7 @@ class CalendarClient:
         params = (
             {
                 "fields": (
-                    "nextPageToken,items(id,status,summary,start,end,recurringEventId,"
+                    "nextPageToken,items(id,status,summary,start,end,recurringEventId,originalStartTime,"
                     "attendees(self,responseStatus))"
                 ),
                 "timeMin": start.isoformat(),
@@ -947,7 +966,8 @@ class CalendarClient:
                 "endDateTime": end.isoformat(),
                 "$top": "250",
                 "$select": (
-                    "id,subject,start,end,isAllDay,isCancelled,responseStatus,seriesMasterId,originalStartTimeZone"
+                    "id,subject,start,end,isAllDay,isCancelled,responseStatus,seriesMasterId,"
+                    "originalStart,originalStartTimeZone"
                 ),
             }
         )
@@ -989,6 +1009,46 @@ class CalendarClient:
                 raise CalendarError("Calendar events changed while syncing; refresh again")
         return list(normalized.values())
 
+    def _occurrence_url(self, calendar_id: str, instance_id: str) -> str:
+        if any(value in ("", ".", "..") for value in (calendar_id, instance_id)):
+            raise CalendarError("This event is no longer available in the calendar.", status=404)
+        calendar = quote(calendar_id, safe="")
+        occurrence = quote(instance_id, safe="")
+        if self.config.provider == "google":
+            return (
+                f"https://www.googleapis.com/calendar/v3/calendars/{calendar}/events/{occurrence}"
+            )
+        return f"https://graph.microsoft.com/v1.0/me/calendars/{calendar}/events/{occurrence}"
+
+    async def occurrence_series_position(
+        self, token: str, calendar_id: str, instance_id: str
+    ) -> tuple[str, str]:
+        """Find the original slot for a recurring occurrence missing it from the sync snapshot."""
+        google = self.config.provider == "google"
+        params = (
+            {"fields": "id,status,recurringEventId,originalStartTime"}
+            if google
+            else {"$select": "id,isCancelled,seriesMasterId,originalStart"}
+        )
+        row = await self._json(
+            "event_detail",
+            "GET",
+            self._occurrence_url(calendar_id, instance_id),
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if row.get("id") != instance_id or _unavailable_event(self.config.provider, row):
+            raise CalendarError("This event is no longer available in the calendar.", status=404)
+        series = row.get("recurringEventId" if google else "seriesMasterId")
+        original = _original_series_start(self.config.provider, row)
+        if not isinstance(series, str) or not series or original is None:
+            raise CalendarError(
+                "The calendar could not confirm this event's original slot in the series. "
+                "Refresh the calendar and try again.",
+                status=409,
+            )
+        return series, original
+
     async def event_details(
         self,
         token: str,
@@ -998,28 +1058,25 @@ class CalendarClient:
         event_details_granted: bool | None = None,
     ) -> dict[str, str | bool | list[str] | list[InvitationRun] | None]:
         """Read one selected occurrence for display. Sync never fetches this projection."""
-        if any(value in ("", ".", "..") for value in (calendar_id, instance_id)):
-            raise CalendarError("This event is no longer available in the calendar.", status=404)
+        url = self._occurrence_url(calendar_id, instance_id)
         google = self.config.provider == "google"
-        calendar = quote(calendar_id, safe="")
-        occurrence = quote(instance_id, safe="")
         headers = {"Authorization": f"Bearer {token}"}
         include_body = google or event_details_granted is not False
         if google:
-            url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar}/events/{occurrence}"
             params = {
                 "fields": (
-                    "id,status,summary,start,end,attendees(self,responseStatus,displayName,email),"
+                    "id,status,summary,start,end,recurringEventId,visibility,"
+                    "attendees(self,responseStatus,displayName,email),"
                     "description,location,"
                     "organizer(displayName,email),htmlLink,hangoutLink,"
                     "conferenceData(entryPoints(entryPointType,uri))"
                 ),
             }
         else:
-            url = f"https://graph.microsoft.com/v1.0/me/calendars/{calendar}/events/{occurrence}"
             fields = (
                 "id,subject,start,end,isAllDay,originalStartTimeZone,isCancelled,responseStatus,"
-                "location,organizer,attendees,webLink,onlineMeeting,onlineMeetingUrl"
+                "location,organizer,attendees,webLink,onlineMeeting,onlineMeetingUrl,"
+                "seriesMasterId,type"
             )
             headers["Prefer"] = 'outlook.timezone="UTC", outlook.body-content-type="html"'
             params = {"$select": fields + (",body" if include_body else "")}
@@ -1040,7 +1097,20 @@ class CalendarClient:
         if row.get("id") != instance_id or _unavailable_event(self.config.provider, row):
             raise CalendarError("This event is no longer available in the calendar.", status=404)
 
+        is_recurring: bool | None
         if google:
+            is_recurring = bool(row.get("recurringEventId"))
+            if (
+                not is_recurring
+                and not row.get("organizer")
+                and row.get("visibility")
+                in (
+                    "private",
+                    "confidential",
+                )
+            ):
+                # Private details can be withheld on a shared calendar.
+                is_recurring = None
             description, description_runs, body_links = _invitation_prose(
                 row.get("description"), html=True, limit=8000
             )
@@ -1059,6 +1129,18 @@ class CalendarClient:
                         meeting_url = link
                         break
         else:
+            event_type = row.get("type")
+            if row.get("seriesMasterId") or event_type in (
+                "occurrence",
+                "exception",
+                "seriesMaster",
+            ):
+                is_recurring = True
+            elif event_type == "singleInstance":
+                is_recurring = False
+            else:
+                # A limited projection may omit both fields. Keep the synced answer available.
+                is_recurring = None
             body = _object(row.get("body")) if include_body else {}
             description, description_runs, body_links = _invitation_prose(
                 body.get("content"), html=str(body.get("contentType")).lower() == "html", limit=8000
@@ -1149,6 +1231,7 @@ class CalendarClient:
             "start": start,
             "end": end,
             "all_day": all_day,
+            "is_recurring": is_recurring,
             "attendees": people,
             "description": description,
             **({"description_runs": description_runs} if description_runs else {}),

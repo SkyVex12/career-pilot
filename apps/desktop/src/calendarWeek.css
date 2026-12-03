@@ -169,6 +169,12 @@
   white-space: nowrap;
 }
 
+.calendar-week-all-event .ui-symbol,
+.calendar-week-event .ui-symbol {
+  margin-inline-end: 3px;
+  vertical-align: -2px;
+}
+
 .calendar-week-grid {
   position: relative;
   height: calc(24 * var(--week-hour));

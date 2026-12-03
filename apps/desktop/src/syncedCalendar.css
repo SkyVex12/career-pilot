@@ -72,6 +72,7 @@
   color: var(--text); padding: 2px 4px; font-size: var(--text-xs); line-height: 1.2;
 }
 .synced-chip:hover { background: color-mix(in srgb, var(--event-color) 22%, var(--surface)); }
+.synced-chip .ui-symbol, .synced-event-title .ui-symbol { margin-inline-end: 4px; vertical-align: -2px; }
 .synced-more { padding: 0; color: var(--text-3); background: transparent; font-size: var(--text-xs); }
 .synced-more:hover { text-decoration: underline; }
 .synced-agenda { padding: 15px 17px; min-width: 0; }
@@ -115,6 +116,9 @@
   .synced-chips { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0; width: 100%; }
   .synced-chip { display: grid; place-items: center; flex: 1 1 16px; max-width: 24px; height: 19px; padding: 0; border: 0; background: transparent; font-size: 0; }
   .synced-chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--event-color); }
+  .synced-chip:has(.ui-symbol)::before { content: none; }
+  .synced-chip .ui-symbol { margin: 0; color: var(--event-color); }
+  .synced-chip span { display: none; }
   .synced-more { flex: 1 0 17px; min-height: 18px; font-size: 10px; text-align: center; }
   .synced-agenda > ul > li { grid-template-columns: minmax(0, 1fr); gap: 3px; }
   .calendar-event-actions { margin-top: 4px; }

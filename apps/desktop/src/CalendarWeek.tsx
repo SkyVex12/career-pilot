@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { dateKey, dayFormat, eventKey, eventTime, offsetDay, sourceKey, weekdayFormat, type CalendarEvent } from "./calendarEvents";
+import { dateKey, dayFormat, eventKey, eventLabel, offsetDay, sourceKey, weekdayFormat, type CalendarEvent } from "./calendarEvents";
 import { layoutWeekDay, minutesPerDay } from "./calendarWeekLayout";
 import { useDataActivity } from "./usePolling";
+import { Icon } from "./ui/Icon";
 import "./calendarWeek.css";
 
 const dayNumber = new Intl.DateTimeFormat(undefined, { day: "numeric" });
@@ -19,11 +20,6 @@ type WeekProps = {
   colors?: ReadonlyMap<string, number>;
   onSelectDay: (day: Date, event?: CalendarEvent) => void;
 };
-
-function eventLabel(event: CalendarEvent, day: Date) {
-  const account = event.account_label || (event.provider === "google" ? "Google" : "Outlook");
-  return [event.title || "Untitled event", eventTime(event, day), dayFormat.format(day), event.calendar_name, account].filter(Boolean).join(" · ");
-}
 
 function blockStartTime(event: CalendarEvent, day: Date) {
   const start = new Date(Math.max(Date.parse(event.start), day.getTime()));
@@ -108,9 +104,13 @@ export function CalendarWeek({ days, byDay, selectedKey, colors, onSelectDay }: 
           <div className="calendar-week-all-day" role="group" aria-label="All-day events">
             <div className="calendar-week-gutter">All day</div>
             {layout.map(({ key, day, allDay }) => <div key={key} className="calendar-week-all-cell" data-date={key}>
-              {allDay.map(event => <button type="button" className="calendar-week-all-event" aria-haspopup="dialog" key={eventKey(event)}
-                data-color={colors?.get(sourceKey(event))} title={eventLabel(event, day)} aria-label={eventLabel(event, day)}
-                onClick={() => onSelectDay(day, event)}>{event.title || "Untitled event"}</button>)}
+              {allDay.map(event => {
+                const label = eventLabel(event, day);
+                return <button type="button" className="calendar-week-all-event" aria-haspopup="dialog" key={eventKey(event)}
+                  data-color={colors?.get(sourceKey(event))} title={label} aria-label={label} onClick={() => onSelectDay(day, event)}>
+                  {event.is_recurring && <Icon name="repeat" size={12} />}{event.title || "Untitled event"}
+                </button>;
+              })}
             </div>)}
           </div>
         </div>
@@ -132,7 +132,7 @@ export function CalendarWeek({ days, byDay, selectedKey, colors, onSelectDay }: 
                   height: `max(2px, calc(${(endMinute - startMinute) / minutesPerDay * 100}% - 1px))`,
                   insetInlineStart: `calc(${lane / lanes * 100}% + 2px)`, width: `calc(${100 / lanes}% - 3px)`,
                 }} onClick={() => onSelectDay(day, event)}>
-                <strong>{event.title || "Untitled event"}</strong>
+                <strong>{event.is_recurring && <Icon name="repeat" size={12} />}{event.title || "Untitled event"}</strong>
                 {!compact && <span>{blockStartTime(event, day)}</span>}
               </button>;
             })}
