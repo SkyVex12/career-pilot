@@ -9,6 +9,7 @@
 mod audio_preferences;
 mod background;
 mod calendar_meeting;
+mod calendar_reminders;
 mod call_window;
 mod compact_window;
 mod event_delivery;
@@ -650,6 +651,7 @@ fn save_settings(
     });
     if context_changed {
         state.data_cache.clear();
+        calendar_reminders::clear(&state.handle);
     }
     // A waiting update shows the new mode at once.
     #[cfg(feature = "release")]
@@ -964,6 +966,7 @@ async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
     let cfg = fetched.oauth().map_err(|e| e.to_string())?;
     state.update_settings(|s| s.oauth = Some(cfg));
     let provider = state.oauth().ok_or("no sign-in settings")?;
+    let previous = state.signed_in().map(|(who, _)| who);
     let opener = app.clone();
     let email = provider
         .sign_in(move |url| {
@@ -976,6 +979,9 @@ async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
         .map_err(|e| e.to_string())?;
     // One sign-in at a time: an email or Career-OS sign-in to this stage ends here.
     state.end_other_sign_ins("browser").await;
+    if previous.as_deref() != Some(email.as_str()) {
+        calendar_reminders::clear(&state.handle);
+    }
     Ok(email)
 }
 
@@ -1020,6 +1026,7 @@ async fn email_sign_in_verify(
     // One sign-in at a time: a browser or Career-OS sign-in to this stage ends here.
     state.end_other_sign_ins("email").await;
     if before.as_deref() != Some(who.as_str()) {
+        calendar_reminders::clear(&state.handle);
         state.update_settings(|s| s.profile = None);
     }
     Ok(who)
@@ -1067,6 +1074,7 @@ async fn career_os_sign_in(
     if outcome.name().is_some() {
         state.end_other_sign_ins("career_os").await;
         if before.as_deref() != outcome.name() {
+            calendar_reminders::clear(&state.handle);
             state.update_settings(|s| s.profile = None);
         }
     }
@@ -1091,6 +1099,7 @@ async fn career_os_complete(
     if outcome.name().is_some() {
         state.end_other_sign_ins("career_os").await;
         if before.as_deref() != outcome.name() {
+            calendar_reminders::clear(&state.handle);
             state.update_settings(|s| s.profile = None);
         }
     }
@@ -1127,6 +1136,7 @@ async fn sign_out(state: State<'_, AppState>) -> Res<()> {
     );
     state.data_cache.clear();
     state.update_settings(|s| s.profile = None);
+    calendar_reminders::clear(&state.handle);
     let errors: Vec<_> = [email_result, career_os_result, browser_result]
         .into_iter()
         .filter_map(Result::err)
@@ -1176,10 +1186,14 @@ async fn delete_account(app: AppHandle, state: State<'_, AppState>) -> Res<Value
         if let Some(p) = state.email_signed_in() {
             let _ = p.sign_out().await;
         }
+        if let Some(p) = state.career_os_signed_in() {
+            let _ = p.sign_out().await;
+        }
         if let Some(p) = state.oauth() {
             let _ = p.sign_out().await;
         }
     }
+    calendar_reminders::clear(&app);
     Ok(result)
 }
 
@@ -2449,6 +2463,7 @@ pub fn run() {
             app.manage(shutdown::QuitState::default());
             tray_menu::setup(app.handle());
             background::setup(app.handle())?;
+            calendar_reminders::clear_if_inactive(app.handle());
             register_hotkeys(app.handle());
             // Passive startup checks never wake the VM. Foreground data reads and sign-in
             // still wake it when they need an online response.
@@ -2555,6 +2570,7 @@ pub fn run() {
             open_calendar_authorization,
             calendar_meeting::open_calendar_meeting_url,
             calendar_meeting::open_calendar_invitation_url,
+            calendar_reminders::sync_calendar_interview_reminders,
             tray_menu::tray_menu_ready,
             tray_menu::tray_menu_action,
             background::background_status,

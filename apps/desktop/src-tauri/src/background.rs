@@ -256,6 +256,9 @@ pub(crate) fn toggle_pause(app: &AppHandle) -> Result<(), String> {
     *current = next;
     drop(current);
     let _ = state.pause_item.set_checked(paused);
+    if paused {
+        crate::calendar_reminders::clear(app);
+    }
     let _ = app.emit(EVENT, ());
     Ok(())
 }
@@ -395,9 +398,13 @@ pub(crate) fn background_set_preferences(
             }
             return Err(error);
         }
+        let newly_paused = !current.suggestions_paused && preferences.suggestions_paused;
         *current = preferences;
         let paused = current.suggestions_paused;
         drop(current);
+        if newly_paused {
+            crate::calendar_reminders::clear(&app);
+        }
         state.pause_item.set_checked(paused).map_err(|e| e.to_string())?;
     }
     let _ = app.emit(EVENT, ());

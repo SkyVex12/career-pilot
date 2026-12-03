@@ -417,6 +417,49 @@ def setup_version(
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 
+async def snapshot_setups(
+    svc: Services,
+    conn: Conn,
+    account_id: UUID,
+    connection_id: UUID,
+    profile_id: UUID,
+    events: list[dict[str, Any]],
+) -> tuple[list[tuple[dict[str, Any] | None, int]], SeriesRules]:
+    """Resolve this profile's call setup for the exact cached instances, in input order."""
+    records = await conn.fetch(
+        "select id,calendar_id,instance_id,context_enc,key_version,setup_revision"
+        " from app.calendar_meeting_context where connection_id=$1 and profile_id=$4"
+        " and (calendar_id,instance_id) in (select * from unnest($2::text[],$3::text[]))",
+        connection_id,
+        [e["calendar_id"] for e in events],
+        [e["instance_id"] for e in events],
+        profile_id,
+    )
+    occurrences = {
+        (record["calendar_id"], record["instance_id"]): (
+            await decrypted_context(svc, conn, account_id, record),
+            record["setup_revision"],
+        )
+        for record in records
+    }
+    rules = await load_series_rules(svc, conn, account_id, connection_id, profile_id, events)
+    resolved: list[tuple[dict[str, Any] | None, int]] = []
+    for event in events:
+        saved, revision = occurrences.get((event["calendar_id"], event["instance_id"]), ({}, 0))
+        target, _ = effective_call_context(event, saved, revision, rules)
+        resolved.append((target, revision))
+    return resolved, rules
+
+
+def snapshot_time(event: dict[str, Any], boundary: Literal["start", "end"]) -> str:
+    if event["all_day"]:
+        return (
+            event.get(f"{boundary}_date")
+            or datetime.fromisoformat(event[boundary]).date().isoformat()
+        )
+    return event[boundary]
+
+
 @router.get("/calendars/events")
 async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
@@ -430,38 +473,11 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
             events = [e for e in cache["events"] if e["calendar_id"] in row["selected_calendars"]]
             if not events:
                 continue
-            # Fetch only contexts belonging to the exact instances in this snapshot.
-            records = await conn.fetch(
-                "select id,calendar_id,instance_id,context_enc,key_version,setup_revision"
-                " from app.calendar_meeting_context where connection_id=$1 and profile_id=$4"
-                " and (calendar_id,instance_id) in (select * from unnest($2::text[],$3::text[]))",
-                row["id"],
-                [e["calendar_id"] for e in events],
-                [e["instance_id"] for e in events],
-                user.user_id,
-            )
-            occurrence_setups = {
-                (record["calendar_id"], record["instance_id"]): (
-                    await decrypted_context(svc, conn, account.user_id, record),
-                    record["setup_revision"],
-                )
-                for record in records
-            }
-            rules = await load_series_rules(
+            setups, rules = await snapshot_setups(
                 svc, conn, account.user_id, row["id"], user.user_id, events
             )
-            for event in events:
+            for event, (target, revision) in zip(events, setups, strict=True):
                 calendar_id = event["calendar_id"]
-                saved, revision = occurrence_setups.get(
-                    (calendar_id, event["instance_id"]), ({}, 0)
-                )
-                target, _ = effective_call_context(event, saved, revision, rules)
-                start, end = event["start"], event["end"]
-                if event["all_day"]:
-                    start = (
-                        event.get("start_date") or datetime.fromisoformat(start).date().isoformat()
-                    )
-                    end = event.get("end_date") or datetime.fromisoformat(end).date().isoformat()
                 items.append(
                     {
                         "provider": row["provider"],
@@ -476,8 +492,8 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                         ),
                         "instance_id": event["instance_id"],
                         "title": event["title"],
-                        "start": start,
-                        "end": end,
+                        "start": snapshot_time(event, "start"),
+                        "end": snapshot_time(event, "end"),
                         "all_day": event["all_day"],
                         "is_recurring": bool(event["series_id"]) if "series_id" in event else None,
                     }
@@ -495,6 +511,81 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
             item["instance_id"],
         )
     )
+    return {"items": items}
+
+
+@router.get("/calendars/interview-reminders")
+async def interview_reminders(
+    svc: SvcDep, account: AccountDep, response: Response
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    items: list[dict[str, Any]] = []
+    candidates: dict[UUID, list[tuple[dict[str, Any], str, tuple[str, str] | None]]] = {}
+    async with svc.tx(account, isolation="repeatable_read") as conn:
+        async for row in conn.cursor(
+            "select id,provider,selected_calendars,cache_enc,cache_key_version"
+            " from app.calendar_connections where user_id=$1 and status='active'"
+            " and cardinality(selected_calendars)>0",
+            account.user_id,
+            prefetch=1,
+        ):
+            cache = await cache_of(svc, conn, account.user_id, row)
+            selected = set(row["selected_calendars"]).intersection(synced_calendar_ids(cache))
+            available = {c["id"] for c in cache["calendars"] if not c.get("unavailable")}
+            selected.intersection_update(available)
+            selected.difference_update(cache.get("shared_consent_calendars", []))
+            events = [e for e in cache["events"] if e["calendar_id"] in selected]
+            if not events:
+                continue
+            snapshot = [
+                {
+                    "provider": row["provider"],
+                    "connection_id": str(row["id"]),
+                    "calendar_id": e["calendar_id"],
+                    "instance_id": e["instance_id"],
+                    "start": snapshot_time(e, "start"),
+                    "all_day": e["all_day"],
+                    "title": e["title"],
+                    "setup_mode": None,
+                }
+                for e in events
+            ]
+            items.extend(snapshot)
+            # Setup rows remain account-readable after a workspace grant is revoked.
+            # Start from active memberships, and only visit workspaces with relevant setups.
+            workspaces = await conn.fetch(
+                "select w.id from app.account_workspaces() w where"
+                " exists(select 1 from app.calendar_meeting_context m where m.connection_id=$1"
+                " and m.profile_id=w.id and m.calendar_id=any($2::text[])) or"
+                " exists(select 1 from app.calendar_series_setup s where s.connection_id=$1"
+                " and s.profile_id=w.id and s.calendar_id=any($2::text[]))",
+                row["id"],
+                list(selected),
+            )
+            for workspace in workspaces:
+                profile_id = workspace["id"]
+                setups, _ = await snapshot_setups(
+                    svc, conn, account.user_id, row["id"], profile_id, events
+                )
+                for item, (target, _) in zip(snapshot, setups, strict=True):
+                    if target:
+                        mode = "interview" if target["mode"] == "interview" else "work"
+                        candidates.setdefault(profile_id, []).append(
+                            (item, mode, target_key(target))
+                        )
+
+    for profile_id, prepared in candidates.items():
+        # Validate the referenced application/company under its workspace's normal RLS.
+        profile = Principal(profile_id, "", account.expires_at)
+        async with svc.tx(profile, isolation="repeatable_read") as conn:
+            if not await conn.fetchval("select app.has_workspace_access($1)", profile_id):
+                continue
+            allowed = await accessible_targets(conn, {key for _, _, key in prepared if key})
+        for item, mode, key in prepared:
+            if (key is None or key in allowed) and item["setup_mode"] != "interview":
+                item["setup_mode"] = mode
+                item["title"] = ""  # Only unconfigured occurrences need title matching.
+    items.sort(key=lambda i: (i["start"], i["connection_id"], i["calendar_id"], i["instance_id"]))
     return {"items": items}
 
 

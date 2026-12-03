@@ -5,6 +5,7 @@ import { Banner, Button, Card, Checkbox, ConfirmDialog, Field, IconButton, PageH
 import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import { SyncedCalendar } from "./SyncedCalendar";
+import { notifyCalendarChanged } from "./calendarEvents";
 import type { AccessResult, EventAccess, EventPermission } from "./CalendarEventMaterials";
 import type { CalendarCallContext, CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarConnectionCards, accountKey, providerName, type CalendarConnection as Connection } from "./CalendarConnectionCards";
@@ -66,7 +67,8 @@ type Preparation = {
 };
 type PreparationResponse = { items: Preparation[]; connections: { connection_id: string; provider: string }[]; applications?: Application[]; saved_sessions?: SavedSession[] };
 
-export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 0, standalone = false }: {
+export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 0, standalone = false, reminderError = false }: {
+  reminderError?: boolean;
   onEdit?: (event: CalendarEditTarget) => void;
   savedRevision?: number;
   standalone?: boolean; onChoose?: (title: string, applicationId: string | null) => void;
@@ -109,6 +111,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     const result = selected === undefined
       ? await api<SelectionResult>("POST", calendarPath(c.provider, "/selection/retry", c.connection_id))
       : await api<SelectionResult>("PATCH", calendarPath(c.provider, "/selection", c.connection_id), { calendar_ids: selected });
+    notifyCalendarChanged();
     if (alive.current) {
       const needsConsent = result?.outlook_shared_consent_required === true;
       setSelectionIssue(accountKey(c), result?.sync_warning || (needsConsent ? "Microsoft needs permission to read this shared calendar." : undefined), needsConsent);
@@ -171,7 +174,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
         if (watch.retrySharedIfGranted && c.shared_calendars_granted) sharedReady.push(c);
       }
     }
-    if (connected) setRefreshKey(value => value + 1);
+    if (connected) { setRefreshKey(value => value + 1); notifyCalendarChanged(); }
     setWatchUntil(earliestDeadline(waiting.current));
     await Promise.all(sharedReady.map(async c => {
       try { await saveSelection(c); }
@@ -185,6 +188,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     if (existing) return existing;
     const pending = api<SelectionResult & { next_sync_at?: string | null }>("POST", calendarPath(c.provider, "/sync", c.connection_id))
       .then(result => {
+        notifyCalendarChanged();
         cooldowns.current.set(key, Date.parse(result?.next_sync_at ?? "") || Date.now() + syncCooldown);
         if (alive.current && result?.selection_synced) setSelectionIssue(key, result.sync_warning, result.outlook_shared_consent_required);
       }).catch((failure: unknown) => {
@@ -452,7 +456,9 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       </div>}
     </>;
   };
-  return <>{standalone && <PageHeader title="Calendar" />}<details className={`ui-disclosure meeting-preparation${standalone ? " calendar-page" : ""}`}
+  return <>{standalone && <PageHeader title="Calendar" />}
+    {reminderError && <Banner tone="warning">CoRuby couldn’t update your Windows interview reminders. Check Windows notification settings and reopen CoRuby.</Banner>}
+    <details className={`ui-disclosure meeting-preparation${standalone ? " calendar-page" : ""}`}
     open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary><Icon name="calendar" size={18} /><span>Meeting preparation</span><span className="ui-disclosure-meta">{connected ? `${connected} calendar${connected === 1 ? "" : "s"} connected` : "Optional calendar"}</span></summary>
     <div className="ui-disclosure-body ui-stack">
@@ -480,6 +486,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
         if (!disconnect) return;
         const c = disconnect, key = accountKey(c);
         const result = await api<{ provider_consent_removal_required: boolean }>("DELETE", calendarPath(c.provider, "", c.connection_id));
+        notifyCalendarChanged();
         if (alive.current) {
           waiting.current.delete(key);
           setWatchUntil(earliestDeadline(waiting.current));

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri } from "./api";
+import { isWindows } from "./platform";
 import { Badge, Banner, Button, Card, SkeletonList, Switch } from "./ui";
 import { HushedDetectionSettings, type HushedDetectionStatus, type HushedPreferences } from "./HushedDetectionSettings";
 export type BackgroundStatus = { preferences: { launch_at_login: boolean; keep_running: boolean; suggestions_paused: boolean; call_suggestions?: boolean; disabled_apps?: string[]; hushed?: HushedPreferences }; background_start: boolean; launch_at_login_supported: boolean; login_entry_present: boolean; call_detection_available: boolean; accessibility_required?: boolean; hushed_supported?: boolean; hushed_adb_default?: string; limitation: string };
@@ -81,8 +82,9 @@ export function BackgroundSettings() {
       {value.accessibility_required && <><Button disabled={busy} onClick={()=>{setBusy(true);void invoke<boolean>("background_request_permissions").then(granted=>setError(granted ? null : "Enable notifications and Accessibility in System Settings, then return here.")).catch(e=>setError(String(e))).finally(()=>setBusy(false));}}>Allow macOS call suggestions</Button><p className="ui-field-hint">Accessibility reads call controls only. Notifications use macOS permissions and Focus settings. No screen recording permission is needed.</p></>}
       <div className="settings-rows">
         <Switch label="Suggest assistance for detected calls" checked={value.preferences.call_suggestions ?? false} disabled={busy || !value.call_detection_available} onChange={on => void save({ call_suggestions: on })} />
-        <Switch label="Pause call suggestions" checked={value.preferences.suggestions_paused} disabled={busy || !value.call_detection_available} onChange={on => void save({ suggestions_paused: on })} />
+        <Switch label={isWindows() ? "Pause notifications" : "Pause call suggestions"} checked={value.preferences.suggestions_paused} disabled={busy || !value.call_detection_available} onChange={on => void save({ suggestions_paused: on })} />
       </div>
+      {isWindows() && <p className="ui-field-hint">Windows reminds you 15, 10, and 5 minutes before synced calendar interviews. Pausing notifications also pauses these reminders.</p>}
       <div className="detection-check"><Button size="sm" loading={checking} disabled={busy || checking} onClick={() => void checkDetection()}>{checking ? "Checking..." : "Check detection"}</Button><p className="ui-field-hint">Check the current call and notification status.</p></div>
       {detectionError ? <Banner tone="danger">{detectionError}</Banner> : detection && <Banner tone={detection.state === "error" || detection.state === "notifications_suppressed" ? "warning" : "neutral"}>{detectionMessage(detection)}{detection.diagnostics?.inspection_limited && " The call controls could not all be checked. Keep the call window visible and check again."}</Banner>}
       <details className="ui-disclosure"><summary>Detection support</summary><div className="ui-disclosure-body"><p className="ui-field-hint">{value.limitation}</p></div></details>
