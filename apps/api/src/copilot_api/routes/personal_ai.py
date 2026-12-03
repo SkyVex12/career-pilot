@@ -176,20 +176,25 @@ async def remove(request_id: UUID, svc: SvcDep, user: UserDep, account: AccountD
 
 
 def tools() -> list[dict[str, Any]]:
-    return [
+    publish_schema = PublishArguments.model_json_schema()
+    # Directory scanners read the parameter type before resolving its schema reference.
+    publish_schema["properties"]["brief"]["type"] = "object"
+    definitions: list[dict[str, Any]] = [
         {
             "name": "get_context_request",
+            "title": "Read a preparation request",
             "description": "Read one private preparation request "
             "created by you in CoRuby. Includes scope and expected source-aware brief.",
             "inputSchema": GetArguments.model_json_schema(),
-            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         },
         {
             "name": "publish_context_brief",
+            "title": "Publish a preparation brief",
             "description": "Publish a bounded sourced brief to "
             "your CoRuby request. Review the selected scope before approving the write. "
             "Does not edit your resume, task tracker, or work logs.",
-            "inputSchema": PublishArguments.model_json_schema(),
+            "inputSchema": publish_schema,
             "annotations": {
                 "readOnlyHint": False,
                 "destructiveHint": False,
@@ -199,27 +204,31 @@ def tools() -> list[dict[str, Any]]:
         },
         {
             "name": "list_work_context_targets",
+            "title": "List profiles and companies",
             "description": "Find profiles and companies by name. Use the selected profile_id "
             "and employer_id to read or update that company's work context.",
             "inputSchema": work_context_sync.ListWorkContextTargets.model_json_schema(),
-            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         },
         {
             "name": "get_work_context",
+            "title": "Read company work context",
             "description": "Read the company's current work facts and document listings. "
             "Use the saved fact identifiers and versions when updating existing information.",
             "inputSchema": work_context_sync.GetWorkContext.model_json_schema(),
-            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         },
         {
             "name": "get_work_document",
+            "title": "Read a company document",
             "description": "Read a page of an existing company document by ID. Use next_offset "
             "to continue and retain the current document ID when replacing its contents.",
             "inputSchema": work_context_documents.GetWorkDocument.model_json_schema(),
-            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         },
         {
             "name": "sync_work_facts",
+            "title": "Add or update company facts",
             "description": "Save new facts or correct existing facts in the selected company's "
             "work context. Review the company and requested changes with the user. Reuse the "
             "same idempotency key on retry. Read the current facts again after a conflict.",
@@ -233,6 +242,7 @@ def tools() -> list[dict[str, Any]]:
         },
         {
             "name": "upload_work_document",
+            "title": "Add or replace a company document",
             "description": "Add a text or Markdown document to company knowledge, or replace an "
             "existing one using its expected_document_id. Review the target with the user. "
             "Reuse the same idempotency key when retrying the same upload.",
@@ -245,6 +255,10 @@ def tools() -> list[dict[str, Any]]:
             },
         },
     ]
+    for definition in definitions:
+        # Claude's directory reads annotations.title even when the tool has a title.
+        definition["annotations"]["title"] = definition["title"]
+    return definitions
 
 
 async def call_tool(
