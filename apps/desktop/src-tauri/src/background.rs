@@ -19,7 +19,7 @@ use std::sync::{
 };
 
 use serde::{Deserialize, Serialize};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
 
@@ -58,7 +58,7 @@ pub(crate) struct BackgroundStatus {
 struct BackgroundState {
     preferences: Mutex<BackgroundPreferences>,
     path: PathBuf,
-    pause_item: CheckMenuItem<tauri::Wry>,
+    pause_item: MenuItem<tauri::Wry>,
     background_start: AtomicBool,
     exiting: AtomicBool,
     detector: Mutex<detection::Detector>,
@@ -120,34 +120,23 @@ pub(crate) fn second_instance(app: &AppHandle, args: &[String]) {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum TrayClickAction {
-    Open,
-    Menu,
+fn opens_from_tray(button: MouseButton, state: MouseButtonState) -> bool {
+    matches!((button, state), (MouseButton::Left, MouseButtonState::Up))
 }
 
-fn tray_click_action(button: MouseButton, state: MouseButtonState) -> Option<TrayClickAction> {
-    match (button, state) {
-        (MouseButton::Left, MouseButtonState::Up) => Some(TrayClickAction::Open),
-        (MouseButton::Right, MouseButtonState::Up) => Some(TrayClickAction::Menu),
-        _ => None,
-    }
+fn pause_action_label(paused: bool) -> &'static str {
+    if paused { "Resume notifications" } else { "Pause notifications" }
 }
+
 pub(crate) fn setup(app: &AppHandle) -> Result<(), String> {
     let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join("background.json");
     let preferences = load(&path).unwrap_or_else(|error| {
         tracing::warn!("{error}; background mode remains off");
         BackgroundPreferences::default()
     });
-    let pause_item = CheckMenuItem::with_id(
-        app,
-        PAUSE,
-        "Pause notifications",
-        true,
-        preferences.suggestions_paused,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+    let pause_item =
+        MenuItem::with_id(app, PAUSE, pause_action_label(preferences.suggestions_paused), true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let exit_item = MenuItem::with_id(app, EXIT, "Exit", true, None::<&str>).map_err(|e| e.to_string())?;
     let menu = Menu::with_items(app, &[&pause_item, &exit_item]).map_err(|e| e.to_string())?;
     let icon = app.default_window_icon().cloned().ok_or("CoRuby app icon is unavailable")?;
@@ -162,41 +151,30 @@ pub(crate) fn setup(app: &AppHandle) -> Result<(), String> {
         accepted: Mutex::new(None),
         detection_status: Mutex::new(DetectionCache::default()),
     });
-    let tray = TrayIconBuilder::with_id("ruby-background")
+    TrayIconBuilder::with_id("ruby-background")
         .icon(icon)
         .tooltip("CoRuby")
+        .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click { button, button_state, position, .. } = event {
-                let app = tray.app_handle();
-                let result = match tray_click_action(button, button_state) {
-                    Some(TrayClickAction::Open) => open(app),
-                    Some(TrayClickAction::Menu) => crate::tray_menu::show(app, position),
-                    None => return,
-                };
-                if let Err(error) = result {
-                    tracing::warn!("Tray click: {error}");
+            if let TrayIconEvent::Click { button, button_state, .. } = event
+                && opens_from_tray(button, button_state)
+                && let Err(error) = open(tray.app_handle())
+            {
+                tracing::warn!("Tray click: {error}");
+            }
+        })
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            PAUSE => {
+                if let Err(error) = toggle_pause(app) {
+                    tracing::warn!("Pause suggestions: {error}");
                 }
             }
-        });
-    // A small local popup supplies a red Exit action on Windows and macOS.
-    // Linux retains its native menu because tray click events are not supported there.
-    #[cfg(any(windows, target_os = "macos"))]
-    let tray = {
-        let _ = menu;
-        tray
-    };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let tray = tray.menu(&menu).on_menu_event(|app, event| match event.id.as_ref() {
-        PAUSE => {
-            if let Err(error) = toggle_pause(app) {
-                tracing::warn!("Pause suggestions: {error}");
-            }
-        }
-        EXIT => crate::shutdown::request(app.clone()),
-        _ => {}
-    });
-    tray.build(app).map_err(|e| e.to_string())?;
+            EXIT => crate::shutdown::request(app.clone()),
+            _ => {}
+        })
+        .build(app)
+        .map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     macos::setup(app.clone());
     start_detection(app.clone());
@@ -214,9 +192,6 @@ fn should_hide_on_close(main: bool, keep_running: bool, exiting: bool) -> bool {
 
 /// Return true when the close was consumed. Preserve all existing handlers otherwise.
 pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) -> bool {
-    if crate::tray_menu::on_window_event(window, event) {
-        return true;
-    }
     let WindowEvent::CloseRequested { api, .. } = event else { return false };
     let Some(state) = window.app_handle().try_state::<BackgroundState>() else { return false };
     let keep_running = state.preferences.lock().map(|prefs| prefs.keep_running).unwrap_or(false);
@@ -238,26 +213,22 @@ pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) -> bool {
 pub(crate) fn mark_exiting(app: &AppHandle) {
     app.state::<BackgroundState>().exiting.store(true, Ordering::SeqCst);
 }
-pub(crate) fn suggestions_paused(app: &AppHandle) -> bool {
-    app.state::<BackgroundState>().preferences.lock().unwrap().suggestions_paused
-}
-pub(crate) fn toggle_pause(app: &AppHandle) -> Result<(), String> {
+fn toggle_pause(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<BackgroundState>();
     let mut current = state.preferences.lock().map_err(|e| e.to_string())?;
     let mut next = current.clone();
     next.suggestions_paused = !next.suggestions_paused;
-    if let Err(error) = save(&state.path, &next) {
-        let old = current.suggestions_paused;
-        drop(current);
-        let _ = state.pause_item.set_checked(old);
-        return Err(error);
-    }
+    save(&state.path, &next)?;
     let paused = next.suggestions_paused;
     *current = next;
     drop(current);
-    let _ = state.pause_item.set_checked(paused);
     let _ = app.emit(EVENT, ());
-    Ok(())
+    state.pause_item.set_text(pause_action_label(paused)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn background_start_pending(app: AppHandle) -> bool {
+    app.state::<BackgroundState>().background_start.load(Ordering::SeqCst)
 }
 
 #[tauri::command]
@@ -398,7 +369,7 @@ pub(crate) fn background_set_preferences(
         *current = preferences;
         let paused = current.suggestions_paused;
         drop(current);
-        state.pause_item.set_checked(paused).map_err(|e| e.to_string())?;
+        state.pause_item.set_text(pause_action_label(paused)).map_err(|e| e.to_string())?;
     }
     let _ = app.emit(EVENT, ());
     background_status(app)
@@ -544,17 +515,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn left_click_opens_coruby_and_right_click_opens_the_menu() {
-        assert_eq!(tray_click_action(MouseButton::Left, MouseButtonState::Up), Some(TrayClickAction::Open));
-        assert_eq!(tray_click_action(MouseButton::Right, MouseButtonState::Up), Some(TrayClickAction::Menu));
+    fn only_left_release_opens_coruby_so_the_native_menu_can_handle_right_click() {
+        assert!(opens_from_tray(MouseButton::Left, MouseButtonState::Up));
+        assert!(!opens_from_tray(MouseButton::Right, MouseButtonState::Up));
+        assert!(!opens_from_tray(MouseButton::Middle, MouseButtonState::Up));
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            assert!(!opens_from_tray(button, MouseButtonState::Down));
+        }
     }
 
     #[test]
-    fn tray_press_and_unassigned_buttons_do_not_trigger_duplicate_actions() {
-        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-            assert_eq!(tray_click_action(button, MouseButtonState::Down), None);
-        }
-        assert_eq!(tray_click_action(MouseButton::Middle, MouseButtonState::Up), None);
+    fn native_menu_offers_the_next_notification_action() {
+        assert_eq!(pause_action_label(false), "Pause notifications");
+        assert_eq!(pause_action_label(true), "Resume notifications");
     }
 
     #[test]

@@ -15,14 +15,24 @@ const profiles: ProfileState = {
   ],
 };
 function Busy({ busy }: { busy: boolean }) { useWorkspaceCallBusy(busy); return null; }
-function view(onSwitch = vi.fn(), state = profiles, busy = false, error: string | null = null) {
+function view(onSwitch = vi.fn(), state = profiles, busy = false, error: string | null = null, signedInAs?: string) {
   mockWindows("main");
-  return <Shell tab="start" onTab={() => {}} session={initial} profiles={state} onSwitchProfile={onSwitch} profileError={error} version={null} showDebug={false}>
+  return <Shell tab="start" onTab={() => {}} session={initial} profiles={state} signedInAs={signedInAs} onSwitchProfile={onSwitch} profileError={error} version={null} showDebug={false}>
     <Busy busy={busy} />
   </Shell>;
 }
 
 describe("header profile switch", () => {
+  it("shows the authenticated Me identity while discovering profiles, including after returning from another account", () => {
+    const loading = { profiles: [], here: null, current: null, loading: true };
+    const shell = render(view(vi.fn(), loading, false, null, "dana@example.org"));
+    const profile = screen.getByRole("combobox", { name: "Profile" });
+    expect(profile).toHaveTextContent("DA");
+    expect(profile).toBeDisabled();
+    expect(profile).toHaveAttribute("title", expect.stringContaining("Loading profiles"));
+    shell.rerender(view(vi.fn(), { ...loading, current: "p1", here: "p1" }, false, null, "dana@example.org"));
+    expect(profile).toHaveTextContent("?");
+  });
   it("uses the existing switching callback and retains the current profile on failure", async () => {
     const change = vi.fn();
     const { rerender } = render(view(change));

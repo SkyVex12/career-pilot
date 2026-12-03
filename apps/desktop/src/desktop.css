@@ -33,10 +33,14 @@
 .desktop-brand img,.desktop-brand svg { width:16px;height:16px; }
 .desktop-title-actions { display:flex;align-items:center;flex:none;gap:8px;height:100%;margin-inline-start:auto; }
 .desktop-minutes {
-  display:inline-flex;align-items:center;gap:4px;flex:none;padding:1px 6px;
-  border:1px solid color-mix(in srgb,currentColor 42%,transparent);border-radius:var(--radius-pill);
-  background:var(--success-soft);color:var(--success);white-space:nowrap;
+  display:inline-flex;align-items:center;gap:5px;flex:none;min-height:26px;padding:2px 7px;
+  border:1px solid color-mix(in srgb,currentColor 55%,transparent);border-radius:var(--radius-sm);
+  background:var(--success-soft);color:var(--success);font:inherit;white-space:nowrap;cursor:pointer;
 }
+.desktop-minutes-chevron { display:inline-flex; }
+.desktop-minutes:hover, .desktop-minutes[aria-current="page"] { border-color:currentColor;box-shadow:inset 0 0 0 20px color-mix(in srgb,currentColor 10%,transparent); }
+.desktop-minutes:active { box-shadow:inset 0 0 0 20px color-mix(in srgb,currentColor 17%,transparent); }
+.desktop-minutes:focus-visible { outline:2px solid var(--focus);outline-offset:1px; }
 .desktop-minutes[data-balance="last-minute"] { color:var(--warning);background:var(--warning-soft); }
 .desktop-minutes[data-balance="empty"] { color:var(--danger);background:var(--danger-soft); }
 .desktop-minutes[data-balance="unknown"] { color:var(--text-2);background:var(--surface-2); }

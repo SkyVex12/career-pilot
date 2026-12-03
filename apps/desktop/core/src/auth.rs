@@ -30,10 +30,19 @@ pub enum AuthError {
 }
 
 pub trait TokenProvider: Send + Sync {
+    /// Identifies the local login that owns a saved display preference, without refreshing it.
+    fn stored_login_id(&self) -> Option<String> {
+        None
+    }
     /// The token to connect with.
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>>;
     /// A new token: before the current one expires, or after the gateway rejected it.
     fn refresh(&self) -> BoxFuture<'_, Result<Token, AuthError>>;
+}
+
+pub(crate) fn stored_login_id(store: &dyn SecretStore, key: &str) -> Option<String> {
+    let credential = store.get(key).ok().flatten()?;
+    Some(crate::api::sha256_hex(format!("{key}\n{credential}").as_bytes()))
 }
 
 /// Where secrets live. The OS store in the app, memory in tests.
@@ -41,6 +50,31 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<String>, AuthError>;
     fn set(&self, key: &str, value: &str) -> Result<(), AuthError>;
     fn delete(&self, key: &str) -> Result<(), AuthError>;
+}
+
+/// The refresh key's presence marks a complete sign-in. Keep it absent while changing the
+/// displayed identity, including during rollback after a partial credential-store write.
+pub(crate) fn save_login(
+    store: &dyn SecretStore,
+    refresh_key: &str,
+    user_key: &str,
+    refresh: &str,
+    user: &str,
+) -> Result<(), AuthError> {
+    let previous = store.get(refresh_key)?.zip(store.get(user_key)?);
+    store.delete(refresh_key)?;
+    let saved = store.set(user_key, user).and_then(|()| store.set(refresh_key, refresh));
+    if saved.is_err() && store.delete(refresh_key).is_ok() {
+        match previous {
+            Some((old_refresh, old_user)) if store.set(user_key, &old_user).is_ok() => {
+                let _ = store.set(refresh_key, &old_refresh);
+            }
+            _ => {
+                let _ = store.delete(user_key);
+            }
+        }
+    }
+    saved
 }
 
 /// Windows Credential Manager and the macOS Keychain, through `keyring`.
@@ -131,6 +165,10 @@ impl DevTokenProvider {
 }
 
 impl TokenProvider for DevTokenProvider {
+    fn stored_login_id(&self) -> Option<String> {
+        stored_login_id(self.store.as_ref(), DEV_TOKEN_KEY)
+    }
+
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
         Box::pin(async move { self.read() })
     }

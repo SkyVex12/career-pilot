@@ -87,3 +87,12 @@ async def test_new_accounts_keep_the_default_assigned_at_signup(
     await check_account(starter, 45)
     await check_account(next_user, 120)
     await check_account(last, 0)
+    for headers, deltas in (
+        (existing, []),
+        (starter, [-900, 3600]),
+        (next_user, [7200]),
+        (last, []),
+    ):
+        entries = (await api.client.get("/v1/usage/history", headers=headers)).json()["items"]
+        assert [entry["delta_seconds"] for entry in entries] == deltas
+        assert all(entry["kind"] == "allocation" for entry in entries)

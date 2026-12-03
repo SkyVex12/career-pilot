@@ -9,7 +9,7 @@ import { CodingBar } from "../src/CodingBar";
 import { ScreenChip } from "../src/screenui";
 import { SCREEN_OFF } from "../src/screen";
 import { initial } from "../src/session";
-import { SETTINGS } from "./fixtures";
+import { SETTINGS, settingsView } from "./fixtures";
 import { ipc } from "./ipc";
 
 let n = 0;
@@ -30,6 +30,29 @@ function start(guest = false, { compact = false, running = true } = {}) {
 }
 
 describe("the approved overlay interactions", () => {
+  it("loads personal notes on demand and hides them immediately when another window changes the login", async () => {
+    start(false, { running: false });
+    ipc.handle("get_settings", () => settingsView({ account_scope: "4" }));
+    ipc.api("GET", /^\/me\/overlay-notes$/, () => ({
+      account_id: "original-account", limit: 30, notes: [
+        { id: "note", title: "Interview notes", body: "Private talking points", revision: 1, updated_at: "2026-12-01T10:00:00Z" },
+      ],
+    }));
+    const trigger = screen.getByRole("button", { name: "Notes" });
+    expect(ipc.apiCalls().some(request => request.path.startsWith("/me/overlay-notes"))).toBe(false);
+    await userEvent.click(trigger);
+    expect(await screen.findByDisplayValue("Private talking points")).toBeVisible();
+    expect(ipc.calls.find(call => call.args.path === "/me/overlay-notes")?.args.accountScope).toBe("4");
+    let finishAccountRead!: (value: ReturnType<typeof settingsView>) => void;
+    const accountRead = new Promise<ReturnType<typeof settingsView>>(resolve => { finishAccountRead = resolve; });
+    ipc.handle("get_settings", () => accountRead);
+    await act(() => emit("copilot://settings", "5"));
+    expect(screen.queryByDisplayValue("Private talking points")).toBeNull();
+    await act(async () => finishAccountRead(settingsView({ ready: false, account_scope: "5" })));
+    expect(await screen.findByText("Sign in to save notes.")).toBeVisible();
+    expect(ipc.apiCalls().filter(request => request.path.startsWith("/me/overlay-notes"))).toHaveLength(1);
+  });
+
   it.each([false, true])("switches both devices from the host header (compact: %s)", async compact => {
     start(false, { compact });
     ipc.handle("live_status", () => ({ running: true, captures_audio: true }));
@@ -44,8 +67,9 @@ describe("the approved overlay interactions", () => {
     expect(trigger.closest(".ov")).toHaveClass(compact ? "is-compact" : "ov");
     expect(language.compareDocumentPosition(trigger) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(trigger.compareDocumentPosition(guests) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    await userEvent.click(trigger);
-    const panel = screen.getByRole("dialog", { name: "Live audio" });
+    if (compact) await userEvent.click(trigger);
+    else await userEvent.hover(trigger);
+    const panel = await screen.findByRole("dialog", { name: "Live audio" });
     const mic = await within(panel).findByRole("combobox", { name: "Microphone" });
     const output = within(panel).getByRole("combobox", { name: "Call audio from" });
     await waitFor(() => expect(mic).toBeEnabled());
@@ -78,6 +102,65 @@ describe("the approved overlay interactions", () => {
     expect(trigger).toHaveFocus();
     expect(screen.queryByRole("dialog", { name: "Live audio" })).toBeNull();
     expect(ipc.calls.some(c => ["audio_check", "start_session", "end_session", "open_main_settings"].includes(c.cmd))).toBe(false);
+  });
+
+  it("opens Live audio on hover without interrupting the question and dismisses it after leaving the panel", async () => {
+    start();
+    const audio = await screen.findByRole("button", { name: "Live audio" });
+    const question = screen.getByRole("textbox", { name: "Question" });
+    await userEvent.type(question, "draft");
+    const user = userEvent.setup();
+    await user.hover(audio);
+    const panel = await screen.findByRole("dialog", { name: "Live audio" });
+    expect(question).toHaveFocus();
+    await user.hover(panel);
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 300)));
+    expect(panel).toBeVisible();
+    await user.unhover(panel);
+    await waitFor(() => expect(panel).not.toBeInTheDocument());
+    await user.hover(audio);
+    await screen.findByRole("dialog", { name: "Live audio" });
+    await user.keyboard("{Escape}");
+    expect(question).toHaveFocus();
+    expect(question).toHaveValue("draft");
+    expect(screen.queryByRole("dialog", { name: "Live audio" })).toBeNull();
+    expect(ipc.calls.some(call => call.cmd === "set_audio_preference")).toBe(false);
+  });
+
+  it("opens Live audio on keyboard activation or touch tap", async () => {
+    start();
+    const user = userEvent.setup();
+    const audio = await screen.findByRole("button", { name: "Live audio" });
+    audio.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog", { name: "Live audio" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(audio).toHaveFocus();
+    await user.pointer({ keys: "[TouchA>]", target: audio });
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 180)));
+    expect(screen.queryByRole("dialog", { name: "Live audio" })).toBeNull();
+    await user.pointer("[/TouchA]");
+    expect(await screen.findByRole("dialog", { name: "Live audio" })).toBeVisible();
+    await user.click(screen.getByRole("textbox", { name: "Question" }));
+    expect(screen.queryByRole("dialog", { name: "Live audio" })).toBeNull();
+  });
+
+  it("keeps only the newly opened language or audio menu when moving between toolbar controls", async () => {
+    ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }, { id: "vi", name: "Vietnamese" }] }));
+    start();
+    await screen.findByRole("article");
+    await act(() => emit("copilot://event", server({ type: "session.ready", spoken_language: "en", language_switching: true, limits: { max_minutes: 60 } })));
+    const user = userEvent.setup();
+    const language = screen.getByRole("button", { name: "Call language" });
+    const audio = screen.getByRole("button", { name: "Live audio" });
+    await user.click(audio);
+    expect(await screen.findByRole("dialog", { name: "Live audio" })).toBeVisible();
+    await user.hover(language);
+    await screen.findByRole("combobox", { name: "Search call languages" });
+    expect(screen.queryByRole("dialog", { name: "Live audio" })).toBeNull();
+    await user.hover(audio);
+    expect(await screen.findByRole("dialog", { name: "Live audio" })).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Search call languages" })).toBeNull();
   });
 
   it("shows the device picker only while hosting a live call", async () => {

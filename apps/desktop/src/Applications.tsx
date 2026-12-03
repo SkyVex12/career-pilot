@@ -5,14 +5,14 @@ import { listen } from "@tauri-apps/api/event";
 // version (ARCHITECTURE.md, "Resume versions"); added by hand or pulled from HubRuby. The
 // application workspace keeps each role, resume and interview context together.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, rest, POLL_READ, type ReadPolicy, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Round, type Stage } from "./api";
+import { api, rest, POLL_READ, type ReadPolicy, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage } from "./api";
 import { STAGES, isTextFile, pairingChoices, pairingValue, resumeStatusLabel } from "./pairing";
 import { upcoming } from "./catalog";
 import { BaseResumeUtility, RenameResume, statusTone } from "./Resumes";
 import "./prep.css";
 import "./feature-pages.css";
 import { PullDialog, useCareerOs } from "./CareerOs";
-import { ACCEPT, PackBadge, when } from "./shared";
+import { ACCEPT, PackBadge } from "./shared";
 import { DataActivity, useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import {
@@ -36,14 +36,6 @@ import {
   useToast,
 } from "./ui";
 
-export const ROUNDS: [Round, string][] = [
-  ["phone_screen", "Phone screen"],
-  ["technical", "Technical"],
-  ["system_design", "System design"],
-  ["final", "Final"],
-];
-export const roundLabel = (r: string) => ROUNDS.find(([v]) => v === r)?.[1] ?? r;
-
 export interface Catalog {
   applications: ApplicationItem[] | null;
   interviews: InterviewItem[] | null;
@@ -53,6 +45,11 @@ export interface Catalog {
 }
 
 const CatalogContext = createContext<{ catalog: Catalog; subscribe: () => () => void } | null>(null);
+
+/** The already-loaded names for older history responses. */
+export function useCachedCatalog() {
+  return useContext(CatalogContext)?.catalog;
+}
 
 /** One catalog owner inside the account/profile boundary, shared by setup and prep. */
 export function CatalogProvider({ enabled, children }: { enabled: boolean; children: ReactNode }) {
@@ -144,14 +141,6 @@ function useOwnedCatalog(active: boolean): Catalog {
   return { applications, interviews, error, reload, includeApplication };
 }
 
-/// `datetime-local` value one hour from now, rounded to 5 minutes.
-function soon(): string {
-  const d = new Date(Date.now() + 3600_000);
-  d.setMinutes(Math.ceil(d.getMinutes() / 5) * 5, 0, 0);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 /** Search every application by company or role, regardless of stage. */
 export function filterApplications(list: ApplicationItem[], q: string): ApplicationItem[] {
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -164,7 +153,6 @@ export function Applications({
   running = false,
   focus,
   baseResumeRequest = 0,
-  onStartInterview,
 }: {
   active?: boolean;
   practiceEntry?: PracticeEntry | null;
@@ -173,14 +161,12 @@ export function Applications({
   focus?: { id: string; n: number } | null;
   /** Open the shared resume editor from call setup or onboarding. */
   baseResumeRequest?: number;
-  /** Start a call for an explicitly selected interview. */
-  onStartInterview?: (interviewId: string) => void;
 }) {
   const [practicing, setPracticing] = useState(false);
   const [practiceOpened, setPracticeOpened] = useState(false);
   useEffect(() => { if (practiceEntry) { setPracticing(true); setPracticeOpened(true); } }, [practiceEntry?.n]);
   useEffect(() => { if (focus || baseResumeRequest) setPracticing(false); }, [focus?.n, baseResumeRequest]);
-  const { applications, interviews, error, reload } = useCatalog(active && !practicing);
+  const { applications, error, reload } = useCatalog(active && !practicing);
   const [selected, setSelected] = useState<string | null>(focus?.id ?? null);
   const [adding, setAdding] = useState(false);
   const [pulling, setPulling] = useState(false);
@@ -222,8 +208,7 @@ export function Applications({
         <section className="apps-detail prep-detail" aria-label="Application">
           {selected ? <ApplicationView key={selected} id={selected}
             stamp={listStamp(applications?.find((a) => a.id === selected))}
-            interviews={(interviews ?? []).filter((i) => i.job_id === selected)}
-            onStartInterview={onStartInterview} onBack={() => setSelected(null)} onChanged={reload}
+            onBack={() => setSelected(null)} onChanged={reload}
             onDeleted={() => { setSelected(null); void reload(); }}
           /> : applications && applications.length > 0 ? <EmptyState icon={<Icon name="briefcase" size={28} />} title="Choose an application">Its resume and job description stay together here.</EmptyState> : null}
         </section>
@@ -389,11 +374,9 @@ export function listStamp(a: ApplicationItem | undefined): string {
   return JSON.stringify([a.updated_at, a.pack?.pack_id ?? null, a.pack?.available ?? null, a.resume?.version_id ?? null, a.resume?.label ?? null, a.resume?.status ?? null, a.career_os?.pulled_at ?? null]);
 }
 
-function ApplicationView({ id, stamp, interviews, onStartInterview, onBack, onChanged, onDeleted }: {
+function ApplicationView({ id, stamp, onBack, onChanged, onDeleted }: {
   id: string;
   stamp: string;
-  interviews: InterviewItem[];
-  onStartInterview?: (interviewId: string) => void;
   onBack: () => void;
   onChanged: () => void;
   onDeleted: () => void;
@@ -402,7 +385,6 @@ function ApplicationView({ id, stamp, interviews, onStartInterview, onBack, onCh
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [scheduling, setScheduling] = useState(false);
   const load = useCallback(async (policy?: ReadPolicy) => {
     try { setApp(await rest.application(id, policy)); setError(null); }
     catch (e) { setError(String(e)); return false; }
@@ -425,7 +407,6 @@ function ApplicationView({ id, stamp, interviews, onStartInterview, onBack, onCh
           <Button size="sm" onClick={() => openAsk({ kind: "application", id: app.id })}>Ask about this role</Button>
           <Button size="sm" onClick={() => setEditing(!editing)} aria-expanded={editing} aria-label="Edit application">Edit</Button>
           <Menu label="Application actions" trigger="⋯" items={[
-            { label: "Schedule interview…", onSelect: () => setScheduling(true) }, "separator",
             { label: "Delete application…", danger: true, onSelect: () => setDeleting(true) },
           ]} />
         </div>
@@ -434,8 +415,6 @@ function ApplicationView({ id, stamp, interviews, onStartInterview, onBack, onCh
       <ResumeSection app={app} onSaved={saved} />
       <JobDescription app={app} onSaved={saved} />
       <ApplicationNotes app={app} onSaved={saved} />
-      <InterviewSection interviews={interviews} onStartInterview={onStartInterview} onSchedule={() => setScheduling(true)} />
-      <ScheduleInterview open={scheduling} onOpenChange={setScheduling} app={app} onScheduled={onChanged} />
     </> : !error && <div className="ui-skeleton-list" aria-busy="true"><span className="ui-visually-hidden" role="status">Loading the application…</span></div>}
     <ConfirmDialog open={deleting} onOpenChange={setDeleting} title={`Delete ${app?.company ?? "this application"}?`} confirmLabel="Delete application" onConfirm={async () => { await rest.deleteApplication(id); onDeleted(); }}>
       Its tailored resumes and its interviews are deleted too.
@@ -582,77 +561,4 @@ function ResumeSection({ app, onSaved }: { app: ApplicationDetail; onSaved: (a: 
       if (!deleting) return; await rest.deleteResume(deleting.id); onSaved(await rest.application(app.id)); toast({ tone: "success", text: "Resume deleted." });
     }}>This application will use its next available resume.</ConfirmDialog>
   </section>;
-}
-
-function InterviewSection({ interviews, onSchedule, onStartInterview }: { interviews: InterviewItem[]; onSchedule: () => void; onStartInterview?: (id: string) => void }) {
-  const sorted = [...interviews].sort((a, b) => Date.parse(b.starts_at) - Date.parse(a.starts_at));
-  const upcomingIds = new Set(upcoming(interviews).map(i => i.id));
-  return <section className="prep-section" aria-label="Interviews">
-    <div className="prep-section-head"><h3>Interviews</h3><Button size="sm" onClick={onSchedule}>Schedule interview…</Button></div>
-    {sorted.length === 0 ? <p className="prep-muted">No interviews scheduled.</p> : <List label="Interviews" className="prep-interviews">{sorted.map(i => <ListRow key={i.id} className={upcomingIds.has(i.id) ? undefined : "is-past"} title={roundLabel(i.round)} meta={when(i.starts_at)} trailing={<>{!upcomingIds.has(i.id) && <Badge tone="neutral">Past</Badge>}{onStartInterview && <Button size="sm" onClick={() => onStartInterview(i.id)} aria-label={`Start a call for ${i.company ?? ""} ${roundLabel(i.round)}`}>Start call</Button>}</>} />)}</List>}
-  </section>;
-}
-
-function ScheduleInterview({ open, onOpenChange, app, onScheduled }: { open: boolean; onOpenChange: (o: boolean) => void; app: ApplicationDetail; onScheduled: () => void }) {
-  const [round, setRound] = useState<Round>("technical");
-  const [startsAt, setStartsAt] = useState(soon);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const toast = useToast();
-  useEffect(() => {
-    if (open) {
-      setStartsAt(soon());
-      setError(null);
-    }
-  }, [open]);
-  const schedule = async () => {
-    const at = new Date(startsAt);
-    if (Number.isNaN(at.getTime())) {
-      setError("Pick a date and time.");
-      return;
-    }
-    setBusy(true);
-    try {
-      await rest.scheduleInterview(app.id, round, at.toISOString());
-      toast({ tone: "success", text: "Scheduled. Its pack is being built for the round." });
-      onOpenChange(false);
-      onScheduled();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      size="sm"
-      title="Schedule interview"
-      description={`${app.company} · ${app.role}`}
-      footer={
-        <>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button variant="primary" loading={busy} onClick={schedule}>
-            Schedule
-          </Button>
-        </>
-      }
-    >
-      <Field label="Round">
-        <Select value={round} onChange={(e) => setRound(e.target.value as Round)}>
-          {ROUNDS.map(([v, l]) => (
-            <option key={v} value={v}>
-              {l}
-            </option>
-          ))}
-        </Select>
-      </Field>
-      <Field label="Starts" error={error}>
-        <Input type="datetime-local" value={startsAt} onChange={(e) => setStartsAt(e.target.value)} />
-      </Field>
-    </Dialog>
-  );
 }

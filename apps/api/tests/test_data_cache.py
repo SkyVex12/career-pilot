@@ -1,8 +1,10 @@
 """Conditional reads, committed delta ordering and scope/deletion boundaries."""
 
 import asyncio
+import base64
+import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -191,6 +193,77 @@ async def test_history_ties_and_live_privacy_do_not_truncate_pagination(api: Api
             break
         params = {"limit": 2, "cursor": page["next_cursor"]}
     assert seen == sorted(set(ids) - {hidden}, reverse=True)
+
+
+async def test_history_filters_counts_and_bidirectional_cursors(api: Api):
+    uid, headers = api.user()
+    other, other_headers = api.user()
+    for auth in (headers, other_headers):
+        assert (await api.client.get("/v1/me", headers=auth)).status_code == 200
+    at = datetime(2026, 11, 20, tzinfo=UTC)
+    later = at + timedelta(days=1)
+    meeting, standup, interview, live, hidden = [uuid4() for _ in range(5)]
+    await api.admin.executemany(
+        "insert into app.sessions (id,user_id,mode,started_at,ended_at,private_context_account_id,"
+        "store_transcript) values ($1,$2,$3,$4,$5,$6,false)",
+        [
+            (meeting, uid, "meeting", at, at, uid),
+            (standup, uid, "standup", at, at, None),
+            (interview, uid, "interview", later, later, None),
+            (live, uid, "interview", later, None, None),
+            (hidden, uid, "meeting", later, None, other),
+            (uuid4(), other, "interview", later, None, None),
+        ],
+    )
+    path = "/v1/sessions"
+    selection = {"state": "completed", "kind": "work", "limit": 1, "include_counts": "true"}
+    for order in ("oldest", "newest"):
+        params = {**selection, "order": order}
+        expected = sorted([str(meeting), str(standup)], reverse=order == "newest")
+        first = (await api.client.get(path, params=params, headers=headers)).json()
+        assert first["counts"] == {"total": 4, "completed": 3, "active": 1}
+        assert [s["id"] for s in first["sessions"]] == expected[:1]
+        next_params = {**params, "cursor": first["next_cursor"]}
+        second = (await api.client.get(path, params=next_params, headers=headers)).json()
+        assert [s["id"] for s in second["sessions"]] == expected[1:]
+        assert second["next_cursor"] is None
+        assert "counts" not in second
+        for changed in (
+            {"order": "oldest" if order == "newest" else "newest"},
+            {"state": "all"},
+            {"kind": "all"},
+        ):
+            wrong = await api.client.get(path, headers=headers, params={**next_params, **changed})
+            assert wrong.status_code == 422
+        assert (
+            await api.client.get(path, headers=other_headers, params=next_params)
+        ).status_code == 422
+
+    active = (
+        await api.client.get(path, headers=headers, params={"state": "active", "kind": "interview"})
+    ).json()
+    assert [s["id"] for s in active["sessions"]] == [str(live)]
+    assert "counts" not in active
+    empty = (
+        await api.client.get(path, headers=headers, params={**selection, "state": "active"})
+    ).json()
+    assert empty["sessions"] == []
+    assert empty["counts"]["total"] == 4
+
+    # Previous releases handed out four-field cursors and an optional timestamp-only bound.
+    tied = sorted([str(interview), str(live)], reverse=True)
+    legacy_value = [str(uid), str(uid), later.isoformat(), tied[0]]
+    cursor = base64.urlsafe_b64encode(json.dumps(legacy_value).encode()).decode().rstrip("=")
+    legacy = (await api.client.get(path, headers=headers, params={"cursor": cursor})).json()
+    older_ids = sorted([str(standup), str(meeting)], reverse=True)
+    assert [s["id"] for s in legacy["sessions"]] == [tied[1], *older_ids]
+    assert (
+        await api.client.get(path, headers=headers, params={"cursor": cursor, "state": "completed"})
+    ).status_code == 422
+    before = (
+        await api.client.get(path, headers=headers, params={"before": later.isoformat()})
+    ).json()
+    assert [s["id"] for s in before["sessions"]] == older_ids
 
 
 async def test_completed_session_etag_deletion_and_private_scope(api: Api):
