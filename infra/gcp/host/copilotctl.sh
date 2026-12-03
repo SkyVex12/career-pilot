@@ -306,37 +306,66 @@ asyncio.run(main())
 PY
 }
 
+wait_for_proxy_status() {
+  local expected=$1 code
+  for _ in $(seq 1 20); do
+    code=$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1/healthz || true)
+    [ "$code" = "$expected" ] && return 0
+    sleep 1
+  done
+  log "proxy did not confirm HTTP $expected on /healthz"
+  return 1
+}
+
 freeze_admission() {
   # Reload nginx to reject new HTTP/WebSocket requests without closing established calls.
   # If any existing call remains, the cutover aborts and restores the original configuration.
   [ "$(tag)" = none ] && return 0
   docker exec copilot-proxy sh -ec '
-    cp /etc/nginx/nginx.conf /tmp/copilot-before-cutover.conf
-    sed "/listen 80 default_server;/a\\        return 503;" /tmp/copilot-before-cutover.conf > /etc/nginx/nginx.conf
+    config=/etc/nginx/nginx.conf
+    backup=/tmp/copilot-before-cutover.conf
     nginx -t
-    nginx -s reload'
-  local code
-  for _ in $(seq 1 20); do
-    code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1/healthz || true)
-    [ "$code" = 503 ] && return 0
-    sleep 1
-  done
-  die "proxy did not confirm maintenance admission gate"
+    if grep -Eq "^[[:space:]]*return 503;[[:space:]]*$" "$config"; then
+      echo "admission is already gated; keeping the pre-cutover configuration" >&2
+      exit 1
+    fi
+    cat "$config" > "$backup.next"
+    mv "$backup.next" "$backup"
+    sed "/listen 80 default_server;/a\\        return 503;" "$backup" > "$config"
+    nginx -t
+    nginx -s reload' || return 1
+  wait_for_proxy_status 503
 }
 
 restore_admission() {
   [ "$(tag)" = none ] && return 0
   docker exec copilot-proxy sh -ec '
-    if [ -f /tmp/copilot-before-cutover.conf ]; then
-      cp /tmp/copilot-before-cutover.conf /etc/nginx/nginx.conf
-      nginx -t && nginx -s reload
-    fi'
+    backup=/tmp/copilot-before-cutover.conf
+    if [ -f "$backup" ]; then
+      test -s "$backup"
+      if grep -Eq "^[[:space:]]*return 503;[[:space:]]*$" "$backup"; then exit 1; fi
+      nginx -t -c "$backup"
+      # The live config may be a single-file bind mount. Keep the mounted inode.
+      cat "$backup" > /etc/nginx/nginx.conf
+      nginx -t
+      nginx -s reload
+    else
+      nginx -t
+    fi' || return 1
+  wait_for_proxy_status 200 || return 1
+  docker exec copilot-proxy sh -ec 'rm -f /tmp/copilot-before-cutover.conf'
 }
 
 assert_drained() {
-  local connections pending key keys_file=$RUN/cutover-log-keys
-  connections=$(ss -Htn state established '( sport = :8081 )' | wc -l)
-  [ "$connections" -eq 0 ] || die "active gateway connections remain; finish calls before cutover"
+  local attempts=${1:-1} connections pending key keys_file=$RUN/cutover-log-keys
+  # Gateway health checks also briefly establish TCP connections on this port.
+  while :; do
+    connections=$(ss -Htn state established '( sport = :8081 )') || die "could not inspect gateway connections"
+    [ -z "$connections" ] && break
+    [ "$attempts" -gt 1 ] || die "active gateway connections remain; finish calls before cutover"
+    attempts=$((attempts - 1))
+    sleep 1
+  done
   docker exec copilot-valkey valkey-cli --raw --scan --pattern 'sess:*:lease' > "$keys_file"
   [ ! -s "$keys_file" ] || die "session leases remain; finish or expire disconnected calls before cutover"
   docker exec copilot-valkey valkey-cli --raw --scan --pattern 'sess:*:log' > "$keys_file"
@@ -413,11 +442,14 @@ cutover_failed() {
         log "inspect $MAINTENANCE and $STATE/cutover-backup; no image-only rollback is safe"
         ;;
       *)
+        if [ "$CUTOVER_STOPPED" = false ] && ! restore_admission; then
+          cutover_phase admission-restore
+          log "admission restoration could not be verified; inspect the proxy and $MAINTENANCE before retrying"
+          exit "$result"
+        fi
         rm -f "$MAINTENANCE"
         if [ "$CUTOVER_STOPPED" = true ]; then
           [ "$CUTOVER_OLD" = none ] || systemctl start "${APP_SERVICES[@]/#/copilot-}"
-        else
-          restore_admission || true
         fi
         systemctl start copilot-scheduler.timer copilot-idle.timer copilot-backup.timer
         log "cutover aborted before live migration; old schema and services retained"
@@ -430,10 +462,11 @@ cutover_failed() {
 coordinated_deploy() (
   set -e
   CUTOVER_NEW=$1 CUTOVER_OLD=$(tag) CUTOVER_PHASE=admission CUTOVER_STOPPED=false
+  assert_drained 3
   trap cutover_failed EXIT
   cutover_phase admission
   freeze_admission
-  assert_drained
+  assert_drained 5
   cutover_phase quiesce
   CUTOVER_STOPPED=true
   stop_writers
