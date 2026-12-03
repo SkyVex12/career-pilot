@@ -91,6 +91,7 @@ export interface SessionView {
   sessionId: string | null;
   connection: ConnectionState | null;
   stopped: StopReason | null;
+  allowanceMessage?: string;
   /** Reject queued server events until the native transport announces a live connection. */
   socketClosed: boolean;
   status: Record<string, { state: BadgeState; message: string }>;
@@ -342,6 +343,7 @@ export function reduce(s: SessionView, a: Action): SessionView {
     case "answer.error":
       return updateQuestion(s, m.question_id, (q) => q.cancelled || (q[m.pass].done && !(m.code === "cancelled" && q[m.pass].error === "incomplete_stream")) ? q : ({ ...q, [m.pass]: { ...q[m.pass], done: true, error: m.code, stream: undefined } }));
     case "error":
+      if (m.code === "no_minutes") s = { ...s, allowanceMessage: m.message };
       return log(s, `gateway error ${m.code}${m.fatal ? " (fatal)" : ""}: ${m.message}`);
     case "session.ready":
       return log({ ...s, deepAuto: m.deep_auto_types ?? null, spokenLanguage: m.spoken_language ?? s.spokenLanguage, languageSwitching: m.language_switching === true, languageResult: null }, `session ready, ${m.limits.max_minutes} min limit${m.me_audio ? ", your words live" : ""}`);

@@ -455,7 +455,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             <div className="call-notices" hidden={!full || mini.busy}>
               {mini.error && <Banner tone="danger">{mini.error}</Banner>}
               {!editor && tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
-              {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other call</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{stopMessage(stopped)}</Banner>}
+              {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other call</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
               {message && <Banner tone="danger">{message}</Banner>}
             </div>
             <div className="call-setup-grid">

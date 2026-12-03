@@ -1,8 +1,8 @@
 # Connected live usage and billing preparation
 
-Implemented as an additive application change on the existing deployment shape.
-Payment collection is not enabled. The app displays confirmed consumed minutes for every
-account, including internal testing accounts, without requiring a paid plan.
+The existing usage dashboard shows confirmed connected minutes. On gateways with HubRuby billing configured, admission to a live interview also requires an allowance. CoRuby resolves the signed-in payer's verified HubRuby user identity, reserves at most one minute at the published hourly Ruby rate and settles elapsed time to the second. A disconnect releases unused time. Each new attachment opens a new reservation after settling its predecessor. The gateway journals active time every five seconds and retries final settlements with the original operation ID after a process or network failure.
+
+A linked account with paid history always uses HubRuby. An expired, refunded or exhausted allowance stops the interview. A billing outage stops new service. A never-paid account may use its independently assigned CoRuby minutes. The configured allocation for a new account defaults to zero. Meetings, standups and no-call assessments have no published interview charge. See the gateway settings in [the Stage 0 deployment guide](../../infra/gcp/README.md#shared-ruby-allowance-for-live-interviews).
 
 ## What counts
 

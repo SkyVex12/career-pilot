@@ -22,6 +22,9 @@ class StopBeforeDrain(Exception):
 
 def host() -> Any:
     obj = cast(Any, object.__new__(Session))
+    obj.ws = None
+    obj.svc = SimpleNamespace(ruby_billing=None)
+    obj.ruby_clock = None
     obj.ending = False
     obj.lost = False
     obj._retention_failed = False
