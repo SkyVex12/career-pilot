@@ -2,7 +2,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { SessionDetail as Detail, SessionItem } from "../src/api";
+import type { HistorySession, SessionDetail as Detail, SessionItem } from "../src/api";
 import { CatalogProvider, useCatalog } from "../src/Applications";
 import { History, minutes, sessionLabels, statusBadge } from "../src/History";
 import { SessionNoteDrafts } from "../src/SessionNoteDrafts";
@@ -27,14 +27,14 @@ const call = (id: string, mode: SessionItem["mode"], title: string | null, statu
   status,
 });
 
-function routes(sessions: SessionItem[], next: string | null = null) {
+function routes(sessions: HistorySession[], next: string | null = null) {
   ipc.api("GET", /^\/sessions$/, (path) => (path.includes("before=") ? { sessions: [call("old", "meeting", "Older one")], next_before: null } : { sessions, next_before: next }));
   ipc.api("GET", /^\/employers$/, () => ({ employers: [{ id: "e1", name: "Fernhill Logistics" }] }));
   ipc.api("GET", /^\/sessions\/live$/, () => ({ sessions: [] }));
 }
 
-async function chooseKind(label: "Interviews" | "Work") {
-  await userEvent.click(screen.getByRole("combobox", { name: "Call type" }));
+async function chooseKind(label: "Interviews" | "Mock interviews" | "Work") {
+  await userEvent.click(screen.getByRole("combobox", { name: "Session type" }));
   await userEvent.click(screen.getByRole("option", { name: label }));
 }
 
@@ -46,6 +46,118 @@ const view = (props: Partial<Parameters<typeof History>[0]> = {}) =>
   );
 
 describe("History list", () => {
+  const mockRow: HistorySession = {
+    ...call("shared-id", "interview", "Team leadership"), mode: "mock_interview",
+    practice_status: "finished", billed_seconds: 0, elapsed_seconds: 128,
+    job_title: "Engineering lead", company: "Northwind",
+  };
+  const mockSession = {
+    id: mockRow.id, status: "finished", setup: { topic: "Team leadership" },
+    created_at: iso, elapsed_seconds: 128, spoken_language: "en", sources: [],
+    questions: [{ id: "q1", text: "How did you resolve a disagreement?", kind: "experience",
+      saved_for_later: false, assistance: [], source: { kind: "transcript", id: "source-1" },
+      attempts: [{ id: "a1", answer: "I asked each teammate for their perspective.", assistance: [],
+        feedback: { rubric_version: "v1", dimensions: { clarity: 3 }, strengths: ["Clear example"],
+          improvements: [], excerpts: [], uncertainty: [] },
+        comparison: { comparable: false, note: "Coaching conditions differ.", summary: "Your evidence is more concrete.",
+          improvements: ["Added a measured outcome."], remaining_gaps: ["Explain the other option."],
+          evidence: { previous: ["It worked."], current: ["Twice as many users."] },
+          dimensions: { evidence: { previous: 1, current: 3 } } } }] }],
+  };
+  it("reviews a mock in the shared list and detail, with its transcript and feedback, even when two session types share an id", async () => {
+    routes([call(mockRow.id, "meeting", "Planning"), mockRow]);
+    ipc.api("GET", /^\/practice\/sessions\/shared-id$/, () => mockSession);
+    ipc.api("GET", /^\/ask\/sources\/transcript\/source-1$/, () => ({ content: "Original interview question." }));
+    ipc.api("POST", /^\/practice\/sessions\/shared-id\/actions$/, () => ({
+      ...mockSession, questions: [{ ...mockSession.questions[0], saved_for_later: true }],
+    }));
+    view();
+    const list = await screen.findByRole("list", { name: "Session history" });
+    expect(within(list).getAllByRole("button")).toHaveLength(2);
+    expect(within(list).getByRole("button", { name: /Planning/ })).toHaveTextContent("Work");
+    const mock = within(list).getByRole("button", { name: /Team leadership/ });
+    expect(mock).toHaveTextContent("Northwind · Engineering lead · Mock interview");
+    expect(mock).toHaveTextContent("2 min");
+    expect(mock).toHaveTextContent("Completed");
+    await chooseKind("Mock interviews");
+    expect(within(list).queryByText("Planning")).toBeNull();
+    await userEvent.click(mock);
+    await screen.findByRole("heading", { name: "Team leadership" });
+    expect(await screen.findByRole("tablist", { name: "Session review" })).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: /history/i })).toBeNull();
+    expect(ipc.apiCalls("POST")).toHaveLength(0);
+    await userEvent.click(screen.getByRole("button", { name: "View original transcript" }));
+    expect(await within(screen.getByRole("dialog")).findByText("Original interview question.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save question" }));
+    expect(await screen.findByRole("button", { name: "Saved question", pressed: true })).toBeVisible();
+    await userEvent.click(screen.getByRole("tab", { name: "Transcript" }));
+    expect(screen.getByText("Interviewer")).toBeVisible();
+    expect(screen.getByText("You")).toBeVisible();
+    expect(screen.getByText(mockSession.questions[0].attempts[0].answer)).toBeVisible();
+    await userEvent.click(screen.getByRole("tab", { name: "Feedback" }));
+    expect(screen.getByText("Clear example")).toBeVisible();
+    await userEvent.click(screen.getByText("Progress since the previous attempt"));
+    expect(screen.getByText("Coaching conditions differ.")).toBeVisible();
+    expect(screen.getByText("Added a measured outcome.")).toBeVisible();
+    expect(screen.getByText("Explain the other option.")).toBeVisible();
+    expect(ipc.apiCalls("GET").some(r => r.path === "/sessions/shared-id")).toBe(false);
+    await userEvent.click(screen.getByRole("button", { name: "← Session history" }));
+    expect(await screen.findByRole("button", { name: /Team leadership/ })).toBeVisible();
+    expect(screen.queryByText("Planning")).toBeNull();
+  });
+
+  it("opens a just-finished interview outside the loaded page once and returns to the same history filters", async () => {
+    routes([]);
+    ipc.api("GET", /^\/practice\/sessions\/shared-id$/, () => ({ ...mockSession, status: "paused" }));
+    const resume = vi.fn();
+    window.addEventListener("copilot:open-practice", resume);
+    try {
+      const mount = view({ focusMock: { id: mockRow.id, n: 1 } });
+      await userEvent.click(await screen.findByRole("button", { name: "Resume interview" }));
+      expect(resume.mock.calls[0][0].detail).toEqual({ session_id: mockRow.id });
+      await userEvent.click(screen.getByRole("button", { name: "Retry question" }));
+      expect(resume.mock.calls[1][0].detail).toEqual({ session_id: mockRow.id, question_id: "q1" });
+      await userEvent.click(screen.getByRole("button", { name: "← Session history" }));
+      mount.rerender(<ToastProvider><History running={false} liveId={null} onOpenLive={async () => {}} focusMock={{ id: mockRow.id, n: 1 }} /></ToastProvider>);
+      expect(await screen.findByRole("heading", { name: "Session history" })).toBeVisible();
+      expect(screen.queryByRole("tab", { name: "Transcript" })).toBeNull();
+    } finally {
+      window.removeEventListener("copilot:open-practice", resume);
+    }
+  });
+
+  it("confirms deletion and refreshes the combined list via the mock-specific endpoint", async () => {
+    let removed = false;
+    routes([]);
+    ipc.api("GET", /^\/sessions$/, () => ({ sessions: removed ? [] : [mockRow], next_before: null }));
+    ipc.api("GET", /^\/practice\/sessions\/shared-id$/, () => mockSession);
+    ipc.api("DELETE", /^\/practice\/sessions\/shared-id$/, () => { removed = true; return null; });
+    view();
+    await userEvent.click(await screen.findByRole("button", { name: /Team leadership/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "More actions" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete session…" }));
+    expect(ipc.apiCalls("DELETE")).toEqual([]);
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete session" }));
+    expect(await screen.findByRole("heading", { name: "No sessions yet" })).toBeVisible();
+    expect(ipc.apiCalls("DELETE")[0].path).toBe("/practice/sessions/shared-id");
+  });
+
+  it("discards an outstanding source read when another mock interview opens", async () => {
+    routes([]);
+    let resolve!: (value: unknown) => void;
+    ipc.api("GET", /^\/practice\/sessions\/shared-id$/, () => mockSession);
+    ipc.api("GET", /^\/practice\/sessions\/next$/, () => ({ ...mockSession, id: "next", setup: { topic: "Next interview" } }));
+    ipc.api("GET", /^\/ask\/sources\/transcript\/source-1$/, () => new Promise(done => { resolve = done; }));
+    const mount = view({ focusMock: { id: mockRow.id, n: 1 } });
+    await userEvent.click(await screen.findByRole("button", { name: "View original transcript" }));
+    await waitFor(() => expect(resolve).toBeDefined());
+    mount.rerender(<ToastProvider><History running={false} liveId={null} onOpenLive={async () => {}} focusMock={{ id: "next", n: 2 }} /></ToastProvider>);
+    await screen.findByRole("heading", { name: "Next interview" });
+    await act(async () => resolve({ content: "Old source excerpt" }));
+    expect(screen.queryByText("Old source excerpt")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
   it("returns to the list after switching tabs and preserves an unfinished note when the call is reopened", async () => {
     routes([call("s1", "interview", "Northwind technical")]);
     ipc.api("GET", /^\/sessions\/s1$/, () => ({ ...call("s1", "interview", "Northwind technical"), questions: 6, notes: "", outputs: { summary: "It went well." } }));
@@ -53,26 +165,26 @@ describe("History list", () => {
     const result = render(tree(true));
     await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
     await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
-    await userEvent.type(screen.getByRole("textbox", { name: "Call notes" }), "Follow up next week");
+    await userEvent.type(screen.getByRole("textbox", { name: "Session notes" }), "Follow up next week");
     result.rerender(tree(false));
     result.rerender(tree(true));
-    expect(await screen.findByRole("heading", { name: "Past calls" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Session history" })).toBeVisible();
     expect(screen.queryByRole("tab", { name: "Notes" })).not.toBeInTheDocument();
     await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
     await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
-    expect(screen.getByRole("textbox", { name: "Call notes" })).toHaveValue("Follow up next week");
+    expect(screen.getByRole("textbox", { name: "Session notes" })).toHaveValue("Follow up next week");
     expect(ipc.apiCalls().some(c => c.method === "PUT")).toBe(false);
     // Drafts never cross an account/profile boundary.
     result.rerender(tree(true, "account-b"));
     await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
     await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
-    expect(screen.getByRole("textbox", { name: "Call notes" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Session notes" })).toHaveValue("");
   });
 
   it("loading: a skeleton in the list's place", () => {
     ipc.api("GET", /.*/, () => pending());
     view();
-    expect(screen.getByRole("status")).toHaveTextContent("Loading calls");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading sessions");
   });
 
   it("error: what failed and a Retry that loads again", async () => {
@@ -92,7 +204,7 @@ describe("History list", () => {
   it("empty: says what will appear", async () => {
     routes([]);
     view();
-    expect(await screen.findByRole("heading", { name: "No calls yet" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "No sessions yet" })).toBeInTheDocument();
   });
 
   it("signed out: asks to sign in, calls nothing", async () => {
@@ -106,12 +218,12 @@ describe("History list", () => {
   it("loaded: rows in words, filters, older calls", async () => {
     routes([call("s1", "interview", "Northwind technical"), call("s2", "standup", null, "processing", "e1")], "cursor");
     view();
-    const list = await screen.findByRole("list", { name: "Past calls" });
+    const list = await screen.findByRole("list", { name: "Session history" });
     expect(within(list).getByText("Northwind technical")).toBeInTheDocument();
     expect(await within(list).findByRole("button", { name: /Standup Fernhill Logistics/ })).toBeInTheDocument();
     expect(within(list).getByText("Processing")).toBeInTheDocument();
-    const summary = screen.getByRole("group", { name: "Loaded call summary" });
-    expect(summary).toHaveTextContent("2 calls loaded");
+    const summary = screen.getByRole("group", { name: "Loaded session summary" });
+    expect(summary).toHaveTextContent("2 sessions loaded");
     expect(summary).toHaveTextContent("2 completed");
     expect(ipc.apiCalls().some(c => c.path.startsWith("/usage"))).toBe(false);
 
@@ -121,7 +233,7 @@ describe("History list", () => {
     expect(screen.queryByText("Northwind technical")).not.toBeInTheDocument();
     expect(screen.getByText("Standup")).toBeVisible();
 
-    await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load older sessions" }));
     expect(await screen.findByText("Older one")).toBeInTheDocument();
     expect(screen.getByText("Standup")).toBeVisible();
     await chooseKind("Interviews");
@@ -138,8 +250,8 @@ describe("History list", () => {
     await userEvent.click(await screen.findByRole("button", { name: /Northwind technical/ }));
     expect(await screen.findByRole("heading", { name: "Northwind technical" })).toBeInTheDocument();
     expect(await screen.findByText("It went well.")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "← Past calls" }));
-    expect(await screen.findByRole("list", { name: "Past calls" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "← Session history" }));
+    expect(await screen.findByRole("list", { name: "Session history" })).toBeInTheDocument();
   });
 
   it("shows and searches the exact role and meeting names for calls at the same company", async () => {
@@ -149,13 +261,13 @@ describe("History list", () => {
     ipc.api("GET", /^\/sessions\/s1$/, () => ({ ...interview, questions: 0, outputs: {} }));
     ipc.api("GET", /^\/sessions\/live$/, () => ({ sessions: [{ ...meeting, connected: true }] }));
     view();
-    const list = await screen.findByRole("list", { name: "Past calls" });
+    const list = await screen.findByRole("list", { name: "Session history" });
     expect(within(list).getByTitle(interview.job_title)).toHaveTextContent(interview.job_title);
     expect(within(list).getByTitle("Q4 design review")).toHaveTextContent("Q4 design review");
     expect(await screen.findByText("Live now: Q4 design review")).toBeVisible();
-    expect(within(list).getByText("Northwind · Staff Designer · Meeting")).toBeVisible();
+    expect(within(list).getByText("Northwind · Staff Designer · Work")).toBeVisible();
 
-    const search = screen.getByRole("searchbox", { name: "Search past calls" });
+    const search = screen.getByRole("searchbox", { name: "Search sessions" });
     await userEvent.type(search, "designer northwind");
     expect(within(list).getAllByRole("button")).toHaveLength(1);
     expect(within(list).getByTitle("Q4 design review")).toBeVisible();
@@ -186,7 +298,7 @@ describe("History list", () => {
     const result = render(tree(true));
     await screen.findByText("Catalog loaded");
     result.rerender(tree(false));
-    const list = await screen.findByRole("list", { name: "Past calls" });
+    const list = await screen.findByRole("list", { name: "Session history" });
     expect(within(list).getByTitle("Lead Product Designer")).toBeVisible();
     expect(await within(list).findByTitle("Support Lead")).toBeVisible();
     expect(within(list).getByRole("button", { name: /Private meeting/ })).not.toHaveTextContent(/Fernhill|Support Lead/);
@@ -213,22 +325,22 @@ describe("History list", () => {
     });
     view();
     await screen.findByText("Recent interview");
-    const summary = screen.getByRole("group", { name: "Call summary" });
-    expect(summary).toHaveTextContent("80 calls");
+    const summary = screen.getByRole("group", { name: "Session summary" });
+    expect(summary).toHaveTextContent("80 sessions");
     expect(summary).toHaveTextContent("78 completed");
     expect(summary).toHaveTextContent("2 active");
-    await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load older sessions" }));
     await screen.findByText("Kickoff");
-    expect(summary).toHaveTextContent("80 calls");
+    expect(summary).toHaveTextContent("80 sessions");
     await userEvent.click(screen.getByRole("radio", { name: "Active" }));
     await screen.findByText("Current call");
     expect(screen.queryByText("Kickoff")).toBeNull();
-    expect(summary).toHaveTextContent("80 calls");
+    expect(summary).toHaveTextContent("80 sessions");
     await userEvent.click(screen.getByRole("radio", { name: "Completed" }));
     await screen.findByText("Recent interview");
     await userEvent.click(screen.getByRole("button", { name: "Sort by date: newest first" }));
     await screen.findByText("Kickoff");
-    expect(screen.getByRole("button", { name: "Load newer calls" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Load newer sessions" })).toBeVisible();
     const requests = ipc.apiCalls().filter(c => c.path.startsWith("/sessions?"));
     expect(requests[requests.length - 1].path).toContain("state=completed");
     expect(requests[requests.length - 1].path).toContain("order=oldest");
@@ -251,11 +363,11 @@ describe("History list", () => {
     });
     view();
     await screen.findByText("Budget review");
-    await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load older sessions" }));
     await screen.findByText("Planning");
     await userEvent.click(screen.getByRole("radio", { name: "Completed" }));
     await userEvent.click(screen.getByRole("button", { name: "Sort by date: newest first" }));
-    const rows = () => within(screen.getByRole("list", { name: "Past calls" })).queryAllByRole("button");
+    const rows = () => within(screen.getByRole("list", { name: "Session history" })).queryAllByRole("button");
     expect(rows()).toHaveLength(2);
     expect(rows()[0]).toHaveTextContent("Planning");
     expect(ipc.apiCalls().filter(c => c.path.startsWith("/sessions?"))).toHaveLength(2);
@@ -278,7 +390,7 @@ describe("History list", () => {
     ended = true;
     mounted.rerender(<ToastProvider><History running={false} liveId={null} onOpenLive={async () => {}} /></ToastProvider>);
     await screen.findByText("Processing");
-    expect(screen.getByRole("group", { name: "Call summary" })).toHaveTextContent("1 completed");
+    expect(screen.getByRole("group", { name: "Session summary" })).toHaveTextContent("1 completed");
     const reads = ipc.calls.filter(c => c.cmd === "api_call" && String(c.args.path).startsWith("/sessions?"));
     expect(reads[reads.length - 1].args).toMatchObject({ refresh: true, wake: false });
   });
@@ -290,29 +402,29 @@ describe("History list", () => {
     } : { sessions: [call("new", "meeting", "Newest call")], next_before: null, next_cursor: "opaque" });
     view();
     await screen.findByText("Newest call");
-    await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load older sessions" }));
     await screen.findByText("Older call");
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).not.toBeDisabled());
     expect(screen.getByText("Older call")).toBeVisible();
     const reads = ipc.calls.filter(call => call.cmd === "api_call" && String(call.args.path).startsWith("/sessions?"));
-    expect(reads.map(call => call.args.path)).toEqual(["/sessions?limit=20&include_counts=true", "/sessions?limit=20&cursor=opaque", "/sessions?limit=20&include_counts=true", "/sessions?limit=20&cursor=opaque"]);
+    expect(reads.map(call => call.args.path)).toEqual(["/sessions?limit=20&include_counts=true&include_mock=true", "/sessions?limit=20&cursor=opaque&include_mock=true", "/sessions?limit=20&include_counts=true&include_mock=true", "/sessions?limit=20&cursor=opaque&include_mock=true"]);
     expect(reads.slice(-2).every(call => call.args.refresh === true)).toBe(true);
   });
 
   it("searches loaded calls and keeps older calls reachable with a filter", async () => {
     routes([call("s1", "interview", "Northwind technical"), call("s2", "standup", null, "ready", "e1")], "cursor");
     view();
-    await screen.findByRole("list", { name: "Past calls" });
-    await userEvent.type(screen.getByRole("searchbox", { name: "Search past calls" }), "Fernhill");
+    await screen.findByRole("list", { name: "Session history" });
+    await userEvent.type(screen.getByRole("searchbox", { name: "Search sessions" }), "Fernhill");
     expect(screen.queryByText("Northwind technical")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Standup Fernhill Logistics/ })).toBeInTheDocument();
     await chooseKind("Interviews");
-    expect(screen.getByRole("heading", { name: "No matching calls" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Load older calls" })).toBeEnabled();
+    expect(screen.getByRole("heading", { name: "No matching sessions" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load older sessions" })).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
     await chooseKind("Work");
-    await userEvent.click(screen.getByRole("button", { name: "Load older calls" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load older sessions" }));
     expect(await screen.findByText("Older one")).toBeInTheDocument();
   });
 });
@@ -425,7 +537,7 @@ describe("A call's detail", () => {
     ipc.api("GET", /^\/sessions\/s1$/, () => ready({ store_transcript: false }));
     render(<SessionDetail sessionId="s1" />);
     expect(await screen.findByText(/transcript was not stored/)).toBeInTheDocument();
-    expect(screen.getByRole("tablist", { name: "Call review" })).toBeInTheDocument();
+    expect(screen.getByRole("tablist", { name: "Session review" })).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Transcript" })).not.toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Replay" })).not.toBeInTheDocument();
     expect(ipc.apiCalls().some((c) => c.path.endsWith("/replay"))).toBe(false);
@@ -438,22 +550,22 @@ describe("A call's detail", () => {
     const view = render(<SessionDetail sessionId="s1" />);
     await screen.findByText("Summary text.");
     await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    expect(screen.getByLabelText("Call notes")).toHaveValue("Original note");
-    await userEvent.type(screen.getByLabelText("Call notes"), " + follow up");
+    expect(screen.getByLabelText("Session notes")).toHaveValue("Original note");
+    await userEvent.type(screen.getByLabelText("Session notes"), " + follow up");
     await userEvent.click(screen.getByRole("tab", { name: "Summary" }));
     await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    expect(screen.getByLabelText("Call notes")).toHaveValue("Original note + follow up");
+    expect(screen.getByLabelText("Session notes")).toHaveValue("Original note + follow up");
     await userEvent.click(screen.getByRole("button", { name: "Save notes" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Save notes" })).toBeDisabled());
     expect(ipc.apiCalls("PUT")[0]).toMatchObject({ path: "/sessions/s1/notes", body: { text: "Original note + follow up" } });
-    await userEvent.type(screen.getByLabelText("Call notes"), " discard this");
+    await userEvent.type(screen.getByLabelText("Session notes"), " discard this");
     await userEvent.click(screen.getByRole("button", { name: "Discard" }));
-    expect(screen.getByLabelText("Call notes")).toHaveValue(saved);
+    expect(screen.getByLabelText("Session notes")).toHaveValue(saved);
     view.unmount();
     render(<SessionDetail sessionId="s1" />);
     await screen.findByText("Summary text.");
     await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    expect(screen.getByLabelText("Call notes")).toHaveValue(saved);
+    expect(screen.getByLabelText("Session notes")).toHaveValue(saved);
   });
 
   it("failed note saves preserve the draft and Retry saves it", async () => {
@@ -466,10 +578,10 @@ describe("A call's detail", () => {
     render(<SessionDetail sessionId="s1" />);
     await screen.findByText("Summary text.");
     await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    await userEvent.type(screen.getByLabelText("Call notes"), "Keep this draft");
+    await userEvent.type(screen.getByLabelText("Session notes"), "Keep this draft");
     await userEvent.click(screen.getByRole("button", { name: "Save notes" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Connection lost");
-    expect(screen.getByLabelText("Call notes")).toHaveValue("Keep this draft");
+    expect(screen.getByLabelText("Session notes")).toHaveValue("Keep this draft");
     fail = false;
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
@@ -477,7 +589,7 @@ describe("A call's detail", () => {
   });
 
   it("standup report opens first and feedback has its own tab", async () => {
-    ipc.api("GET", /^\/sessions\/s1$/, () => ready({ mode: "standup", store_transcript: false, outputs: { summary: "Call summary", standup_report: "Yesterday: finished migration.", feedback: "Keep the update short." } }));
+    ipc.api("GET", /^\/sessions\/s1$/, () => ready({ mode: "standup", store_transcript: false, outputs: { summary: "Session summary", standup_report: "Yesterday: finished migration.", feedback: "Keep the update short." } }));
     render(<SessionDetail sessionId="s1" />);
     expect(await screen.findByText("Yesterday: finished migration.")).toBeInTheDocument();
     expect(screen.queryByText("Keep the update short.")).not.toBeInTheDocument();
@@ -491,12 +603,12 @@ describe("A call's detail", () => {
     render(<SessionDetail sessionId="s1" onClose={() => { closed = true; }} />);
     await screen.findByText("Summary text.");
     await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    await userEvent.type(screen.getByLabelText("Call notes"), "Unsaved follow-up");
-    await userEvent.click(screen.getByRole("button", { name: "← Past calls" }));
+    await userEvent.type(screen.getByLabelText("Session notes"), "Unsaved follow-up");
+    await userEvent.click(screen.getByRole("button", { name: "← Session history" }));
     expect(closed).toBe(false);
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
-    expect(screen.getByLabelText("Call notes")).toHaveValue("Unsaved follow-up");
-    await userEvent.click(screen.getByRole("button", { name: "← Past calls" }));
+    expect(screen.getByLabelText("Session notes")).toHaveValue("Unsaved follow-up");
+    await userEvent.click(screen.getByRole("button", { name: "← Session history" }));
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard notes" }));
     await waitFor(() => expect(closed).toBe(true));
   });
@@ -507,11 +619,11 @@ describe("A call's detail", () => {
     const view = render(<SessionDetail sessionId="s1" />);
     await screen.findByText("Summary text.");
     await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    await userEvent.type(screen.getByLabelText("Call notes"), " extra");
+    await userEvent.type(screen.getByLabelText("Session notes"), " extra");
     view.rerender(<SessionDetail sessionId="s2" />);
     await screen.findByText("Second summary");
     await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    expect(screen.getByLabelText("Call notes")).toHaveValue("Second call");
+    expect(screen.getByLabelText("Session notes")).toHaveValue("Second call");
   });
 
   it("delete asks first, then deletes", async () => {
@@ -521,9 +633,9 @@ describe("A call's detail", () => {
     render(<SessionDetail sessionId="s1" onDeleted={() => (deleted = true)} />);
     await screen.findByText("Summary text.");
     await userEvent.click(screen.getByRole("button", { name: "More actions" }));
-    await userEvent.click(screen.getByRole("menuitem", { name: "Delete call…" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete session…" }));
     expect(ipc.apiCalls("DELETE")).toHaveLength(0);
-    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete call" }));
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete session" }));
     await waitFor(() => expect(deleted).toBe(true));
     expect(ipc.apiCalls("DELETE")[0].path).toBe("/sessions/s1");
   });
@@ -533,7 +645,7 @@ describe("History helpers", () => {
   it("titles, minutes and status in words", () => {
     expect(sessionLabels(call("a", "standup", null, "ready", "e1"), { company: "Fernhill" })).toEqual({ title: "Standup", context: "Fernhill" });
     expect(sessionLabels(call("a", "interview", null))).toEqual({ title: "Interview", context: "" });
-    expect(sessionLabels({ mode: "meeting", title: "  ", job_title: "Team Lead", company: "Fernhill" })).toEqual({ title: "Team Lead", context: "Fernhill · Meeting" });
+    expect(sessionLabels({ mode: "meeting", title: "  ", job_title: "Team Lead", company: "Fernhill" })).toEqual({ title: "Team Lead", context: "Fernhill · Work" });
     expect(minutes(call("a", "interview", null))).toBe("52 min");
     expect(minutes(call("a", "interview", null, "live"))).toBe("");
     expect(statusBadge("processing")).toEqual({ tone: "warning", text: "Processing" });
@@ -551,7 +663,7 @@ describe("History accessibility", () => {
     ipc.api("GET", /^\/sessions\/s1$/, () => ({ ...call("s1", "interview", "Northwind technical"), questions: 6, outputs: { summary: "It went well.", follow_up_email: "Hi" } }) satisfies Detail);
     ipc.api("GET", /^\/sessions\/s1\/replay$/, () => ({ session_id: "s1", stored: true, started_at: iso, segments: [], questions: [] }));
     view();
-    await screen.findByRole("list", { name: "Past calls" });
+    await screen.findByRole("list", { name: "Session history" });
     expect(await check()).toEqual([]);
     await userEvent.click(screen.getByRole("button", { name: /Northwind technical/ }));
     await screen.findByText("It went well.");
@@ -565,6 +677,6 @@ describe("History accessibility", () => {
     render(<SessionDetail sessionId="s1" />);
     expect(await screen.findByRole("heading", { name: "No conversation was captured" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Add call notes" }));
-    expect(await screen.findByLabelText("Call notes")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Add session notes" }));
+    expect(await screen.findByLabelText("Session notes")).toBeInTheDocument();
   });

@@ -196,7 +196,7 @@ export function HostAssistants({
     const timer = setTimeout(() => {
       setSharingRequest(null);
       setError(
-        "The host did not confirm this sharing change. Check the call connection and try again.",
+        "The host did not confirm this sharing change. Check the session connection and try again.",
       );
     }, 15000);
     return () => clearTimeout(timer);
@@ -334,7 +334,7 @@ export function HostAssistants({
           <Screen>
             <ScreenTitle
               title="Assistants"
-              subtitle="Invite someone to follow this call and help privately."
+              subtitle="Invite someone to follow this session and help privately."
               action={
                 <Button
                   label="Done"
@@ -526,7 +526,7 @@ export function HostAssistants({
             {recording ? (
               <Notice>
                 Pause the phone microphone before listening to assistant voice,
-                so it is not recorded into the call.
+                so it is not recorded into the session.
               </Notice>
             ) : null}
             {error ? <Notice tone="error">{error}</Notice> : null}

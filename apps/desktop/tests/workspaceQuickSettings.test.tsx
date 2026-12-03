@@ -102,7 +102,7 @@ it("confirms quit while a call runs, without quitting on Cancel", async () => {
   render(<WorkspaceQuickSettings running />);
   await open();
   await userEvent.click(screen.getByRole("button", { name: "Quit CoRuby" }));
-  const confirmation = screen.getByRole("alertdialog", { name: "Quit during a call?" });
+  const confirmation = screen.getByRole("alertdialog", { name: "Quit during a session?" });
   expect(ipc.calls.some(call => call.cmd === "quit_app")).toBe(false);
   await userEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
   expect(ipc.calls.some(call => call.cmd === "quit_app")).toBe(false);

@@ -47,6 +47,13 @@ export function Workspace({
     n: number;
   } | null>(null);
   const [interviewId, setInterviewId] = useState<string | undefined>();
+  const [historyInterviewId, setHistoryInterviewId] = useState<
+    string | undefined
+  >();
+  const [resumeEntry, setResumeEntry] = useState<{
+    id: string;
+    n: number;
+  } | null>(null);
   function ask(kind: "company" | "application" | "call", id: string) {
     setAskEntry((old) => ({ scope: { kind, id }, n: (old?.n ?? 0) + 1 }));
     onTab("Ask");
@@ -57,6 +64,7 @@ export function Workspace({
       : visited;
   useEffect(() => {
     if (tab !== "In-person") setInterviewId(undefined);
+    if (tab !== "History") setHistoryInterviewId(undefined);
     if (retained.includes(tab))
       setVisited((previous) =>
         previous.includes(tab) ? previous : [...previous, tab],
@@ -110,6 +118,11 @@ export function Workspace({
                 api={api}
                 imported={imported}
                 applicationEntry={applicationEntry}
+                resumeEntry={resumeEntry}
+                onHistory={(id) => {
+                  setHistoryInterviewId(id);
+                  onTab("History");
+                }}
                 visible={name === tab}
               />
             )}
@@ -124,6 +137,11 @@ export function Workspace({
             <History
               api={api}
               practice={onPractice}
+              initialInterviewId={historyInterviewId}
+              onContinueInterview={(id) => {
+                setResumeEntry((old) => ({ id, n: (old?.n ?? 0) + 1 }));
+                onTab("Practice");
+              }}
               onAsk={(id) => ask("call", id)}
             />
           )}

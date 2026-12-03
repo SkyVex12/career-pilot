@@ -54,11 +54,11 @@ it("opens Credits from the title bar with the keyboard and returns to the previo
   ipc.api("GET", /^\/sessions$/, () => ({ sessions: [], next_before: null }));
   ipc.api("GET", /^\/usage\/history$/, () => ({ items: [], next_cursor: null }));
   await setup([], () => settingsView({ account_scope: "scope-a" }));
-  await userEvent.click(await screen.findByRole("button", { name: "Past calls" }));
-  await userEvent.type(await screen.findByRole("searchbox", { name: "Search past calls" }), "Northwind");
+  await userEvent.click(await screen.findByRole("button", { name: "Session history" }));
+  await userEvent.type(await screen.findByRole("searchbox", { name: "Search sessions" }), "Northwind");
   expect(ipc.apiCalls().some(read => read.path.startsWith("/usage/history"))).toBe(false);
 
-  const credits = await screen.findByRole("button", { name: /Meeting credits, 83 min left/i });
+  const credits = await screen.findByRole("button", { name: /Session credits, 83 min left/i });
   expect(credits.tagName).toBe("BUTTON");
   act(() => credits.focus());
   await userEvent.keyboard("{Enter}");
@@ -67,8 +67,8 @@ it("opens Credits from the title bar with the keyboard and returns to the previo
   expect(await screen.findByRole("heading", { name: "No credit activity yet" })).toBeVisible();
   expect(ipc.calls.filter(c => c.cmd === "api_call" && String(c.args.path).startsWith("/usage/history")).map(c => c.args.accountScope)).toEqual(["scope-a"]);
   await userEvent.click(screen.getByRole("button", { name: "Back" }));
-  expect(await screen.findByRole("heading", { name: "Past calls" })).toBeVisible();
-  expect(screen.getByRole("searchbox", { name: "Search past calls" })).toHaveValue("Northwind");
+  expect(await screen.findByRole("heading", { name: "Session history" })).toBeVisible();
+  expect(screen.getByRole("searchbox", { name: "Search sessions" })).toHaveValue("Northwind");
   expect(credits).not.toHaveAttribute("aria-current");
 });
 
@@ -86,14 +86,14 @@ it("clears the previous account's balance and activity before the new account's 
   ipc.api("GET", /^\/usage\/history$/, path => account === "b" ? newPage : path.includes("cursor=") ? oldPage : firstPage);
   ipc.api("GET", /^\/usage\/totals$/, () => totals(account === "a" ? 83 : 4));
   await setup([], () => settingsView({ signed_in_as: `${account}@example.com`, account_scope: `scope-${account}` }));
-  const button = await screen.findByRole("button", { name: /Meeting credits, 83 min left/i });
+  const button = await screen.findByRole("button", { name: /Session credits, 83 min left/i });
   act(() => button.focus());
   await userEvent.keyboard(" ");
   expect(await screen.findByText("−7 min")).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Load more activity" }));
   account = "b";
   await act(() => emit("copilot://settings", "scope-b"));
-  await screen.findByRole("button", { name: /Meeting credits, 4 min left/i });
+  await screen.findByRole("button", { name: /Session credits, 4 min left/i });
   expect(screen.queryByText("−7 min")).not.toBeInTheDocument();
   expect(screen.queryByText("1 hr 23 min")).not.toBeInTheDocument();
   await act(async () => { completeOld(firstPage); });
@@ -177,7 +177,7 @@ it("restores compact bounds for the idle overlay's return-to-call event", async 
   await act(() => emit("copilot://open-call"));
   await waitFor(() => expect(surface).toHaveAttribute("data-mini", "full"));
   expect(screen.getByRole("button", { name: "Medium window" })).toBeVisible();
-  expect(screen.getByRole("button", { name: /^Start call/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /^Start session/ })).toBeVisible();
   expect(ipc.calls.some(call => ["start_session", "open_session", "end_session"].includes(call.cmd))).toBe(false);
 });
 
@@ -210,7 +210,7 @@ it("uses the latest native destination during a single pending expansion", async
   await restore.finish();
   await waitFor(() => expect(surface).toHaveAttribute("data-mini", "full"));
   expect(screen.queryByRole("heading", { name: "Settings" })).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: /^Start call/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /^Start session/ })).toBeVisible();
   expect(ipc.calls.filter(call => call.cmd === "plugin:window|set_size")).toHaveLength(before + 1);
 });
 
@@ -231,7 +231,7 @@ it.each(["toolbar", "dot"] as const)("restores %s bounds before the debug shortc
   const bounds = ipc.calls.filter(call => call.cmd === "plugin:window|set_size").slice(-1)[0]?.args.value;
   expect(JSON.parse(JSON.stringify(bounds))).toEqual({ Logical: { width: 648, height: 520 } });
   toggleDebug();
-  expect(await screen.findByRole("button", { name: /^Start call/ })).toBeVisible();
+  expect(await screen.findByRole("button", { name: /^Start session/ })).toBeVisible();
   expect(screen.queryByRole("heading", { name: "Debug" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Debug" })).not.toBeInTheDocument();
   expect(ipc.calls.filter(call => call.cmd === "plugin:window|set_size")).toHaveLength(before + 1);
@@ -266,7 +266,7 @@ it("toggles a pending debug destination back to Call without starting another re
   toggleDebug();
   expect(surface).toHaveAttribute("data-mini", "dot");
   await restore.finish();
-  expect(await screen.findByRole("button", { name: /^Start call/ })).toBeVisible();
+  expect(await screen.findByRole("button", { name: /^Start session/ })).toBeVisible();
   expect(surface).toHaveAttribute("data-mini", "full");
   expect(screen.queryByRole("heading", { name: "Debug" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Debug" })).not.toBeInTheDocument();
@@ -290,15 +290,15 @@ it("adds an application directly from Call and selects it for starting", async (
   await userEvent.click(within(dialog).getByRole("button", { name: "Add application" }));
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add application" })).not.toBeInTheDocument());
   expect(application).toHaveValue("a3");
-  expect(screen.getByRole("button", { name: "Call" })).toHaveAttribute("aria-current", "page");
-  expect(screen.getByRole("button", { name: "Start call" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Session" })).toHaveAttribute("aria-current", "page");
+  expect(screen.getByRole("button", { name: "Start session" })).toBeVisible();
 });
 
 it("places Calendar immediately after Call and loads calendar preparation", async () => {
   ipc.api("GET", /^\/calendars$/, () => ({ items: [] }));
   ipc.api("GET", /^\/meeting-preparation$/, () => ({ items: [], connections: [] }));
   await setup();
-  const call = screen.getByRole("button", { name: "Call" });
+  const call = screen.getByRole("button", { name: "Session" });
   const calendar = screen.getByRole("button", { name: "Calendar" });
   expect(call.compareDocumentPosition(calendar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [] }));
@@ -328,14 +328,14 @@ it.each(["Cancel", "Save context"])("keeps the ordinary Call draft and retires i
   await setup();
   const calendar = screen.getByRole("button", { name: "Calendar" });
   await userEvent.click(calendar);
-  await userEvent.click(await screen.findByRole("button", { name: "Start call" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
   await screen.findByText("Test audio disconnected");
 
   await userEvent.click(screen.getByRole("radio", { name: "Work" }));
   const original = screen.getByRole("textbox", { name: "Agenda" });
-  await userEvent.type(original, "My unsaved call agenda");
+  await userEvent.type(original, "My unsaved session agenda");
   await userEvent.click(calendar);
-  await userEvent.click(await screen.findByRole("button", { name: "Edit call context" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Edit session context" }));
   await screen.findByRole("heading", { name: event.title });
   expect(screen.getByRole("button", { name: "Medium window" })).toBeDisabled();
   expect(screen.getByRole("radio", { name: "Interview" })).toBeChecked();
@@ -346,19 +346,19 @@ it.each(["Cancel", "Save context"])("keeps the ordinary Call draft and retires i
   await userEvent.type(edited, "For the scheduled event");
   await userEvent.click(screen.getByRole("button", { name: finish }));
   await screen.findByRole("heading", { name: "Calendar" });
-  await userEvent.click(screen.getByRole("button", { name: "Call" }));
+  await userEvent.click(screen.getByRole("button", { name: "Session" }));
 
   expect(screen.getByRole("radio", { name: "Work" })).toBeChecked();
   expect(screen.getByRole("textbox", { name: "Agenda" })).toBe(original);
   expect(screen.getByRole("button", { name: "Medium window" })).toBeEnabled();
-  expect(original).toHaveValue("My unsaved call agenda");
+  expect(original).toHaveValue("My unsaved session agenda");
   expect(ipc.apiCalls("PUT")).toHaveLength(finish === "Cancel" ? 0 : 1);
   expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(1);
   ipc.handle("start_session", () => undefined);
-  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  await userEvent.click(screen.getByRole("button", { name: "Start session" }));
   await waitFor(() => expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(2));
   expect(ipc.calls.filter(call => call.cmd === "start_session")[1].args.request).toMatchObject({
-    mode: "meeting", agenda: "My unsaved call agenda", job_id: null,
+    mode: "meeting", agenda: "My unsaved session agenda", job_id: null,
   });
 });
 

@@ -20,7 +20,7 @@ it("opens the scope menu inside event details and returns focus there when dismi
   vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue(new DOMRect(40, 70, 500, 360));
   const editBounds = vi.spyOn(edit, "getBoundingClientRect").mockReturnValue(new DOMRect(220, 150, 90, 30));
   fireEvent.click(edit);
-  const menu = within(dialog).getByRole("menu", { name: "Call setup scope" });
+  const menu = within(dialog).getByRole("menu", { name: "Session setup scope" });
   expect(edit).not.toHaveAttribute("aria-busy");
   expect(ipc.apiCalls()).toHaveLength(0);
   expect(menu).toHaveStyle({ position: "absolute", top: "116px", left: "180px", width: "90px" });
@@ -50,7 +50,7 @@ it("moves the open menu to the chosen agenda event and uses its latest synced co
     <CalendarEventActions event={{ ...event, instance_id: "tuesday", call_context: saved, setup_version: version }} onEdit={onEdit} />
   </>;
   const { rerender } = render(agenda(null, "v1"));
-  const [first, second] = screen.getAllByRole("button", { name: "Add call context" });
+  const [first, second] = screen.getAllByRole("button", { name: "Add session context" });
   vi.spyOn(second, "getBoundingClientRect").mockReturnValue(new DOMRect(200, 100, 32, 32));
   await user.click(first);
   expect(first).toHaveAttribute("aria-expanded", "true");
@@ -71,9 +71,9 @@ it("allows a single click on Start call outside the menu to launch with a freshl
   ipc.api("GET", route, () => detail);
   const user = userEvent.setup(), onStart = vi.fn(), onEdit = vi.fn();
   render(<CalendarEventActions event={event} onEdit={onEdit} onStart={onStart} />);
-  await user.click(screen.getByRole("button", { name: "Edit call context" }));
+  await user.click(screen.getByRole("button", { name: "Edit session context" }));
   await screen.findByRole("menu");
-  await user.click(screen.getByRole("button", { name: "Start call" }));
+  await user.click(screen.getByRole("button", { name: "Start session" }));
   expect(screen.queryByRole("menu")).toBeNull();
   expect(onEdit).not.toHaveBeenCalled();
   expect(onStart).toHaveBeenCalledWith(event.title, context);

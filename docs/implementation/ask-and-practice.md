@@ -1,13 +1,13 @@
 # Ask and interview practice
 
-Updated 2026-12-02. Ask and mock interviews use the signed-in account, selected profile and API. Desktop practice uses the floating interview overlay with its own practice session and microphone controls.
+Updated 2026-12-03. Ask and mock interviews use the signed-in account, selected profile and API. Desktop practice uses the floating interview overlay with its own practice session and microphone controls.
 
 ## Desktop entry points
 
-- **Work context → Ask a question** opens the saved conversation workspace. Company, application and saved-call actions can preselect context. Main navigation stays Call, Interview prep, Work context and Past calls.
+- **Work context → Ask a question** opens the saved conversation workspace. Company, application and saved-session actions can preselect context.
 - **Interview prep → Mock interview** starts a 15-minute behavioral interview directly in the floating overlay. Choosing **Mock interview** on an application uses that role and its saved context. The notice beside the button explains microphone use and how long transcripts and feedback are saved.
-- **Interview history** opens saved interviews and custom setup. Candidates can choose a different topic, interview type, duration or voice setting there.
-- Returning to the parent page retains the conversation draft or practice session. Leaving practice stops local audio and pauses its session; starting a real call waits for practice audio release and a successful pause. Account/profile changes remount private workspaces and discard their entry context.
+- **Session history** lists mock interviews alongside interview and work sessions. Open a mock interview to read the transcript and feedback or continue an unfinished interview.
+- Returning to the parent page retains the conversation draft or practice session. Leaving practice stops local audio and pauses its session. Starting a live session waits for practice audio release and a successful pause. Account/profile changes remount private workspaces and discard their entry context.
 
 ## Configuration
 
@@ -25,7 +25,7 @@ Generation streams through the configured model and persists encrypted partial t
 
 The mock interviewer asks one question at a time and uses the candidate's answer to choose the follow-up. The candidate supplies every answer. After the interview, the candidate can review their own words and rubric-based feedback on each attempt. Retries preserve earlier attempts and their coaching history. Comparisons show observed improvements, remaining and recurring gaps, and verified excerpts from both answers. Original saved questions retain their source. Setup previews the available profile and application records.
 
-The direct launch uses hands-free mode. After the interviewer finishes speaking, the microphone opens and a pause at the end of the candidate's answer triggers transcription and submission. Candidates can mute the microphone, finish their turn explicitly, repeat a question, or type their own answer. Playback and microphone capture take turns. Practice captures only the microphone and requests echo cancellation. Raw microphone recordings are transient and used only for transcription. The transcript and feedback stay in interview history until the candidate deletes the interview, which also removes its cached generated speech.
+The direct launch uses hands-free mode. After the interviewer finishes speaking, the microphone opens and a pause at the end of the candidate's answer triggers transcription and submission. Candidates can mute the microphone, finish their turn explicitly, repeat a question, or type their own answer. Playback and microphone capture take turns. Practice captures only the microphone and requests echo cancellation. Raw microphone recordings are transient and used only for transcription. The transcript and feedback stay in Session history until the candidate deletes the interview, which also removes its cached generated speech.
 
 ## Validation and remaining external checks
 

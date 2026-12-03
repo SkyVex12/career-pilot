@@ -221,7 +221,7 @@ async def save_appointment(
     async with svc.tx(user) as conn:
         if submitted and (await calendar.visible_call_contexts(conn, [submitted]))[0] != submitted:
             raise HTTPException(
-                404, "Call context or focused document is unavailable for this profile"
+                404, "Session context or focused document is unavailable for this profile"
             )
         # All writers lock the base row before reading the profile setup. A competing create
         # is serialized by its unique key. The second SELECT sees the winning transaction.

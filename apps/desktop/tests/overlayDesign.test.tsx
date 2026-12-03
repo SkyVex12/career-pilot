@@ -61,7 +61,7 @@ describe("the approved overlay interactions", () => {
       outputs: [{ id: "headset", name: "Headset speakers" }],
     }));
     const trigger = await screen.findByRole("button", { name: "Live audio" });
-    const language = screen.getByRole("button", { name: "Call language" });
+    const language = screen.getByRole("button", { name: "Session language" });
     const guests = screen.getByRole("button", { name: "Assistants" });
     expect(trigger).toHaveTextContent("");
     expect(trigger.closest(".ov")).toHaveClass(compact ? "is-compact" : "ov");
@@ -71,7 +71,7 @@ describe("the approved overlay interactions", () => {
     else await userEvent.hover(trigger);
     const panel = await screen.findByRole("dialog", { name: "Live audio" });
     const mic = await within(panel).findByRole("combobox", { name: "Microphone" });
-    const output = within(panel).getByRole("combobox", { name: "Call audio from" });
+    const output = within(panel).getByRole("combobox", { name: "Session audio from" });
     await waitFor(() => expect(mic).toBeEnabled());
     expect(within(panel).getAllByRole("combobox")).toHaveLength(2);
     expect(within(panel).queryByRole("switch")).toBeNull();
@@ -151,16 +151,16 @@ describe("the approved overlay interactions", () => {
     await screen.findByRole("article");
     await act(() => emit("copilot://event", server({ type: "session.ready", spoken_language: "en", language_switching: true, limits: { max_minutes: 60 } })));
     const user = userEvent.setup();
-    const language = screen.getByRole("button", { name: "Call language" });
+    const language = screen.getByRole("button", { name: "Session language" });
     const audio = screen.getByRole("button", { name: "Live audio" });
     await user.click(audio);
     expect(await screen.findByRole("dialog", { name: "Live audio" })).toBeVisible();
     await user.hover(language);
-    await screen.findByRole("combobox", { name: "Search call languages" });
+    await screen.findByRole("combobox", { name: "Search session languages" });
     expect(screen.queryByRole("dialog", { name: "Live audio" })).toBeNull();
     await user.hover(audio);
     expect(await screen.findByRole("dialog", { name: "Live audio" })).toBeVisible();
-    expect(screen.queryByRole("combobox", { name: "Search call languages" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Search session languages" })).toBeNull();
   });
 
   it("shows the device picker only while hosting a live call", async () => {
@@ -169,7 +169,7 @@ describe("the approved overlay interactions", () => {
     expect(screen.queryByRole("button", { name: "Live audio" })).toBeNull();
     guest.unmount();
     start(false, { running: false });
-    await screen.findByText("No call running. Start one in the main window.");
+    await screen.findByText("No session running. Start one in the main window.");
     expect(screen.queryByRole("button", { name: "Live audio" })).toBeNull();
   });
 
@@ -214,15 +214,15 @@ describe("the approved overlay interactions", () => {
     await screen.findByRole("article");
     await userEvent.click(screen.getByRole("button", { name: "Quick settings" }));
     expect(screen.queryByRole("combobox", { name: "Layout" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("combobox", { name: "Call mode" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Session mode" })).not.toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "Paragraphs" })).toBeVisible();
     expect(screen.getByRole("dialog", { name: "Quick settings" })).toBeVisible();
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Quick settings" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Quick settings" }));
-    await userEvent.click(screen.getByRole("button", { name: "End call" }));
+    await userEvent.click(screen.getByRole("button", { name: "End session" }));
     expect(screen.queryByRole("dialog", { name: "Quick settings" })).not.toBeInTheDocument();
-    expect(screen.getByRole("alertdialog", { name: "End this call?" })).toBeVisible();
+    expect(screen.getByRole("alertdialog", { name: "End this session?" })).toBeVisible();
     expect(ipc.calls.some(c => c.cmd === "end_session")).toBe(false);
   });
 
@@ -247,8 +247,8 @@ describe("the approved overlay interactions", () => {
     start();
     await screen.findByRole("article");
     await act(() => emit("copilot://event", server({ type: "session.ready", spoken_language: "en", language_switching: true, limits: { max_minutes: 60 } })));
-    await userEvent.click(screen.getByRole("button", { name: "Call language" }));
-    const search = screen.getByRole("combobox", { name: "Search call languages" });
+    await userEvent.click(screen.getByRole("button", { name: "Session language" }));
+    const search = screen.getByRole("combobox", { name: "Search session languages" });
     await userEvent.type(search, "viet");
     fireEvent.scroll(screen.getByRole("region", { name: "Transcript" }).querySelector(".ov-follow")!);
     expect(search).toHaveFocus();
@@ -300,18 +300,18 @@ describe("the approved overlay interactions", () => {
 
   it("keeps assistant display controls local and delegates quitting to native cleanup without ending the host call", async () => {
     start(true);
-    await screen.findByText(/Alex.s call/);
+    await screen.findByText(/Alex.s session/);
     expect(screen.getByText("Assisting")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "End call" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "End session" })).not.toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Shared screen" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Quick settings" }));
     const panel = screen.getByRole("dialog", { name: "Quick settings" });
     expect(within(panel).queryByRole("combobox", { name: "Layout" })).not.toBeInTheDocument();
-    expect(within(panel).queryByText("Call options")).not.toBeInTheDocument();
+    expect(within(panel).queryByText("Session options")).not.toBeInTheDocument();
     expect(within(panel).queryByRole("button", { name: "All settings…" })).not.toBeInTheDocument();
     await userEvent.click(within(panel).getByRole("button", { name: "Quit CoRuby" }));
     expect(screen.getByRole("alertdialog", { name: "Stop assisting and quit CoRuby?" })).toBeVisible();
-    expect(screen.getByText("You’ll stop assisting. The other person’s call will continue.")).toBeVisible();
+    expect(screen.getByText("You’ll stop assisting. The other person’s session will continue.")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Stop assisting & quit" }));
     await waitFor(() => expect(ipc.calls.some(c => c.cmd === "quit_app")).toBe(true));
     const actions = ipc.calls.filter(c => ["seat_leave", "quit_app", "end_session"].includes(c.cmd)).map(c => c.cmd);

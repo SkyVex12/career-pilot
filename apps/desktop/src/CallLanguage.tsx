@@ -38,7 +38,7 @@ export function CallLanguage({ value, onChange, disabled = false, onReady, onSet
       apply(pref.spoken_language);
     }).catch(reason => {
       if (!alive || edits.current !== beforeEdit) return;
-      if (!String(reason).includes("HTTP 404")) setError("Couldn’t load your saved language. You can choose one for this call.");
+      if (!String(reason).includes("HTTP 404")) setError("Couldn’t load your saved language. You can choose one for this session.");
       apply(value);
     }).finally(() => { if (alive) onSettled?.(); });
     return () => { alive = false; };
@@ -55,7 +55,7 @@ export function CallLanguage({ value, onChange, disabled = false, onReady, onSet
     <summary>
       <Icon name="settings" size={16} /><span className="call-options-title">Customize</span>
       <span className="ui-disclosure-meta">
-        {selection?.name ?? value} · call language
+        {selection?.name ?? value} · session language
       </span>
     </summary>
     <div className="ui-disclosure-body call-customize">

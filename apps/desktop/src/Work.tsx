@@ -102,7 +102,7 @@ export function Work({ active = true, askEntry }: { active?: boolean; askEntry?:
                 trigger="⋯"
                 items={[
                   { label: "Edit company…", onSelect: () => setForm("edit") },
-                  { label: employer.status === "archived" ? "Unarchive" : "Archive", hint: "Archived companies are not offered for calls", onSelect: () => archive(employer) },
+                  { label: employer.status === "archived" ? "Unarchive" : "Archive", hint: "Archived companies are not offered for sessions", onSelect: () => archive(employer) },
                   "separator",
                   { label: "Delete all its data…", danger: true, onSelect: () => setDeleting(true) },
                 ]}
@@ -183,7 +183,7 @@ export function Work({ active = true, askEntry }: { active?: boolean; askEntry?:
             await load();
           }}
         >
-          Its work logs and attachments, documents, facts, and its standup and meeting calls with their transcripts. This cannot be undone.
+          Its work logs and attachments, documents, facts, and its standup and meeting sessions with their transcripts. This cannot be undone.
         </ConfirmDialog>
       )}
     </div>
@@ -747,7 +747,7 @@ function DocumentGave({ employer, document, onClose }: { employer: Employer; doc
         <div className="ui-stack doc-gave">
           {detail.error && <Banner tone="warning">{detail.error}</Banner>}
           <section aria-label="Sections">
-            <h3 className="ui-section-title">Sections searched during a call ({detail.sections})</h3>
+            <h3 className="ui-section-title">Sections searched during a session ({detail.sections})</h3>
             {detail.headings.length === 0 ? (
               <p className="ui-text-2">{detail.sections > 0 ? "The file has no headings; it is cut by paragraphs." : "None yet."}</p>
             ) : (

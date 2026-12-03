@@ -152,12 +152,14 @@ const mockInterviewNotice = "Your microphone captures replies. Raw audio is disc
 export function Applications({
   active = true,
   practiceEntry,
+  onReviewMock,
   running = false,
   focus,
   baseResumeRequest = 0,
 }: {
   active?: boolean;
   practiceEntry?: PracticeEntry | null;
+  onReviewMock?: (id: string) => void;
   running?: boolean;
   /** An application to show, selected from call setup. */
   focus?: { id: string; n: number } | null;
@@ -168,8 +170,8 @@ export function Applications({
   const entrySequence = useRef(0);
   const noticeId = useId();
   const practicing = practice?.visible === true;
-  const openPractice = (entry: Omit<PracticeEntry, "n"> | null) => {
-    setPractice({ visible: true, entry: entry ? { ...entry, n: ++entrySequence.current } : null });
+  const openPractice = (entry: Omit<PracticeEntry, "n">) => {
+    setPractice({ visible: true, entry: { ...entry, n: ++entrySequence.current } });
   };
   const closePractice = () => setPractice(panel => panel && { visible: false, entry: null });
   const launchMock = (app?: Pick<ApplicationItem, "id" | "role">) => {
@@ -196,13 +198,13 @@ export function Applications({
       <PageHeader title="Interview prep" meta={!selected && !practicing && <span id={noticeId}>{mockInterviewNotice}</span>} actions={<>
         {practicing ? <Button variant="ghost" onClick={closePractice}>Back to applications</Button> : <>
           {!selected && <Button disabled={running} aria-describedby={noticeId} onClick={() => launchMock()}>Mock interview</Button>}
-          <Button size="sm" variant="ghost" onClick={() => openPractice(null)}>Interview history</Button>
         </>}
         {!practicing && conn?.connected && <Button onClick={() => setPulling(true)}>Pull from HubRuby…</Button>}
         {!practicing && <Button variant="primary" onClick={() => setAdding(true)}>+ Add application</Button>}
       </>} />
       {!practicing && error && !!applications?.length && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
-      {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry} /></div>}
+      {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry}
+        onReview={id => { closePractice(); onReviewMock?.(id); }} /></div>}
       <DataActivity.Provider value={active && !practicing}><div hidden={practicing} className={selected ? "apps-split prep-split has-selection" : "apps-split prep-split"}>
         <section className="apps-list prep-sidebar" aria-label="Applications">
           <h2 className="prep-sidebar-heading">Applications <span>{applications?.length ?? ""}</span></h2>
@@ -529,9 +531,9 @@ function ApplicationNotes({ app, onSaved }: { app: ApplicationDetail; onSaved: (
     catch (e) { setError(String(e)); } finally { setBusy(false); }
   };
   return <section className="prep-section" aria-labelledby={`notes-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`notes-${app.id}`}>Call notes</h3><Button size="sm" onClick={() => { setText(app.note ?? ""); setError(null); setEditing(!editing); }} disabled={busy} aria-expanded={editing}>{app.note ? "Edit notes" : "Add notes"}</Button></div>
+    <div className="prep-section-head"><h3 id={`notes-${app.id}`}>Session notes</h3><Button size="sm" onClick={() => { setText(app.note ?? ""); setError(null); setEditing(!editing); }} disabled={busy} aria-expanded={editing}>{app.note ? "Edit notes" : "Add notes"}</Button></div>
     {editing ? <div className="prep-editor">
-      <Field label="Call notes" error={error}><Textarea rows={3} autoFocus value={text} onChange={e => setText(e.target.value)} /></Field>
+      <Field label="Session notes" error={error}><Textarea rows={3} autoFocus value={text} onChange={e => setText(e.target.value)} /></Field>
       <div className="prep-inline-actions prep-editor-actions"><Button variant="ghost" onClick={() => setEditing(false)} disabled={busy}>Cancel</Button><Button variant="primary" onClick={save} disabled={text === (app.note ?? "")} loading={busy}>Save notes</Button></div>
     </div> : app.note ? <p className="prep-description">{app.note}</p> : null}
   </section>;

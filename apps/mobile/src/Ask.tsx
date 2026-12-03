@@ -62,7 +62,7 @@ const contextChoices = [
   { value: "company", label: "One company" },
   { value: "application", label: "One application" },
   { value: "document", label: "One document" },
-  { value: "call", label: "One saved call" },
+  { value: "call", label: "One saved session" },
 ];
 export type AskEntry = { scope: Scope; n: number };
 export function Ask({ api, visible = true, entry }: { api: Api; visible?: boolean; entry?: AskEntry | null }) {
@@ -514,7 +514,7 @@ export function Ask({ api, visible = true, entry }: { api: Api; visible?: boolea
               {[
                 "Help me prepare for my next interview",
                 "Find examples of my impact for a resume",
-                "Turn my recent call notes into next steps",
+                "Turn my recent session notes into next steps",
               ].map((text) => (
                 <Pressable
                   key={text}
@@ -752,7 +752,7 @@ export function Ask({ api, visible = true, entry }: { api: Api; visible?: boolea
                     <Loading label="Loading your context…" />
                   ) : (
                     <Select
-                      label={`Choose ${kind === "call" ? "a saved call" : `a ${kind}`}`}
+                      label={`Choose ${kind === "call" ? "a saved session" : `a ${kind}`}`}
                       value={choice}
                       options={options.map((o) => ({
                         value: o.id,

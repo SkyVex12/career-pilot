@@ -227,7 +227,7 @@ pub mod schedule {
         pub fn begin_start(&self, running: bool) -> Result<Starting<'_>, &'static str> {
             let mut g = self.inner.lock().unwrap();
             if g.2 {
-                return Err("CoRuby is ending the current call.");
+                return Err("CoRuby is ending the current session.");
             }
             if running || g.0 {
                 return Err("a session is already running");

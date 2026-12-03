@@ -7,6 +7,7 @@ import { CodeAnswer } from "./CodeAnswer";
 import { shotTitle } from "./CodingBar";
 import { api } from "./api";
 import { Follower } from "./follow";
+import { PaneDivider } from "./PaneDivider";
 import { useSentShots } from "./sentShots";
 import { conversation, isScreenQuestion, type ConversationItem, type PassView, type QuestionView, type SessionView } from "./session";
 import { blockText, remoteSpeakerLabel, transcriptBlocks, type OverlayLayout, type TranscriptBlock } from "./transcript";
@@ -121,6 +122,7 @@ export function ConversationView({
     <div className="ov-body ov-split" style={scale}>
       <TranscriptPane transcript={s.transcript} timeline={s.timeline} cancelledIds={s.cancelledIds}
         showMe={showMe} live={live} meLabel={meLabel} empty={emptyTranscript} answersPane={answersPane} />
+      <PaneDivider pane="transcript" label="Resize transcript and suggestions" />
       <AnswersPane title="Suggestions" paneRef={answersPane} newestId={nowId}>
         {answersList(ordered)}
       </AnswersPane>

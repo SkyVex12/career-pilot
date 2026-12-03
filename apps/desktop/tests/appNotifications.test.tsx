@@ -47,7 +47,7 @@ it("shows other incoming requests inside a dialog during a call and never switch
     const dialog = within(screen.getByRole("dialog", { name: "Edit draft" }));
     const notice = dialog.getByRole("region", { name: "Invitation to assist" });
     expect(notice).toHaveTextContent("Morgan");
-    expect(notice).toHaveTextContent("after your current call ends");
+    expect(notice).toHaveTextContent("after your current session ends");
     expect(dialog.queryByText("Current host")).toBeNull();
     const join = within(notice).getByRole("button", { name: "Assist" });
     expect(join).toBeDisabled();
@@ -65,7 +65,7 @@ it("shows other incoming requests inside a dialog during a call and never switch
 });
 
 it("keeps a dismissed startup quiet until a new state or startup cycle", async () => {
-  render(<ToastProvider persistent={<ServerNotification />}><h1>Call setup</h1></ToastProvider>);
+  render(<ToastProvider persistent={<ServerNotification />}><h1>Session setup</h1></ToastProvider>);
   await act(async () => { await emit("copilot://server", { state: "starting", detail: "Starting services" }); });
   expect(await screen.findByRole("region", { name: "Starting the server" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Dismiss starting the server notification" }));

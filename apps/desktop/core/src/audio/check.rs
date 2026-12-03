@@ -148,7 +148,7 @@ fn call_verdict(c: &Channel, tone_played: bool) -> Verdict {
             if cfg!(target_os = "macos") {
                 "System audio comes through. Audio from other apps is captured regardless of their playback output."
             } else {
-                "The app hears what plays on this output. Set the call app to play here too."
+                "CoRuby hears this output. Select the same output in your meeting or phone app."
             },
         )
     } else if !tone_played {
@@ -159,7 +159,7 @@ fn call_verdict(c: &Channel, tone_played: bool) -> Verdict {
             if cfg!(target_os = "macos") {
                 "Nothing was heard from system audio. Allow Screen Recording in System Settings, then play audio and test again."
             } else {
-                "Nothing was heard from this output. Pick the speakers or headset the call app plays on."
+                "Nothing was heard. Choose the speakers or headset your meeting or phone app uses."
             },
         )
     };

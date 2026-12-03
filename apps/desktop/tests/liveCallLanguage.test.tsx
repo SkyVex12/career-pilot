@@ -8,10 +8,10 @@ import { ipc } from "./ipc";
 afterEach(() => vi.useRealTimers());
 const live = (): SessionView => ({ ...initial, running: true, sessionId: "session-one", connection: { state: "live", session_id: "session-one", resumed: false }, spokenLanguage: "en", languageSwitching: true });
 async function pick() {
-  const button = screen.getByRole("button", { name: "Call language" });
+  const button = screen.getByRole("button", { name: "Session language" });
   await waitFor(() => expect(button).toBeEnabled());
   await userEvent.click(button);
-  await userEvent.type(screen.getByRole("combobox", { name: "Search call languages" }), "viet");
+  await userEvent.type(screen.getByRole("combobox", { name: "Search session languages" }), "viet");
   await userEvent.keyboard("{Enter}");
   return button;
 }
@@ -19,7 +19,7 @@ const sent = () => ipc.calls.filter(call => call.cmd === "set_spoken_language");
 
 it("previews compact language options on hover without changing the language or taking typing focus", async () => {
   render(<><input aria-label="Question" /><LiveCallLanguage session={live()} compact /></>);
-  const button = screen.getByRole("button", { name: "Call language" });
+  const button = screen.getByRole("button", { name: "Session language" });
   await waitFor(() => expect(button).toBeEnabled());
   const composer = screen.getByRole("textbox", { name: "Question" });
   composer.focus();
@@ -27,7 +27,7 @@ it("previews compact language options on hover without changing the language or 
   const wait = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
   fireEvent.pointerEnter(button, { pointerType: "mouse" });
   await wait(150);
-  const dialog = screen.getByRole("dialog", { name: "Call language" });
+  const dialog = screen.getByRole("dialog", { name: "Session language" });
   expect(composer).toHaveFocus();
   fireEvent.pointerLeave(button, { pointerType: "mouse" });
   await wait(75);
@@ -42,7 +42,7 @@ it("previews compact language options on hover without changing the language or 
   fireEvent.pointerEnter(button, { pointerType: "mouse" });
   await wait(150);
   fireEvent.click(button);
-  const search = screen.getByRole("combobox", { name: "Search call languages" });
+  const search = screen.getByRole("combobox", { name: "Search session languages" });
   expect(search).toHaveFocus();
   fireEvent.pointerLeave(button, { pointerType: "mouse" });
   await wait(300);
@@ -101,7 +101,7 @@ it("clears pending after disconnect and accepts the authoritative resumed langua
 
 it("opens the full bundled live catalog immediately without making an API request", async () => {
   render(<LiveCallLanguage session={live()} compact />);
-  const button = screen.getByRole("button", { name: "Call language" });
+  const button = screen.getByRole("button", { name: "Session language" });
   expect(button).toBeEnabled();
   await userEvent.click(button);
   expect(screen.getAllByRole("option")).toHaveLength(96);
@@ -111,17 +111,17 @@ it("opens the full bundled live catalog immediately without making an API reques
 
 it("does not enable changing against old gateways or while reconnecting", async () => {
   const session = live(); const view = render(<LiveCallLanguage session={{ ...session, languageSwitching: false }} />);
-  expect(await screen.findByText("Update the server to change language during calls.")).toBeVisible();
+  expect(await screen.findByText("Update the server to change language during sessions.")).toBeVisible();
   expect(ipc.apiCalls("GET")).toHaveLength(0);
-  expect(screen.getByRole("button", { name: "Call language" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Session language" })).toBeDisabled();
   view.rerender(<LiveCallLanguage session={{ ...session, connection: { state: "connecting", attempt: 1 } }} />);
-  expect(screen.getByRole("button", { name: "Call language" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Session language" })).toBeDisabled();
   expect(sent()).toHaveLength(0);
 });
 
 it("times out honestly and still accepts a late correlated acknowledgement", async () => {
   const session = live(); const view = render(<LiveCallLanguage session={session} />);
-  const button = screen.getByRole("button", { name: "Call language" });
+  const button = screen.getByRole("button", { name: "Session language" });
   await waitFor(() => expect(button).toBeEnabled());
   vi.useFakeTimers();
   fireEvent.click(button); fireEvent.click(screen.getByRole("option", { name: "Tiếng Việt · Vietnamese" }));

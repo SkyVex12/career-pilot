@@ -1664,7 +1664,7 @@ async def save_context(
         not updating_launch
         or body.model_fields_set & {"application_id", "session_id", "unfinished_actions"}
     ):
-        raise HTTPException(422, "Only call setup can be applied to a series")
+        raise HTTPException(422, "Only session setup can be applied to a series")
     submitted = (
         body.call_context.model_dump(mode="json", exclude_unset=True) if body.call_context else None
     )
@@ -1672,7 +1672,7 @@ async def save_context(
     async with svc.tx(user) as conn:
         if submitted and (await visible_call_contexts(conn, [submitted]))[0] != submitted:
             raise HTTPException(
-                404, "Call context or focused document is unavailable for this profile"
+                404, "Session context or focused document is unavailable for this profile"
             )
         if body.application_id and not await conn.fetchval(
             "select id from app.applications where id=$1", body.application_id
@@ -1725,7 +1725,7 @@ async def save_context(
         ):
             raise HTTPException(
                 409,
-                "The call setup changed. Reopen this event to review the latest setup "
+                "The session setup changed. Reopen this event to review the latest setup "
                 "before saving.",
             )
         if body.scope != "occurrence" and not event.get("series_id"):
@@ -2023,7 +2023,7 @@ async def preparation(
         "saved_sessions": [
             {
                 "id": str(row["id"]),
-                "title": row["title"] or "Saved call",
+                "title": row["title"] or "Saved session",
                 "started_at": row["started_at"],
             }
             for row in saved_sessions

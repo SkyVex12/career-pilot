@@ -3,6 +3,7 @@ import { Follower } from "./follow";
 import type { MockInterviewCommand, MockInterviewQuestion, MockInterviewSnapshot } from "./mockInterview";
 import { Icon } from "./ui/Icon";
 import { RubyMark } from "./ui/RubyMark";
+import { PaneDivider } from "./PaneDivider";
 import "./mockInterview.css";
 
 type SendCommand = (command: MockInterviewCommand) => void;
@@ -160,6 +161,7 @@ export function MockInterviewOverlay({ snapshot, onCommand, embedded = false, co
     {notesPanel}
     <div className="ov-body ov-split mock-body">
       {!compact && <InterviewTranscript questions={snapshot.questions} language={snapshot.language} />}
+      {!compact && <PaneDivider pane="transcript" label="Resize interview transcript and current turn" />}
       <InterviewPrompt snapshot={snapshot} question={question} onCommand={onCommand} />
     </div>
     {!finished && <footer className="mock-footer">

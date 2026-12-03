@@ -28,7 +28,7 @@ it("schedules a CoRuby call from a day or a half-hour slot without a connected p
     start.setMinutes(minute);
     return { start: start.toISOString(), end: new Date(start.getTime() + 30 * 60000).toISOString() };
   };
-  await user.click(screen.getByRole("button", { name: "Schedule a call" }));
+  await user.click(screen.getByRole("button", { name: "Schedule a session" }));
   expect(onCreate).toHaveBeenLastCalledWith(expected(9, 0));
   await user.dblClick(screen.getByRole("button", { name: label + ", 0 events" }));
   expect(onCreate).toHaveBeenCalledTimes(2);
@@ -36,7 +36,7 @@ it("schedules a CoRuby call from a day or a half-hour slot without a connected p
   const choices = within(screen.getByRole("group", { name: label }));
   const halfHour = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
   const slot = (hour: number, minute: number) => choices.getByRole("button", {
-    name: "Schedule a call on " + label + " at " + halfHour.format(new Date(expected(hour, minute).start)),
+    name: "Schedule a session on " + label + " at " + halfHour.format(new Date(expected(hour, minute).start)),
   });
   await user.click(slot(13, 30));
   expect(onCreate).toHaveBeenLastCalledWith(expected(13, 30));

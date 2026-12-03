@@ -131,11 +131,11 @@ async def _hosts_live_call(svc: Services, user: Principal, sid: UUID) -> dict[st
     """The gateway's state of this profile's call, which must still be live."""
     state = await _live_state(svc, sid)
     if state.get("user_id") != str(user.user_id):
-        raise HTTPException(404, "no such call")
+        raise HTTPException(404, "No such session")
     if state.get("private_context_account_id"):
-        raise HTTPException(409, "This call uses private AI context and cannot be shared")
+        raise HTTPException(409, "This session uses private AI context and cannot be shared")
     if state.get("status") in (None, "ended"):
-        raise HTTPException(409, "the call is not live")
+        raise HTTPException(409, "The session is no longer live")
     return state
 
 
@@ -146,7 +146,7 @@ async def _publish(svc: Services, sid: UUID | str, record: seats.SeatRecord) -> 
     grant it saw, and a seat it never saw admitted cannot join."""
     state = await _live_state(svc, UUID(str(sid)))
     if state.get("private_context_account_id") and record.status == "admitted":
-        raise HTTPException(409, "This call uses private AI context and cannot be shared")
+        raise HTTPException(409, "This session uses private AI context and cannot be shared")
     try:
         await seats.publish(svc.valkey, sid, record, seats.MIRROR_TTL_S)
     except (OSError, ValkeyError) as e:
@@ -223,7 +223,7 @@ async def invite(
         if await conn.fetchval(
             "select private_context_account_id from app.sessions where id=$1", session_id
         ):
-            raise HTTPException(409, "This call uses private AI context and cannot be shared")
+            raise HTTPException(409, "This session uses private AI context and cannot be shared")
         open_count = await conn.fetchval(
             "select count(*) from app.session_seats where session_id = $1"
             " and status = any($2::text[]) and expires_at > now()",
@@ -236,9 +236,9 @@ async def invite(
             session_id,
         )
     if open_count >= seats.MAX_OPEN:
-        raise HTTPException(409, f"a call has at most {seats.MAX_OPEN} open invites")
+        raise HTTPException(409, f"A session has at most {seats.MAX_OPEN} open invites")
     if admitted >= seats.MAX_GUESTS:
-        raise HTTPException(409, f"a call has at most {seats.MAX_GUESTS} guests")
+        raise HTTPException(409, f"A session has at most {seats.MAX_GUESTS} guests")
     async with svc.tx(account) as conn:
         host_name = await conn.fetchval(
             "select display_name from app.accounts where id = $1", account.user_id
@@ -325,7 +325,7 @@ async def change_seat(
                 session_id,
             )
             if admitted >= seats.MAX_GUESTS:
-                raise HTTPException(409, f"a call has at most {seats.MAX_GUESTS} guests")
+                raise HTTPException(409, f"A session has at most {seats.MAX_GUESTS} guests")
             args.append(row["created_at"] + timedelta(seconds=seats.SEAT_MAX_S))
             sets += ["status = 'admitted'", "admitted_at = now()", f"expires_at = ${len(args)}"]
         if body.capabilities is not None:
@@ -451,7 +451,7 @@ async def _answer(svc: Services, account: Principal, seat_id: UUID, accept: bool
             raise HTTPException(404, "no open invite with that id")
         state = await _live_state(svc, row["session_id"])
         if state.get("user_id") != str(row["user_id"]) or state.get("status") in (None, "ended"):
-            raise HTTPException(409, "the call is not live")
+            raise HTTPException(409, "The session is no longer live")
         sid = await conn.fetchval("select app.seat_answer($1, $2)", seat_id, accept)
         if sid is None:
             raise HTTPException(404, "no open invite with that id")
@@ -480,7 +480,7 @@ async def guest_voice(seat_id: UUID, svc: SvcDep, account: AccountDep) -> dict[s
         raise HTTPException(403, "The host has not turned on your voice.")
     state = await _live_state(svc, row["session_id"])
     if state.get("user_id") != str(row["user_id"]) or state.get("status") in (None, "ended"):
-        raise HTTPException(409, "the call is not live")
+        raise HTTPException(409, "The session is no longer live")
     return _voice(
         lk, row["session_id"], livekit.guest_identity(seat_id), row["guest_name"], guest=True
     )
@@ -517,7 +517,7 @@ async def guest_screen(seat_id: UUID, svc: SvcDep, account: AccountDep) -> dict[
         raise HTTPException(403, "The host has not let you see their screen.")
     state = await _live_state(svc, row["session_id"])
     if state.get("user_id") != str(row["user_id"]) or state.get("status") in (None, "ended"):
-        raise HTTPException(409, "the call is not live")
+        raise HTTPException(409, "The session is no longer live")
     room = livekit.screen_room_of(row["session_id"])
     identity = livekit.guest_identity(seat_id)
     control = "device.control" in row["capabilities"]

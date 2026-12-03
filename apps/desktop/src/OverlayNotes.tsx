@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { OverlayNoteLibrary, saveStatus, type NoteDraft } from "./overlayNoteLibrary";
 import { Button, ConfirmDialog, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
+import { PaneDivider } from "./PaneDivider";
 import "./overlayNotes.css";
 
 interface Props {
@@ -47,7 +48,7 @@ function AccountNotes({ open, accountScope, onClose }: Props) {
     }
   };
 
-  return <section id="overlay-notes" aria-label="Notes" className="ov-notes" onKeyDown={event => {
+  return <><section id="overlay-notes" aria-label="Notes" className="ov-notes" onKeyDown={event => {
     if (event.key === "Escape" && !event.nativeEvent.isComposing && !deleting) {
       event.stopPropagation();
       onClose();
@@ -106,5 +107,5 @@ function AccountNotes({ open, accountScope, onClose }: Props) {
       “{deleting?.title.trim() || "Untitled note"}” will be permanently deleted from your account.
     </ConfirmDialog>
     </>}
-  </section>;
+  </section><PaneDivider pane="notes" label="Resize notes" /></>;
 }

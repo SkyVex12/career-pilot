@@ -57,5 +57,5 @@ export function QuitNotification() {
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { const off = listen<string>("copilot://quit-error", e => setError(e.payload)); return () => { void off.then(stop => stop()); }; }, []);
   if (!error) return null;
-  return <Notification title="Could not end the call" tone="danger" onDismiss={() => setError(null)} actions={<Button size="sm" onClick={() => { setError(null); void api.quitApp().catch(e => setError(String(e))); }}>Try Exit again</Button>}>{error}</Notification>;
+  return <Notification title="Could not end the session" tone="danger" onDismiss={() => setError(null)} actions={<Button size="sm" onClick={() => { setError(null); void api.quitApp().catch(e => setError(String(e))); }}>Try Exit again</Button>}>{error}</Notification>;
 }

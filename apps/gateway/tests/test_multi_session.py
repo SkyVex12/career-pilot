@@ -367,8 +367,13 @@ async def test_the_badge_says_when_nothing_comes_from_the_call(env) -> None:
         warn = await c.wait(lambda m: m["type"] == "status" and "other side" in m["message"])
         assert (warn["component"], warn["state"]) == ("stt", "degraded")
         await c.say("Yes, sorry, I was on mute", capture_ms=4000)
-        ok = await c.wait(lambda m: m["type"] == "status" and m["state"] == "ok"
-                          and "call" in m["message"])  # fmt: skip
+        ok = await c.wait(
+            lambda m: (
+                m["type"] == "status"
+                and m["state"] == "ok"
+                and m["message"] == "Session audio is coming through"
+            )
+        )
         assert ok["component"] == "stt"
 
 

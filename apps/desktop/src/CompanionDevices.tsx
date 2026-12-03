@@ -39,7 +39,7 @@ export function CompanionDevices({ sessionId }: { sessionId: string | null }) {
   return <details className="ui-disclosure companion-displays" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary><Icon name="monitor" size={18} /><span>Use your phone for guidance</span><span className="ui-disclosure-meta">Desktop audio · phone display</span></summary>
     <div className="ui-disclosure-body ui-stack">
-      <p className="ui-field-hint">Open CoRuby Mobile, sign in with this account and choose this profile. On Call, connect to the active desktop call. Keep your headphones on this computer.</p>
+      <p className="ui-field-hint">Open CoRuby Mobile, sign in with this account and choose this profile. On Session, connect to the active desktop session. Keep your headphones on this computer.</p>
       <div className="ui-row-inline">
         <Button size="sm" onClick={() => void api.showOverlay(false).catch(e => setError(String(e)))}>Hide desktop overlay</Button>
         <Button size="sm" onClick={() => void api.showOverlay(true).catch(e => setError(String(e)))}>Restore desktop overlay</Button>
@@ -47,9 +47,9 @@ export function CompanionDevices({ sessionId }: { sessionId: string | null }) {
       </div>
       {error && <Banner tone="danger" title="Display status unavailable" action={<Button size="sm" disabled={loading || busy} onClick={() => void load()}>Retry</Button>}>{error}</Banner>}
       {loading && items === null && <SkeletonList rows={1} label="Loading authorized displays" />}
-      {items?.length === 0 && !error && !loading && <p className="calendar-empty">No displays authorized yet. Connect this call from your phone to see guidance there.</p>}
+      {items?.length === 0 && !error && !loading && <p className="calendar-empty">No displays authorized yet. Connect this session from your phone to see guidance there.</p>}
       {!!items?.length && <ul className="companion-display-list">{items.map(a => <li key={a.attachment_id}><div><strong>{a.device_name}</strong><span className="ui-field-hint">Authorized until {new Date(a.expires_at).toLocaleTimeString()}</span></div><Button size="sm" disabled={busy || loading} onClick={() => void revoke(a.attachment_id)}>Disconnect display</Button></li>)}</ul>}
-      <p className="ui-field-hint">The phone doesn’t use its microphone. Disconnecting a display keeps this call running. Check your screen-sharing preview before hiding the overlay.</p>
+      <p className="ui-field-hint">The phone doesn’t use its microphone. Disconnecting a display keeps this session running. Check your screen-sharing preview before hiding the overlay.</p>
     </div>
   </details>;
 }

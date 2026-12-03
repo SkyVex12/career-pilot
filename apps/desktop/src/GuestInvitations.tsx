@@ -102,8 +102,8 @@ export function GuestInvitationProvider({ enabled, running, currentSeat, onJoine
     {outlet && createPortal(notices.map(seat => (
       <Notification key={seat.seat_id} title="Invitation to assist" onDismiss={() => silence(seat.seat_id)}
         actions={<Button size="sm" variant="primary" disabled={running || starting || joining !== null} loading={joining === seat.seat_id} onClick={() => void join(seat)}>Assist</Button>}>
-        <p><strong>{seat.host_name}</strong> invited you to assist with {seat.title || MODE_LABEL[seat.mode] || "a call"}.</p>
-        {running && <p>You can join after your current call ends.</p>}
+        <p><strong>{seat.host_name}</strong> invited you to assist with {seat.title || MODE_LABEL[seat.mode] || "a session"}.</p>
+        {running && <p>You can join after your current session ends.</p>}
         {error?.seatId === seat.seat_id && <p role="alert" className="ui-field-error">{error.message}</p>}
       </Notification>
     )), outlet)}

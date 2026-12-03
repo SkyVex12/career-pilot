@@ -212,7 +212,7 @@ export class VoiceController {
       await this.outputs();
       if (!current()) return;
       const matches = call ? this.status.outputs.filter((output) => windowsName(output.label).toLowerCase() === windowsName(call.name).toLowerCase()) : [];
-      if (matches.length !== 1) throw new Error("Assistant audio could not find the call's output. Check Call audio and try again.");
+      if (matches.length !== 1) throw new Error("Assistant audio could not find the session's output. Check Session audio and try again.");
       deviceId = matches[0].deviceId;
     } else if (!call?.system_default) {
       throw new Error("Set the system sound output to the selected playback device, then try assistant audio again.");
@@ -241,7 +241,7 @@ export class VoiceController {
     const outputReady = await this.hasCallOutput();
     if (this.room !== room) return;
     if (!outputReady) {
-      await this.stop("The call's sound output changed. Check Call audio and try assistant audio again.");
+      await this.stop("The session's sound output changed. Check Session audio and try assistant audio again.");
       return;
     }
     this.set({ host: "on", device: deviceId, error: null });
@@ -263,7 +263,7 @@ export class VoiceController {
     this.elements.set(track, binding);
     const current = () => !!room && this.room === room && this.elements.get(track) === binding;
     try {
-      if (!(await this.hasCallOutput())) throw new Error("Call output changed");
+      if (!(await this.hasCallOutput())) throw new Error("Session output changed");
       if (!current()) return;
       const el = this.deps.newAudio();
       binding.element = el;
@@ -280,7 +280,7 @@ export class VoiceController {
     } catch {
       const stillCurrent = current();
       if (this.elements.get(track) === binding) this.drop(track);
-      if (stillCurrent) await this.stop("Assistant audio could not use the call's output. Check Call audio and try again.");
+      if (stillCurrent) await this.stop("Assistant audio could not use the session's output. Check Session audio and try again.");
     }
   }
 
@@ -316,9 +316,9 @@ export class VoiceController {
       const selected = await this.hasCallOutput();
       const available = selected && (this.deviceId === "" ||
         (await this.deps.devices()).some((d) => d.kind === "audiooutput" && d.deviceId === this.deviceId));
-      if (!available && this.room === room) await this.stop("The call's audio output changed or disconnected. Try again to hear assistants on the selected output.");
+      if (!available && this.room === room) await this.stop("The session's audio output changed or disconnected. Try again to hear assistants on the selected output.");
     } catch {
-      if (this.room === room) await this.stop("Assistant audio could not check the call's output, so it stopped. Try again.");
+      if (this.room === room) await this.stop("Assistant audio could not check the session's output, so it stopped. Try again.");
     } finally {
       this.checkingDevice = false;
       if (this.checkAgain) {

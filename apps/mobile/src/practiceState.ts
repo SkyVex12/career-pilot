@@ -49,7 +49,7 @@ export type PracticeSession = {
   speech_available: boolean;
   retention_notice: string;
 };
-export type PracticeEntry = Pick<PracticeSession, "id" | "status" | "setup">;
+type PracticeEntry = Pick<PracticeSession, "id" | "status" | "setup">;
 const statuses = new Set([
   "preparing",
   "processing",
@@ -229,9 +229,6 @@ export function parsePracticeSession(value: unknown): PracticeSession {
     speech_available: row.speech_available === true,
     retention_notice: text(row.retention_notice),
   };
-}
-export function parsePracticeHistory(value: unknown): PracticeEntry[] {
-  return list(object(value).sessions, 200).map(entry);
 }
 export function parsePracticeChoices(
   value: unknown,

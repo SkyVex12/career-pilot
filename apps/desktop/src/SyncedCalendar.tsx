@@ -168,7 +168,7 @@ export function SyncedCalendar({ refreshKey, workspaceScope, onRefresh, refreshi
       </div>}
       <section id={titleId + "-agenda"} className="synced-agenda" aria-label="Day agenda">
         <div className="synced-agenda-heading"><h3 ref={agendaTitle} tabIndex={-1}>{dayFormat.format(selected)}</h3>
-          {onCreate && <IconButton size="sm" label="Schedule a call" icon={<Icon name="plus" size={16} />}
+          {onCreate && <IconButton size="sm" label="Schedule a session" icon={<Icon name="plus" size={16} />}
             onClick={() => onCreate(calendarSlot(selected))} />}
         </div>
         {failed && <p role="status">Couldn’t refresh synced events. <IconButton size="sm" label="Retry synced events" icon={<Icon name="refresh" size={15} />} onClick={() => setRetry(v => v + 1)} /></p>}

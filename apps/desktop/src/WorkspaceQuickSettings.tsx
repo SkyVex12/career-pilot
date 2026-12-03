@@ -269,8 +269,8 @@ export function WorkspaceQuickSettings({ running, sessionId, guest = false, open
         }}>Quit CoRuby</Button>
       </div>
     </div>, document.body)}
-    <ConfirmDialog open={quitting} onOpenChange={setQuitting} title={guest ? "Stop assisting and quit CoRuby?" : "Quit during a call?"} confirmLabel="Quit CoRuby" onConfirm={() => api.quitApp()}>
-      {guest ? "You’ll stop assisting. The other person’s call will continue." : "Your call will end and CoRuby will close."}
+    <ConfirmDialog open={quitting} onOpenChange={setQuitting} title={guest ? "Stop assisting and quit CoRuby?" : "Quit during a session?"} confirmLabel="Quit CoRuby" onConfirm={() => api.quitApp()}>
+      {guest ? "You’ll stop assisting. The other person’s session will continue." : "Your session will end and CoRuby will close."}
     </ConfirmDialog>
   </>;
 }

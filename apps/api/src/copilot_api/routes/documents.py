@@ -10,8 +10,9 @@ A resume upload is a resume version's content (ARCHITECTURE.md, "Resume versions
 content for that version, with neither the base. Ingest attaches it to its version and
 enqueues `resume.extract`. A job description upload with `application_id` fills that
 application's JD; without, it becomes a new application. Interview documents retain their
-filename and are scoped to the selected application, or to general interviews when the
-application is omitted. They can be removed with `DELETE /documents/{id}`.
+filename. Uploads attached to an application can be selected for that role's interviews.
+General uploads can be selected for any interview in the same workspace. They can be removed
+with `DELETE /documents/{id}`.
 
 `GET /documents` also says what the documents have produced so far: the base resume's hot
 digest, and for each job description the application it became. Packs are on

@@ -616,7 +616,7 @@ class Session:
                 if isinstance(stream, DeepgramSTT):
                     stream.set_language(selected, diarize=label == "them")
                 elif selected != "en":
-                    raise ValueError("Recognition provider does not support this call language")
+                    raise ValueError("Recognition provider does not support this session language")
                 return stream
 
             return create
@@ -896,7 +896,7 @@ class Session:
                 self._prompt_ctx = self._build_prompt_ctx()
         except (httpx2.HTTPError, ValueError):
             self.set_status(
-                "memory", "degraded", "Calendar materials are unavailable for this call"
+                "memory", "degraded", "Calendar materials are unavailable for this session"
             )
 
     async def private_memory(self) -> list[str]:
@@ -1781,14 +1781,14 @@ class Session:
             self.call_warned = True
             log.info("no audio from the call after %d s of the user's", self.me_speech_ms // 1000)
             self.set_status(
-                "stt", "degraded", "We can't hear the other side: check the call audio in Settings"
+                "stt", "degraded", "We can't hear the other side. Check audio output in Settings."
             )
 
     def _call_heard(self) -> None:
         self.them_heard = True
         if self.call_warned:
             self.call_warned = False
-            self.set_status("stt", "ok", "The call's audio is coming through")
+            self.set_status("stt", "ok", "Session audio is coming through")
 
     def totals(self) -> dict[str, Any]:
         """The end line's counts for the whole session, earlier gateway tasks included."""
@@ -1993,7 +1993,7 @@ class Session:
                 if stream is not None:
                     await stream.prepare()
             if self.ending or self.lost:
-                raise ValueError("This call has ended.")
+                raise ValueError("This session has ended.")
         except BaseException as exc:
             for stream in candidates:
                 if stream is not None:
@@ -2018,7 +2018,7 @@ class Session:
                 )
                 self.manager.validate_recognition_language(selected)
                 if self.ending or self.lost:
-                    raise ValueError("This call has ended.")
+                    raise ValueError("This session has ended.")
                 previous = self._language_requests.get(message.request_id)
                 if previous is not None and previous != selected:
                     raise ValueError("This language request ID has already been used.")
@@ -2043,7 +2043,7 @@ class Session:
                         self.emit(
                             models.TranscriptPartial, channel=channel, seg_id=segment, text=""
                         )
-                    self.set_status("stt", "ok", "Call language updated")
+                    self.set_status("stt", "ok", "Session language updated")
                 self._language_requests[message.request_id] = selected
                 while len(self._language_requests) > 100:
                     self._language_requests.popitem(last=False)
@@ -2869,7 +2869,7 @@ class Session:
             case models.SharingSet():
                 if message.on and self.private_context_account_id:
                     self.error(
-                        "unexpected_message", "Calls using private AI context cannot be shared"
+                        "unexpected_message", "Sessions using private AI context cannot be shared"
                     )
                     return
                 # Guests see nothing from here until sharing is on again (seatview.py): the

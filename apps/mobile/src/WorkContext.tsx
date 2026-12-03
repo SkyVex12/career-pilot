@@ -1316,7 +1316,7 @@ function CompanyWorkspace({
             <Txt style={strong}>Delete company</Txt>
             <Txt muted>
               This deletes the company's logs, documents, memory and saved
-              company calls. Type its name to confirm.
+              company sessions. Type its name to confirm.
             </Txt>
             <Input
               accessibilityLabel="Confirm company name"

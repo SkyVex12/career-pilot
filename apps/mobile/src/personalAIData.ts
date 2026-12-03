@@ -40,7 +40,7 @@ function optionalId(value: unknown): string | null {
 export function parsePreparation(value: unknown): Preparation {
   const r = record(value);
   const purpose = r.purpose ?? "call";
-  if (purpose !== "call" && purpose !== "practice" && purpose !== "ask") throw new Error("Choose calls, interview practice, or Ask as the purpose.");
+  if (purpose !== "call" && purpose !== "practice" && purpose !== "ask") throw new Error("Choose sessions, interview practice, or Ask as the purpose.");
   const employer_id = optionalId(r.employer_id), job_id = optionalId(r.job_id);
   if (employer_id && job_id) throw new Error("Choose one company or application.");
   const date_from = day(r.date_from), date_to = day(r.date_to);

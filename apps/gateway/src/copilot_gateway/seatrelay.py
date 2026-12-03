@@ -241,7 +241,7 @@ class GuestConn:
             return
         state, record = feed.state, feed.records.get(self.seat_id)
         if not state or state.get("status") == "ended":
-            self.close(CLOSE_NORMAL, "the call ended")
+            self.close(CLOSE_NORMAL, "the session ended")
             return
         if record is None or record.guest_id != str(self.principal.user_id):
             self.close(CLOSE_SEAT_CLOSED, "the seat is closed")
@@ -495,7 +495,7 @@ class SeatRelay:
             ready = await self._admit(principal, sid, seat_id)
         except UNAVAILABLE:
             await reject(
-                ws, CLOSE_INTERNAL, "unavailable", "the call's state is unavailable; retry"
+                ws, CLOSE_INTERNAL, "unavailable", "Session data is unavailable. Try again."
             )
             return
         except (OSError, asyncpg.PostgresError) as e:
@@ -519,7 +519,7 @@ class SeatRelay:
         store = self.svc.store
         state = await store.load_state(sid)
         if not state or state.get("status") == "ended":
-            return "the call is not live"
+            return "The session is no longer live"
         records = await seats.read_all(store.client, sid)
         record = records.get(seat_id)
         if record is None or record.guest_id != str(principal.user_id):
@@ -527,7 +527,7 @@ class SeatRelay:
         if not record.admitted:
             return f"the seat is {record.status}"
         if sum(1 for r in records.values() if r.admitted) > self.svc.settings.seat_max_guests:
-            return "the call has its most guests"
+            return "This session has reached its guest limit"
         pool = self.svc.pool
         if pool is not None:
             async with user_tx(pool, principal.user_id) as conn:

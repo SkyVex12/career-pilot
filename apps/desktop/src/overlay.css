@@ -245,6 +245,25 @@ html[data-window="overlay"] #root {
 .ov-split {
   flex-direction: row;
 }
+.ov-divider {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 5px;
+  align-self: stretch;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.ov-divider::after {
+  content: "";
+  position: absolute;
+  inset: 0 2px;
+  background: var(--ov-line);
+}
+.ov-divider:hover::after, .ov-divider:focus-visible::after, .ov-divider:active::after { background: var(--ov-fast); }
+.ov-divider:focus-visible { outline: 1px solid var(--ov-fast); outline-offset: -1px; }
+.ov-divider-notes, .ov-divider[aria-orientation="horizontal"] { cursor: row-resize; }
+.ov-divider-notes::after, .ov-divider[aria-orientation="horizontal"]::after { inset: 2px 0; }
 .ov-stacked,
 .ov-single {
   flex-direction: column;
@@ -1175,7 +1194,7 @@ html[data-window="overlay"] #root {
 .ov-screen-panel { flex: none; max-height: 44%; min-height: 0; overflow-y: auto; border-bottom: 1px solid var(--ov-line); }
 .ov-shared-screen-panel { display: flex; flex: 1; min-height: 0; min-width: 0; overflow-y: auto; padding: 16px; }
 .ov-shared-screen-panel > .screen-view { min-width: 0; width: 100%; }
-.ov-pane-transcript { flex-basis: 30%; }
+.ov-split > .ov-pane-transcript { flex-basis: var(--ov-transcript-size, 30%); border: 0; }
 .ov-pane-head { padding: 16px 16px 8px; font-weight: 400; letter-spacing: 0; }
 .ov-pane-body { padding: 0; }
 .ov-pane-transcript .ov-pane-body { padding: 8px 16px 16px; }
@@ -1232,7 +1251,7 @@ html[data-window="overlay"] #root {
   .ov-work-tabs { gap: 8px; }
   .ov-work-tabs > button { padding: 0 8px; }
   .ov .card, .ov .card.is-now, .ov .card.is-earlier { padding: 16px 16px; }
-  .ov-pane-transcript { flex-basis: 130px; }
+  .ov-split > .ov-pane-transcript { flex-basis: var(--ov-transcript-size, 130px); }
 }
 
 /* Screenshot attachments float above the composer without shifting the conversation. */

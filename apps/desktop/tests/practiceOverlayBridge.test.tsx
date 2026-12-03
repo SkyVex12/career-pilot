@@ -61,7 +61,7 @@ it("shows the mock in the native overlay until a live call takes precedence", as
   ipc.handle("snapshot", () => [[], false, 0]);
   ipc.handle("overlay_prefs", () => ({ opacity: 1, compact: false, click_through: false, on_top: true, hotkeys: {} }));
   const overlay = render(<Overlay />);
-  await screen.findByText("No call running. Start one in the main window.");
+  await screen.findByText("No session running. Start one in the main window.");
   renderHook(() => usePracticeOverlayHost(first, vi.fn()));
   await waitFor(() => expect(overlay.container.querySelector(".mock-interview")).toHaveTextContent(first.questions[0].text));
   expect(screen.getByRole("button", { name: "Minimize overlay" })).toBeInTheDocument();
@@ -69,7 +69,7 @@ it("shows the mock in the native overlay until a live call takes precedence", as
     n: 1, event: { kind: "connection", state: { state: "live", session_id: "live-1", resumed: false } },
   }));
   expect(overlay.container.querySelector(".mock-interview")).toBeNull();
-  expect(screen.getByRole("button", { name: "End call" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "End session" })).toBeInTheDocument();
 });
 
 it("keeps the native window usable until closing a mock has saved the pause", async () => {

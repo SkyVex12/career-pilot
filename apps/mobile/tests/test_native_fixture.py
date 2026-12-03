@@ -209,6 +209,30 @@ def test_saved_transcript_import_practice_feedback_and_finish():
             json={"request_id": str(uuid4()), "action": "finish"},
         ).json()
         assert finished["status"] == "finished"
+        feed = "/v1/sessions?include_mock=true"
+        rows = c.get(feed, headers=HEADERS).json()["sessions"]
+        mock, original = rows
+        assert original["id"] == history["id"]
+        assert (mock["id"], mock["mode"], mock["practice_status"]) == (
+            value["id"],
+            "mock_interview",
+            "finished",
+        )
+        assert mock["ended_at"]
+        assert c.get(path, headers=HEADERS).json()["created_at"] == mock["started_at"]
+        question_id = value["questions"][0]["id"]
+        for action in ("save", "retry"):
+            reopened = c.post(
+                path + "/actions",
+                headers=HEADERS,
+                json={"request_id": str(uuid4()), "action": action, "question_id": question_id},
+            ).json()
+            assert reopened["questions"][0]["saved_for_later"]
+        assert reopened["status"] == "answering"
+        assert reopened["current_question_id"] == question_id
+        assert reopened["questions"][0]["attempts"][0]["answer"] == answer["answer"]
+        assert c.delete(path, headers=HEADERS).is_success
+        assert c.get(feed, headers=HEADERS).json()["sessions"] == [original]
 
 
 def test_calendar_correction_persists_all_selections_and_cleared_actions():

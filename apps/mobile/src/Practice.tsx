@@ -23,7 +23,6 @@ import {
   Badge,
   Button,
   Card,
-  EmptyState,
   Field,
   Icon,
   IconButton,
@@ -33,7 +32,6 @@ import {
   Row,
   Screen,
   ScreenTitle,
-  Segments,
   Select,
   Theme,
   Txt,
@@ -43,7 +41,6 @@ import {
   cleanupPracticeMedia,
   loadPracticeSetup,
   parsePracticeContext,
-  parsePracticeHistory,
   parsePracticeSession,
   parsePracticeSpeech,
   parsePracticeTranscript,
@@ -52,10 +49,11 @@ import {
   PracticeMediaQueue,
   PracticeScope,
   practiceOperation,
-  type PracticeEntry,
   type PracticeOperation,
   type PracticeSession,
 } from "./practiceState";
+
+import { InterviewFeedback } from "./InterviewFeedback";
 
 export type ImportedQuestion = {
   session_id: string;
@@ -84,21 +82,22 @@ export function Practice({
   api,
   imported,
   applicationEntry,
+  resumeEntry,
+  onHistory,
   visible = true,
 }: {
   api: Api;
   imported?: ImportedQuestion;
   applicationEntry?: { id: string; n: number } | null;
+  resumeEntry?: { id: string; n: number } | null;
+  onHistory: (id: string) => void;
   visible?: boolean;
 }) {
   const colors = useContext(Theme),
     wide = useWindowDimensions().width >= 620;
-  const [list, setList] = useState<PracticeEntry[]>([]),
-    [session, setSession] = useState<PracticeSession | null>(null);
-  const [section, setSection] = useState("new"),
-    [historyCount, setHistoryCount] = useState(5),
-    [historyLoading, setHistoryLoading] = useState(true),
-    [useImported, setUseImported] = useState(!!imported);
+  const [session, setSession] = useState<PracticeSession | null>(null);
+  const [useImported, setUseImported] = useState(!!imported);
+  const lastResume = useRef<typeof resumeEntry>(null);
   const lastImported = useRef(imported);
   const lastApplicationEntry = useRef<typeof applicationEntry>(null);
   const [topic, setTopic] = useState(""),
@@ -142,7 +141,6 @@ export function Practice({
   const profile = api.profile;
   const viewScope = useRef(new PracticeScope()),
     mediaScope = useRef(new PracticeScope()),
-    resourceScope = useRef(new PracticeScope()),
     choicesScope = useRef(new PracticeScope()),
     contextScope = useRef(new PracticeScope());
   const lock = useRef(new PracticeBusy()),
@@ -236,6 +234,12 @@ export function Practice({
       setOptionsOpen(false);
       operation.current = null;
     }
+    if (next.status === "finished") {
+      current.current = null;
+      setSession(null);
+      onHistory(next.id);
+      return;
+    }
     current.current = next;
     setSession(next);
   }
@@ -249,22 +253,6 @@ export function Practice({
       );
     } catch {
       /* Reopening refreshes the server state. */
-    }
-  }
-  async function refresh() {
-    const ticket = resourceScope.current.begin();
-    try {
-      const data = parsePracticeHistory(
-        await request("/practice/sessions", undefined, "GET", ticket.signal),
-      );
-      if (alive.current && resourceScope.current.current(ticket)) setList(data);
-    } catch (e) {
-      if (alive.current && resourceScope.current.current(ticket))
-        setError(message(e));
-    } finally {
-      if (alive.current && resourceScope.current.current(ticket))
-        setHistoryLoading(false);
-      resourceScope.current.finish(ticket);
     }
   }
   async function reload(id: string) {
@@ -325,14 +313,12 @@ export function Practice({
     alive.current = true;
     foreground.current =
       visibleRef.current && AppState.currentState === "active";
-    void refresh();
     const subscription = AppState.addEventListener("change", (state) => {
       updateVisibility(state === "active" && visibleRef.current);
     });
     return () => {
       alive.current = false;
       foreground.current = false;
-      resourceScope.current.invalidate();
       contextScope.current.invalidate();
       viewScope.current.invalidate();
       releaseBusy();
@@ -374,23 +360,38 @@ export function Practice({
     setUseImported(true);
     void choose().then(() => {
       if (!alive.current) return;
-      setSection("new");
       setTopic("");
       setApplication("");
       setConsent(false);
     });
   }, [imported]);
   useEffect(() => {
-    if (!visible || busy || !applicationEntry || applicationEntry === lastApplicationEntry.current) return;
+    if (
+      !visible ||
+      busy ||
+      !applicationEntry ||
+      applicationEntry === lastApplicationEntry.current
+    )
+      return;
     lastApplicationEntry.current = applicationEntry;
-    void choose().then(opened => {
-      if (!opened || !alive.current || lastApplicationEntry.current !== applicationEntry) return;
-      setSection("new");
+    void choose().then((opened) => {
+      if (
+        !opened ||
+        !alive.current ||
+        lastApplicationEntry.current !== applicationEntry
+      )
+        return;
       setApplication(applicationEntry.id);
       setUseImported(false);
       setConsent(false);
     });
   }, [applicationEntry, visible, busy]);
+  useEffect(() => {
+    if (!visible || busy || !resumeEntry || lastResume.current === resumeEntry)
+      return;
+    lastResume.current = resumeEntry;
+    void choose(resumeEntry.id);
+  }, [resumeEntry, visible, busy]);
   useEffect(() => {
     if (session || !visible) return;
     contextScope.current.invalidate();
@@ -458,6 +459,7 @@ export function Practice({
     const ticket = viewScope.current.begin();
     try {
       await clearMedia();
+      await pauseFlight.current;
       const previous = current.current;
       if (previous && previous.id !== id) await pauseAway(previous);
       if (!alive.current || !viewScope.current.current(ticket)) return;
@@ -479,10 +481,8 @@ export function Practice({
       } else {
         current.current = null;
         setSession(null);
-        setSection("history");
         setDraft("");
         operation.current = null;
-        void refresh();
       }
       return true;
     } catch (e) {
@@ -815,10 +815,8 @@ export function Practice({
         if (key.startsWith(`${s.id}/`)) drafts.current.delete(key);
       current.current = null;
       setSession(null);
-      setSection("history");
       setDraft("");
       operation.current = null;
-      void refresh();
     } catch (e) {
       if (alive.current && viewScope.current.current(ticket))
         setError(message(e));
@@ -832,15 +830,8 @@ export function Practice({
       (item) =>
         item.attempts.length ||
         item.saved_for_later ||
-        item.id !== session.current_question_id ||
-        session.status === "finished",
+        item.id !== session.current_question_id,
     ) ?? [];
-  const practiceStatus =
-    session?.status === "finished"
-      ? "Complete"
-      : session
-        ? readable(session.status)
-        : "";
   const toggleFeedback = (id: string) =>
     setExpanded((previous) =>
       previous.includes(id)
@@ -853,289 +844,197 @@ export function Practice({
         key={
           session
             ? `${session.id}:${session.current_question_id ?? ""}:${session.status}`
-            : `${section}:${useImported && imported ? `${imported.session_id}:${imported.channel}:${imported.seg_id}` : "new"}`
+            : useImported && imported
+              ? `${imported.session_id}:${imported.channel}:${imported.seg_id}`
+              : "new"
         }
       >
         <ScreenTitle
           eyebrow="Interview prep"
-          title={session ? "Your practice" : "Interview practice"}
+          title="Mock interview"
           subtitle={
             session
               ? session.setup.topic
               : "Practice a focused interview and get feedback on your answers."
-          }
-          action={
-            session ? (
-              <IconButton
-                icon="history"
-                label="Practice history"
-                disabled={!!busy}
-                onPress={() => void choose()}
-              />
-            ) : undefined
           }
         />
         {error ? <Notice tone="error">{error}</Notice> : null}
         {notice ? <Notice>{notice}</Notice> : null}
         {!session ? (
           <>
-            <Segments
-              value={section}
-              options={[
-                { value: "new", label: "New practice" },
-                { value: "history", label: "Your sessions" },
-              ]}
-              onChange={setSection}
-            />
-            {section === "new" ? (
-              <>
-                {useImported && imported ? (
-                  <Notice>
-                    Start with the question you selected from your saved call,
-                    then practice follow-ups.
-                  </Notice>
-                ) : null}
-                {choicesError ? (
-                  <Notice
-                    action={
-                      <Button
-                        label="Retry setup choices"
-                        secondary
-                        icon="refresh"
-                        loading={choicesLoading}
-                        onPress={() => setChoicesAttempt((value) => value + 1)}
-                      />
-                    }
-                  >
-                    {choicesError}
-                  </Notice>
-                ) : null}
-                <Card>
-                  <View style={{ gap: 4 }}>
-                    <Txt style={{ fontWeight: "700", fontSize: 19 }}>
-                      Make it relevant
-                    </Txt>
-                    <Txt muted>Choose a focus or keep it open.</Txt>
-                  </View>
-                  <Field label="What would you like to practice?">
+            {useImported && imported ? (
+              <Notice>
+                Start with the question you selected from your saved session,
+                then practice follow-ups.
+              </Notice>
+            ) : null}
+            {choicesError ? (
+              <Notice
+                action={
+                  <Button
+                    label="Retry setup choices"
+                    secondary
+                    icon="refresh"
+                    loading={choicesLoading}
+                    onPress={() => setChoicesAttempt((value) => value + 1)}
+                  />
+                }
+              >
+                {choicesError}
+              </Notice>
+            ) : null}
+            <Card>
+              <View style={{ gap: 4 }}>
+                <Txt style={{ fontWeight: "700", fontSize: 19 }}>
+                  Make it relevant
+                </Txt>
+                <Txt muted>Choose a focus or keep it open.</Txt>
+              </View>
+              <Field label="What would you like to practice?">
+                <Input
+                  value={topic}
+                  onChangeText={setTopic}
+                  placeholder="e.g. Leadership stories or a product interview"
+                  maxLength={500}
+                  editable={!busy}
+                />
+              </Field>
+              <View style={{ flexDirection: wide ? "row" : "column", gap: 16 }}>
+                <View style={{ flex: 1 }}>
+                  <Select
+                    label="Interview style"
+                    value={type}
+                    options={kinds}
+                    onChange={setType}
+                    disabled={!!busy}
+                  />
+                </View>
+                <View style={{ width: wide ? 155 : "100%" }}>
+                  <Field label="Duration · minutes">
                     <Input
-                      value={topic}
-                      onChangeText={setTopic}
-                      placeholder="e.g. Leadership stories or a product interview"
-                      maxLength={500}
+                      value={minutes}
+                      onChangeText={setMinutes}
+                      keyboardType="number-pad"
+                      accessibilityLabel="Practice duration in minutes"
+                      maxLength={2}
                       editable={!busy}
                     />
                   </Field>
-                  <View
-                    style={{ flexDirection: wide ? "row" : "column", gap: 16 }}
-                  >
-                    <View style={{ flex: 1 }}>
-                      <Select
-                        label="Interview style"
-                        value={type}
-                        options={kinds}
-                        onChange={setType}
-                        disabled={!!busy}
-                      />
-                    </View>
-                    <View style={{ width: wide ? 155 : "100%" }}>
-                      <Field label="Duration · minutes">
-                        <Input
-                          value={minutes}
-                          onChangeText={setMinutes}
-                          keyboardType="number-pad"
-                          accessibilityLabel="Practice duration in minutes"
-                          maxLength={2}
-                          editable={!busy}
-                        />
-                      </Field>
-                    </View>
-                  </View>
-                  <Select
-                    label="Spoken language"
-                    value={language}
-                    options={[
-                      { value: "", label: "Use profile language" },
-                      ...languages,
-                    ]}
-                    onChange={setLanguage}
-                    disabled={!!busy || choicesLoading}
-                  />
-                  <Select
-                    label="Application context"
-                    value={application}
-                    options={[
-                      { value: "", label: "General profile context" },
-                      ...applications,
-                    ]}
-                    onChange={setApplication}
-                    disabled={!!busy || choicesLoading}
-                  />
-                </Card>
-                <Card subtle>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: contextOpen }}
-                    onPress={() => setContextOpen((value) => !value)}
-                    style={{
-                      minHeight: 48,
-                      flexDirection: "row",
-                      gap: 12,
-                      alignItems: "center",
-                    }}
-                  >
-                    <Icon name="file" />
-                    <View style={{ flex: 1 }}>
-                      <Txt style={{ fontWeight: "600" }}>
-                        Context for your interview
-                      </Txt>
-                      <Txt muted style={{ fontSize: 12 }}>
-                        {context
-                          ? `${context.length} relevant source${context.length === 1 ? "" : "s"} · tap to review`
-                          : contextLoading
-                            ? "Finding relevant context…"
-                            : "Context could not be loaded"}
-                      </Txt>
-                    </View>
-                    <Icon name="chevron" />
-                  </Pressable>
-                  {!context && !contextLoading ? (
-                    <Button
-                      label="Retry loading context"
-                      secondary
-                      icon="refresh"
-                      onPress={() => setContextAttempt((value) => value + 1)}
-                    />
-                  ) : null}
-                  {contextOpen && context ? (
-                    <>
-                      {context.length ? (
-                        context.map((source, index) => (
-                          <View key={index} style={{ gap: 4 }}>
-                            <Txt style={{ fontWeight: "600" }}>
-                              {source.label}
-                            </Txt>
-                            <Txt muted>{source.excerpt}</Txt>
-                          </View>
-                        ))
-                      ) : (
-                        <Txt muted>
-                          No saved sources yet. Practice can start from your
-                          topic.
-                        </Txt>
-                      )}
-                      <Txt muted style={{ fontSize: 12 }}>
-                        Correct source records in Interview prep or Work before
-                        starting.
-                      </Txt>
-                    </>
-                  ) : null}
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 12,
-                    }}
-                  >
-                    <Switch
-                      accessibilityLabel="I reviewed the context and agree to save my practice responses and feedback"
-                      value={consent}
-                      onValueChange={setConsent}
-                      disabled={!!busy}
-                      trackColor={{ false: colors.line, true: colors.ruby }}
-                    />
-                    <View style={{ flex: 1 }}>
-                      <Txt style={{ fontSize: 13 }}>
-                        I reviewed the context. Save my responses and feedback.
-                      </Txt>
-                      <Txt muted style={{ fontSize: 12, lineHeight: 18 }}>
-                        You can delete practice anytime. Raw audio is discarded
-                        after transcription.
-                      </Txt>
-                    </View>
-                  </View>
-                </Card>
-                <Button
-                  label="Start practice"
-                  icon="arrow"
-                  onPress={() => void start()}
-                  disabled={!consent || context === null}
-                  loading={!!busy}
-                />
-              </>
-            ) : (
-              <>
-                <Row style={{ justifyContent: "space-between" }}>
-                  <Txt muted>
-                    {list.length} saved session{list.length === 1 ? "" : "s"}
+                </View>
+              </View>
+              <Select
+                label="Spoken language"
+                value={language}
+                options={[
+                  { value: "", label: "Use profile language" },
+                  ...languages,
+                ]}
+                onChange={setLanguage}
+                disabled={!!busy || choicesLoading}
+              />
+              <Select
+                label="Application context"
+                value={application}
+                options={[
+                  { value: "", label: "General profile context" },
+                  ...applications,
+                ]}
+                onChange={setApplication}
+                disabled={!!busy || choicesLoading}
+              />
+            </Card>
+            <Card subtle>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: contextOpen }}
+                onPress={() => setContextOpen((value) => !value)}
+                style={{
+                  minHeight: 48,
+                  flexDirection: "row",
+                  gap: 12,
+                  alignItems: "center",
+                }}
+              >
+                <Icon name="file" />
+                <View style={{ flex: 1 }}>
+                  <Txt style={{ fontWeight: "600" }}>
+                    Context for your interview
                   </Txt>
-                  <IconButton
-                    label="Refresh practice history"
-                    icon="refresh"
-                    disabled={!!busy}
-                    onPress={() => void refresh()}
-                  />
-                </Row>
-                {historyLoading ? (
-                  <Loading label="Loading your sessions…" />
-                ) : list.length ? (
-                  <>
-                    {list.slice(0, historyCount).map((item) => (
-                      <Pressable
-                        key={item.id}
-                        accessibilityRole="button"
-                        accessibilityLabel={`${item.setup.topic}, ${readable(item.status)}`}
-                        disabled={!!busy}
-                        onPress={() => void choose(item.id)}
-                      >
-                        <Card>
-                          <Row style={{ flexWrap: "nowrap" }}>
-                            <View style={{ flex: 1, gap: 8 }}>
-                              <Txt style={{ fontWeight: "600", fontSize: 17 }}>
-                                {item.setup.topic}
-                              </Txt>
-                              <Txt muted style={{ fontSize: 12 }}>
-                                {item.setup.duration_minutes} minutes ·{" "}
-                                {readable(item.status)}
-                              </Txt>
-                            </View>
-                            <Icon name="arrow" />
-                          </Row>
-                        </Card>
-                      </Pressable>
-                    ))}
-                    {historyCount < list.length ? (
-                      <Button
-                        label="Show more sessions"
-                        secondary
-                        onPress={() => setHistoryCount((value) => value + 5)}
-                      />
-                    ) : null}
-                  </>
-                ) : (
-                  <EmptyState
-                    icon="practice"
-                    title="Your progress starts here"
-                    description="Completed answers and feedback will appear here after your first practice."
-                    action={
-                      <Button
-                        label="Start a new practice"
-                        icon="plus"
-                        onPress={() => setSection("new")}
-                      />
-                    }
-                  />
-                )}
-              </>
-            )}
+                  <Txt muted style={{ fontSize: 12 }}>
+                    {context
+                      ? `${context.length} relevant source${context.length === 1 ? "" : "s"} · tap to review`
+                      : contextLoading
+                        ? "Finding relevant context…"
+                        : "Context could not be loaded"}
+                  </Txt>
+                </View>
+                <Icon name="chevron" />
+              </Pressable>
+              {!context && !contextLoading ? (
+                <Button
+                  label="Retry loading context"
+                  secondary
+                  icon="refresh"
+                  onPress={() => setContextAttempt((value) => value + 1)}
+                />
+              ) : null}
+              {contextOpen && context ? (
+                <>
+                  {context.length ? (
+                    context.map((source, index) => (
+                      <View key={index} style={{ gap: 4 }}>
+                        <Txt style={{ fontWeight: "600" }}>{source.label}</Txt>
+                        <Txt muted>{source.excerpt}</Txt>
+                      </View>
+                    ))
+                  ) : (
+                    <Txt muted>
+                      No saved sources yet. Practice can start from your topic.
+                    </Txt>
+                  )}
+                  <Txt muted style={{ fontSize: 12 }}>
+                    Correct source records in Interview prep or Work before
+                    starting.
+                  </Txt>
+                </>
+              ) : null}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 12,
+                }}
+              >
+                <Switch
+                  accessibilityLabel="I reviewed the context and agree to save my practice responses and feedback"
+                  value={consent}
+                  onValueChange={setConsent}
+                  disabled={!!busy}
+                  trackColor={{ false: colors.line, true: colors.ruby }}
+                />
+                <View style={{ flex: 1 }}>
+                  <Txt style={{ fontSize: 13 }}>
+                    I reviewed the context. Save my responses and feedback.
+                  </Txt>
+                  <Txt muted style={{ fontSize: 12, lineHeight: 18 }}>
+                    You can delete practice anytime. Raw audio is discarded
+                    after transcription.
+                  </Txt>
+                </View>
+              </View>
+            </Card>
+            <Button
+              label="Start mock interview"
+              icon="arrow"
+              onPress={() => void start()}
+              disabled={!consent || context === null}
+              loading={!!busy}
+            />
           </>
         ) : (
           <>
             <Row style={{ justifyContent: "space-between" }}>
-              <Badge
-                label={practiceStatus}
-                tone={session.status === "finished" ? "success" : "ruby"}
-              />
+              <Badge label={readable(session.status)} tone="ruby" />
               <Txt muted style={{ fontSize: 12 }}>
                 {Math.floor(session.elapsed_seconds / 60)} /{" "}
                 {session.setup.duration_minutes} min
@@ -1161,7 +1060,7 @@ export function Practice({
                       q.kind === "hypothetical"
                         ? "Scenario"
                         : q.kind === "original"
-                          ? "From your call"
+                          ? "From your session"
                           : "Experience"
                     }
                   />
@@ -1361,30 +1260,7 @@ export function Practice({
                 {session.error ||
                   "Your question could not be prepared. You can retry without losing your answers."}
               </Notice>
-            ) : (
-              <Card>
-                <Row>
-                  <Icon name="check" color={colors.success} />
-                  <Txt style={{ fontSize: 19, fontWeight: "600" }}>
-                    Practice complete
-                  </Txt>
-                </Row>
-                <Txt muted>
-                  Review what worked, then try a question again to build on your
-                  feedback.
-                </Txt>
-                <Button
-                  label="New practice"
-                  icon="plus"
-                  onPress={() => {
-                    void choose().then(() => {
-                      if (alive.current) setSection("new");
-                    });
-                  }}
-                  disabled={!!busy}
-                />
-              </Card>
-            )}
+            ) : null}
             {reviewedQuestions.length > 0 ? (
               <View style={{ gap: 12 }}>
                 <Txt style={{ fontSize: 18, fontWeight: "600" }}>
@@ -1467,102 +1343,7 @@ export function Practice({
                                 : "Independent"}
                             </Txt>
                             <Txt selectable>{attempt.answer}</Txt>
-                            {attempt.feedback ? (
-                              <>
-                                <Row>
-                                  {Object.entries(
-                                    attempt.feedback.dimensions,
-                                  ).map(([key, value]) => (
-                                    <Badge
-                                      key={key}
-                                      label={`${readable(key)} ${value}/4`}
-                                    />
-                                  ))}
-                                </Row>
-                                <Txt muted style={{ fontSize: 12 }}>
-                                  Rubric {attempt.feedback.rubric_version}: 0
-                                  not demonstrated · 4 strong.
-                                </Txt>
-                                {[
-                                  ["What worked", attempt.feedback.strengths],
-                                  ["Try next", attempt.feedback.improvements],
-                                  ["Evidence", attempt.feedback.excerpts],
-                                  ["Limits", attempt.feedback.uncertainty],
-                                ].map(([label, values]) =>
-                                  (values as string[]).length ? (
-                                    <View
-                                      key={label as string}
-                                      style={{ gap: 4 }}
-                                    >
-                                      <Txt style={{ fontWeight: "600" }}>
-                                        {label as string}
-                                      </Txt>
-                                      {(values as string[]).map((value, i) => (
-                                        <Txt key={i} muted>
-                                          {value}
-                                        </Txt>
-                                      ))}
-                                    </View>
-                                  ) : null,
-                                )}
-                                {attempt.feedback.suggested_wording ? (
-                                  <Notice>
-                                    Suggested wording:{" "}
-                                    {attempt.feedback.suggested_wording}
-                                  </Notice>
-                                ) : null}
-                              </>
-                            ) : (
-                              <Txt muted>
-                                Feedback is not available for this attempt yet.
-                              </Txt>
-                            )}
-                            {attempt.comparison ? (
-                              <View style={{ gap: 7 }}>
-                                <Txt style={{ fontWeight: "600" }}>
-                                  Compared with your previous attempt
-                                </Txt>
-                                <Txt muted>
-                                  {attempt.comparison.note}{" "}
-                                  {attempt.comparison.comparable
-                                    ? "Comparable coaching conditions."
-                                    : "Coaching differs."}
-                                </Txt>
-                                {attempt.comparison.summary ? (
-                                  <Txt>{attempt.comparison.summary}</Txt>
-                                ) : null}
-                                {[
-                                  ["Improved", attempt.comparison.improvements],
-                                  ["Next", attempt.comparison.remaining_gaps],
-                                  [
-                                    "Recurring",
-                                    attempt.comparison.recurring_gaps,
-                                  ],
-                                  [
-                                    "Current evidence",
-                                    attempt.comparison.evidence.current,
-                                  ],
-                                  [
-                                    "Previous evidence",
-                                    attempt.comparison.evidence.previous,
-                                  ],
-                                ].map(([label, values]) =>
-                                  (values as string[]).map((value, i) => (
-                                    <Txt key={`${label}-${i}`} muted>
-                                      {label as string}: {value}
-                                    </Txt>
-                                  )),
-                                )}
-                                {Object.entries(
-                                  attempt.comparison.dimensions,
-                                ).map(([key, value]) => (
-                                  <Txt key={key} muted>
-                                    {readable(key)}: {value.previous} →{" "}
-                                    {value.current}
-                                  </Txt>
-                                ))}
-                              </View>
-                            ) : null}
+                            <InterviewFeedback attempt={attempt} />
                           </View>
                         ))}
                       </>

@@ -35,14 +35,14 @@ describe("the update status bar", () => {
     expect(waiting.kind === "bar" && waiting.text).toContain("in about 2 minutes");
     expect(bar(ready(true, 0), false)).toMatchObject({ text: "Version 0.1.2 is ready. Installing…" });
     const busy = bar(ready(true, null), true);
-    expect(busy).toMatchObject({ text: "Version 0.1.2 is ready. It installs after this call.", action: { enabled: false } });
+    expect(busy).toMatchObject({ text: "Version 0.1.2 is ready. It installs after this session.", action: { enabled: false } });
   });
 
   it("offers the button in ask mode, never during a session", () => {
     expect(bar(ready(false, null), false)).toMatchObject({ action: { label: "Update and restart", enabled: true } });
     const busy = bar(ready(false, null), true);
     expect(busy).toMatchObject({ action: { enabled: false } });
-    expect(busy.kind === "bar" && busy.text).toContain("after this call");
+    expect(busy.kind === "bar" && busy.text).toContain("after this session");
   });
 
   it("says it is installing, then that the app was updated", () => {

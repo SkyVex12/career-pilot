@@ -46,7 +46,7 @@
 .mock-error button { margin-top: 8px; }
 @container overlay (max-width: 559px) {
   .mock-prompt > .ov-pane-body { padding: 12px 16px; }
-  .mock-body .ov-pane-transcript { flex: 0 0 27%; }
+  .mock-body .ov-pane-transcript { flex: 0 0 var(--ov-transcript-size, 27%); }
   .mock-footer { padding: 7px 10px; }
   .mock-interview .mock-question { font-size: calc(17px * var(--ov-scale)); }
 }
@@ -59,6 +59,7 @@
 @media (max-height: 400px) and (max-width: 559px) {
   html[data-window="overlay"] .mock-header .mock-topic { display: none; }
   html[data-window="overlay"] .mock-header .mock-switch-pane { display: inline-flex; }
+  html[data-window="overlay"] .mock-body .ov-divider { display: none; }
   html[data-window="overlay"] .mock-interview[data-transcript="false"] .ov-pane-transcript,
   html[data-window="overlay"] .mock-interview[data-transcript="true"] .mock-prompt { display: none; }
   html[data-window="overlay"] .mock-body .ov-pane-transcript { flex: 1; }

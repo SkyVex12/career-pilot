@@ -37,7 +37,7 @@ const featureNames: Record<ClientFeature, string> = {
   ask: "Ask",
   practice: "interview practice",
   preparation: "meeting preparation",
-  languages: "call languages",
+  languages: "session languages",
 };
 const olderServer =
   "This server needs an update for this app's latest features. Update the CoRuby server, then reconnect.";

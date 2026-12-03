@@ -43,7 +43,7 @@ describe("the Call setup design", () => {
     routes();
     render(tree());
     await screen.findByText("We build routing.");
-    const types = screen.getByRole("radiogroup", { name: "Call type" });
+    const types = screen.getByRole("radiogroup", { name: "Session type" });
     const interview = within(types).getByRole("radio", { name: "Interview" });
     const work = within(types).getByRole("radio", { name: "Work" });
     act(() => interview.focus());
@@ -68,7 +68,7 @@ describe("the Call setup design", () => {
     ipc.handle("start_session", () => new Promise<void>(resolve => { finish = resolve; }));
     render(tree());
     await screen.findByText("We build routing.");
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     const work = screen.getByRole("radio", { name: "Work" });
     expect(work).toBeDisabled();
     await userEvent.click(work);
@@ -101,7 +101,7 @@ describe("the Call setup design", () => {
     const onSettingsSaved = vi.fn();
     render(tree({ session: { ...initial, running: true, sessionId: "s1" }, onSettingsSaved }));
     await userEvent.click(screen.getByRole("button", { name: "Change audio" }));
-    const output = screen.getByRole("combobox", { name: "Call audio from" });
+    const output = screen.getByRole("combobox", { name: "Session audio from" });
     await waitFor(() => expect(output).toBeEnabled());
     outputs = [{ id: "headset", name: "USB headset" }];
     fireEvent.focus(window);
@@ -129,7 +129,7 @@ describe("the Call setup design", () => {
     expect(meter).not.toBeVisible();
     await userEvent.click(screen.getAllByRole("button", { name: "Test" })[0]);
     expect(await screen.findByRole("button", { name: "Microphone test: Speak now" })).toBeVisible();
-    expect(feedback.querySelector("[aria-live=polite]")).toHaveTextContent("Speak now: say a sentence as you would on the call.");
+    expect(feedback.querySelector("[aria-live=polite]")).toHaveTextContent("Speak now: say a sentence as you would on the session.");
     expect(document.querySelector(".device-test-stable .device-feedback")).toBe(feedback);
     expect(meter).toBeVisible();
     const error = "Microphone unavailable. Check the selected device and microphone permission before trying again.";
@@ -148,7 +148,7 @@ describe("the Call setup design", () => {
     render(tree({ preset: { target: "job:a1", meetingTitle: "Team interview", mode: "interview", n: 1 } }));
     await screen.findByText("We build routing.");
     expect(screen.queryByText("Meeting preparation")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: "a1", meeting_title: "Team interview" });
   });
 
@@ -187,7 +187,7 @@ describe("the Call setup design", () => {
     expect(await screen.findByText("Own reliable platform services.")).toBeVisible();
     expect(ipc.apiCalls("PATCH").map(call => call.body)).toEqual([{ jd_text: "Own reliable platform services." }]);
     expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: "a1", interview_id: null });
   });
 
@@ -197,7 +197,7 @@ describe("the Call setup design", () => {
     await screen.findByText("We build routing.");
     expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
     expect(screen.queryByRole("combobox", { name: "Round" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: "a1", interview_id: "i1" });
   });
 
@@ -212,7 +212,7 @@ describe("the Call setup design", () => {
     await userEvent.click(screen.getByRole("option", { name: "Lumen · Design" }));
     expect(await screen.findByText("Resume · Lumen design · Reading")).toBeVisible();
     expect(screen.queryByText("Resume · Base · Ready")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: "a2", interview_id: null });
   });
 
@@ -238,22 +238,30 @@ describe("the Call setup design", () => {
     routes();
     const roleDoc = { id: "doc-role", application_id: "a1", kind: "interview_document", label: "Team brief.docx", status: "ingested" };
     const generalDoc = { ...roleDoc, id: "doc-general", application_id: null, label: "Portfolio.doc" };
-    ipc.api("GET", /^\/documents$/, () => ({ documents: [roleDoc, generalDoc], digest: null }));
+    const otherRoleDoc = { ...roleDoc, id: "doc-other-role", application_id: "a2", label: "Other team.doc" };
+    ipc.api("GET", /^\/documents$/, () => ({ documents: [roleDoc, generalDoc, otherRoleDoc], digest: null }));
     render(tree());
     await screen.findByText("We build routing.");
+    await userEvent.click(screen.getByRole("button", { name: "Documents" }));
     await userEvent.click(await screen.findByRole("checkbox", { name: roleDoc.label }));
-    expect(screen.queryByRole("checkbox", { name: generalDoc.label })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("checkbox", { name: generalDoc.label }));
+    expect(screen.queryByRole("checkbox", { name: otherRoleDoc.label })).not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
     if (target === "general") {
       await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
       await userEvent.click(screen.getByRole("option", { name: "General interview · Base resume" }));
+      await userEvent.click(screen.getByRole("button", { name: "Documents" }));
+      const generalChoice = await screen.findByRole("checkbox", { name: generalDoc.label });
       expect(screen.queryByRole("checkbox", { name: roleDoc.label })).not.toBeInTheDocument();
-      await userEvent.click(await screen.findByRole("checkbox", { name: generalDoc.label }));
+      expect(generalChoice).not.toBeChecked();
+      await userEvent.click(generalChoice);
+      await userEvent.keyboard("{Escape}");
     }
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
       mode: "interview",
       job_id: target === "general" ? null : "a1",
-      material_ids: [target === "general" ? generalDoc.id : roleDoc.id],
+      material_ids: target === "general" ? [generalDoc.id] : [roleDoc.id, generalDoc.id],
     });
   });
 
@@ -263,7 +271,9 @@ describe("the Call setup design", () => {
     ipc.api("GET", /^\/documents$/, () => ({ documents: [draft], digest: null }));
     const view = render(tree());
     await screen.findByText("We build routing.");
+    await userEvent.click(screen.getByRole("button", { name: "Documents" }));
     await userEvent.click(await screen.findByRole("checkbox", { name: draft.label }));
+    await userEvent.keyboard("{Escape}");
     view.rerender(tree({
       claimCalendarStart: vi.fn().mockReturnValueOnce(true),
       preset: { target: "job:a1", n: 42, calendarContext: { mode: "interview", application_id: "a1", calendar_material_id: "event-files" } },
@@ -284,7 +294,7 @@ describe("the Call setup design", () => {
     await waitFor(() => expect(ipc.apiCalls("GET").filter(call => call.path === "/applications").length).toBeGreaterThan(1));
     expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("");
     expect(screen.queryByText("Job description", { exact: true })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: null, interview_id: null });
   });
   it("sends selected guests once only after Start succeeds and the new host session exists", async () => {
@@ -299,7 +309,7 @@ describe("the Call setup design", () => {
     expect(within(picker).getByRole("checkbox", { name: "View my shared screen" })).toBeChecked();
     await userEvent.keyboard("{Escape}");
     expect(recentGuests(scope)).toEqual([]);
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.apiCalls("POST")).toEqual([]);
     view.rerender(tree({ session: { ...initial, running: true, sessionId: "s1", connection: { state: "live", session_id: "s1", resumed: false } } }));
     expect(ipc.apiCalls("POST")).toEqual([]);
@@ -318,7 +328,7 @@ describe("the Call setup design", () => {
     await screen.findByText("We build routing.");
     await chooseGuest("dana@example.com");
     await userEvent.keyboard("{Escape}");
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(await screen.findByText("Microphone unavailable")).toBeVisible();
     expect(ipc.apiCalls("POST")).toEqual([]);
     expect(recentGuests(scope)).toEqual([]);
@@ -365,7 +375,7 @@ describe("the Call setup design", () => {
       await userEvent.click(within(transcript).getByRole("checkbox", { name: "Save transcript" }));
       await userEvent.keyboard("{Escape}");
       expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
-      await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+      await userEvent.click(screen.getByRole("button", { name: "Start session" }));
       expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
         mode: "meeting", agenda: "Plan the launch", spoken_language: "es", answer_style: "paragraph", store_transcript: false,
       });
@@ -419,7 +429,7 @@ describe("the Call setup design", () => {
     expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
     await userEvent.click(screen.getByRole("radio", { name: "Paragraphs" }));
     await userEvent.click(screen.getByRole("radio", { name: "Concise" }));
-    await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(c => c.cmd === "start_session")?.args.request).toMatchObject({ mode: "meeting", employer_id: "e1", agenda: "Discuss routing decisions", material_ids: ["d1"], answer_style: "paragraph", response_length: "concise", store_transcript: false });
   });
 });
@@ -450,7 +460,7 @@ describe("guest contact privacy and delivery", () => {
     ipc.handle("seat_join", () => new Promise<void>(resolve => { finish = resolve; }));
     const busy = vi.fn();
     const view = render(inviteMenu({ running: false, onBusyChange: busy }));
-    await userEvent.click(await screen.findByRole("button", { name: "Assist a call 1" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Assist a session 1" }));
     await userEvent.click(screen.getByRole("button", { name: "Assist" }));
     expect(busy).toHaveBeenLastCalledWith(true);
     view.unmount();
@@ -464,14 +474,14 @@ describe("guest contact privacy and delivery", () => {
       ipc.api("GET", /^\/seats$/, () => ({ seats: [...seats] }));
       const count = vi.fn();
       await act(async () => { render(inviteMenu({ running: false, onCountChange: count })); });
-      expect(screen.queryByRole("button", { name: /Assist a call/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Assist a session/ })).not.toBeInTheDocument();
       seats = [{ seat_id: "seat2", session_id: "session2", host_name: "Dana Singh", mode: "meeting", title: "Design review", status: "admitted", capabilities: ["view", "note"], expires_at: new Date(Date.now() + 6000).toISOString() }];
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-      fireEvent.click(screen.getByRole("button", { name: "Assist a call 1" }));
+      fireEvent.click(screen.getByRole("button", { name: "Assist a session 1" }));
       expect(screen.getByRole("dialog", { name: "Invitations to assist" })).toBeInTheDocument();
       expect(count).toHaveBeenLastCalledWith(1);
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-      expect(screen.queryByRole("button", { name: /Assist a call/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Assist a session/ })).not.toBeInTheDocument();
       expect(screen.queryByRole("dialog", { name: "Invitations to assist" })).not.toBeInTheDocument();
       expect(count).toHaveBeenLastCalledWith(0);
     } finally { vi.useRealTimers(); }
@@ -480,11 +490,11 @@ describe("guest contact privacy and delivery", () => {
     const seats = [{ seat_id: "seat2", session_id: "session2", host_name: "Dana Singh", mode: "meeting", title: "Design review", status: "admitted", capabilities: ["view", "note"], expires_at: null }];
     ipc.api("GET", /^\/seats$/, () => ({ seats }));
     render(inviteMenu({ running: false }));
-    await userEvent.click(await screen.findByRole("button", { name: "Assist a call 1" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Assist a session 1" }));
     expect(screen.getByRole("dialog", { name: "Invitations to assist" })).toBeVisible();
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Invitations to assist" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Assist a call 1" }));
+    await userEvent.click(screen.getByRole("button", { name: "Assist a session 1" }));
     await userEvent.click(screen.getByRole("button", { name: "Assist" }));
     expect(ipc.calls.find(c => c.cmd === "seat_join")?.args).toEqual({ request: { session_id: "session2", seat_id: "seat2" } });
   });
@@ -492,20 +502,20 @@ describe("guest contact privacy and delivery", () => {
 describe("workspace startup after a call", () => {
   it("returns to Start call after leaving the ended-call review", async () => {
     routes();
-    ipc.api("GET", /^\/sessions\/s1$/, () => ({ id: "s1", status: "ready", mode: "interview", store_transcript: false, questions: 1, outputs: { summary: "The call is complete." }, notes: "" }));
+    ipc.api("GET", /^\/sessions\/s1$/, () => ({ id: "s1", status: "ready", mode: "interview", store_transcript: false, questions: 1, outputs: { summary: "The session is complete." }, notes: "" }));
     const live = { ...initial, running: true, sessionId: "s1" };
     const ended = { ...initial, sessionId: "s1", stopped: "ended" as const };
     const view = render(tree({ session: live }));
     // Moving between tabs must not disturb an active call.
     view.rerender(tree({ session: live, active: false }));
     view.rerender(tree({ session: live, active: true }));
-    expect(await screen.findByRole("button", { name: "End call…" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "End session…" })).toBeInTheDocument();
     view.rerender(tree({ session: ended }));
-    await screen.findByText("The call is complete.");
+    await screen.findByText("The session is complete.");
     view.rerender(tree({ session: ended, active: false }));
     view.rerender(tree({ session: ended, active: true }));
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeInTheDocument();
-    expect(screen.queryByText("The call is complete.")).not.toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeInTheDocument();
+    expect(screen.queryByText("The session is complete.")).not.toBeInTheDocument();
     expect(ipc.calls.some(c => c.cmd === "end_session")).toBe(false);
   });
   it("returns to Start call when the call ended while another tab was open", async () => {
@@ -514,32 +524,32 @@ describe("workspace startup after a call", () => {
     const ended = { ...initial, sessionId: "s1", stopped: "ended" as const };
     view.rerender(tree({ session: ended, active: false }));
     view.rerender(tree({ session: ended, active: true }));
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeInTheDocument();
     expect(ipc.apiCalls().some(c => c.path === "/sessions/s1")).toBe(false);
   });
 
   it("opens Start call when a previous ended session is restored, without loading its review", async () => {
     routes();
     render(tree({ session: { ...initial, sessionId: "s1", stopped: "ended" } }));
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "New call" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New session" })).not.toBeInTheDocument();
     expect(ipc.apiCalls().filter(c => c.path === "/sessions/s1")).toHaveLength(0);
   });
   it("waits for the stopped event when the native connection ends in an earlier render", async () => {
     routes();
-    ipc.api("GET", /^\/sessions\/s1$/, () => ({ id: "s1", status: "ready", mode: "interview", store_transcript: false, questions: 1, outputs: { summary: "The split-event call is complete." }, notes: "" }));
+    ipc.api("GET", /^\/sessions\/s1$/, () => ({ id: "s1", status: "ready", mode: "interview", store_transcript: false, questions: 1, outputs: { summary: "The split-event session is complete." }, notes: "" }));
     const live = reduce(initial, { type: "event", event: { kind: "connection", state: { state: "live", session_id: "s1", resumed: false } } });
     const disconnected = reduce(live, { type: "event", event: { kind: "connection", state: { state: "stopped", reason: "ended" } } });
     const view = render(tree({ session: live }));
     view.rerender(tree({ session: disconnected }));
     expect(disconnected.stopped).toBeNull();
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeInTheDocument();
     expect(ipc.apiCalls().filter(c => c.path === "/sessions/s1")).toHaveLength(0);
 
     // The native engine emits this separately, after the connection event above.
     view.rerender(tree({ session: reduce(disconnected, { type: "event", event: { kind: "stopped", reason: "ended" } }) }));
-    expect(await screen.findByText("The split-event call is complete.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "New call" })).toBeInTheDocument();
+    expect(await screen.findByText("The split-event session is complete.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New session" })).toBeInTheDocument();
   });
   it.each(["replaced", "no_minutes"] as const)("does not open review for separate %s stop events", async reason => {
     routes();
@@ -547,27 +557,27 @@ describe("workspace startup after a call", () => {
     const disconnected = reduce(live, { type: "event", event: { kind: "connection", state: { state: "stopped", reason } } });
     const view = render(tree({ session: live }));
     view.rerender(tree({ session: disconnected }));
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeInTheDocument();
     view.rerender(tree({ session: reduce(disconnected, { type: "event", event: { kind: "stopped", reason } }) }));
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "New call" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New session" })).not.toBeInTheDocument();
     expect(ipc.apiCalls().filter(c => c.path === "/sessions/s1")).toHaveLength(0);
   });
   it("shows review for a call that ends now, but doesn't reopen it after New call or remount", async () => {
     routes();
-    ipc.api("GET", /^\/sessions\/s1$/, () => ({ id: "s1", status: "ready", mode: "interview", store_transcript: false, questions: 1, outputs: { summary: "The call is complete." }, notes: "" }));
+    ipc.api("GET", /^\/sessions\/s1$/, () => ({ id: "s1", status: "ready", mode: "interview", store_transcript: false, questions: 1, outputs: { summary: "The session is complete." }, notes: "" }));
     const live = { ...initial, running: true, sessionId: "s1" };
     const ended = { ...initial, sessionId: "s1", stopped: "ended" as const };
     const view = render(tree({ session: live }));
     view.rerender(tree({ session: ended }));
-    await screen.findByText("The call is complete.");
-    await userEvent.click(screen.getByRole("button", { name: "New call" }));
+    await screen.findByText("The session is complete.");
+    await userEvent.click(screen.getByRole("button", { name: "New session" }));
     view.rerender(tree({ session: { ...ended } }));
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeInTheDocument();
     view.unmount();
     render(tree({ session: ended }));
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeInTheDocument();
-    expect(screen.queryByText("The call is complete.")).not.toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeInTheDocument();
+    expect(screen.queryByText("The session is complete.")).not.toBeInTheDocument();
   });
 });
 
@@ -578,23 +588,23 @@ describe("call status notifications", () => {
   it("does not redisplay an ended guest snapshot on startup", async () => {
     routes();
     render(tree({ session: ended }));
-    expect(await screen.findByRole("button", { name: "Start call" })).toBeVisible();
-    expect(screen.queryByText("Dana's call ended")).not.toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Start session" })).toBeVisible();
+    expect(screen.queryByText("Dana's session ended")).not.toBeInTheDocument();
   });
   it("floats a new guest-ended notice once, supports dismissal, and resets for the next call", async () => {
     routes();
     const view = render(tree());
     view.rerender(tree({ session: ended }));
-    const notice = await screen.findByText("Dana's call ended");
+    const notice = await screen.findByText("Dana's session ended");
     expect(notice.closest(".ui-toast-viewport")).not.toBeNull();
     expect(notice.closest(".session-window")).toBeNull();
     fireEvent.click(within(notice.closest(".ui-toast") as HTMLElement).getByRole("button", { name: "Dismiss" }));
     view.rerender(tree({ session: { ...ended }, active: false }));
     view.rerender(tree({ session: { ...ended }, active: true }));
-    expect(screen.queryByText("Dana's call ended")).not.toBeInTheDocument();
+    expect(screen.queryByText("Dana's session ended")).not.toBeInTheDocument();
     view.rerender(tree({ session: initial }));
     view.rerender(tree({ session: { ...ended, sessionId: "next", seat: { ...seat, sessionId: "next", seatId: "next-seat" } } }));
-    expect(await screen.findByText("Dana's call ended")).toBeVisible();
+    expect(await screen.findByText("Dana's session ended")).toBeVisible();
   });
   it("expires informational stop notices and suppresses a stale event on profile changes", async () => {
     vi.useFakeTimers();
@@ -602,11 +612,11 @@ describe("call status notifications", () => {
       routes();
       const view = render(tree());
       view.rerender(tree({ session: ended }));
-      expect(screen.getByText("Dana's call ended")).toBeVisible();
+      expect(screen.getByText("Dana's session ended")).toBeVisible();
       await act(async () => vi.advanceTimersByTimeAsync(5100));
-      expect(screen.queryByText("Dana's call ended")).not.toBeInTheDocument();
+      expect(screen.queryByText("Dana's session ended")).not.toBeInTheDocument();
       view.rerender(tree({ session: ended, settings: { ...SETTINGS, profile: "other-profile" } }));
-      expect(screen.queryByText("Dana's call ended")).not.toBeInTheDocument();
+      expect(screen.queryByText("Dana's session ended")).not.toBeInTheDocument();
       view.unmount();
     } finally { vi.useRealTimers(); }
   });

@@ -420,7 +420,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
     const canAllowShared = c.provider === "outlook" && c.connected && c.available && c.selected_calendars.length > 0
       && c.shared_calendars_granted !== true && (c.outlook_shared_consent_required ?? feedback?.needsConsent) === true;
     return <>
-      {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your call context manually.</p> : canConnect ? (
+      {!c.available ? <p className="ui-field-hint">Your server hasn’t enabled this calendar yet. You can choose your session context manually.</p> : canConnect ? (
         <p id={hintId} className="ui-field-hint">{waitingForBrowser && !c.last_error && !needsReadConsent ? "Finish signing in in your browser." : signInHint}</p>
       ) : <div className="ui-stack-tight">
         <p className="ui-field-hint">{c.last_sync_at ? `Last synced ${new Date(c.last_sync_at).toLocaleString()}` : "Choose calendars to prepare upcoming meetings."}</p>
@@ -462,7 +462,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
     open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary><Icon name="calendar" size={18} /><span>Meeting preparation</span><span className="ui-disclosure-meta">{connected ? `${connected} calendar${connected === 1 ? "" : "s"} connected` : "Optional calendar"}</span></summary>
     <div className="ui-disclosure-body ui-stack">
-      {!standalone && <p className="ui-field-hint">Bring the next meeting and its notes into your call. Calendar access is read-only.</p>}
+      {!standalone && <p className="ui-field-hint">Bring the next meeting and its notes into your session. Calendar access is read-only.</p>}
       {error && <Banner tone="danger" title="Calendar could not be loaded" action={<IconButton label="Retry loading calendar" icon={<Icon name="refresh" size={17} />}
         disabled={busy || loading} onClick={() => void run(async () => {})} />}>{error}</Banner>}
       {notice && <Banner tone="info">{notice}</Banner>}
@@ -474,7 +474,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
         {(!standalone || meetingList.length > 0) && <section className="calendar-upcoming" aria-label="Upcoming meetings">
           <h2 className="ui-section-title">{standalone ? "Meeting preparation" : "Upcoming meetings"}</h2>
           {meetingList}
-          {loaded && !error && !loading && !meetingList.length && <p className="calendar-empty">{connected ? "No meetings in the next 30 minutes in your selected calendars." : "Calendar is optional. You can start a call whenever you’re ready."}</p>}
+          {loaded && !error && !loading && !meetingList.length && <p className="calendar-empty">{connected ? "No meetings in the next 30 minutes in your selected calendars." : "Calendar is optional. You can start a session whenever you’re ready."}</p>}
         </section>}
         {loaded && <CalendarConnectionCards connections={connections} active={active && open} busy={busy || loading}
           confirming={disconnect !== null} isWaiting={isWaiting} hasSyncIssue={c => selectionFeedback[accountKey(c)]?.needsConsent === false}
@@ -505,7 +505,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
           if (c.connected && result.provider_consent_removal_required) setNotice("Calendar disconnected. To remove its authorization too, remove CoRuby in your calendar account’s connected apps.");
           await reload(true);
         }
-      }}>{disconnect?.connected === false ? "This sign-in attempt will be cancelled." : "Disconnecting removes this calendar and its synced events from all your profiles. You can still open saved calls and notes."}</ConfirmDialog>
+      }}>{disconnect?.connected === false ? "This sign-in attempt will be cancelled." : "Disconnecting removes this calendar and its synced events from all your profiles. You can still open saved sessions and notes."}</ConfirmDialog>
     </div>
   </details></>;
 }
@@ -547,17 +547,17 @@ function Meeting({ item, provider, connectionId, applications, sessions, onSaved
       <Field label="Application"><Select aria-label="Meeting application" value={application} disabled={saving} onChange={e => { changed(); setApplication(e.target.value); }}>
         <option value="">No application</option>{applications.map(c => <option key={c.application_id} value={c.application_id}>{c.company} · {c.job_title}</option>)}
       </Select></Field>
-      <Field label="Related saved call" hint="Link a saved call to reuse its notes for this recurring meeting." hintMode="tooltip"><Select aria-label="Related saved call" value={session} disabled={saving} onChange={e => { changed(); setSession(e.target.value); }}>
-        <option value="">No saved call linked</option>{sessions.map(s => <option key={s.id} value={s.id}>{s.title} · {new Date(s.started_at).toLocaleDateString()}</option>)}
+      <Field label="Related saved session" hint="Link a saved session to reuse its notes for this recurring meeting." hintMode="tooltip"><Select aria-label="Related saved session" value={session} disabled={saving} onChange={e => { changed(); setSession(e.target.value); }}>
+        <option value="">No saved session linked</option>{sessions.map(s => <option key={s.id} value={s.id}>{s.title} · {new Date(s.started_at).toLocaleDateString()}</option>)}
       </Select></Field>
     </div>
-    {item.previous.some(p => p.notes) && <details><summary>Notes from linked calls</summary>{item.previous.filter(p => p.notes).map((p, i) => <p key={i}>{p.notes}</p>)}</details>}
+    {item.previous.some(p => p.notes) && <details><summary>Notes from linked sessions</summary>{item.previous.filter(p => p.notes).map((p, i) => <p key={i}>{p.notes}</p>)}</details>}
     <Field label="Unfinished actions" hint="One action per line. Remove completed actions and save; this replaces the open-action list for future meetings in this series." hintMode="tooltip"><Textarea aria-label="Unfinished actions" value={actions} onChange={e => { changed(); setActions(e.target.value); }} maxLength={8000} disabled={saving} /></Field>
     <div className="ui-row-inline">
       {provider && <IconButton label="Save meeting context" variant="subtle"
         icon={saving ? <Spinner size="sm" label={null} /> : <Icon name="save" size={17} />}
         aria-busy={saving || undefined} disabled={saving} onClick={() => void save()} />}
-      {onChoose && <IconButton label="Use for call setup" icon={<Icon name="arrow" size={17} />}
+      {onChoose && <IconButton label="Use for session setup" icon={<Icon name="arrow" size={17} />}
         disabled={saving} onClick={() => onChoose(item.meeting.title, application || null)} />}
       {saved && <span role="status">Meeting context saved.</span>}
     </div>

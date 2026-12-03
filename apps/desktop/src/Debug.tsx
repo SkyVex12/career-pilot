@@ -41,11 +41,11 @@ export function DebugPanel({ session }: { session: SessionView }) {
       <Card title="Audio levels">
         {l ? (
           <div className="ui-stack-tight">
-            <Meter label="Call (them)" rms={l.them_rms} speech={l.them_speech} />
+            <Meter label="Session (them)" rms={l.them_rms} speech={l.them_speech} />
             <Meter label="Mic (you, after AEC)" rms={l.me_rms} speech={l.me_speech} />
           </div>
         ) : (
-          <p className="ui-field-hint">Levels show while a call runs.</p>
+          <p className="ui-field-hint">Levels show while a session runs.</p>
         )}
       </Card>
       <Card title="Latency per question (ms)">

@@ -114,7 +114,7 @@ export function event(state: LiveState, message: Event): LiveState {
         : "Desktop disconnected — phone microphone is off",
     };
   if (message.type === "companion.ended")
-    return { ...state, ended: true, connected: false, status: "Call ended" };
+    return { ...state, ended: true, connected: false, status: "Session ended" };
   if (message.type === "companion.ready")
     state = {
       ...state,
@@ -205,7 +205,7 @@ export function command(
   sharing = true,
 ) {
   if (kind === "end" && !confirmed)
-    throw new Error("Confirm ending the desktop call first.");
+    throw new Error("Confirm ending the desktop session first.");
   if (kind === "followup" && text.trim().length > 4000)
     throw new Error("Keep follow-ups under 4000 characters.");
   if (kind === "followup" && !text.trim())

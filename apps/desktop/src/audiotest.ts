@@ -35,7 +35,7 @@ export function partLine(part: AudioPart, s: CheckState): string {
     case "idle":
       return "";
     case "running":
-      return part === "mic" ? "Speak now: say a sentence as you would on the call." : "Playing a short test sound on this device…";
+      return part === "mic" ? "Speak now: say a sentence as you would on the session." : "Playing a short test sound on this device…";
     case "done":
       return partVerdict(part, s.result).message;
     case "failed":

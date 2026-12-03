@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useOverlayPopover } from "./overlayPopover";
 import { api, POLL_READ, rest, type DocumentItem, type ReadPolicy } from "./api";
 import { ACCEPT } from "./shared";
-import { Button, Checkbox, ConfirmDialog, IconButton, middleTruncate } from "./ui";
+import { Button, Checkbox, ConfirmDialog, IconButton, Input, middleTruncate } from "./ui";
 import { Icon } from "./ui/Icon";
 import { useDataActivity, usePolling } from "./usePolling";
 import "./interviewDocuments.css";
 
 const SELECTION_LIMIT = 20;
 const INTERVIEW_DOCUMENT_ACCEPT = `${ACCEPT},.doc,.docx`;
+const documentApplication = (doc: DocumentItem) => doc.application_id ?? doc.job_id ?? null;
 const statusLabels: Record<DocumentItem["status"], string> = {
   uploaded: "Awaiting processing",
   ingesting: "Reading…",
@@ -27,12 +30,23 @@ interface Props {
 export function InterviewDocuments({ applicationId, selectedIds, onSelectionChange, onBusyChange, disabled, active = true }: Props) {
   const visible = useDataActivity(active);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [uploading, setUploading] = useState("");
   const [uploadErrors, setUploadErrors] = useState<string[]>([]);
   const [loadError, setLoadError] = useState("");
   const [deleting, setDeleting] = useState<DocumentItem | null>(null);
   const [pollAttempt, setPollAttempt] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const pickerId = useId();
+  const [open, setOpen] = useState(false), [search, setSearch] = useState("");
+  const close = useCallback(() => { setOpen(false); setSearch(""); }, []);
+  const position = useOverlayPopover(open, close, trigger, panel, "start", true);
+  useEffect(() => { if (open) searchInput.current?.focus(); }, [open]);
+  useEffect(() => { if (disabled || !visible) close(); }, [disabled, visible, close]);
   const mounted = useRef(false);
   const readVersion = useRef(0);
   const selection = useRef(selectedIds);
@@ -54,8 +68,12 @@ export function InterviewDocuments({ applicationId, selectedIds, onSelectionChan
     try {
       const result = await rest.documents(policy);
       if (!mounted.current || version !== readVersion.current) return;
-      const scoped = result.documents.filter(doc => doc.kind === "interview_document" && (doc.application_id ?? doc.job_id ?? null) === applicationId);
+      const scoped = result.documents.filter(doc => {
+        const role = documentApplication(doc);
+        return doc.kind === "interview_document" && (role === null || role === applicationId);
+      });
       setDocuments(scoped);
+      setLoaded(true);
       setLoadError("");
       const present = selection.current.filter(id => scoped.some(doc => doc.id === id));
       if (present.length !== selection.current.length) select(present);
@@ -110,45 +128,73 @@ export function InterviewDocuments({ applicationId, selectedIds, onSelectionChan
   };
 
   const locked = disabled || Boolean(uploading);
+  const chosen = documents.filter(doc => selectedIds.includes(doc.id));
+  const summary = chosen.length === 1 ? chosen[0].label || "Untitled document" : chosen.length ? `${chosen.length} materials selected` : "Select saved materials";
+  const matching = documents.filter(doc => (doc.label || "Untitled document").toLowerCase().includes(search.trim().toLowerCase()));
+  const loadProblem = loadError && (
+    <div className="interview-document-load-error">
+      <span className="interview-document-error" role="alert">{loadError}</span>
+      <Button size="sm" variant="link" onClick={() => { setPollAttempt(i => i + 1); void load(POLL_READ); }}>Refresh documents</Button>
+      {selectedIds.length > 0 && !documents.length && <Button size="sm" variant="link" disabled={locked} onClick={() => select([])}>Clear selection</Button>}
+    </div>
+  );
   return (
     <section className="interview-documents" aria-label="Interview documents">
-      <div className="interview-documents-heading">
-        <span className="call-row-label">Documents</span>
+      <div className="call-row call-application-row">
+        <label className="call-row-label" htmlFor={pickerId}>Documents</label>
+        <div className="call-application-field">
+          <span className="ui-select-wrap">
+            <button ref={trigger} id={pickerId} type="button" className="ui-input ui-select" disabled={locked}
+              aria-describedby={pickerId + "-summary"} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? pickerId + "-materials" : undefined}
+              onKeyDown={event => { if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); } }}
+              onClick={() => { if (open) close(); else setOpen(true); }}><span id={pickerId + "-summary"}>{summary}</span></button>
+          </span>
+        </div>
         <input ref={input} type="file" hidden multiple accept={INTERVIEW_DOCUMENT_ACCEPT} aria-label="Choose interview documents"
           disabled={locked} onChange={e => {
             const files = Array.from(e.target.files ?? []);
             e.target.value = "";
             void upload(files);
           }} />
-        <Button size="sm" loading={Boolean(uploading)} disabled={disabled} onClick={() => input.current?.click()}>Upload documents</Button>
+        <Button ref={addButton} className="call-row-action" size="sm" aria-label="Add documents" loading={Boolean(uploading)} disabled={disabled}
+          onClick={() => { close(); input.current?.click(); }}>Add</Button>
       </div>
-      <p className="call-row-hint">Word (.doc or .docx), text-based PDF (up to 25 pages), Markdown or plain text.{documents.length > 0 && " Check the files to use in this interview."}</p>
+      <p className="call-row-hint">Word (.doc or .docx), text-based PDF (up to 25 pages), Markdown or plain text.</p>
       {uploading && <p className="call-row-hint" role="status">Uploading {uploading}…</p>}
-      {documents.length > 0 && (
+      {chosen.some(doc => doc.status !== "ingested") && <p className="call-row-hint" role="status">{chosen.filter(doc => doc.status !== "ingested").map(doc => `${doc.label || "Untitled document"} · ${statusLabels[doc.status]}`).join(", ")}</p>}
+      {open && createPortal(<div ref={panel} role="dialog" aria-label="Saved materials" id={pickerId + "-materials"}
+        className="call-popover interview-materials-picker" style={position} onKeyDown={event => {
+          if (event.key !== "Tab") return;
+          const controls = event.currentTarget.querySelectorAll<HTMLElement>("input:enabled, button:enabled");
+          if (event.target !== controls[event.shiftKey ? 0 : controls.length - 1]) return;
+          event.preventDefault();
+          close();
+          (event.shiftKey ? trigger : addButton).current?.focus();
+        }}>
+        <Input ref={searchInput} aria-label="Search saved materials" placeholder="Search materials" value={search} onChange={event => setSearch(event.target.value)} />
+        {loadProblem}
+        {!loaded && !loadError && <p className="call-row-hint" role="status">Loading saved materials…</p>}
+        {matching.length ? (
         <ul className="interview-document-list">
-          {documents.map(doc => {
+          {matching.map(doc => {
             const name = doc.label || "Untitled document";
             const selected = selectedIds.includes(doc.id);
             const unreadable = doc.status === "failed";
             return (
               <li key={doc.id}>
                 <Checkbox label={name} checked={selected} disabled={locked || (!selected && (unreadable || selectedIds.length >= SELECTION_LIMIT))}
+                  hint={applicationId ? (documentApplication(doc) ? "This application" : "General") : undefined}
                   onChange={checked => select(checked ? [...selection.current, doc.id] : selection.current.filter(id => id !== doc.id))} />
                 <span className={unreadable ? "interview-document-error" : "call-row-hint"}>{statusLabels[doc.status]}</span>
-                <IconButton size="sm" icon={<Icon name="trash" size={15} />} label={`Delete ${name}`} disabled={locked} onClick={() => setDeleting(doc)} />
+                <IconButton size="sm" icon={<Icon name="trash" size={15} />} label={`Delete ${name}`} disabled={locked} onClick={() => { close(); setDeleting(doc); }} />
               </li>
             );
           })}
         </ul>
-      )}
+        ) : loaded && !loadError && <p className="call-row-hint">{search.trim() ? "No matching materials." : "No saved materials yet. Use Add to upload a document."}</p>}
+      </div>, document.body)}
       {uploadErrors.map((error, i) => <p className="interview-document-error" role="alert" key={i}>{error}</p>)}
-      {loadError && (
-        <div className="interview-document-load-error">
-          <span className="interview-document-error" role="alert">{loadError}</span>
-          <Button size="sm" variant="link" onClick={() => { setPollAttempt(i => i + 1); void load(POLL_READ); }}>Refresh documents</Button>
-          {selectedIds.length > 0 && !documents.length && <Button size="sm" variant="link" disabled={locked} onClick={() => select([])}>Clear selection</Button>}
-        </div>
-      )}
+      {!open && loadProblem}
       <ConfirmDialog open={deleting !== null} onOpenChange={open => { if (!open) setDeleting(null); }}
         title={`Delete ${deleting?.label || "document"}?`} confirmLabel="Delete document" onConfirm={remove}>
         This removes the file from your saved interview documents.

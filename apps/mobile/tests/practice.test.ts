@@ -5,7 +5,6 @@ import {
   loadPracticeSetup,
   parsePracticeChoices,
   parsePracticeContext,
-  parsePracticeHistory,
   parsePracticeSession,
   parsePracticeSpeech,
   parsePracticeTranscript,
@@ -88,7 +87,6 @@ test("malformed practice responses fail before reaching rendering", () => {
     { ...session, questions: Array(201).fill(question) },
   ])
     assert.throws(() => parsePracticeSession(value), /Update the server/);
-  assert.throws(() => parsePracticeHistory({ sessions: null }));
   assert.throws(() =>
     parsePracticeChoices({ items: [{ id: "en", name: {} }] }, "languages"),
   );

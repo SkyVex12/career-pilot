@@ -9,7 +9,7 @@ export function CallTypePicker({ value, onChange, disabled }: {
 }) {
   const name = useId();
   return <fieldset className="call-type-picker" role="radiogroup" disabled={disabled}>
-    <legend>Call type</legend>
+    <legend>Session type</legend>
     <div className="call-type-options">
       {([["interview", "Interview", "briefcase"], ["meeting", "Work", "work"]] as const).map(([mode, label, icon]) => (
         <label key={mode} className="call-type-option">

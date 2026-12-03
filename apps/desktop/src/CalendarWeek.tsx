@@ -31,7 +31,7 @@ function SlotButtons({ day, selected, onCreate }: { day: Date; selected: boolean
       const start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, minute);
       // A local clock can skip a half-hour during a daylight-saving transition.
       const valid = start.getHours() * 60 + start.getMinutes() === minute;
-      const label = `Schedule a call on ${dayFormat.format(day)} at ${minuteFormat.format(start)}`;
+      const label = `Schedule a session on ${dayFormat.format(day)} at ${minuteFormat.format(start)}`;
       return <button key={minute} type="button" title={label} aria-label={label} disabled={!valid}
         tabIndex={selected && focusedMinute === minute ? 0 : -1}
         onFocus={() => setFocusedMinute(minute)} onClick={() => onCreate(calendarSlot(day, minute))}

@@ -103,7 +103,7 @@ export function Resumes({ active = true, onOpenApplication }: { active?: boolean
               </Button>
             }
           >
-            Answers draw on it for every call. PDF, Markdown or text, or paste it.
+            Answers draw on it for every session. PDF, Markdown or text, or paste it.
           </EmptyState>
         )}
       </section>

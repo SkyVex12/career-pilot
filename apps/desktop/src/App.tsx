@@ -82,6 +82,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const beforeCredits = useRef<Tab>("start");
   const contextKey = useRef("");
   const [practiceEntry, setPracticeEntry] = useState<(PracticeEntry & { owner: string }) | null>(null);
+  const [historyFocus, setHistoryFocus] = useState<{ id: string; n: number; owner: string } | null>(null);
   useEffect(() => { const open = (event: Event) => { setPracticeEntry({ ...(event as CustomEvent).detail, n: Date.now(), owner: contextKey.current }); setTab("applications"); }; window.addEventListener("copilot:open-practice", open); return () => window.removeEventListener("copilot:open-practice", open); }, []);
   const [askEntry, setAskEntry] = useState<(AskEntry & { owner: string }) | null>(null);
   useEffect(() => { const open = (event: Event) => { setAskEntry({ scope: (event as CustomEvent<AskScope>).detail, n: Date.now(), owner: contextKey.current }); setTab("work"); }; window.addEventListener("copilot:open-ask", open); return () => window.removeEventListener("copilot:open-ask", open); }, []);
@@ -144,6 +145,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     setCalendarSaveRevision(0);
     setAskEntry(null);
     setPracticeEntry(null);
+    setHistoryFocus(null);
     setFocusApp(null);
     setBaseResumeRequest(0);
   }, [session.running, dispatch]);
@@ -369,6 +371,11 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
               <Applications
                 active={tab === "applications"}
                 practiceEntry={practiceEntry?.owner === contextKey.current ? practiceEntry : null}
+                onReviewMock={id => {
+                  if (owner !== contextKey.current) return;
+                  setHistoryFocus(previous => ({ id, n: (previous?.n ?? 0) + 1, owner }));
+                  setTab("history");
+                }}
                 running={session.running}
                 focus={focusApp}
                 baseResumeRequest={baseResumeRequest}
@@ -384,6 +391,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             ) : (
               <History
                 active={tab === "history"}
+                focusMock={historyFocus?.owner === owner ? historyFocus : null}
                 ready={tokenSet}
                 running={session.running}
                 liveId={session.running ? session.sessionId : null}
@@ -447,7 +455,7 @@ function ProfileCalendarEditor({ event, n, initial, accountScope, profile, switc
     void loadCalendarEditTarget(event, workspace).then(
       fresh => { if (current) setSetup({ state: "ready", event: fresh }); },
       error => { if (current) setSetup({ state: "error", message: error instanceof Error
-        ? error.message : "Couldn’t load call setup for this profile." }); },
+        ? error.message : "Couldn’t load session setup for this profile." }); },
     );
     return () => { current = false; };
   }, [setup.state, event, accountScope, profile, switching]);
@@ -462,7 +470,7 @@ function ProfileCalendarEditor({ event, n, initial, accountScope, profile, switc
       <div className="call-design-body">
         {setup.state === "error" && !switching
           ? <><p role="alert">{setup.message}</p><Button onClick={() => setSetup({ state: "loading" })}>Retry</Button></>
-          : <p role="status">Loading call setup for this profile…</p>}
+          : <p role="status">Loading session setup for this profile…</p>}
         <Button variant="ghost" onClick={onBack}>Back to calendar</Button>
       </div>
     </section>}

@@ -4,7 +4,7 @@ import { openAsk } from "./Ask";
 // History. Polls compact status for up to 5 minutes until the outputs are ready, then shows
 // them; when the transcript was stored, also the call as the overlay showed it (Replay) and the
 // plain transcript (Transcript).
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { rest, POLL_READ, type Replay, type SessionDetail as Detail } from "./api";
 import { useDataActivity } from "./usePolling";
 import { ConversationView, ViewControls } from "./ConversationView";
@@ -17,6 +17,32 @@ import { sessionLabels } from "./calls";
 import { Icon } from "./ui/Icon";
 
 export type TranscriptFocus = { sessionId: string; startMs?: number; channel?: "me" | "them"; segId?: number };
+
+export function SessionReviewHeader({ title, meta, actions, onClose }: {
+  title: string; meta: ReactNode; actions: ReactNode; onClose?: () => void;
+}) {
+  return <PageHeader title={title} meta={meta} actions={actions} back={onClose &&
+    <Button variant="ghost" size="sm" onClick={onClose}>← Session history</Button>} />;
+}
+
+export function SessionTranscript({ rows, notice, focusKey, focusedRow, language }: {
+  rows: TranscriptRow[]; notice?: ReactNode; focusKey?: string | null;
+  focusedRow?: Ref<HTMLLIElement>; language?: string;
+}) {
+  if (!rows.length) return <EmptyState icon={<Icon name="mic" size={28} />} title="Nothing was transcribed" />;
+  return <div className="sd-transcript-panel">
+    <div className="sd-output-toolbar">
+      {notice}
+      <CopyButton text={rows.map(row => [row.at, row.who + ":", row.text].filter(Boolean).join(" ")).join("\n")} />
+    </div>
+    <ol className="sd-transcript">{rows.map(row => <li key={row.key} ref={row.key === focusKey ? focusedRow : undefined}
+      aria-current={row.key === focusKey ? "location" : undefined}>
+      <span className="sd-at ui-num">{row.at}</span>
+      <span className={row.who === "You" ? "sd-who is-you" : "sd-who"}>{row.who}</span>
+      <span className="sd-text" dir="auto" lang={language}>{row.key === focusKey ? <mark style={{ background:"rgba(183, 38, 75, 0.16)", color:"inherit", borderRadius:3 }}>{row.text}</mark> : row.text}</span>
+    </li>)}</ol>
+  </div>;
+}
 
 export function SessionDetail({
   sessionId,
@@ -31,7 +57,7 @@ export function SessionDetail({
   onDeleted?: () => void;
   onClose?: () => void;
   labelsFor?: (session: Detail) => ReturnType<typeof sessionLabels>;
-  /** The Call screen's view right after a call: "Call ended" and a New call button. */
+  /** The Call screen's view right after a call: "Session ended" and a New session button. */
   justEnded?: boolean;
   onNewCall?: () => void;
   /** Open a cited transcript moment only when it belongs to this session. */
@@ -92,7 +118,7 @@ export function SessionDetail({
   }, [sessionId]);
 
   const session = state.phase === "gone" ? null : state.session;
-  const { title, context } = session ? labelsFor(session) : { title: "Call", context: "" };
+  const { title, context } = session ? labelsFor(session) : { title: "Session", context: "" };
   const stored = Boolean(session?.store_transcript);
   const outputs = state.phase === "ready" ? outputsInOrder(state.session) : [];
   const matchingFocus = transcriptFocus?.sessionId === sessionId ? transcriptFocus : undefined;
@@ -175,7 +201,7 @@ export function SessionDetail({
     <div className="sd-reading">
       {state.phase === "ready" && outputs.length === 0 && (
         <EmptyState icon={<Icon name="document" size={28} />} title="No summary">
-          {stored ? "The transcript and replay are available in their tabs." : "No summary or transcript was stored for this call."}
+          {stored ? "The transcript and replay are available in their tabs." : "No summary or transcript was stored for this session."}
         </EmptyState>
       )}
       {state.phase === "waiting" && (
@@ -199,7 +225,7 @@ export function SessionDetail({
           <Button size="sm" disabled={savingNotes || notes.draft === notes.saved} onClick={() => { setNotes((n) => ({ ...n, draft: n.saved })); setNotesError(null); setNotesSaved(false); }}>Discard</Button>
           <Button size="sm" variant="primary" loading={savingNotes} disabled={notes.draft === notes.saved || notesError?.includes("HTTP 409")} onClick={saveNotes}>Save notes</Button>
         </div>
-        <Field label="Call notes" hint="Private notes saved with this call. The transcript setting does not affect these notes." hintMode="tooltip">
+        <Field label="Session notes" hint="Private notes saved with this session. The transcript setting does not affect these notes." hintMode="tooltip">
           <Textarea rows={12} maxLength={20000} value={notes.draft} disabled={savingNotes} placeholder="Add reminders, questions or next steps…" onChange={(e) => { setNotes((n) => ({ ...n, draft: e.target.value })); setNotesSaved(false); }} />
         </Field>
         {notesError && <Banner tone="danger" title="Could not save notes" action={notesError.includes("HTTP 409") ? <Button size="sm" onClick={reloadNotes} loading={savingNotes}>Load latest notes</Button> : <Button size="sm" onClick={saveNotes} loading={savingNotes}>Retry</Button>}>{notesError}</Banner>}
@@ -214,8 +240,8 @@ export function SessionDetail({
     content: kind === "summary" && isSummaryNotice(text) ? <section className="sd-reading sd-unavailable">
       <Icon name="document" size={28} />
       <div><h2>{stored ? "No conversation was captured" : "No written summary"}</h2>
-        <p>{stored ? "CoRuby did not receive a transcript for this call. Check microphone and call audio before your next call." : "The transcript wasn't saved, so a written summary isn't available. You can still keep your own notes."}</p>
-        <Button size="sm" onClick={() => setTab("notes")}>Add call notes</Button>
+        <p>{stored ? "CoRuby did not receive a transcript for this session. Check microphone and system audio before your next session." : "The transcript wasn't saved, so a written summary isn't available. You can still keep your own notes."}</p>
+        <Button size="sm" onClick={() => setTab("notes")}>Add session notes</Button>
       </div>
     </section> : <section className="sd-reading">
       <div className="sd-output-toolbar"><CopyButton text={text} /></div>
@@ -237,52 +263,31 @@ export function SessionDetail({
 
   const transcriptPanel = transcript === null ? (
     replayError ? replayPanel : <SkeletonList rows={4} label="Loading the transcript" />
-  ) : transcript.length === 0 ? (
-    <EmptyState icon={<Icon name="mic" size={28} />} title="Nothing was transcribed" />
   ) : (
-    <div className="sd-transcript-panel">
-      <div className="sd-output-toolbar">
-        {matchingFocus && <span className="ui-field-hint">{focusKey ? "Supporting transcript moment highlighted." : "The referenced transcript moment is unavailable."}</span>}
-        <CopyButton text={transcript.map((r) => r.at + " " + r.who + ": " + r.text).join("\n")} />
-      </div>
-      <ol className="sd-transcript">
-        {transcript.map((r) => (
-          <li key={r.key} ref={r.key === focusKey ? focusedRow : undefined} aria-current={r.key === focusKey ? "location" : undefined}>
-            <span className="sd-at ui-num">{r.at}</span>
-            <span className={r.who === "You" ? "sd-who is-you" : "sd-who"}>{r.who}</span>
-            <span className="sd-text">{r.key === focusKey ? <mark style={{ background:"rgba(183, 38, 75, 0.16)", color:"inherit", borderRadius:3 }}>{r.text}</mark> : r.text}</span>
-          </li>
-        ))}
-      </ol>
-    </div>
+    <SessionTranscript rows={transcript} focusKey={focusKey} focusedRow={focusedRow}
+      notice={matchingFocus && <span className="ui-field-hint">{focusKey ? "Supporting transcript moment highlighted." : "The referenced transcript moment is unavailable."}</span>} />
   );
 
   return (
     <article className="session-detail">
-      <PageHeader
-        back={
-          onClose && !justEnded ? (
-            <Button variant="ghost" size="sm" onClick={() => leave(onClose)}>
-              ← Past calls
-            </Button>
-          ) : undefined
-        }
-        title={justEnded ? `Call ended${session ? ` · ${title}` : ""}` : title}
+      <SessionReviewHeader
+        onClose={onClose && !justEnded ? () => leave(onClose) : undefined}
+        title={justEnded ? `Session ended${session ? ` · ${title}` : ""}` : title}
         meta={session ? [context, facts(session)].filter(Boolean).join(" · ") : <Skeleton width={260} height={12} />}
         actions={
           <>
-            <Button onClick={() => openAsk({ kind: "call", id: sessionId })}>Ask about this call</Button>
+            <Button onClick={() => openAsk({ kind: "call", id: sessionId })}>Ask about this session</Button>
             {justEnded && onNewCall && (
               <Button variant="primary" onClick={() => leave(onNewCall)}>
-                New call
+                New session
               </Button>
             )}
-            {onDeleted && <Menu label="More actions" trigger="⋯" items={[{ label: "Delete call…", danger: true, onSelect: () => setDeleting(true) }]} />}
+            {onDeleted && <Menu label="More actions" trigger="⋯" items={[{ label: "Delete session…", danger: true, onSelect: () => setDeleting(true) }]} />}
           </>
         }
       />
       {state.phase === "ready" ? (
-        <Tabs label="Call review" value={tab} onChange={setTab} items={[
+        <Tabs label="Session review" value={tab} onChange={setTab} items={[
           ...(outputTabs.length ? outputTabs : [{ value: "primary", label: "Summary", content: pendingOutput }]),
           ...(stored ? [{ value: "transcript", label: "Transcript", content: transcriptPanel }, { value: "replay", label: "Replay", content: replayPanel }] : []),
           { value: "notes", label: "Notes", content: notesPanel },
@@ -293,8 +298,8 @@ export function SessionDetail({
         <ConfirmDialog
           open={deleting}
           onOpenChange={setDeleting}
-          title="Delete this call?"
-          confirmLabel="Delete call"
+          title="Delete this session?"
+          confirmLabel="Delete session"
           onConfirm={async () => {
             await rest.deleteSession(sessionId);
             drafts?.delete(sessionId);
@@ -337,7 +342,7 @@ function CallReplay({ replay }: { replay: Replay }) {
         textScale={view.textScale}
         live={false}
         ratings={ratings}
-        emptyAnswers="Nothing was suggested in this call."
+        emptyAnswers="Nothing was suggested in this session."
         emptyTranscript="Nothing was transcribed."
         showMe
       />

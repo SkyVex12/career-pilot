@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ApplicationDetail } from "../src/api";
 import { Applications, CatalogProvider } from "../src/Applications";
 import { ToastProvider } from "../src/ui";
@@ -83,18 +83,18 @@ describe("Interview prep workspace", () => {
     expect(ipc.apiCalls("POST")).toHaveLength(0);
   });
 
-  it("opens saved mock interviews without creating a session", async () => {
+  it("opens a completed interview in session history and keeps a single mock interview entry in prep", async () => {
     mockInterviewRoutes(true);
-    const saved = { ...interviewSession, status: "finished", setup: { topic: "Previous interview" } };
-    ipc.api("GET", /^\/practice\/sessions$/, () => ({ sessions: [saved] }));
-    ipc.api("GET", /^\/practice\/sessions\/mock-1$/, () => saved);
-    wrap();
+    const onReviewMock = vi.fn();
+    ipc.api("POST", /^\/practice\/sessions\/mock-1\/actions$/, () => ({ ...interviewSession, status: "finished" }));
+    wrap({ onReviewMock });
     await screen.findByRole("heading", { name: "Northwind" });
-    await userEvent.click(screen.getByRole("button", { name: /interview history/i }));
-    await screen.findByText(/Previous interview/, { selector: "option" });
-    fireEvent.change(screen.getByLabelText(/history/i, { selector: "select" }), { target: { value: saved.id } });
-    expect(await screen.findByRole("heading", { name: "Previous interview" })).toBeVisible();
-    expect(ipc.apiCalls("POST")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: /interview history/i })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Mock interview" }));
+    await userEvent.click(await screen.findByRole("button", { name: "End interview" }));
+    await waitFor(() => expect(onReviewMock).toHaveBeenCalledExactlyOnceWith("mock-1"));
+    expect(screen.queryByRole("combobox", { name: /history/i })).toBeNull();
+    expect(ipc.apiCalls("GET").some(call => call.path === "/practice/sessions")).toBe(false);
   });
 
   it("keeps the application, resume and job description together without nested tabs", async () => {
@@ -134,7 +134,7 @@ describe("Interview prep workspace", () => {
   });
   it("saves notes without overwriting identity or resume pairing", async () => {
     routes(); wrap(); await userEvent.click(await screen.findByRole("button", { name: "Edit notes" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Call notes" }), { target: { value: "Mention cross-team work." } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Session notes" }), { target: { value: "Mention cross-team work." } });
     await userEvent.click(screen.getByRole("button", { name: "Save notes" }));
     expect(await screen.findByText("Mention cross-team work.")).toBeInTheDocument();
     expect(ipc.apiCalls("PATCH")[0].body).toEqual({ note: "Mention cross-team work." });

@@ -59,7 +59,7 @@ describe("the overlay's answers", () => {
       const notice = await screen.findByRole("region", { name: "Invitation to assist" });
       expect(received).toContainEqual({ type: "request" });
       expect(notice).toHaveTextContent("Jordan invited you to assist.");
-      await userEvent.click(screen.getByRole("button", { name: "End call" }));
+      await userEvent.click(screen.getByRole("button", { name: "End session" }));
       const dialog = await screen.findByRole("alertdialog");
       const inDialog = await within(dialog).findByRole("region", { name: "Invitation to assist" });
       await userEvent.click(within(inDialog).getByRole("button", { name: "Open workspace" }));
@@ -211,8 +211,8 @@ describe("the overlay's frame", () => {
   it("asks before ending a host call and keeps the call intact when cancelled", async () => {
     start(twoQuestions());
     await screen.findAllByRole("article");
-    await userEvent.click(screen.getByRole("button", { name: "End call" }));
-    const dialog = screen.getByRole("alertdialog", { name: "End this call?" });
+    await userEvent.click(screen.getByRole("button", { name: "End session" }));
+    const dialog = screen.getByRole("alertdialog", { name: "End this session?" });
     expect(ipc.calls.some((c) => c.cmd === "end_session")).toBe(false);
     await userEvent.click(within(dialog).getByRole("button", { name: "Keep talking" }));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
@@ -226,12 +226,12 @@ describe("the overlay's frame", () => {
     ipc.handle("end_session", () => new Promise<void>((resolve) => { finish = resolve; }));
     start(twoQuestions());
     await screen.findAllByRole("article");
-    await userEvent.click(screen.getByRole("button", { name: "End call" }));
+    await userEvent.click(screen.getByRole("button", { name: "End session" }));
     const dialog = screen.getByRole("alertdialog");
     const summary = within(dialog).getByRole("checkbox", { name: "Create a summary" });
     expect(summary).toBeChecked();
     if (!summarize) await userEvent.click(summary);
-    await userEvent.click(within(dialog).getByRole("button", { name: "End call" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "End session" }));
     expect(ipc.calls.filter((c) => c.cmd === "end_session")).toEqual([{ cmd: "end_session", args: { summarize } }]);
     for (const button of within(dialog).getAllByRole("button")) expect(button).toBeDisabled();
     expect(dialog).toBeVisible();
@@ -241,15 +241,15 @@ describe("the overlay's frame", () => {
   });
 
   it.each([true, false])("keeps a failed end attempt visible and retryable with summarize=%s", async (summarize) => {
-    ipc.handle("end_session", () => { throw "Could not end the call. Try again."; });
+    ipc.handle("end_session", () => { throw "Could not end the session. Try again."; });
     start(twoQuestions());
     await screen.findAllByRole("article");
-    await userEvent.click(screen.getByRole("button", { name: "End call" }));
+    await userEvent.click(screen.getByRole("button", { name: "End session" }));
     const dialog = screen.getByRole("alertdialog");
     if (!summarize) await userEvent.click(within(dialog).getByRole("checkbox", { name: "Create a summary" }));
-    const action = within(dialog).getByRole("button", { name: "End call" });
+    const action = within(dialog).getByRole("button", { name: "End session" });
     await userEvent.click(action);
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Could not end the call. Try again.");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Could not end the session. Try again.");
     expect(action).toBeEnabled();
     expect(ipc.calls.some((c) => c.cmd === "plugin:window|hide" || c.cmd === "open_main_call")).toBe(false);
     await userEvent.click(within(dialog).getByRole("button", { name: "Keep talking" }));
@@ -261,17 +261,17 @@ describe("the overlay's frame", () => {
     ipc.api("GET", /^\/sessions\/s1$/, () => ({ id: "s1", mode: "standup", store_transcript: false }));
     start(twoQuestions());
     await screen.findAllByRole("article");
-    await userEvent.click(screen.getByRole("button", { name: "End call" }));
+    await userEvent.click(screen.getByRole("button", { name: "End session" }));
     const dialog = screen.getByRole("alertdialog");
     await within(dialog).findByText(/The summary keeps your standup report and commitments/);
     expect(dialog).toHaveTextContent("The transcript is not stored");
-    expect(within(dialog).getByRole("button", { name: "End call" })).toBeEnabled();
+    expect(within(dialog).getByRole("button", { name: "End session" })).toBeEnabled();
   });
 
   it("returns to setup from an inactive overlay without ending a call", async () => {
     n = 0;
     start([], false);
-    await userEvent.click(screen.getByRole("button", { name: "Return to call setup" }));
+    await userEvent.click(screen.getByRole("button", { name: "Return to session setup" }));
     expect(ipc.calls.some((c) => c.cmd === "open_main_call")).toBe(true);
     expect(ipc.calls.some((c) => c.cmd === "end_session")).toBe(false);
   });
@@ -279,12 +279,12 @@ describe("the overlay's frame", () => {
   it("dismisses stale end confirmations when the call stops or changes", async () => {
     start(twoQuestions());
     await screen.findAllByRole("article");
-    await userEvent.click(screen.getByRole("button", { name: "End call" }));
+    await userEvent.click(screen.getByRole("button", { name: "End session" }));
     await act(() => emit("copilot://event", ev({ kind: "stopped", reason: "ended" })));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     await act(() => emit("copilot://event", ev({ kind: "connection", state: { state: "live", session_id: "s2", resumed: false } })));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "End call" }));
+    await userEvent.click(screen.getByRole("button", { name: "End session" }));
     await act(() => emit("copilot://event", ev({ kind: "connection", state: { state: "live", session_id: "s3", resumed: false } })));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     expect(ipc.calls.some((c) => c.cmd === "end_session")).toBe(false);
@@ -295,7 +295,7 @@ describe("the overlay's frame", () => {
     n = 0;
     start([srv({ type: "seat.ready", session_id: "s1", seat_id: "guest-1", host_name: "Alex", mode: "interview", title: "Acme onsite", capabilities: ["view", "note"], host_connected: true, sharing: true })]);
     const hide = await screen.findByRole("button", { name: "Hide overlay" });
-    expect(screen.queryByRole("button", { name: "End call" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "End session" })).not.toBeInTheDocument();
     await userEvent.click(hide);
     expect(ipc.calls.some((c) => c.cmd === "plugin:window|hide")).toBe(true);
     expect(ipc.calls.some((c) => c.cmd === "end_session")).toBe(false);
@@ -336,7 +336,7 @@ describe("the overlay's frame", () => {
     await userEvent.click(screen.getByRole("button", { name: "Quick settings" }));
     await userEvent.click(screen.getByRole("button", { name: "Quit CoRuby" }));
     expect(ipc.calls.some((c) => c.cmd === "quit_app")).toBe(true);
-    expect(screen.getByText("No call running. Start one in the main window.")).toBeInTheDocument();
+    expect(screen.getByText("No session running. Start one in the main window.")).toBeInTheDocument();
   });
 
   it("keep on top and click-through are switches; click-through turns on only", async () => {

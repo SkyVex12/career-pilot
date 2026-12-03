@@ -42,16 +42,16 @@ export function LiveCallLanguage({ session, compact = false }: { session: Sessio
     const requestId = crypto.randomUUID(), ticket = generation.current;
     lastRequest.current = requestId; setPending({ id: requestId, language }); setError(null);
     try { await api.setSpokenLanguage(language, requestId); }
-    catch (reason) { if (ticket === generation.current && lastRequest.current === requestId) { setPending(null); setError(`Could not change the call language. ${String(reason)}`); } }
+    catch (reason) { if (ticket === generation.current && lastRequest.current === requestId) { setPending(null); setError(`Could not change the session language. ${String(reason)}`); } }
   };
 
   const value = session.spokenLanguage ?? "";
   const pendingName = items.find(item => item.id === pending?.language)?.name ?? pending?.language;
   const disabled = !connected || !!session.seat || !session.languageSwitching || !value || !!pending;
-  const hint = pending ? `Changing to ${pendingName}…` : !connected ? "Reconnect to change language." : !session.languageSwitching ? "Update the server to change language during calls." : "Changes apply to new speech and answers.";
+  const hint = pending ? `Changing to ${pendingName}…` : !connected ? "Reconnect to change language." : !session.languageSwitching ? "Update the server to change language during sessions." : "Changes apply to new speech and answers.";
   return <div className={`live-call-language${compact ? " is-compact" : ""}`}>
     {!compact && <span className="ui-field-label">Spoken language</span>}
-    <Select aria-label="Call language" searchLabel="Search call languages" openOnHover={compact} value={value} disabled={disabled} title={hint} onChange={event => void change(event.target.value)}>
+    <Select aria-label="Session language" searchLabel="Search session languages" openOnHover={compact} value={value} disabled={disabled} title={hint} onChange={event => void change(event.target.value)}>
       {!items.some(item => item.id === value) && <option value={value} disabled>{value || "Language unavailable"}</option>}
       {items.map(item => <option key={item.id} value={item.id} lang={item.id} dir={item.direction ?? "auto"}>{item.native_name && item.native_name !== item.name ? `${item.native_name} · ${item.name}` : item.name}</option>)}
     </Select>

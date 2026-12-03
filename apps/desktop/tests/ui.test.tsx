@@ -98,9 +98,9 @@ describe("Field", () => {
 
   it("keeps a switch's name and action separate from its help icon", async () => {
     const changed = vi.fn();
-    render(<Switch label="Echo cancellation" hint="Removes call sound from the microphone." hintMode="tooltip" checked={false} onChange={changed} />);
+    render(<Switch label="Echo cancellation" hint="Removes session sound from the microphone." hintMode="tooltip" checked={false} onChange={changed} />);
     const toggle = screen.getByRole("switch", { name: "Echo cancellation" });
-    expect(toggle).toHaveAccessibleDescription("Removes call sound from the microphone.");
+    expect(toggle).toHaveAccessibleDescription("Removes session sound from the microphone.");
     await userEvent.click(screen.getByRole("button", { name: "About Echo cancellation" }));
     expect(changed).not.toHaveBeenCalled();
     expect(screen.getByRole("tooltip")).toBeVisible();
@@ -180,7 +180,7 @@ describe("Tabs", () => {
     const [v, setV] = useState("a");
     return (
       <Tabs
-        label="Call"
+        label="Session"
         value={v}
         onChange={setV}
         items={[
@@ -192,7 +192,7 @@ describe("Tabs", () => {
   }
   it("shows one panel and switches by click and by arrow key", async () => {
     render(<T />);
-    expect(screen.getByRole("tablist", { name: "Call" })).toBeInTheDocument();
+    expect(screen.getByRole("tablist", { name: "Session" })).toBeInTheDocument();
     expect(screen.getByText("summary text")).toBeVisible();
     expect(screen.queryByText("replay text")).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("tab", { name: /Replay/ }));
@@ -204,26 +204,26 @@ describe("Tabs", () => {
 });
 
 describe("ListState", () => {
-  const empty = <EmptyState title="No calls yet" />;
+  const empty = <EmptyState title="No sessions yet" />;
   it("loading: a skeleton announced as loading", () => {
-    render(<ListState items={null} error={null} loadingLabel="calls" empty={empty}>{() => null}</ListState>);
-    expect(screen.getByRole("status")).toHaveTextContent("Loading calls…");
+    render(<ListState items={null} error={null} loadingLabel="sessions" empty={empty}>{() => null}</ListState>);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading sessions…");
   });
   it("error: says what failed, with Retry", async () => {
     const retry = vi.fn();
-    render(<ListState items={null} error="HTTP 502" onRetry={retry} loadingLabel="calls" empty={empty}>{() => null}</ListState>);
-    expect(screen.getByRole("alert")).toHaveTextContent("Could not load calls");
+    render(<ListState items={null} error="HTTP 502" onRetry={retry} loadingLabel="sessions" empty={empty}>{() => null}</ListState>);
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load sessions");
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(retry).toHaveBeenCalled();
   });
   it("empty: the empty state", () => {
-    render(<ListState items={[]} error={null} loadingLabel="calls" empty={empty}>{() => null}</ListState>);
-    expect(screen.getByRole("heading", { name: "No calls yet" })).toBeInTheDocument();
+    render(<ListState items={[]} error={null} loadingLabel="sessions" empty={empty}>{() => null}</ListState>);
+    expect(screen.getByRole("heading", { name: "No sessions yet" })).toBeInTheDocument();
   });
   it("loaded: the rows, as buttons", async () => {
     const open = vi.fn();
     render(
-      <ListState items={["a"]} error={null} loadingLabel="calls" empty={empty}>
+      <ListState items={["a"]} error={null} loadingLabel="sessions" empty={empty}>
         {(items) => (
           <List>
             {items.map((i) => (
@@ -277,11 +277,11 @@ describe("Dialogs", () => {
 
   it("a confirmation that fails stays open and says why", async () => {
     render(
-      <ConfirmDialog open onOpenChange={() => {}} title="Delete this call?" confirmLabel="Delete call" onConfirm={() => Promise.reject("HTTP 500")}>
+      <ConfirmDialog open onOpenChange={() => {}} title="Delete this session?" confirmLabel="Delete session" onConfirm={() => Promise.reject("HTTP 500")}>
         Gone for good.
       </ConfirmDialog>,
     );
-    await userEvent.click(screen.getByRole("button", { name: "Delete call" }));
+    await userEvent.click(screen.getByRole("button", { name: "Delete session" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 500");
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
   });

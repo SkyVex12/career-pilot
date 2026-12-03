@@ -56,7 +56,7 @@ export function CalendarEventMaterials({ event, access, workspaceScope, onReques
         const latest = await request<MaterialStatus>("POST", path, { automatic: true }, { workspaceScope });
         if (current()) setManifest(latest);
       } catch {
-        if (current()) setError("Couldn’t sync call materials.");
+        if (current()) setError("Couldn’t sync session materials.");
       } finally {
         if (current()) { setBusy(false); onSavingChange(false); }
       }
@@ -86,16 +86,16 @@ export function CalendarEventMaterials({ event, access, workspaceScope, onReques
   const disabled = busy || Boolean(authorizingDisabled) || consentWaiting;
   const enabled = manifest && automaticEnabled(manifest);
   return <details className="event-materials">
-    <summary><Icon name="document" size={16} /><span>Call materials</span><Icon name="chevronDown" size={15} /></summary>
+    <summary><Icon name="document" size={16} /><span>Session materials</span><Icon name="chevronDown" size={15} /></summary>
     <div className="event-materials-body">
       {manifest && <Switch label="Sync invitation and files automatically" checked={Boolean(enabled)} disabled={disabled}
         onChange={on => void changePreference(on)} />}
-      {busy && <p role="status">Syncing call materials…</p>}
+      {busy && <p role="status">Syncing session materials…</p>}
       {error && <div className="event-materials-row"><p role="alert">{error}</p>
         {!busy && <IconButton size="sm" label="Retry material sync" icon={<Icon name="refresh" size={15} />} onClick={() => setAttempt(a => a + 1)} />}
       </div>}
       {manifest && <>
-        {manifest.invitation_included && <p>Invitation included in this call.</p>}
+        {manifest.invitation_included && <p>Invitation included in this session.</p>}
         {enabled && manifest.imported && !manifest.invitation_included && <p>Invitation text unavailable.</p>}
         {manifest.attachments.length > 0 && <ul className="event-materials-files" aria-label="Invitation attachments">{manifest.attachments.map((file, i) => <li key={`${i}-${file.name}`}>
           <Icon name="document" size={15} /><span title={file.name}>{file.name}</span><small>{file.reason || fileStatusLabels[file.status]}</small>
@@ -108,7 +108,7 @@ export function CalendarEventMaterials({ event, access, workspaceScope, onReques
           {access?.event_files?.status === "waiting" && <p role="status">Waiting for file access…</p>}
           {access?.event_files?.status === "failed" && <p role="alert">{access.event_files.message}</p>}
         </div>}
-        {enabled && <p className="event-materials-private"><Icon name="shield" size={14} />Calls using imported materials are private to your CoRuby account.</p>}
+        {enabled && <p className="event-materials-private"><Icon name="shield" size={14} />Sessions using imported materials are private to your CoRuby account.</p>}
       </>}
     </div>
   </details>;

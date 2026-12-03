@@ -39,7 +39,7 @@ MAX_PREFETCH_OCCURRENCES = 8
 MATERIAL_RETRY_SECONDS = 300
 # Bound downloaded files held in memory across all requests while their text is extracted.
 _file_slots = asyncio.Semaphore(2)
-FILES_ACCESS_WARNING = "Allow file access to include these attachments in the call."
+FILES_ACCESS_WARNING = "Allow file access to include these attachments in the session."
 
 # A disconnected or replaced session must never be recreated by a slow context read.
 CLAIM_MATERIAL_SESSION = """
@@ -492,7 +492,7 @@ async def sync_occurrence(
             if automatic:
                 data = await snapshot_of(svc, conn, account.user_id, latest)
                 return material_status(latest, data, provider, tokens)
-            raise HTTPException(409, "Call materials changed; reopen the event and try again")
+            raise HTTPException(409, "Session materials changed. Reopen the event and try again")
         row = await store_snapshot(svc, conn, account.user_id, user.user_id, ref, latest, data)
     return material_status(row, data, provider, tokens)
 

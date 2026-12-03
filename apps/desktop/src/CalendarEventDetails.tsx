@@ -213,29 +213,29 @@ function LocalEventDetails({ event, workspaceScope, onClose, onEdit, onStart, on
   return <>
     <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={latest.title} description={eventSchedule(latest)}>
       <div className="calendar-event-detail">
-        <section className="event-detail-setup" aria-label="CoRuby call setup">
+        <section className="event-detail-setup" aria-label="CoRuby session setup">
           <header className="event-detail-setup-heading">
-            <h3>{latest.call_context ? setupHeading(latest.call_context, fresh?.target_label) : "CoRuby call setup"}</h3>
+            <h3>{latest.call_context ? setupHeading(latest.call_context, fresh?.target_label) : "CoRuby session setup"}</h3>
             <CalendarEventActions showLabels event={latest} workspaceScope={workspaceScope} onEdit={onEdit}
               onStart={onStart && ((title, context) => { onClose(); onStart(title, context); })}
               onSaved={() => { detail.retry(); onSaved(); }} />
           </header>
           {detail.state.status === "error" && <div className="event-detail-retry" role="alert">
-            <span>Couldn’t load the latest calendar call.</span><Button size="sm" onClick={detail.retry}>Retry</Button>
+            <span>Couldn’t load the latest calendar session.</span><Button size="sm" onClick={detail.retry}>Retry</Button>
           </div>}
         </section>
         <div className="event-detail-setup-heading"><span>CoRuby Calendar</span>
-          <IconButton label="Delete calendar call" icon={<Icon name="trash" size={16} />} disabled={!version}
+          <IconButton label="Delete calendar session" icon={<Icon name="trash" size={16} />} disabled={!version}
             onClick={() => setConfirm(true)} />
         </div>
       </div>
     </Dialog>
-    <ConfirmDialog open={confirm} onOpenChange={setConfirm} title="Delete this calendar call?"
-      confirmLabel="Delete call" onConfirm={async () => {
-        if (!version) throw new Error("Reopen the call to load the latest changes.");
+    <ConfirmDialog open={confirm} onOpenChange={setConfirm} title="Delete this calendar session?"
+      confirmLabel="Delete session" onConfirm={async () => {
+        if (!version) throw new Error("Reopen the session to load the latest changes.");
         await request("DELETE", appointmentPath(event.instance_id) + "?" + new URLSearchParams({ expected_setup_version: version }), undefined, { workspaceScope });
         notifyCalendarChanged(); onSaved(); onClose();
-      }}>This removes the appointment and its saved call setups from your CoRuby calendar.</ConfirmDialog>
+      }}>This removes the appointment and its saved session setups from your CoRuby calendar.</ConfirmDialog>
   </>;
 }
 
@@ -263,9 +263,9 @@ function EventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved
   </span>;
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={title} description={schedule}>
     <div className="calendar-event-detail">
-      <section className="event-detail-setup" aria-label="CoRuby call setup">
+      <section className="event-detail-setup" aria-label="CoRuby session setup">
         <header className="event-detail-setup-heading">
-          <h3>{context ? setupHeading(context, saved?.target_label) : "CoRuby call setup"}</h3>
+          <h3>{context ? setupHeading(context, saved?.target_label) : "CoRuby session setup"}</h3>
           <CalendarEventActions showLabels workspaceScope={workspaceScope} event={{ ...event, title, is_recurring: recurring, call_context: context,
             supports_series_setup: saved ? saved.supports_series_setup === true : event.supports_series_setup,
             setup_version: saved ? saved.setup_version : event.setup_version }}
@@ -276,7 +276,7 @@ function EventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved
           <span>{context ? "Showing the last synced setup." : "Couldn’t load the saved setup."}</span>
           <IconButton size="sm" label="Retry saved setup" icon={<Icon name="refresh" size={16} />} onClick={setup.retry} />
         </div>}
-        {!context && (saved || event.call_context === null) && <p className="event-detail-muted">No call context saved for this event.</p>}
+        {!context && (saved || event.call_context === null) && <p className="event-detail-muted">No session context saved for this event.</p>}
       </section>
       {saved?.supports_call_materials && <CalendarEventMaterials event={event} workspaceScope={workspaceScope} access={invitationAccess}
         onSavingChange={setSavingMaterials} onRequestAccess={onAllowDetails} authorizingDisabled={authorizingDisabled} />}

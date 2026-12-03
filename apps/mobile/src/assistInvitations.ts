@@ -31,7 +31,7 @@ export function assistSwitchWarning(
     inPerson &&
       "Leaving the in-person screen ends any phone session running there.",
     joined &&
-      `You’ll leave the call you’re assisting with ${joined.host_name}.`,
+      `You’ll leave the session you’re assisting with ${joined.host_name}.`,
   ]
     .filter(Boolean)
     .join(" ");

@@ -1,13 +1,13 @@
 // Calls in words, and the profile's calls still running elsewhere ("Live now"), shared by the
 // Call screen and History.
 import { useCallback, useContext, useEffect, useState } from "react";
-import { api, rest, POLL_READ, type LiveSession, type SessionItem } from "./api";
+import { api, rest, POLL_READ, type HistorySession, type LiveSession, type SessionItem } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { when } from "./shared";
 import { ProfileContext } from "./profiles";
 import { Banner, Button, ConfirmDialog, type Tone } from "./ui";
 
-export const MODE_LABEL: Record<string, string> = { interview: "Interview", standup: "Standup", meeting: "Meeting" };
+export const MODE_LABEL: Record<string, string> = { interview: "Interview", standup: "Standup", meeting: "Work", mock_interview: "Mock interview" };
 
 export function statusBadge(status: SessionItem["status"]): { tone: Tone; text: string } {
   if (status === "ready") return { tone: "success", text: "Ready" };
@@ -17,10 +17,10 @@ export function statusBadge(status: SessionItem["status"]): { tone: Tone; text: 
 
 /** Interviews lead with the role. Work calls lead with the meeting name. */
 export function sessionLabels(
-  session: Partial<SessionItem>,
+  session: Partial<HistorySession>,
   fallback?: Pick<SessionItem, "job_title" | "company">,
 ) {
-  const mode = session.mode ? MODE_LABEL[session.mode] ?? session.mode : "Call";
+  const mode = session.mode ? MODE_LABEL[session.mode] ?? session.mode : "Session";
   const role = (session.job_title === undefined ? fallback?.job_title : session.job_title)?.trim();
   const meeting = session.title?.trim();
   const company = (session.company === undefined ? fallback?.company : session.company)?.trim();
@@ -30,7 +30,18 @@ export function sessionLabels(
   return { title, context };
 }
 
-export function minutes(s: Pick<SessionItem, "ended_at" | "billed_seconds">): string {
+export function mockStatusBadge(status: string): { tone: Tone; text: string } {
+  switch (status) {
+    case "finished": return { tone: "success", text: "Completed" };
+    case "paused": return { tone: "neutral", text: "Paused" };
+    case "failed": return { tone: "warning", text: "Needs attention" };
+    case "preparing": case "processing": return { tone: "warning", text: "Processing" };
+    default: return { tone: "info", text: "In progress" };
+  }
+}
+
+export function minutes(s: Pick<SessionItem, "ended_at" | "billed_seconds"> & { elapsed_seconds?: number }): string {
+  if (s.elapsed_seconds !== undefined) return `${Math.round(s.elapsed_seconds / 60)} min`;
   return s.ended_at ? `${Math.max(1, Math.round(s.billed_seconds / 60))} min` : "";
 }
 
@@ -82,7 +93,7 @@ export function LiveNow({
   };
   const end = async (l: LiveSession) => {
     await api.endLiveSession(l.id, current);
-    setMessage("Ended. Its summary appears in History in a minute.");
+    setMessage("Ended. Its summary appears in Session history in a minute.");
     await load();
     onEnded?.();
   };
@@ -100,7 +111,7 @@ export function LiveNow({
             action={
               <div className="ui-row-inline">
                 {!here && (
-                  <Button size="sm" disabled={running || busy !== null} loading={busy === l.id} onClick={() => open(l)} title={running ? "End the call running in this app first" : undefined}>
+                  <Button size="sm" disabled={running || busy !== null} loading={busy === l.id} onClick={() => open(l)} title={running ? "End the session running in this app first" : undefined}>
                     Open here
                   </Button>
                 )}
@@ -113,7 +124,7 @@ export function LiveNow({
             {context && <div>{context}</div>}
             {here ? "Running in this app." : l.connected ? "Running on another computer." : "Waiting for an app to reconnect."}
             {l.started_at ? ` Started ${when(l.started_at)}.` : ""}
-            {running && !here ? " End the call running here to open it." : ""}
+            {running && !here ? " End the session running here to open it." : ""}
           </Banner>
         );
       })}
@@ -121,8 +132,8 @@ export function LiveNow({
       <ConfirmDialog
         open={ending !== null}
         onOpenChange={(o) => !o && setEnding(null)}
-        title="End this call?"
-        confirmLabel="End call"
+        title="End this session?"
+        confirmLabel="End session"
         onConfirm={() => ending && end(ending)}
       >
         It ends wherever it runs, and its summary is written as usual.
