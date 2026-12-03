@@ -1,7 +1,7 @@
 import { useEffect, useId, useState, type MouseEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri, request } from "./api";
-import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget, type CalendarSetupScope } from "./CalendarEventActions";
+import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarProviderIcon } from "./CalendarProviderIcon";
 import { dateKey, eventKey, type CalendarEvent } from "./calendarEvents";
 import { copyText } from "./follow";
@@ -19,8 +19,7 @@ type OriginalEvent = {
   meeting_url: string | null; provider_url: string | null; needs_detail_consent?: boolean;
 };
 type SavedSetup = {
-  call_context: CalendarCallContext | null; target_label?: string | null; material_labels?: string[];
-  is_recurring?: boolean; setup_scope?: CalendarSetupScope | null;
+  call_context: CalendarCallContext | null; target_label?: string | null; is_recurring?: boolean;
 };
 export type InvitationAccess = { status: "waiting" | "granted" | "failed"; revision: number; message?: string };
 type Props = {
@@ -153,43 +152,10 @@ function DetailField({ label, children }: { label: string; children: ReactNode }
   return <div className="event-detail-field"><dt>{label}</dt><dd>{children}</dd></div>;
 }
 
-function languageName(code: string) {
-  try { return new Intl.DisplayNames(undefined, { type: "language" }).of(code) || code; }
-  catch { return code; }
-}
-
-function SetupFields({ context, targetLabel, materials, scope }: {
-  context: CalendarCallContext; targetLabel?: string | null; materials?: string[]; scope?: CalendarSetupScope | null;
-}) {
-  const [linkFailed, setLinkFailed] = useState(false);
-  const openLink: OpenLink = (event, href) => {
-    setLinkFailed(false);
-    void openCalendarLink(event, href)?.catch(() => setLinkFailed(true));
-  };
-  const interview = context.mode === "interview";
-  const selected = interview ? context.application_id : context.employer_id;
-  const target = targetLabel || (interview ? (selected ? "Selected application" : "General interview · Base resume")
-    : (selected ? "Selected company" : "No company"));
-  return <dl className="event-detail-fields">
-    {scope && <DetailField label="Applies to">{{ occurrence: "This event", following: "From the selected occurrence onward", series: "Entire series" }[scope]}</DetailField>}
-    <DetailField label="Call type">{interview ? "Interview" : "Work"}</DetailField>
-    <DetailField label={interview ? "Application" : "Company"}>{target}</DetailField>
-    {!interview && context.agenda && <DetailField label="Agenda">
-      <span className="event-detail-prose"><InvitationText text={context.agenda} onOpen={openLink} /></span>
-      {linkFailed && <p role="status" className="event-detail-muted">Couldn’t open this link in your browser. Try again.</p>}
-    </DetailField>}
-    {!interview && context.material_ids !== undefined && <DetailField label="Focused documents">
-      {materials?.length ? <ul>{materials.map((name, index) => <li key={index}>{name}</li>)}</ul>
-        : context.material_ids.length ? `${context.material_ids.length} selected` : "None"}
-    </DetailField>}
-    {context.spoken_language && <DetailField label="Language">{languageName(context.spoken_language)}</DetailField>}
-    {context.answer_style && <DetailField label="Answer format">{context.answer_style === "paragraph" ? "Paragraphs" : "Bullets"}</DetailField>}
-    {context.response_length && <DetailField label="Response length">{{ default: "Default", concise: "Concise", detailed: "Detailed" }[context.response_length]}</DetailField>}
-    {context.store_transcript !== undefined && <DetailField label="Save transcript">{context.store_transcript ? "On" : "Off"}</DetailField>}
-    {context.guests !== undefined && <DetailField label="Assistants">{context.guests.length ? <ul>{context.guests.map(guest =>
-      <li key={guest.email}>{guest.name ? `${guest.name} (${guest.email})` : guest.email}
-        {guest.control ? " · Screen view and control" : guest.screen ? " · Screen view" : ""}</li>)}</ul> : "None"}</DetailField>}
-  </dl>;
+function setupHeading(context: CalendarCallContext, targetLabel?: string | null) {
+  const callType = context.mode === "interview" ? "Interview" : "Work";
+  const target = targetLabel?.trim();
+  return target ? `${callType} at ${target}` : callType;
 }
 
 function Invitation({ original, hasSource }: { original: OriginalEvent; hasSource: boolean }) {
@@ -256,7 +222,7 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
     <div className="calendar-event-detail">
       <section className="event-detail-setup" aria-label="CoRuby call setup">
         <header className="event-detail-setup-heading">
-          <h3>CoRuby call setup</h3>
+          <h3>{context ? setupHeading(context, saved?.target_label) : "CoRuby call setup"}</h3>
           <CalendarEventActions showLabels event={{ ...event, title, is_recurring: recurring, call_context: context }}
             onEdit={onEdit} onStart={onStart && ((eventTitle, value) => { onClose(); onStart(eventTitle, value); })}
             onSaved={() => { setup.retry(); onSaved(); }} />
@@ -266,9 +232,7 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
           <span>{context ? "Showing the last synced setup." : "Couldn’t load the saved setup."}</span>
           <IconButton size="sm" label="Retry saved setup" icon={<Icon name="refresh" size={16} />} onClick={setup.retry} />
         </div>}
-        {context ? <SetupFields context={context} targetLabel={saved?.target_label} materials={saved?.material_labels}
-          scope={recurring ? saved?.setup_scope : null} />
-          : saved && <p className="event-detail-muted">No call context saved for this event.</p>}
+        {saved && !context && <p className="event-detail-muted">No call context saved for this event.</p>}
       </section>
       <section className="event-detail-original" aria-label="Calendar invitation">
         <header className="event-detail-heading">

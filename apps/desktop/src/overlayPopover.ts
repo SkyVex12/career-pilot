@@ -22,9 +22,14 @@ export function useOverlayPopover(
       const up = below < Math.min(content.scrollHeight, 280) && above > below;
       const maxHeight = Math.max(80, up ? above : below);
       const height = Math.min(content.scrollHeight, maxHeight);
-      setPosition({ position: "fixed", visibility: "visible", width, maxWidth: "calc(100vw - 16px)", maxHeight,
-        left: Math.max(edge, Math.min(align === "start" ? anchor.left : anchor.right - width, window.innerWidth - width - edge)),
-        top: up ? Math.max(edge, anchor.top - gap - height) : anchor.bottom + gap,
+      // Portals inside a dialog use its padding box, including when reduced motion removes its transform.
+      const dialog = content.parentElement?.matches(".ui-dialog") ? content.parentElement : null;
+      const origin = dialog?.getBoundingClientRect();
+      const left = Math.max(edge, Math.min(align === "start" ? anchor.left : anchor.right - width, window.innerWidth - width - edge));
+      const top = up ? Math.max(edge, anchor.top - gap - height) : anchor.bottom + gap;
+      setPosition({ position: dialog ? "absolute" : "fixed", visibility: "visible", width, maxWidth: "calc(100vw - 16px)", maxHeight,
+        left: left - (origin?.left ?? 0) - (dialog?.clientLeft ?? 0),
+        top: top - (origin?.top ?? 0) - (dialog?.clientTop ?? 0),
       });
     };
     fit();

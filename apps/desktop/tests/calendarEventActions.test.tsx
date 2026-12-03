@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "../src/CalendarEventActions";
 import { CallScreen, type CallProps } from "../src/CallScreen";
 import { initial } from "../src/session";
@@ -63,43 +63,42 @@ it("loads only the selected account and occurrence when Add opens its call setup
   expect(onStart).not.toHaveBeenCalled();
 });
 
-it.each([
-  ["occurrence", "This event", "Save context"],
-  ["following", "This and future events", "Save context"],
-  ["series", "Entire series", "Save context"],
-  ["following", "This and future events", "Remove context"],
-  ["series", "Entire series", "Remove context"],
-])("applies %s to %s when a recurring event uses %s", async (scope, label, action) => {
-  routes();
-  const user = userEvent.setup();
-  const done = vi.fn();
-  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
-    call_context: standup, is_recurring: true, supports_series_setup: true, setup_scope: "series",
-  }));
-  ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
-  function EditorFlow() {
-    const [target, setTarget] = useState<CalendarEditTarget | null>(null);
-    return target ? call({ preset: { n: 1, target: "", calendarEdit: target }, onCalendarEditDone: done })
-      : <CalendarEventActions event={{ ...event, call_context: standup }} onEdit={setTarget} />;
-  }
-  render(<EditorFlow />);
-  await user.click(screen.getByRole("button", { name: "Edit call context" }));
-  const apply = await screen.findByRole("combobox", { name: "Apply to" });
-  expect(apply).toHaveTextContent("This event");
-  if (scope !== "occurrence") {
-    await user.click(apply);
-    await user.click(screen.getByRole("option", { name: label }));
-  }
-  const submit = screen.getByRole("button", { name: action });
-  await waitFor(() => expect(submit).toBeEnabled());
-  await user.click(submit);
-  await waitFor(() => expect(done).toHaveBeenCalledWith(true));
-  expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: writePath, body: {
-    calendar_id: event.calendar_id, instance_id: event.instance_id, scope,
-    call_context: action === "Remove context" ? null : standup,
-  } }]);
-  expect(starts()).toHaveLength(0);
-  expect(invites()).toHaveLength(0);
+describe.each([
+  { scope: "occurrence", label: "This event", notice: "You’re editing this event." },
+  { scope: "following", label: "This and future events", notice: "You’re editing this and future events in this series." },
+  { scope: "series", label: "Entire series", notice: "You’re editing the entire series." },
+])("editing a recurring event with scope $scope", ({ scope, label, notice }) => {
+  it.each(["Save context", "Remove context"])("applies the displayed scope on %s", async action => {
+    routes();
+    const user = userEvent.setup();
+    const done = vi.fn();
+    ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
+      call_context: standup, is_recurring: true, supports_series_setup: true, setup_scope: "series",
+    }));
+    ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
+    function EditorFlow() {
+      const [target, setTarget] = useState<CalendarEditTarget | null>(null);
+      return target ? call({ preset: { n: 1, target: "", calendarEdit: target }, onCalendarEditDone: done })
+        : <CalendarEventActions event={{ ...event, call_context: standup }} onEdit={setTarget} />;
+    }
+    render(<EditorFlow />);
+    await user.click(screen.getByRole("button", { name: "Edit call context" }));
+    const choice = await screen.findByRole("menuitem", { name: label });
+    expect(screen.queryByRole("heading", { name: event.title })).toBeNull();
+    await user.click(choice);
+    expect(await screen.findByText(notice)).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Apply to" })).toBeNull();
+    const submit = screen.getByRole("button", { name: action });
+    await waitFor(() => expect(submit).toBeEnabled());
+    await user.click(submit);
+    await waitFor(() => expect(done).toHaveBeenCalledWith(true));
+    expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: writePath, body: {
+      calendar_id: event.calendar_id, instance_id: event.instance_id, scope,
+      call_context: action === "Remove context" ? null : standup,
+    } }]);
+    expect(starts()).toHaveLength(0);
+    expect(invites()).toHaveLength(0);
+  });
 });
 
 it("keeps a confirmed single event occurrence-only even if its earlier snapshot looked recurring", async () => {
@@ -118,6 +117,7 @@ it("edits a standup with its documents, language, transcript and planned assista
   const done = vi.fn();
   edit(standup, done);
   expect(await screen.findByRole("heading", { name: event.title })).toBeVisible();
+  expect(screen.getByText("You’re editing this event.")).toBeVisible();
   expect(screen.queryByRole("combobox", { name: "Apply to" })).toBeNull();
   expect(screen.getByRole("radio", { name: "Work" })).toBeChecked();
   expect(screen.getByRole("radio", { name: "Paragraphs" })).toBeChecked();
