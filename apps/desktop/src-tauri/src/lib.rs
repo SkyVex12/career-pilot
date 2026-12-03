@@ -2463,7 +2463,7 @@ pub fn run() {
             app.manage(shutdown::QuitState::default());
             tray_menu::setup(app.handle());
             background::setup(app.handle())?;
-            calendar_reminders::clear_if_inactive(app.handle());
+            calendar_reminders::setup(app.handle());
             register_hotkeys(app.handle());
             // Passive startup checks never wake the VM. Foreground data reads and sign-in
             // still wake it when they need an online response.

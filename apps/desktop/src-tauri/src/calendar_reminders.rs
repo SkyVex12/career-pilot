@@ -44,9 +44,11 @@ pub(crate) fn clear(_app: &AppHandle) {
 }
 
 /// Covers tray changes while the workspace is hidden, and stale notifications on signed-out launch.
-pub(crate) fn clear_if_inactive(_app: &AppHandle) {
+pub(crate) fn setup(_app: &AppHandle) {
     #[cfg(windows)]
     {
+        use tauri::Manager;
+        _app.manage(native::Queue::default());
         let app = _app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             if let Err(error) = native::clear_if_inactive(&app) {
@@ -67,12 +69,13 @@ mod native {
     use tauri::{AppHandle, Manager};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::{DateTime, IReference, PropertyValue};
-    use windows::UI::Notifications::{ScheduledToastNotification, ToastNotificationManager};
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-    use windows::Win32::System::WinRT::{
-        RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
+    use windows::UI::Notifications::{
+        NotificationSetting, ScheduledToastNotification, ToastNotification, ToastNotificationManager,
+        ToastNotifier,
     };
-    use windows::core::{HSTRING, Interface};
+    use windows::Win32::Foundation::{E_INVALIDARG, ERROR_NOT_FOUND};
+    use windows::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIncrementMTAUsage};
+    use windows::core::{HRESULT, HSTRING, Interface};
 
     use super::Reminder;
     use crate::{AppState, Environment, Res, background};
@@ -80,26 +83,31 @@ mod native {
     const GROUP: &str = "coruby-interview";
     const WINDOWS_LIMIT: usize = 4096;
     const WINDOWS_EPOCH_MS: i64 = 11_644_473_600_000;
-    static QUEUE_LOCK: Mutex<()> = Mutex::new(());
-
-    struct Apartment;
-    impl Apartment {
-        fn enter() -> windows::core::Result<Self> {
-            // Tauri's UI thread already uses STA. Worker threads can use MTA.
-            unsafe {
-                if let Err(error) = RoInitialize(RO_INIT_MULTITHREADED) {
-                    if error.code() != RPC_E_CHANGED_MODE {
-                        return Err(error);
-                    }
-                    RoInitialize(RO_INIT_SINGLETHREADED)?;
-                }
-            }
-            Ok(Self)
+    // windows-rs caches activation factories across reconciliations. The implicit MTA must live
+    // as long as those calls do, including when Tauri dispatches them on different worker threads.
+    struct MtaLease(CO_MTA_USAGE_COOKIE);
+    // The Windows MTA usage cookie is process-wide and may be released on a different thread.
+    unsafe impl Send for MtaLease {}
+    impl MtaLease {
+        fn acquire() -> windows::core::Result<Self> {
+            unsafe { CoIncrementMTAUsage().map(Self) }
         }
     }
-    impl Drop for Apartment {
+    impl Drop for MtaLease {
         fn drop(&mut self) {
-            unsafe { RoUninitialize() }
+            let _ = unsafe { CoDecrementMTAUsage(self.0) };
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Queue(Mutex<Option<MtaLease>>);
+    impl Queue {
+        fn update(&self, apply: impl FnOnce() -> Res<()>) -> Res<()> {
+            let mut lease = self.0.lock().map_err(|_| "Calendar reminders are unavailable.")?;
+            if lease.is_none() {
+                *lease = Some(MtaLease::acquire().map_err(|e| e.to_string())?);
+            }
+            apply()
         }
     }
 
@@ -144,12 +152,46 @@ mod native {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
     }
 
+    fn expiration(ms: i64) -> windows::core::Result<IReference<DateTime>> {
+        PropertyValue::CreateDateTime(windows_time(ms).expect("validated expiration time"))?.cast()
+    }
+
+    fn can_schedule(notifier: &ToastNotifier, app_id: &HSTRING) -> windows::core::Result<bool> {
+        match notifier.Setting() {
+            Ok(setting) => return Ok(setting == NotificationSetting::Enabled),
+            Err(e) if e.code() != HRESULT::from_win32(ERROR_NOT_FOUND.0) => return Err(e),
+            _ => {}
+        }
+        // A fresh unpackaged Win32 sender must show one notification before Windows delivers
+        // scheduled toasts. As in the Windows Community Toolkit, suppress, expire and remove it.
+        let xml = XmlDocument::new()?;
+        xml.LoadXml(&HSTRING::from(
+            r#"<toast><visual><binding template="ToastGeneric"><text>Calendar reminders</text></binding></visual><audio silent="true"/></toast>"#,
+        ))?;
+        let seed = ToastNotification::CreateToastNotification(&xml)?;
+        let tag = HSTRING::from("reminder-init");
+        let group = HSTRING::from("coruby-init");
+        seed.SetGroup(&group)?;
+        seed.SetTag(&tag)?;
+        seed.SetSuppressPopup(true)?;
+        seed.SetExpirationTime(&expiration(now_ms() + 15_000)?)?;
+        notifier.Show(&seed)?;
+        ToastNotificationManager::History()?.RemoveGroupedTagWithId(&tag, &group, app_id)?;
+        Ok(notifier.Setting()? == NotificationSetting::Enabled)
+    }
+
+    fn expired_trigger(error: &windows::core::Error, fire_at: i64, now: i64) -> bool {
+        error.code() == E_INVALIDARG && fire_at <= now
+    }
+
     fn reconcile(app_id: &str, group: &str, mut wanted: Plan, clear_history: bool) -> Res<()> {
         let update = || -> windows::core::Result<()> {
-            let _apartment = Apartment::enter()?;
             // The Tauri-installed Start Menu shortcut has this explicit AppUserModelID.
             let app_id = HSTRING::from(app_id);
             let notifier = ToastNotificationManager::CreateToastNotifierWithId(&app_id)?;
+            if !wanted.is_empty() && !can_schedule(&notifier, &app_id)? {
+                wanted.clear();
+            }
             let scheduled = notifier.GetScheduledToastNotifications()?;
             let group = HSTRING::from(group);
             for index in 0..scheduled.Size()? {
@@ -176,20 +218,24 @@ mod native {
                 xml.LoadXml(&HSTRING::from(format!(
                     "<toast><visual><binding template=\"ToastGeneric\"><text>Interview in {minutes} minutes</text></binding></visual></toast>"
                 )))?;
-                let toast = ScheduledToastNotification::CreateScheduledToastNotification(
+                let toast = match ScheduledToastNotification::CreateScheduledToastNotification(
                     &xml,
                     windows_time(fire_at).expect("validated delivery time"),
-                )?;
+                ) {
+                    Ok(toast) => toast,
+                    Err(error) if expired_trigger(&error, fire_at, now_ms()) => continue,
+                    Err(error) => return Err(error),
+                };
                 toast.SetGroup(&group)?;
                 toast.SetTag(&HSTRING::from(tag))?;
-                let expires: IReference<DateTime> = PropertyValue::CreateDateTime(
-                    windows_time(fire_at + 300_000).expect("validated expiration time"),
-                )?
-                .cast()?;
-                toast.SetExpirationTime(&expires)?;
+                toast.SetExpirationTime(&expiration(fire_at + 300_000)?)?;
                 // Windows delivers scheduled toasts even after the app exits and applies the
                 // user's system notification / Do Not Disturb settings at delivery time.
-                notifier.AddToSchedule(&toast)?;
+                if let Err(error) = notifier.AddToSchedule(&toast)
+                    && !expired_trigger(&error, fire_at, now_ms())
+                {
+                    return Err(error);
+                }
             }
             Ok(())
         };
@@ -223,28 +269,27 @@ mod native {
     }
 
     pub(super) fn sync(app: &AppHandle, reminders: Vec<Reminder>, owner: String) -> Res<()> {
-        let _lock = QUEUE_LOCK.lock().map_err(|_| "Calendar reminders are unavailable.")?;
         let app_id = &app.config().identifier;
-        match active_account(app) {
+        app.state::<Queue>().update(|| match active_account(app) {
             None => reconcile(app_id, GROUP, Plan::new(), true),
             Some(current) if serde_json::from_str::<Account>(&owner).ok().as_ref() == Some(&current) => {
                 reconcile(app_id, GROUP, desired(reminders, now_ms())?, false)
             }
             _ => Ok(()),
-        }
+        })
     }
 
     pub(super) fn clear(app: &AppHandle) -> Res<()> {
-        let _lock = QUEUE_LOCK.lock().map_err(|_| "Calendar reminders are unavailable.")?;
-        reconcile(&app.config().identifier, GROUP, Plan::new(), true)
+        app.state::<Queue>().update(|| reconcile(&app.config().identifier, GROUP, Plan::new(), true))
     }
 
     pub(super) fn clear_if_inactive(app: &AppHandle) -> Res<()> {
-        let _lock = QUEUE_LOCK.lock().map_err(|_| "Calendar reminders are unavailable.")?;
-        if active_account(app).is_none() {
-            reconcile(&app.config().identifier, GROUP, Plan::new(), true)?;
-        }
-        Ok(())
+        app.state::<Queue>().update(|| {
+            if active_account(app).is_none() {
+                reconcile(&app.config().identifier, GROUP, Plan::new(), true)?;
+            }
+            Ok(())
+        })
     }
 
     #[cfg(test)]
@@ -279,6 +324,15 @@ mod native {
         }
 
         #[test]
+        fn a_deadline_crossed_during_scheduling_does_not_hide_other_errors() {
+            let late = windows::core::Error::from_hresult(E_INVALIDARG);
+            assert!(expired_trigger(&late, 2000, 2001));
+            assert!(!expired_trigger(&late, 2000, 1999));
+            let denied = windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED);
+            assert!(!expired_trigger(&denied, 2000, 2001));
+        }
+
+        #[test]
         fn account_identity_matches_the_renderer_across_stages_and_unicode() {
             let who = Some("会議@example.test".into());
             let cloud = account_key(Environment::Cloud, " https://server.example/v1/ ", who.clone());
@@ -308,6 +362,7 @@ mod native {
         #[ignore = "requires CoRuby's installed Windows Start Menu shortcut"]
         fn installed_windows_scheduler_reconciles_only_the_requested_group() {
             const APP_ID: &str = "com.copilot.desktop";
+            let _lease = MtaLease::acquire().unwrap();
             struct TestGroup(String);
             impl Drop for TestGroup {
                 fn drop(&mut self) {
@@ -315,13 +370,12 @@ mod native {
                 }
             }
             fn entries(group: &TestGroup) -> Vec<(String, i64)> {
-                let _apartment = Apartment::enter().unwrap();
                 let notifier =
                     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID)).unwrap();
                 let list = notifier.GetScheduledToastNotifications().unwrap();
                 (0..list.Size().unwrap())
                     .map(|i| list.GetAt(i).unwrap())
-                    .filter(|item| item.Group().unwrap() == HSTRING::from(group.0.as_str()))
+                    .filter(|item| item.Group().unwrap() == group.0.as_str())
                     .map(|item| (item.Tag().unwrap().to_string(), item.DeliveryTime().unwrap().UniversalTime))
                     .collect()
             }
