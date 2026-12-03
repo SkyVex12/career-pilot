@@ -78,8 +78,11 @@ function appRoutes(failSwitch = false) {
 }
 
 describe("profile session boundaries", () => {
-  it("reopens the account calendars in each profile and drops a late launch and the previous profile's editor", async () => {
+  it("drops a late launch and keeps the same event open with the newly selected profile’s setup", async () => {
     appRoutes();
+    ipc.handle("get_settings", () => ({ ...settingsView(), account_scope: "owner-scope" }));
+    ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }] }));
+    ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
     ipc.handle("snapshot", () => [[], false, 0]);
     let profile: string | null = null;
     let finishSwitch: (() => void) | undefined, finishRead: (() => void) | undefined;
@@ -90,6 +93,7 @@ describe("profile session boundaries", () => {
     const localDay = new Date();
     const at = (hour: number) => new Date(localDay.getFullYear(), localDay.getMonth(), localDay.getDate(), hour).toISOString();
     const setup = { mode: "meeting", employer_id: null, agenda: "Dana's weekly plan" };
+    let editing = false;
     const observation = { provider: "outlook", connection_id: "team-account", calendar_id: "team", account_label: "Team account", calendar_name: "Team" };
     ipc.api("GET", /^\/calendars$/, () => ({ items: [{ ...observation, available: true, connected: true, status: "active",
       selected_calendars: ["team"], calendars: [{ id: "team", name: "Team" }], last_sync_at: new Date().toISOString() }] }));
@@ -97,7 +101,8 @@ describe("profile session boundaries", () => {
     ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [{ ...observation, instance_id: "review", title: "Shared review", start: at(10), end: at(11),
       is_recurring: true, all_day: false, call_context: profile ? null : setup }] }));
     ipc.api("GET", /^\/calendars\/outlook\/context$/, async () => {
-      if (profile) return { call_context: null };
+      if (profile) return { call_context: null, setup_version: "alex-v1" };
+      if (editing) return { call_context: setup, setup_version: "dana-v2" };
       await new Promise<void>(resolve => { finishRead = resolve; });
       return { call_context: setup };
     });
@@ -118,12 +123,60 @@ describe("profile session boundaries", () => {
     expect(agenda().queryByRole("button", { name: "Start session" })).toBeNull();
     await userEvent.click(agenda().getByRole("button", { name: "Add session context" }));
     expect(await screen.findByRole("heading", { name: "Shared review" })).toBeVisible();
+    editing = true;
     await userEvent.click(screen.getByRole("button", { name: "Use Dana" }));
-    expect(await accountTile()).toBeVisible();
-    expect(await agenda().findByRole("button", { name: "Start session" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Save context" })).toBeNull();
+    expect(await screen.findByDisplayValue("Dana's weekly plan")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Shared review" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save context" })).toBeEnabled();
     expect(ipc.apiCalls("PUT")).toHaveLength(0);
+    ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({}));
+    await userEvent.click(screen.getByRole("button", { name: "Save context" }));
+    await waitFor(() => expect(ipc.apiCalls("PUT")[0]?.body).toMatchObject({
+      instance_id: "review", expected_setup_version: "dana-v2", call_context: { agenda: "Dana's weekly plan" },
+    }));
+    expect(await accountTile()).toBeVisible();
     expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(false);
+  });
+
+  it("keeps series scope through a failed profile read and ignores its late retry after switching back", async () => {
+    appRoutes();
+    ipc.handle("snapshot", () => [[], false, 0]);
+    let profile: string | null = null, attempts = 0, finish!: () => void;
+    ipc.handle("set_profile", args => { profile = args.profile as string | null; });
+    ipc.api("GET", /^\/calendars$/, () => ({ items: [] }));
+    ipc.api("GET", /^\/meeting-preparation$/, () => ({ items: [], connections: [] }));
+    const start = new Date();
+    start.setHours(9, 0, 0, 0);
+    const mySetup = { mode: "meeting", employer_id: null, agenda: "Dana’s saved agenda" };
+    ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [{
+      provider: "outlook", connection_id: "office", calendar_id: "team", instance_id: "review", title: "Weekly review",
+      start: start.toISOString(), end: new Date(+start + 3600000).toISOString(), all_day: false,
+      is_recurring: true, supports_series_setup: true, call_context: mySetup,
+    }] }));
+    ipc.api("GET", /^\/calendars\/outlook\/context$/, async () => {
+      if (!profile) return { call_context: mySetup, supports_series_setup: true, setup_version: "dana" };
+      if (++attempts === 1) throw "temporary failure";
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { call_context: { ...mySetup, agenda: "Alex’s saved agenda" }, supports_series_setup: true };
+    });
+    render(<App />);
+    const user = userEvent.setup();
+    await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("account"));
+    await user.click(screen.getByRole("button", { name: "Open calendar" }));
+    await user.click(await screen.findByRole("button", { name: "Edit session context" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Entire series" }));
+    expect(await screen.findByDisplayValue("Dana’s saved agenda")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Use Alex" }));
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Weekly review" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Save context" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    await user.click(screen.getByRole("button", { name: "Use Dana" }));
+    expect(await screen.findByDisplayValue("Dana’s saved agenda")).toBeVisible();
+    await act(async () => finish());
+    expect(screen.queryByDisplayValue("Alex’s saved agenda")).toBeNull();
+    expect(screen.getByText(/editing the entire series/i)).toBeVisible();
   });
 
   it("cancels a claimed calendar launch if audio preparation finishes during a profile switch", async () => {

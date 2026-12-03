@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { dateKey, dayFormat, eventKey, eventLabel, offsetDay, sourceKey, weekdayFormat, type CalendarEvent } from "./calendarEvents";
+import { calendarSlot, dateKey, dayFormat, eventKey, eventLabel, offsetDay, sourceKey, weekdayFormat, type CalendarEvent, type CalendarSlot } from "./calendarEvents";
 import { layoutWeekDay, minutesPerDay } from "./calendarWeekLayout";
 import { useDataActivity } from "./usePolling";
 import { Icon } from "./ui/Icon";
@@ -19,7 +19,32 @@ type WeekProps = {
   selectedKey: string;
   colors?: ReadonlyMap<string, number>;
   onSelectDay: (day: Date, event?: CalendarEvent) => void;
+  onCreate?: (slot: CalendarSlot) => void;
 };
+
+const halfHours = Array.from({ length: 48 }, (_, index) => index * 30);
+
+function SlotButtons({ day, selected, onCreate }: { day: Date; selected: boolean; onCreate: (slot: CalendarSlot) => void }) {
+  const [focusedMinute, setFocusedMinute] = useState(9 * 60);
+  return <div className="calendar-week-slots">
+    {halfHours.map(minute => {
+      const start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, minute);
+      // A local clock can skip a half-hour during a daylight-saving transition.
+      const valid = start.getHours() * 60 + start.getMinutes() === minute;
+      const label = `Schedule a session on ${dayFormat.format(day)} at ${minuteFormat.format(start)}`;
+      return <button key={minute} type="button" title={label} aria-label={label} disabled={!valid}
+        tabIndex={selected && focusedMinute === minute ? 0 : -1}
+        onFocus={() => setFocusedMinute(minute)} onClick={() => onCreate(calendarSlot(day, minute))}
+        onKeyDown={e => {
+          const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+          if (!step) return;
+          e.preventDefault();
+          const choices = Array.from(e.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>("button:enabled"));
+          choices[choices.indexOf(e.currentTarget) + step]?.focus();
+        }} />;
+    })}
+  </div>;
+}
 
 function blockStartTime(event: CalendarEvent, day: Date) {
   const start = new Date(Math.max(Date.parse(event.start), day.getTime()));
@@ -50,7 +75,7 @@ function CurrentTime({ days }: { days: Date[] }) {
   </div>;
 }
 
-export function CalendarWeek({ days, byDay, selectedKey, colors, onSelectDay }: WeekProps) {
+export function CalendarWeek({ days, byDay, selectedKey, colors, onSelectDay, onCreate }: WeekProps) {
   const viewport = useRef<HTMLDivElement>(null), hourGrid = useRef<HTMLDivElement>(null);
   const positioned = useRef<{ week: string; hasTimed: boolean; top: number } | null>(null);
   const layout = useMemo(() => days.map(day => {
@@ -120,6 +145,7 @@ export function CalendarWeek({ days, byDay, selectedKey, colors, onSelectDay }: 
           </div>
           {layout.map(({ day, key, timed }) => <div className="calendar-week-day" role="group"
             aria-label={dayFormat.format(day)} data-date={key} data-selected={key === selectedKey || undefined} key={key}>
+            {onCreate && <SlotButtons day={day} selected={key === selectedKey} onCreate={onCreate} />}
             {timed.map(({ event, startMinute, endMinute, lane, lanes }) => {
               const label = eventLabel(event, day);
               const duration = endMinute - startMinute;

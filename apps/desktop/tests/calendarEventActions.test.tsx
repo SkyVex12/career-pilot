@@ -46,6 +46,76 @@ const edit = (context: CalendarCallContext | null, done = vi.fn()) => render(cal
 const starts = () => ipc.calls.filter(c => c.cmd === "start_session");
 const invites = () => ipc.apiCalls("POST").filter(c => c.path.endsWith("/seats"));
 
+const appointment = {
+  provider: "coruby" as const, connection_id: "owner", calendar_id: "local",
+  instance_id: "abc76aa2-13d4-4736-982c-eb63e8fe51ba", title: "Architecture review",
+  start: "2026-06-01T09:00:15-05:00", end: "2026-06-01T10:00:15-05:00", all_day: false,
+};
+const localPath = "/calendars/appointments/" + appointment.instance_id;
+const scope = { accountScope: "27", profile: "work-profile" };
+
+it.each([true, false])("saves a local appointment's timing and full call setup together (creating=%s)", async creating => {
+  routes();
+  const done = vi.fn();
+  ipc.api("PUT", /^\/calendars\/appointments\/[^/]+$/, () => ({ saved: true }));
+  const editor = { ...appointment, title: creating ? "" : appointment.title, creating,
+    context: creating ? null : standup, setup_version: creating ? undefined : "saved-revision" };
+  render(call({ preset: { n: 1, target: "", calendarEdit: editor }, onCalendarEditDone: done, calendarWorkspace: scope }));
+  const title = screen.getByLabelText("Title");
+  const save = screen.getByRole("button", { name: "Save calendar session" });
+  if (creating) {
+    expect(await screen.findByRole("heading", { name: "New calendar session" })).toBeVisible();
+    expect(save).toBeDisabled();
+    await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
+    await userEvent.click(await screen.findByRole("option", { name: "Northwind · Engineer" }));
+  } else {
+    expect(title).toHaveValue(appointment.title);
+    expect(screen.getByRole("radio", { name: "Work" })).toBeChecked();
+  }
+  fireEvent.change(title, { target: { value: "  Prepare for Friday  " } });
+  const end = screen.getByLabelText("End", { exact: true }) as HTMLInputElement;
+  const previousEnd = end.value;
+  fireEvent.change(end, { target: { value: (screen.getByLabelText("Start") as HTMLInputElement).value } });
+  expect(save).toBeDisabled();
+  fireEvent.change(end, { target: { value: previousEnd } });
+  await waitFor(() => expect(save).toBeEnabled());
+  await userEvent.click(save);
+  await waitFor(() => expect(done).toHaveBeenCalledWith(true));
+  expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: localPath, body: {
+    title: "Prepare for Friday", start: appointment.start, end: appointment.end, all_day: false,
+    ...(creating ? {} : { expected_setup_version: "saved-revision" }),
+    call_context: creating ? expect.objectContaining({ mode: "interview", application_id: application.id }) : standup,
+  } }]);
+  expect(ipc.calls.find(c => c.cmd === "api_call" && c.args.path === localPath)?.args.workspaceScope).toEqual(scope);
+  expect(starts()).toHaveLength(0);
+});
+
+it("rechecks a CoRuby appointment in its profile and starts with its saved setup and current title", async () => {
+  const onStart = vi.fn();
+  ipc.api("GET", /^\/calendars\/appointments\/[^/]+$/, () => ({
+    title: "Renamed session", call_context: standup, setup_version: "fresh",
+  }));
+  render(<CalendarEventActions event={{ ...appointment, call_context: standup }} workspaceScope={scope} onStart={onStart} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+  await waitFor(() => expect(onStart).toHaveBeenCalledWith("Renamed session", standup));
+  expect(ipc.apiCalls().map(c => c.path)).toEqual([localPath]);
+  expect(ipc.calls[0].args.workspaceScope).toEqual(scope);
+});
+
+it("pairs a newly discovered setup revision with the updated appointment times on Edit", async () => {
+  const onEdit = vi.fn(), changed = { ...appointment,
+    title: "Rescheduled", start: "2026-06-02T15:00:00Z", end: "2026-06-02T16:00:00Z",
+    call_context: { ...standup, agenda: "New agenda" }, setup_version: "new-revision",
+  };
+  ipc.api("GET", /^\/calendars\/appointments\/[^/]+$/, () => changed);
+  render(<CalendarEventActions event={{ ...appointment, call_context: standup, setup_version: "old" }} onEdit={onEdit} onStart={vi.fn()} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+  await screen.findByText(/saved context changed/);
+  await userEvent.click(screen.getByRole("button", { name: "Edit session context" }));
+  expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ title: changed.title, start: changed.start, end: changed.end,
+    setup_version: changed.setup_version, context: changed.call_context }));
+});
+
 it("opens Add immediately for the selected account and occurrence using the synced event", async () => {
   const onEdit = vi.fn(), onStart = vi.fn();
   render(<CalendarEventActions event={{ ...event, is_recurring: false, call_context: null, setup_version: "v1" }} onEdit={onEdit} onStart={onStart} />);
@@ -123,14 +193,15 @@ it.each([true, false])("starts with the occurrence's private material reference 
   await userEvent.click(screen.getByRole("button", { name: "Start session" }));
   await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title, { ...setup, calendar_material_id: materialId }));
   const posts = ipc.apiCalls("POST");
-  expect(posts).toHaveLength(cached ? 0 : 1);
-  if (!cached) expect(posts[0]).toMatchObject({ path: readPath.replace("/context?", "/materials?"), body: { automatic: true } });
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({ path: readPath.replace("/context?", "/materials?"), body: { automatic: true } });
 });
 
 it.each(["Start with guests", "Start privately"])("lets the host choose %s for this launch", async choice => {
   ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
     call_context: standup, supports_call_materials: true, calendar_material_id: materialId,
   }));
+  ipc.api("POST", materialsRoute, () => ({ calendar_material_id: materialId }));
   const onStart = vi.fn();
   render(<CalendarEventActions event={{ ...event, call_context: standup }} onStart={onStart} />);
   await userEvent.click(screen.getByRole("button", { name: "Start session" }));
@@ -140,6 +211,7 @@ it.each(["Start with guests", "Start privately"])("lets the host choose %s for t
   await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title,
     choice === "Start privately" ? { ...standup, guests: [], calendar_material_id: materialId } : standup));
   expect(ipc.apiCalls("PUT")).toHaveLength(0);
+  expect(ipc.apiCalls("POST").map(call => call.body)).toEqual(choice === "Start privately" ? [{ automatic: true }] : []);
 });
 
 it("can start without materials after an import fails without changing the saved setup", async () => {

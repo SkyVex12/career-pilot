@@ -501,75 +501,97 @@ it("ignores a late authorization check after leaving the profile", async () => {
   expect(ipc.apiCalls("GET")).toHaveLength(reads);
 });
 
-it("retains the selected account's manual sync in embedded meeting preparation", async () => {
-  vi.useFakeTimers();
-  try {
-    const later = new Date(Date.now() + 300_000).toISOString();
-    let soon = new Date(Date.now() + 1_000).toISOString();
-    calendarData(() => [
-      { ...googleAccount, next_sync_at: later },
-      { ...googleAccount, connection_id: "second", account_label: "Work", next_sync_at: soon },
-    ]);
-    ipc.api("POST", /^\/calendars\/google\/sync$/, () => {
-      soon = later;
-      return { next_sync_at: later };
-    });
-    render(<MeetingPreparation />);
-    await act(async () => { openPreparation(); });
-    const work = openAccount("Google", "Work");
-    const cooling = work.getByRole("button", { name: /Sync available at/ });
-    expectActionIcon(cooling);
-    expect(cooling).toBeDisabled();
-    expect(work.getByText(/Sync available at/)).toBeVisible();
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
-    const sync = work.getByRole("button", { name: "Sync calendar" });
-    expectActionIcon(sync);
-    await act(async () => { fireEvent.click(sync); });
-    expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/google/sync?connection_id=second"]);
-  } finally { vi.useRealTimers(); }
+it.each([false, true])("immediately syncs only the chosen account even after a recent refresh (standalone=%s)", async standalone => {
+  const later = new Date(Date.now() + 300_000).toISOString();
+  calendarData(() => [
+    { ...googleAccount, next_sync_at: later },
+    { ...googleAccount, connection_id: "second", account_label: "Work", next_sync_at: later },
+  ]);
+  ipc.api("POST", /^\/calendars\/google\/sync$/, () => ({ next_sync_at: later }));
+  render(<MeetingPreparation standalone={standalone} />);
+  if (!standalone) openPreparation();
+  await screen.findByRole("button", { name: "Manage Google Calendar · Work" });
+  const work = openAccount("Google", "Work");
+  const sync = work.getByRole("button", { name: "Sync calendar" });
+  expectActionIcon(sync);
+  const path = "/calendars/google/sync?connection_id=second&manual=true";
+  await waitFor(() => expect(sync).toBeEnabled());
+  await act(async () => { fireEvent.click(sync); });
+  await waitFor(() => expect(sync).toBeEnabled());
+  await act(async () => { fireEvent.click(sync); });
+  expect(ipc.apiCalls("POST").map(call => call.path)).toEqual([path, path]);
 });
 
-it("refreshes eligible saved accounts once while another account cools down", async () => {
+it("manually refreshes each connected account with selections once per click, including recently synced accounts", async () => {
   const future = new Date(Date.now() + 300_000).toISOString();
-  let eligible = false;
-  let firstDeadline: string | null = null, secondDeadline: string | null = null;
   calendarData(() => [
-    { ...googleAccount, next_sync_at: eligible ? firstDeadline : future },
-    { ...googleAccount, connection_id: "second", account_label: "Work", next_sync_at: eligible ? secondDeadline : future },
+    { ...googleAccount, next_sync_at: future },
+    { ...googleAccount, connection_id: "second", account_label: "Work", next_sync_at: future },
     { ...googleAccount, provider: "outlook", connection_id: "cooling", next_sync_at: future },
     { ...googleAccount, connection_id: "empty", selected_calendars: [], next_sync_at: null },
     { ...googleAccount, connection_id: "reauth", status: "reauth_required", next_sync_at: null },
+    { ...googleAccount, connection_id: "orphan", available: false },
   ]);
-  let finishFirst!: () => void;
+  let finishFirst: (() => void) | undefined;
   ipc.api("POST", /^\/calendars\/google\/sync$/, path => {
-    if (path.endsWith("=second")) {
-      secondDeadline = future;
-      throw new Error("Calendar sync is on cooldown (HTTP 429)");
-    }
+    if (!path.includes("connection_id=first") || finishFirst) return { next_sync_at: future };
     return new Promise(resolve => {
-      finishFirst = () => { firstDeadline = future; resolve({ next_sync_at: future }); };
+      finishFirst = () => resolve({ next_sync_at: future });
     });
   });
+  ipc.api("POST", /^\/calendars\/outlook\/sync$/, () => ({ next_sync_at: future }));
   render(<MeetingPreparation standalone />);
   await screen.findByText("Work");
   const refresh = screen.getByRole("button", { name: "Refresh calendar" });
   const before = Number(screen.getByTestId("synced-calendar").textContent);
   expect(ipc.apiCalls("POST")).toHaveLength(0);
-  eligible = true;
   await act(async () => { fireEvent.click(refresh); fireEvent.click(refresh); });
   await waitFor(() => expect(finishFirst).toBeDefined());
   expect(refresh).toBeDisabled();
-  await act(async () => { finishFirst(); });
+  await act(async () => { finishFirst!(); });
   await waitFor(() => expect(refresh).toBeEnabled());
-  expect(ipc.apiCalls("POST").map(call => call.path).sort()).toEqual([
-    "/calendars/google/sync?connection_id=first", "/calendars/google/sync?connection_id=second",
-  ]);
+  const requests = [
+    "/calendars/google/sync?connection_id=first&manual=true", "/calendars/google/sync?connection_id=second&manual=true",
+    "/calendars/outlook/sync?connection_id=cooling&manual=true",
+  ];
+  expect(ipc.apiCalls("POST").map(call => call.path).sort()).toEqual(requests);
   expect(Number(screen.getByTestId("synced-calendar").textContent)).toBe(before + 1);
   expect(screen.queryByText(/HTTP 429|Calendar could not be loaded/)).not.toBeInTheDocument();
-  const reads = ipc.apiCalls("GET").length;
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(ipc.apiCalls("POST")).toHaveLength(3);
   await act(async () => { fireEvent.click(refresh); });
-  expect(ipc.apiCalls("GET").length).toBeGreaterThan(reads);
-  expect(ipc.apiCalls("POST")).toHaveLength(2);
+  expect(ipc.apiCalls("POST").slice(3).map(call => call.path).sort()).toEqual(requests);
+});
+
+it("keeps the previous events and permits an immediate retry after an overlapping manual sync or provider limit", async () => {
+  calendarData(() => [googleAccount]);
+  let attempt = 0;
+  ipc.api("POST", /^\/calendars\/google\/sync$/, () => {
+    attempt++;
+    if (attempt === 1) return { sync_in_progress: true };
+    if (attempt === 2) throw Error("Google Calendar rate limit (HTTP 429)");
+    return recentlySynced();
+  });
+  const changed = vi.fn();
+  window.addEventListener("copilot:calendar-changed", changed);
+  try {
+    render(<MeetingPreparation standalone />);
+    const refresh = screen.getByRole("button", { name: "Refresh calendar" });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    await act(async () => { fireEvent.click(refresh); });
+    expect(screen.getByText(/calendar sync is already running/i)).toBeVisible();
+    expect(changed).not.toHaveBeenCalled();
+    const account = openAccount("Google", "Personal");
+    const sync = account.getByRole("button", { name: "Sync calendar" });
+    await act(async () => { fireEvent.click(sync); });
+    expect(account.getByText(/Google Calendar rate limit/)).toBeVisible();
+    expect(changed).not.toHaveBeenCalled();
+    expect(sync).toBeEnabled();
+    await act(async () => { fireEvent.click(sync); });
+    expect(changed).toHaveBeenCalledOnce();
+    expect(account.queryByText(/Google Calendar rate limit/)).toBeNull();
+    expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(Array(3).fill("/calendars/google/sync?connection_id=first&manual=true"));
+  } finally { window.removeEventListener("copilot:calendar-changed", changed); }
 });
 
 it("shows a labeled Add tile in the empty account group and starts only the chosen provider", async () => {
@@ -663,8 +685,14 @@ it("syncs stale selected accounts on active use without a background event-sync 
   await waitFor(() => expect(screen.getByRole("button", { name: "Refresh calendar" })).toBeEnabled());
   vi.useFakeTimers();
   try {
+    const deadline = Date.parse(next!);
+    vi.setSystemTime(deadline - 1);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(ipc.apiCalls("POST")).toHaveLength(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(3_600_000); });
     expect(ipc.apiCalls("POST")).toHaveLength(1);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(Array(2).fill("/calendars/google/sync?connection_id=first"));
   } finally { vi.useRealTimers(); }
 });
 

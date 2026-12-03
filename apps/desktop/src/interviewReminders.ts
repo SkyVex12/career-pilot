@@ -1,8 +1,10 @@
+import type { CalendarEvent } from "./calendarEvents";
+
 const leadMinutes = [15, 10, 5] as const;
 const minuteMs = 60_000;
 
 export type InterviewReminderEvent = {
-  provider: "google" | "outlook";
+  provider: CalendarEvent["provider"];
   connection_id: string;
   calendar_id: string;
   instance_id: string;

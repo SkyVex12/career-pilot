@@ -1,7 +1,9 @@
-"""Explicit provider imports for one account, workspace and invitation occurrence."""
+"""Synchronize invitation materials for one account, workspace and occurrence."""
 
 import asyncio
 import json
+import logging
+from datetime import UTC, datetime
 from typing import Annotated, Any, cast
 from uuid import UUID
 
@@ -31,10 +33,13 @@ from copilot_core.ids import uuid7
 from copilot_core.valkey_client import text
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+MAX_PREFETCH_OCCURRENCES = 8
+MATERIAL_RETRY_SECONDS = 300
 # Bound downloaded files held in memory across all requests while their text is extracted.
 _file_slots = asyncio.Semaphore(2)
-FILES_ACCESS_WARNING = "Allow file access and refresh to include these attachments in the session."
+FILES_ACCESS_WARNING = "Allow file access to include these attachments in the session."
 
 # A disconnected or replaced session must never be recreated by a slow context read.
 CLAIM_MATERIAL_SESSION = """
@@ -125,6 +130,43 @@ async def event_connection(
     return row
 
 
+def source_stamp(
+    event: dict[str, Any], source: Any, tokens: dict[str, Any], provider: Provider
+) -> dict[str, Any]:
+    # A Drive document can change without its Google invitation changing.
+    synced = source["last_sync_at"]
+    version = event.get("source_version")
+    can_files = file_access_granted(provider, tokens)
+    check_files = provider == "google" and can_files and event.get("has_attachments") is not False
+    return {
+        "version": version,
+        "sync": synced.isoformat() if synced and (not version or check_files) else None,
+        "details": tokens.get("event_details_granted"),
+        "files": can_files,
+        "reader": 3,
+    }
+
+
+def material_current(snapshot: dict[str, Any], stamp: dict[str, Any]) -> bool:
+    source = snapshot.get("source")
+    retry_at = snapshot.get("retry_at")
+    if retry_at is None:
+        return source == stamp
+    # Another refresh of an unchanged invitation must respect a provider backoff. A
+    # changed invitation or newly granted access can still be imported immediately.
+    return (
+        retry_at > datetime.now(UTC).timestamp()
+        and isinstance(source, dict)
+        and {**source, "sync": stamp["sync"]} == stamp
+    )
+
+
+def retry_delay(failure: CalendarError) -> int:
+    if failure.temporary or failure.status >= 500 or failure.status == 429:
+        return max(MATERIAL_RETRY_SECONDS, failure.retry_after or 0)
+    return 0
+
+
 def invitation_text(invitation: dict[str, Any]) -> str:
     parts: list[str] = []
     for key, label in (
@@ -159,20 +201,23 @@ def invitation_text(invitation: dict[str, Any]) -> str:
 
 async def import_files(
     client: CalendarMaterialsClient, token: str, ref: EventRef, previous: list[dict[str, Any]]
-) -> tuple[list[dict[str, str]], str | None]:
+) -> tuple[list[dict[str, str]], str | None, int]:
     try:
         files = await client.event_attachments(token, ref.calendar_id, ref.instance_id)
     except CalendarError as failure:
         if failure.status == 404:
             raise
-        if previous and (failure.temporary or failure.status >= 500 or failure.status == 429):
+        delay = retry_delay(failure)
+        if previous and delay:
             raise HTTPException(
                 503, "Attachments could not be refreshed. Your last import was kept."
             ) from failure
-        return [], "The calendar provider could not list this event's attachments."
+        return [], "The calendar provider could not list this event's attachments.", delay
     cached = {item["id"]: item for item in previous if item.get("text") and item.get("id")}
+    delay = 0
 
     async def extract(file: Attachment) -> dict[str, str]:
+        nonlocal delay
         async with _file_slots:
             try:
                 raw = await client.attachment_bytes(token, ref.calendar_id, ref.instance_id, file)
@@ -180,9 +225,9 @@ async def import_files(
             except ValueError as failure:
                 return {"name": file["name"], "status": "unavailable", "reason": str(failure)}
             except CalendarError as failure:
-                if (failure.temporary or failure.status >= 500 or failure.status == 429) and (
-                    prior := cached.get(file["id"])
-                ):
+                file_delay = retry_delay(failure)
+                delay = max(delay, file_delay)
+                if file_delay and (prior := cached.get(file["id"])):
                     return {
                         "id": file["id"],
                         "name": file["name"],
@@ -217,7 +262,7 @@ async def import_files(
     extracted = await asyncio.gather(*(extract(file) for _, file in pending))
     for (index, _), item in zip(pending, extracted, strict=True):
         result[index] = item
-    return result, None
+    return result, None, delay
 
 
 @router.get("/calendars/{provider}/materials")
@@ -372,12 +417,31 @@ async def import_materials(
     user: UserDep,
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "private, no-store"
+    return await sync_occurrence(svc, account, user, provider, ref, automatic=body.automatic)
+
+
+async def sync_occurrence(
+    svc: Services,
+    account: Principal,
+    user: Principal,
+    provider: Provider,
+    ref: EventRef,
+    *,
+    automatic: bool,
+) -> dict[str, Any]:
     async with svc.tx(account) as conn:
-        source = await event_connection(svc, conn, account, provider, ref)
+        source = await calendar.connection(conn, provider, account.user_id, ref.connection_id)
+        event = await calendar.selected_event(
+            svc, conn, account.user_id, source, ref.calendar_id, ref.instance_id
+        )
         prior = await material_row(conn, ref, account.user_id, user.user_id)
         old = await snapshot_of(svc, conn, account.user_id, prior)
-        if body.automatic and prior is not None:
-            tokens = await calendar.token_of(svc, conn, account.user_id, source)
+        tokens = await calendar.token_of(svc, conn, account.user_id, source)
+        if (
+            automatic
+            and prior is not None
+            and (not old or material_current(old, source_stamp(event, source, tokens, provider)))
+        ):
             return material_status(prior, old, provider, tokens)
     try:
         async with asyncio.timeout(45), calendar.provider_http() as http:
@@ -394,12 +458,16 @@ async def import_materials(
                 ref.instance_id,
                 event_details_granted=tokens.get("event_details_granted"),
             )
-            files, warning = (
+            files, warning, delay = (
                 await import_files(client, token, ref, old.get("attachments", []))
                 if file_access_granted(provider, tokens)
-                else ([], FILES_ACCESS_WARNING if old.get("attachments") else None)
+                else ([], FILES_ACCESS_WARNING if old.get("attachments") else None, 0)
             )
+            checked = datetime.now(UTC)
             data = {
+                "source": source_stamp(event, source, tokens, provider),
+                "checked": checked.isoformat(),
+                "retry_at": checked.timestamp() + delay if delay else None,
                 "invitation": invitation_text(details),
                 "basic_invitation": invitation_text({**details, "description": None}),
                 "attachments": files,
@@ -407,7 +475,7 @@ async def import_materials(
             }
     except TimeoutError as failure:
         raise HTTPException(
-            504, "Import timed out. Try refreshing the meeting materials."
+            504, "The provider timed out while syncing the meeting materials."
         ) from failure
     except CalendarError as failure:
         raise HTTPException(failure.status, str(failure)) from failure
@@ -415,11 +483,75 @@ async def import_materials(
         final = await event_connection(svc, conn, account, provider, ref, lock=True)
         if final["updated_at"] != source["updated_at"]:
             raise HTTPException(409, "Calendar connection changed; reopen this event")
+        # Token refresh may narrow optional grants without changing the connection version.
+        latest_tokens = await calendar.token_of(svc, conn, account.user_id, final)
+        if source_stamp(event, final, latest_tokens, provider) != data["source"]:
+            raise HTTPException(409, "Calendar permissions changed; reopen this event")
         latest = await material_row(conn, ref, account.user_id, user.user_id)
         if (latest["revision"] if latest else 0) != (prior["revision"] if prior else 0):
-            if body.automatic:
+            if automatic:
                 data = await snapshot_of(svc, conn, account.user_id, latest)
                 return material_status(latest, data, provider, tokens)
             raise HTTPException(409, "Session materials changed. Reopen the event and try again")
         row = await store_snapshot(svc, conn, account.user_id, user.user_id, ref, latest, data)
     return material_status(row, data, provider, tokens)
+
+
+async def sync_selected_materials(
+    svc: Services,
+    account: Principal,
+    user: Principal,
+    provider: Provider,
+    connection_id: UUID,
+    events: list[dict[str, Any]],
+) -> None:
+    """Warm invitation file imports without blocking the calendar response."""
+    if not events:
+        return
+    try:
+        remaining = {(event["calendar_id"], event["instance_id"]): event for event in events}
+        candidates: list[tuple[str, tuple[str, str]]] = []
+        async with svc.tx(account) as conn:
+            source = await calendar.connection(conn, provider, account.user_id, connection_id)
+            tokens = await calendar.token_of(svc, conn, account.user_id, source)
+            # A full calendar may have thousands of encrypted snapshots. Stream a small
+            # window of them so the worker never holds all of their contents in memory.
+            async for row in conn.cursor(
+                "select id,calendar_id,instance_id,content_enc,key_version"
+                " from app.calendar_event_materials where connection_id=$1"
+                " and account_id=$2 and profile_id=$3 and (calendar_id,instance_id) in"
+                " (select * from unnest($4::text[],$5::text[]))",
+                connection_id,
+                account.user_id,
+                user.user_id,
+                [e["calendar_id"] for e in events],
+                [e["instance_id"] for e in events],
+                prefetch=16,
+            ):
+                key = (row["calendar_id"], row["instance_id"])
+                event = remaining.pop(key)
+                if row["content_enc"] is None:
+                    continue  # This profile explicitly disabled this occurrence.
+                data = await snapshot_of(svc, conn, account.user_id, row)
+                if not material_current(data, source_stamp(event, source, tokens, provider)):
+                    candidates.append((data.get("checked", ""), key))
+        candidates.extend(
+            ("", key) for key, event in remaining.items() if event.get("has_attachments")
+        )
+        # New files go first, then the least recently synchronized occurrences.
+        async with asyncio.timeout(90):
+            for _, (cal, occurrence) in sorted(candidates, key=lambda c: c[0])[
+                :MAX_PREFETCH_OCCURRENCES
+            ]:
+                ref = EventRef(connection_id=connection_id, calendar_id=cal, instance_id=occurrence)
+                try:
+                    await sync_occurrence(svc, account, user, provider, ref, automatic=True)
+                except HTTPException as failure:
+                    # An inaccessible individual invitation should not starve the rest.
+                    if failure.status_code in {401, 429} or failure.status_code >= 500:
+                        break
+    except (HTTPException, TimeoutError):
+        return
+    except Exception:
+        # Provider errors may contain private URLs or identifiers.
+        log.warning("Calendar attachment prefetch could not complete")

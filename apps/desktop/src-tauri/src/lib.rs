@@ -898,6 +898,28 @@ fn open_calendar_authorization(app: AppHandle, url: String) -> Res<()> {
     app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceRequestScope {
+    account_scope: String,
+    profile: Option<String>,
+}
+
+fn check_request_scope(
+    current_revision: Option<u64>,
+    requested_revision: u64,
+    current_profile: Option<&str>,
+    requested_profile: Option<Option<&str>>,
+) -> Res<()> {
+    if current_revision != Some(requested_revision) {
+        return Err("Your sign-in changed. Reopen this page.".into());
+    }
+    if requested_profile.is_some_and(|profile| profile != current_profile) {
+        return Err("Your selected profile changed. Reopen this page.".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn api_call(
@@ -909,28 +931,44 @@ async fn api_call(
     refresh: Option<bool>,
     wake: Option<bool>,
     account_scope: Option<String>,
+    workspace_scope: Option<WorkspaceRequestScope>,
 ) -> Res<Value> {
     // The Session screen polls the live calls every ten seconds, and the invites to someone
     // else's call (guest seats); that alone does not keep or start the VM (copilotctl idle
     // ignores both too).
     let is_read = method.eq_ignore_ascii_case("GET");
     let wake = wake.unwrap_or(!(is_read && (path == "/sessions/live" || path == "/seats")));
-    if let Some(scope) = account_scope {
-        // Account-wide data such as notes and credit activity belongs to the original login,
-        // even if a window finishes an edit or a read after switching accounts.
+    if account_scope.is_some() && workspace_scope.is_some() {
+        return Err("Choose either an account scope or a workspace scope.".into());
+    }
+    if let Some(scope) =
+        account_scope.as_deref().or_else(|| workspace_scope.as_ref().map(|s| s.account_scope.as_str()))
+    {
+        // Account-wide reads address Me. A calendar editor pins the exact profile as well,
+        // including an explicit Me, through VM wake, token refresh and the response.
         let revision = scope.parse::<u64>().map_err(|_| "Invalid account scope.")?;
-        let check_account = || -> Res<()> {
-            if state.startup_credits.active_revision() == Some(revision) {
-                Ok(())
-            } else {
-                Err("Your sign-in changed. Reopen this page.".into())
-            }
+        let profile = workspace_scope.as_ref().map(|s| s.profile.as_deref());
+        let check = || {
+            state.startup_credits.with_login(|current| {
+                let settings = state.settings.lock().unwrap();
+                check_request_scope(current, revision, settings.profile.as_deref(), profile)
+            })
         };
-        check_account()?;
-        let client = state.api(&app, wake).await?.with_profile(None);
-        check_account()?;
+        check()?;
+        let client = state.api(&app, wake).await?.with_profile(profile.flatten().map(str::to_owned));
+        check()?;
+        let profile_write = workspace_scope.is_some() && !is_read;
+        if profile_write {
+            state.data_cache.invalidate(&path);
+        }
         let result = client.call(&method, &path, body.as_ref()).await;
-        check_account()?;
+        if profile_write {
+            state.data_cache.invalidate(&path);
+        }
+        check()?;
+        if profile_write {
+            let _ = app.emit("copilot://data-changed", &path);
+        }
         return result.map_err(|e| api_error(&app, e));
     }
     if !is_read {
@@ -2824,6 +2862,19 @@ fn remote_end() {
 #[cfg(test)]
 mod tests {
     use super::percent_decode;
+
+    #[test]
+    fn profile_scoped_edits_require_the_same_login_and_selected_profile() {
+        use super::check_request_scope;
+        let theirs = Some("another-profile");
+        assert!(check_request_scope(Some(4), 4, theirs, Some(theirs)).is_ok());
+        assert!(check_request_scope(Some(5), 4, theirs, Some(theirs)).is_err());
+        assert!(check_request_scope(None, 4, theirs, Some(theirs)).is_err());
+        assert!(check_request_scope(Some(4), 4, None, Some(theirs)).is_err());
+        assert!(check_request_scope(Some(4), 4, theirs, Some(None)).is_err());
+        assert!(check_request_scope(Some(4), 4, None, Some(None)).is_ok());
+        assert!(check_request_scope(Some(4), 4, theirs, None).is_ok());
+    }
 
     #[tokio::test]
     async fn revocation_waits_for_all_local_changes_and_published_settings() {

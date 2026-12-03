@@ -9,6 +9,7 @@ import sys
 import zipfile
 from collections.abc import Iterable
 from datetime import date, datetime, time
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ _PARSER_MEMORY = 128 * _MIB
 _API_HEADROOM = 48 * _MIB
 _SLOTS = asyncio.Semaphore(1)
 _SUFFIX = {
+    ".html": "html",
+    ".htm": "html",
     ".pdf": "pdf",
     ".xlsx": "xlsx",
     ".xlsm": "xlsx",
@@ -36,6 +39,8 @@ _SUFFIX = {
     ".tsv": "text",
 }
 _MIME = {
+    "text/html": "html",
+    "application/xhtml+xml": "html",
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
     "application/vnd.ms-excel.sheet.macroenabled.12": "xlsx",
@@ -211,7 +216,7 @@ def _xls(data: bytes) -> str:
         book.release_resources()
 
 
-def _text(data: bytes) -> str:
+def _decode_text(data: bytes) -> str:
     charset = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     try:
         text = data.decode(charset)
@@ -220,7 +225,111 @@ def _text(data: bytes) -> str:
         text = data.decode("cp1252", errors="replace")
     if any(ord(char) < 32 and char not in "\r\n\t" for char in text[:8192]):
         raise _DocumentError("This attachment does not contain readable plain text.")
-    return _limited([text[:MAX_CHARS]])
+    return text
+
+
+def _text(data: bytes) -> str:
+    return _limited([_decode_text(data)[:MAX_CHARS]])
+
+
+class _HtmlDocument(HTMLParser):
+    """Read document text without rendering markup or resolving embedded resources."""
+
+    _skip = frozenset(
+        {"head", "script", "style", "template", "noscript", "iframe", "svg", "object"}
+    )
+    _blocks = frozenset(
+        [
+            "article",
+            "aside",
+            "blockquote",
+            "div",
+            "dl",
+            "dt",
+            "dd",
+            "footer",
+            "header",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "li",
+            "main",
+            "p",
+            "pre",
+            "section",
+            "tr",
+        ]
+    )
+    _void = frozenset(
+        [
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        ]
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.output = io.StringIO()
+        self.hidden: list[str] = []
+        self.separator = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.hidden:
+            if tag == self.hidden[-1]:
+                self.hidden.append(tag)
+            return
+        attributes = dict(attrs)
+        if tag in self._skip or "hidden" in attributes or attributes.get("aria-hidden") == "true":
+            if tag not in self._void:
+                self.hidden.append(tag)
+        elif tag in self._blocks or tag in {"br", "hr"}:
+            self.separator = "\n"
+        elif tag in {"th", "td"} and self.separator != "\n":
+            self.separator = "\t"
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.hidden:
+            if tag == self.hidden[-1]:
+                self.hidden.pop()
+        elif tag in self._blocks:
+            self.separator = "\n"
+
+    def handle_data(self, data: str) -> None:
+        remaining = MAX_CHARS - self.output.tell()
+        if self.hidden or remaining <= 0:
+            return
+        words = " ".join(data.split())
+        if words:
+            if self.output.tell():
+                separator = self.separator or (" " if data[0].isspace() else "")
+                self.output.write(separator)
+                remaining -= len(separator)
+            self.output.write(words[:remaining])
+            self.separator = ""
+        if data and data[-1].isspace() and not self.separator:
+            self.separator = " "
+
+
+def _html(data: bytes) -> str:
+    parser = _HtmlDocument()
+    parser.feed(_decode_text(data))
+    parser.close()
+    return parser.output.getvalue().strip()
 
 
 async def extract_calendar_document(name: str, mime_type: str, data: bytes) -> str:
@@ -271,7 +380,8 @@ if __name__ == "__main__":
         raw = sys.stdin.buffer.read(MAX_BYTES + 1)
         if not raw or len(raw) > MAX_BYTES:
             raise _DocumentError("This attachment is empty or exceeds the 8 MiB import limit.")
-        result_text = {"pdf": _pdf, "xlsx": _xlsx, "xls": _xls, "text": _text}[sys.argv[1]](raw)
+        readers = {"pdf": _pdf, "xlsx": _xlsx, "xls": _xls, "text": _text, "html": _html}
+        result_text = readers[sys.argv[1]](raw)
         if not result_text:
             raise _DocumentError("No readable text was found in this attachment.")
         answer = {"text": result_text}

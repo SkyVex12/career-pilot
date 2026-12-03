@@ -540,6 +540,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn appointment_actions_use_the_signed_in_client_and_selected_profile() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let path = "/calendars/appointments/00000000-0000-0000-0000-000000000001";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for method in ["GET", "PUT", "DELETE"] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let query = if method == "DELETE" { "?expected_setup_version=r1" } else { "" };
+                assert_eq!(line.trim_end(), format!("{method} /v1{path}{query} HTTP/1.1"));
+                let mut headers = String::new();
+                loop {
+                    line.clear();
+                    assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(headers.contains("x-copilot-profile: selected\r\n"));
+                assert!(headers.contains("authorization: bearer test-token\r\n"));
+                socket
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let api = ApiClient::new(&url, Arc::new(crate::auth::StaticTokens::one("test-token")))
+            .unwrap()
+            .with_profile(Some("selected".into()));
+        api.call("GET", path, None).await.unwrap();
+        api.call("PUT", path, Some(&serde_json::json!({"title":"Planning"}))).await.unwrap();
+        api.call("DELETE", &format!("{path}?expected_setup_version=r1"), None).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn conditional_reads_keep_auth_scope_and_accept_bodyless_304() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

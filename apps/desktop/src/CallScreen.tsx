@@ -3,6 +3,7 @@ import { NotificationVisibility } from "./ui/NotificationScope";
 import { CompanionDevices } from "./CompanionDevices";
 import { prepareForRealCall } from "./practiceAudio";
 import { saveEventCallContext, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
+import { AppointmentFields, appointmentForm, appointmentValues, type AppointmentForm } from "./AppointmentFields";
 // The Call screen (docs/design/ui-proposal.md, "Call"): one screen in four states.
 // - setup: what a new user still needs (sign in, the Career-OS link when the stage requires it,
 //   a resume, an audio check), each step with its own action;
@@ -17,7 +18,7 @@ import { LiveUsage } from "./Usage";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
-import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type CompanyDocument, type DeviceInfo, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings } from "./api";
+import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type CompanyDocument, type DeviceInfo, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type WorkspaceRequestScope } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
@@ -110,6 +111,9 @@ export interface CallProps {
   preset?: CallPreset | null;
   claimCalendarStart?: (id: number) => boolean;
   onCalendarEditDone?: (saved: boolean) => void;
+  calendarWorkspace?: WorkspaceRequestScope;
+  newAppointmentDraft?: AppointmentForm;
+  onAppointmentDraft?: (draft: AppointmentForm) => void;
   /** The Call tab is shown. It stays mounted while hidden, so each time it is shown again it
    * reloads what other screens may have changed: applications and packs (a Career-OS pull),
    * resumes, companies and their documents. */
@@ -260,8 +264,12 @@ function Step({ n, done, title, doneText, disabled, children }: { n: number; don
 
 // --- Ready and live -----------------------------------------------------------------------------
 
-function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings, onSettingsSaved, onSettings, onResumes, onWork, onOpenLive, preset, claimCalendarStart, onCalendarEditDone, active = true }: CallProps) {
+function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings, onSettingsSaved, onSettings, onResumes, onWork, onOpenLive, preset, claimCalendarStart, onCalendarEditDone, calendarWorkspace, newAppointmentDraft, onAppointmentDraft, active = true }: CallProps) {
   const editor = preset?.calendarEdit;
+  const local = editor?.provider === "coruby";
+  const [localDraft, setLocalDraft] = useState(() => appointmentForm(editor ?? { title: "" }));
+  const appointment = newAppointmentDraft ?? localDraft;
+  const slot = local ? appointmentValues(editor, appointment) : null;
   const fieldId = (name: string) => `${editor ? "calendar-call" : "call"}-${name}`;
   const initialContext = editor?.context;
   const setupScope = editor?.scope ?? "occurrence";
@@ -416,7 +424,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     finally { starting.current = false; if (mounted.current) setBusy(false); }
   };
   const saveCalendar = async (remove = false) => {
-    if (!editor || !active || running || joining || starting.current || (!remove && !languageReady)) return;
+    if (!editor || !active || running || joining || starting.current || (!remove && (!languageReady || (local && !slot)))) return;
     starting.current = true; setBusy(true); setMessage(null);
     const options = { answer_style: eventStyle, response_length: eventLength, spoken_language: spokenLanguage,
       store_transcript: consent, guests };
@@ -425,7 +433,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       : { mode: mode === "standup" ? "standup" : "meeting", employer_id: employerId || null, agenda: agenda.trim() || null,
           material_ids: employerId ? materialIds : [], ...options };
     try {
-      await saveEventCallContext(editor, remove ? null : context, setupScope);
+      await saveEventCallContext(!remove && slot ? { ...editor, ...slot } : editor, remove ? null : context, setupScope, calendarWorkspace);
       if (mounted.current) onCalendarEditDone?.(true);
     } catch (error) {
       if (mounted.current) setMessage(String(error).includes("HTTP 409")
@@ -455,7 +463,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const resumeSummary = selectedResume ? `Resume · ${selectedResume.label} · ${resumeStatusLabel(selectedResume.status)}`
     : application || baseResume.resume === null ? "No resume attached" : baseResume.error ? "Resume unavailable" : "Loading resume…";
   const full = Boolean(editor) || mini.mode === "full";
-  const canSave = languageReady && (!atWork ? !target || Boolean(application) : !employerId || Boolean(employer));
+  const canSave = languageReady && (!local || !!slot) && (!atWork ? !target || Boolean(application) : !employerId || Boolean(employer));
   return <div className="session-window" data-mini={editor ? "full" : mini.mode} data-menu-open={mini.menuOpen || undefined} onPointerEnter={mini.onPointerEnter} onPointerLeave={mini.onPointerLeave} onPointerDownCapture={mini.cancelHover}>
     <header ref={mini.compactRef} className="session-commandbar" data-shape={mini.mode === "dot" ? "dot" : "toolbar"} data-morphing={mini.busy || undefined} inert={Boolean(editor) || mini.busy || undefined} hidden={full} data-native-drag-region="header">
       <span className="session-compact-outline" aria-hidden="true" />
@@ -470,8 +478,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
         <div className="call-setup-scroll">
           <header className="call-design-heading call-setup-heading">
             {editor ? <div className="calendar-editor-heading">
-              <h1>{editor.title || "Calendar event"}</h1>
-              <p>{CALENDAR_EDIT_NOTICE[setupScope]}</p>
+              <h1>{editor.creating ? "New calendar session" : editor.title || "Calendar event"}</h1>
+              {editor.creating ? <p>CoRuby Calendar</p> : <p>{CALENDAR_EDIT_NOTICE[setupScope]}</p>}
             </div> : <>
               <h1>Start a session</h1>
               <div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div>
@@ -486,6 +494,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             </div>
             <div className="call-setup-grid">
               <section className={`call-setup-fields${atWork ? "" : " call-interview-context"}`} aria-label="Session context">
+                {local && <AppointmentFields value={appointment} event={editor} disabled={disabled}
+                  onChange={editor.creating && onAppointmentDraft ? onAppointmentDraft : setLocalDraft} />}
                 <div className="call-context-top">
                   <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
                   <div className="call-context-selection">
@@ -556,7 +566,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             <span className="ui-spacer" />
             <IconButton label="Cancel" variant="subtle" icon={<Icon name="close" size={17} />}
               disabled={disabled} onClick={() => onCalendarEditDone?.(false)} />
-            <IconButton label="Save context" className="calendar-save-context"
+            <IconButton label={local ? "Save calendar session" : "Save context"} className="calendar-save-context"
               icon={busy ? <Spinner size="sm" label={null} /> : <Icon name="save" size={17} />}
               aria-busy={busy || undefined} disabled={!canSave || disabled} onClick={() => void saveCalendar()} />
           </> : <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start session<Icon name="arrow" size={16} /></Button>}

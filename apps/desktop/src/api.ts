@@ -1028,7 +1028,8 @@ export function accessRejected(error: unknown): boolean {
     || /sign in (?:again )?under settings|set the gateway dev token in settings/i.test(message);
 }
 export const POLL_READ: ReadPolicy = { refresh: true, wake: false };
-export const request = <T>(method: string, path: string, body?: unknown, policy?: ReadPolicy & { accountScope?: string }) =>
+export type WorkspaceRequestScope = { accountScope: string; profile: string | null };
+export const request = <T>(method: string, path: string, body?: unknown, policy?: ReadPolicy & { accountScope?: string; workspaceScope?: WorkspaceRequestScope }) =>
   invoke<T>("api_call", { method, path, body: body ?? null,
     ...(method === "GET" && typeof document !== "undefined" && document.visibilityState === "hidden" ? { wake: false } : {}), ...policy });
 const call = request;

@@ -86,6 +86,18 @@ def test_an_answer_without_the_header_flows_through_whole() -> None:
     assert screen.needs_code(None)  # unknown: the code pass covers it
 
 
+def test_read_header_with_braces_in_titles_and_partial_unbounded_prefixes() -> None:
+    header = 'READ {"tasks":[{"kind":"short","title":"What does } mean?"}]}'
+    answer, reader = feed_all(list(header + "\n\nAnswer"))
+    assert reader.reading == {"tasks": [{"n": 1, "kind": "short", "title": "What does } mean?"}]}
+    assert answer == "Answer"
+    for prefix in (" ", "READ ", 'READ {"title":"'):
+        reader = screen.ReadSplitter()
+        incomplete = prefix + " " * 8000
+        assert reader.feed(incomplete) == incomplete
+        assert reader.done
+
+
 def test_a_header_in_a_code_fence_or_that_never_closes() -> None:
     out, s = feed_all(['```\nREAD {"tasks": [{"kind": "sql"}]}\n```\nSELECT 1;'])
     assert s.reading == {"tasks": [{"n": 1, "kind": "sql"}]}

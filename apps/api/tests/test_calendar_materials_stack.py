@@ -323,6 +323,46 @@ async def test_calendar_invitation_and_attachments_private_import_live_call_and_
     assert late.status_code == 200
     assert not late.json()["imported"]
     assert not late.json()["auto_import_materials"]
+    # Calendar sync alone imports a newly attached HTML document and honors the
+    # explicit opt-out on the other occurrence, even when that event also has files.
+    async with api.svc.tx(Principal(owner, "", None)) as conn:
+        restored, tv = await api.svc.crypto.encrypt(
+            conn, owner, "calendar_connections:tokens", str(connection), json.dumps(tokens)
+        )
+        await conn.execute(
+            "update app.calendar_connections set token_enc=$2,token_key_version=$3 where id=$1",
+            connection,
+            restored,
+            tv,
+        )
+    incoming = [
+        {**row, "has_attachments": True, "source_version": "etag-2"} for row in cache["events"]
+    ]
+    incoming.append({**incoming[0], "instance_id": "new-event"})
+    monkeypatch.setattr(
+        calendars.CalendarClient, "calendars", AsyncMock(return_value=cache["calendars"])
+    )
+    monkeypatch.setattr(calendars.CalendarClient, "events", AsyncMock(return_value=incoming))
+    event.side_effect = None
+    listings.return_value = [
+        {"id": "html", "name": "Interview.html", "mime_type": "text/html", "size": 37}
+    ]
+    content.return_value = b"<h1>Interview brief</h1><p>React</p>"
+    before_downloads = content.await_count
+    sync = await request(
+        "POST", BASE + "/sync", p={"connection_id": str(connection), "manual": "true"}
+    )
+    assert sync.status_code == 200, sync.text
+    assert content.await_count == before_downloads + 2
+    new_params = {**params, "instance_id": "new-event"}
+    for p in (params, new_params):
+        assert (await request("GET", p=p)).json()["attachments"] == [
+            {"name": "Interview.html", "status": "imported"}
+        ]
+        assert (await request("POST", p=p, json={"automatic": True})).json()["imported"]
+    assert content.await_count == before_downloads + 2
+    assert not (await request("GET", p=second)).json()["imported"]
+    assert not (await request("GET", p=new_params, h=headers)).json()["imported"]
     await api.svc.valkey.delete(session_state)
 
 

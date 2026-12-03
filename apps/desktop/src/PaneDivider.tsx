@@ -5,6 +5,7 @@ type Pane = "notes" | "transcript";
 type Metrics = { axis: Axis; extent: number; size: number; min: number; max: number };
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 const preferenceKey = (pane: Pane, axis: Axis) => `copilot.overlay.${pane}.${axis}`;
+const workAreas = ":scope > :is(.ov-conversation-workarea, .ov-shared-screen-panel, .mock-body)";
 
 function measure(handle: HTMLDivElement | null, pane: Pane): Metrics | null {
   const container = handle?.parentElement;
@@ -14,10 +15,19 @@ function measure(handle: HTMLDivElement | null, pane: Pane): Metrics | null {
   const dimension = stacked ? "height" : "width";
   const extent = container.getBoundingClientRect()[dimension];
   if (!extent) return null;
-  const min = Math.ceil(clamp(100 * (pane === "notes" ? 42 : 70) / extent, 10, 25));
+  const size = previous.getBoundingClientRect()[dimension];
+  let max = pane === "notes" ? 62 : 85;
+  if (pane === "notes") {
+    const workArea = container.querySelector(workAreas + ":not([hidden])");
+    if (workArea) {
+      const available = size + workArea.getBoundingClientRect().height;
+      const reserve = Math.min(70, available / 2);
+      max = Math.min(max, Math.floor(100 * (available - reserve) / extent));
+    }
+  }
+  const min = Math.min(max, Math.ceil(clamp(100 * (pane === "notes" ? 42 : 70) / extent, 10, 25)));
   return {
-    axis: stacked ? "horizontal" : "vertical", extent, size: previous.getBoundingClientRect()[dimension],
-    min, max: pane === "notes" ? 62 : 85,
+    axis: stacked ? "horizontal" : "vertical", extent, size, min, max,
   };
 }
 
@@ -73,6 +83,7 @@ export function PaneDivider({ pane, label }: { pane: Pane; label: string }) {
     refresh();
     const observer = new ResizeObserver(refresh);
     observer.observe(parent);
+    if (pane === "notes") parent.querySelectorAll(workAreas).forEach(area => observer.observe(area));
     return () => { observer.disconnect(); parent.style.removeProperty(variable); };
   }, [pane]);
 

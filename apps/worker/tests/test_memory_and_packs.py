@@ -73,13 +73,19 @@ async def test_selected_interview_files_are_readable_only_in_scope_and_recover_f
             content = await interview_documents.load_selected(conn, uid, role, [doc], cache, queue)
             assert content == "brief.md\nInterview panel will discuss packaging."
             shared = "portfolio.md\nMy portfolio."
-            assert await interview_documents.load_selected(
-                conn, uid, role, [general, doc], cache, queue
-            ) == f"{shared}\n\n{content}"
+            assert (
+                await interview_documents.load_selected(
+                    conn, uid, role, [general, doc], cache, queue
+                )
+                == f"{shared}\n\n{content}"
+            )
             for application in (None, other_role):
-                assert await interview_documents.load_selected(
-                    conn, uid, application, [general], cache, queue
-                ) == shared
+                assert (
+                    await interview_documents.load_selected(
+                        conn, uid, application, [general], cache, queue
+                    )
+                    == shared
+                )
                 with pytest.raises(ValueError, match="unavailable"):
                     await interview_documents.load_selected(
                         conn, uid, application, [general, doc], cache, queue
@@ -88,7 +94,9 @@ async def test_selected_interview_files_are_readable_only_in_scope_and_recover_f
             with pytest.raises(ValueError, match="unavailable"):
                 await interview_documents.load_selected(conn, outsider, role, [doc], cache, queue)
             with pytest.raises(ValueError, match="unavailable"):
-                await interview_documents.load_selected(conn, outsider, None, [general], cache, queue)
+                await interview_documents.load_selected(
+                    conn, outsider, None, [general], cache, queue
+                )
         await cache.delete(keys.interview_document(uid, doc))
         async with user_tx(pool, uid) as conn:
             with pytest.raises(interview_documents.DocumentsPreparing, match="Preparing"):

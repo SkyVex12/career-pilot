@@ -64,3 +64,9 @@
   background: var(--accent);
   color: var(--on-accent);
 }
+.calendar-appointment-times {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: .75rem;
+  margin-top: .75rem;
+}

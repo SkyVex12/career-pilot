@@ -2,7 +2,9 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { PaneDivider } from "../src/PaneDivider";
 
-function split(pane: "notes" | "transcript", { width = 640, height = 420, defaultPercent = 30 } = {}) {
+type Layout = { width?: number; height?: number; defaultPercent?: number; sharedHeight?: number };
+
+function split(pane: "notes" | "transcript", { width = 640, height = 420, defaultPercent = 30, sharedHeight = height }: Layout = {}) {
   let resize = () => {};
   vi.stubGlobal("ResizeObserver", class {
     constructor(callback: () => void) { resize = callback; }
@@ -13,10 +15,11 @@ function split(pane: "notes" | "transcript", { width = 640, height = 420, defaul
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
     const container = this.dataset.part === "container";
     const ratio = parseFloat(this.parentElement?.style.getPropertyValue(variable) || String(defaultPercent)) / 100;
-    return { width: container ? width : width * ratio, height: container ? height : height * ratio } as DOMRect;
+    const paneHeight = this.dataset.part === "remainder" ? Math.max(0, sharedHeight - height * ratio) : height * ratio;
+    return { width: container ? width : width * ratio, height: container ? height : paneHeight } as DOMRect;
   });
   const view = render(<div data-part="container" style={{ display: "flex", flexDirection: pane === "notes" ? "column" : "row" }}>
-    <section /><PaneDivider pane={pane} label="Resize pane" /><section />
+    <section /><PaneDivider pane={pane} label="Resize pane" /><section className="ov-conversation-workarea" data-part="remainder" />
   </div>);
   const handle = screen.getByRole("separator", { name: "Resize pane" });
   const parent = handle.parentElement!;
@@ -94,6 +97,14 @@ it("preserves the old drag on its own axis if the layout stacks before pointer r
   expect(handle).toHaveAttribute("aria-valuenow", "48");
   setDirection("row");
   expect(size()).toBe(40);
+});
+
+it("reserves visible conversation space after the toolbar and footer in a short Notes window", () => {
+  const { handle, size } = split("notes", { height: 300, sharedHeight: 173 });
+  fireEvent.keyDown(handle, { key: "End" });
+  expect(handle).toHaveAttribute("aria-valuemax", "34");
+  expect(size()).toBe(34);
+  expect(handle.nextElementSibling?.getBoundingClientRect().height).toBeGreaterThanOrEqual(70);
 });
 
 it("keeps an out-of-range default and a canceled drag inside the accessible bounds", () => {

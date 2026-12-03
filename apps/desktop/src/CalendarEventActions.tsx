@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { AnswerStyle, ResponseLength } from "@copilot/protocol";
-import { request } from "./api";
+import { request, type WorkspaceRequestScope } from "./api";
 import { notifyCalendarChanged } from "./calendarEvents";
 import type { PlannedGuest } from "./guestStorage";
 import { useDataActivity } from "./usePolling";
@@ -24,8 +24,9 @@ export type CalendarCallContext = (
 };
 
 type Event = {
-  provider: "google" | "outlook"; connection_id: string; calendar_id: string;
+  provider: "google" | "outlook" | "coruby"; connection_id: string; calendar_id: string;
   instance_id: string; title: string; is_recurring?: boolean | null; call_context?: CalendarCallContext | null;
+  start?: string; end?: string; all_day?: boolean;
   supports_series_setup?: boolean; setup_version?: string;
 };
 
@@ -37,9 +38,19 @@ const scopeOptions = [
 export type CalendarEditTarget = Omit<Event, "call_context" | "is_recurring"> & {
   context: CalendarCallContext | null;
   scope?: CalendarSetupScope;
+  creating?: boolean;
 };
+export type CalendarEditReference = Pick<CalendarEditTarget, "provider" | "connection_id" | "calendar_id" | "instance_id" | "title" | "scope" | "start" | "end" | "all_day" | "creating">;
+
+export function appointmentPath(id: string) {
+  return "/calendars/appointments/" + encodeURIComponent(id);
+}
 
 function eventPath(event: Event, resource: "context" | "materials", includeEvent = false) {
+  if (event.provider === "coruby") {
+    if (resource === "materials") throw new Error("CoRuby appointments have no external invitation.");
+    return appointmentPath(event.instance_id);
+  }
   const query = new URLSearchParams({ connection_id: event.connection_id });
   if (includeEvent) {
     query.set("calendar_id", event.calendar_id); query.set("instance_id", event.instance_id);
@@ -47,13 +58,28 @@ function eventPath(event: Event, resource: "context" | "materials", includeEvent
   return `/calendars/${event.provider}/${resource}?${query}`;
 }
 
-export async function saveEventCallContext(event: CalendarEditTarget, context: CalendarCallContext | null, scope: CalendarSetupScope) {
+export async function loadCalendarEditTarget(event: CalendarEditReference, workspaceScope?: WorkspaceRequestScope): Promise<CalendarEditTarget> {
+  if (event.creating) return { ...event, context: null };
+  const fresh = await request<Partial<Event>>(
+    "GET", eventPath(event, "context", true), undefined, { refresh: true, workspaceScope },
+  ).catch(() => { throw new Error("Couldn’t load session setup for this profile."); });
+  if (event.scope === "series" && !fresh.supports_series_setup) {
+    throw new Error("This event no longer supports series setup. Return to the calendar to choose this event.");
+  }
+  return { ...event, ...(event.provider === "coruby" && { title: fresh.title ?? event.title, start: fresh.start, end: fresh.end, all_day: fresh.all_day }),
+    context: fresh.call_context ?? null, supports_series_setup: fresh.supports_series_setup,
+    setup_version: fresh.setup_version };
+}
+
+export async function saveEventCallContext(event: CalendarEditTarget, context: CalendarCallContext | null, scope: CalendarSetupScope, workspaceScope?: WorkspaceRequestScope) {
+  const slot = event.provider === "coruby";
   const result = await request("PUT", eventPath(event, "context"), {
-    calendar_id: event.calendar_id, instance_id: event.instance_id, call_context: context,
-    ...(event.supports_series_setup && { scope }),
+    ...(slot ? { title: event.title, start: event.start, end: event.end, all_day: event.all_day ?? false }
+      : { calendar_id: event.calendar_id, instance_id: event.instance_id }),
+    call_context: context, ...(!slot && event.supports_series_setup && { scope }),
     ...(event.setup_version !== undefined && { expected_setup_version: event.setup_version }),
-  });
-  notifyCalendarChanged();
+  }, workspaceScope && { workspaceScope });
+  notifyCalendarChanged(event.provider === "coruby" ? event.start : undefined);
   return result;
 }
 
@@ -65,8 +91,9 @@ function contextVersion(context: CalendarCallContext | null) {
     context.store_transcript, context.guests?.map(guest => [guest.email, guest.name, guest.screen, guest.control])]);
 }
 
-export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabels = false }: {
+export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, onSaved, showLabels = false }: {
   event: Event;
+  workspaceScope?: WorkspaceRequestScope;
   showLabels?: boolean;
   onStart?: (title: string, context: CalendarCallContext) => void;
   onEdit?: (target: CalendarEditTarget) => void;
@@ -76,6 +103,7 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
   const version = contextVersion(current), readPath = eventPath(event, "context", true);
   const [checkedSetup, setCheckedSetup] = useState<{
     path: string; sourceContext: string; sourceRevision?: string; context: CalendarCallContext | null; revision?: string;
+    appointment?: Pick<Event, "title" | "start" | "end" | "all_day">;
   } | null>(null);
   // Start can discover a newer context before the calendar refresh arrives. Keep its revision paired with its contents.
   const checked = checkedSetup?.path === readPath && checkedSetup.sourceContext === version && checkedSetup.sourceRevision === event.setup_version
@@ -96,7 +124,15 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
   useEffect(() => {
     checking.current = false; setStarting(false); setCheckedSetup(null); setNotice(""); closeMenu(); setMaterialChoice(null);
     return () => { revision.current++; };
-  }, [readPath, active, closeMenu]);
+  }, [readPath, active, closeMenu, workspaceScope]);
+
+  // A material preference may change while a launch is checking the saved setup.
+  const startAvailable = Boolean(onStart);
+  useEffect(() => {
+    if (!startAvailable) {
+      revision.current++; checking.current = false; setStarting(false); setMaterialChoice(null);
+    }
+  }, [startAvailable]);
 
   const editSetup = (scope?: CalendarSetupScope) => {
     if (!active || checking.current || !onEdit) return;
@@ -105,8 +141,10 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
       setScopeFor(scopeOpen ? null : readPath);
       return;
     }
-    const { provider, connection_id, calendar_id, instance_id, title } = event;
+    const { provider, connection_id, calendar_id, instance_id } = event;
+    const { title, start, end, all_day } = checked?.appointment ?? event;
     onEdit({ provider, connection_id, calendar_id, instance_id, title, context: saved,
+      ...(provider === "coruby" && { start, end, all_day }),
       ...(setupVersion !== undefined && { setup_version: setupVersion }),
       ...(canEditSeries && scope && { supports_series_setup: true, scope }) });
   };
@@ -115,29 +153,34 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
     const ticket = revision.current;
     checking.current = true; setStarting(true); setNotice(""); setMaterialChoice(null); closeMenu();
     try {
-      const setup = await request<{
-        call_context: CalendarCallContext | null; setup_version?: string;
+      const setup = await request<Partial<Event> & {
+        call_context: CalendarCallContext | null;
         supports_call_materials?: boolean; calendar_material_id?: string | null; auto_import_materials?: boolean;
-      }>("GET", readPath, undefined, { refresh: true });
+      }>("GET", readPath, undefined, { refresh: true, workspaceScope });
       if (ticket !== revision.current || !latest.current.active) return;
       const fresh = setup.call_context;
       if (!fresh || contextVersion(fresh) !== contextVersion(saved)) {
         setCheckedSetup({ path: readPath, sourceContext: version, sourceRevision: event.setup_version,
-          context: fresh, revision: setup.setup_version });
+          context: fresh, revision: setup.setup_version,
+          ...(event.provider === "coruby" && { appointment: {
+            title: setup.title ?? event.title, start: setup.start, end: setup.end, all_day: setup.all_day,
+          } }) });
         latest.current.onSaved?.();
         setNotice(fresh ? "The saved context changed. Review it before starting." : "This event’s saved context was removed.");
       } else {
-        const autoImport = setup.supports_call_materials && setup.auto_import_materials;
-        if (!materialMode && fresh.guests?.length && (setup.calendar_material_id || autoImport)) {
+        const hasMaterials = event.provider !== "coruby" && setup.supports_call_materials;
+        const autoImport = hasMaterials && setup.auto_import_materials;
+        const materialId = event.provider === "coruby" ? null : setup.calendar_material_id;
+        if (!materialMode && fresh.guests?.length && (materialId || autoImport)) {
           setMaterialChoice("guests");
           setNotice("This setup includes guests. Imported calendar materials are private to your account.");
           return;
         }
-        let id = materialMode === "without" ? null : setup.calendar_material_id;
-        if (!id && materialMode !== "without" && autoImport) {
+        let id = materialMode === "without" ? null : materialId;
+        if (materialMode !== "without" && hasMaterials && (id || autoImport)) {
           try {
             const imported = await request<{ calendar_material_id: string | null }>("POST",
-              eventPath(event, "materials", true), { automatic: true });
+              eventPath(event, "materials", true), { automatic: true }, { workspaceScope });
             id = imported.calendar_material_id;
           } catch {
             if (ticket === revision.current && latest.current.active) {
@@ -149,7 +192,8 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
           if (ticket !== revision.current || !latest.current.active) return;
         }
         const launch = materialMode === "private" ? { ...fresh, guests: [] } : fresh;
-        latest.current.onStart?.(event.title, id ? { ...launch, calendar_material_id: id } : launch);
+        const title = event.provider === "coruby" ? setup.title ?? event.title : event.title;
+        latest.current.onStart?.(title, id ? { ...launch, calendar_material_id: id } : launch);
       }
     } catch {
       if (ticket === revision.current) setNotice("Couldn’t load this event’s saved context. Try again.");

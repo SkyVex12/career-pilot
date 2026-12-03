@@ -95,7 +95,7 @@ export interface SessionView {
   /** Reject queued server events until the native transport announces a live connection. */
   socketClosed: boolean;
   status: Record<string, { state: BadgeState; message: string }>;
-  /** Every question of the session; none is ever removed. */
+  /** Every question in detection order, including cancelled ones. */
   questions: QuestionView[];
   /** Cancellation can arrive before detection; keep its tombstone for this session. */
   cancelledIds: Record<string, true>;
@@ -429,7 +429,8 @@ export function fromReplay(r: Replay): SessionView {
     .filter((seg) => seg.text)
     .map((seg) => ({ key: `${seg.channel}:${seg.seg_id}`, channel: seg.channel, text: seg.text, final: true, startMs: seg.start_ms, endMs: seg.end_ms,
       speakerId: seg.channel === "them" ? speakerNumber(seg.speaker_id) : undefined }));
-  const questions: QuestionView[] = r.questions.map((q) => ({
+  const orderedQuestions = [...r.questions].sort((a, b) => a.offset_ms - b.offset_ms);
+  const questions: QuestionView[] = orderedQuestions.map((q) => ({
     id: q.id,
     text: q.text,
     type: q.type as QuestionType,
@@ -445,7 +446,7 @@ export function fromReplay(r: Replay): SessionView {
     ...r.segments
       .filter((seg) => seg.text)
       .map((seg, i) => ({ at: seg.start_ms, order: i, ref: { kind: "line", key: `${seg.channel}:${seg.seg_id}` } as TimelineRef })),
-    ...r.questions.map((q, i) => ({ at: q.offset_ms, order: r.segments.length + i, ref: { kind: "question", id: q.id } as TimelineRef })),
+    ...orderedQuestions.map((q, i) => ({ at: q.offset_ms, order: r.segments.length + i, ref: { kind: "question", id: q.id } as TimelineRef })),
   ];
   timed.sort((a, b) => a.at - b.at || a.order - b.order);
   return { ...initial, sessionId: r.session_id, transcript, questions, timeline: timed.map((t) => t.ref) };
