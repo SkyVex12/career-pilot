@@ -11,6 +11,7 @@ export type CalendarEvent = {
   start: string;
   end: string;
   all_day: boolean;
+  is_recurring?: boolean | null;
   call_context?: CalendarCallContext | null;
 };
 
@@ -37,6 +38,16 @@ export function eventTime(event: CalendarEvent, day: Date) {
   if (startDay < selected) return `Until ${timeFormat.format(end)}`;
   if (endDay > selected) return `From ${timeFormat.format(start)}`;
   return `${timeFormat.format(start)} – ${timeFormat.format(end)}`;
+}
+
+export function eventLabel(event: CalendarEvent, day?: Date) {
+  const parts = [event.title || "Untitled event"];
+  if (event.is_recurring) parts.push("Recurring event");
+  if (day) {
+    const account = event.account_label || (event.provider === "google" ? "Google" : "Outlook");
+    parts.push(eventTime(event, day), dayFormat.format(day), event.calendar_name, account);
+  }
+  return parts.filter(Boolean).join(" · ");
 }
 
 export function eventKey(event: CalendarEvent) {

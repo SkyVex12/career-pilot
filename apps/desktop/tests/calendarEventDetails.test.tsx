@@ -30,6 +30,26 @@ const none = { call_context: null, target_label: null, material_labels: [] };
 const saved = { call_context: context, target_label: "Acme Studio", material_labels: ["Budget brief"] };
 const callbacks = () => ({ onClose: vi.fn(), onEdit: vi.fn(), onStart: vi.fn(), onSaved: vi.fn() });
 
+it.each([
+  { snapshot: true, fresh: null, visible: true },
+  { snapshot: undefined, fresh: true, visible: true },
+  { snapshot: true, fresh: false, visible: false },
+  { snapshot: undefined, fresh: undefined, visible: false },
+])("shows series membership beside the time (snapshot $snapshot, invitation $fresh)", async ({ snapshot, fresh, visible }) => {
+  ipc.api("GET", apiEvent, () => ({ ...original, is_recurring: fresh }));
+  ipc.api("GET", apiSetup, () => none);
+  render(<CalendarEventDetails event={{ ...event, is_recurring: snapshot }} {...callbacks()} />);
+  const dialog = await screen.findByRole("dialog", { name: original.title });
+  const marker = within(dialog).queryByText("Recurring event");
+  if (visible) {
+    expect(marker).toBeVisible();
+    expect(dialog).toHaveAccessibleDescription(/All day.*Recurring event/);
+  } else {
+    expect(marker).toBeNull();
+    expect(dialog).not.toHaveAccessibleDescription(/Recurring event/);
+  }
+});
+
 it("shows the original invitation alongside the exact saved call setup and revalidates before Start", async () => {
   const user = userEvent.setup();
   const props = callbacks();
@@ -98,6 +118,17 @@ it("shows the original invitation alongside the exact saved call setup and reval
   await user.click(start);
   expect(props.onStart).toHaveBeenCalledWith("Quarterly planning", context);
   expect(props.onClose).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["occurrence", "This event"], ["following", "From the selected occurrence onward"], ["series", "Entire series"],
+])("shows where the current %s setup applies", async (scope, label) => {
+  ipc.api("GET", apiEvent, () => original);
+  ipc.api("GET", apiSetup, () => ({ ...saved, is_recurring: true, setup_scope: scope }));
+  render(<CalendarEventDetails event={event} {...callbacks()} />);
+  const setup = within(screen.getByRole("region", { name: "CoRuby call setup" }));
+  expect(await setup.findByText(label)).toBeVisible();
+  expect(setup.getByText("Applies to").nextElementSibling).toHaveTextContent(label);
 });
 
 it("opens embedded description and location links and copies the whole meeting URL", async () => {

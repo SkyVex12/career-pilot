@@ -14,6 +14,7 @@ from copilot_core.calendars import (
     authorization_url,
     configured,
     normalize_event,
+    occurrence_series_start,
 )
 
 
@@ -81,6 +82,46 @@ def test_invalid_time_does_not_silently_mismatch_context() -> None:
         normalize_event("google", event(end={"dateTime": "2026-10-01T00:00:00Z"}), "cal")
 
 
+@pytest.mark.parametrize(
+    ("provider", "metadata", "boundary"),
+    [
+        (
+            "google",
+            {
+                "recurringEventId": "series",
+                "originalStartTime": {"dateTime": "2026-10-25T01:15:00-05:00"},
+            },
+            "2026-10-25T06:15:00+00:00",
+        ),
+        (
+            "google",
+            {
+                "recurringEventId": "series",
+                "originalStartTime": {"date": "2026-10-25"},
+                "start": {"date": "2026-11-01"},
+                "end": {"date": "2026-11-02"},
+            },
+            "2026-10-25T00:00:00+00:00",
+        ),
+        (
+            "outlook",
+            {"seriesMasterId": "series", "originalStart": "2026-10-25T06:15:00Z"},
+            "2026-10-25T06:15:00+00:00",
+        ),
+    ],
+)
+def test_moved_occurrences_keep_their_original_series_boundary(
+    provider: Provider, metadata: dict, boundary: str
+) -> None:
+    item = normalize_event(provider, event(**metadata), "cal")
+    assert item is not None
+    assert item["series_start"] == boundary
+    assert occurrence_series_start(item) == datetime.fromisoformat(boundary)
+    assert occurrence_series_start({"start": item["start"]}) == datetime.fromisoformat(
+        item["start"]
+    )
+
+
 async def test_refresh_rotation_and_omitted_refresh_token() -> None:
     calls = []
 
@@ -144,6 +185,7 @@ async def test_pagination_expands_recurrence_deduplicates_cancellation_and_escap
     assert calls[0].url.params["singleEvents"] == "true"
     fields = calls[0].url.params["fields"]
     assert "nextPageToken" in fields
+    assert "originalStartTime" in fields
     assert "attendees(self,responseStatus)" in fields
     assert not any(field in fields for field in ("description", "organizer", "conferenceData"))
     assert b"a%2Fb%40example" in calls[0].url.raw_path
@@ -194,6 +236,7 @@ async def test_single_google_event_plain_text_details_and_video_entry() -> None:
         "start": "2026-12-04",
         "end": "2026-12-05",
         "all_day": True,
+        "is_recurring": True,
         "attendees": ["Sam", "team@example.com"],
         "description": "Kickoff & scope\nNext steps",
         "location": "Studio 3",
@@ -207,6 +250,7 @@ async def test_single_google_event_plain_text_details_and_video_entry() -> None:
     assert b"/calendars/a%2Fb/events/instance%2F%3F1?" in request.url.raw_path
     assert request.headers["Authorization"] == "Bearer existing"
     assert "organizer(displayName,email)" in request.url.params["fields"]
+    assert "recurringEventId" in request.url.params["fields"].split(",")
     assert "attachments" not in request.url.params["fields"]
 
 
@@ -224,6 +268,7 @@ async def test_event_details_respect_existing_graph_grant(basic: bool) -> None:
             json={
                 "id": "meeting",
                 "subject": "New slot",
+                "type": "singleInstance",
                 "organizer": {"emailAddress": {"name": "Sam Rivera"}},
                 "start": {"dateTime": "2026-12-06T10:15:00", "timeZone": "UTC"},
                 "end": {"dateTime": "2026-12-06T11:00:00", "timeZone": "UTC"},
@@ -249,6 +294,7 @@ async def test_event_details_respect_existing_graph_grant(basic: bool) -> None:
         "start": "2026-12-06T10:15:00+00:00",
         "end": "2026-12-06T11:00:00+00:00",
         "all_day": False,
+        "is_recurring": False,
         "attendees": [f"Person {i}" for i in range(50)],
         "description": None if basic else "Meet at noon",
         "location": "Studio 3",
@@ -260,6 +306,9 @@ async def test_event_details_respect_existing_graph_grant(basic: bool) -> None:
     assert all(request.headers["Authorization"] == "Bearer existing" for request in requests)
     assert 'outlook.body-content-type="html"' in requests[0].headers["Prefer"]
     assert "onlineMeetingUrl" in requests[0].url.params["$select"].split(",")
+    assert all(
+        {"type", "seriesMasterId"} <= set(r.url.params["$select"].split(",")) for r in requests
+    )
     assert all("attachments" not in request.url.params["$select"] for request in requests)
     if basic:
         assert "body" not in requests[-1].url.params["$select"].split(",")
@@ -312,6 +361,7 @@ async def test_graph_all_day_exception_details_read_current_source_dates_and_org
         else:
             result = await client.event_details("granted", "shared", occurrence)
             assert result["title"] == "Rescheduled offsite"
+            assert result["is_recurring"] is True
             assert result["organizer"] == "organizer@example.test"
             assert result["all_day"] is True
             assert (result["start"], result["end"]) == ("2026-12-09", "2026-12-11")
@@ -319,6 +369,111 @@ async def test_graph_all_day_exception_details_read_current_source_dates_and_org
     assert all(r.url.host == "graph.microsoft.com" for r in requests)
     assert all(b"/calendars/shared/events/a%2Fmoved-instance?" in r.url.raw_path for r in requests)
     assert "body" not in requests[1].url.params["$select"].split(",")
+
+
+@pytest.mark.parametrize(
+    ("provider", "metadata", "expected"),
+    [
+        ("google", {"recurringEventId": "parent"}, True),
+        ("google", {}, False),
+        ("google", {"visibility": "private"}, None),
+        ("outlook", {"type": "occurrence"}, True),
+        ("outlook", {"seriesMasterId": "parent"}, True),
+        ("outlook", {}, None),
+    ],
+)
+async def test_recurrence_uses_occurrence_metadata_without_body_access(
+    provider: Provider, metadata: dict[str, str], expected: bool | None
+) -> None:
+    def handle(request):
+        assert request.method == "GET"
+        if provider == "outlook":
+            assert "body" not in request.url.params["$select"].split(",")
+        return httpx2.Response(200, json={"id": "item", **metadata})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        details = await CalendarClient(config(provider), http).event_details(
+            "grant", "cal", "item", event_details_granted=False
+        )
+    assert details["is_recurring"] is expected
+
+
+@pytest.mark.parametrize(
+    ("provider", "metadata", "expected"),
+    [
+        (
+            "google",
+            {"recurringEventId": "series", "originalStartTime": {"date": "2026-12-02"}},
+            "2026-12-02T00:00:00+00:00",
+        ),
+        (
+            "outlook",
+            {"seriesMasterId": "series", "originalStart": "2026-12-02T11:30:00-06:00"},
+            "2026-12-02T17:30:00+00:00",
+        ),
+    ],
+)
+async def test_original_position_uses_only_recurrence_metadata(
+    provider: Provider, metadata, expected
+):
+    def handle(request):
+        assert request.method == "GET"
+        assert b"/calendars/calendar%2Fone/events/item%2Fone?" in request.url.raw_path
+        assert request.headers["Authorization"] == "Bearer grant"
+        if provider == "google":
+            assert set(request.url.params["fields"].split(",")) == {
+                "id",
+                "status",
+                "recurringEventId",
+                "originalStartTime",
+            }
+        else:
+            assert set(request.url.params["$select"].split(",")) == {
+                "id",
+                "isCancelled",
+                "seriesMasterId",
+                "originalStart",
+            }
+        return httpx2.Response(200, json={"id": "item/one", **metadata})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        position = await CalendarClient(config(provider), http).occurrence_series_position(
+            "grant", "calendar/one", "item/one"
+        )
+    assert position == ("series", expected)
+
+
+@pytest.mark.parametrize(
+    ("provider", "metadata", "status"),
+    [
+        ("google", {"status": "cancelled"}, 404),
+        ("outlook", {"isCancelled": True}, 404),
+        ("google", {"id": "replacement"}, 404),
+        ("outlook", {"originalStart": "2026-12-02T17:30:00Z"}, 409),
+        ("google", {"recurringEventId": "series"}, 409),
+        ("outlook", {"seriesMasterId": "series", "originalStart": "bad date"}, 409),
+    ],
+)
+async def test_unknown_original_position_does_not_substitute_a_moved_start(
+    provider: Provider, metadata, status
+):
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda request: httpx2.Response(
+                200,
+                json={
+                    "id": "item",
+                    "start": {"dateTime": "2026-12-02T22:00:00Z"},
+                    **metadata,
+                },
+            )
+        )
+    ) as http:
+        with pytest.raises(CalendarError) as failure:
+            await CalendarClient(config(provider), http).occurrence_series_position(
+                "grant", "cal", "item"
+            )
+    assert failure.value.status == status
 
 
 @pytest.mark.parametrize(
@@ -584,6 +739,7 @@ async def test_detail_projection_rejects_unavailable_occurrences_and_unsafe_link
         "start": None,
         "end": None,
         "all_day": None,
+        "is_recurring": False,
         "attendees": [],
     }
 
@@ -671,6 +827,10 @@ async def test_graph_all_day_dates_use_the_source_calendar_zone() -> None:
     def handle(request):
         zone = request.headers["Prefer"]
         seen.append(zone)
+        if zone == 'outlook.timezone="UTC"':
+            assert {"originalStart", "seriesMasterId"} <= set(
+                request.url.params["$select"].split(",")
+            )
         assert not {"body", "location", "onlineMeeting", "onlineMeetingUrl"} & set(
             request.url.params["$select"].split(",")
         )
@@ -701,6 +861,8 @@ async def test_graph_all_day_dates_use_the_source_calendar_zone() -> None:
                         "id": "day",
                         "isAllDay": True,
                         "originalStartTimeZone": "Tokyo Standard Time",
+                        "seriesMasterId": "series",
+                        "originalStart": "2026-11-27T15:00:00Z",
                         "start": {"dateTime": "2026-12-04T15:00:00", "timeZone": "UTC"},
                         "end": {"dateTime": "2026-12-05T15:00:00", "timeZone": "UTC"},
                     }
@@ -716,6 +878,7 @@ async def test_graph_all_day_dates_use_the_source_calendar_zone() -> None:
     assert seen == ['outlook.timezone="UTC"', 'outlook.timezone="Tokyo Standard Time"']
     assert (day["start_date"], day["end_date"]) == ("2026-12-05", "2026-12-06")
     assert day["start"] == "2026-12-04T15:00:00+00:00"
+    assert day["series_start"] == "2026-11-27T15:00:00+00:00"
 
 
 @pytest.mark.parametrize(

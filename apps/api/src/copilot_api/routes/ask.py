@@ -890,7 +890,7 @@ async def generate(
                             )
             sources.extend(brief_sources)
             if scope.kind in ("auto", "all"):
-                sources.extend(await calendar_sources(svc, account, user, scope))
+                sources.extend(await calendar_sources(svc, account, scope))
         candidates = sources
         sources = await rank_sources(svc, query, candidates)
         if not sources and scope.kind in ("application", "document", "call"):
@@ -999,7 +999,6 @@ async def generate(
 async def calendar_sources(
     svc: Services,
     account: Principal,
-    user: Principal,
     scope: ask.Scope,
 ) -> list[dict[str, Any]]:
     from hashlib import sha256
@@ -1009,9 +1008,9 @@ async def calendar_sources(
     result: list[dict[str, Any]] = []
     async with svc.tx(account) as conn:
         rows = await conn.fetch(
-            "select * from app.calendar_connections where profile_id=$1 "
+            "select * from app.calendar_connections where user_id=$1 "
             "and token_enc is not null and status='active' order by updated_at desc",
-            user.user_id,
+            account.user_id,
         )
         for row in rows:
             cache = await cache_of(svc, conn, account.user_id, row)
@@ -1056,7 +1055,7 @@ async def resolve_source(
 ) -> dict[str, Any]:
     """Recheck RLS and transcript storage consent every time a citation is opened."""
     if kind == "calendar":
-        for event in await calendar_sources(svc, account, user, ask.Scope()):
+        for event in await calendar_sources(svc, account, ask.Scope()):
             if event["id"] == source_id:
                 return event
         raise HTTPException(404, "Calendar event removed, deselected, or unavailable")

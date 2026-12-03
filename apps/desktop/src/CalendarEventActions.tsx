@@ -22,10 +22,14 @@ export type CalendarCallContext = (
 
 type Event = {
   provider: "google" | "outlook"; connection_id: string; calendar_id: string;
-  instance_id: string; title: string; call_context?: CalendarCallContext | null;
+  instance_id: string; title: string; is_recurring?: boolean | null; call_context?: CalendarCallContext | null;
 };
 
-export type CalendarEditTarget = Omit<Event, "call_context"> & { context: CalendarCallContext | null };
+export type CalendarSetupScope = "occurrence" | "following" | "series";
+export type CalendarEditTarget = Omit<Event, "call_context" | "is_recurring"> & {
+  context: CalendarCallContext | null;
+  supports_series_setup?: boolean;
+};
 
 function eventContextPath(event: Event, includeEvent = false) {
   const query = new URLSearchParams({ connection_id: event.connection_id });
@@ -35,8 +39,11 @@ function eventContextPath(event: Event, includeEvent = false) {
   return `/calendars/${event.provider}/context?${query}`;
 }
 
-export function saveEventCallContext(event: CalendarEditTarget, context: CalendarCallContext | null) {
-  return request("PUT", eventContextPath(event), { calendar_id: event.calendar_id, instance_id: event.instance_id, call_context: context });
+export function saveEventCallContext(event: CalendarEditTarget, context: CalendarCallContext | null, scope: CalendarSetupScope) {
+  return request("PUT", eventContextPath(event), {
+    calendar_id: event.calendar_id, instance_id: event.instance_id, call_context: context,
+    ...(event.supports_series_setup && { scope }),
+  });
 }
 
 // Compare every launch option in a consistent field order, including a guest's planned permissions.
@@ -73,11 +80,16 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
     const ticket = revision.current;
     checking.current = true; setPending(action); setNotice("");
     try {
-      const { call_context: fresh } = await request<{ call_context: CalendarCallContext | null }>("GET", readPath, undefined, { refresh: true });
+      const setup = await request<{
+        call_context: CalendarCallContext | null; supports_series_setup?: boolean; is_recurring?: boolean | null;
+      }>("GET", readPath, undefined, { refresh: true });
       if (ticket !== revision.current || !latest.current.active) return;
+      const fresh = setup.call_context;
       if (action === "edit") {
         const { provider, connection_id, calendar_id, instance_id, title } = event;
-        latest.current.onEdit?.({ provider, connection_id, calendar_id, instance_id, title, context: fresh });
+        const canEditSeries = setup.supports_series_setup === true && (setup.is_recurring ?? event.is_recurring) === true;
+        latest.current.onEdit?.({ provider, connection_id, calendar_id, instance_id, title, context: fresh,
+          ...(canEditSeries && { supports_series_setup: true }) });
       } else if (!fresh || contextVersion(fresh) !== contextVersion(saved)) {
         setSaved(fresh); latest.current.onSaved?.();
         setNotice(fresh ? "The saved context changed. Review it before starting." : "This event’s saved context was removed.");

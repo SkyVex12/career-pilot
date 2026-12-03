@@ -1,6 +1,6 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockWindows } from "@tauri-apps/api/mocks";
-import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -14,9 +14,10 @@ import { ipc } from "./ipc";
 // Keep the real App, profile/session hooks and call screens. Only the shell's window
 // controls are replaced so the test can switch profiles even on the ended-call screen.
 vi.mock("../src/Shell", () => ({
-  Shell: ({ children, profiles, onSwitchProfile, profileError }: { children: ReactNode; profiles: ProfileState; onSwitchProfile: (id: string | null) => void; profileError: string | null }) => <>
+  Shell: ({ children, profiles, onTab, onSwitchProfile, profileError }: { children: ReactNode; profiles: ProfileState; onTab: (tab: "calendar") => void; onSwitchProfile: (id: string | null) => void; profileError: string | null }) => <>
     <output aria-label="Current profile">{profiles.here}</output>
-    {profiles.profiles.map(profile => <button key={profile.id} onClick={() => onSwitchProfile(profile.id)}>Use {profile.name}</button>)}
+    <button onClick={() => onTab("calendar")}>Open calendar</button>
+    {profiles.profiles.map(profile => <button key={profile.id} disabled={profiles.switching} onClick={() => onSwitchProfile(profile.id)}>Use {profile.name}</button>)}
     {profileError && <div role="alert">{profileError}</div>}
     {children}
   </>,
@@ -76,6 +77,54 @@ function appRoutes(failSwitch = false) {
 }
 
 describe("profile session boundaries", () => {
+  it("reopens the account calendars in each profile and drops a late launch and the previous profile's editor", async () => {
+    appRoutes();
+    ipc.handle("snapshot", () => [[], false, 0]);
+    let profile: string | null = null;
+    let finishSwitch: (() => void) | undefined, finishRead: (() => void) | undefined;
+    ipc.handle("set_profile", async args => {
+      profile = args.profile as string | null;
+      if (profile) await new Promise<void>(resolve => { finishSwitch = resolve; });
+    });
+    const localDay = new Date();
+    const at = (hour: number) => new Date(localDay.getFullYear(), localDay.getMonth(), localDay.getDate(), hour).toISOString();
+    const setup = { mode: "meeting", employer_id: null, agenda: "Dana's weekly plan" };
+    const observation = { provider: "outlook", connection_id: "team-account", calendar_id: "team", account_label: "Team account", calendar_name: "Team" };
+    ipc.api("GET", /^\/calendars$/, () => ({ items: [{ ...observation, available: true, connected: true, status: "active",
+      selected_calendars: ["team"], calendars: [{ id: "team", name: "Team" }], last_sync_at: new Date().toISOString() }] }));
+    ipc.api("GET", /^\/meeting-preparation$/, () => ({ items: [], connections: [] }));
+    ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [{ ...observation, instance_id: "review", title: "Shared review", start: at(10), end: at(11),
+      is_recurring: true, all_day: false, call_context: profile ? null : setup }] }));
+    ipc.api("GET", /^\/calendars\/outlook\/context$/, async () => {
+      if (profile) return { call_context: null };
+      await new Promise<void>(resolve => { finishRead = resolve; });
+      return { call_context: setup };
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent("account"));
+    await userEvent.click(screen.getByRole("button", { name: "Open calendar" }));
+    const agenda = () => within(screen.getByRole("region", { name: "Day agenda" }));
+    const accountTile = () => screen.findByRole("button", { name: /Manage Outlook Calendar.*Team account/ });
+    expect(await accountTile()).toBeVisible();
+    await userEvent.click(await agenda().findByRole("button", { name: "Start call" }));
+    await waitFor(() => expect(finishRead).toBeDefined());
+    await userEvent.click(screen.getByRole("button", { name: "Use Alex" }));
+    expect(screen.getByRole("button", { name: "Use Dana" })).toBeDisabled();
+    await act(async () => finishRead!());
+    await act(async () => finishSwitch!());
+    expect(await accountTile()).toBeVisible();
+    expect(await agenda().findByRole("button", { name: /Shared review.*Recurring/ })).toBeVisible();
+    expect(agenda().queryByRole("button", { name: "Start call" })).toBeNull();
+    await userEvent.click(agenda().getByRole("button", { name: "Add call context" }));
+    expect(await screen.findByRole("heading", { name: "Shared review" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Use Dana" }));
+    expect(await accountTile()).toBeVisible();
+    expect(await agenda().findByRole("button", { name: "Start call" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Save context" })).toBeNull();
+    expect(ipc.apiCalls("PUT")).toHaveLength(0);
+    expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(false);
+  });
+
   it("defers profile and link discovery until a hidden startup becomes visible", async () => {
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     try {

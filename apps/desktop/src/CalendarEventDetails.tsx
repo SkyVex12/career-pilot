@@ -1,7 +1,7 @@
 import { useEffect, useId, useState, type MouseEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri, request } from "./api";
-import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
+import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget, type CalendarSetupScope } from "./CalendarEventActions";
 import { CalendarProviderIcon } from "./CalendarProviderIcon";
 import { dateKey, eventKey, type CalendarEvent } from "./calendarEvents";
 import { copyText } from "./follow";
@@ -13,11 +13,15 @@ type InvitationRun = { text: string; href?: string };
 
 type OriginalEvent = {
   title: string | null; start: string | null; end: string | null; all_day: boolean | null;
+  is_recurring?: boolean | null;
   description: string | null; location: string | null; organizer: string | null; attendees: string[];
   description_runs?: InvitationRun[]; location_runs?: InvitationRun[];
   meeting_url: string | null; provider_url: string | null; needs_detail_consent?: boolean;
 };
-type SavedSetup = { call_context: CalendarCallContext | null; target_label?: string | null; material_labels?: string[] };
+type SavedSetup = {
+  call_context: CalendarCallContext | null; target_label?: string | null; material_labels?: string[];
+  is_recurring?: boolean; setup_scope?: CalendarSetupScope | null;
+};
 export type InvitationAccess = { status: "waiting" | "granted" | "failed"; revision: number; message?: string };
 type Props = {
   invitationAccess?: InvitationAccess; onAllowDetails?: (connectionId: string) => void; authorizingDisabled?: boolean;
@@ -154,8 +158,8 @@ function languageName(code: string) {
   catch { return code; }
 }
 
-function SetupFields({ context, targetLabel, materials }: {
-  context: CalendarCallContext; targetLabel?: string | null; materials?: string[];
+function SetupFields({ context, targetLabel, materials, scope }: {
+  context: CalendarCallContext; targetLabel?: string | null; materials?: string[]; scope?: CalendarSetupScope | null;
 }) {
   const [linkFailed, setLinkFailed] = useState(false);
   const openLink: OpenLink = (event, href) => {
@@ -167,6 +171,7 @@ function SetupFields({ context, targetLabel, materials }: {
   const target = targetLabel || (interview ? (selected ? "Selected application" : "General interview · Base resume")
     : (selected ? "Selected company" : "No company"));
   return <dl className="event-detail-fields">
+    {scope && <DetailField label="Applies to">{{ occurrence: "This event", following: "From the selected occurrence onward", series: "Entire series" }[scope]}</DetailField>}
     <DetailField label="Call type">{interview ? "Interview" : "Work"}</DetailField>
     <DetailField label={interview ? "Application" : "Company"}>{target}</DetailField>
     {!interview && context.agenda && <DetailField label="Agenda">
@@ -242,12 +247,17 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
   const consentDescriptionId = useId();
   const title = invitation?.title?.trim() || event.title || "Untitled event";
   const source = [event.calendar_name, event.account_label].filter(Boolean).join(" · ");
-  return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={title} description={eventSchedule(event, invitation)}>
+  const recurring = invitation?.is_recurring ?? saved?.is_recurring ?? event.is_recurring;
+  const schedule = <span className="event-detail-schedule">
+    <span>{eventSchedule(event, invitation)}</span>
+    {recurring && <span className="event-detail-recurring"><Icon name="repeat" size={14} />Recurring event</span>}
+  </span>;
+  return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={title} description={schedule}>
     <div className="calendar-event-detail">
       <section className="event-detail-setup" aria-label="CoRuby call setup">
         <header className="event-detail-setup-heading">
           <h3>CoRuby call setup</h3>
-          <CalendarEventActions showLabels event={{ ...event, title, call_context: context }}
+          <CalendarEventActions showLabels event={{ ...event, title, is_recurring: recurring, call_context: context }}
             onEdit={onEdit} onStart={onStart && ((eventTitle, value) => { onClose(); onStart(eventTitle, value); })}
             onSaved={() => { setup.retry(); onSaved(); }} />
         </header>
@@ -256,7 +266,8 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
           <span>{context ? "Showing the last synced setup." : "Couldn’t load the saved setup."}</span>
           <IconButton size="sm" label="Retry saved setup" icon={<Icon name="refresh" size={16} />} onClick={setup.retry} />
         </div>}
-        {context ? <SetupFields context={context} targetLabel={saved?.target_label} materials={saved?.material_labels} />
+        {context ? <SetupFields context={context} targetLabel={saved?.target_label} materials={saved?.material_labels}
+          scope={recurring ? saved?.setup_scope : null} />
           : saved && <p className="event-detail-muted">No call context saved for this event.</p>}
       </section>
       <section className="event-detail-original" aria-label="Calendar invitation">

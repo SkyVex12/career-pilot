@@ -2,7 +2,7 @@ import { RESPONSE_LENGTHS, saveSessionAnswers, useAnswerStyle, useResponseLength
 import { NotificationVisibility } from "./ui/NotificationScope";
 import { CompanionDevices } from "./CompanionDevices";
 import { prepareForRealCall } from "./practiceAudio";
-import { saveEventCallContext, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
+import { saveEventCallContext, type CalendarCallContext, type CalendarEditTarget, type CalendarSetupScope } from "./CalendarEventActions";
 // The Call screen (docs/design/ui-proposal.md, "Call"): one screen in four states.
 // - setup: what a new user still needs (sign in, the Career-OS link when the stage requires it,
 //   a resume, an audio check), each step with its own action;
@@ -257,6 +257,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const editor = preset?.calendarEdit;
   const fieldId = (name: string) => `${editor ? "calendar-call" : "call"}-${name}`;
   const initialContext = editor?.context;
+  const [setupScope, setSetupScope] = useState<CalendarSetupScope>("occurrence");
   const dataActive = useDataActivity(active);
   const mini = useWindowMode(false, active && !session.running && !editor);
   useWorkspaceCompactWindow(!editor, mode => { void mini.change(mode ?? "toolbar"); }, () => mini.change("full"));
@@ -406,7 +407,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       : { mode: mode === "standup" ? "standup" : "meeting", employer_id: employerId || null, agenda: agenda.trim() || null,
           material_ids: employerId ? materialIds : [], ...options };
     try {
-      await saveEventCallContext(editor, remove ? null : context);
+      await saveEventCallContext(editor, remove ? null : context, setupScope);
       if (mounted.current) onCalendarEditDone?.(true);
     } catch {
       if (mounted.current) setMessage("Couldn’t save this event’s call context. Try again.");
@@ -449,6 +450,17 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
         <div className="call-setup-scroll">
           <header className="call-design-heading call-setup-heading">
             <h1>{editor ? editor.title || "Calendar event" : "Start a call"}</h1>
+            {editor?.supports_series_setup && <div className="call-heading-actions">
+              <div className="calendar-setup-scope">
+                <label htmlFor={fieldId("scope")}>Apply to</label>
+                <Select id={fieldId("scope")} value={setupScope} disabled={disabled}
+                  onChange={e => setSetupScope(e.target.value as CalendarSetupScope)}>
+                  <option value="occurrence">This event</option>
+                  <option value="following">This and future events</option>
+                  <option value="series">Entire series</option>
+                </Select>
+              </div>
+            </div>}
             {!editor && <div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div>}
           </header>
           <div className="call-design-body">

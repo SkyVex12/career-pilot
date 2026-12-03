@@ -287,7 +287,7 @@ function ProfileSwitch({
   const words = current?.name.trim().split(/\s+/) ?? [];
   const initials = words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0]?.slice(0, 2) ?? "?";
   const select = (
-    <Select className={avatar ? "desktop-profile-select" : undefined} displayValue={avatar ? <span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span> : undefined} aria-label="Profile" aria-describedby={error ? errorId : undefined} title={unavailable ? "Profiles unavailable — check your server connection" : running ? "Switch profiles when the call is stopped" : current?.name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable} onChange={(e) => onSwitch(e.target.value || null)}>
+    <Select className={avatar ? "desktop-profile-select" : undefined} displayValue={avatar ? <span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span> : undefined} aria-label="Profile" aria-describedby={error ? errorId : undefined} title={unavailable ? "Profiles unavailable — check your server connection" : running ? "Switch profiles when the call is stopped" : current?.name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable || state.switching} onChange={(e) => onSwitch(e.target.value || null)}>
       {unavailable && <option value={state.here ?? ""}>Profile unavailable</option>}
       {state.profiles.map((p) => (
         <option key={p.id} value={p.id}>

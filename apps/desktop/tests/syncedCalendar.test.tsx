@@ -19,7 +19,7 @@ const event = {
 
 it("combines selected accounts in the day agenda and respects exclusive end dates", async () => {
   ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [
-    { ...event, start: localDay(0, 10).toISOString(), end: localDay(0, 11).toISOString(), all_day: false },
+    { ...event, start: localDay(0, 10).toISOString(), end: localDay(0, 11).toISOString(), all_day: false, is_recurring: true },
     { ...event, connection_id: "second", account_label: "Personal account", calendar_name: "Family", title: "School break",
       start: plainDate(localDay()), end: plainDate(localDay(1)), all_day: true },
     { ...event, instance_id: "overnight", title: "Overnight support", start: localDay(-1, 21).toISOString(),
@@ -28,6 +28,14 @@ it("combines selected accounts in the day agenda and respects exclusive end date
   render(<SyncedCalendar refreshKey={0} onRefresh={vi.fn()} refreshing={false} />);
   const agenda = within(screen.getByRole("region", { name: "Day agenda" }));
   expect(await agenda.findByText("Design review")).toBeVisible();
+  const monthName = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(localDay());
+  const month = within(screen.getByRole("group", { name: monthName }));
+  const recurringChip = month.getByRole("button", { name: /Design review · Recurring event/ });
+  expect(recurringChip).toHaveAttribute("title", expect.stringContaining("Recurring event"));
+  expect(recurringChip.querySelector("svg")).toBeVisible();
+  expect(agenda.getByRole("button", { name: "Design review · Recurring event" })).toHaveAttribute("title", "Recurring event");
+  expect(month.getByRole("button", { name: /School break/ })).not.toHaveAccessibleName(/Recurring/);
+  expect(agenda.getByRole("button", { name: "School break" }).querySelector("svg")).toBeNull();
   expect(agenda.getByText("Family · Personal account")).toBeVisible();
   expect(agenda.getByText("All day")).toBeVisible();
   expect(agenda.queryByText("Overnight support")).not.toBeInTheDocument();

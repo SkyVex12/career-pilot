@@ -13,6 +13,7 @@ export interface ProfileState {
   current: string | null;
   /** The id of the profile the app acts for ("Me": the account's id); null until loaded. */
   here: string | null;
+  switching?: boolean;
 }
 
 export const ProfileContext = createContext<ProfileState>({ profiles: [], current: null, here: null });
@@ -67,20 +68,22 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
   useEffect(() => applyCurrent(saved), [saved, applyCurrent]);
   // Bumped on every account change, so a list loaded for the previous account is dropped.
   const generation = useRef(0);
+  const pendingSwitch = useRef(false);
+  const [switching, setSwitching] = useState(false);
 
   const reload = useCallback(async () => {
     if (!visible) return;
     const gen = generation.current;
     try {
       const out = await rest.profiles();
-      if (gen !== generation.current) return;
+      if (gen !== generation.current || pendingSwitch.current || current !== currentRef.current) return;
       setProfiles(out.items);
       if (isStale(out.items, current)) {
         await api.setProfile(null);
-        applyCurrent(null);
+        if (gen === generation.current && !pendingSwitch.current && current === currentRef.current) applyCurrent(null);
       }
     } catch (e) {
-      if (gen !== generation.current) return;
+      if (gen !== generation.current || pendingSwitch.current || current !== currentRef.current) return;
       // A profile this account no longer has is refused (403 or 404): back to "Me". A slow
       // or failed call (Career-OS, a restart, the network) keeps the profile and the list, so
       // the screens do not switch to someone else's data; the next load fixes it.
@@ -89,7 +92,7 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
       if (current !== null) {
         try {
           await api.setProfile(null);
-          applyCurrent(null);
+          if (gen === generation.current && !pendingSwitch.current && current === currentRef.current) applyCurrent(null);
         } catch { /* A running call keeps its profile. */ }
       }
     }
@@ -98,6 +101,8 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
   // Signed out, or another account signed in: forget the old account's profiles, then load.
   useEffect(() => {
     generation.current += 1;
+    pendingSwitch.current = false;
+    setSwitching(false);
     setProfiles([]);
   }, [ready, account]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (visible) void reload(); }, [visible, ready, account]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -105,10 +110,21 @@ export function useProfiles(ready: boolean, saved: string | null, account: strin
   const switchTo = async (id: string | null) => {
     const me = profiles.find((p) => p.me);
     const next = id === null || id === me?.id ? null : id;
-    await api.setProfile(next);
-    applyCurrent(next);
+    if (pendingSwitch.current || next === currentRef.current) return;
+    const gen = generation.current;
+    pendingSwitch.current = true;
+    setSwitching(true);
+    try {
+      await api.setProfile(next);
+      if (gen === generation.current) applyCurrent(next);
+    } finally {
+      if (gen === generation.current) {
+        pendingSwitch.current = false;
+        setSwitching(false);
+      }
+    }
   };
 
-  const state: ProfileState = { profiles, current, here: hereOf(profiles, current) };
+  const state: ProfileState = { profiles, current, here: hereOf(profiles, current), switching };
   return { state, reload, switchTo };
 }

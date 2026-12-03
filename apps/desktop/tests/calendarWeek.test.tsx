@@ -51,9 +51,9 @@ it("aligns seven dated time columns with selectable headers across a month bound
 });
 
 it("places partial-hour events at their local time, splits overlaps and reuses the full column afterward", () => {
-  const first = event("same", "Design review", at(monday, 9, 15), at(monday, 10, 30));
+  const first = { ...event("same", "Design review", at(monday, 9, 15), at(monday, 10, 30)), is_recurring: true };
   const other = { ...first, provider: "outlook" as const, connection_id: "secondary", account_label: "Operations",
-    start: at(monday, 9, 45), end: at(monday, 10, 15) };
+    start: at(monday, 9, 45), end: at(monday, 10, 15), is_recurring: false };
   const next = event("next", "Handoff", at(monday, 10, 30), at(monday, 11, 15));
   const onSelectDay = vi.fn();
   const colors = new Map([[sourceKey(first), 2], [sourceKey(other), 4]]);
@@ -63,6 +63,11 @@ it("places partial-hour events at their local time, splits overlaps and reuses t
   const personal = column.getByRole("button", { name: /Design review.*Personal/ });
   const operations = column.getByRole("button", { name: /Design review.*Operations/ });
   const handoff = column.getByRole("button", { name: /Handoff/ });
+  expect(personal).toHaveAccessibleName(/Design review · Recurring event/);
+  expect(personal).toHaveAttribute("title", expect.stringContaining("Recurring event"));
+  expect(personal.querySelector("svg")).toBeVisible();
+  expect(operations).not.toHaveAccessibleName(/Recurring/);
+  expect(handoff.querySelector("svg")).toBeNull();
   expectMinutes(personal, 555, 630);
   expectMinutes(operations, 585, 615);
   expectMinutes(handoff, 630, 675);
@@ -84,7 +89,7 @@ it("places partial-hour events at their local time, splits overlaps and reuses t
 it("clips overnight events to local midnight and keeps all-day dates out of the timed columns", () => {
   const overnight = event("shift", "Overnight support", at(monday, 23, 15), at(tuesday, 1, 30));
   const midnight = event("midnight", "Evening shift", at(tuesday, 22), at(days[3], 0));
-  const offsite = { ...event("offsite", "Team offsite"), all_day: true, start: dateKey(monday), end: dateKey(days[3]) };
+  const offsite = { ...event("offsite", "Team offsite"), all_day: true, is_recurring: true, start: dateKey(monday), end: dateKey(days[3]) };
   const onSelectDay = vi.fn();
   render(<CalendarWeek days={days} byDay={eventsByDay([overnight, midnight, offsite], days)}
     selectedKey={dateKey(monday)} onSelectDay={onSelectDay} />);
@@ -100,7 +105,9 @@ it("clips overnight events to local midnight and keeps all-day dates out of the 
   expect(first.queryByRole("button", { name: /Team offsite/ })).toBeNull();
   expect(second.queryByRole("button", { name: /Team offsite/ })).toBeNull();
   const allDay = screen.getByRole("group", { name: "All-day events" });
-  expect(within(allDay).getAllByRole("button", { name: /Team offsite/ })).toHaveLength(2);
+  const allDayOccurrences = within(allDay).getAllByRole("button", { name: /Team offsite · Recurring event/ });
+  expect(allDayOccurrences).toHaveLength(2);
+  expect(allDayOccurrences[0].querySelector("svg")).toBeVisible();
   const tuesdayCell = allDay.querySelector<HTMLElement>(`[data-date="${dateKey(tuesday)}"]`)!;
   fireEvent.click(within(tuesdayCell).getByRole("button", { name: /Team offsite/ }));
   expect(onSelectDay).toHaveBeenCalledWith(tuesday, offsite);

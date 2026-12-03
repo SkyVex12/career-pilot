@@ -48,6 +48,7 @@ PRIVATE_API_TABLES = {
     "context_brief_versions",
     "calendar_connections",
     "calendar_meeting_context",
+    "calendar_series_setup",
     "companion_attachments",
 }
 NO_RLS_TABLES = {"job_runs", "career_os_people"}
@@ -362,9 +363,20 @@ ROWS.update(
         "calendar_meeting_context": lambda w, n: {
             "id": uuid.uuid4(),
             "user_id": w.user_id,
+            "profile_id": w.user_id,
             "connection_id": w.calendar_id,
             "calendar_id": "primary",
             "instance_id": str(uuid.uuid4()),
+            "context_enc": b"ciphertext",
+            "key_version": 1,
+        },
+        "calendar_series_setup": lambda w, n: {
+            "id": uuid.uuid4(),
+            "account_id": w.user_id,
+            "profile_id": w.user_id,
+            "connection_id": w.calendar_id,
+            "calendar_id": "primary",
+            "series_id": str(uuid.uuid4()),
             "context_enc": b"ciphertext",
             "key_version": 1,
         },
@@ -412,7 +424,9 @@ def tenant_column(table: str) -> str:
         "id"
         if table == "users"
         else (
-            "account_id" if table in {"context_requests", "context_brief_versions"} else "user_id"
+            "account_id"
+            if table in {"context_requests", "context_brief_versions", "calendar_series_setup"}
+            else "user_id"
         )
     )
 
@@ -817,6 +831,7 @@ REFERENCES = [
     ("ask_messages", "conversation_id", "ask_conversations"),
     ("practice_operations", "session_id", "practice_sessions"),
     ("calendar_meeting_context", "connection_id", "calendar_connections"),
+    ("calendar_series_setup", "connection_id", "calendar_connections"),
     ("interviews", "job_id", "applications"),
     ("memory_edges", "src", "memory_nodes"),
     ("memory_edges", "dst", "memory_nodes"),
@@ -923,7 +938,7 @@ async def test_cannot_repoint_reference_to_another_users_row(
              "work_logs": ", day = day + 1000",
              "session_seats": ", status = 'declined'",
              "knowledge_chunks": ", ord = ord + 1000"}.get(child, "")  # fmt: skip
-    sql = f"update app.{child} set {column} = $1{extra} where user_id = $2"
+    sql = f"update app.{child} set {column} = $1{extra} where {tenant_column(child)} = $2"
     status, _, err = await as_user(db, role, db.a, sql, parent_id(db.b, parent), db.a.user_id)
     if not can_write(role, child):
         assert err == INSUFFICIENT_PRIVILEGE
@@ -1078,9 +1093,10 @@ async def test_every_reference_between_user_tables_is_same_user(db: Db) -> None:
         if special:
             assert (cols, ref_cols) == special
             continue
-        assert "user_id" in cols, f"{r['child']} -> {r['parent']}: foreign key lacks user_id"
+        owner = tenant_column(r["child"])
+        assert owner in cols, f"{r['child']} -> {r['parent']}: foreign key lacks {owner}"
         pairs = dict(zip(cols, ref_cols, strict=True))
-        assert pairs.pop("user_id") == "user_id", f"{r['child']}: user_id not matched to user_id"
+        assert pairs.pop(owner) == tenant_column(r["parent"]), f"{r['child']}: mismatched owner"
         assert list(pairs.values()) == ["id"], f"{r['child']}: unexpected key {r['ref_cols']}"
         found.add((r["child"], next(iter(pairs)), r["parent"]))
     assert found == set(REFERENCES), "foreign keys and this test's REFERENCES differ"
