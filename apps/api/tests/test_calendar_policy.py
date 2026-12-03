@@ -189,7 +189,7 @@ async def test_outlook_refresh_keeps_shared_grant_only_when_scope_is_omitted(
     svc = cast(Services, SimpleNamespace(tx=tx, crypto=SimpleNamespace(encrypt=encrypt)))
     monkeypatch.setattr(calendar, "token_of", AsyncMock(return_value=prior))
     monkeypatch.setattr(calendar, "cache_of", AsyncMock(return_value={}))
-    token, _, _, details, shared = await calendar.access_token(svc, owner, owner, client, row["id"])
+    token, _, _, details, shared = await calendar.access_token(svc, owner, client, row["id"])
     expected = refresh_grant is not False
     assert token == "new"
     assert details is True

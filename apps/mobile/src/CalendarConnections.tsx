@@ -282,7 +282,7 @@ export function CalendarConnections({
   function disconnect(connection: CalendarConnection) {
     Alert.alert(
       `Disconnect ${providerName(connection.provider)}?`,
-      "This removes cached meetings and calendar access from this profile. Saved calls and their notes remain.",
+      "Disconnecting removes this calendar and its synced events from all your profiles. You can still open saved calls and notes.",
       [
         { text: "Cancel", style: "cancel" },
         {

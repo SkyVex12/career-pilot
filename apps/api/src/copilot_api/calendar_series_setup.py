@@ -45,6 +45,7 @@ async def load_series_rules(
     conn: Conn,
     account_id: UUID,
     connection_id: UUID,
+    profile_id: UUID,
     events: Sequence[dict[str, Any]],
 ) -> SeriesRules:
     recurring = [event for event in events if event.get("series_id")]
@@ -61,7 +62,8 @@ async def load_series_rules(
               as e(calendar_id, series_id, instance_id, original_start)
             cross join lateral (
                 select s.id from app.calendar_series_setup s
-                where s.connection_id=$1 and s.calendar_id=e.calendar_id and s.series_id=e.series_id
+                where s.connection_id=$1 and s.profile_id=$6
+                  and s.calendar_id=e.calendar_id and s.series_id=e.series_id
                   and (s.effective_from is null or s.effective_from <= e.original_start)
                 order by s.effective_from desc nulls last limit 1
             ) applicable
@@ -73,6 +75,7 @@ async def load_series_rules(
         [e["series_id"] for e in recurring],
         [e["instance_id"] for e in recurring],
         [occurrence_series_start(e) for e in recurring],
+        profile_id,
     )
     rules: SeriesRules = {}
     for row in rows:
@@ -111,6 +114,7 @@ async def save_series_rule(
     conn: Conn,
     account_id: UUID,
     connection_id: UUID,
+    profile_id: UUID,
     event: dict[str, Any],
     scope: SeriesScope,
     target: Target,
@@ -119,11 +123,12 @@ async def save_series_rule(
     boundary = occurrence_series_start(event) if scope == "following" else None
     await conn.execute(
         "delete from app.calendar_series_setup where connection_id=$1 and calendar_id=$2"
-        " and series_id=$3 and ($4::timestamptz is null or effective_from >= $4)",
+        " and series_id=$3 and ($4::timestamptz is null or effective_from >= $4) and profile_id=$5",
         connection_id,
         event["calendar_id"],
         event["series_id"],
         boundary,
+        profile_id,
     )
     rule_id = uuid7()
     sealed, version = await svc.crypto.encrypt(
@@ -131,12 +136,13 @@ async def save_series_rule(
     )
     await conn.execute(
         "insert into app.calendar_series_setup"
-        " (id,account_id,connection_id,calendar_id,series_id,"
+        " (id,account_id,connection_id,profile_id,calendar_id,series_id,"
         "effective_from,context_enc,key_version)"
-        " values ($1,$2,$3,$4,$5,$6,$7,$8)",
+        " values ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
         rule_id,
         account_id,
         connection_id,
+        profile_id,
         event["calendar_id"],
         event["series_id"],
         boundary,

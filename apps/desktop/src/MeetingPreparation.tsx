@@ -430,7 +430,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
           if (c.connected && result.provider_consent_removal_required) setNotice("Calendar disconnected. To remove its authorization too, remove CoRuby in your calendar account’s connected apps.");
           await reload(true);
         }
-      }}>{disconnect?.connected === false ? "This sign-in attempt will be cancelled." : "Cached calendar events will be removed. Your saved calls and notes will stay."}</ConfirmDialog>
+      }}>{disconnect?.connected === false ? "This sign-in attempt will be cancelled." : "Disconnecting removes this calendar and its synced events from all your profiles. You can still open saved calls and notes."}</ConfirmDialog>
     </div>
   </details></>;
 }

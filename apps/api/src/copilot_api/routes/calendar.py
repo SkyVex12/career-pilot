@@ -1,4 +1,4 @@
-"""Account-owned, profile-scoped calendar consent and read-only meeting preparation."""
+"""Account-owned calendars with profile-specific meeting preparation."""
 
 import hashlib
 import json
@@ -62,30 +62,30 @@ def config_of(provider: Provider) -> ProviderConfig:
 async def connection(
     conn: Conn,
     provider: Provider,
-    profile_id: UUID,
+    account_id: UUID,
     connection_id: UUID | None = None,
     *,
     lock: bool = False,
 ) -> Any:
     row = await conn.fetchrow(
-        "select * from app.calendar_connections where provider=$1 and profile_id=$2"
+        "select * from app.calendar_connections where provider=$1 and user_id=$2"
         " and ($3::uuid is null or id=$3) order by account_number limit 1"
         + (" for update" if lock else ""),
         provider,
-        profile_id,
+        account_id,
         connection_id,
     )
     if row is None:
-        raise HTTPException(404, "Calendar is not connected for this profile")
+        raise HTTPException(404, "Calendar is not connected for this account")
     return row
 
 
-async def connection_rows(conn: Conn, profile_id: UUID, all_accounts: bool) -> list[Any]:
+async def connection_rows(conn: Conn, account_id: UUID, all_accounts: bool) -> list[Any]:
     columns = "*" if all_accounts else "distinct on (provider) *"
     return await conn.fetch(
-        f"select {columns} from app.calendar_connections where profile_id=$1"
+        f"select {columns} from app.calendar_connections where user_id=$1"
         " order by provider, account_number",
-        profile_id,
+        account_id,
     )
 
 
@@ -176,12 +176,14 @@ async def mark_failed(
 
 
 async def access_token(
-    svc: Services, account: Principal, user: Principal, client: CalendarClient, connection_id: UUID
+    svc: Services, account: Principal, client: CalendarClient, connection_id: UUID
 ) -> tuple[str, Any, dict[str, Any], bool | None, bool | None]:
     # Serialize refresh-token rotation and commit it before subsequent provider calls,
     # so a failed event fetch cannot roll back a successfully rotated refresh token.
     async with svc.tx(account) as conn:
-        row = await connection(conn, client.config.provider, user.user_id, connection_id, lock=True)
+        row = await connection(
+            conn, client.config.provider, account.user_id, connection_id, lock=True
+        )
         tokens = await token_of(svc, conn, account.user_id, row)
         if float(tokens["expires_at"]) <= datetime.now(UTC).timestamp() + 60:
             previous = tokens
@@ -214,7 +216,7 @@ async def list_connections(
 ) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     async with svc.tx(account) as conn:
-        rows = await connection_rows(conn, user.user_id, all_accounts)
+        rows = await connection_rows(conn, account.user_id, all_accounts)
         for provider in ("google", "outlook"):
             base: dict[str, Any] = {
                 "provider": provider,
@@ -351,7 +353,7 @@ async def visible_call_contexts(
 async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     async with svc.tx(account) as conn:
-        for row in await connection_rows(conn, user.user_id, all_accounts=True):
+        for row in await connection_rows(conn, account.user_id, all_accounts=True):
             if row["status"] != "active" or not row["selected_calendars"]:
                 continue
             cache = await cache_of(svc, conn, account.user_id, row)
@@ -363,11 +365,12 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
             # Fetch only contexts belonging to the exact instances in this snapshot.
             records = await conn.fetch(
                 "select id,calendar_id,instance_id,context_enc,key_version,setup_revision"
-                " from app.calendar_meeting_context where connection_id=$1"
+                " from app.calendar_meeting_context where connection_id=$1 and profile_id=$4"
                 " and (calendar_id,instance_id) in (select * from unnest($2::text[],$3::text[]))",
                 row["id"],
                 [e["calendar_id"] for e in events],
                 [e["instance_id"] for e in events],
+                user.user_id,
             )
             occurrence_setups = {
                 (record["calendar_id"], record["instance_id"]): (
@@ -376,7 +379,9 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                 )
                 for record in records
             }
-            rules = await load_series_rules(svc, conn, account.user_id, row["id"], events)
+            rules = await load_series_rules(
+                svc, conn, account.user_id, row["id"], user.user_id, events
+            )
             for event in events:
                 calendar_id = event["calendar_id"]
                 saved, revision = occurrence_setups.get(
@@ -443,15 +448,15 @@ async def connect(
         # Concurrent consent starts must agree on the default and the next account number.
         await conn.execute(
             "select pg_advisory_xact_lock(hashtextextended($1, 0))",
-            f"calendar:{account.user_id}:{user.user_id}:{provider}",
+            f"calendar:{account.user_id}:{provider}",
         )
         if connection_id is not None:
-            row = await connection(conn, provider, user.user_id, connection_id, lock=True)
+            row = await connection(conn, provider, account.user_id, connection_id, lock=True)
         elif not add_account:
             row = await conn.fetchrow(
-                "select * from app.calendar_connections where profile_id=$1 and provider=$2"
+                "select * from app.calendar_connections where user_id=$1 and provider=$2"
                 " order by account_number limit 1 for update",
-                user.user_id,
+                account.user_id,
                 provider,
             )
         else:
@@ -474,12 +479,11 @@ async def connect(
         if row is None:
             row_id = await conn.fetchval(
                 "insert into app.calendar_connections"
-                " (id,user_id,profile_id,provider,oauth_nonce,account_number)"
-                " select $1,$2,$3,$4,$5,coalesce(max(account_number),0)+1"
-                " from app.calendar_connections where profile_id=$3 and provider=$4 returning id",
+                " (id,user_id,provider,oauth_nonce,account_number)"
+                " select $1,$2,$3,$4,coalesce(max(account_number),0)+1"
+                " from app.calendar_connections where user_id=$2 and provider=$3 returning id",
                 uuid7(),
                 account.user_id,
-                user.user_id,
                 provider,
                 nonce,
             )
@@ -496,7 +500,6 @@ async def connect(
             json.dumps(
                 {
                     "account_id": str(account.user_id),
-                    "profile_id": str(user.user_id),
                     "connection_id": str(row_id),
                     "provider": provider,
                     "verifier": verifier,
@@ -552,20 +555,19 @@ async def complete_callback(
     pending = json.loads(text(raw))
     if pending["provider"] != provider:
         raise HTTPException(400, "Calendar provider does not match authorization")
-    account_id, profile_id, row_id = (
-        UUID(pending[key]) for key in ("account_id", "profile_id", "connection_id")
-    )
+    account_id, row_id = UUID(pending["account_id"]), UUID(pending["connection_id"])
     account = Principal(account_id, "", None)
-    try:
-        await profiles.resolve(svc.pool, account, str(profile_id))
-    except profiles.ProfileError as failure:
-        raise HTTPException(403, "Calendar profile is no longer accessible") from failure
+    if "profile_id" in pending:
+        # Honor the original restriction on one-use authorizations started before the upgrade.
+        try:
+            await profiles.resolve(svc.pool, account, pending["profile_id"])
+        except profiles.ProfileError as failure:
+            raise HTTPException(403, "Calendar profile is no longer accessible") from failure
     async with user_tx(svc.pool, account_id) as conn:
         valid = await conn.fetchval(
-            "select id from app.calendar_connections where id=$1 and profile_id=$2"
-            " and oauth_nonce=$3",
+            "select id from app.calendar_connections where id=$1 and user_id=$2 and oauth_nonce=$3",
             row_id,
-            profile_id,
+            account_id,
             pending["nonce"],
         )
     if valid is None:
@@ -606,9 +608,7 @@ async def complete_callback(
             if pending.get("preserve"):
                 previous_default = pending.get("previous_default")
                 if not previous_default:
-                    old, _, _, _, _ = await access_token(
-                        svc, account, Principal(profile_id, "", None), client, row_id
-                    )
+                    old, _, _, _, _ = await access_token(svc, account, client, row_id)
                     previous_default = await client.outlook_default_calendar(old)
                 new_default = cached_outlook_default(available)
                 if not new_default:
@@ -720,14 +720,12 @@ def synced_calendar_ids(cache: dict[str, Any]) -> set[str]:
 
 
 async def refresh_selected(
-    svc: Services, account: Principal, user: Principal, row: Any, *, fill_only: bool
+    svc: Services, account: Principal, row: Any, *, fill_only: bool
 ) -> dict[str, Any]:
     provider, row_id = row["provider"], row["id"]
     async with provider_http() as http:
         client = CalendarClient(config_of(provider), http)
-        token, current, cache, _, shared_grant = await access_token(
-            svc, account, user, client, row_id
-        )
+        token, current, cache, _, shared_grant = await access_token(svc, account, client, row_id)
         if current["updated_at"] != row["updated_at"]:
             raise HTTPException(409, "Calendar connection changed; refresh again")
         selected = list(row["selected_calendars"])
@@ -834,7 +832,7 @@ async def refresh_selected(
         shared_consent_calendars=sorted(needs_consent),
     )
     async with svc.tx(account) as conn:
-        latest = await connection(conn, provider, user.user_id, row_id, lock=True)
+        latest = await connection(conn, provider, account.user_id, row_id, lock=True)
         if latest["updated_at"] != row["updated_at"]:
             raise HTTPException(
                 409, "Calendar connection changed during synchronization; refresh again"
@@ -866,7 +864,7 @@ async def select_calendars(
     user: UserDep,
     connection_id: UUID | None = None,
 ) -> dict[str, Any]:
-    return await update_selection(provider, body.calendar_ids, svc, account, user, connection_id)
+    return await update_selection(provider, body.calendar_ids, svc, account, connection_id)
 
 
 @router.post("/calendars/{provider}/selection/retry")
@@ -877,7 +875,7 @@ async def retry_calendar_selection(
     user: UserDep,
     connection_id: UUID | None = None,
 ) -> dict[str, Any]:
-    return await update_selection(provider, None, svc, account, user, connection_id)
+    return await update_selection(provider, None, svc, account, connection_id)
 
 
 async def update_selection(
@@ -885,11 +883,10 @@ async def update_selection(
     requested: list[str] | None,
     svc: Services,
     account: Principal,
-    user: Principal,
     connection_id: UUID | None,
 ) -> dict[str, Any]:
     async with svc.tx(account) as conn:
-        row = await connection(conn, provider, user.user_id, connection_id, lock=True)
+        row = await connection(conn, provider, account.user_id, connection_id, lock=True)
         cache = await cache_of(svc, conn, account.user_id, row)
         previous = list(row["selected_calendars"])
         selected = previous if requested is None else list(dict.fromkeys(requested))
@@ -934,7 +931,7 @@ async def update_selection(
             "sync_warning": row["last_error"] or "Connect the calendar to sync events.",
         }
     try:
-        return await refresh_selected(svc, account, user, row, fill_only=True)
+        return await refresh_selected(svc, account, row, fill_only=True)
     except CalendarError as failure:
         if failure.reauthorize:
             await mark_failed(
@@ -966,7 +963,7 @@ async def sync(
 ) -> dict[str, Any]:
     config_of(provider)
     async with svc.tx(account) as conn:
-        original = await connection(conn, provider, user.user_id, connection_id)
+        original = await connection(conn, provider, account.user_id, connection_id)
     key = f"calendar:sync:{original['id']}"
     if not await svc.valkey.set(key, "1", ex=300, nx=True):
         remaining = max(1, int(await svc.valkey.ttl(key)))
@@ -974,7 +971,7 @@ async def sync(
             429, "Calendar sync is on cooldown", headers={"Retry-After": str(remaining)}
         )
     try:
-        result = await refresh_selected(svc, account, user, original, fill_only=False)
+        result = await refresh_selected(svc, account, original, fill_only=False)
     except CalendarError as failure:
         await mark_failed(
             svc, account, original["id"], failure, expected_updated_at=original["updated_at"]
@@ -992,7 +989,7 @@ async def disconnect(
     connection_id: UUID | None = None,
 ) -> dict[str, bool]:
     async with svc.tx(account) as conn:
-        row = await connection(conn, provider, user.user_id, connection_id, lock=True)
+        row = await connection(conn, provider, account.user_id, connection_id, lock=True)
         tokens = None
         if row["token_enc"]:
             try:
@@ -1133,13 +1130,12 @@ class FollowingBoundary:
 async def following_boundary(
     svc: Services,
     account: Principal,
-    user: Principal,
     provider: Provider,
     connection_id: UUID | None,
     body: MeetingContext,
 ) -> FollowingBoundary:
     async with svc.tx(account) as conn:
-        row = await connection(conn, provider, user.user_id, connection_id)
+        row = await connection(conn, provider, account.user_id, connection_id)
         event = await selected_event(
             svc, conn, account.user_id, row, body.calendar_id, body.instance_id
         )
@@ -1152,7 +1148,7 @@ async def following_boundary(
         try:
             async with provider_http() as http:
                 client = CalendarClient(config_of(provider), http)
-                token, current, *_ = await access_token(svc, account, user, client, row["id"])
+                token, current, *_ = await access_token(svc, account, client, row["id"])
                 if current["updated_at"] != row["updated_at"]:
                     raise HTTPException(409, "Calendar connection changed; reopen this event")
                 live_series, original_start = await client.occurrence_series_position(
@@ -1178,14 +1174,12 @@ async def original_event_details(
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "private, no-store"
     async with svc.tx(account) as conn:
-        original = await connection(conn, provider, user.user_id, connection_id)
+        original = await connection(conn, provider, account.user_id, connection_id)
         await selected_event(svc, conn, account.user_id, original, calendar_id, instance_id)
     try:
         async with provider_http() as http:
             client = CalendarClient(config_of(provider), http)
-            token, current, _, grant, _ = await access_token(
-                svc, account, user, client, connection_id
-            )
+            token, current, _, grant, _ = await access_token(svc, account, client, connection_id)
             if current["updated_at"] != original["updated_at"]:
                 raise HTTPException(409, "Calendar connection changed; reopen this event")
             details = await client.event_details(
@@ -1195,21 +1189,28 @@ async def original_event_details(
         raise HTTPException(failure.status, str(failure)) from failure
     # A reconnect, deselection or disconnect during the network read invalidates its result.
     async with svc.tx(account) as conn:
-        final = await connection(conn, provider, user.user_id, connection_id)
+        final = await connection(conn, provider, account.user_id, connection_id)
         if final["updated_at"] != original["updated_at"] or final["status"] != "active":
             raise HTTPException(409, "Calendar connection changed; reopen this event")
     return dict(details)
 
 
 async def saved_event_context(
-    svc: Services, conn: Conn, account_id: UUID, row_id: UUID, calendar_id: str, instance_id: str
+    svc: Services,
+    conn: Conn,
+    account_id: UUID,
+    row_id: UUID,
+    profile_id: UUID,
+    calendar_id: str,
+    instance_id: str,
 ) -> tuple[UUID | None, dict[str, Any], int]:
     record = await conn.fetchrow(
         "select id,context_enc,key_version,setup_revision from app.calendar_meeting_context"
-        " where connection_id=$1 and calendar_id=$2 and instance_id=$3",
+        " where connection_id=$1 and calendar_id=$2 and instance_id=$3 and profile_id=$4",
         row_id,
         calendar_id,
         instance_id,
+        profile_id,
     )
     if record is None:
         return None, {}, 0
@@ -1267,12 +1268,14 @@ async def event_context_detail(
     connection_id: UUID | None = None,
 ) -> dict[str, Any]:
     async with svc.tx(account) as conn:
-        row = await connection(conn, provider, user.user_id, connection_id)
+        row = await connection(conn, provider, account.user_id, connection_id)
         event = await selected_event(svc, conn, account.user_id, row, calendar_id, instance_id)
         _, saved, revision = await saved_event_context(
-            svc, conn, account.user_id, row["id"], calendar_id, instance_id
+            svc, conn, account.user_id, row["id"], user.user_id, calendar_id, instance_id
         )
-        rules = await load_series_rules(svc, conn, account.user_id, row["id"], [event])
+        rules = await load_series_rules(
+            svc, conn, account.user_id, row["id"], user.user_id, [event]
+        )
         target, scope = effective_call_context(event, saved, revision, rules)
     application = saved.get("application_id")
     linked_session = saved.get("session_id")
@@ -1360,12 +1363,12 @@ async def save_context(
         ):
             raise HTTPException(404, "Session does not belong to this profile")
     boundary = (
-        await following_boundary(svc, account, user, provider, connection_id, body)
+        await following_boundary(svc, account, provider, connection_id, body)
         if body.scope == "following"
         else None
     )
     async with svc.tx(account) as conn:
-        row = await connection(conn, provider, user.user_id, connection_id, lock=True)
+        row = await connection(conn, provider, account.user_id, connection_id, lock=True)
         if boundary and (
             boundary.connection_id != row["id"] or boundary.updated_at != row["updated_at"]
         ):
@@ -1391,9 +1394,11 @@ async def save_context(
                 cache_version,
             )
         context_id, saved, revision = await saved_event_context(
-            svc, conn, account.user_id, row["id"], body.calendar_id, body.instance_id
+            svc, conn, account.user_id, row["id"], user.user_id, body.calendar_id, body.instance_id
         )
-        rules = await load_series_rules(svc, conn, account.user_id, row["id"], [event])
+        rules = await load_series_rules(
+            svc, conn, account.user_id, row["id"], user.user_id, [event]
+        )
         previous, _ = effective_call_context(event, saved, revision, rules)
         if body.scope != "occurrence":
             await save_series_rule(
@@ -1401,6 +1406,7 @@ async def save_context(
                 conn,
                 account.user_id,
                 row["id"],
+                user.user_id,
                 event,
                 body.scope,
                 merge_call_context(previous, submitted),
@@ -1449,11 +1455,12 @@ async def save_context(
         )
         await conn.execute(
             "insert into app.calendar_meeting_context"
-            "(id,user_id,connection_id,calendar_id,instance_id,series_id,context_enc,key_version,setup_revision)"
-            " values($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict(connection_id,calendar_id,instance_id)"
+            "(id,user_id,connection_id,calendar_id,instance_id,series_id,context_enc,key_version,"
+            "setup_revision,profile_id) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
+            " on conflict(connection_id,profile_id,calendar_id,instance_id)"
             " do update set context_enc=excluded.context_enc,key_version=excluded.key_version,"
             "series_id=excluded.series_id,setup_revision=excluded.setup_revision,"
-            "updated_at=case when $10 then now() else app.calendar_meeting_context.updated_at end",
+            "updated_at=case when $11 then now() else app.calendar_meeting_context.updated_at end",
             context_id,
             account.user_id,
             row["id"],
@@ -1463,6 +1470,7 @@ async def save_context(
             sealed,
             version,
             revision,
+            user.user_id,
             not updating_launch or "unfinished_actions" in body.model_fields_set,
         )
     return {"saved": True}
@@ -1479,7 +1487,7 @@ async def preparation(
     current_contexts: dict[tuple[str, str, str], dict[str, Any]] = {}
     latest_actions: dict[tuple[str, str, str], list[str]] = {}
     async with svc.tx(account) as conn:
-        rows = await connection_rows(conn, user.user_id, all_accounts)
+        rows = await connection_rows(conn, account.user_id, all_accounts)
         for row in rows:
             cache = await cache_of(svc, conn, account.user_id, row)
             events = [
@@ -1492,10 +1500,12 @@ async def preparation(
                 """
                 select c.* from app.calendar_meeting_context c
                 join (
-                    (select id from app.calendar_meeting_context where connection_id=$1
+                    (select id from app.calendar_meeting_context
+                     where connection_id=$1 and profile_id=$4
                      order by updated_at desc, id desc limit 1000)
                     union
-                    select id from app.calendar_meeting_context where connection_id=$1
+                    select id from app.calendar_meeting_context
+                      where connection_id=$1 and profile_id=$4
                       and (calendar_id,instance_id) in (select * from unnest($2::text[],$3::text[]))
                 ) included using (id)
                 order by c.updated_at desc, c.id desc
@@ -1503,6 +1513,7 @@ async def preparation(
                 row["id"],
                 [e["calendar_id"] for e in events],
                 [e["instance_id"] for e in events],
+                user.user_id,
             )
             event_context: dict[tuple[str, str], tuple[dict[str, Any], int]] = {}
             for context_row in context_rows:
@@ -1545,7 +1556,9 @@ async def preparation(
             )
             if row["status"] != "active":
                 continue
-            rules = await load_series_rules(svc, conn, account.user_id, row["id"], events)
+            rules = await load_series_rules(
+                svc, conn, account.user_id, row["id"], user.user_id, events
+            )
             for event in events:
                 saved, revision = event_context.get(
                     (event["calendar_id"], event["instance_id"]), ({}, 0)

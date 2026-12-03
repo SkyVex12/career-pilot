@@ -72,8 +72,8 @@ async def test_current_occurrence_setup_survives_the_preparation_history_limit(a
         ids = [uuid4() for _ in range(1001)]
         await conn.executemany(
             "insert into app.calendar_meeting_context"
-            "(id,user_id,connection_id,calendar_id,instance_id,context_enc,key_version)"
-            " values($1,$2,$3,$4,$5,$6,$7)",
+            "(id,user_id,profile_id,connection_id,calendar_id,instance_id,context_enc,key_version)"
+            " values($1,$2,$2,$3,$4,$5,$6,$7)",
             [
                 (
                     i,

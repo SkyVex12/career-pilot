@@ -113,9 +113,10 @@ export default function App() {
   const [calendarSaveRevision, setCalendarSaveRevision] = useState(0);
   const calendarSequence = useRef(0);
   const pendingCalendarStart = useRef<{ id: number; owner: string } | null>(null);
+  const calendarOwner = useRef<string | null>(null);
   const claimCalendarStart = useCallback((id: number) => {
     const pending = pendingCalendarStart.current;
-    if (!pending || pending.id !== id || pending.owner !== contextKey.current || tabRef.current !== "start") return false;
+    if (!pending || pending.id !== id || pending.owner !== calendarOwner.current || tabRef.current !== "start") return false;
     pendingCalendarStart.current = null;
     return true;
   }, []);
@@ -138,7 +139,9 @@ export default function App() {
     setBaseResumeRequest(0);
   }, [session.running, dispatch]);
   const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext);
-  contextKey.current = `${account}/${profiles.state.here ?? "me"}`;
+  const owner = `${account}/${profiles.state.here ?? "me"}`;
+  contextKey.current = owner;
+  calendarOwner.current = tokenSet && !profiles.state.switching ? owner : null;
   const link = useLinkRequired(tokenSet, account);
   useEffect(() => {
     if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
@@ -151,7 +154,7 @@ export default function App() {
   }, [canKeepEditor, tokenSet, link.locked, session.running]);
   const showingEditor = !!editor && tab === "calendar";
   const editCalendarEvent = (event: CalendarEditTarget) => {
-    if (tabRef.current !== "calendar" || session.running) return;
+    if (calendarOwner.current !== owner || tabRef.current !== "calendar" || session.running) return;
     const context = event.context;
     setCalendarEditor({ owner: contextKey.current, preset: {
       target: context?.mode === "interview" && context.application_id ? "job:" + context.application_id : "",
@@ -255,8 +258,8 @@ export default function App() {
   };
   const page = (t: Tab, body: ReactNode, wide = false, visible = tab === t) =>
     keep(t) && (
-      <div hidden={!visible} className={wide ? "shell-content shell-content-wide" : "shell-content"}>
-        <DataActivity.Provider value={visible}><PageHeadingActive.Provider value={visible && t !== "start"}><Suspense fallback={<SkeletonList rows={3} />}>{body}</Suspense></PageHeadingActive.Provider></DataActivity.Provider>
+      <div hidden={!visible} inert={profiles.state.switching || undefined} className={wide ? "shell-content shell-content-wide" : "shell-content"}>
+        <DataActivity.Provider value={visible && !profiles.state.switching}><PageHeadingActive.Provider value={visible && t !== "start"}><Suspense fallback={<SkeletonList rows={3} />}>{body}</Suspense></PageHeadingActive.Provider></DataActivity.Provider>
       </div>
     );
 
@@ -289,7 +292,7 @@ export default function App() {
         if (saved) setCalendarSaveRevision(n => n + 1);
         setCalendarEditor(null);
       }}
-      active={visible}
+      active={visible && !(callPreset?.calendarEdit && profiles.state.switching)}
     />
   );
 
@@ -321,13 +324,14 @@ export default function App() {
             </>, false, tab === "start" || showingEditor,
           )}
           {page("calendar", gate(<MeetingPreparation standalone onEdit={session.running ? undefined : editCalendarEvent} savedRevision={calendarSaveRevision} onStart={session.running ? undefined : (title, context) => {
-            if (pendingCalendarStart.current) return;
+            if (calendarOwner.current !== owner || tabRef.current !== "calendar" || pendingCalendarStart.current) return;
             const id = ++calendarSequence.current;
             pendingCalendarStart.current = { id, owner: contextKey.current };
             setPreset({ target: context.mode === "interview" && context.application_id ? "job:" + context.application_id : "", mode: context.mode,
               calendarContext: context, meetingTitle: title, n: id });
             setTab("start");
           }} onChoose={(title, applicationId) => {
+            if (calendarOwner.current !== owner || tabRef.current !== "calendar") return;
             setPreset({ target: applicationId ? `job:${applicationId}` : "", meetingTitle: title, mode: applicationId ? "interview" : "meeting", n: Date.now() });
             setTab("start");
           }} />), true, tab === "calendar" && !editor)}

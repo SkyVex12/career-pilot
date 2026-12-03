@@ -138,7 +138,7 @@ async def test_concurrent_outlook_accounts_keep_independent_ask_sources(api: Api
         await api.client.get(detail_path, headers=other_headers, params=selected_event)
     ).status_code == 404
     owner = Principal(uid, "Owner", None)
-    sources = await ask.calendar_sources(api.svc, owner, owner, core_ask.Scope())
+    sources = await ask.calendar_sources(api.svc, owner, core_ask.Scope())
     assert len(sources) == 3
     assert len({item["id"] for item in sources}) == 3
 
@@ -458,7 +458,7 @@ async def test_multiple_calendar_accounts_keep_events_and_settings_separate(api:
         "provider_http",
         lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(provider)),
     )
-    owner, headers = api.user()
+    _, headers = api.user()
     other_id, other_headers = api.user()
     ids = []
     for label in ("first", "second"):
@@ -559,9 +559,8 @@ async def test_multiple_calendar_accounts_keep_events_and_settings_separate(api:
     hidden = uuid4()
     await api.admin.execute(
         "insert into app.calendar_connections(id,user_id,profile_id,provider)"
-        " values($1,$2,$3,'google')",
+        " values($1,$2,$2,'google')",
         hidden,
-        owner,
         other_id,
     )
     assert (
@@ -733,7 +732,7 @@ async def test_calendar_consent_cache_rls_and_disconnect(api: Api, monkeypatch) 
     from copilot_core.auth import Principal
 
     principal = Principal(owner, "Owner", None)
-    assert await ask.calendar_sources(api.svc, principal, principal, core_ask.Scope()) == []
+    assert await ask.calendar_sources(api.svc, principal, core_ask.Scope()) == []
     throttled = await api.client.post("/v1/calendars/google/sync", headers=headers)
     assert throttled.status_code == 429
     deleted = await api.client.delete("/v1/calendars/google", headers=headers)

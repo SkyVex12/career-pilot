@@ -363,6 +363,7 @@ ROWS.update(
         "calendar_meeting_context": lambda w, n: {
             "id": uuid.uuid4(),
             "user_id": w.user_id,
+            "profile_id": w.user_id,
             "connection_id": w.calendar_id,
             "calendar_id": "primary",
             "instance_id": str(uuid.uuid4()),
@@ -372,6 +373,7 @@ ROWS.update(
         "calendar_series_setup": lambda w, n: {
             "id": uuid.uuid4(),
             "account_id": w.user_id,
+            "profile_id": w.user_id,
             "connection_id": w.calendar_id,
             "calendar_id": "primary",
             "series_id": str(uuid.uuid4()),
