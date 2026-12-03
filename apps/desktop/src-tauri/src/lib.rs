@@ -44,7 +44,7 @@ use copilot_client::audio::check;
 use copilot_client::audio::pipeline::Levels;
 use copilot_client::audio::source::{AudioSource, Packet, SilentSource};
 use copilot_client::audio::vad::{ChannelVad, Silero, VadParams};
-use copilot_client::auth::BoxFuture;
+use copilot_client::auth::{AuthError, BoxFuture};
 use copilot_client::auth::{DevTokenProvider, OsSecretStore, SecretStore, TokenProvider};
 use copilot_client::careerossignin::{CareerOsFailure, CareerOsOutcome, CareerOsTokenProvider};
 use copilot_client::data_cache::{DataCache, namespace};
@@ -114,6 +114,7 @@ struct AppState {
     secrets: Arc<dyn SecretStore>,
     data_cache: DataCache,
     startup_credits: Arc<startup_credits::StartupCredits>,
+    pending_revocations: PendingRevocations,
     /// The local stack's dev token. Never used in the cloud environment.
     dev_tokens: Arc<DevTokenProvider>,
     /// The deployed stage's browser sign-in (Google or Cognito), made from `settings.oauth`.
@@ -192,14 +193,42 @@ struct OverlayHotkeys {
     opacity_down: String,
 }
 
+#[derive(Default)]
+struct PendingRevocations(Mutex<Vec<BoxFuture<'static, ()>>>);
+
+impl PendingRevocations {
+    fn queue<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        (token, result): (Option<String>, Result<(), AuthError>),
+        revoke: impl FnOnce(String) -> F,
+    ) -> Result<(), AuthError> {
+        if let Some(token) = token {
+            self.0.lock().unwrap().push(Box::pin(revoke(token)));
+        }
+        result
+    }
+
+    fn finish_change(&self, login: &startup_credits::StartupCredits, publish: impl FnOnce(u64)) {
+        let (revision, jobs) = {
+            let mut queued = self.0.lock().unwrap();
+            let Some(revision) = login.finish_change() else { return };
+            (revision, std::mem::take(&mut *queued))
+        };
+        publish(revision);
+        for job in jobs {
+            tauri::async_runtime::spawn(job);
+        }
+    }
+}
+
 struct LoginChange<'a>(&'a AppState);
 
 impl Drop for LoginChange<'_> {
     fn drop(&mut self) {
         self.0.data_cache.clear();
-        if let Some(revision) = self.0.startup_credits.finish_change() {
+        self.0.pending_revocations.finish_change(&self.0.startup_credits, |revision| {
             let _ = self.0.handle.emit(SETTINGS_EVENT, revision.to_string());
-        }
+        });
     }
 }
 
@@ -270,7 +299,7 @@ impl AppState {
         if let Some(p) = slot.as_ref().filter(|p| p.stage() == stage) {
             return Some(p.clone());
         }
-        let base = Arc::new(StageApi { app: self.handle.clone() });
+        let base = Arc::new(StageApi { app: self.handle.clone(), stage: stage.clone() });
         let p = Arc::new(EmailTokenProvider::new(stage, base, self.secrets.clone()));
         *slot = Some(p.clone());
         Some(p)
@@ -291,7 +320,7 @@ impl AppState {
         if let Some(p) = slot.as_ref().filter(|p| p.stage() == stage) {
             return Some(p.clone());
         }
-        let base = Arc::new(StageApi { app: self.handle.clone() });
+        let base = Arc::new(StageApi { app: self.handle.clone(), stage: stage.clone() });
         let p = Arc::new(CareerOsTokenProvider::new(stage, base, self.secrets.clone()));
         *slot = Some(p.clone());
         Some(p)
@@ -340,43 +369,68 @@ impl AppState {
         LoginChange(self)
     }
 
-    /// Drop every sign-in except `keep` while the calling command owns a login change.
-    async fn end_other_sign_ins(&self, keep: &str) {
-        if keep != "email"
-            && let Some(p) = self.email_signed_in()
-        {
-            let _ = p.sign_out().await;
-        }
-        if keep != "career_os"
-            && let Some(p) = self.career_os_signed_in()
-        {
-            let _ = p.sign_out().await;
-        }
-        if keep != "browser"
-            && let Some(p) = self.oauth()
-            && p.signed_in_as().is_some()
-        {
-            let _ = p.sign_out().await;
-        }
+    /// Forget local credentials before publishing the new account. Server revocations use
+    /// the removed tokens independently, including when a store deletion reports an error.
+    async fn clear_sign_ins(&self, keep: Option<&str>) -> Res<()> {
+        let (email, hubruby, browser) = tokio::join!(
+            async {
+                if keep != Some("email")
+                    && let Some(p) = self.email()
+                {
+                    let cleared = p.clear_sign_in().await;
+                    self.pending_revocations
+                        .queue(cleared, |token| async move { p.revoke_sign_in(token).await })
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if keep != Some("career_os")
+                    && let Some(p) = self.career_os()
+                {
+                    let cleared = p.clear_sign_in().await;
+                    self.pending_revocations
+                        .queue(cleared, |token| async move { p.revoke_sign_in(token).await })
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if keep != Some("browser")
+                    && let Some(p) = self.oauth()
+                {
+                    let cleared = p.clear_sign_in().await;
+                    self.pending_revocations
+                        .queue(cleared, |token| async move { p.revoke_sign_in(token).await })
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let errors: Vec<_> =
+            [email, hubruby, browser].into_iter().filter_map(Result::err).map(|e| e.to_string()).collect();
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
     /// The token source for the current environment: the dev token locally, the sign-in in the
     /// cloud (an emailed code or the browser, whichever the user signed in with).
     fn tokens(&self) -> Res<Arc<dyn TokenProvider>> {
-        let environment = self.settings.lock().unwrap().environment;
-        let provider: Arc<dyn TokenProvider> = match environment {
-            Environment::Local => self.dev_tokens.clone(),
+        let env = self.settings.lock().unwrap().environment;
+        match env {
+            Environment::Local => Ok(self.dev_tokens.clone()),
             Environment::Cloud => {
                 if let Some(p) = self.email_signed_in() {
-                    p
-                } else if let Some(p) = self.career_os_signed_in() {
-                    p
-                } else {
-                    self.oauth().ok_or("Sign in under Settings first.")?
+                    return Ok(p);
+                }
+                if let Some(p) = self.career_os_signed_in() {
+                    return Ok(p);
+                }
+                match self.oauth() {
+                    Some(p) => Ok(p),
+                    None => Err("Sign in under Settings first.".into()),
                 }
             }
-        };
-        Ok(provider)
+        }
     }
 
     fn api_tokens(&self) -> Res<Arc<dyn TokenProvider>> {
@@ -478,14 +532,27 @@ impl AppState {
 /// The stage's API for the email sign-in: its address now, starting the server if it sleeps.
 struct StageApi {
     app: AppHandle,
+    stage: String,
 }
 
 impl ApiBase for StageApi {
     fn api_url(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let url = state.settings.lock().unwrap().cloud_api_url.trim().to_string();
-            state.fill_url(&self.app, &url, true).await
+            // The token belongs to the issuing stage even if Settings has changed since
+            // local sign-out. Never send a delayed revocation to a newly configured API.
+            if !uses_wake(&self.stage) {
+                return Ok(self.stage.clone());
+            }
+            let same_stage = || state.settings.lock().unwrap().cloud_api_url.trim() == self.stage;
+            if !same_stage() {
+                return Err("The configured sign-in server changed.".into());
+            }
+            let url = state.fill_url(&self.app, &self.stage, true).await?;
+            if !same_stage() {
+                return Err("The configured sign-in server changed.".into());
+            }
+            Ok(url)
         })
     }
 }
@@ -1063,7 +1130,7 @@ async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
         .await
         .map_err(|e| e.to_string())?;
     // One sign-in at a time: an email or Career-OS sign-in to this stage ends here.
-    state.end_other_sign_ins("browser").await;
+    state.clear_sign_ins(Some("browser")).await?;
     Ok(email)
 }
 
@@ -1107,7 +1174,7 @@ async fn email_sign_in_verify(
     let mut _change = None;
     let who = provider.verify_with(&email, &code, || _change = Some(state.begin_login_change())).await?;
     // One sign-in at a time: a browser or Career-OS sign-in to this stage ends here.
-    state.end_other_sign_ins("email").await;
+    state.clear_sign_ins(Some("email")).await.map_err(|e| EmailFailure::new("unavailable", e))?;
     if before.as_deref() != Some(who.as_str()) {
         state.update_settings(|s| s.profile = None);
     }
@@ -1157,7 +1224,7 @@ async fn career_os_sign_in(
         .exchange_with(&pending, bearer.as_deref(), || _change = Some(state.begin_login_change()))
         .await?;
     if outcome.name().is_some() {
-        state.end_other_sign_ins("career_os").await;
+        state.clear_sign_ins(Some("career_os")).await.map_err(|e| CareerOsFailure::new("unavailable", e))?;
         if before.as_deref() != outcome.name() {
             state.update_settings(|s| s.profile = None);
         }
@@ -1186,7 +1253,7 @@ async fn career_os_complete(
         })
         .await?;
     if outcome.name().is_some() {
-        state.end_other_sign_ins("career_os").await;
+        state.clear_sign_ins(Some("career_os")).await.map_err(|e| CareerOsFailure::new("unavailable", e))?;
         if before.as_deref() != outcome.name() {
             state.update_settings(|s| s.profile = None);
         }
@@ -1197,38 +1264,9 @@ async fn career_os_complete(
 #[tauri::command]
 async fn sign_out(state: State<'_, AppState>) -> Res<()> {
     let _change = state.begin_login_change();
-    // Clear every provider, including an in-memory token whose saved credentials
-    // are already missing. A failure in one store entry must not skip the others.
-    let email = state.email();
-    let career_os = state.career_os();
-    let browser = state.oauth();
-    let (email_result, career_os_result, browser_result) = tokio::join!(
-        async {
-            match email {
-                Some(p) => p.sign_out().await,
-                None => Ok(()),
-            }
-        },
-        async {
-            match career_os {
-                Some(p) => p.sign_out().await,
-                None => Ok(()),
-            }
-        },
-        async {
-            match browser {
-                Some(p) => p.sign_out().await,
-                None => Ok(()),
-            }
-        },
-    );
+    let result = state.clear_sign_ins(None).await;
     state.update_settings(|s| s.profile = None);
-    let errors: Vec<_> = [email_result, career_os_result, browser_result]
-        .into_iter()
-        .filter_map(Result::err)
-        .map(|e| e.to_string())
-        .collect();
-    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    result
 }
 
 /// The profile switch (ARCHITECTURE.md, "Profiles"): the profile every API call and the next
@@ -1269,15 +1307,7 @@ async fn delete_account(app: AppHandle, state: State<'_, AppState>) -> Res<Value
     let _change = state.begin_login_change();
     state.update_settings(|s| s.last_session_id = None);
     if state.settings.lock().unwrap().environment == Environment::Cloud {
-        if let Some(p) = state.email_signed_in() {
-            let _ = p.sign_out().await;
-        }
-        if let Some(p) = state.career_os_signed_in() {
-            let _ = p.sign_out().await;
-        }
-        if let Some(p) = state.oauth() {
-            let _ = p.sign_out().await;
-        }
+        let _ = state.clear_sign_ins(None).await;
     }
     Ok(result)
 }
@@ -2527,6 +2557,7 @@ pub fn run() {
                 secrets,
                 data_cache,
                 startup_credits: Default::default(),
+                pending_revocations: Default::default(),
                 engine: Mutex::new(None),
                 audio_preferences: Mutex::new(()),
                 seat: Mutex::new(None),
@@ -2789,6 +2820,40 @@ fn remote_end() {
 #[cfg(test)]
 mod tests {
     use super::percent_decode;
+
+    #[tokio::test]
+    async fn revocation_waits_for_all_local_changes_and_published_settings() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::oneshot;
+
+        let login = super::startup_credits::StartupCredits::default();
+        let store = copilot_client::auth::MemorySecretStore::default();
+        let pending = super::PendingRevocations::default();
+        login.begin_change(&store);
+        let final_revision = login.begin_change(&store);
+        let (done, mut result) = oneshot::channel();
+        let published = Arc::new(AtomicBool::new(false));
+        let seen = published.clone();
+        let removed = (Some("removed token".into()), Err(super::AuthError::Store("local write".into())));
+        assert!(
+            pending
+                .queue(removed, |token| async move {
+                    let _ = done.send((token, seen.load(Ordering::SeqCst)));
+                })
+                .is_err()
+        );
+        pending.finish_change(&login, |_| panic!("another local login change is pending"));
+        assert!(matches!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        pending.finish_change(&login, |revision| {
+            assert_eq!(revision, final_revision);
+            published.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(
+            tokio::time::timeout(super::Duration::from_secs(2), result).await.unwrap().unwrap(),
+            ("removed token".into(), true)
+        );
+    }
 
     #[test]
     fn every_window_opens_webview2_with_the_same_flags() {

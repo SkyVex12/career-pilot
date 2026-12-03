@@ -197,6 +197,37 @@ mod tests {
         assert_eq!(second.current().await.unwrap().access_token, "second");
     }
 
+    #[tokio::test]
+    async fn a_refresh_in_flight_cannot_return_a_replacement_login_to_the_old_client() {
+        #[derive(Default)]
+        struct Waiting {
+            started: tokio::sync::Notify,
+            ready: tokio::sync::Notify,
+        }
+        impl TokenProvider for Waiting {
+            fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
+                Box::pin(async {
+                    self.started.notify_one();
+                    self.ready.notified().await;
+                    Ok(Token { access_token: "replacement".into(), expires_at: None })
+                })
+            }
+            fn refresh(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
+                self.current()
+            }
+        }
+        let credentials = Arc::new(Waiting::default());
+        let credits = Arc::new(StartupCredits::default());
+        let client = credits.scoped(0, credentials.clone());
+        let (bearer, ()) = tokio::join!(client.refresh(), async {
+            credentials.started.notified().await;
+            credits.begin_change(&MemorySecretStore::default());
+            credits.finish_change();
+            credentials.ready.notify_one();
+        });
+        assert!(bearer.is_err());
+    }
+
     #[test]
     fn revoked_access_or_an_unavailable_balance_discards_the_previous_receipt() {
         let secrets = MemorySecretStore::default();

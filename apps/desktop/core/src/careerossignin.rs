@@ -324,29 +324,42 @@ impl CareerOsTokenProvider {
                 if tokens.name.is_empty() { "HubRuby account".to_string() } else { tokens.name.clone() };
             let mut cached = self.cached.lock().await;
             before_store();
-            self.store
-                .set(&self.refresh_key(), &tokens.refresh_token)
-                .and_then(|()| self.store.set(&self.user_key(), &name))
-                .map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))?;
+            *cached = None;
+            crate::auth::save_login(
+                self.store.as_ref(),
+                &self.refresh_key(),
+                &self.user_key(),
+                &tokens.refresh_token,
+                &name,
+            )
+            .map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))?;
             *cached = Some(Cached { token: token_of(&tokens), at: Instant::now() });
         }
         serde_json::from_value(value).map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))
     }
 
     pub async fn sign_out(&self) -> Result<(), AuthError> {
-        let (refresh, cleared) = {
-            // Wait for any token rotation, then forget access, refresh and user together.
-            let mut cached = self.cached.lock().await;
-            let refresh = self.store.get(&self.refresh_key()).ok().flatten();
-            *cached = None;
-            let refresh_deleted = self.store.delete(&self.refresh_key());
-            let user_deleted = self.store.delete(&self.user_key());
-            (refresh, refresh_deleted.and(user_deleted))
-        };
+        let (refresh, cleared) = self.clear_sign_in().await;
         if let Some(refresh) = refresh {
-            let _ = self.post("token/signout", serde_json::json!({ "refresh_token": refresh }), None).await;
+            self.revoke_sign_in(refresh).await;
         }
         cleared
+    }
+
+    /// Remove local credentials after any in-flight rotation and return that sign-in's token for revocation.
+    pub async fn clear_sign_in(&self) -> (Option<String>, Result<(), AuthError>) {
+        // Wait for any token rotation, then forget access, refresh and user together.
+        let mut cached = self.cached.lock().await;
+        let refresh = self.store.get(&self.refresh_key()).ok().flatten();
+        *cached = None;
+        let refresh_deleted = self.store.delete(&self.refresh_key());
+        let user_deleted = self.store.delete(&self.user_key());
+        (refresh, refresh_deleted.and(user_deleted))
+    }
+
+    /// Revoke only the removed token. A subsequent local sign-in is independent of this request.
+    pub async fn revoke_sign_in(&self, refresh: String) {
+        let _ = self.post("token/signout", serde_json::json!({ "refresh_token": refresh }), None).await;
     }
 
     async fn token(&self, force: bool) -> Result<Token, AuthError> {
@@ -528,6 +541,7 @@ mod tests {
         let p = CareerOsTokenProvider::new("stage", Arc::new(FixedApi(base)), store.clone());
         p.keep(
             r#"{"status":"signed_in","account":"new","access_token":"at-1","refresh_token":"rt-1","expires_in":3600,"name":"Sam"}"#,
+            || {},
         )
         .await
         .unwrap();

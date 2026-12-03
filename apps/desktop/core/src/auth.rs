@@ -52,6 +52,31 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<(), AuthError>;
 }
 
+/// The refresh key's presence marks a complete sign-in. Keep it absent while changing the
+/// displayed identity, including during rollback after a partial credential-store write.
+pub(crate) fn save_login(
+    store: &dyn SecretStore,
+    refresh_key: &str,
+    user_key: &str,
+    refresh: &str,
+    user: &str,
+) -> Result<(), AuthError> {
+    let previous = store.get(refresh_key)?.zip(store.get(user_key)?);
+    store.delete(refresh_key)?;
+    let saved = store.set(user_key, user).and_then(|()| store.set(refresh_key, refresh));
+    if saved.is_err() && store.delete(refresh_key).is_ok() {
+        match previous {
+            Some((old_refresh, old_user)) if store.set(user_key, &old_user).is_ok() => {
+                let _ = store.set(refresh_key, &old_refresh);
+            }
+            _ => {
+                let _ = store.delete(user_key);
+            }
+        }
+    }
+    saved
+}
+
 /// Windows Credential Manager and the macOS Keychain, through `keyring`.
 pub struct OsSecretStore {
     service: String,
