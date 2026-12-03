@@ -213,6 +213,11 @@ pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) -> bool {
 pub(crate) fn mark_exiting(app: &AppHandle) {
     app.state::<BackgroundState>().exiting.store(true, Ordering::SeqCst);
 }
+#[cfg(windows)]
+pub(crate) fn suggestions_paused(app: &AppHandle) -> bool {
+    app.state::<BackgroundState>().preferences.lock().unwrap().suggestions_paused
+}
+
 fn toggle_pause(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<BackgroundState>();
     let mut current = state.preferences.lock().map_err(|e| e.to_string())?;
@@ -222,6 +227,9 @@ fn toggle_pause(app: &AppHandle) -> Result<(), String> {
     let paused = next.suggestions_paused;
     *current = next;
     drop(current);
+    if paused {
+        crate::calendar_reminders::clear(app);
+    }
     let _ = app.emit(EVENT, ());
     state.pause_item.set_text(pause_action_label(paused)).map_err(|e| e.to_string())
 }
@@ -366,9 +374,13 @@ pub(crate) fn background_set_preferences(
             }
             return Err(error);
         }
+        let newly_paused = !current.suggestions_paused && preferences.suggestions_paused;
         *current = preferences;
         let paused = current.suggestions_paused;
         drop(current);
+        if newly_paused {
+            crate::calendar_reminders::clear(&app);
+        }
         state.pause_item.set_text(pause_action_label(paused)).map_err(|e| e.to_string())?;
     }
     let _ = app.emit(EVENT, ());

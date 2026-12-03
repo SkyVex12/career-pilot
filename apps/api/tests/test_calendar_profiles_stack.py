@@ -1,5 +1,6 @@
 """Personal provider grants span the login's workspaces; call preparations belong to one."""
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -295,3 +296,169 @@ async def test_occurrence_series_notes_and_linked_calls_are_personal_to_each_wor
     assert (await detail(c.home, c.primary, "next"))["call_context"] is None
     assert (await detail(c.work, c.primary, "next"))["call_context"] == expected[1][2]
     assert (await detail(c.colleague, own_grant, "next"))["call_context"] == expected[2][2]
+
+
+async def test_reminders_combine_only_accessible_personal_setups_across_profiles(
+    api: Api, calendars: Calendars
+):
+    c = calendars
+    path = "/v1/calendars/interview-reminders"
+
+    async def snapshot(headers):
+        return (await request(api, headers, "GET", path))["items"]
+
+    async def save(headers, instance, scope, target):
+        await request(
+            api,
+            headers,
+            "PUT",
+            BASE + "/context",
+            params={"connection_id": c.primary},
+            json={
+                "calendar_id": "team",
+                "instance_id": instance,
+                "scope": scope,
+                "call_context": target,
+            },
+        )
+
+    work_setup = {"mode": "standup", "employer_id": None, "agenda": "Private setup notes"}
+    interview = {"mode": "interview", "application_id": None}
+    assert (await api.client.get(path)).status_code == 401
+    assert await snapshot(c.colleague) == []
+    initial = await snapshot(c.home)
+    assert len(initial) == 4
+    assert all(
+        set(item)
+        == {
+            "provider",
+            "connection_id",
+            "calendar_id",
+            "instance_id",
+            "start",
+            "all_day",
+            "title",
+            "setup_mode",
+        }
+        and item["setup_mode"] is None
+        and item["title"]
+        for item in initial
+    )
+    # The selected profile does not affect reminder eligibility. A series Interview
+    # beats Work on another profile, and one occurrence can opt out of the series.
+    await save(c.work, "now", "series", interview)
+    await save(c.home, "now", "series", work_setup)
+    await save(c.work, "now", "occurrence", None)
+    resolved = await snapshot(c.home)
+    assert await snapshot(c.work) == resolved
+    assert all((row["title"] == "") == (row["setup_mode"] is not None) for row in resolved)
+    assert {(row["connection_id"], row["instance_id"]): row["setup_mode"] for row in resolved} == {
+        (c.primary, "now"): "work",
+        (c.primary, "next"): "interview",
+        (c.secondary, "now"): None,
+        (c.secondary, "next"): None,
+    }
+    # A colleague sharing the very same workspace and provider account cannot see our setups.
+    own_grant, state = await begin(api, c.colleague)
+    await finish(api, state, "main")
+    await select_folders(api, c.colleague, own_grant, "team")
+    separate = await snapshot(c.colleague)
+    assert len(separate) == 2
+    assert all(row["connection_id"] == own_grant and row["setup_mode"] is None for row in separate)
+
+    await api.admin.execute(
+        "update app.workspace_memberships set status='revoked'"
+        " where account_id=$1 and workspace_id=$2",
+        c.owner,
+        c.workspace,
+    )
+    remaining = await snapshot(c.home)
+    assert {row["setup_mode"] for row in remaining if row["connection_id"] == c.primary} == {"work"}
+
+
+async def test_reminders_drop_stale_targets_and_inaccessible_calendars(
+    api: Api, calendars: Calendars
+):
+    c = calendars
+    path = "/v1/calendars/interview-reminders"
+    application = uuid4()
+    await api.admin.execute(
+        "insert into app.applications(id,user_id,company,role,jd_text)"
+        " values($1,$2,'Interview company','Role','JD')",
+        application,
+        c.workspace,
+    )
+    await request(
+        api,
+        c.work,
+        "PUT",
+        BASE + "/context",
+        params={"connection_id": c.primary},
+        json={
+            "calendar_id": "team",
+            "instance_id": "now",
+            "call_context": {"mode": "interview", "application_id": str(application)},
+        },
+    )
+    first = (await request(api, c.home, "GET", path))["items"]
+    assert [r["setup_mode"] for r in first if r["setup_mode"]] == ["interview"]
+    await api.admin.execute("delete from app.applications where id=$1", application)
+    assert all(r["setup_mode"] is None for r in (await request(api, c.home, "GET", path))["items"])
+    # Deselected calendars and revoked connections may have a previous sync on disk.
+    await select_folders(api, c.home, c.primary)
+    assert {r["connection_id"] for r in (await request(api, c.work, "GET", path))["items"]} == {
+        c.secondary
+    }
+    await api.admin.execute(
+        "update app.calendar_connections set status='reauth_required' where id=$1",
+        UUID(c.secondary),
+    )
+    assert await request(api, c.work, "GET", path) == {"items": []}
+
+
+async def test_reminders_only_read_synced_available_sources_and_keep_all_day_dates(
+    api: Api, calendars: Calendars, monkeypatch
+):
+    c = calendars
+    local_date = (datetime.now(UTC) + timedelta(days=1)).date().isoformat()
+    async with api.svc.tx(Principal(c.owner, "Owner", None)) as conn:
+        row = await calendar.connection(conn, "google", c.owner, UUID(c.primary))
+        cache = await calendar.cache_of(api.svc, conn, c.owner, row)
+        event = {**cache["events"][0], "all_day": True, "start_date": local_date}
+        folders = ["team", "removed", "unavailable", "needs-consent", "never-synced"]
+        cache.update(
+            calendars=[
+                {"id": folder, "name": folder, "unavailable": folder == "unavailable"}
+                for folder in folders
+                if folder != "removed"
+            ],
+            events=[{**event, "calendar_id": folder} for folder in folders],
+            synced_calendars=folders[:-1],
+            shared_consent_calendars=["needs-consent"],
+        )
+        sealed, version = await api.svc.crypto.encrypt(
+            conn, c.owner, "calendar_connections:cache", c.primary, json.dumps(cache)
+        )
+        await conn.execute(
+            "update app.calendar_connections set selected_calendars=$2,cache_enc=$3,"
+            " cache_key_version=$4 where id=$1",
+            row["id"],
+            folders,
+            sealed,
+            version,
+        )
+
+    def unexpected_request():
+        pytest.fail("Reading reminders must use the existing sync snapshot")
+
+    monkeypatch.setattr(calendar, "provider_http", unexpected_request)
+    response = await api.client.get("/v1/calendars/interview-reminders", headers=c.home)
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "private, no-store"
+    events = [e for e in response.json()["items"] if e["connection_id"] == c.primary]
+    assert len(events) == 1
+    assert (events[0]["calendar_id"], events[0]["all_day"], events[0]["start"]) == (
+        "team",
+        True,
+        local_date,
+    )

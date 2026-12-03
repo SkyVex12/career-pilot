@@ -13,6 +13,7 @@ import { QuitNotification, ServerNotification, UpdateNotification } from "./AppN
 import { Applications, CatalogProvider } from "./Applications";
 import { DataActivity, useDataActivity } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
+import { useInterviewReminders } from "./useInterviewReminders";
 import type { CalendarEditTarget } from "./CalendarEventActions";
 import { CallScreen, type CallPreset } from "./CallScreen";
 import { GuestInvitationProvider } from "./GuestInvitations";
@@ -148,6 +149,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   contextKey.current = owner;
   calendarOwner.current = tokenSet && !profiles.state.switching ? owner : null;
   const link = useLinkRequired(tokenSet, account);
+  const reminderError = useInterviewReminders(tokenSet && !link.locked ? view?.account_scope ?? null : null);
   useEffect(() => {
     if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
   }, [tab, tokenSet, link.locked, session.running]);
@@ -330,7 +332,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
               {editor && callScreen(editor.preset, showingEditor)}
             </>, false, tab === "start" || showingEditor,
           )}
-          {page("calendar", gate(<MeetingPreparation standalone onEdit={session.running ? undefined : editCalendarEvent} savedRevision={calendarSaveRevision} onStart={session.running ? undefined : (title, context) => {
+          {page("calendar", gate(<MeetingPreparation standalone reminderError={reminderError} onEdit={session.running ? undefined : editCalendarEvent} savedRevision={calendarSaveRevision} onStart={session.running ? undefined : (title, context) => {
             if (calendarOwner.current !== owner || tabRef.current !== "calendar" || pendingCalendarStart.current) return;
             const id = ++calendarSequence.current;
             pendingCalendarStart.current = { id, owner: contextKey.current };

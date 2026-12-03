@@ -1,5 +1,10 @@
 import type { CalendarCallContext } from "./CalendarEventActions";
 
+export const calendarChangedEvent = "copilot:calendar-changed";
+export function notifyCalendarChanged() {
+  window.dispatchEvent(new Event(calendarChangedEvent));
+}
+
 export type CalendarEvent = {
   provider: "google" | "outlook";
   connection_id: string;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { AnswerStyle, ResponseLength } from "@copilot/protocol";
 import { request } from "./api";
+import { notifyCalendarChanged } from "./calendarEvents";
 import type { PlannedGuest } from "./guestStorage";
 import { useDataActivity } from "./usePolling";
 import { Button, IconButton, MenuList, Spinner } from "./ui";
@@ -46,12 +47,14 @@ function eventPath(event: Event, resource: "context" | "materials", includeEvent
   return `/calendars/${event.provider}/${resource}?${query}`;
 }
 
-export function saveEventCallContext(event: CalendarEditTarget, context: CalendarCallContext | null, scope: CalendarSetupScope) {
-  return request("PUT", eventPath(event, "context"), {
+export async function saveEventCallContext(event: CalendarEditTarget, context: CalendarCallContext | null, scope: CalendarSetupScope) {
+  const result = await request("PUT", eventPath(event, "context"), {
     calendar_id: event.calendar_id, instance_id: event.instance_id, call_context: context,
     ...(event.supports_series_setup && { scope }),
     ...(event.setup_version !== undefined && { expected_setup_version: event.setup_version }),
   });
+  notifyCalendarChanged();
+  return result;
 }
 
 // Compare every launch option in a consistent field order, including a guest's planned permissions.

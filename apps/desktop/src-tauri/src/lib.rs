@@ -9,6 +9,7 @@
 mod audio_preferences;
 mod background;
 mod calendar_meeting;
+mod calendar_reminders;
 mod call_window;
 mod compact_window;
 mod event_delivery;
@@ -364,6 +365,7 @@ impl AppState {
     /// even when deleting a local credential or revoking a sign-in returns an error.
     fn begin_login_change(&self) -> LoginChange<'_> {
         let revision = self.startup_credits.begin_change(self.secrets.as_ref());
+        calendar_reminders::clear(&self.handle);
         self.data_cache.clear();
         let _ = self.handle.emit(SETTINGS_EVENT, revision.to_string());
         LoginChange(self)
@@ -2579,6 +2581,7 @@ pub fn run() {
             let _ = (updated, journal);
             app.manage(shutdown::QuitState::default());
             background::setup(app.handle())?;
+            calendar_reminders::setup(app.handle());
             register_hotkeys(app.handle());
             // Passive startup checks never wake the VM. Foreground data reads and sign-in
             // still wake it when they need an online response.
@@ -2685,6 +2688,7 @@ pub fn run() {
             open_calendar_authorization,
             calendar_meeting::open_calendar_meeting_url,
             calendar_meeting::open_calendar_invitation_url,
+            calendar_reminders::sync_calendar_interview_reminders,
             background::background_start_pending,
             background::background_status,
             background::background_detection_status,

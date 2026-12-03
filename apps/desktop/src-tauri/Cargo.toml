@@ -42,11 +42,15 @@ base64 = "0.22"
 # The main window's microphone permission for guest seats' voice (voice.rs): the versions
 # Tauri's own WebView2 (wry) uses.
 [target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
 webview2-com = "0.39"
 windows-core = "0.62"
 # Native capture exclusion, window move/resize handling, monitor identity, and remote input.
 # Keep the Windows bindings aligned with the version used by webview2-com.
 windows = { version = "0.62", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "UI_Notifications",
   "Win32_Foundation",
   "Win32_Media_Audio",
   "Win32_UI_Accessibility",
