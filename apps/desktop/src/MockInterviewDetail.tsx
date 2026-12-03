@@ -76,7 +76,7 @@ export function MockInterviewDetail({ sessionId, item, labelsFor, running, onClo
   ]) ?? [];
 
   return <article className="session-detail">
-    <SessionReviewHeader title={title} meta={<>
+    <SessionReviewHeader title={title} mode="mock_interview" meta={<>
       {[context, started && when(started), duration, session?.spoken_language].filter(Boolean).join(" · ")}
       {badge && <> <Badge tone={badge.tone}>{badge.text}</Badge></>}
     </>} onClose={onClose} actions={session && <>

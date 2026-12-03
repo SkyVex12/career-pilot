@@ -44,6 +44,7 @@ export function colors(dark: boolean) {
         tint: "#3d2a24",
         brand: "#f05a3c",
         success: "#77cfac",
+        info: "#92c8ff",
         warning: "#efc27b",
         danger: "#ff98a6",
       }
@@ -60,6 +61,7 @@ export function colors(dark: boolean) {
         tint: "#fcece6",
         brand: "#f05a3c",
         success: "#197b59",
+        info: "#245d9c",
         warning: "#8e5a12",
         danger: "#b52b43",
       };
@@ -434,11 +436,13 @@ export function Screen({ children, ...props }: ScrollViewProps) {
 }
 export function ScreenTitle({
   title,
+  titleBadge,
   subtitle,
   eyebrow,
   action,
 }: {
   title: string;
+  titleBadge?: React.ReactNode;
   subtitle?: string;
   eyebrow?: string;
   action?: React.ReactNode;
@@ -472,7 +476,16 @@ export function ScreenTitle({
           {action}
         </View>
       ) : null}
-      <Txt title>{title}</Txt>
+      {titleBadge ? (
+        <Row>
+          <Txt title style={{ flexShrink: 1 }}>
+            {title}
+          </Txt>
+          {titleBadge}
+        </Row>
+      ) : (
+        <Txt title>{title}</Txt>
+      )}
       {subtitle ? (
         <Txt muted style={{ maxWidth: 640 }}>
           {subtitle}
@@ -569,10 +582,12 @@ export function EmptyState({
 }
 export function Badge({
   label,
+  accessibilityLabel,
   tone = "neutral",
 }: {
   label: string;
-  tone?: "neutral" | "success" | "ruby" | "warning";
+  accessibilityLabel?: string;
+  tone?: "neutral" | "success" | "info" | "ruby" | "warning";
 }) {
   const c = useContext(Theme);
   return (
@@ -586,6 +601,7 @@ export function Badge({
       }}
     >
       <Txt
+        accessibilityLabel={accessibilityLabel}
         style={{
           fontSize: 12,
           lineHeight: 18,
@@ -593,11 +609,13 @@ export function Badge({
           color:
             tone === "success"
               ? c.success
-              : tone === "ruby"
-                ? c.ruby
-                : tone === "warning"
-                  ? c.warning
-                  : c.muted,
+              : tone === "info"
+                ? c.info
+                : tone === "ruby"
+                  ? c.ruby
+                  : tone === "warning"
+                    ? c.warning
+                    : c.muted,
         }}
       >
         {label}
@@ -711,7 +729,9 @@ export function Select({
               alignSelf: "center",
             }}
           >
-            {open ? <AssistRequestOutlet onJoin={() => setOpen(false)} /> : null}
+            {open ? (
+              <AssistRequestOutlet onJoin={() => setOpen(false)} />
+            ) : null}
             <View
               style={{
                 paddingHorizontal: compact ? 12 : 20,

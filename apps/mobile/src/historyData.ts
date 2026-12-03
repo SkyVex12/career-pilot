@@ -4,6 +4,8 @@ import { parsePracticeSession, type PracticeSession } from "./practiceState.ts";
 export type Call = {
   id: string;
   title: string;
+  job_title?: string;
+  company?: string;
   mode: string;
   status: string;
   started_at: string;
@@ -15,22 +17,77 @@ export type Call = {
   outputs?: Record<string, string>;
   notes?: string;
 };
-export type HistorySelection = Pick<Call, "id" | "mode">;
+export type HistorySelection = Pick<
+  Call,
+  "id" | "mode" | "job_title" | "company"
+>;
 export type SavedSession = Call & { interview?: PracticeSession };
 
+const historyTypes = {
+  interview: {
+    badge: "Live",
+    label: "Live job interview",
+    fallback: "Job interview",
+    tone: "success",
+  },
+  mock_interview: {
+    badge: "Mock",
+    label: "Mock interview",
+    fallback: "Mock interview",
+    tone: "info",
+  },
+  meeting: {
+    badge: "Work",
+    label: "Work",
+    fallback: "Work session",
+    tone: "neutral",
+  },
+  standup: {
+    badge: "Standup",
+    label: "Standup",
+    fallback: "Standup session",
+    tone: "neutral",
+  },
+} as const;
+
+export function historyType(mode: string) {
+  return Object.hasOwn(historyTypes, mode)
+    ? historyTypes[mode as keyof typeof historyTypes]
+    : ({
+        badge: "Session",
+        label: "Session",
+        fallback: "Saved session",
+        tone: "neutral",
+      } as const);
+}
+
 export function sessionModeLabel(mode: string): string {
-  switch (mode) {
-    case "meeting":
-      return "Work";
-    case "standup":
-      return "Standup";
-    case "interview":
-      return "Interview";
-    case "mock_interview":
-      return "Mock interview";
-    default:
-      return "Session";
-  }
+  return historyType(mode).label;
+}
+
+export function historyLabels(row: Call) {
+  const type = historyType(row.mode);
+  const savedRole = row.job_title?.trim(),
+    company = row.company?.trim();
+  const saved = row.title.trim();
+  const generic =
+    row.mode === "interview"
+      ? /^(live job interview|live interview|job interview|interview)$/i
+      : row.mode === "meeting"
+        ? /^(work|meeting)$/i
+        : row.mode === "standup"
+          ? /^standup$/i
+          : null;
+  const name = generic?.test(saved) ? "" : saved;
+  const role =
+    row.mode === "interview" && generic?.test(savedRole ?? "") ? "" : savedRole;
+  const [primary, secondary] =
+    row.mode === "interview" ? [role, name] : [name, role];
+  const title = primary || secondary || type.fallback;
+  const context = [...new Set([company, secondary])]
+    .filter((value) => value && value !== title)
+    .join(" · ");
+  return { title, context, type };
 }
 
 export function sessionStatusLabel(row: Call): string {
@@ -39,7 +96,7 @@ export function sessionStatusLabel(row: Call): string {
     answering: "In progress",
     failed: "Needs attention",
     finished: "Completed",
-    live: "Live",
+    live: "In progress",
     paused: "Paused",
     preparing: "Preparing",
     processing: "Processing",
@@ -178,6 +235,8 @@ export function parseCall(value: unknown): Call {
   return {
     id: text(v.id),
     title: v.title == null ? "" : text(v.title),
+    ...(v.job_title != null ? { job_title: text(v.job_title) } : {}),
+    ...(v.company != null ? { company: text(v.company) } : {}),
     mode: text(v.mode),
     status: text(v.status),
     started_at: date(v.started_at),

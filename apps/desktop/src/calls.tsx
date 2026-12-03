@@ -5,13 +5,30 @@ import { api, rest, POLL_READ, type HistorySession, type LiveSession, type Sessi
 import { useDataActivity, usePolling } from "./usePolling";
 import { when } from "./shared";
 import { ProfileContext } from "./profiles";
-import { Banner, Button, ConfirmDialog, type Tone } from "./ui";
+import { Badge, Banner, Button, ConfirmDialog, type Tone } from "./ui";
 
 export const MODE_LABEL: Record<string, string> = { interview: "Interview", standup: "Standup", meeting: "Work", mock_interview: "Mock interview" };
 
+export const SESSION_TYPES = {
+  interview: { badge: "Live", name: "Live job interview", fallback: "Job interview", tone: "success" },
+  mock_interview: { badge: "Mock", name: "Mock interview", fallback: "Mock interview", tone: "info" },
+  meeting: { badge: "Work", name: "Work", fallback: "Work session", tone: "neutral" },
+  standup: { badge: "Standup", name: "Standup", fallback: "Standup session", tone: "neutral" },
+} as const satisfies Record<HistorySession["mode"], { badge: string; name: string; fallback: string; tone: Tone }>;
+
+export function SessionTypeBadge({ mode }: { mode: HistorySession["mode"] }) {
+  const type = SESSION_TYPES[mode];
+  if (!type) return null;
+  return <Badge tone={type.tone} icon={false} className={`session-type-badge session-type-${mode}`}>
+    {type.badge === type.name ? type.badge : <>
+      <span aria-hidden="true" title={type.name}>{type.badge}</span><span className="ui-visually-hidden">{type.name}</span>
+    </>}
+  </Badge>;
+}
+
 export function statusBadge(status: SessionItem["status"]): { tone: Tone; text: string } {
   if (status === "ready") return { tone: "success", text: "Ready" };
-  if (status === "live") return { tone: "info", text: "Live" };
+  if (status === "live") return { tone: "info", text: "In progress" };
   return { tone: "warning", text: "Processing" };
 }
 
@@ -20,13 +37,19 @@ export function sessionLabels(
   session: Partial<HistorySession>,
   fallback?: Pick<SessionItem, "job_title" | "company">,
 ) {
-  const mode = session.mode ? MODE_LABEL[session.mode] ?? session.mode : "Session";
-  const role = (session.job_title === undefined ? fallback?.job_title : session.job_title)?.trim();
-  const meeting = session.title?.trim();
+  const type = session.mode && SESSION_TYPES[session.mode];
+  const cleanTitle = (value?: string | null) => {
+    const name = value?.trim();
+    const lower = name?.toLowerCase();
+    if (lower === type?.badge.toLowerCase() || (session.mode === "interview" && lower === "interview")) return undefined;
+    return name;
+  };
+  const role = cleanTitle(session.job_title === undefined ? fallback?.job_title : session.job_title);
+  const meeting = cleanTitle(session.title);
   const company = (session.company === undefined ? fallback?.company : session.company)?.trim();
   const [primary, secondary] = session.mode === "interview" ? [role, meeting] : [meeting, role];
-  const title = primary || secondary || mode;
-  const context = [...new Set([company, secondary, mode])].filter(value => value && value !== title).join(" · ");
+  const title = primary || secondary || type?.fallback || "Session";
+  const context = [...new Set([company, secondary])].filter(value => value && value !== title).join(" · ");
   return { title, context };
 }
 
@@ -107,7 +130,7 @@ export function LiveNow({
           <Banner
             key={l.id}
             tone="info"
-            title={`Live now: ${title}`}
+            title={<span className="session-titled-badge"><span>Live now: {title}</span><SessionTypeBadge mode={l.mode} /></span>}
             action={
               <div className="ui-row-inline">
                 {!here && (

@@ -5,7 +5,7 @@ import { useCachedCatalog } from "./Applications";
 import { useOnShow, when } from "./shared";
 import { SessionDetail } from "./SessionDetail";
 import { MockInterviewDetail } from "./MockInterviewDetail";
-import { LiveNow, minutes, mockStatusBadge, sessionLabels, statusBadge } from "./calls";
+import { LiveNow, minutes, mockStatusBadge, SESSION_TYPES, sessionLabels, SessionTypeBadge, statusBadge } from "./calls";
 import { Badge, Button, EmptyState, Input, List, ListRow, ListState, PageHeader, SegmentedControl, Select } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./feature-pages.css";
@@ -178,7 +178,7 @@ export function History({
       if (view.kind === "mock_interview" && s.mode !== "mock_interview") return false;
       if (view.kind === "work" && s.mode !== "meeting" && s.mode !== "standup") return false;
       const { title, context } = labelsFor(s);
-      const searchable = [title, context, s.platform, s.started_at?.slice(0, 10), s.started_at && when(s.started_at)].join(" ").toLocaleLowerCase();
+      const searchable = [title, context, SESSION_TYPES[s.mode]?.name, s.platform, s.started_at?.slice(0, 10), s.started_at && when(s.started_at)].join(" ").toLocaleLowerCase();
       return words.every(word => searchable.includes(word));
     });
     return legacy && view.order === "oldest" ? matches.reverse() : matches;
@@ -238,7 +238,7 @@ export function History({
           <SegmentedControl label="Session status" size="sm" value={view.state} options={STATES} onChange={state => changeView({ state })} />
           <div className="history-options">
             <Select aria-label="Session type" value={view.kind} onChange={e => changeView({ kind: e.target.value as HistoryView["kind"] })}>
-              <option value="all">All types</option><option value="interview">Interviews</option><option value="mock_interview">Mock interviews</option><option value="work">Work</option>
+              <option value="all">All types</option><option value="interview">Live job interviews</option><option value="mock_interview">Mock interviews</option><option value="work">Work</option>
             </Select>
             <Button size="sm" variant="ghost" aria-label={`Sort by date: ${view.order} first`}
               icon={<Icon name={view.order === "newest" ? "chevronDown" : "chevronUp"} size={14} />}
@@ -259,7 +259,7 @@ export function History({
         loadingLabel="sessions"
         empty={
           <EmptyState icon={<Icon name="history" size={28} />} title={query.trim() ? "No matching sessions" : filtered ? "No sessions match these filters" : "No sessions yet"} action={query.trim() ? <Button size="sm" onClick={() => setQuery("")}>Clear search</Button> : filtered ? <Button size="sm" onClick={() => changeView({ kind: "all", state: "all" })}>Show all sessions</Button> : undefined}>
-            {hasMore ? "Load more sessions to see additional results." : query.trim() ? "Try another role, company, title, or date." : filtered ? undefined : "Your interviews, mock interviews, and work sessions appear here."}
+            {hasMore ? "Load more sessions to see additional results." : query.trim() ? "Try another role, company, title, or date." : filtered ? undefined : "Your live job interviews, mock interviews, and work sessions appear here."}
           </EmptyState>
         }
       >
@@ -273,7 +273,7 @@ export function History({
                   key={historyKey(s)}
                   onClick={() => setOpen({ id: s.id, mock: s.mode === "mock_interview" })}
                   leading={<span className="history-session-icon"><Icon name={s.mode === "mock_interview" ? "headphones" : s.mode === "interview" ? "briefcase" : "call"} /></span>}
-                  title={title}
+                  title={<span className="session-titled-badge"><span className="ui-truncate">{title}</span><SessionTypeBadge mode={s.mode} /></span>}
                   meta={context}
                   fullTitle={title}
                   trailing={
