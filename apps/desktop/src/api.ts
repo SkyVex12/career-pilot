@@ -263,7 +263,7 @@ export interface StartRequest {
   /** A standup or meeting at a company: its pack and its memory. */
   employer_id?: string | null;
   agenda?: string | null;
-  /** A standup or meeting at a company: the company documents to focus on. */
+  /** Supporting files selected for an interview. Work sessions resolve documents by company. */
   material_ids?: string[];
   platform: string;
   store_transcript: boolean;

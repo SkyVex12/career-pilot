@@ -74,7 +74,7 @@ pub struct StartParams {
     pub employer_id: Option<Uuid>,
     /// The meeting's agenda, as typed.
     pub agenda: Option<String>,
-    /// A standup or meeting at a company: the company documents to focus on.
+    /// Supporting files selected for an interview. Work sessions resolve documents by company.
     pub material_ids: Vec<Uuid>,
     pub platform: String,
     pub client_version: String,

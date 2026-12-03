@@ -21,13 +21,13 @@ export function defaultEmployer(employers: Employer[], lastUsed: string | null):
 export function packLabel(state: PackState | null | undefined): { text: string; tone: "ok" | "busy" | "off" } {
   switch (state?.status) {
     case "ready":
-      return { text: "Pack ready", tone: "ok" };
+      return { text: "Company context ready", tone: "ok" };
     case "building":
-      return { text: "Pack building (the session can start now)", tone: "busy" };
+      return { text: "Preparing company context", tone: "busy" };
     case "stale":
-      return { text: "Pack from older notes (the session can start now)", tone: "busy" };
+      return { text: "Company context will refresh at start", tone: "busy" };
     default:
-      return { text: "No pack yet (built when the session starts)", tone: "off" };
+      return { text: "Company context available at session start", tone: "off" };
   }
 }
 

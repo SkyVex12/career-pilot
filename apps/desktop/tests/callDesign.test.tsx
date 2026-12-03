@@ -417,11 +417,12 @@ describe("the Call setup design", () => {
   it("starts Work using the company and agenda without fetching a document checklist", async () => {
     routes();
     ipc.api("GET", /^\/employers$/, () => ({ employers: [employer("e1", "Fernhill")] }));
-    ipc.api("POST", /^\/employers\/e1\/packs$/, () => ({ status: "ready" }));
+    ipc.api("POST", /^\/employers\/e1\/packs$/, () => ({ status: "none" }));
     render(tree());
     await userEvent.click(screen.getByRole("radio", { name: "Work" }));
     await userEvent.type(screen.getByRole("textbox", { name: "Agenda" }), "Discuss routing decisions");
     expect(screen.queryByText("Focus on documents")).not.toBeInTheDocument();
+    expect(screen.queryByText(/no pack yet|company context available at session start/i)).not.toBeInTheDocument();
     expect(ipc.apiCalls("GET").some(call => call.path === "/employers/e1/documents")).toBe(false);
     expect(screen.queryByRole("checkbox", { name: "Save transcript" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));

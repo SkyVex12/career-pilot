@@ -516,7 +516,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
                         <Button className="call-row-action" size="sm" disabled={!onWork || disabled} onClick={onWork}>Manage</Button>
                       </div>
                       {work.error && <ContextLoadError label="Company context" detail={work.error} onSettings={onSettings} />}
-                      {pack && pack.status !== "ready" && <div className="call-row-hint"><PackStateBadge state={pack} /></div>}
+                      {(pack?.status === "building" || pack?.status === "stale") && <div className="call-row-hint"><PackStateBadge state={pack} /></div>}
                     </> : <>
                       <div className="call-row call-application-row">
                         <label className="call-row-label" htmlFor={fieldId("application")}>Application</label>

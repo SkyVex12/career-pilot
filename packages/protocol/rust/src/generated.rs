@@ -725,8 +725,8 @@ pub struct SessionStart {
     /// The meeting's agenda or topic, as the user typed it; added to the meeting pack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agenda: Option<String>,
-    /// Documents selected for this call. Interviews use supporting documents from interview setup.
-    /// Company meetings and standups prioritize approved facts from the selected company documents.
+    /// Supporting documents selected in interview setup. Meetings and standups automatically use
+    /// eligible documents from the selected company.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_ids: Option<Vec<Uuid>>,
     /// Call platform, for example zoom, meet or teams.

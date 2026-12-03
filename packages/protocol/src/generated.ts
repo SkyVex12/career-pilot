@@ -143,7 +143,7 @@ export interface SessionStart {
    */
   agenda?: string;
   /**
-   * Documents selected for this call. Interviews use supporting documents from interview setup. Company meetings and standups prioritize approved facts from the selected company documents.
+   * Supporting documents selected in interview setup. Meetings and standups automatically use eligible documents from the selected company.
    */
   material_ids?: Uuid[];
   /**

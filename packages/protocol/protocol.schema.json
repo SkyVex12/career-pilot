@@ -219,7 +219,7 @@
           "maxLength": 2000
         },
         "material_ids": {
-          "description": "Documents selected for this call. Interviews use supporting documents from interview setup. Company meetings and standups prioritize approved facts from the selected company documents.",
+          "description": "Supporting documents selected in interview setup. Meetings and standups automatically use eligible documents from the selected company.",
           "type": "array",
           "items": { "$ref": "#/$defs/Uuid" }
         },
