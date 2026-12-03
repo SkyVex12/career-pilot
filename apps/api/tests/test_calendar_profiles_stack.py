@@ -1,16 +1,18 @@
 """Personal provider grants span the login's workspaces; call preparations belong to one."""
 
+import asyncio
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 import httpx2
 import pytest
 
-from copilot_api.routes import ask, calendar
+from copilot_api.routes import ask, calendar, calendar_materials
 from copilot_api.testing import Api
 from copilot_core import ask as core_ask
 from copilot_core import profiles
@@ -146,6 +148,92 @@ async def calendars(api: Api, monkeypatch) -> Calendars:
     await select_folders(api, home, primary, "team")
     await select_folders(api, work, secondary, "team")
     return Calendars(owner, workspace, home, work, shared, primary, secondary)
+
+
+async def test_manual_sync_bypasses_only_local_cooldown_and_warms_selected_profile(
+    api: Api, calendars: Calendars, monkeypatch
+):
+    c = calendars
+    warm = AsyncMock()
+    monkeypatch.setattr(calendar_materials, "sync_selected_materials", warm)
+    params = {"connection_id": c.primary}
+    await request(api, c.home, "POST", BASE + "/sync", params=params)
+    automatic = await api.client.post(BASE + "/sync", headers=c.home, params=params)
+    assert automatic.status_code == 429
+    assert int(automatic.headers["Retry-After"]) > 0
+    manual = {**params, "manual": "true"}
+    refreshed = await request(api, c.work, "POST", BASE + "/sync", params=manual)
+    assert refreshed["selection_synced"]
+    assert refreshed["event_count"] == 2
+    assert warm.await_count == 2
+    _, account, workspace, provider, connection, rows = warm.await_args.args
+    assert (account.user_id, workspace.user_id, provider, str(connection)) == (
+        c.owner,
+        c.workspace,
+        "google",
+        c.primary,
+    )
+    assert {e["instance_id"] for e in rows} == {"now", "next"}
+    await select_folders(api, c.work, c.primary, "team", "main@example.test")
+    assert {r["calendar_id"] for r in warm.await_args.args[-1]} == {"main@example.test"}
+    assert (
+        await api.client.post(BASE + "/sync", headers=c.colleague, params=manual)
+    ).status_code == 404
+
+    upstream_calls = 0
+
+    def limited(req):
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx2.Response(429, headers={"Retry-After": "90"})
+
+    monkeypatch.setattr(
+        calendar,
+        "provider_http",
+        lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(limited)),
+    )
+    for _ in range(2):
+        limited_response = await api.client.post(BASE + "/sync", headers=c.home, params=manual)
+        assert limited_response.status_code == 429
+        assert 1 <= int(limited_response.headers["Retry-After"]) <= 90
+        assert "provider" in limited_response.json()["detail"].lower()
+    assert upstream_calls == 1
+    assert (await request(api, c.work, "GET", "/v1/calendars/events"))["items"]
+
+
+async def test_overlapping_manual_refresh_reuses_completed_provider_sync(
+    api: Api, calendars: Calendars, monkeypatch
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = calendar.refresh_selected
+    calls = 0
+
+    async def gated(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        entered.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(calendar, "refresh_selected", gated)
+    params = {"connection_id": calendars.primary, "manual": "true"}
+
+    async def sync():
+        return await request(api, calendars.home, "POST", BASE + "/sync", params=params)
+
+    first = asyncio.create_task(sync())
+    await asyncio.wait_for(entered.wait(), timeout=3)
+    second = asyncio.create_task(sync())
+    try:
+        await asyncio.sleep(0.25)
+    finally:
+        release.set()
+    results = await asyncio.gather(first, second)
+    assert calls == 1
+    assert all(
+        result["event_count"] == 2 and result["selected_calendars"] == ["team"]
+        for result in results
+    )
 
 
 async def test_one_login_has_the_same_grants_chooser_and_sources_in_each_workspace(

@@ -1,12 +1,12 @@
 import { useEffect, useId, useState, type MouseEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { inTauri, request } from "./api";
-import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
+import { inTauri, request, type WorkspaceRequestScope } from "./api";
+import { appointmentPath, CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarProviderIcon } from "./CalendarProviderIcon";
 import { CalendarEventMaterials, type EventAccess, type EventPermission } from "./CalendarEventMaterials";
-import { dateKey, eventKey, type CalendarEvent } from "./calendarEvents";
+import { dateKey, eventKey, notifyCalendarChanged, type CalendarEvent } from "./calendarEvents";
 import { copyText } from "./follow";
-import { Dialog, IconButton } from "./ui";
+import { Button, ConfirmDialog, Dialog, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./calendarEventDetails.css";
 
@@ -24,24 +24,25 @@ type SavedSetup = {
   supports_series_setup?: boolean; setup_version?: string;
 };
 type Props = {
+  workspaceScope?: WorkspaceRequestScope;
   invitationAccess?: EventAccess; onAllowDetails?: (connectionId: string, permission?: EventPermission) => void; authorizingDisabled?: boolean;
   event: CalendarEvent; onClose: () => void; onEdit?: (target: CalendarEditTarget) => void;
   onStart?: (title: string, context: CalendarCallContext) => void; onSaved: () => void;
 };
 
 type Load<T> = { status: "loading" | "error" } | { status: "ready"; value: T };
-function useEventDetail<T>(path: string, revision = 0) {
+function useEventDetail<T>(path: string, workspaceScope?: WorkspaceRequestScope, revision = 0) {
   const [state, setState] = useState<Load<T>>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let current = true;
     setState({ status: "loading" });
-    void request<T>("GET", path, undefined, { refresh: true }).then(
+    void request<T>("GET", path, undefined, { refresh: true, workspaceScope }).then(
       value => { if (current) setState({ status: "ready", value }); },
       () => { if (current) setState({ status: "error" }); },
     );
     return () => { current = false; };
-  }, [path, attempt, revision]);
+  }, [path, attempt, revision, workspaceScope]);
   return { state, retry: () => setAttempt(count => count + 1) };
 }
 
@@ -69,7 +70,7 @@ const sourceHosts = {
   google: ["calendar.google.com", "www.google.com"],
   outlook: ["outlook.live.com", "outlook.office.com", "outlook.office365.com", "outlook.cloud.microsoft"],
 };
-function httpsUrl(raw?: string | null, provider?: CalendarEvent["provider"]): URL | undefined {
+function httpsUrl(raw?: string | null, provider?: keyof typeof sourceHosts): URL | undefined {
   if (!raw || /[\s\\]/.test(raw)) return;
   try {
     const url = new URL(raw);
@@ -198,16 +199,53 @@ function Invitation({ original, hasSource }: { original: OriginalEvent; hasSourc
 }
 
 export function CalendarEventDetails(props: Props) {
-  return <EventDetails key={eventKey(props.event)} {...props} />;
+  const { event } = props;
+  return event.provider === "coruby" ? <LocalEventDetails key={eventKey(event)} {...props} />
+    : <EventDetails key={eventKey(event)} {...props} event={{ ...event, provider: event.provider }} />;
 }
 
-function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAccess, onAllowDetails, authorizingDisabled }: Props) {
+function LocalEventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved }: Props) {
+  const [confirm, setConfirm] = useState(false);
+  const detail = useEventDetail<CalendarEvent & { target_label?: string | null }>(appointmentPath(event.instance_id), workspaceScope);
+  const fresh = detail.state.status === "ready" ? detail.state.value : undefined;
+  const latest = fresh ?? event;
+  const version = latest.setup_version;
+  return <>
+    <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={latest.title} description={eventSchedule(latest)}>
+      <div className="calendar-event-detail">
+        <section className="event-detail-setup" aria-label="CoRuby call setup">
+          <header className="event-detail-setup-heading">
+            <h3>{latest.call_context ? setupHeading(latest.call_context, fresh?.target_label) : "CoRuby call setup"}</h3>
+            <CalendarEventActions showLabels event={latest} workspaceScope={workspaceScope} onEdit={onEdit}
+              onStart={onStart && ((title, context) => { onClose(); onStart(title, context); })}
+              onSaved={() => { detail.retry(); onSaved(); }} />
+          </header>
+          {detail.state.status === "error" && <div className="event-detail-retry" role="alert">
+            <span>Couldn’t load the latest calendar call.</span><Button size="sm" onClick={detail.retry}>Retry</Button>
+          </div>}
+        </section>
+        <div className="event-detail-setup-heading"><span>CoRuby Calendar</span>
+          <IconButton label="Delete calendar call" icon={<Icon name="trash" size={16} />} disabled={!version}
+            onClick={() => setConfirm(true)} />
+        </div>
+      </div>
+    </Dialog>
+    <ConfirmDialog open={confirm} onOpenChange={setConfirm} title="Delete this calendar call?"
+      confirmLabel="Delete call" onConfirm={async () => {
+        if (!version) throw new Error("Reopen the call to load the latest changes.");
+        await request("DELETE", appointmentPath(event.instance_id) + "?" + new URLSearchParams({ expected_setup_version: version }), undefined, { workspaceScope });
+        notifyCalendarChanged(); onSaved(); onClose();
+      }}>This removes the appointment and its saved call setups from your CoRuby calendar.</ConfirmDialog>
+  </>;
+}
+
+function EventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved, invitationAccess, onAllowDetails, authorizingDisabled }: Props & { event: CalendarEvent & { provider: "google" | "outlook" } }) {
   const query = new URLSearchParams({ connection_id: event.connection_id, calendar_id: event.calendar_id, instance_id: event.instance_id });
   const detailAccess = invitationAccess?.invitation;
   // Outlook uses the same calendar grant for invitation text and file attachments.
   const invitationRevision = (detailAccess?.revision ?? 0) + (event.provider === "outlook" ? invitationAccess?.event_files?.revision ?? 0 : 0);
-  const original = useEventDetail<OriginalEvent>(`/calendars/${event.provider}/event-details?${query}`, invitationRevision);
-  const setup = useEventDetail<SavedSetup>(`/calendars/${event.provider}/context?${query}`);
+  const original = useEventDetail<OriginalEvent>(`/calendars/${event.provider}/event-details?${query}`, workspaceScope, invitationRevision);
+  const setup = useEventDetail<SavedSetup>(`/calendars/${event.provider}/context?${query}`, workspaceScope);
   const [savingMaterials, setSavingMaterials] = useState(false);
   const invitation = original.state.status === "ready" ? original.state.value : undefined;
   const saved = setup.state.status === "ready" ? setup.state.value : undefined;
@@ -228,7 +266,7 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
       <section className="event-detail-setup" aria-label="CoRuby call setup">
         <header className="event-detail-setup-heading">
           <h3>{context ? setupHeading(context, saved?.target_label) : "CoRuby call setup"}</h3>
-          <CalendarEventActions showLabels event={{ ...event, title, is_recurring: recurring, call_context: context,
+          <CalendarEventActions showLabels workspaceScope={workspaceScope} event={{ ...event, title, is_recurring: recurring, call_context: context,
             supports_series_setup: saved ? saved.supports_series_setup === true : event.supports_series_setup,
             setup_version: saved ? saved.setup_version : event.setup_version }}
             onEdit={onEdit} onStart={!savingMaterials && onStart ? ((eventTitle, value) => { onClose(); onStart(eventTitle, value); }) : undefined}
@@ -240,7 +278,7 @@ function EventDetails({ event, onClose, onEdit, onStart, onSaved, invitationAcce
         </div>}
         {!context && (saved || event.call_context === null) && <p className="event-detail-muted">No call context saved for this event.</p>}
       </section>
-      {saved?.supports_call_materials && <CalendarEventMaterials event={event} access={invitationAccess}
+      {saved?.supports_call_materials && <CalendarEventMaterials event={event} workspaceScope={workspaceScope} access={invitationAccess}
         onSavingChange={setSavingMaterials} onRequestAccess={onAllowDetails} authorizingDisabled={authorizingDisabled} />}
       <section className="event-detail-original" aria-label="Calendar invitation">
         <header className="event-detail-heading">

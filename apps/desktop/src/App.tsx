@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 // History, Settings, and the debug panel (hidden unless turned on in the settings, or with
 // Ctrl+Shift+D). Signing in and the Career-OS link, when the stage requires one, come first:
 // the Call screen walks through them, and the other screens wait.
-import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type UpdateState } from "./api";
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { QuitNotification, ServerNotification, UpdateNotification } from "./AppNotifications";
@@ -14,7 +14,9 @@ import { Applications, CatalogProvider } from "./Applications";
 import { DataActivity, useDataActivity } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
 import { useInterviewReminders } from "./useInterviewReminders";
-import type { CalendarEditTarget } from "./CalendarEventActions";
+import { loadCalendarEditTarget, type CalendarEditReference, type CalendarEditTarget } from "./CalendarEventActions";
+import { appointmentForm, type AppointmentForm } from "./AppointmentFields";
+import type { CalendarSlot } from "./calendarEvents";
 import { CallScreen, type CallPreset } from "./CallScreen";
 import { GuestInvitationProvider } from "./GuestInvitations";
 import { useSession } from "./session";
@@ -115,7 +117,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const [profileError, setProfileError] = useState<string | null>(null);
   // Interview context and the application or shared resume to open in Interview prep.
   const [preset, setPreset] = useState<CallPreset | null>(null);
-  const [calendarEditor, setCalendarEditor] = useState<{ preset: CallPreset; owner: string } | null>(null);
+  const [calendarEditor, setCalendarEditor] = useState<CalendarEditorSession | null>(null);
   const [calendarSaveRevision, setCalendarSaveRevision] = useState(0);
   const calendarSequence = useRef(0);
   const pendingCalendarStart = useRef<{ id: number; owner: string } | null>(null);
@@ -137,7 +139,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     if (!session.running) dispatch({ type: "reset", running: false });
     pendingCalendarStart.current = null;
     setPreset(null);
-    setCalendarEditor(null);
+    // Keep the account's event and scope, and discard the former profile's saved setup.
+    setCalendarEditor(current => current?.initial ? { ...current, initial: null } : current);
     setCalendarSaveRevision(0);
     setAskEntry(null);
     setPracticeEntry(null);
@@ -145,6 +148,9 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     setBaseResumeRequest(0);
   }, [session.running, dispatch]);
   const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext);
+  const calendarWorkspace = useMemo(() => view?.account_scope == null ? undefined : {
+    accountScope: view.account_scope, profile: profiles.state.current,
+  }, [view?.account_scope, profiles.state.current]);
   const owner = `${account}/${profiles.state.current ?? "me"}`;
   contextKey.current = owner;
   calendarOwner.current = tokenSet && !profiles.state.switching ? owner : null;
@@ -155,18 +161,26 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   }, [tab, tokenSet, link.locked, session.running]);
   const canKeepEditor = tab === "credits" || tab === "calendar" || tab === "work" || tab === "applications" || tab === "settings";
   const editor = canKeepEditor && tokenSet && !link.locked && !session.running
-    && calendarEditor?.owner === contextKey.current ? calendarEditor : null;
+    && calendarEditor?.account === account ? calendarEditor : null;
   useEffect(() => {
-    if (!canKeepEditor || !tokenSet || link.locked || session.running) setCalendarEditor(null);
-  }, [canKeepEditor, tokenSet, link.locked, session.running]);
+    if (!canKeepEditor || !tokenSet || link.locked || session.running || calendarEditor?.account !== account) setCalendarEditor(null);
+  }, [canKeepEditor, tokenSet, link.locked, session.running, calendarEditor?.account, account]);
   const showingEditor = !!editor && tab === "calendar";
   const editCalendarEvent = (event: CalendarEditTarget) => {
     if (calendarOwner.current !== owner || tabRef.current !== "calendar" || session.running) return;
-    const context = event.context;
-    setCalendarEditor({ owner: contextKey.current, preset: {
-      target: context?.mode === "interview" && context.application_id ? "job:" + context.application_id : "",
-      n: ++calendarSequence.current, meetingTitle: event.title, mode: context?.mode, calendarEdit: event,
-    } });
+    const { provider, connection_id, calendar_id, instance_id, title, scope, start, end, all_day, creating } = event;
+    setCalendarEditor({ account, reference: { provider, connection_id, calendar_id, instance_id, title, scope, start, end, all_day, creating },
+      ...(creating && { draft: appointmentForm(event) }),
+      n: ++calendarSequence.current, initial: { owner, event } });
+  };
+  const createCalendarEvent = (slot: CalendarSlot) => editCalendarEvent({
+    provider: "coruby", connection_id: "", calendar_id: "local", instance_id: crypto.randomUUID(),
+    title: "", start: slot.start, end: slot.end, all_day: false, context: null, creating: true,
+  });
+  const finishCalendarEdit = (saved: boolean) => {
+    if (!editor || calendarOwner.current !== owner || tabRef.current !== "calendar") return;
+    if (saved) setCalendarSaveRevision(n => n + 1);
+    setCalendarEditor(current => current?.n === editor.n ? null : current);
   };
   const update = useUpdate();
   const check = useCheckNow(update);
@@ -291,11 +305,10 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       onOpenLive={openLive}
       preset={callPreset}
       claimCalendarStart={claimCalendarStart}
-      onCalendarEditDone={saved => {
-        if (!editor || editor.owner !== contextKey.current || tabRef.current !== "calendar") return;
-        if (saved) setCalendarSaveRevision(n => n + 1);
-        setCalendarEditor(null);
-      }}
+      calendarWorkspace={callPreset?.calendarEdit ? calendarWorkspace : undefined}
+      newAppointmentDraft={callPreset?.calendarEdit?.creating ? editor?.draft : undefined}
+      onAppointmentDraft={draft => setCalendarEditor(current => current?.n === callPreset?.n && current?.reference.creating ? { ...current, draft } : current)}
+      onCalendarEditDone={finishCalendarEdit}
       active={visible && !(profiles.state.switching && (callPreset?.calendarEdit || callPreset?.calendarContext))}
     />
   );
@@ -329,10 +342,16 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             "start",
             <>
               <Activity mode={editor ? "hidden" : "visible"}>{callScreen(preset, tab === "start")}</Activity>
-              {editor && callScreen(editor.preset, showingEditor)}
+              {editor && <ProfileCalendarEditor key={editor.n} event={editor.reference} n={editor.n}
+                initial={editor.initial?.owner === owner ? editor.initial.event : null}
+                accountScope={view?.account_scope} profile={profiles.state.current} switching={!!profiles.state.switching}
+                onBack={() => finishCalendarEdit(false)} render={callPreset => callScreen(callPreset, showingEditor)} />}
             </>, false, tab === "start" || showingEditor,
           )}
-          {page("calendar", gate(<MeetingPreparation standalone reminderError={reminderError} onEdit={session.running ? undefined : editCalendarEvent} savedRevision={calendarSaveRevision} onStart={session.running ? undefined : (title, context) => {
+          {page("calendar", gate(<MeetingPreparation standalone reminderError={reminderError} onEdit={session.running ? undefined : editCalendarEvent}
+            onCreate={session.running ? undefined : createCalendarEvent}
+            workspaceScope={calendarWorkspace}
+            savedRevision={calendarSaveRevision} onStart={session.running ? undefined : (title, context) => {
             if (calendarOwner.current !== owner || tabRef.current !== "calendar" || pendingCalendarStart.current) return;
             const id = ++calendarSequence.current;
             pendingCalendarStart.current = { id, owner: contextKey.current };
@@ -404,6 +423,50 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       </Shell>
     </ToastProvider>
   );
+}
+
+type CalendarEditorSession = {
+  account: string; reference: CalendarEditReference; n: number;
+  draft?: AppointmentForm;
+  initial: { owner: string; event: CalendarEditTarget } | null;
+};
+
+// Mounted inside the keyed ProfileContext. Initial Edit uses the calendar's snapshot immediately;
+// every subsequent profile gets its own saved context, version and newly mounted CallScreen.
+function ProfileCalendarEditor({ event, n, initial, accountScope, profile, switching, render, onBack }: {
+  event: CalendarEditReference; n: number; initial: CalendarEditTarget | null; accountScope?: string | null;
+  profile: string | null; switching: boolean; render: (preset: CallPreset) => ReactNode; onBack: () => void;
+}) {
+  const [setup, setSetup] = useState<{ state: "loading" } | { state: "error"; message: string } | { state: "ready"; event: CalendarEditTarget }>(
+    () => initial ? { state: "ready", event: initial } : { state: "loading" },
+  );
+  useEffect(() => {
+    if (setup.state !== "loading" || switching) return;
+    let current = true;
+    const workspace = accountScope != null ? { accountScope, profile } : undefined;
+    void loadCalendarEditTarget(event, workspace).then(
+      fresh => { if (current) setSetup({ state: "ready", event: fresh }); },
+      error => { if (current) setSetup({ state: "error", message: error instanceof Error
+        ? error.message : "Couldn’t load call setup for this profile." }); },
+    );
+    return () => { current = false; };
+  }, [setup.state, event, accountScope, profile, switching]);
+  const context = setup.state === "ready" ? setup.event.context : null;
+  return <>
+    {setup.state === "ready" && <Activity mode={switching ? "hidden" : "visible"}>
+      {render({ target: context?.mode === "interview" && context.application_id ? "job:" + context.application_id : "",
+        n, meetingTitle: event.title, mode: context?.mode, calendarEdit: setup.event })}
+    </Activity>}
+    {(switching || setup.state !== "ready") && <section className="call-design">
+      <header className="call-design-heading call-setup-heading"><h1>{event.title || "Calendar event"}</h1></header>
+      <div className="call-design-body">
+        {setup.state === "error" && !switching
+          ? <><p role="alert">{setup.message}</p><Button onClick={() => setSetup({ state: "loading" })}>Retry</Button></>
+          : <p role="status">Loading call setup for this profile…</p>}
+        <Button variant="ghost" onClick={onBack}>Back to calendar</Button>
+      </div>
+    </section>}
+  </>;
 }
 
 /** The updater's state, live: every step the Rust side takes arrives as an event. */

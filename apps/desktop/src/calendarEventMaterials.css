@@ -4,14 +4,12 @@
 .event-materials > summary > svg:last-child { margin-left: auto; }
 .event-materials[open] > summary > svg:last-child { transform: rotate(180deg); }
 .event-materials-body { display: grid; gap: 5px; padding-top: 8px; }
-.event-materials-body h4, .event-materials-body p { margin: 0; }
+.event-materials-body p { margin: 0; }
 .event-materials-body p, .event-materials-files small { color: var(--text-2); font-size: var(--text-sm); line-height: 1.45; }
 .event-materials-body p[role="alert"] { color: var(--danger); }
-.event-materials-row, .event-materials-actions { display: flex; align-items: center; gap: 6px; }
-.event-materials-row { justify-content: space-between; }
+.event-materials-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .event-materials-row > :first-child { min-width: 0; overflow-wrap: anywhere; }
 .event-materials-row .ui-icon-btn { flex-shrink: 0; }
-.event-materials-actions { flex-shrink: 0; }
 .event-materials-files { margin: 3px 0; padding: 0; list-style: none; }
 .event-materials-files li { display: grid; grid-template-columns: auto minmax(0, 1fr) fit-content(46%); align-items: baseline; gap: 6px; padding: 3px 0; }
 .event-materials-files small { text-align: right; overflow-wrap: anywhere; }

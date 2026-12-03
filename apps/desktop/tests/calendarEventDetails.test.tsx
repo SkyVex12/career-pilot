@@ -30,6 +30,30 @@ const none = { call_context: null, target_label: null, material_labels: [] };
 const saved = { call_context: context, target_label: "Acme Studio", material_labels: ["Budget brief"] };
 const callbacks = () => ({ onClose: vi.fn(), onEdit: vi.fn(), onStart: vi.fn(), onSaved: vi.fn() });
 
+it("opens the local call's setup and confirms before deleting its current version", async () => {
+  const scope = { accountScope: "11", profile: null };
+  const id = "8445c056-1cd8-47c1-b4f8-4e19cd049913";
+  const path = "/calendars/appointments/" + id;
+  const slot = { ...event, provider: "coruby" as const, calendar_id: "local", instance_id: id, title: "Planning call" };
+  const props = callbacks();
+  ipc.api("GET", /^\/calendars\/appointments\/[^/]+$/, () => ({ ...slot, ...saved, setup_version: "r/2" }));
+  ipc.api("DELETE", /^\/calendars\/appointments\/[^/]+$/, () => null);
+  render(<CalendarEventDetails event={slot} {...props} workspaceScope={scope} />);
+  expect(await screen.findByRole("heading", { name: "Work at Acme Studio" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Calendar invitation" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Edit setup" }));
+  expect(props.onEdit).toHaveBeenCalledWith(expect.objectContaining({ title: slot.title, start: slot.start,
+    end: slot.end, instance_id: id, context, setup_version: "r/2" }));
+  await userEvent.click(screen.getByRole("button", { name: "Delete calendar call" }));
+  const confirm = screen.getByRole("button", { name: "Delete call" });
+  expect(ipc.apiCalls("DELETE")).toHaveLength(0);
+  await userEvent.click(confirm);
+  await waitFor(() => expect(props.onClose).toHaveBeenCalledTimes(1));
+  expect(props.onSaved).toHaveBeenCalledTimes(1);
+  expect(ipc.apiCalls().map(c => c.path)).toEqual([path, path + "?expected_setup_version=r%2F2"]);
+  expect(ipc.calls.filter(c => c.cmd === "api_call").every(c => (c.args.workspaceScope as typeof scope)?.accountScope === scope.accountScope)).toBe(true);
+});
+
 it("opens recurring setup immediately while the original invitation and saved setup are still loading", () => {
   const props = callbacks();
   ipc.api("GET", apiEvent, () => new Promise(() => {}));

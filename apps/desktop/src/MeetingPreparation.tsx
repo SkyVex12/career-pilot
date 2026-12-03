@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { POLL_READ, request as api } from "./api";
+import { POLL_READ, request as api, type WorkspaceRequestScope } from "./api";
 import { Banner, Button, Card, Checkbox, ConfirmDialog, Field, IconButton, PageHeader, Select, SkeletonList, Spinner, Textarea } from "./ui";
 import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import { SyncedCalendar } from "./SyncedCalendar";
-import { notifyCalendarChanged } from "./calendarEvents";
+import { notifyCalendarChanged, type CalendarSlot } from "./calendarEvents";
 import type { AccessResult, EventAccess, EventPermission } from "./CalendarEventMaterials";
 import type { CalendarCallContext, CalendarEditTarget } from "./CalendarEventActions";
 import { CalendarConnectionCards, accountKey, providerName, type CalendarConnection as Connection } from "./CalendarConnectionCards";
@@ -28,34 +28,19 @@ function earliestDeadline(watches: Map<string, AuthorizationWatch>) {
 }
 const consentLifetime = 10 * 60_000;
 const syncCooldown = 5 * 60_000;
+type SyncMode = "use" | "manual";
+type SyncOutcome = "in-progress" | void;
+const syncInProgress = "A calendar sync is already running. Showing the last saved events.";
 const connectionsPath = "/calendars?all_accounts=true";
 
-function calendarPath(provider: string, action = "", connectionId?: string | null) {
-  return `/calendars/${provider}${action}${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`;
+function calendarPath(provider: string, action = "", connectionId?: string | null, params?: Record<string, string>) {
+  const query = new URLSearchParams(connectionId ? { connection_id: connectionId, ...params } : params);
+  return `/calendars/${provider}${action}${query.size ? `?${query}` : ""}`;
 }
 
-function nextSync(c: Connection, localDeadline = 0) {
-  const remote = c.next_sync_at === undefined && c.last_sync_at
-    ? Date.parse(c.last_sync_at) + syncCooldown : Date.parse(c.next_sync_at ?? "");
-  return Math.max(localDeadline, remote || 0);
-}
-
-function SyncButton({ until, disabled, onSync }: { until: number; disabled: boolean; onSync: () => void }) {
-  const [, update] = useState(0);
-  useEffect(() => {
-    const remaining = until - Date.now();
-    if (remaining <= 0) return;
-    const timer = window.setTimeout(() => update(value => value + 1), remaining);
-    return () => window.clearTimeout(timer);
-  }, [until]);
-  const cooling = until > Date.now();
-  const label = cooling
-    ? `Sync available at ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
-    : "Sync calendar";
-  return <>
-    <IconButton label={label} icon={<Icon name="refresh" size={17} />} disabled={disabled || cooling} onClick={onSync} />
-    {cooling && <small className="ui-field-hint">{label}</small>}
-  </>;
+function nextAutomaticSync(c: Connection, localDeadline = 0) {
+  const lastSync = Date.parse(c.last_sync_at ?? "");
+  return Math.max(localDeadline, Date.parse(c.next_sync_at ?? "") || 0, (lastSync + syncCooldown) || 0);
 }
 type Application = { application_id: string; company: string; job_title: string };
 type SavedSession = { id: string; title: string; started_at: string };
@@ -67,7 +52,9 @@ type Preparation = {
 };
 type PreparationResponse = { items: Preparation[]; connections: { connection_id: string; provider: string }[]; applications?: Application[]; saved_sessions?: SavedSession[] };
 
-export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 0, standalone = false, reminderError = false }: {
+export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, workspaceScope, savedRevision = 0, standalone = false, reminderError = false }: {
+  workspaceScope?: WorkspaceRequestScope;
+  onCreate?: (slot: CalendarSlot) => void;
   reminderError?: boolean;
   onEdit?: (event: CalendarEditTarget) => void;
   savedRevision?: number;
@@ -83,6 +70,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
   const busy = refreshing || changing;
   const [loading, setLoading] = useState(false), [loaded, setLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [accountSyncNotice, setAccountSyncNotice] = useState<{ key: string; message: string } | null>(null);
   const [disconnect, setDisconnect] = useState<Connection | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [watchUntil, setWatchUntil] = useState(0);
@@ -101,7 +89,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
   const currentConnections = useRef(connections);
   currentConnections.current = connections;
   const cooldowns = useRef(new Map<string, number>());
-  const syncTasks = useRef(new Map<string, Promise<void>>());
+  const syncTasks = useRef(new Map<string, Promise<SyncOutcome>>());
   const refreshFlight = useRef<number | null>(null), actionRunning = useRef(false);
   const pendingStatusRead = useRef(false);
   const polling = useRef(false);
@@ -182,24 +170,27 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     }));
     return { finished, regularConnection, sharedRefreshed: sharedReady.length > 0 };
   }, [saveSelection, setAccess, setSelectionIssue]);
-  const syncAccount = useCallback((c: Connection) => {
+  const syncAccount = useCallback((c: Connection, mode: SyncMode) => {
     const key = accountKey(c);
     const existing = syncTasks.current.get(key);
     if (existing) return existing;
-    const pending = api<SelectionResult & { next_sync_at?: string | null }>("POST", calendarPath(c.provider, "/sync", c.connection_id))
+    const path = calendarPath(c.provider, "/sync", c.connection_id, mode === "manual" ? { manual: "true" } : undefined);
+    const pending = api<SelectionResult & { next_sync_at?: string | null; sync_in_progress?: boolean }>("POST", path)
       .then(result => {
+        if (result?.sync_in_progress) return "in-progress" as const;
+        if (alive.current) setAccountSyncNotice(previous => previous?.key === key ? null : previous);
         notifyCalendarChanged();
         cooldowns.current.set(key, Date.parse(result?.next_sync_at ?? "") || Date.now() + syncCooldown);
         if (alive.current && result?.selection_synced) setSelectionIssue(key, result.sync_warning, result.outlook_shared_consent_required);
       }).catch((failure: unknown) => {
         if (!/\bHTTP 429\b/.test(String(failure))) throw failure;
         cooldowns.current.set(key, Date.now() + syncCooldown);
-        if (!/cooldown|recently refreshed/i.test(String(failure))) throw failure;
+        if (mode === "manual" || !/Calendar sync is on cooldown|Calendar was recently refreshed/i.test(String(failure))) throw failure;
       }).finally(() => { syncTasks.current.delete(key); });
     syncTasks.current.set(key, pending);
     return pending;
   }, [setSelectionIssue]);
-  const reload = useCallback(async (refresh = false, syncMode?: "use" | "manual") => {
+  const reload = useCallback(async (refresh = false, syncMode?: SyncMode) => {
     if (refreshFlight.current !== null) {
       if (!syncMode) pendingStatusRead.current = true;
       return false;
@@ -229,9 +220,9 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       const now = Date.now();
       const eligible = items.filter(c => c.available && c.connected && c.status !== "reauth_required"
         && !waiting.current.has(accountKey(c))
-        && c.selected_calendars.length > 0 && nextSync(c, cooldowns.current.get(accountKey(c))) <= now
-        && (syncMode === "manual" || !c.last_sync_at || Date.parse(c.last_sync_at) + syncCooldown <= now));
-      const results = await Promise.allSettled(eligible.map(syncAccount));
+        && c.selected_calendars.length > 0
+        && (syncMode === "manual" || nextAutomaticSync(c, cooldowns.current.get(accountKey(c))) <= now));
+      const results = await Promise.allSettled(eligible.map(c => syncAccount(c, syncMode)));
       if (!current()) return false;
       if (syncMode === "manual" || eligible.length) setRefreshKey(value => value + 1);
       if (eligible.length) pendingStatusRead.current = true;
@@ -243,8 +234,10 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       const failures = results.flatMap((result, index) => result.status === "rejected"
         ? [eligible[index].account_label || providerName(eligible[index].provider)] : []);
       if (failures.length) setNotice("Couldn’t sync " + failures.join(", ") + ". Showing the last saved events.");
-      else if (syncMode === "manual" || eligible.length) {
-        setNotice(previous => previous?.startsWith("Couldn\u2019t sync ") ? null : previous);
+      else if (syncMode === "manual" && results.some(result => result.status === "fulfilled" && result.value === "in-progress")) {
+        setNotice(syncInProgress);
+      } else if (syncMode === "manual" || eligible.length) {
+        setNotice(previous => previous === syncInProgress || previous?.startsWith("Couldn\u2019t sync ") ? null : previous);
       }
       return true;
     } catch (e) { if (current()) setError(String(e)); return false; }
@@ -389,8 +382,14 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     else if (pending.kind !== permission) setAccess(id, permission, "failed", "Finish the current sign-in before requesting another permission.");
   };
   const sync = (c: Connection) => run(async () => {
-    await syncAccount(c);
-    if (alive.current) setRefreshKey(value => value + 1);
+    try {
+      const outcome = await syncAccount(c, "manual");
+      if (!alive.current) return;
+      if (outcome === "in-progress") setAccountSyncNotice({ key: accountKey(c), message: syncInProgress });
+      setRefreshKey(value => value + 1);
+    } catch (failure) {
+      if (alive.current) setAccountSyncNotice({ key: accountKey(c), message: String(failure) });
+    }
   });
   const providers = Object.fromEntries(preparation.connections.map(c => [c.connection_id, c.provider]));
   const connected = connections.filter(c => c.connected && !["reauth_required", "error"].includes(c.status)).length;
@@ -416,7 +415,6 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
     const signInHint = needsReadConsent
       ? "Microsoft will ask for permission to read your calendars. Approve access, then choose which calendars to sync."
       : c.last_error || "Sign in to give CoRuby read-only access, then choose your calendars.";
-    const until = nextSync(c, cooldowns.current.get(key));
     const issue = selectionFeedback[key];
     const feedback = issue?.needsConsent && (!c.selected_calendars.length || c.shared_calendars_granted || c.outlook_shared_consent_required === false) ? undefined : issue;
     const canAllowShared = c.provider === "outlook" && c.connected && c.available && c.selected_calendars.length > 0
@@ -434,6 +432,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
             : c.selected_calendars.filter(id => id !== calendar.id)))} />)}
         </div>
       </div>}
+      {accountSyncNotice?.key === key && <p className="ui-field-hint" role="status">{accountSyncNotice.message}</p>}
       {(feedback || canAllowShared) && <div className="calendar-shared-access">
         <p className="ui-field-hint" id={hintId + "-shared"} role="status">
           {feedback?.message || "Microsoft needs permission to sync your selected shared calendars."}
@@ -450,7 +449,8 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
           icon={<Icon name="close" size={16} />}>{watch.attemptId ? "Cancel sign-in" : "Stop waiting"}</Button>}
         {canConnect && !waitingForBrowser && <IconButton label={connectLabel} variant="subtle" icon={<Icon name={needsReadConsent ? "shield" : "link"} size={17} />}
           aria-describedby={hintId} disabled={busy || loading} onClick={() => void connect(c)} />}
-        {!standalone && c.available && c.connected && !canConnect && <SyncButton until={until} disabled={busy || loading} onSync={() => void sync(c)} />}
+        {c.available && c.connected && !canConnect && !waitingForBrowser && <IconButton label="Sync calendar"
+          icon={<Icon name="refresh" size={17} />} disabled={busy || loading} onClick={() => void sync(c)} />}
         {(c.connected || c.connection_id) && !waitingForBrowser && <IconButton label={c.connected ? "Disconnect" : "Cancel connection"}
           icon={<Icon name={c.connected ? "unlink" : "close"} size={17} />} disabled={busy || loading} onClick={() => setDisconnect(c)} />}
       </div>}
@@ -466,7 +466,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, savedRevision = 
       {error && <Banner tone="danger" title="Calendar could not be loaded" action={<IconButton label="Retry loading calendar" icon={<Icon name="refresh" size={17} />}
         disabled={busy || loading} onClick={() => void run(async () => {})} />}>{error}</Banner>}
       {notice && <Banner tone="info">{notice}</Banner>}
-      {standalone && <SyncedCalendar refreshKey={refreshKey + savedRevision} onEdit={onEdit} refreshing={busy || loading}
+      {standalone && <SyncedCalendar refreshKey={refreshKey + savedRevision} workspaceScope={workspaceScope} onEdit={onEdit} onCreate={onCreate} refreshing={busy || loading}
         invitationAccess={invitationAccess} onAllowDetails={allowDetails}
         onRefresh={() => void reload(true, "manual")} onStart={onStart} onContextSaved={() => void reload(true)} />}
       {loading && !loaded && <SkeletonList rows={2} label="Loading calendars" />}

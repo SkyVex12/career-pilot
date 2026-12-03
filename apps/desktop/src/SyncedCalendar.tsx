@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import { request as api } from "./api";
+import { request as api, type WorkspaceRequestScope } from "./api";
 import { useDataActivity } from "./usePolling";
 import "./syncedCalendar.css";
 
@@ -12,21 +12,35 @@ import { IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import {
   dayFormat, monthFormat, weekdayFormat, dateKey, offsetDay, eventTime,
-  eventKey, eventLabel, sourceKey, eventsByDay, type CalendarEvent,
+  calendarChangedEvent, eventKey, eventLabel, eventSource, sourceKey, eventsByDay, calendarSlot, type CalendarEvent, type CalendarSlot,
 } from "./calendarEvents";
 
 const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 const weekFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
 
-export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onEdit, onContextSaved, invitationAccess, onAllowDetails }: {
+export function SyncedCalendar({ refreshKey, workspaceScope, onRefresh, refreshing, onStart, onEdit, onCreate, onContextSaved, invitationAccess, onAllowDetails }: {
+  workspaceScope?: WorkspaceRequestScope;
+  onCreate?: (slot: CalendarSlot) => void;
   invitationAccess?: Record<string, EventAccess>; onAllowDetails?: (connectionId: string, permission?: EventPermission) => void;
   onEdit?: (event: CalendarEditTarget) => void;
   refreshKey: number; onRefresh: () => void; refreshing: boolean;
   onStart?: (title: string, context: CalendarCallContext) => void; onContextSaved?: () => void;
 }) {
   const active = useDataActivity();
+  const accountScope = workspaceScope?.accountScope, profile = workspaceScope?.profile ?? null;
+  const scope = useMemo(() => accountScope == null ? undefined : { accountScope, profile }, [accountScope, profile]);
   const titleId = useId();
   const [selected, setSelected] = useState(() => offsetDay(new Date(), 0));
+  useEffect(() => {
+    const focusAppointment = (event: Event) => {
+      const start = (event as CustomEvent<{ focusDate?: string }>).detail?.focusDate;
+      if (!start) return;
+      const day = new Date(start.length === 10 ? start + "T00:00:00" : start);
+      if (Number.isFinite(day.getTime())) setSelected(offsetDay(day, 0));
+    };
+    window.addEventListener(calendarChangedEvent, focusAppointment);
+    return () => window.removeEventListener(calendarChangedEvent, focusAppointment);
+  }, []);
   const [view, setView] = useState<"month" | "week">("month");
   const agendaTitle = useRef<HTMLHeadingElement>(null);
   const [agendaFocus, setAgendaFocus] = useState(false);
@@ -41,11 +55,11 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onE
     if (!active) return;
     let current = true;
     setFailed(false);
-    void api<{ items: CalendarEvent[] }>("GET", "/calendars/events", undefined, { refresh: true }).then(response => {
+    void api<{ items: CalendarEvent[] }>("GET", "/calendars/events", undefined, { refresh: true, workspaceScope: scope }).then(response => {
       if (current) { setEvents(response.items); setLoaded(true); }
     }).catch(() => { if (current) setFailed(true); });
     return () => { current = false; };
-  }, [active, refreshKey, retry]);
+  }, [active, refreshKey, retry, scope]);
 
   const year = selected.getFullYear(), month = selected.getMonth();
   const weekStart = offsetDay(selected, -selected.getDay()).getTime();
@@ -117,7 +131,8 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onE
       </div>
     </div>
     <div className={"synced-content synced-content-" + view}>
-      {view === "week" ? <CalendarWeek days={days} byDay={byDay} colors={colors} selectedKey={selectedKey} onSelectDay={openAgenda} /> :
+      {view === "week" ? <CalendarWeek days={days} byDay={byDay} colors={colors} selectedKey={selectedKey} onSelectDay={openAgenda}
+        onCreate={onCreate && (slot => { setSelected(offsetDay(new Date(slot.start), 0)); onCreate(slot); })} /> :
       <div className="synced-grid" role="group" aria-label={period}>
         {days.slice(0, 7).map(day => <div className="synced-weekday" key={day.getDay()}>{weekdayFormat.format(day)}</div>)}
         {days.map(day => {
@@ -131,6 +146,7 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onE
               aria-current={key === today ? "date" : undefined} aria-pressed={selectedDay}
               ref={selectedDay ? selectedButton : undefined} tabIndex={selectedDay ? 0 : -1}
               aria-controls={titleId + "-agenda"} onClick={() => count > 2 ? openAgenda(day) : setSelected(day)}
+              onDoubleClick={onCreate ? () => onCreate(calendarSlot(day)) : undefined}
               onKeyDown={event => navigateDay(event, day)}>
               <span className="synced-date">{day.getDate()}</span>
             </button>
@@ -151,7 +167,10 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onE
         })}
       </div>}
       <section id={titleId + "-agenda"} className="synced-agenda" aria-label="Day agenda">
-        <h3 ref={agendaTitle} tabIndex={-1}>{dayFormat.format(selected)}</h3>
+        <div className="synced-agenda-heading"><h3 ref={agendaTitle} tabIndex={-1}>{dayFormat.format(selected)}</h3>
+          {onCreate && <IconButton size="sm" label="Schedule a call" icon={<Icon name="plus" size={16} />}
+            onClick={() => onCreate(calendarSlot(selected))} />}
+        </div>
         {failed && <p role="status">Couldn’t refresh synced events. <IconButton size="sm" label="Retry synced events" icon={<Icon name="refresh" size={15} />} onClick={() => setRetry(v => v + 1)} /></p>}
         {!failed && !loaded && <p role="status">Loading calendar…</p>}
         {loaded && !agenda.length && <p>No synced events for this day.</p>}
@@ -161,13 +180,13 @@ export function SyncedCalendar({ refreshKey, onRefresh, refreshing, onStart, onE
             aria-label={eventLabel(event)} title={event.is_recurring ? "Recurring event" : undefined} onClick={() => setDetailKey(eventKey(event))}>
             {event.is_recurring && <Icon name="repeat" size={13} />}<strong>{event.title || "Untitled event"}</strong>
           </button>
-            <span className="synced-source">{event.calendar_name} · {event.account_label || (event.provider === "google" ? "Google" : "Outlook")}</span>
+            <span className="synced-source">{eventSource(event)}</span>
           </div>
-          <CalendarEventActions event={event} onStart={onStart} onEdit={onEdit} onSaved={refreshContext} />
+          <CalendarEventActions event={event} workspaceScope={scope} onStart={onStart} onEdit={onEdit} onSaved={refreshContext} />
         </li>)}</ul>}
       </section>
     </div>
-    {active && detailEvent && <CalendarEventDetails key={detailKey} event={detailEvent}
+    {active && detailEvent && <CalendarEventDetails key={detailKey} event={detailEvent} workspaceScope={scope}
       invitationAccess={invitationAccess?.[detailEvent.connection_id]} onAllowDetails={onAllowDetails} authorizingDisabled={refreshing}
       onClose={() => setDetailKey(null)} onEdit={onEdit} onStart={onStart} onSaved={refreshContext} />}
   </section>;

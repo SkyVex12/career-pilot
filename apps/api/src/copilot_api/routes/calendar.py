@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal, Self, cast
 from uuid import UUID
 
 import httpx2
-from fastapi import APIRouter, Header, HTTPException, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Response
 from fastapi.responses import HTMLResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -22,6 +22,7 @@ from copilot_api.calendar_series_setup import (
     next_setup_revision,
     save_series_rule,
 )
+from copilot_api.calendar_sync import run_sync
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.routes.consent_view import prefers_html
 from copilot_core import calendars, profiles, seats, workplace
@@ -462,6 +463,8 @@ def snapshot_time(event: dict[str, Any], boundary: Literal["start", "end"]) -> s
 
 @router.get("/calendars/events")
 async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict[str, Any]:
+    from copilot_api.routes.calendar_appointments import profile_appointments
+
     items: list[dict[str, Any]] = []
     async with svc.tx(account) as conn:
         for row in await connection_rows(conn, account.user_id, all_accounts=True):
@@ -498,6 +501,7 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                         "is_recurring": bool(event["series_id"]) if "series_id" in event else None,
                     }
                 )
+        items.extend(await profile_appointments(svc, conn, account.user_id, user.user_id))
     if any(item["call_context"] for item in items):
         async with svc.tx(user) as conn:
             visible = await visible_call_contexts(conn, [item["call_context"] for item in items])
@@ -518,6 +522,8 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
 async def interview_reminders(
     svc: SvcDep, account: AccountDep, response: Response
 ) -> dict[str, Any]:
+    from copilot_api.routes.calendar_appointments import appointment_reminders
+
     response.headers["Cache-Control"] = "private, no-store"
     items: list[dict[str, Any]] = []
     candidates: dict[UUID, list[tuple[dict[str, Any], str, tuple[str, str] | None]]] = {}
@@ -573,6 +579,8 @@ async def interview_reminders(
                         candidates.setdefault(profile_id, []).append(
                             (item, mode, target_key(target))
                         )
+
+        await appointment_reminders(svc, conn, account.user_id, items, candidates)
 
     for profile_id, prepared in candidates.items():
         # Validate the referenced application/company under its workspace's normal RLS.
@@ -976,7 +984,13 @@ def synced_calendar_ids(cache: dict[str, Any]) -> set[str]:
 
 
 async def refresh_selected(
-    svc: Services, account: Principal, row: Any, *, fill_only: bool
+    svc: Services,
+    account: Principal,
+    row: Any,
+    *,
+    fill_only: bool,
+    user: Principal,
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     provider, row_id = row["provider"], row["id"]
     async with provider_http() as http:
@@ -1003,6 +1017,7 @@ async def refresh_selected(
         now = datetime.now(UTC)
         changed = False
         fetched = False
+        refreshed_events: list[dict[str, Any]] = []
         temporary_failure: CalendarError | None = None
         warning = None
         if shared_grant is True:
@@ -1035,7 +1050,11 @@ async def refresh_selected(
                 )
             except CalendarError as failure:
                 if not failure.event_access_denied:
-                    if failure.reauthorize or (not fill_only and not failure.temporary):
+                    if (
+                        failure.reauthorize
+                        or failure.status == 429
+                        or (not fill_only and not failure.temporary)
+                    ):
                         raise
                     warning = str(failure)
                     if not fill_only:
@@ -1066,6 +1085,7 @@ async def refresh_selected(
                     changed = True
                     break
                 events = retained + incoming
+                refreshed_events.extend(incoming)
                 covered.add(calendar_id)
                 needs_consent.discard(calendar_id)
                 fetched = True
@@ -1108,6 +1128,12 @@ async def refresh_selected(
             synced_at,
             warning,
         )
+    if refreshed_events:
+        from copilot_api.routes.calendar_materials import sync_selected_materials
+
+        background_tasks.add_task(
+            sync_selected_materials, svc, account, user, provider, row_id, refreshed_events
+        )
     return {**result, "event_count": len(events), "synced_at": now}
 
 
@@ -1118,9 +1144,12 @@ async def select_calendars(
     svc: SvcDep,
     account: AccountDep,
     user: UserDep,
+    background_tasks: BackgroundTasks,
     connection_id: UUID | None = None,
 ) -> dict[str, Any]:
-    return await update_selection(provider, body.calendar_ids, svc, account, connection_id)
+    return await update_selection(
+        provider, body.calendar_ids, svc, account, connection_id, user, background_tasks
+    )
 
 
 @router.post("/calendars/{provider}/selection/retry")
@@ -1129,9 +1158,12 @@ async def retry_calendar_selection(
     svc: SvcDep,
     account: AccountDep,
     user: UserDep,
+    background_tasks: BackgroundTasks,
     connection_id: UUID | None = None,
 ) -> dict[str, Any]:
-    return await update_selection(provider, None, svc, account, connection_id)
+    return await update_selection(
+        provider, None, svc, account, connection_id, user, background_tasks
+    )
 
 
 async def update_selection(
@@ -1140,6 +1172,8 @@ async def update_selection(
     svc: Services,
     account: Principal,
     connection_id: UUID | None,
+    user: Principal,
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     async with svc.tx(account) as conn:
         row = await connection(conn, provider, account.user_id, connection_id, lock=True)
@@ -1187,7 +1221,9 @@ async def update_selection(
             "sync_warning": row["last_error"] or "Connect the calendar to sync events.",
         }
     try:
-        return await refresh_selected(svc, account, row, fill_only=True)
+        return await refresh_selected(
+            svc, account, row, fill_only=True, user=user, background_tasks=background_tasks
+        )
     except CalendarError as failure:
         if failure.reauthorize:
             await mark_failed(
@@ -1215,24 +1251,34 @@ async def sync(
     svc: SvcDep,
     account: AccountDep,
     user: UserDep,
+    background_tasks: BackgroundTasks,
     connection_id: UUID | None = None,
+    manual: bool = False,
 ) -> dict[str, Any]:
     config_of(provider)
     async with svc.tx(account) as conn:
         original = await connection(conn, provider, account.user_id, connection_id)
-    key = f"calendar:sync:{original['id']}"
-    if not await svc.valkey.set(key, "1", ex=300, nx=True):
-        remaining = max(1, int(await svc.valkey.ttl(key)))
-        raise HTTPException(
-            429, "Calendar sync is on cooldown", headers={"Retry-After": str(remaining)}
-        )
-    try:
-        result = await refresh_selected(svc, account, original, fill_only=False)
-    except CalendarError as failure:
-        await mark_failed(
-            svc, account, original["id"], failure, expected_updated_at=original["updated_at"]
-        )
-        raise HTTPException(failure.status, str(failure)) from failure
+
+    async def refresh() -> dict[str, Any]:
+        try:
+            return await refresh_selected(
+                svc,
+                account,
+                original,
+                fill_only=False,
+                user=user,
+                background_tasks=background_tasks,
+            )
+        except CalendarError as failure:
+            await mark_failed(
+                svc, account, original["id"], failure, expected_updated_at=original["updated_at"]
+            )
+            headers = {"Retry-After": str(failure.retry_after)} if failure.retry_after else None
+            raise HTTPException(failure.status, str(failure), headers=headers) from failure
+
+    result = await run_sync(
+        svc.valkey, original["id"], manual, list(original["selected_calendars"]), refresh
+    )
     return {**result, "next_sync_at": await next_sync(svc, original["id"])}
 
 
@@ -1589,6 +1635,21 @@ async def event_context_detail(
     }
 
 
+def validate_launch_language(svc: Services, submitted: dict[str, Any] | None) -> None:
+    if submitted and "spoken_language" in submitted:
+        language = submitted["spoken_language"]
+        try:
+            validate_language(language, svc.settings.verified_call_languages)
+            if not recognition_supported(
+                language, svc.settings.deepgram_model, svc.settings.stt_providers
+            ):
+                raise ValueError(
+                    "Selected language is unavailable on the configured recognition paths."
+                )
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+
 @router.put("/calendars/{provider}/context")
 async def save_context(
     provider: Provider,
@@ -1607,18 +1668,7 @@ async def save_context(
     submitted = (
         body.call_context.model_dump(mode="json", exclude_unset=True) if body.call_context else None
     )
-    if submitted and "spoken_language" in submitted:
-        language = submitted["spoken_language"]
-        try:
-            validate_language(language, svc.settings.verified_call_languages)
-            if not recognition_supported(
-                language, svc.settings.deepgram_model, svc.settings.stt_providers
-            ):
-                raise ValueError(
-                    "Selected language is unavailable on the configured recognition paths."
-                )
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
+    validate_launch_language(svc, submitted)
     async with svc.tx(user) as conn:
         if submitted and (await visible_call_contexts(conn, [submitted]))[0] != submitted:
             raise HTTPException(
