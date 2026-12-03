@@ -531,10 +531,15 @@ body {
 }
 .ui-menu-floating {
   z-index: calc(var(--layer-popup) + 20);
-  width: 12rem;
-  min-width: 0;
+  width: max-content;
+  min-width: min(9rem, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
   overflow: auto;
   overscroll-behavior: contain;
+}
+/* Focus moves here as soon as positioning reveals the menu. */
+.ui-menu-floating, .ui-menu-floating * {
+  transition-property: none;
 }
 .ui-menu-item {
   display: flex;

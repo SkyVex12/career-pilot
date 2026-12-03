@@ -160,7 +160,10 @@ export function MenuList({ label, id, items, button, close, align = "end", float
     els[(i + els.length) % els.length].focus({ preventScroll: true });
   };
   useLayoutEffect(() => {
-    if (!floating || position.visibility === "visible") focusItem(0);
+    if (!floating) { focusItem(0); return; }
+    if (position.visibility !== "visible") return;
+    const frame = requestAnimationFrame(() => focusItem(0));
+    return () => cancelAnimationFrame(frame);
   }, [floating, position.visibility]);
   useEffect(() => {
     if (floating) return;

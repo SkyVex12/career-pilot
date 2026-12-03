@@ -18,6 +18,7 @@ const guest = { email: "sam@example.com", name: "Sam Rivera", screen: true, cont
 const options = { answer_style: "paragraph" as const, response_length: "concise" as const,
   spoken_language: "es", store_transcript: false, guests: [guest] };
 const standup: CalendarCallContext = { mode: "standup", employer_id: company.id, agenda: "Team updates", material_ids: ["plan"], ...options };
+const legacyFollowingSetup = { call_context: standup, is_recurring: true, supports_series_setup: true, setup_scope: "following" };
 
 function routes() {
   ipc.handle("get_settings", () => settingsView());
@@ -65,16 +66,13 @@ it("loads only the selected account and occurrence when Add opens its call setup
 
 describe.each([
   { scope: "occurrence", label: "This event", notice: "You’re editing this event." },
-  { scope: "following", label: "This and future events", notice: "You’re editing this and future events in this series." },
   { scope: "series", label: "Entire series", notice: "You’re editing the entire series." },
 ])("editing a recurring event with scope $scope", ({ scope, label, notice }) => {
   it.each(["Save context", "Remove context"])("applies the displayed scope on %s", async action => {
     routes();
     const user = userEvent.setup();
     const done = vi.fn();
-    ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
-      call_context: standup, is_recurring: true, supports_series_setup: true, setup_scope: "series",
-    }));
+    ipc.api("GET", /^\/calendars\/outlook\/context$/, () => legacyFollowingSetup);
     ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
     function EditorFlow() {
       const [target, setTarget] = useState<CalendarEditTarget | null>(null);
@@ -84,6 +82,7 @@ describe.each([
     render(<EditorFlow />);
     await user.click(screen.getByRole("button", { name: "Edit call context" }));
     const choice = await screen.findByRole("menuitem", { name: label });
+    expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual(["This event", "Entire series"]);
     expect(screen.queryByRole("heading", { name: event.title })).toBeNull();
     await user.click(choice);
     expect(await screen.findByText(notice)).toBeVisible();
@@ -99,6 +98,15 @@ describe.each([
     expect(starts()).toHaveLength(0);
     expect(invites()).toHaveLength(0);
   });
+});
+
+it("starts a call inherited from a previously saved following rule", async () => {
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => legacyFollowingSetup);
+  const onStart = vi.fn();
+  render(<CalendarEventActions event={{ ...event, is_recurring: true, call_context: standup }} onStart={onStart} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title, standup));
+  expect(ipc.apiCalls("PUT")).toHaveLength(0);
 });
 
 it("keeps a confirmed single event occurrence-only even if its earlier snapshot looked recurring", async () => {

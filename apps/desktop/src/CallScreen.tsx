@@ -2,7 +2,7 @@ import { RESPONSE_LENGTHS, saveSessionAnswers, useAnswerStyle, useResponseLength
 import { NotificationVisibility } from "./ui/NotificationScope";
 import { CompanionDevices } from "./CompanionDevices";
 import { prepareForRealCall } from "./practiceAudio";
-import { saveEventCallContext, type CalendarCallContext, type CalendarEditTarget, type CalendarSetupScope } from "./CalendarEventActions";
+import { saveEventCallContext, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 // The Call screen (docs/design/ui-proposal.md, "Call"): one screen in four states.
 // - setup: what a new user still needs (sign in, the Career-OS link when the stage requires it,
 //   a resume, an audio check), each step with its own action;
@@ -55,9 +55,8 @@ const ANSWER_STYLES = [
   ["paragraph", "Paragraph"],
 ] as const;
 
-const CALENDAR_EDIT_NOTICE: Record<CalendarSetupScope, string> = {
+const CALENDAR_EDIT_NOTICE = {
   occurrence: "You’re editing this event.",
-  following: "You’re editing this and future events in this series.",
   series: "You’re editing the entire series.",
 };
 

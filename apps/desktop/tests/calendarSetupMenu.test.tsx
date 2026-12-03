@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { CalendarEventActions } from "../src/CalendarEventActions";
@@ -18,10 +18,14 @@ it("opens the scope menu inside event details and returns focus there when dismi
     <CalendarEventActions showLabels event={event} onEdit={onEdit} onStart={vi.fn()} />
   </Dialog>);
   const dialog = screen.getByRole("dialog"), edit = within(dialog).getByRole("button", { name: "Edit setup" });
+  vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue(new DOMRect(40, 70, 500, 360));
+  vi.spyOn(edit, "getBoundingClientRect").mockReturnValue(new DOMRect(220, 150, 90, 30));
   await user.click(edit);
   const menu = await within(dialog).findByRole("menu", { name: "Call setup scope" });
+  expect(menu).toHaveStyle({ position: "absolute", top: "116px" });
   expect(edit).toHaveAttribute("aria-controls", menu.id);
-  expect(within(menu).getByRole("menuitem", { name: "This event" })).toHaveFocus();
+  expect(within(menu).getAllByRole("menuitem").map(item => item.textContent)).toEqual(["This event", "Entire series"]);
+  await waitFor(() => expect(within(menu).getByRole("menuitem", { name: "This event" })).toHaveFocus());
   await user.keyboard("{End}");
   expect(within(menu).getByRole("menuitem", { name: "Entire series" })).toHaveFocus();
   await user.keyboard("{Escape}");
@@ -29,8 +33,10 @@ it("opens the scope menu inside event details and returns focus there when dismi
   expect(edit).toHaveAttribute("aria-expanded", "false");
   expect(onDialogChange).not.toHaveBeenCalled();
   expect(onEdit).not.toHaveBeenCalled();
-  await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
-  expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ instance_id: "monday", scope: "following", context }));
+  await user.keyboard("{ArrowDown}");
+  await waitFor(() => expect(screen.getByRole("menuitem", { name: "This event" })).toHaveFocus());
+  await user.keyboard("{ArrowDown}{Enter}");
+  expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ instance_id: "monday", scope: "series", context }));
 });
 
 it("keeps the chosen agenda event active when an earlier edit request finishes late", async () => {

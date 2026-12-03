@@ -25,10 +25,9 @@ type Event = {
   instance_id: string; title: string; is_recurring?: boolean | null; call_context?: CalendarCallContext | null;
 };
 
-export type CalendarSetupScope = "occurrence" | "following" | "series";
+export type CalendarSetupScope = "occurrence" | "series";
 const scopeOptions = [
   ["occurrence", "This event"],
-  ["following", "This and future events"],
   ["series", "Entire series"],
 ] as const;
 export type CalendarEditTarget = Omit<Event, "call_context" | "is_recurring"> & {
