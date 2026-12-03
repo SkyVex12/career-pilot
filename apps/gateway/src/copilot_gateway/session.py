@@ -831,6 +831,15 @@ class Session:
             self.sections_refresh_after = None
         self.sections_total = len(index.chunks)
         log.info("loaded %d document sections of employer %s", self.sections_total, eid)
+        if self.company_memory is not None and index.chunks:
+            # Prime the eligibility query before the first turn. Fast and deep answers can
+            # overlap on different pool connections, each with its own prepared statements.
+            first = {index.chunks[0].id}
+            wait = self.settings.memory_deep_wait_ms
+            await asyncio.gather(
+                self.company_memory.section_sources(first, wait),
+                self.company_memory.section_sources(first, wait),
+            )
 
     def _context_names(self) -> list[str]:
         """The company's names a question may point back at: its pack's keyterms and its
@@ -866,25 +875,21 @@ class Session:
         ):
             return []
         # Leave room for changes in approval since the worker published the warm copy.
-        candidates = want * 4
-        ranked = [index.search(text, candidates)]
-        names = self._context_names()
-        if knowledge.needs_context(text, names):
-            said = knowledge.context_names((call or self.conv.context()).recent, names)
-            if said:
-                ranked.append(index.search(f"{text} {' '.join(said)}", candidates))
+        ranked = knowledge.section_matches(
+            index, text, self._context_names(), (call or self.conv.context()).recent, want * 4
+        )
         wait_ms = s.memory_deep_wait_ms if deep else s.memory_fast_wait_ms
         deadline = time.monotonic() + wait_ms / 1000
         candidate_ids = {c.id for result in ranked for c, _ in result}
-        authorized = mem.section_sources(candidate_ids, wait_ms)
         vector: list[knowledge.LiveChunk] = []
         if deep:
             sources, ids = await asyncio.gather(
-                authorized, mem.section_ids(self._vector(text), want, wait_ms)
+                mem.section_sources(candidate_ids, wait_ms),
+                mem.section_ids(self._vector(text), want, wait_ms),
             )
             vector = [found for i in ids if (found := index.get(i)) is not None]
         else:
-            sources = await authorized
+            sources = await mem.fast_section_sources(text, candidate_ids, wait_ms)
         lists = [
             [
                 c
@@ -906,6 +911,8 @@ class Session:
                     )
             except (TimeoutError, *UNAVAILABLE, ValueError):
                 bodies = {}
+            if len(bodies) != len(missing) and self.sections_refresh_after is None:
+                self.sections_refresh_after = time.monotonic() + 10
             chunks = [
                 c if c.terms is None else bodies[c.id]
                 for c in chunks
@@ -1256,6 +1263,17 @@ class Session:
 
     def start_match(self, utterance: str) -> "asyncio.Task[object] | None":
         if self._memory_on() and self.company_memory is not None:
+            if self.sections is not None and self.settings.knowledge_fast_sections:
+                ranked = knowledge.section_matches(
+                    self.sections,
+                    utterance,
+                    self._context_names(),
+                    self.conv.context().recent,
+                    self.settings.knowledge_fast_sections * 4,
+                )
+                self.company_memory.prepare_sections(
+                    utterance, {c.id for result in ranked for c, _ in result}
+                )
             # Memory search starts with the detector, on the same text.
             self.company_memory.lookup(
                 utterance,
@@ -2582,12 +2600,15 @@ class Session:
         await asyncio.gather(*changing, return_exceptions=True)
         self.conv.close()
         if self.company_memory is not None:
-            memory_tasks = {
+            memory_tasks: set[asyncio.Task[Any]] = {
                 task
                 for lookup in self.company_memory.lookups.values()
                 for task in (lookup.fts, lookup.full)
                 if not task.done()
             }
+            pending_sections = self.company_memory.pending_sections
+            if pending_sections is not None and not pending_sections.task.done():
+                memory_tasks.add(pending_sections.task)
             self.company_memory.close()
             if memory_tasks:
                 _, pending = await asyncio.wait(memory_tasks, timeout=0.25)

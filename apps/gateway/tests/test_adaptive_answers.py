@@ -877,6 +877,7 @@ async def test_candidate_question_preload_refreshes_completed_memory_and_shares_
         SimpleNamespace(
             settings=settings_factory(answer_architecture=strategy),
             company_memory=retrieval,
+            sections=None,
             _memory_on=lambda: True,
             _vector=lambda text: None,
             spoken_language="en",

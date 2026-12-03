@@ -35,6 +35,15 @@ from copilot_core.workplace import Hit, search, vector_literal
 log = logging.getLogger(__name__)
 
 type VectorSource = Callable[[], Awaitable[list[float] | None]]
+SECTION_CANDIDATE_TTL_S = 1.0
+
+
+@dataclass
+class SectionLookup:
+    text: str
+    ids: set[UUID]
+    started: float
+    task: asyncio.Task[dict[UUID, float]]
 
 
 @dataclass
@@ -75,6 +84,7 @@ class CompanyMemory:
         self.cache_size = cache_size
         self.lookups: OrderedDict[str, Lookup] = OrderedDict()
         self.failures = 0
+        self.pending_sections: SectionLookup | None = None
 
     def lookup(
         self, text: str, vector: VectorSource | None, *, refresh_completed: bool = False
@@ -151,9 +161,41 @@ class CompanyMemory:
         return [], stats
 
     def close(self) -> None:
+        if self.pending_sections is not None:
+            self.pending_sections.task.cancel()
+            self.pending_sections = None
         for item in self.lookups.values():
             item.cancel()
         self.lookups.clear()
+
+    def prepare_sections(self, text: str, ids: set[UUID]) -> None:
+        """Start the fast pass's scoped read with this turn's detector."""
+        if self.pending_sections is not None:
+            self.pending_sections.task.cancel()
+            self.pending_sections = None
+        if ids:
+            task = asyncio.create_task(self.section_sources(ids, int(self.budget_s * 1000)))
+            self.pending_sections = SectionLookup(text, ids, time.monotonic(), task)
+
+    async def fast_section_sources(
+        self, text: str, ids: set[UUID], wait_ms: int
+    ) -> dict[UUID, float]:
+        pending = self.pending_sections
+        if pending is None:
+            return await self.section_sources(ids, wait_ms)
+        self.pending_sections = None
+        if (
+            pending.text != text
+            or pending.ids != ids
+            or time.monotonic() - pending.started > SECTION_CANDIDATE_TTL_S
+        ):
+            pending.task.cancel()
+            return await self.section_sources(ids, wait_ms)
+        try:
+            async with asyncio.timeout(wait_ms / 1000):
+                return await pending.task
+        except TimeoutError:
+            return {}
 
     async def section_sources(self, chunk_ids: set[UUID], wait_ms: int) -> dict[UUID, float]:
         """Verify only candidates from the warm index against current approved source revisions."""

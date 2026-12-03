@@ -341,6 +341,21 @@ def context_names(recent: str, names: Sequence[str]) -> list[str]:
     return [name for _, name in sorted(found, reverse=True)[:CONTEXT_MAX_NAMES]]
 
 
+def section_matches(
+    index: Index,
+    question: str,
+    names: Sequence[str],
+    recent: str,
+    limit: int,
+) -> list[list[tuple[LiveChunk, float]]]:
+    ranked = [index.search(question, limit)]
+    if needs_context(question, names):
+        said = context_names(recent, names)
+        if said:
+            ranked.append(index.search(f"{question} {' '.join(said)}", limit))
+    return ranked
+
+
 def excerpt(text: str, query: str, words: int) -> str:
     """The part of a section that best matches the question, for the short answer: the
     window of `words` words with the most query words in it."""

@@ -103,6 +103,7 @@ def complete_host() -> Any:
     obj.sections = None
     obj.sections_total = 0
     obj.sections_refresh_after = None
+    obj.company_memory = None
     obj.svc = SimpleNamespace(
         store=SimpleNamespace(get_knowledge=AsyncMock()),
         jobs=SimpleNamespace(send=AsyncMock()),

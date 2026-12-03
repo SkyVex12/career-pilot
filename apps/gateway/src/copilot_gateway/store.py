@@ -430,7 +430,16 @@ class GatewayStore:
     async def get_knowledge(self, uid: UUID, employer_id: UUID) -> LiveIndex | None:
         """A company's document sections, as a worker opened them for live calls."""
         raw = await self.client.get(keys.knowledge(uid, employer_id))
-        return None if raw is None else LiveIndex.model_validate_json(raw)
+        if raw is None:
+            return None
+        live = LiveIndex.model_validate_json(raw)
+        if live.overflow and await self.client.hlen(keys.knowledge_bodies(uid, employer_id)) != len(
+            live.overflow
+        ):
+            # A missing or independently evicted body hash needs a worker republish.
+            # Keeping the original total marks this as an incomplete warm copy.
+            live.overflow = []
+        return live
 
     async def knowledge_bodies(
         self, uid: UUID, employer: UUID, ids: list[UUID]

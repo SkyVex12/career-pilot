@@ -540,12 +540,8 @@ async def find_sections(
     """The sections for a question, as the detailed answer gets them live: keywords, the
     same with the names from the conversation when the question is short or points back,
     and the vector search, interleaved."""
-    lists = [[c for c, _ in index.search(question, ASK_SECTIONS)]]
-    if knowledge.needs_context(question, names):
-        said = knowledge.context_names(recent, names)
-        if said:
-            more = index.search(f"{question} {' '.join(said)}", ASK_SECTIONS)
-            lists.append([c for c, _ in more])
+    ranked = knowledge.section_matches(index, question, names, recent, ASK_SECTIONS)
+    lists = [[c for c, _ in result] for result in ranked]
     if ctx.embedder is not None:
         try:
             [vec] = await ctx.embedder.embed([question])

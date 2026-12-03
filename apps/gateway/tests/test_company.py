@@ -559,7 +559,10 @@ async def test_a_standup_answers_from_the_companys_documents(env: Env, db: Db) -
 
     env.providers = [ScriptedProvider("anthropic", reply)]
     try:
-        async with GatewayServer(env.services(env.settings(), pool=db.pool)) as server:
+        # This test verifies cited source delivery over the real socket and database.
+        # Fast-pass timeout behavior is exercised separately with a controlled pending read.
+        settings = env.settings(memory_fast_wait_ms=2000, retrieval_budget_ms=2000)
+        async with GatewayServer(env.services(settings, pool=db.pool)) as server:
             c = ProtocolClient(server.url)
             await c.start("standup", employer_id=str(db.fernhill))
             await asyncio.sleep(0.5)  # the sections load with the model warm-up

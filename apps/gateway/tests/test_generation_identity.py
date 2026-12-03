@@ -181,7 +181,7 @@ async def test_retrieval_names_use_snapshot_but_next_question_gets_new_context(s
 
     host = SimpleNamespace(
         settings=settings_factory(answer_architecture="adaptive"),
-        company_memory=SimpleNamespace(hits=hits, section_sources=AsyncMock(return_value={})),
+        company_memory=SimpleNamespace(hits=hits, fast_section_sources=AsyncMock(return_value={})),
         sections_refresh_after=None,
         info=SimpleNamespace(employer_id=uuid4(), mode="meeting"),
         _memory_on=lambda: True,
