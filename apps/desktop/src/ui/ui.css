@@ -529,6 +529,25 @@ body {
 .ui-menu-start {
   left: 0;
 }
+.ui-menu-floating {
+  z-index: calc(var(--layer-popup) + 20);
+  width: max-content;
+  min-width: min(9rem, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+/* Focus moves here as soon as positioning reveals the menu. */
+.ui-menu-floating, .ui-menu-floating * {
+  transition-property: none;
+}
+.ui-menu-button-width {
+  box-sizing: border-box;
+  min-width: 0;
+}
+.ui-menu-button-width .ui-menu-item {
+  padding-inline: var(--space-2);
+}
 .ui-menu-item {
   display: flex;
   flex-direction: column;

@@ -50,7 +50,7 @@ it.each([
   }
 });
 
-it("shows the original invitation alongside the exact saved call setup and revalidates before Start", async () => {
+it("shows the original invitation with a one-line work setup and starts with the complete saved context", async () => {
   const user = userEvent.setup();
   const props = callbacks();
   ipc.api("GET", apiEvent, () => original);
@@ -110,25 +110,25 @@ it("shows the original invitation alongside the exact saved call setup and reval
   const start = setup.getByRole("button", { name: "Start call" });
   expect(start).toHaveTextContent("Start call");
   expect(start).toHaveClass("ui-btn-primary");
-  for (const value of ["Work", "Acme Studio", "Budget sign-off", "Budget brief", "Paragraphs", "Concise", "Off"]) {
-    expect(setup.getByText(value)).toBeVisible();
-  }
-  expect(setup.getByText(/Riley.*Screen view/)).toBeVisible();
-  expect(setup.getByText(new Intl.DisplayNames(undefined, { type: "language" }).of("es")!)).toBeVisible();
+  expect(setup.getByRole("heading", { name: "Work at Acme Studio" })).toBeVisible();
+  expect(setupRegion).not.toHaveTextContent(/Budget sign-off|Budget brief|Riley|Focused documents|Answer format/);
   await user.click(start);
   expect(props.onStart).toHaveBeenCalledWith("Quarterly planning", context);
   expect(props.onClose).toHaveBeenCalledTimes(1);
 });
 
 it.each([
-  ["occurrence", "This event"], ["following", "From the selected occurrence onward"], ["series", "Entire series"],
-])("shows where the current %s setup applies", async (scope, label) => {
+  { context: { mode: "standup", employer_id: "company-1" }, target: "Studio · East", heading: "Work at Studio · East" },
+  { context: { mode: "meeting", employer_id: null }, target: null, heading: "Work" },
+  { context: { mode: "interview", application_id: "app-1" }, target: "Acme · Engineer", heading: "Interview at Acme · Engineer" },
+  { context: { mode: "interview", application_id: null }, target: null, heading: "Interview" },
+])("summarizes the recurring setup as $heading", async ({ context, target, heading }) => {
   ipc.api("GET", apiEvent, () => original);
-  ipc.api("GET", apiSetup, () => ({ ...saved, is_recurring: true, setup_scope: scope }));
+  ipc.api("GET", apiSetup, () => ({ call_context: context, target_label: target, is_recurring: true, setup_scope: "series" }));
   render(<CalendarEventDetails event={event} {...callbacks()} />);
   const setup = within(screen.getByRole("region", { name: "CoRuby call setup" }));
-  expect(await setup.findByText(label)).toBeVisible();
-  expect(setup.getByText("Applies to").nextElementSibling).toHaveTextContent(label);
+  expect(await setup.findByRole("heading", { name: heading })).toBeVisible();
+  expect(setup.queryByText("Applies to")).toBeNull();
 });
 
 it("opens embedded description and location links and copies the whole meeting URL", async () => {
@@ -310,7 +310,7 @@ it("retries the two sources independently, keeping the synced title and cached s
   render(<CalendarEventDetails event={{ ...event, call_context: context }} {...callbacks()} />);
   const dialog = screen.getByRole("dialog", { name: "Synced event" });
   expect(await within(dialog).findByText("Showing the last synced setup.")).toBeVisible();
-  expect(within(dialog).getByText("Budget sign-off")).toBeVisible();
+  expect(within(dialog).getByRole("heading", { name: "Work" })).toBeVisible();
   const retrySetup = within(dialog).getByRole("button", { name: "Retry saved setup" });
   const retryInvitation = within(dialog).getByRole("button", { name: "Retry invitation" });
   for (const button of [retrySetup, retryInvitation]) {
@@ -341,7 +341,7 @@ it("ignores older responses after switching accounts and closes without starting
   expect(await screen.findByRole("dialog", { name: "Current event" })).toBeVisible();
   await act(async () => { previousSetup(saved); previousInvitation(original); });
   expect(screen.getByRole("dialog", { name: "Current event" })).toBeVisible();
-  expect(screen.queryByText("Budget sign-off")).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Work at Acme Studio" })).toBeNull();
   await user.keyboard("{Escape}");
   expect(props.onClose).toHaveBeenCalledTimes(1);
   unmount();
@@ -406,7 +406,7 @@ it("rechecks the original Outlook invitation only after that account grants acce
   expect(await within(dialog).findByText(/Microsoft didn’t grant invitation details/)).toBeVisible();
   expect(invitationReads()).toHaveLength(1);
   expect(allow).toBeEnabled();
-  expect(within(dialog).getByText("Budget sign-off")).toBeVisible();
+  expect(within(dialog).getByRole("heading", { name: "Work at Acme Studio" })).toBeVisible();
 
   await user.click(allow);
   await waitFor(() => expect(ipc.calls.filter(c => c.cmd === "open_calendar_authorization")).toHaveLength(2));
@@ -415,7 +415,7 @@ it("rechecks the original Outlook invitation only after that account grants acce
   expect(await within(dialog).findByText("Newly available agenda")).toBeVisible();
   expect(within(dialog).queryByRole("button", { name: "Allow invitation details" })).toBeNull();
   expect(screen.getByRole("dialog", { name: meeting.title })).toBe(dialog);
-  expect(within(dialog).getByText("Budget sign-off")).toBeVisible();
+  expect(within(dialog).getByRole("heading", { name: "Work at Acme Studio" })).toBeVisible();
   expect(invitationReads().map(c => c.path)).toEqual(Array(2).fill("/calendars/outlook/event-details" + query));
   expect(setupReads()).toHaveLength(1);
   expect(ipc.apiCalls("PATCH")).toHaveLength(0);

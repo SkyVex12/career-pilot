@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { AnswerStyle, ResponseLength } from "@copilot/protocol";
 import { request } from "./api";
 import type { PlannedGuest } from "./guestStorage";
 import { useDataActivity } from "./usePolling";
-import { Button, IconButton, Spinner } from "./ui";
+import { Button, IconButton, MenuList, Spinner } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./calendarCallActions.css";
 
@@ -25,10 +25,15 @@ type Event = {
   instance_id: string; title: string; is_recurring?: boolean | null; call_context?: CalendarCallContext | null;
 };
 
-export type CalendarSetupScope = "occurrence" | "following" | "series";
+export type CalendarSetupScope = "occurrence" | "series";
+const scopeOptions = [
+  ["occurrence", "This event"],
+  ["series", "Entire series"],
+] as const;
 export type CalendarEditTarget = Omit<Event, "call_context" | "is_recurring"> & {
   context: CalendarCallContext | null;
   supports_series_setup?: boolean;
+  scope?: CalendarSetupScope;
 };
 
 function eventContextPath(event: Event, includeEvent = false) {
@@ -69,8 +74,11 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
   latest.current = { active, onStart, onEdit, onSaved };
   const revision = useRef(0), checking = useRef(false);
   const [pending, setPending] = useState<"edit" | "start" | null>(null), [notice, setNotice] = useState("");
+  const editButton = useRef<HTMLButtonElement>(null), menuId = useId();
+  const [scopeTarget, setScopeTarget] = useState<CalendarEditTarget | null>(null);
+  const closeMenu = useCallback(() => setScopeTarget(null), []);
   useEffect(() => {
-    checking.current = false; setPending(null); setNotice("");
+    checking.current = false; setPending(null); setNotice(""); setScopeTarget(null);
     return () => { revision.current++; };
   }, [readPath, active]);
   useEffect(() => { setSaved(current); }, [readPath, version]);
@@ -87,9 +95,10 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
       const fresh = setup.call_context;
       if (action === "edit") {
         const { provider, connection_id, calendar_id, instance_id, title } = event;
+        const target = { provider, connection_id, calendar_id, instance_id, title, context: fresh };
         const canEditSeries = setup.supports_series_setup === true && (setup.is_recurring ?? event.is_recurring) === true;
-        latest.current.onEdit?.({ provider, connection_id, calendar_id, instance_id, title, context: fresh,
-          ...(canEditSeries && { supports_series_setup: true }) });
+        if (canEditSeries) setScopeTarget({ ...target, supports_series_setup: true });
+        else latest.current.onEdit?.(target);
       } else if (!fresh || contextVersion(fresh) !== contextVersion(saved)) {
         setSaved(fresh); latest.current.onSaved?.();
         setNotice(fresh ? "The saved context changed. Review it before starting." : "This event’s saved context was removed.");
@@ -102,9 +111,26 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
       if (ticket === revision.current) { checking.current = false; setPending(null); }
     }
   };
+  const cancelPendingEdit = () => {
+    if (!checking.current || pending !== "edit") return;
+    revision.current++;
+    checking.current = false;
+    setPending(null);
+  };
+  const hasScopeMenu = Boolean(scopeTarget || event.is_recurring);
   const edit = {
+    ref: editButton,
     icon: pending === "edit" ? <Spinner size="sm" label={null} /> : <Icon name={saved ? "edit" : "plus"} size={16} />,
-    disabled: !onEdit || pending !== null, "aria-busy": pending === "edit" || undefined, onClick: () => void open("edit"),
+    disabled: !onEdit || pending === "start", "aria-busy": pending === "edit" || undefined,
+    "aria-haspopup": hasScopeMenu ? "menu" as const : undefined,
+    "aria-expanded": hasScopeMenu ? Boolean(scopeTarget) : undefined,
+    "aria-controls": scopeTarget ? menuId : undefined,
+    onClick: () => scopeTarget ? closeMenu() : void open("edit"),
+    onBlur: cancelPendingEdit,
+    onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => {
+      if (e.key === "ArrowDown" && hasScopeMenu && !scopeTarget) { e.preventDefault(); void open("edit"); }
+      if (e.key === "Escape" && pending === "edit") { e.preventDefault(); cancelPendingEdit(); }
+    },
   };
   const start = {
     icon: pending === "start" ? <Spinner size="sm" label={null} /> : <Icon name="phone" size={17} />,
@@ -112,8 +138,10 @@ export function CalendarEventActions({ event, onStart, onEdit, onSaved, showLabe
   };
   return <span className="calendar-event-actions">
     {showLabels
-      ? <Button variant={saved ? "secondary" : "primary"} {...edit}>{saved ? "Edit setup" : "Set up call"}</Button>
+      ? <Button variant={saved ? "secondary" : "primary"} {...edit}>{saved ? "Edit setup" : "Set up call"}{hasScopeMenu && <Icon name="chevronDown" size={13} />}</Button>
       : <IconButton label={saved ? "Edit call context" : "Add call context"} variant="subtle" {...edit} />}
+    {scopeTarget && onEdit && active && <MenuList floating matchButtonWidth={showLabels} label="Call setup scope" id={menuId} button={editButton} close={closeMenu}
+      items={scopeOptions.map(([scope, label]) => ({ label, onSelect: () => onEdit({ ...scopeTarget, scope }) }))} />}
     {saved && (showLabels
       ? <Button variant="primary" {...start}>Start call</Button>
       : <IconButton label="Start call" className="calendar-start-call" {...start} />)}

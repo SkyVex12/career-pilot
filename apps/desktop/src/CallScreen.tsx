@@ -2,7 +2,7 @@ import { RESPONSE_LENGTHS, saveSessionAnswers, useAnswerStyle, useResponseLength
 import { NotificationVisibility } from "./ui/NotificationScope";
 import { CompanionDevices } from "./CompanionDevices";
 import { prepareForRealCall } from "./practiceAudio";
-import { saveEventCallContext, type CalendarCallContext, type CalendarEditTarget, type CalendarSetupScope } from "./CalendarEventActions";
+import { saveEventCallContext, type CalendarCallContext, type CalendarEditTarget } from "./CalendarEventActions";
 // The Call screen (docs/design/ui-proposal.md, "Call"): one screen in four states.
 // - setup: what a new user still needs (sign in, the Career-OS link when the stage requires it,
 //   a resume, an audio check), each step with its own action;
@@ -54,6 +54,11 @@ const ANSWER_STYLES = [
   ["bullets", "Bulleted"],
   ["paragraph", "Paragraph"],
 ] as const;
+
+const CALENDAR_EDIT_NOTICE = {
+  occurrence: "You’re editing this event.",
+  series: "You’re editing the entire series.",
+};
 
 const LAST_COMPANY = "copilot.lastCompany";
 
@@ -257,7 +262,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const editor = preset?.calendarEdit;
   const fieldId = (name: string) => `${editor ? "calendar-call" : "call"}-${name}`;
   const initialContext = editor?.context;
-  const [setupScope, setSetupScope] = useState<CalendarSetupScope>("occurrence");
+  const setupScope = editor?.scope ?? "occurrence";
   const dataActive = useDataActivity(active);
   const mini = useWindowMode(false, active && !session.running && !editor);
   useWorkspaceCompactWindow(!editor, mode => { void mini.change(mode ?? "toolbar"); }, () => mini.change("full"));
@@ -449,19 +454,13 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       {editingJd && detail ? <CallJdEditor app={detail} onBack={() => setEditingJd(false)} onSaved={savedDetail} /> : <>
         <div className="call-setup-scroll">
           <header className="call-design-heading call-setup-heading">
-            <h1>{editor ? editor.title || "Calendar event" : "Start a call"}</h1>
-            {editor?.supports_series_setup && <div className="call-heading-actions">
-              <div className="calendar-setup-scope">
-                <label htmlFor={fieldId("scope")}>Apply to</label>
-                <Select id={fieldId("scope")} value={setupScope} disabled={disabled}
-                  onChange={e => setSetupScope(e.target.value as CalendarSetupScope)}>
-                  <option value="occurrence">This event</option>
-                  <option value="following">This and future events</option>
-                  <option value="series">Entire series</option>
-                </Select>
-              </div>
-            </div>}
-            {!editor && <div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div>}
+            {editor ? <div className="calendar-editor-heading">
+              <h1>{editor.title || "Calendar event"}</h1>
+              <p>{CALENDAR_EDIT_NOTICE[setupScope]}</p>
+            </div> : <>
+              <h1>Start a call</h1>
+              <div className="call-heading-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div>
+            </>}
           </header>
           <div className="call-design-body">
             <div className="call-notices" hidden={!full || mini.busy}>

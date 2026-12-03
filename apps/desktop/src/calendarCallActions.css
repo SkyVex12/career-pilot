@@ -3,6 +3,12 @@
   display: inline-flex;
 }
 
+.calendar-event-actions [aria-haspopup="menu"] > .ui-btn-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 .calendar-event-actions .calendar-start-call {
   width: calc(var(--control-h-md) + 10px);
   border-radius: var(--radius-pill);
@@ -31,16 +37,14 @@
   gap: var(--space-3);
 }
 
-.calendar-setup-scope {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: 8px;
-  width: min(100%, 18.5rem);
+.calendar-editor-heading {
+  grid-column: 1 / -1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
-.calendar-setup-scope label {
+.calendar-editor-heading p {
+  margin: var(--space-1) 0 0;
   color: var(--text-2);
   font-size: var(--text-sm);
 }

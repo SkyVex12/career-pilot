@@ -1,6 +1,8 @@
 // Choice controls: segmented control (a radio group), tabs (Radix), switch, and the menu.
 import * as RadixTabs from "@radix-ui/react-tabs";
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { useOverlayPopover } from "../overlayPopover";
 import { cx } from "./Button";
 import { HelpTip } from "./Feedback";
 
@@ -141,31 +143,38 @@ export interface MenuItem {
 
 /** A button that opens a list of actions: arrow keys move, Enter picks, Esc closes and
  * returns focus to the button. */
-export function Menu({ label, trigger, items, align = "end" }: { label: string; trigger: ReactNode; items: (MenuItem | "separator")[]; align?: "start" | "end" }) {
-  const [open, setOpen] = useState(false);
-  const button = useRef<HTMLButtonElement>(null);
+export function MenuList({ label, id, items, button, close, align = "end", floating = false, matchButtonWidth = false }: {
+  label: string;
+  id: string;
+  items: (MenuItem | "separator")[];
+  button: RefObject<HTMLButtonElement | null>;
+  close: () => void;
+  align?: "start" | "end";
+  floating?: boolean;
+  matchButtonWidth?: boolean;
+}) {
   const list = useRef<HTMLDivElement>(null);
-  const id = useId();
-
+  const position = useOverlayPopover(floating, close, button, list, align, matchButtonWidth);
   const focusItem = (i: number) => {
     const els = list.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]:not(:disabled)");
     if (!els?.length) return;
-    els[(i + els.length) % els.length].focus();
+    els[(i + els.length) % els.length].focus({ preventScroll: true });
   };
+  useLayoutEffect(() => {
+    if (!floating) { focusItem(0); return; }
+    if (position.visibility !== "visible") return;
+    const frame = requestAnimationFrame(() => focusItem(0));
+    return () => cancelAnimationFrame(frame);
+  }, [floating, position.visibility]);
   useEffect(() => {
-    if (!open) return;
-    focusItem(0);
+    if (floating) return;
     const onDown = (e: MouseEvent) => {
-      if (!list.current?.contains(e.target as Node) && !button.current?.contains(e.target as Node)) setOpen(false);
+      if (!list.current?.contains(e.target as Node) && !button.current?.contains(e.target as Node)) close();
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
-  }, [open]);
+  }, [button, close, floating]);
 
-  const close = () => {
-    setOpen(false);
-    button.current?.focus();
-  };
   const onKey = (e: KeyboardEvent) => {
     const els = [...(list.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]:not(:disabled)") ?? [])];
     const at = els.indexOf(document.activeElement as HTMLButtonElement);
@@ -173,14 +182,29 @@ export function Menu({ label, trigger, items, align = "end" }: { label: string; 
     else if (e.key === "ArrowUp") (e.preventDefault(), focusItem(at - 1));
     else if (e.key === "Home") (e.preventDefault(), focusItem(0));
     else if (e.key === "End") (e.preventDefault(), focusItem(-1));
-    else if (e.key === "Tab") {
-      // Focus the trigger synchronously so the browser advances to its next sibling.
+    else if (e.key === "Tab" || e.key === "Escape") {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); }
+      // For Tab, restore focus before the browser advances to the next control.
       close();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      close();
+      button.current?.focus({ preventScroll: true });
     }
   };
+  const menu = <div ref={list} id={id} role="menu" aria-label={label} onKeyDown={onKey}
+    className={cx("ui-menu", floating ? "ui-menu-floating" : `ui-menu-${align}`, matchButtonWidth && "ui-menu-button-width")} style={floating ? position : undefined}>
+    {items.map((item, index) => item === "separator" ? <div key={index} role="separator" className="ui-menu-sep" /> :
+      <button key={index} type="button" role="menuitem" tabIndex={-1} disabled={item.disabled}
+        className={cx("ui-menu-item", item.danger && "is-danger")} onClick={() => { close(); item.onSelect(); }}>
+        <span>{item.label}</span>
+        {item.hint && <span className="ui-menu-hint">{item.hint}</span>}
+      </button>)}
+  </div>;
+  return floating ? createPortal(menu, button.current?.closest(".ui-dialog") ?? document.body) : menu;
+}
+
+export function Menu({ label, trigger, items, align = "end" }: { label: string; trigger: ReactNode; items: (MenuItem | "separator")[]; align?: "start" | "end" }) {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const id = useId();
   return (
     <span className="ui-menu-wrap">
       <button
@@ -202,30 +226,7 @@ export function Menu({ label, trigger, items, align = "end" }: { label: string; 
       >
         <span aria-hidden="true">{trigger}</span>
       </button>
-      {open && (
-        <div ref={list} id={id} role="menu" aria-label={label} className={cx("ui-menu", `ui-menu-${align}`)} onKeyDown={onKey}>
-          {items.map((it, i) =>
-            it === "separator" ? (
-              <div key={i} role="separator" className="ui-menu-sep" />
-            ) : (
-              <button
-                key={i}
-                type="button"
-                role="menuitem"
-                disabled={it.disabled}
-                className={cx("ui-menu-item", it.danger && "is-danger")}
-                onClick={() => {
-                  setOpen(false);
-                  it.onSelect();
-                }}
-              >
-                <span>{it.label}</span>
-                {it.hint && <span className="ui-menu-hint">{it.hint}</span>}
-              </button>
-            ),
-          )}
-        </div>
-      )}
+      {open && <MenuList id={id} label={label} align={align} items={items} button={button} close={() => setOpen(false)} />}
     </span>
   );
 }
