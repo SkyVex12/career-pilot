@@ -248,6 +248,9 @@ class Settings(CoreSettings):
     # Coding mode (copilot_core.screen): the fast pass reads the screen and answers every task
     # that needs no code, several on one page; the code pass writes complete solutions.
     screen_fast_max_tokens: int = 1500
+    # Prefer Terra for the first screenshot read on the default Luna route.
+    # A managed quick-answer profile takes precedence. False restores the quick-answer model.
+    screen_terra_fast: bool = True
     screen_code_max_tokens: int = 4000
     screen_default_language: str = "python"
     # First-token timeouts of coding mode's routes ("screen", "screen_code"), on every

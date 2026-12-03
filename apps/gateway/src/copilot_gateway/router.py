@@ -26,6 +26,7 @@ from copilot_core.llm import (
     ModelRouter,
     Route,
 )
+from copilot_core.model_routes import PROFILES
 from copilot_core.providers import make_providers, openai_generation_params
 from copilot_gateway.config import Settings, fastest_deep_tier
 from copilot_gateway.detector import DecisionsRoute
@@ -125,6 +126,23 @@ def job_params(settings: Settings, provider: str, job: str) -> dict[str, Any]:
     return params
 
 
+def _screen_primary(settings: Settings, route: Route) -> Route:
+    """Use the vision model on the default primary route and retain the quick retry."""
+    if (
+        settings.screen_terra_fast
+        and route.provider.name == "openai"
+        and route.model == "gpt-6-luna"
+        and "fast" not in settings.managed_openai_routes
+    ):
+        vision = PROFILES["terra-fast"]
+        return replace(
+            route,
+            model=vision.model,
+            params=openai_generation_params(settings, "none", vision.service_tier),
+        )
+    return route
+
+
 def build_routes(settings: Settings, providers: Sequence[LLMProvider]) -> dict[str, list[Route]]:
     routes: dict[str, list[Route]] = {}
     retry_tiers = {
@@ -161,7 +179,12 @@ def build_routes(settings: Settings, providers: Sequence[LLMProvider]) -> dict[s
                 )
             elif timeout is None and provider.name == "openai":
                 timeout = settings.openai_first_token_timeout_s(OPENAI_JOB.get(job, job))
-            job_routes.append(Route(provider, primary, params, first_token_timeout_s=timeout))
+            primary_route = Route(provider, primary, params, first_token_timeout_s=timeout)
+            job_routes.append(
+                _screen_primary(settings, primary_route)
+                if job == "screen" and i == 0
+                else primary_route
+            )
             if i == 0:
                 retry_params = params
                 tier = _managed_tier(settings, job) or retry_tiers.get(job)

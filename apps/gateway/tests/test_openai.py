@@ -423,11 +423,15 @@ def test_the_deep_pass_hedges_on_the_priority_tier() -> None:
     assert all("service_tier" not in r.params for r in build_routes(off, [provider])["deep"])
 
 
-def test_screen_routes_are_the_fast_and_deep_models_with_time_for_images() -> None:
+def test_inherited_screen_routes_are_the_fast_and_deep_models_with_time_for_images() -> None:
     class P:
         name = "openai"
 
-    s = openai_settings(openai_first_token_timeout_ms=3000, openai_deep_first_token_timeout_ms=6000)
+    s = openai_settings(
+        screen_terra_fast=False,
+        openai_first_token_timeout_ms=3000,
+        openai_deep_first_token_timeout_ms=6000,
+    )
     routes = build_routes(s, [P()])  # pyright: ignore[reportArgumentType]
     assert [r.model for r in routes["screen"]] == [r.model for r in routes["fast"]]
     assert [r.model for r in routes["screen_code"]] == [r.model for r in routes["deep"]]
@@ -473,10 +477,12 @@ async def test_live_primary_tier_reaches_responses_without_changing_reasoning(jo
 
 
 @pytest.mark.parametrize("retry", [None, "priority", "fast"])
-def test_answer_primary_tier_preserves_independent_retry_and_other_jobs(retry):
+@pytest.mark.parametrize("vision", [False, True])
+def test_answer_primary_tier_preserves_independent_retry_and_other_jobs(retry, vision):
     from copilot_gateway.testing import ScriptedProvider
 
     settings = openai_settings(
+        screen_terra_fast=vision,
         openai_fast_service_tier="fast",
         openai_deep_service_tier="fast",
         openai_fast_retry_tier=retry,
@@ -487,7 +493,10 @@ def test_answer_primary_tier_preserves_independent_retry_and_other_jobs(retry):
         assert routes[job][0].params["service_tier"] == "fast"
         assert routes[job][1].params["service_tier"] == (retry or "fast")
     assert routes["screen_code"][0].params["service_tier"] == "fast"
-    for job in ("detector", "summary", "screen"):
+    primary, fallback = routes["screen"]
+    assert primary.params.get("service_tier") == ("fast" if vision else None)
+    assert fallback.params.get("service_tier") == retry
+    for job in ("detector", "summary"):
         assert "service_tier" not in routes[job][0].params
     # These settings cannot leak OpenAI processing tiers into Claude requests.
     for job in ("fast", "deep_light", "deep"):

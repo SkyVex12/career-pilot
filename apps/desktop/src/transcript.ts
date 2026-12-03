@@ -50,14 +50,16 @@ export function transcriptTurns(line: TranscriptLine): Pick<TranscriptLine, "key
 
 /// `showMe: false` leaves the user's own blocks out (the live overlay); they still end the
 /// other side's block, and a question detected after them points at the block before.
-export function transcriptBlocks(s: SessionView, { showMe = true }: { showMe?: boolean } = {}): TranscriptBlock[] {
+export function transcriptBlocks(
+  s: Pick<SessionView, "transcript" | "timeline" | "cancelledIds">,
+  { showMe = true }: { showMe?: boolean } = {},
+): TranscriptBlock[] {
   const lines = new Map(s.transcript.map((t) => [t.key, t]));
-  const live = new Set(s.questions.filter((q) => !q.cancelled).map((q) => q.id));
   const out: TranscriptBlock[] = [];
   let lastEnd: number | undefined;
   for (const ref of s.timeline) {
     if (ref.kind === "question") {
-      if (live.has(ref.id) && out.length) out[out.length - 1].asked.push(ref.id);
+      if (!s.cancelledIds[ref.id] && out.length) out[out.length - 1].asked.push(ref.id);
       continue;
     }
     const t = lines.get(ref.key);

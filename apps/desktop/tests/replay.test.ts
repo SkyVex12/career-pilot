@@ -33,7 +33,9 @@ describe("fromReplay", () => {
   });
 
   it("orders lines and questions by when they appeared", () => {
-    const items = conversation(fromReplay(replay));
+    const state = fromReplay({ ...replay, questions: [...replay.questions].reverse() });
+    const items = conversation(state);
+    expect(state.questions.map(q => q.id)).toEqual(["q1", "q2"]);
     expect(items.map((i) => i.key)).toEqual(["them:0", "q1", "me:0", "them:1", "q2"]);
     expect(items.every((i) => i.kind === "question" || i.final)).toBe(true);
   });

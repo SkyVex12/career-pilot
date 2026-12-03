@@ -140,6 +140,7 @@ def wire_reading(reading: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _READ_HOLD_MAX = 8000  # characters held while the READ object is still arriving
+_READ_DECODER = json.JSONDecoder()
 
 
 class ReadSplitter:
@@ -163,22 +164,26 @@ class ReadSplitter:
                 self._shown = bool(text)
             return text
         self.buf += text
+        at_limit = len(self.buf) >= _READ_HOLD_MAX
         head = self.buf.lstrip().removeprefix("```").lstrip()
         if len(head) < 4:
-            return ""
+            return self._give_up() if at_limit else ""
         if not head.startswith("READ"):
             return self._give_up()
         rest = head[4:].lstrip(" :\t")
         start = rest.find("{")
         if start < 0:
-            return "" if len(rest) < 40 else self._give_up()
+            return self._give_up() if at_limit or len(rest) >= 40 else ""
+        # An incomplete object cannot become valid until a chunk contains a closing brace.
+        if "}" not in text:
+            return self._give_up() if at_limit else ""
         try:
-            raw, end = json.JSONDecoder().raw_decode(rest[start:])
+            raw, end = _READ_DECODER.raw_decode(rest, start)
         except json.JSONDecodeError:
-            return "" if len(self.buf) < _READ_HOLD_MAX else self._give_up()
+            return self._give_up() if at_limit else ""
         self.done = True
         self.reading = clean_reading(raw)
-        after = rest[start + end :].lstrip()
+        after = rest[end:].lstrip()
         if self.buf.lstrip().startswith("```") and after.startswith("```"):
             after = after[3:].lstrip()  # the fence the header came in
         self.buf = ""
@@ -235,8 +240,12 @@ for another shot. Never guess or invent a task you cannot read.
 Then the answers, one per task, in screen order. With several tasks, start each with \
 "### <n>. <title>"; with one task, no heading.
 {mode_rule}
-- choice: "**Answer:** " and the chosen option's letter and text (every correct option when \
-several may be chosen), then one line why.
+- choice: solve first, then match the result to the options actually shown. For diagrams, \
+check the rule across all examples and compare position, orientation, count and fill. For \
+near-identical text, compare characters at the same positions. For arithmetic, check the \
+units and recompute before choosing. Write "**Answer:** " once with the printed label and \
+identifying text (or the position of an unlabeled figure), then one short reason. Include \
+every correct option for select-all. If a crucial detail is illegible, ask for a closer shot.
 - short: the answer in 1 to 3 sentences.
 - output: one line on what the code does; a second pass traces it for the exact output.
 - sql: the query itself in a ```sql block, in the dialect shown (else standard SQL), then one \

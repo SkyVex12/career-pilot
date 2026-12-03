@@ -65,6 +65,31 @@ def test_unknown_or_unsupported_models_are_not_opted_into_ultrafast(model):
     assert fastest_deep_tier(model) is None
 
 
+def test_native_screen_uses_terra_for_vision_and_luna_for_retry(config):
+    router = build_router(config(), [ScriptedProvider("openai")])
+    primary, retry = router.routes["screen"]
+    assert (primary.model, primary.params) == (
+        "gpt-6.1-terra",
+        {"reasoning": {"effort": "none"}, "service_tier": "fast"},
+    )
+    assert retry.model == router.routes["fast"][0].model == "gpt-6-luna"
+    assert retry.params == router.routes["fast"][1].params
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"screen_terra_fast": False},
+        {"openai_fast_model": "custom-vision"},
+        {"openai_fast_model": "gpt-6-luna-2026-11-01"},
+        {"managed_openai_routes": {"fast": "luna-standard"}},
+    ],
+)
+def test_native_screen_preserves_custom_and_inherited_routes(config, changes):
+    router = build_router(config(**changes), [ScriptedProvider("openai")])
+    assert router.routes["screen"][0].model == router.routes["fast"][0].model
+
+
 @pytest.mark.parametrize("effort", [None, "none"])
 def test_terra_live_and_screen_jobs_send_fast_without_reasoning_on_every_attempt(config, effort):
     model = "gpt-6.1-terra"

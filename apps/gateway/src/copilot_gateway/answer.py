@@ -1501,10 +1501,11 @@ class AnswerEngine:
                 def shown_text(chunk: str) -> str:
                     if q.screen is None:
                         return cites.feed(chunk)
-                    if reader is None or reader.done:
+                    if reader is None:
                         return chunk
+                    was_done = reader.done
                     text = reader.feed(chunk)
-                    if reader.done:
+                    if reader.done and not was_done:
                         self._on_read(q, reader.reading)
                     return text
 
