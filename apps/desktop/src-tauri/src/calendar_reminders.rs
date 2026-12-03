@@ -1,15 +1,63 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, WebviewWindow};
 
 use crate::Res;
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Setup,
+    Start,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Reminder {
     key: String,
     fire_at_ms: i64,
     minutes_before: u8,
+    expires_at_ms: i64,
+    action: Action,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReminderAction {
+    event_key: String,
+    start_ms: i64,
+    action: Action,
+}
+
+#[tauri::command]
+pub(crate) fn take_calendar_reminder_action(
+    window: WebviewWindow,
+    account_scope: String,
+) -> Res<Option<ReminderAction>> {
+    if window.label() != "main" {
+        return Err("Open reminder actions from the main workspace.".into());
+    }
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        native::take(window.app_handle(), &account_scope)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = account_scope;
+        Ok(None)
+    }
+}
+
+pub(crate) fn handle_launch(_app: &AppHandle, _args: &[String]) {
+    #[cfg(windows)]
+    if let [_, flag, url] = _args
+        && flag == "--calendar-reminder"
+        && let Some(token) = actions::activation_token(url)
+        && let Err(error) = native::activate(_app, token)
+    {
+        tracing::warn!("Calendar reminder action: {error}");
+    }
 }
 
 #[tauri::command]
@@ -49,6 +97,7 @@ pub(crate) fn setup(_app: &AppHandle) {
     {
         use tauri::Manager;
         _app.manage(native::Queue::default());
+        handle_launch(_app, &std::env::args().collect::<Vec<_>>());
         let app = _app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             if let Err(error) = native::clear_if_inactive(&app) {
@@ -62,14 +111,18 @@ pub(crate) fn setup(_app: &AppHandle) {
 pub(crate) use native::{clear_feedback, show_feedback};
 
 #[cfg(windows)]
+#[path = "calendar_reminder_actions.rs"]
+mod actions;
+
+#[cfg(windows)]
 mod native {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-    use tauri::{AppHandle, Manager};
+    use tauri::{AppHandle, Emitter, Manager};
+    use uuid::Uuid;
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::{DateTime, IReference, PropertyValue};
     use windows::UI::Notifications::{
@@ -80,7 +133,10 @@ mod native {
     use windows::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIncrementMTAUsage};
     use windows::core::{HRESULT, HSTRING, Interface};
 
-    use super::Reminder;
+    use super::{
+        Reminder, ReminderAction,
+        actions::{self, Tickets},
+    };
     use crate::{AppState, Environment, Res, background};
 
     const GROUP: &str = "coruby-interview";
@@ -103,10 +159,13 @@ mod native {
     }
 
     #[derive(Default)]
-    pub(super) struct Queue(Mutex<Option<MtaLease>>);
+    pub(super) struct Queue {
+        lease: Mutex<Option<MtaLease>>,
+        pending: Mutex<Option<(u64, ReminderAction)>>,
+    }
     impl Queue {
         fn update(&self, apply: impl FnOnce() -> Res<()>) -> Res<()> {
-            let mut lease = self.0.lock().map_err(|_| "Calendar reminders are unavailable.")?;
+            let mut lease = self.lease.lock().map_err(|_| "Calendar reminders are unavailable.")?;
             if lease.is_none() {
                 *lease = Some(MtaLease::acquire().map_err(|e| e.to_string())?);
             }
@@ -114,7 +173,7 @@ mod native {
         }
     }
 
-    type Plan = BTreeMap<String, (i64, u8)>;
+    type Plan = BTreeMap<String, Reminder>;
 
     fn desired(reminders: Vec<Reminder>, now: i64) -> Res<Plan> {
         let mut result = Plan::new();
@@ -122,26 +181,29 @@ mod native {
             if reminder.fire_at_ms <= now {
                 continue;
             }
-            if reminder.key.is_empty()
-                || reminder.key.len() > 32_768
-                || !matches!(reminder.minutes_before, 5 | 10 | 15)
-                || windows_time(reminder.fire_at_ms.saturating_add(300_000)).is_none()
+            let Some((key, lead)) = reminder.key.rsplit_once('-') else {
+                return Err("Invalid calendar reminder.".into());
+            };
+            let next_reminder = reminder.fire_at_ms.saturating_add(300_000);
+            let valid_expiry = match reminder.minutes_before {
+                5 => reminder.expires_at_ms > next_reminder,
+                10 | 15 => reminder.expires_at_ms == next_reminder,
+                _ => false,
+            };
+            if key.len() != 64
+                || !key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || lead != reminder.minutes_before.to_string()
+                || !valid_expiry
+                || windows_time(reminder.fire_at_ms.saturating_add(900_000)).is_none()
+                || windows_time(reminder.expires_at_ms).is_none()
             {
                 return Err("Invalid calendar reminder.".into());
             }
-            // Windows stores only an opaque tag, its trigger time and the lead time. The account,
-            // event identifiers, title, attendees and link never enter Windows notification storage.
-            let hash = Sha256::new()
-                .chain_update(reminder.key.as_bytes())
-                .chain_update([reminder.minutes_before])
-                .finalize();
-            let tag = URL_SAFE_NO_PAD.encode(&hash[..11]);
-            result.insert(tag, (reminder.fire_at_ms, reminder.minutes_before));
+            result.insert(reminder.key.clone(), reminder);
         }
         if result.len() > WINDOWS_LIMIT {
             let mut items: Vec<_> = result.into_iter().collect();
-            // Keep the nearest reminders when a large calendar exceeds Windows' per-app limit.
-            items.sort_unstable_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| a.0.cmp(&b.0)));
+            items.sort_unstable_by(|a, b| a.1.fire_at_ms.cmp(&b.1.fire_at_ms).then_with(|| a.0.cmp(&b.0)));
             return Ok(items.into_iter().take(WINDOWS_LIMIT).collect());
         }
         Ok(result)
@@ -187,12 +249,14 @@ mod native {
         error.code() == E_INVALIDARG && fire_at <= now
     }
 
-    fn reconcile(app_id: &str, group: &str, mut wanted: Plan, clear_history: bool) -> Res<()> {
+    fn reconcile(app_id: &str, group: &str, mut wanted: Tickets, clear_history: bool) -> Res<()> {
+        let mut disabled = false;
         let update = || -> windows::core::Result<()> {
             // The Tauri-installed Start Menu shortcut has this explicit AppUserModelID.
             let app_id = HSTRING::from(app_id);
             let notifier = ToastNotificationManager::CreateToastNotifierWithId(&app_id)?;
             if !wanted.is_empty() && !can_schedule(&notifier, &app_id)? {
+                disabled = true;
                 wanted.clear();
             }
             let scheduled = notifier.GetScheduledToastNotifications()?;
@@ -204,7 +268,7 @@ mod native {
                 }
                 let tag = item.Tag()?.to_string();
                 let delivery = item.DeliveryTime()?;
-                if wanted.get(&tag).and_then(|(ms, _)| windows_time(*ms)) == Some(delivery) {
+                if wanted.get(&tag).and_then(|t| windows_time(t.reminder.fire_at_ms)) == Some(delivery) {
                     wanted.remove(&tag);
                 } else {
                     notifier.RemoveFromSchedule(&item)?;
@@ -213,14 +277,13 @@ mod native {
             if clear_history {
                 ToastNotificationManager::History()?.RemoveGroupWithId(&group, &app_id)?;
             }
-            for (tag, (fire_at, minutes)) in wanted {
+            for (tag, ticket) in wanted {
+                let fire_at = ticket.reminder.fire_at_ms;
                 if fire_at <= now_ms() {
                     continue;
                 }
                 let xml = XmlDocument::new()?;
-                xml.LoadXml(&HSTRING::from(format!(
-                    "<toast><visual><binding template=\"ToastGeneric\"><text>Interview in {minutes} minutes</text></binding></visual></toast>"
-                )))?;
+                xml.LoadXml(&HSTRING::from(ticket.xml()))?;
                 let toast = match ScheduledToastNotification::CreateScheduledToastNotification(
                     &xml,
                     windows_time(fire_at).expect("validated delivery time"),
@@ -231,7 +294,7 @@ mod native {
                 };
                 toast.SetGroup(&group)?;
                 toast.SetTag(&HSTRING::from(tag))?;
-                toast.SetExpirationTime(&expiration(fire_at + 300_000)?)?;
+                toast.SetExpirationTime(&expiration(ticket.reminder.expires_at_ms)?)?;
                 // Windows delivers scheduled toasts even after the app exits and applies the
                 // user's system notification / Do Not Disturb settings at delivery time.
                 if let Err(error) = notifier.AddToSchedule(&toast)
@@ -242,7 +305,11 @@ mod native {
             }
             Ok(())
         };
-        update().map_err(|e| format!("Windows could not update calendar reminders ({:#x}).", e.code().0))
+        update().map_err(|e| format!("Windows could not update calendar reminders ({:#x}).", e.code().0))?;
+        if disabled {
+            return Err("Enable notifications for CoRuby in Windows Settings.".into());
+        }
+        Ok(())
     }
 
     const FEEDBACK_GROUP: &str = "coruby-feedback";
@@ -320,24 +387,90 @@ mod native {
         }
     }
 
+    fn store_path(app: &AppHandle) -> Res<PathBuf> {
+        app.path()
+            .app_local_data_dir()
+            .map(|dir| dir.join("calendar-reminder-actions.json"))
+            .map_err(|_| "CoRuby could not access reminder actions.".into())
+    }
+
+    fn owner(app: &AppHandle) -> Res<String> {
+        use copilot_client::auth::TokenProvider;
+        use sha2::{Digest, Sha256};
+        let state = app.state::<AppState>();
+        let settings = state.settings.lock().unwrap().clone();
+        let api = settings.active_urls().1;
+        match settings.environment {
+            Environment::Local => state.dev_tokens.stored_login_id(),
+            Environment::Cloud => state.signed_in().map(|(who, provider, _)| {
+                format!("{:x}", Sha256::digest(format!("{api}\\n{provider}\\n{who}").as_bytes()))
+            }),
+        }
+        .ok_or_else(|| "Sign in to manage meeting reminders.".into())
+    }
+
+    pub(super) fn activate(app: &AppHandle, token: Uuid) -> Res<()> {
+        let Some(queue) = app.try_state::<Queue>() else { return Ok(()) };
+        queue.update(|| {
+            let Some(scope) = active_scope(app) else { return Ok(()) };
+            let path = store_path(app)?;
+            let owner = owner(app)?;
+            let mut tickets = actions::read(&path, &owner)?;
+            let Some(action) = actions::consume(&mut tickets, token, now_ms()) else { return Ok(()) };
+            actions::save(&path, &owner, &tickets)?;
+            *queue.pending.lock().map_err(|_| "Reminder unavailable.")? = Some((scope, action));
+            app.emit_to("main", "copilot://calendar-reminder-action", ()).map_err(|e| e.to_string())
+        })
+    }
+
+    pub(super) fn take(app: &AppHandle, requested: &str) -> Res<Option<ReminderAction>> {
+        let requested: u64 = requested.parse().map_err(|_| "Invalid account scope.")?;
+        if active_scope(app) != Some(requested) {
+            return Ok(None);
+        }
+        let queue = app.state::<Queue>();
+        let mut pending = queue.pending.lock().map_err(|_| "Reminder unavailable.")?;
+        if pending.as_ref().is_some_and(|(scope, _)| *scope == requested) {
+            return Ok(pending.take().map(|(_, action)| action));
+        }
+        Ok(None)
+    }
+
+    fn remove_all(app: &AppHandle) -> Res<()> {
+        *app.state::<Queue>().pending.lock().map_err(|_| "Reminder unavailable.")? = None;
+        let erased = actions::save(&store_path(app)?, "", &Tickets::new());
+        reconcile(&app.config().identifier, GROUP, Tickets::new(), true).and(erased)
+    }
+
     pub(super) fn sync(app: &AppHandle, reminders: Vec<Reminder>, account_scope: String) -> Res<()> {
         let requested = account_scope.parse::<u64>().map_err(|_| "Invalid account scope.")?;
         let app_id = &app.config().identifier;
         app.state::<Queue>().update(|| match ScheduleChange::for_request(active_scope(app), requested) {
-            ScheduleChange::Clear => reconcile(app_id, GROUP, Plan::new(), true),
+            ScheduleChange::Clear => remove_all(app),
             ScheduleChange::Keep => Ok(()),
-            ScheduleChange::Replace => reconcile(app_id, GROUP, desired(reminders, now_ms())?, false),
+            ScheduleChange::Replace => {
+                let now = now_ms();
+                let plan = desired(reminders, now)?;
+                let path = store_path(app)?;
+                let owner = owner(app)?;
+                let previous = actions::read(&path, &owner)?;
+                let (saved, schedule) = actions::bind(&previous, plan, now);
+                if saved != previous {
+                    actions::save(&path, &owner, &saved)?;
+                }
+                reconcile(app_id, GROUP, schedule, false)
+            }
         })
     }
 
     pub(super) fn clear(app: &AppHandle) -> Res<()> {
-        app.state::<Queue>().update(|| reconcile(&app.config().identifier, GROUP, Plan::new(), true))
+        app.state::<Queue>().update(|| remove_all(app))
     }
 
     pub(super) fn clear_if_inactive(app: &AppHandle) -> Res<()> {
         app.state::<Queue>().update(|| {
             if active_scope(app).is_none() {
-                reconcile(&app.config().identifier, GROUP, Plan::new(), true)?;
+                remove_all(app)?;
             }
             Ok(())
         })
@@ -345,10 +478,22 @@ mod native {
 
     #[cfg(test)]
     mod tests {
+        use super::super::Action;
         use super::*;
+        use sha2::{Digest, Sha256};
 
         fn reminder(key: &str, fire_at_ms: i64, minutes_before: u8) -> Reminder {
-            Reminder { key: key.into(), fire_at_ms, minutes_before }
+            Reminder {
+                key: format!("{:x}-{minutes_before}", Sha256::digest(key)),
+                fire_at_ms,
+                minutes_before,
+                expires_at_ms: fire_at_ms.saturating_add(if minutes_before == 5 {
+                    3_900_000
+                } else {
+                    300_000
+                }),
+                action: Action::Setup,
+            }
         }
 
         #[test]
@@ -362,9 +507,49 @@ mod native {
             ];
             let schedule = desired(input, 900).unwrap();
             assert_eq!(schedule.len(), 3);
-            assert!(schedule.keys().all(|key| key.len() <= 16 && !key.contains('@')));
+            let (saved, issued) = actions::bind(&Tickets::new(), schedule.clone(), 900);
+            assert!(issued.keys().all(|key| key.len() <= 16 && !key.contains('@')));
             let moved = desired(vec![reminder("one/private@example.test", 3000, 10)], 900).unwrap();
-            assert_eq!(schedule[moved.keys().next().unwrap()], (2000, 10));
+            assert_eq!(schedule[moved.keys().next().unwrap()].fire_at_ms, 2000);
+            let (_, replacement) = actions::bind(&saved, moved, 900);
+            assert!(replacement.keys().all(|key| !issued.contains_key(key)));
+        }
+
+        #[test]
+        fn windows_actions_survive_restart_and_match_the_account_time_and_current_intent() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("actions.json");
+            let mut event = reminder("meeting", 3000, 5);
+            let setup = desired(vec![event.clone()], 0).unwrap();
+            let (saved, scheduled) = actions::bind(&Tickets::new(), setup.clone(), 0);
+            let ticket = scheduled.values().next().unwrap();
+            assert!(ticket.xml().contains("Please set up this session."));
+            assert!(ticket.xml().contains("Set up session"));
+            assert!(!ticket.xml().contains(&event.key));
+            actions::save(&path, "owner", &saved).unwrap();
+            assert!(actions::read(&path, "different").unwrap().is_empty());
+            let loaded = actions::read(&path, "owner").unwrap();
+            assert_eq!(actions::bind(&loaded, setup, 0).1.keys().next(), scheduled.keys().next());
+            event.action = Action::Start;
+            let (mut ready, changed) = actions::bind(&loaded, desired(vec![event.clone()], 0).unwrap(), 0);
+            let start = changed.values().next().unwrap();
+            assert!(start.xml().contains("Start session"));
+            assert!(!start.xml().contains("Set up session"));
+            let uri = format!("{}{}", actions::URI_ROOT, start.token);
+            assert_eq!(actions::activation_token(&uri), Some(start.token));
+            assert!(actions::activation_token(&format!("{uri}?action=start")).is_none());
+            assert!(actions::consume(&mut ready, ticket.token, 3000).is_none());
+            assert!(actions::consume(&mut ready, start.token, 2999).is_none());
+            assert!(actions::consume(&mut ready, start.token, event.expires_at_ms + 1).is_none());
+            let (mut delivered, _) = actions::bind(&ready, Plan::new(), 303001);
+            let intent = actions::consume(&mut delivered, start.token, 303001).unwrap();
+            assert_eq!(intent.event_key, event.key.split('-').next().unwrap());
+            assert_eq!(intent.start_ms, 303000);
+            assert_eq!(intent.action, Action::Start);
+            actions::save(&path, "owner", &delivered).unwrap();
+            assert!(
+                actions::consume(&mut actions::read(&path, "owner").unwrap(), start.token, 3501).is_none()
+            );
         }
 
         #[test]
@@ -405,7 +590,7 @@ mod native {
             let input = (0..=WINDOWS_LIMIT).map(|i| reminder(&i.to_string(), 1000 + i as i64, 5)).collect();
             let plan = desired(input, 0).unwrap();
             assert_eq!(plan.len(), WINDOWS_LIMIT);
-            assert_eq!(plan.values().map(|(time, _)| time).max(), Some(&(999 + WINDOWS_LIMIT as i64)));
+            assert_eq!(plan.values().map(|r| r.fire_at_ms).max(), Some(999 + WINDOWS_LIMIT as i64));
         }
 
         #[test]
@@ -416,7 +601,7 @@ mod native {
             struct TestGroup(String);
             impl Drop for TestGroup {
                 fn drop(&mut self) {
-                    let _ = reconcile(APP_ID, &self.0, Plan::new(), true);
+                    let _ = reconcile(APP_ID, &self.0, Tickets::new(), true);
                 }
             }
             fn entries(group: &TestGroup) -> Vec<(String, i64)> {
@@ -432,17 +617,26 @@ mod native {
             let managed = TestGroup(format!("ruby-test-{:x}", std::process::id()));
             let other = TestGroup(format!("ruby-keep-{:x}", std::process::id()));
             let future = now_ms() + 7 * 86_400_000;
-            let plan = desired(vec![reminder("sample", future, 5)], now_ms()).unwrap();
+            let (_, plan) = actions::bind(
+                &Tickets::new(),
+                desired(vec![reminder("sample", future, 5)], now_ms()).unwrap(),
+                now_ms(),
+            );
             let tag = plan.keys().next().unwrap().clone();
             reconcile(APP_ID, &other.0, plan.clone(), false).unwrap();
             reconcile(APP_ID, &managed.0, plan.clone(), false).unwrap();
             reconcile(APP_ID, &managed.0, plan, false).unwrap();
             assert_eq!(entries(&managed), [(tag.clone(), windows_time(future).unwrap().UniversalTime)]);
             let later = future + 3_600_000;
-            let moved = desired(vec![reminder("sample", later, 5)], now_ms()).unwrap();
+            let (_, moved) = actions::bind(
+                &Tickets::new(),
+                desired(vec![reminder("sample", later, 5)], now_ms()).unwrap(),
+                now_ms(),
+            );
+            let moved_tag = moved.keys().next().unwrap().clone();
             reconcile(APP_ID, &managed.0, moved, false).unwrap();
-            assert_eq!(entries(&managed), [(tag, windows_time(later).unwrap().UniversalTime)]);
-            reconcile(APP_ID, &managed.0, Plan::new(), true).unwrap();
+            assert_eq!(entries(&managed), [(moved_tag, windows_time(later).unwrap().UniversalTime)]);
+            reconcile(APP_ID, &managed.0, Tickets::new(), true).unwrap();
             assert!(entries(&managed).is_empty());
             assert_eq!(entries(&other).len(), 1);
         }

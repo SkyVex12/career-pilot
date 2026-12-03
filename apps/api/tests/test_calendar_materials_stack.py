@@ -18,6 +18,7 @@ from copilot_core.calendar_materials import CalendarMaterialsClient
 
 pytestmark = pytest.mark.stack
 BASE = "/v1/calendars/google"
+PREFS = "/v1/calendars/preferences"
 
 
 def test_long_meeting_link_keeps_the_invitation_intact():
@@ -223,6 +224,40 @@ async def test_calendar_invitation_and_attachments_private_import_live_call_and_
     await api.admin.execute(
         "update app.sessions set private_context_account_id=null where id=$1", sid
     )
+    # The preference belongs to the login, including imports created in a shared workspace.
+    assert (await request("GET", PREFS, p={})).json() == {
+        "sync_invitation_materials": True,
+        "excluded_event_count": 0,
+    }
+    switched_off = await request(
+        "PUT", PREFS, p={}, h=headers, json={"sync_invitation_materials": False}
+    )
+    assert switched_off.status_code == 200
+    assert (await request("GET", PREFS, p={})).json()["sync_invitation_materials"] is False
+    assert (await request("GET", PREFS, p={}, h=other_headers)).json()[
+        "sync_invitation_materials"
+    ] is True
+    assert (
+        await request("PATCH", "/v1/me/settings", p={}, json={"timezone": "UTC"})
+    ).status_code == 200
+    assert (await request("GET", live, p=live_params)).status_code == 404
+    context = (await request("GET", BASE + "/context")).json()
+    assert context["calendar_material_id"] is None
+    assert not context["auto_import_materials"]
+    before = event.await_count
+    for method, body in (("GET", None), ("POST", {}), ("POST", {"automatic": True})):
+        masked = await request(method, json=body)
+        assert masked.status_code == 200
+        assert not masked.json()["sync_invitation_materials"]
+        assert not masked.json()["auto_import_materials"]
+        assert not masked.json()["imported"]
+        assert masked.json()["calendar_material_id"] is None
+        assert masked.json()["attachments"] == []
+    assert event.await_count == before
+    assert (
+        await request("PUT", PREFS, p={}, json={"sync_invitation_materials": True})
+    ).status_code == 200
+    assert (await request("GET", "/v1/me", p={})).json()["settings"]["timezone"] == "UTC"
     released = await request("GET", live, p=live_params)
     assert released.status_code == 200, released.text
     assert "no-store" in released.headers["cache-control"]
@@ -363,6 +398,46 @@ async def test_calendar_invitation_and_attachments_private_import_live_call_and_
     assert content.await_count == before_downloads + 2
     assert not (await request("GET", p=second)).json()["imported"]
     assert not (await request("GET", p=new_params, h=headers)).json()["imported"]
+    # Excluding the same occurrence in two profiles still represents one event in Settings.
+    assert (await request("DELETE", p=second, h=headers)).status_code == 200
+    assert (await request("GET", PREFS, p={}, h=headers)).json()["excluded_event_count"] == 1
+    for enabled in (False, True):
+        changed = await request("PUT", PREFS, p={}, json={"sync_invitation_materials": enabled})
+        assert changed.json()["excluded_event_count"] == 1
+    assert (await request("DELETE", PREFS + "/exclusions", h=other_headers, p={})).json()[
+        "excluded_event_count"
+    ] == 0
+    assert not (await request("GET", p=second)).json()["auto_import_materials"]
+    restored_prefs = await request("DELETE", PREFS + "/exclusions", h=headers, p={})
+    assert restored_prefs.json() == {"sync_invitation_materials": True, "excluded_event_count": 0}
+    assert (await request("GET", p=second)).json()["auto_import_materials"]
+    assert (await request("GET", p=second, h=headers)).json()["auto_import_materials"]
+    assert (await request("GET", p=new_params)).json()["imported"]
+    # Switching off in Settings while the provider is responding must prevent storage.
+    entered.clear()
+    resume.clear()
+    event.side_effect = delayed
+    pending = asyncio.create_task(request("POST", p=second, json={"automatic": True}))
+    await asyncio.wait_for(entered.wait(), 5)
+    try:
+        assert (
+            await request("PUT", PREFS, p={}, json={"sync_invitation_materials": False})
+        ).status_code == 200
+    finally:
+        resume.set()
+    late = await pending
+    assert late.status_code == 200
+    assert not late.json()["imported"]
+    assert not late.json()["sync_invitation_materials"]
+    before = event.await_count
+    assert (
+        await request(
+            "POST", BASE + "/sync", p={"connection_id": str(connection), "manual": "true"}
+        )
+    ).status_code == 200
+    assert event.await_count == before
+    await request("PUT", PREFS, p={}, json={"sync_invitation_materials": True})
+    assert (await request("GET", p=second)).json()["calendar_material_id"] is None
     await api.svc.valkey.delete(session_state)
 
 

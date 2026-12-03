@@ -22,6 +22,22 @@ it.each([
   expect(ipc.apiCalls()).toHaveLength(0);
   expect(ipc.calls.every(c => ["background_status", "background_detection_status"].includes(c.cmd))).toBe(true);
 });
+it("lets Windows users pause timed event reminders even when call detection is unavailable", async () => {
+  const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  try {
+    const status = { preferences, call_detection_available: false, launch_at_login_supported: true, limitation: "" };
+    ipc.handle("background_status", () => status);
+    ipc.handle("background_set_preferences", args => ({ ...status, preferences: args.preferences }));
+    render(<BackgroundSettings />);
+    const pause = await screen.findByRole("switch", { name: "Pause notifications" });
+    expect(pause).toBeEnabled();
+    expect(screen.getByText(/15, 10, and 5 minutes before timed events/)).toBeVisible();
+    fireEvent.click(pause);
+    await act(async () => {});
+    expect(pause).toBeChecked();
+  } finally { platform.mockRestore(); }
+});
+
 it("shows native transport failure and allows retry", async () => {
   setup("watching"); ipc.handle("background_detection_status", () => { throw new Error("native unavailable"); });
   render(<BackgroundSettings />); fireEvent.click(await screen.findByRole("button", { name: "Check detection" }));

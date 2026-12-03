@@ -1,20 +1,28 @@
-.event-materials { border-top: 1px solid var(--border); font-size: var(--text-sm); }
-.event-materials > summary { display: flex; align-items: center; gap: 7px; padding: 12px 0 3px; cursor: pointer; font-weight: 650; }
-.event-materials > summary::-webkit-details-marker { display: none; }
-.event-materials > summary > svg:last-child { margin-left: auto; }
-.event-materials[open] > summary > svg:last-child { transform: rotate(180deg); }
-.event-materials-body { display: grid; gap: 5px; padding-top: 8px; }
-.event-materials-body p { margin: 0; }
-.event-materials-body p, .event-materials-files small { color: var(--text-2); font-size: var(--text-sm); line-height: 1.45; }
-.event-materials-body p[role="alert"] { color: var(--danger); }
-.event-materials-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.event-materials-row > :first-child { min-width: 0; overflow-wrap: anywhere; }
-.event-materials-row .ui-icon-btn { flex-shrink: 0; }
-.event-materials-files { margin: 3px 0; padding: 0; list-style: none; }
-.event-materials-files li { display: grid; grid-template-columns: auto minmax(0, 1fr) fit-content(46%); align-items: baseline; gap: 6px; padding: 3px 0; }
-.event-materials-files small { text-align: right; overflow-wrap: anywhere; }
-.event-materials-files svg { align-self: center; color: var(--text-2); }
-.event-materials-files span { overflow-wrap: anywhere; }
-.event-materials-file-access { margin-top: 3px; }
-.event-materials-private { display: flex; align-items: baseline; gap: 5px; padding-top: 5px; }
-.event-materials-private svg { align-self: flex-start; flex-shrink: 0; margin-top: 2px; }
+.event-attachments {
+  display: grid;
+  grid-template-columns: 6.25em minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  margin-top: 10px;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+.event-attachments h4 { margin: 0; color: var(--text-2); font: inherit; }
+.event-attachments-body { display: grid; gap: 6px; min-width: 0; }
+.event-attachments-body > button { justify-self: start; }
+.event-attachments-body p, .event-attachments-body ul { margin: 0; padding: 0; }
+.event-attachments-body ul { list-style: none; }
+.event-attachments-body li {
+  display: grid;
+  grid-template-columns: auto minmax(0, max-content) auto;
+  justify-content: start;
+  align-items: center;
+  gap: 0 6px;
+}
+.event-attachments-body li + li { margin-top: 5px; }
+.event-attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
+.event-attachment-included { display: inline-flex; color: var(--text-3); }
+.event-attachments-body li small { grid-column: 2 / -1; color: var(--text-2); overflow-wrap: anywhere; font-size: var(--text-xs); }
+@media (max-width: 400px) {
+  .event-attachments { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+}

@@ -1,10 +1,12 @@
 import { emit } from "@tauri-apps/api/event";
+import { webcrypto } from "node:crypto";
 import { mockWindows } from "@tauri-apps/api/mocks";
 import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import App from "../src/App";
+import { calendarReminderKey } from "../src/interviewReminders";
 import type { Numbered, Profile, SessionDetail } from "../src/api";
 import { registerPracticePause } from "../src/practiceAudio";
 import { useProfiles, type ProfileState } from "../src/profiles";
@@ -78,6 +80,75 @@ function appRoutes(failSwitch = false) {
 }
 
 describe("profile session boundaries", () => {
+  it("opens notification setup under its owner and normalizes Me when starting from a later notification", async () => {
+    appRoutes();
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    vi.stubGlobal("crypto", webcrypto);
+    try {
+      const meId = "0a2e49de-e4f2-47ea-9145-ae8283ebf03a", otherId = "fc713ef0-cb61-4698-b4dd-c94456ba5a20";
+      ipc.handle("get_settings", () => ({ ...settingsView(), account_scope: "owner-scope" }));
+      ipc.handle("snapshot", () => [[], false, 0]);
+      ipc.api("GET", /^\/profiles$/, () => ({ items: [{ ...me, id: meId }, { ...other, id: otherId }] }));
+      ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }] }));
+      ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
+      ipc.api("GET", /^\/calendars$/, () => ({ items: [] }));
+      ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [] }));
+      const start = Date.now() + 15 * 60_000;
+      const event = { provider: "outlook" as const, connection_id: "office", calendar_id: "team", instance_id: "review",
+        title: "Notification meeting", start: new Date(start).toISOString(), end: new Date(start + 3600_000).toISOString(),
+        all_day: false, setup_mode: "work", setup_profile_id: otherId };
+      const eventKey = await calendarReminderKey(event);
+      let pending: string | null = "setup";
+      ipc.handle("take_calendar_reminder_action", () => {
+        const action = pending; pending = null;
+        return action ? { eventKey, startMs: start, action } : null;
+      });
+      ipc.api("GET", /^\/calendars\/reminders$/, () => ({ items: [event] }));
+      const context = { mode: "meeting", employer_id: null, agenda: "From the reminder", guests: [{ email: "guest@example.test" }] };
+      ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: context, setup_version: "v1", supports_call_materials: true, auto_import_materials: true }));
+      render(<App />);
+      expect(await screen.findByDisplayValue(context.agenda)).toBeVisible();
+      expect(screen.getByRole("heading", { name: event.title })).toBeVisible();
+      expect(screen.getByLabelText("Current profile")).toHaveTextContent(otherId);
+      event.setup_profile_id = meId; pending = "start";
+      await act(async () => { await emit("copilot://calendar-reminder-action"); });
+      expect(await screen.findByRole("button", { name: "Start with guests" })).toBeVisible();
+      expect(screen.getByLabelText("Current profile")).toHaveTextContent(meId);
+      const requests = ipc.calls.filter(call => call.cmd === "api_call" && String(call.args.path).includes("/outlook/context"));
+      expect(requests[0].args.workspaceScope).toEqual({ accountScope: "owner-scope", profile: otherId });
+      expect(requests[requests.length - 1]?.args.workspaceScope).toEqual({ accountScope: "owner-scope", profile: null });
+      expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(false);
+    } finally {
+      platform.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("waits for the native session snapshot and leaves an active session open on a reminder click", async () => {
+    appRoutes();
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    vi.stubGlobal("crypto", webcrypto);
+    try {
+      let finish!: () => void;
+      ipc.handle("get_settings", () => ({ ...settingsView(), account_scope: "owner-scope" }));
+      ipc.handle("snapshot", () => new Promise(resolve => { finish = () => resolve([[], true, 0]); }));
+      const start = Date.now() + 15 * 60_000, event = {
+        provider: "google" as const, connection_id: "work", calendar_id: "primary", instance_id: "one", title: "Later meeting",
+        start: new Date(start).toISOString(), end: new Date(start + 3600_000).toISOString(), all_day: false, setup_mode: null, setup_profile_id: null,
+      };
+      const eventKey = await calendarReminderKey(event);
+      ipc.handle("take_calendar_reminder_action", () => ({ eventKey, startMs: start, action: "setup" }));
+      ipc.api("GET", /^\/calendars\/reminders$/, () => ({ items: [event] }));
+      render(<App />);
+      await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent(me.id));
+      expect(ipc.calls.some(call => call.cmd === "take_calendar_reminder_action")).toBe(false);
+      await act(async () => finish());
+      await waitFor(() => expect(ipc.calls.some(call => call.cmd === "take_calendar_reminder_action")).toBe(true));
+      expect(screen.queryByRole("heading", { name: event.title })).toBeNull();
+      expect(ipc.calls.some(call => call.cmd === "set_profile" || call.cmd === "start_session")).toBe(false);
+    } finally { platform.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
   it("drops a late launch and keeps the same event open with the newly selected profile’s setup", async () => {
     appRoutes();
     ipc.handle("get_settings", () => ({ ...settingsView(), account_scope: "owner-scope" }));

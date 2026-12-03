@@ -1,22 +1,26 @@
 import { describe, expect, it } from "vitest";
-import { buildInterviewReminderPlan, type InterviewReminderEvent } from "../src/interviewReminders";
+import { buildInterviewReminderPlan, calendarReminderKey, type InterviewReminderEvent } from "../src/interviewReminders";
 
 const minute = 60_000;
 const start = Date.parse("2026-12-03T15:00:00Z");
 const now = start - 60 * minute;
+const profile = "8fe85bab-9031-4f63-8b1a-f5941afd4a47";
 const event: InterviewReminderEvent = {
   provider: "google", connection_id: "personal-account", calendar_id: "private@example.test",
   instance_id: "occurrence/#1", title: "Technical interview with Northwind",
-  start: new Date(start).toISOString(), all_day: false, setup_mode: null,
+  start: new Date(start).toISOString(), end: new Date(start + 30 * minute).toISOString(),
+  all_day: false, setup_mode: null, setup_profile_id: null,
 };
 
-describe("interview reminders", () => {
+describe("calendar reminders", () => {
   it("produces a chronological 15, 10 and 5 minute plan without exposing calendar or invitation data", async () => {
     const plan = await buildInterviewReminderPlan([event], now);
     const digest = plan[0].key.split("-")[0];
     expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(await calendarReminderKey(event)).toBe(digest);
     expect(plan).toEqual([15, 10, 5].map(minutesBefore => ({
-      key: `${digest}-${minutesBefore}`, fireAtMs: start - minutesBefore * minute, minutesBefore,
+      key: `${digest}-${minutesBefore}`, fireAtMs: start - minutesBefore * minute, minutesBefore, action: "setup",
+      expiresAtMs: minutesBefore === 5 ? Date.parse(event.end) : start - (minutesBefore - 5) * minute,
     })));
     const wire = JSON.stringify(plan);
     for (const field of [event.connection_id, event.calendar_id, event.instance_id, event.title]) {
@@ -25,14 +29,14 @@ describe("interview reminders", () => {
   });
 
   it.each([
-    ["Catch up", "interview", true], ["Interview prep", "interview", true],
-    ["Technical INTERVIEW – Systems", null, true], ["Panel interviews", null, true],
-    ["Interviewer planning", null, false], ["Preinterview tests", null, false],
-    ["Interview preparation", null, false], ["Interview: debrief", null, false],
-    ["Prep for the interview", null, false], ["Weekly review", null, false],
-    ["Interview with Northwind", "work", false],
-  ] as const)("classifies %s using its saved setup when present", async (title, setup_mode, expected) => {
-    expect(await buildInterviewReminderPlan([{ ...event, title, setup_mode }], now)).toHaveLength(expected ? 3 : 0);
+    ["Catch up", "interview", profile, "start"], ["Project review", "work", profile, "start"],
+    ["Interview", null, null, "setup"], ["Weekly review", null, null, "setup"],
+    ["Design review", "work", null, "setup"], ["Planning", null, profile, "setup"],
+    ["Status", "work", "wrong", "setup"], ["", null, null, "setup"],
+  ] as const)("schedules %s with the action supported by its setup and profile", async (title, setup_mode, setup_profile_id, action) => {
+    const plan = await buildInterviewReminderPlan([{ ...event, title, setup_mode, setup_profile_id }], now);
+    expect(plan.map(entry => entry.action)).toEqual([action, action, action]);
+    expect(JSON.stringify(plan)).not.toContain(profile);
   });
 
   it("schedules reminders for a CoRuby interview before any external calendar is connected", async () => {
@@ -51,6 +55,7 @@ describe("interview reminders", () => {
   it("skips all-day events, invalid instants and incomplete identities", async () => {
     const invalid = [
       { all_day: true }, { start: "2026-12-03" }, { start: "2026-12-03T10:00:00" }, { start: "invalid" },
+      { end: event.start }, { end: "2026-12-03T14:59:00Z" }, { end: "invalid" }, { end: "2026-12-04" },
       { connection_id: "" }, { calendar_id: "" }, { instance_id: "" },
     ];
     expect(await buildInterviewReminderPlan(invalid.map((data, i) => ({ ...event, instance_id: String(i), ...data })), now)).toEqual([]);
@@ -77,16 +82,17 @@ describe("interview reminders", () => {
     expect(await buildInterviewReminderPlan([...variants].reverse(), now)).toEqual(plan);
   });
 
-  it("replaces moved times under the same keys and omits cancelled or reclassified occurrences on the next snapshot", async () => {
+  it("updates the time and action under stable keys and drops cancelled occurrences", async () => {
     const cancelled = { ...event, instance_id: "cancelled" };
     const original = await buildInterviewReminderPlan([event, cancelled], now);
     const originalEvent = await buildInterviewReminderPlan([event], now);
-    const moved = { ...event, title: "New title", setup_mode: "interview" as const, start: new Date(start + 90 * minute).toISOString() };
+    const moved = { ...event, title: "New title", setup_mode: "work" as const, setup_profile_id: profile,
+      start: new Date(start + 90 * minute).toISOString(), end: new Date(start + 120 * minute).toISOString() };
     const replacement = await buildInterviewReminderPlan([moved], now);
     expect(replacement.map(entry => entry.key)).toEqual(originalEvent.map(entry => entry.key));
     expect(replacement.map(entry => entry.fireAtMs)).toEqual(originalEvent.map(entry => entry.fireAtMs + 90 * minute));
     expect(original.filter(entry => !replacement.some(current => current.key === entry.key))).toHaveLength(3);
-    expect(await buildInterviewReminderPlan([{ ...event, setup_mode: "work" }], now)).toEqual([]);
+    expect(replacement.map(item => item.action)).toEqual(["start", "start", "start"]);
     expect(await buildInterviewReminderPlan([], now)).toEqual([]);
   });
 });

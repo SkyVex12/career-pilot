@@ -6,6 +6,8 @@ SetFont "Segoe UI" 9
 ShowInstDetails nevershow
 
 !include "${__FILEDIR__}\compact.nsh"
+!include "${__FILEDIR__}\calendar-shortcut.nsh"
+!include "${__FILEDIR__}\session-feedback.nsh"
 Var CoRubyFailureReason
 Var CoRubyCancelCaption
 
@@ -96,12 +98,33 @@ SectionEnd
   ${EndIf}
 !macroend
 
-!include "${__FILEDIR__}\session-feedback.nsh"
+!define CORUBY_CALENDAR_SCHEME "Software\Classes\coruby-calendar"
+
+!macro CoRubyRegisterCalendarShortcut shortcut
+  !insertmacro IsShortcutTarget "${shortcut}" "$INSTDIR\${MAINBINARYNAME}.exe"
+  Pop $0
+  ${If} $0 = 1
+    !insertmacro CoRubySetCalendarToastCLSID "${shortcut}"
+  ${EndIf}
+!macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro CoRubyRegisterSessionFeedback
+  WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}" "" "URL:CoRuby Calendar"
+  WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}" "URL Protocol" ""
+  WriteRegStr SHCTX "${CORUBY_CALENDAR_SCHEME}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" --calendar-reminder "%1"'
+  ; Calendar and session feedback use the same notification identity. Apply its property
+  ; to the Start menu shortcut on fresh installs and when the updater keeps an existing link.
+  !insertmacro CoRubyRegisterCalendarShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  ${If} $AppStartMenuFolder != ""
+    !insertmacro CoRubyRegisterCalendarShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   !insertmacro CoRubyUnregisterSessionFeedback
+  ReadRegStr $0 SHCTX "${CORUBY_CALENDAR_SCHEME}\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\${MAINBINARYNAME}.exe" --calendar-reminder "%1"'
+    DeleteRegKey SHCTX "${CORUBY_CALENDAR_SCHEME}"
+  ${EndIf}
 !macroend

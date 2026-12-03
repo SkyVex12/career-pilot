@@ -27,7 +27,7 @@ from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.routes.consent_view import prefers_html
 from copilot_core import calendars, profiles, seats, workplace
 from copilot_core.auth import Principal
-from copilot_core.calendar_material_context import file_access_granted
+from copilot_core.calendar_material_context import file_access_granted, material_sync_enabled
 from copilot_core.calendars import CalendarClient, CalendarError, Provider, ProviderConfig
 from copilot_core.db import Conn, user_tx
 from copilot_core.identities import normalize_email
@@ -499,6 +499,11 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
                         "end": snapshot_time(event, "end"),
                         "all_day": event["all_day"],
                         "is_recurring": bool(event["series_id"]) if "series_id" in event else None,
+                        **(
+                            {"has_attachments": event["has_attachments"]}
+                            if "has_attachments" in event
+                            else {}
+                        ),
                     }
                 )
         items.extend(await profile_appointments(svc, conn, account.user_id, user.user_id))
@@ -522,9 +527,21 @@ async def synced_events(svc: SvcDep, account: AccountDep, user: UserDep) -> dict
 async def interview_reminders(
     svc: SvcDep, account: AccountDep, response: Response
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    return await reminder_snapshot(svc, account, all_meetings=False)
+
+
+@router.get("/calendars/reminders")
+async def meeting_reminders(svc: SvcDep, account: AccountDep, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    return await reminder_snapshot(svc, account, all_meetings=True)
+
+
+async def reminder_snapshot(
+    svc: Services, account: Principal, *, all_meetings: bool
+) -> dict[str, Any]:
     from copilot_api.routes.calendar_appointments import appointment_reminders
 
-    response.headers["Cache-Control"] = "private, no-store"
     items: list[dict[str, Any]] = []
     candidates: dict[UUID, list[tuple[dict[str, Any], str, tuple[str, str] | None]]] = {}
     async with svc.tx(account, isolation="repeatable_read") as conn:
@@ -550,6 +567,7 @@ async def interview_reminders(
                     "calendar_id": e["calendar_id"],
                     "instance_id": e["instance_id"],
                     "start": snapshot_time(e, "start"),
+                    **({"end": snapshot_time(e, "end")} if all_meetings else {}),
                     "all_day": e["all_day"],
                     "title": e["title"],
                     "setup_mode": None,
@@ -580,9 +598,13 @@ async def interview_reminders(
                             (item, mode, target_key(target))
                         )
 
-        await appointment_reminders(svc, conn, account.user_id, items, candidates)
+        await appointment_reminders(
+            svc, conn, account.user_id, items, candidates, all_meetings=all_meetings
+        )
 
-    for profile_id, prepared in candidates.items():
+    # Resolve actions against Me first, then accessible workspaces in stable order.
+    for profile_id in sorted(candidates, key=lambda key: (key != account.user_id, key)):
+        prepared = candidates[profile_id]
         # Validate the referenced application/company under its workspace's normal RLS.
         profile = Principal(profile_id, "", account.expires_at)
         async with svc.tx(profile, isolation="repeatable_read") as conn:
@@ -590,9 +612,19 @@ async def interview_reminders(
                 continue
             allowed = await accessible_targets(conn, {key for _, _, key in prepared if key})
         for item, mode, key in prepared:
-            if (key is None or key in allowed) and item["setup_mode"] != "interview":
+            if key is not None and key not in allowed:
+                continue
+            if all_meetings:
+                if item["setup_mode"] is None:
+                    item["setup_mode"] = mode
+                    item["setup_profile_id"] = str(profile_id)
+            elif item["setup_mode"] != "interview":
                 item["setup_mode"] = mode
                 item["title"] = ""  # Only unconfigured occurrences need title matching.
+    if all_meetings:
+        items = [item for item in items if not item["all_day"]]
+        for item in items:
+            item.setdefault("setup_profile_id", None)
     items.sort(key=lambda i: (i["start"], i["connection_id"], i["calendar_id"], i["instance_id"]))
     return {"items": items}
 
@@ -1575,16 +1607,19 @@ async def event_context_detail(
     async with svc.tx(account) as conn:
         row = await connection(conn, provider, account.user_id, connection_id)
         event = await selected_event(svc, conn, account.user_id, row, calendar_id, instance_id)
-        material = await conn.fetchrow(
-            "select id,content_enc is not null as imported from app.calendar_event_materials"
-            " where account_id=$1 and profile_id=$2 and connection_id=$3"
-            " and calendar_id=$4 and instance_id=$5",
-            account.user_id,
-            user.user_id,
-            row["id"],
-            calendar_id,
-            instance_id,
-        )
+        sync_enabled = await material_sync_enabled(conn, account.user_id)
+        material = None
+        if sync_enabled:
+            material = await conn.fetchrow(
+                "select id,content_enc is not null as imported from app.calendar_event_materials"
+                " where account_id=$1 and profile_id=$2 and connection_id=$3"
+                " and calendar_id=$4 and instance_id=$5",
+                account.user_id,
+                user.user_id,
+                row["id"],
+                calendar_id,
+                instance_id,
+            )
         _, saved, revision = await saved_event_context(
             svc, conn, account.user_id, row["id"], user.user_id, calendar_id, instance_id
         )
@@ -1615,7 +1650,7 @@ async def event_context_detail(
         "instance_id": instance_id,
         "supports_call_materials": True,
         "calendar_material_id": str(material["id"]) if material and material["imported"] else None,
-        "auto_import_materials": material is None,
+        "auto_import_materials": sync_enabled and material is None,
         "call_context": target,
         "supports_series_setup": bool(event.get("series_id")),
         "setup_version": setup_version(row["id"], user.user_id, event, revision, rules),

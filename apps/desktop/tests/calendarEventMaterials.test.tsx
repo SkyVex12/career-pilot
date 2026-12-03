@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { CalendarEventDetails } from "../src/CalendarEventDetails";
-import type { CalendarEvent } from "../src/calendarEvents";
+import { notifyCalendarPreferencesChanged, type CalendarEvent } from "../src/calendarEvents";
 import { MeetingPreparation } from "../src/MeetingPreparation";
 import { ipc } from "./ipc";
 
@@ -28,39 +28,52 @@ function details() {
   ipc.api("GET", /^\/calendars\/google\/event-details$/, () => ({ title: event.title, attendees: [] }));
 }
 
-it("syncs the occurrence while its materials are collapsed, keeps Edit available, and shows file outcomes", async () => {
+it("syncs in the background, keeps Edit available, and shows attachments with the provider invitation", async () => {
   const user = userEvent.setup(), handlers = props();
   details();
   ipc.api("GET", endpoint, () => summary);
   let finish!: (value: typeof loaded) => void;
   ipc.api("POST", endpoint, () => new Promise<typeof loaded>(resolve => { finish = resolve; }));
-  ipc.api("DELETE", endpoint, () => ({ ...summary, auto_import_materials: false }));
   const scope = { accountScope: "17", profile: "work" };
   render(<CalendarEventDetails event={event} workspaceScope={scope} {...handlers} />);
-  const reveal = await screen.findByText("Session materials", { selector: "summary span" });
   await waitFor(() => expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path, body: { automatic: true } }]));
-  expect(reveal.closest("details")).not.toHaveAttribute("open");
   const start = screen.getByRole("button", { name: "Start session" });
   expect(start).toBeDisabled();
   expect(screen.getByRole("button", { name: "Edit setup" })).toBeEnabled();
   await user.click(start);
   expect(handlers.onStart).not.toHaveBeenCalled();
   await act(async () => finish(loaded));
-  await user.click(reveal);
-  expect(screen.queryByRole("button", { name: /^(Import|Refresh session materials)$/ })).toBeNull();
-  const files = screen.getByRole("list", { name: "Invitation attachments" });
+  const invitation = screen.getByRole("region", { name: "Calendar invitation" });
+  const files = within(invitation).getByRole("list", { name: "Invitation attachments" });
   expect(within(files).getAllByRole("listitem").map(li => li.textContent)).toEqual([
     "Budget.xlsxIncluded", "Budget history.pdfThe file exceeds 8 MiB.", "Video.movUnsupported format",
   ]);
-  expect(start).toBeEnabled();
-  const automatic = screen.getByRole("switch", { name: "Sync invitation and files automatically" });
-  expect(automatic).toBeChecked();
-  await user.click(automatic);
-  await waitFor(() => expect(automatic).not.toBeChecked());
-  expect(screen.queryByText("Budget.xlsx")).toBeNull();
-  expect(ipc.apiCalls("DELETE")).toEqual([{ method: "DELETE", path, body: null }]);
+  expect(within(files).getByText("Budget.xlsx")).toBeVisible();
+  expect(screen.queryByText("Session materials")).toBeNull();
+  expect(screen.queryByRole("switch")).toBeNull();
+  expect(screen.queryByText(/Invitation included in this session|private to your CoRuby account/)).toBeNull();
   expect(ipc.calls.filter(call => call.cmd === "api_call").every(call => JSON.stringify(call.args.workspaceScope) === JSON.stringify(scope))).toBe(true);
   expect(start).toBeEnabled();
+});
+
+it("rechecks only the active account and drops a stale import after disabling it in Settings", async () => {
+  details();
+  const scope = { accountScope: "17", profile: null };
+  let enabled = true, finish!: (value: typeof loaded) => void;
+  ipc.api("GET", endpoint, () => ({ ...summary, sync_invitation_materials: enabled }));
+  ipc.api("POST", endpoint, () => new Promise<typeof loaded>(resolve => { finish = resolve; }));
+  render(<CalendarEventDetails event={event} workspaceScope={scope} {...props()} onAllowDetails={vi.fn()} />);
+  await waitFor(() => expect(ipc.apiCalls("POST")).toHaveLength(1));
+  const count = () => ipc.apiCalls("GET").filter(call => call.path === path).length;
+  act(() => notifyCalendarPreferencesChanged("other"));
+  expect(count()).toBe(1);
+  enabled = false;
+  act(() => notifyCalendarPreferencesChanged(scope.accountScope));
+  await waitFor(() => expect(count()).toBe(2));
+  await act(async () => finish(loaded));
+  expect(ipc.apiCalls("POST")).toHaveLength(1);
+  expect(screen.queryByRole("heading", { name: "Attachments" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Start session" })).toBeEnabled();
 });
 
 it("requests file access for the event’s Google account and refreshes the open event after consent", async () => {
@@ -84,7 +97,6 @@ it("requests file access for the event’s Google account and refreshes the open
   });
   render(<MeetingPreparation standalone />);
   await user.click(await within(screen.getByRole("region", { name: "Day agenda" })).findByRole("button", { name: event.title }));
-  await user.click(await screen.findByText("Session materials"));
   await user.click(await screen.findByRole("button", { name: "Allow Drive files" }));
   expect(await screen.findByText("Waiting for file access…")).toBeVisible();
   pending = false;
@@ -92,7 +104,6 @@ it("requests file access for the event’s Google account and refreshes the open
   expect(await screen.findByText(/Google didn’t grant access to invitation files/)).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Allow Drive files" }));
   await screen.findByText("Waiting for file access…");
-  await user.click(screen.getByText("Session materials", { selector: "summary span" }));
   pending = false; files = true;
   await act(async () => { fireEvent.focus(window); });
   await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toEqual([
@@ -101,7 +112,6 @@ it("requests file access for the event’s Google account and refreshes the open
     "/calendars/google/connect?connection_id=work%2Faccount&event_files=true",
     path,
   ]));
-  await user.click(screen.getByText("Session materials", { selector: "summary span" }));
   expect(await screen.findByText("Budget.xlsx")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Allow Drive files" })).toBeNull();
 });
@@ -111,56 +121,41 @@ it("keeps the last imported files and restores call actions when a refresh fails
   details();
   const warning = "Some invitation files could not be read.";
   ipc.api("GET", endpoint, () => ({ ...loaded, attachment_warning: warning }));
-  ipc.api("POST", endpoint, () => { throw Error("provider offline"); });
+  let offline = true;
+  ipc.api("POST", endpoint, () => {
+    if (offline) throw Error("provider offline");
+    return loaded;
+  });
   render(<CalendarEventDetails event={event} {...props()} />);
-  await user.click(await screen.findByText("Session materials"));
   expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t sync session materials.");
   expect(screen.getByText("Budget.xlsx")).toBeVisible();
   expect(screen.getByText(warning)).toBeVisible();
   expect(screen.getByRole("button", { name: "Start session" })).toBeEnabled();
+  offline = false;
+  await user.click(screen.getByRole("button", { name: "Retry material sync" }));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  expect(ipc.apiCalls("POST")).toHaveLength(2);
 });
 
-it("honors the stored opt-out on opening and allows re-enabling automatic sync for that occurrence", async () => {
-  const user = userEvent.setup();
+it.each([true, false])("keeps an opted-out event quiet, with account sync %s", async enabled => {
   details();
-  ipc.api("GET", endpoint, () => ({ ...summary, auto_import_materials: false }));
-  ipc.api("POST", endpoint, () => loaded);
-  render(<CalendarEventDetails event={event} {...props()} />);
-  await user.click(await screen.findByText("Session materials"));
-  const automatic = await screen.findByRole("switch", { name: "Sync invitation and files automatically" });
-  expect(automatic).not.toBeChecked();
+  ipc.api("GET", endpoint, () => ({ ...summary, auto_import_materials: false, event_files_granted: false, sync_invitation_materials: enabled }));
+  render(<CalendarEventDetails event={event} {...props()} onAllowDetails={vi.fn()} />);
+  await waitFor(() => expect(ipc.apiCalls("GET").some(request => request.path === path)).toBe(true));
+  expect(await screen.findByRole("button", { name: "Start session" })).toBeEnabled();
   expect(ipc.apiCalls("POST")).toHaveLength(0);
-  await user.click(automatic);
-  expect(await screen.findByText("Invitation included in this session.")).toBeVisible();
-  expect(automatic).toBeChecked();
-  expect(screen.getByText("Sessions using imported materials are private to your CoRuby account.")).toBeVisible();
-  expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path, body: {} }]);
+  expect(screen.queryByRole("heading", { name: "Attachments" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Allow Drive files" })).toBeNull();
 });
 
-it("cancels a pending Start when the event’s material preference changes", async () => {
-  const handlers = props(), user = userEvent.setup();
-  let enabled = true;
-  const cachedSetup = { ...setup, calendar_material_id: "previous-material", auto_import_materials: false };
+it("omits the attachments row when the synced event has no files", async () => {
   details();
-  ipc.api("GET", endpoint, () => loaded);
-  ipc.api("POST", endpoint, () => loaded);
-  ipc.api("DELETE", endpoint, () => { enabled = false; return { ...summary, auto_import_materials: false }; });
-  render(<CalendarEventDetails event={event} {...handlers} />);
-  await user.click(await screen.findByText("Session materials", { selector: "summary span" }));
-  const automatic = await screen.findByRole("switch", { name: "Sync invitation and files automatically" });
-  await waitFor(() => expect(automatic).toBeEnabled());
-  let finish!: (value: typeof cachedSetup) => void;
-  ipc.api("GET", /^\/calendars\/google\/context$/, () => enabled ? new Promise(resolve => { finish = resolve; }) : setup);
-  const start = screen.getByRole("button", { name: "Start session" });
-  await user.click(start);
-  expect(finish).toBeDefined();
-  await user.click(automatic);
-  await waitFor(() => expect(automatic).not.toBeChecked());
-  await act(async () => finish(cachedSetup));
-  expect(handlers.onStart).not.toHaveBeenCalled();
-  expect(ipc.apiCalls("POST")).toHaveLength(1);
-  await user.click(start);
-  await waitFor(() => expect(handlers.onStart).toHaveBeenCalledWith(event.title, setup.call_context));
+  ipc.api("GET", endpoint, () => ({ ...summary, event_files_granted: false }));
+  ipc.api("POST", endpoint, () => ({ ...loaded, attachments: [], event_files_granted: false }));
+  render(<CalendarEventDetails event={{ ...event, has_attachments: false }} {...props()} onAllowDetails={vi.fn()} />);
+  await waitFor(() => expect(ipc.apiCalls("POST")).toHaveLength(1));
+  expect(screen.queryByRole("heading", { name: "Attachments" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Allow Drive files" })).toBeNull();
 });
 
 it.each(["invitation", "event_files"] as const)("updates Outlook invitation and files together after a %s grant", async kind => {
@@ -170,15 +165,12 @@ it.each(["invitation", "event_files"] as const)("updates Outlook invitation and 
   let granted = false;
   ipc.api("GET", /^\/calendars\/outlook\/context$/, () => setup);
   ipc.api("GET", /^\/calendars\/outlook\/event-details$/, () => ({
-    title: event.title, attendees: [], description: granted ? "Finance team agenda" : null, needs_detail_consent: !granted,
+    title: event.title, attendees: [], description: granted ? "Finance team agenda" : null, needs_detail_consent: !granted && kind === "invitation",
   }));
   ipc.api("GET", /^\/calendars\/outlook\/materials$/, () => ({ ...summary, event_files_granted: granted }));
   ipc.api("POST", /^\/calendars\/outlook\/materials$/, () => granted ? loaded : { ...summary, event_files_granted: false });
   const { rerender } = render(<CalendarEventDetails event={outlook} {...handlers} onAllowDetails={allow} />);
-  await user.click(await screen.findByText("Session materials"));
-  const files = await screen.findByRole("button", { name: "Allow Outlook attachments" });
-  const invitation = screen.getByRole("button", { name: "Allow invitation details" });
-  await user.click(kind === "invitation" ? invitation : files);
+  await user.click(await screen.findByRole("button", { name: kind === "invitation" ? "Allow invitation details" : "Allow Outlook attachments" }));
   expect(allow).toHaveBeenCalledTimes(1);
   granted = true;
   rerender(<CalendarEventDetails event={outlook} {...handlers} onAllowDetails={allow} invitationAccess={{ [kind]: { status: "granted", revision: 1 } }} />);

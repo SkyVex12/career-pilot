@@ -14,7 +14,9 @@ import { Applications, CatalogProvider } from "./Applications";
 import { DataActivity, useDataActivity } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
 import { useInterviewReminders } from "./useInterviewReminders";
-import { loadCalendarEditTarget, type CalendarEditReference, type CalendarEditTarget } from "./CalendarEventActions";
+import { CalendarEventActions, loadCalendarEditTarget, type CalendarCallContext, type CalendarEditReference, type CalendarEditTarget } from "./CalendarEventActions";
+import { useCalendarReminderAction, type ReminderMeeting } from "./useCalendarReminderAction";
+import { calendarReminderAction } from "./interviewReminders";
 import { appointmentForm, type AppointmentForm } from "./AppointmentFields";
 import type { CalendarSlot } from "./calendarEvents";
 import { CallScreen, type CallPreset } from "./CallScreen";
@@ -25,7 +27,7 @@ import { startScreenHost } from "./screen";
 import { HostControlRequests } from "./screenui";
 import { Shell, type Tab, type WorkspaceWindowActions } from "./Shell";
 import { ProfileContext, accountOf, isLocked, useProfiles } from "./profiles";
-import { Button, EmptyState, SkeletonList, ToastProvider } from "./ui";
+import { Button, Dialog, EmptyState, SkeletonList, ToastProvider } from "./ui";
 import { PageHeadingActive } from "./ui/Layout";
 import { CoRubyWordmark } from "./ui/RubyMark";
 import { Icon } from "./ui/Icon";
@@ -73,7 +75,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     document.documentElement.style.setProperty("--app-text-scale", String(textScale));
     return () => { document.documentElement.style.removeProperty("--app-text-scale"); };
   }, [textScale]);
-  const [session, dispatch] = useSession();
+  const [session, dispatch, sessionReady] = useSession();
   // Guest seats' voice lives in this window alone (voice.ts); the overlay drives it by events.
   useEffect(() => (inTauri ? startVoice() : undefined), []);
   // Sharing the screen runs in the window where the host clicked (screen.ts).
@@ -119,6 +121,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   // Interview context and the application or shared resume to open in Interview prep.
   const [preset, setPreset] = useState<CallPreset | null>(null);
   const [calendarEditor, setCalendarEditor] = useState<CalendarEditorSession | null>(null);
+  const [reminderStart, setReminderStart] = useState<{ owner: string; n: number; event: ReminderMeeting } | null>(null);
   const [calendarSaveRevision, setCalendarSaveRevision] = useState(0);
   const calendarSequence = useRef(0);
   const pendingCalendarStart = useRef<{ id: number; owner: string } | null>(null);
@@ -139,6 +142,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const clearProfileContext = useCallback(() => {
     if (!session.running) dispatch({ type: "reset", running: false });
     pendingCalendarStart.current = null;
+    setReminderStart(null);
     setPreset(null);
     // Keep the account's event and scope, and discard the former profile's saved setup.
     setCalendarEditor(current => current?.initial ? { ...current, initial: null } : current);
@@ -158,6 +162,39 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   calendarOwner.current = tokenSet && !profiles.state.switching ? owner : null;
   const link = useLinkRequired(tokenSet, account);
   const reminderError = useInterviewReminders(tokenSet && !link.locked ? view?.account_scope ?? null : null);
+  const reminderGuard = useRef({ account, available: false });
+  reminderGuard.current = { account, available: tokenSet && !link.locked && !session.running };
+  const reminderSequence = useRef(0);
+  const reminderFailed = () => setProfileError("Couldn’t open the calendar reminder. Open the meeting from Calendar to try again.");
+  useCalendarReminderAction(tokenSet && !link.locked ? view?.account_scope ?? null : null,
+    sessionReady && !profiles.state.loading && !profiles.state.switching, (event, action) => {
+      if (!reminderGuard.current.available) return;
+      const sequence = ++reminderSequence.current;
+      const current = () => reminderGuard.current.account === account && reminderGuard.current.available
+        && reminderSequence.current === sequence && Date.parse(event.end) > Date.now();
+      const open = async () => {
+        if (!(await (windowActions.current?.expand() ?? true)) || !current()) return;
+        const configured = calendarReminderAction(event) === "start";
+        const savedProfile = configured ? profiles.state.profiles.find(profile => profile.id === event.setup_profile_id) : null;
+        if (configured && !savedProfile) { reminderFailed(); return; }
+        const profile = savedProfile ? (savedProfile.me ? null : savedProfile.id) : profiles.state.current;
+        if (profile !== profiles.state.current) await profiles.switchTo(profile);
+        if (!current()) return;
+        setProfileError(null);
+        setTab("calendar");
+        if (action === "start" && configured) {
+          setCalendarEditor(null);
+          setReminderStart({ owner: `${account}/${profile ?? "me"}`, n: ++calendarSequence.current, event });
+        } else {
+          setReminderStart(null);
+          setCalendarEditor({ account, n: ++calendarSequence.current, initial: null, reference: { ...event, scope: "occurrence" } });
+        }
+      };
+      void open().catch(() => { if (current()) reminderFailed(); });
+    }, reminderFailed);
+  useEffect(() => {
+    if (tab !== "calendar" || !reminderGuard.current.available || (reminderStart && reminderStart.owner !== owner)) setReminderStart(null);
+  }, [tab, tokenSet, link.locked, session.running, owner, reminderStart]);
   useEffect(() => {
     if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
   }, [tab, tokenSet, link.locked, session.running]);
@@ -170,10 +207,20 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const showingEditor = !!editor && tab === "calendar";
   const editCalendarEvent = (event: CalendarEditTarget) => {
     if (calendarOwner.current !== owner || tabRef.current !== "calendar" || session.running) return;
+    setReminderStart(null);
     const { provider, connection_id, calendar_id, instance_id, title, scope, start, end, all_day, creating } = event;
     setCalendarEditor({ account, reference: { provider, connection_id, calendar_id, instance_id, title, scope, start, end, all_day, creating },
       ...(creating && { draft: appointmentForm(event) }),
       n: ++calendarSequence.current, initial: { owner, event } });
+  };
+  const startCalendarEvent = (title: string, context: CalendarCallContext) => {
+    if (calendarOwner.current !== owner || tabRef.current !== "calendar" || session.running || pendingCalendarStart.current) return;
+    const id = ++calendarSequence.current;
+    pendingCalendarStart.current = { id, owner };
+    setReminderStart(null);
+    setPreset({ target: context.mode === "interview" && context.application_id ? "job:" + context.application_id : "", mode: context.mode,
+      calendarContext: context, meetingTitle: title, n: id });
+    setTab("start");
   };
   const createCalendarEvent = (slot: CalendarSlot) => editCalendarEvent({
     provider: "coruby", connection_id: "", calendar_id: "local", instance_id: crypto.randomUUID(),
@@ -353,18 +400,16 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           {page("calendar", gate(<MeetingPreparation standalone reminderError={reminderError} onEdit={session.running ? undefined : editCalendarEvent}
             onCreate={session.running ? undefined : createCalendarEvent}
             workspaceScope={calendarWorkspace}
-            savedRevision={calendarSaveRevision} onStart={session.running ? undefined : (title, context) => {
-            if (calendarOwner.current !== owner || tabRef.current !== "calendar" || pendingCalendarStart.current) return;
-            const id = ++calendarSequence.current;
-            pendingCalendarStart.current = { id, owner: contextKey.current };
-            setPreset({ target: context.mode === "interview" && context.application_id ? "job:" + context.application_id : "", mode: context.mode,
-              calendarContext: context, meetingTitle: title, n: id });
-            setTab("start");
-          }} onChoose={(title, applicationId) => {
+            savedRevision={calendarSaveRevision} onStart={session.running ? undefined : startCalendarEvent} onChoose={(title, applicationId) => {
             if (calendarOwner.current !== owner || tabRef.current !== "calendar") return;
             setPreset({ target: applicationId ? `job:${applicationId}` : "", meetingTitle: title, mode: applicationId ? "interview" : "meeting", n: Date.now() });
             setTab("start");
           }} />), true, tab === "calendar" && !editor)}
+          {reminderStart?.owner === owner && tab === "calendar" && reminderGuard.current.available &&
+            <Dialog open title={reminderStart.event.title || "Calendar meeting"} onOpenChange={open => { if (!open) setReminderStart(null); }}>
+              <CalendarEventActions key={reminderStart.n} startFromReminder showLabels event={reminderStart.event}
+                workspaceScope={calendarWorkspace} onStart={startCalendarEvent} onEdit={editCalendarEvent} />
+            </Dialog>}
           {page(
             "applications",
             gate(

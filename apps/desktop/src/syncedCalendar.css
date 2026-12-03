@@ -83,6 +83,17 @@
 .synced-agenda > ul > li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; border-inline-start: 3px solid var(--event-color); padding-inline-start: 10px; }
 .synced-agenda time { color: var(--text-2); font-size: var(--text-xs); min-width: 9em; font-variant-numeric: tabular-nums; }
 .synced-event-copy { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.synced-event-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 7px; }
+.synced-up-next {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.4;
+}
 .synced-agenda .synced-event-title {
   appearance: none;
   justify-self: start;
@@ -105,9 +116,6 @@
 .synced-event-copy strong { font-size: var(--text-md); font-weight: 600; }
 .calendar-event-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .synced-agenda .synced-source { color: var(--text-3); font-size: var(--text-xs); }
-.calendar-meeting-details > summary { cursor: pointer; color: var(--text-2); font-weight: 600; }
-.calendar-meeting-details > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.calendar-meeting-details[open] > summary { margin-bottom: 10px; }
 @container (max-width: 470px) {
   .synced-toolbar, .synced-agenda { padding: 12px; }
   .synced-tools { width: 100%; justify-content: space-between; gap: 5px; }

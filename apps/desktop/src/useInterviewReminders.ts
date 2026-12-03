@@ -38,7 +38,7 @@ export function useInterviewReminders(accountScope: string | null) {
           let plan: InterviewReminder[];
           try {
             const snapshot = await request<{ items: InterviewReminderEvent[] }>(
-              "GET", "/calendars/interview-reminders", undefined, { ...POLL_READ, accountScope },
+              "GET", "/calendars/reminders", undefined, { ...POLL_READ, accountScope },
             );
             if (!active || dirty) continue;
             plan = await buildInterviewReminderPlan(snapshot.items, Date.now());
@@ -47,6 +47,8 @@ export function useInterviewReminders(accountScope: string | null) {
             // the native pause handler has cleared the queue, so replay the last good plan.
             if (active && !dirty && replayOnFailure && savedPlan) {
               await apply(savedPlan.filter(reminder => reminder.fireAtMs > Date.now()));
+            } else if (active && !dirty && !savedPlan) {
+              setFailedAccount(accountScope);
             }
             continue;
           }

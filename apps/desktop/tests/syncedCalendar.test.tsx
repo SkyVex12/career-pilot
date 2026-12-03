@@ -72,6 +72,34 @@ it("combines selected accounts in the day agenda and respects exclusive end date
   expect(agenda.getByText("No synced events for this day.")).toBeVisible();
 });
 
+it("marks one upcoming timed meeting and advances at its start, local midnight, and foreground", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date(2026, 11, 3, 22, 59));
+    const timed = (provider: string, title: string, day: number, hour: number) => ({
+      ...event, provider, title, instance_id: title, all_day: false,
+      start: localDay(day, hour).toISOString(), end: localDay(day, hour + 1).toISOString(),
+    });
+    const items = [
+      timed("outlook", "Past", 0, 19), timed("google", "Second", 0, 23),
+      timed("coruby", "First", 0, 23), timed("outlook", "Tomorrow", 1, 1),
+      { ...event, instance_id: "all-day", title: "All day today", all_day: true, start: plainDate(localDay()), end: plainDate(localDay(1)) },
+    ];
+    ipc.api("GET", /^\/calendars\/events$/, () => ({ items }));
+    await act(async () => { render(<SyncedCalendar refreshKey={0} onRefresh={vi.fn()} refreshing={false} />); });
+    const badge = () => screen.queryByText("Up next");
+    expect(badge()?.closest("li")).toHaveTextContent("First");
+    expect(screen.getAllByText("Up next")).toHaveLength(1);
+    await act(async () => { vi.advanceTimersByTime(60_000); });
+    expect(badge()).toBeNull();
+    await act(async () => { vi.advanceTimersByTime(3_600_000); });
+    expect(badge()?.closest("li")).toHaveTextContent("Tomorrow");
+    vi.setSystemTime(new Date(2026, 11, 4, 1, 1));
+    act(() => fireEvent.focus(window));
+    expect(badge()).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
 it("refreshes the events after sync while retaining the selected month", async () => {
   let refreshed = false;
   const next = localDay();
