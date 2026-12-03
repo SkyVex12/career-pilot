@@ -125,6 +125,8 @@ def shell(tmp_path: Path, body: str) -> subprocess.CompletedProcess[str]:
 export PATH=/usr/bin:/bin:$PATH
 source {shlex.quote(bash_path(HOST))}
 REAL_ASSERT_DRAINED=$(declare -f assert_drained)
+REAL_FREEZE=$(declare -f freeze_admission)
+REAL_RESTORE=$(declare -f restore_admission)
 REAL_DOCKER_RUN=$(declare -f docker_run)
 STATE=.
 RUN=$STATE/run
@@ -156,7 +158,9 @@ def test_cutover_orders_draining_backup_rehearsal_before_live_migration(tmp_path
     result = shell(tmp_path, "coordinated_deploy new\n")
     assert result.returncode == 0, result.stderr
     trace = (tmp_path / "trace").read_text()
-    assert trace.index("log drained") < trace.index("systemctl stop copilot-proxy")
+    assert trace.index("log drained") < trace.index("log freeze")
+    assert trace.count("log drained") == 3
+    assert trace.index("log freeze") < trace.index("systemctl stop copilot-proxy")
     assert trace.index("log backup") < trace.index("log rehearsal")
     assert trace.index("log rehearsal") < trace.index("log docker_run migrate wait")
     assert trace.index("log docker_run migrate wait") < trace.index("systemctl start copilot-api")
@@ -168,34 +172,134 @@ def test_active_call_aborts_without_stopping_writers_or_migrating(tmp_path):
     result = shell(tmp_path, "assert_drained() { die 'active call'; }\ncoordinated_deploy new\n")
     assert result.returncode != 0
     trace = (tmp_path / "trace").read_text()
-    assert "log unfreeze" in trace
+    assert "log freeze" not in trace
+    assert "log unfreeze" not in trace
     assert "systemctl stop copilot-proxy" not in trace
     assert "docker_run migrate" not in trace
     assert not (tmp_path / "maintenance").exists()
 
 
-@pytest.mark.parametrize("pending", ["lease", "log"])
-def test_drain_refuses_disconnected_leases_and_retained_logs(tmp_path, pending):
+@pytest.mark.parametrize("pending", ["lease", "log", "work", "socket-check-error"])
+def test_preflight_leaves_admission_open_while_work_is_pending_or_unknown(tmp_path, pending):
     result = shell(
         tmp_path,
         """
 eval "$REAL_ASSERT_DRAINED"
-ss() { :; }
+ss() { [ "$PENDING" != socket-check-error ]; }
 docker() {
   case "$*" in
     *"sess:*:lease"*) [ "$PENDING" != lease ] || echo 'sess:{test}:lease' ;;
-    *"sess:*:log"*) echo 'sess:{test}:log' ;;
+    *"sess:*:log"*) [ "$PENDING" != log ] || echo 'sess:{test}:log' ;;
     *"XLEN"*) echo 1 ;;
+    *psql*) if [ "$PENDING" = work ]; then echo 1; else echo 0; fi ;;
   esac
   return 0
 }
 """
-        + f"PENDING={pending}\nassert_drained\n",
+        + f"PENDING={pending}\ncoordinated_deploy new\n",
     )
     assert result.returncode != 0
-    assert ("session leases remain" if pending == "lease" else "retained session logs remain") in (
-        tmp_path / "trace"
-    ).read_text()
+    trace = (tmp_path / "trace").read_text()
+    assert {
+        "lease": "session leases remain",
+        "log": "retained session logs remain",
+        "work": "unfinished sessions or interactive work remain",
+        "socket-check-error": "could not inspect gateway connections",
+    }[pending] in trace
+    assert "log freeze" not in trace
+    assert "systemctl stop" not in trace
+
+
+FAKE_PROXY = r"""
+eval "$REAL_FREEZE"
+eval "$REAL_RESTORE"
+eval "$REAL_ASSERT_DRAINED"
+sleep() { :; }
+curl() {
+  test "${*: -1}" = http://127.0.0.1/healthz || return 1
+  cat http-status
+}
+docker() {
+  case "$2" in
+    copilot-proxy)
+      local script=$5
+      script=${script//\/etc\/nginx\/nginx.conf/proxy.conf}
+      script=${script//\/tmp\/copilot-before-cutover.conf/backup.conf}
+      PATH="$PWD/bin:$PATH" sh -ec "$script"
+      ;;
+    copilot-valkey) return 0 ;;
+    copilot-postgres) echo 0 ;;
+    *) return 1 ;;
+  esac
+}
+mkdir bin
+cat > bin/nginx <<'MOCK'
+#!/bin/sh
+set -eu
+if [ "$1" = -t ]; then grep -q "listen 80 default_server;" "${3:-proxy.conf}"; exit; fi
+test "$1 $2" = "-s reload"
+if grep -q "return 503;" proxy.conf; then echo 503 > http-status
+elif [ ! -e fail-reopen ]; then echo 200 > http-status; fi
+MOCK
+cat > bin/cp <<'MOCK'
+#!/bin/sh
+if [ "$2" = proxy.conf ]; then echo "File exists" >&2; exit 1; fi
+exec /bin/cp "$@"
+MOCK
+chmod +x bin/nginx bin/cp
+printf 'server {\n    listen 80 default_server;\n}\n' > proxy.conf
+ln proxy.conf mounted-inode
+cat proxy.conf > initial.conf
+echo 200 > http-status
+"""
+
+
+@pytest.mark.parametrize("reopens", [True, False])
+def test_post_gate_active_call_restores_bound_file_and_verifies_admission(tmp_path, reopens):
+    result = shell(
+        tmp_path,
+        FAKE_PROXY
+        + ("" if reopens else "touch fail-reopen\n")
+        + """
+ss() { [ "$(cat http-status)" = 200 ] || echo '0 0 127.0.0.1:8081 127.0.0.1:49153'; }
+coordinated_deploy new
+""",
+    )
+    assert result.returncode != 0, result.stderr
+    trace = (tmp_path / "trace").read_text()
+    assert "active gateway connections remain" in trace
+    assert "systemctl stop" not in trace
+    assert "docker_run migrate" not in trace
+    assert (tmp_path / "proxy.conf").samefile(tmp_path / "mounted-inode")
+    assert (tmp_path / "proxy.conf").read_bytes() == (tmp_path / "initial.conf").read_bytes()
+    if reopens:
+        assert (tmp_path / "http-status").read_text().strip() == "200"
+        assert not (tmp_path / "backup.conf").exists()
+        assert not (tmp_path / "maintenance").exists()
+    else:
+        assert (tmp_path / "backup.conf").read_bytes() == (tmp_path / "initial.conf").read_bytes()
+        assert "phase=admission-restore" in (tmp_path / "maintenance").read_text()
+        assert "restoration could not be verified" in trace
+
+
+def test_repeated_freeze_preserves_recovery_copy_and_short_lived_socket_can_drain(tmp_path):
+    result = shell(
+        tmp_path,
+        FAKE_PROXY
+        + """
+freeze_admission
+if freeze_admission; then exit 1; fi
+cmp initial.conf backup.conf
+touch socket
+ss() {
+  if [ -e socket ]; then echo '0 0 127.0.0.1:8081 127.0.0.1:49153'; rm socket; fi
+}
+assert_drained 5
+restore_admission
+""",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "http-status").read_text().strip() == "200"
 
 
 @pytest.mark.parametrize("failure", ["rehearsal", "migration", "health"])
