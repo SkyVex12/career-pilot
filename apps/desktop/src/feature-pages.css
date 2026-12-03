@@ -205,6 +205,13 @@
 .history-workspace .ui-row-trailing { display: grid; flex: 0 1 auto; justify-items: end; gap: 4px; text-align: end; }
 .history-workspace .ui-row-trailing time { color: var(--text-2); font-size: 12px; }
 .history-row-status { display: inline-flex; align-items: center; gap: 8px; }
+.session-titled-badge { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ui-page-head-row > .session-titled-badge { flex: 1; }
+.session-titled-badge .ui-page-title { flex: 0 1 auto; }
+.session-titled-badge .ui-truncate { min-width: 0; }
+.session-type-badge { flex: none; }
+.session-type-badge.session-type-mock_interview { color: #1e40af; background: #dbeafe; }
+[data-theme="dark"] .session-type-badge.session-type-mock_interview { color: #bfdbfe; background: #1e3a5f; }
 
 @media (max-width: 640px) {
   .ask-workspace .ask-prompts { grid-template-columns: minmax(0, 1fr); }

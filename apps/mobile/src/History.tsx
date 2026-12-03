@@ -24,9 +24,9 @@ import {
   meetingContext,
   meetingKey,
   historyDetailPath,
+  historyLabels,
   historyMetadata,
   parseHistoryDetail,
-  sessionModeLabel,
   sessionStatusLabel,
   parseCalls,
   parsePreparation,
@@ -373,11 +373,14 @@ export function History({
       if (alive.current) setUpdatingQuestion(false);
     }
   }
-  const filtered = calls.filter((c) =>
-    `${c.title} ${sessionModeLabel(c.mode)} ${sessionStatusLabel(c)}`
-      .toLocaleLowerCase()
-      .includes(query.toLocaleLowerCase()),
-  );
+  const filtered = calls
+    .map((row) => ({ row, ...historyLabels(row) }))
+    .filter(({ row, title, context, type }) =>
+      `${title} ${context} ${type.label} ${sessionStatusLabel(row)}`
+        .toLocaleLowerCase()
+        .includes(query.trim().toLocaleLowerCase()),
+    );
+  const detail = call ? historyLabels(call) : null;
   return (
     <Screen key={call?.id ?? "sessions"}>
       {selected ? (
@@ -392,19 +395,21 @@ export function History({
       <ScreenTitle
         eyebrow="Your conversations"
         title={
-          selected
-            ? call?.title ||
-              (call ? sessionModeLabel(call.mode) : "Saved session")
-            : "Session history"
+          selected ? (detail?.title ?? "Saved session") : "Session history"
+        }
+        titleBadge={
+          detail ? (
+            <Badge
+              label={detail.type.badge}
+              accessibilityLabel={detail.type.label}
+              tone={detail.type.tone}
+            />
+          ) : undefined
         }
         subtitle={
           selected
             ? call
-              ? [
-                  when(call.started_at),
-                  sessionModeLabel(call.mode),
-                  historyMetadata(call),
-                ]
+              ? [when(call.started_at), detail?.context, historyMetadata(call)]
                   .filter(Boolean)
                   .join(" · ")
               : "Loading your saved conversation"
@@ -631,34 +636,50 @@ export function History({
             <EmptyState
               icon="history"
               title={
-                query ? "No matching sessions" : "Your history starts here"
+                query.trim()
+                  ? "No matching sessions"
+                  : "Your history starts here"
               }
               description={
-                query
-                  ? "Try a different title or load older sessions."
+                query.trim()
+                  ? "Try a different search term or load older sessions."
                   : "Saved conversations and their notes will appear after your first session."
               }
             />
           ) : null}
-          {filtered.map((c) => (
+          {filtered.map(({ row: c, title, context, type }) => (
             <ActionCard
               key={historyDetailPath(c)}
-              label={`Read ${c.title || sessionModeLabel(c.mode)}`}
+              label={[
+                `Read ${title}`,
+                type.label,
+                context,
+                sessionStatusLabel(c),
+                when(c.started_at),
+              ]
+                .filter(Boolean)
+                .join(", ")}
               onPress={() => void open(c)}
             >
-              <Row style={{ justifyContent: "space-between" }}>
-                <Badge label={sessionModeLabel(c.mode)} />
+              <Row>
+                <Txt style={[heading, { flexShrink: 1 }]}>{title}</Txt>
+                <Badge
+                  label={type.badge}
+                  accessibilityLabel={type.label}
+                  tone={type.tone}
+                />
+              </Row>
+              <Row>
                 <Badge
                   label={sessionStatusLabel(c)}
                   tone={c.status === "ready" ? "success" : "neutral"}
                 />
+                <Txt muted style={{ fontSize: 13 }}>
+                  {[context, when(c.started_at), historyMetadata(c)]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </Txt>
               </Row>
-              <Txt style={heading}>{c.title || sessionModeLabel(c.mode)}</Txt>
-              <Txt muted style={{ fontSize: 13 }}>
-                {[when(c.started_at), historyMetadata(c)]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </Txt>
             </ActionCard>
           ))}
           {cursor || before ? (

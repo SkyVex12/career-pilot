@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   parseCalls,
   historyDetailPath,
+  historyLabels,
   historyMetadata,
   parseHistoryDetail,
   sessionModeLabel,
@@ -34,6 +35,8 @@ test("ordinary sessions and mock interviews share history rows and open their ow
       {
         ...common,
         mode: "mock_interview",
+        job_title: "Engineer",
+        company: "Acme",
         billed_seconds: 0,
         elapsed_seconds: 94,
         practice_status: "finished",
@@ -67,6 +70,8 @@ test("ordinary sessions and mock interviews share history rows and open their ow
     ],
   };
   const saved = parseHistoryDetail(mock, detail);
+  assert.equal(historyLabels(saved).context, "Acme · Engineer");
+  assert.equal(historyLabels(saved).type.badge, "Mock");
   assert.equal(saved.started_at, common.started_at);
   assert.equal(
     saved.interview?.questions[0].attempts[0].answer,
@@ -83,6 +88,50 @@ test("ordinary sessions and mock interviews share history rows and open their ow
   assert.throws(
     () => parseHistoryDetail(work, { ...work, mode: "interview" }),
     /different saved session/,
+  );
+});
+
+test("History titles distinguish live job interviews from mocks and honor role and session context", () => {
+  const interview = {
+    id: "i",
+    mode: "interview",
+    status: "live",
+    started_at: "2026-12-03T02:00:00Z",
+  };
+  const labels = (
+    title: string | null,
+    job_title?: string,
+    company?: string,
+    mode = "interview",
+  ) =>
+    historyLabels(
+      parseCalls({
+        sessions: [{ ...interview, mode, title, job_title, company }],
+      }).sessions[0],
+    );
+  const untitled = labels(null);
+  assert.equal(untitled.title, "Job interview");
+  assert.equal(untitled.type.badge, "Live");
+  assert.equal(untitled.type.label, "Live job interview");
+  assert.equal(untitled.type.tone, "success");
+  assert.equal(sessionStatusLabel({ ...interview, title: "" }), "In progress");
+  assert.deepEqual(labels(" INTERVIEW ", "Interview"), untitled);
+  assert.equal(labels(" Design round ", "Interview").title, "Design round");
+  const role = labels("Design round", " Product engineer ", " Acme ");
+  assert.equal(role.title, "Product engineer");
+  assert.equal(role.context, "Acme · Design round");
+  assert.equal(labels("Interview", "Engineer", "Acme").context, "Acme");
+  const mock = labels("Design round", "Engineer", "Acme", "mock_interview");
+  assert.equal(mock.title, "Design round");
+  assert.equal(mock.context, "Acme · Engineer");
+  assert.equal(mock.type.tone, "info");
+  assert.equal(
+    labels(null, undefined, undefined, "meeting").title,
+    "Work session",
+  );
+  assert.equal(
+    labels("Standup", undefined, undefined, "standup").title,
+    "Standup session",
   );
 });
 const item = {

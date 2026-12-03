@@ -13,15 +13,15 @@ import { fromReplay } from "./session";
 import { when } from "./shared";
 import { OUTPUT_TITLES, isSummaryNotice, outputsInOrder, pollSession, transcriptRows, waitingText, type PollState, type TranscriptRow } from "./postcall";
 import { Banner, Button, Card, ConfirmDialog, EmptyState, Field, Menu, PageHeader, Skeleton, SkeletonList, Spinner, Tabs, Textarea, useToast } from "./ui";
-import { sessionLabels } from "./calls";
+import { sessionLabels, SessionTypeBadge } from "./calls";
 import { Icon } from "./ui/Icon";
 
 export type TranscriptFocus = { sessionId: string; startMs?: number; channel?: "me" | "them"; segId?: number };
 
-export function SessionReviewHeader({ title, meta, actions, onClose }: {
-  title: string; meta: ReactNode; actions: ReactNode; onClose?: () => void;
+export function SessionReviewHeader({ title, mode, meta, actions, onClose }: {
+  title: string; mode?: Detail["mode"] | "mock_interview"; meta: ReactNode; actions: ReactNode; onClose?: () => void;
 }) {
-  return <PageHeader title={title} meta={meta} actions={actions} back={onClose &&
+  return <PageHeader title={title} titleBadge={mode && <SessionTypeBadge mode={mode} />} meta={meta} actions={actions} back={onClose &&
     <Button variant="ghost" size="sm" onClick={onClose}>← Session history</Button>} />;
 }
 
@@ -272,6 +272,7 @@ export function SessionDetail({
     <article className="session-detail">
       <SessionReviewHeader
         onClose={onClose && !justEnded ? () => leave(onClose) : undefined}
+        mode={session?.mode}
         title={justEnded ? `Session ended${session ? ` · ${title}` : ""}` : title}
         meta={session ? [context, facts(session)].filter(Boolean).join(" · ") : <Skeleton width={260} height={12} />}
         actions={

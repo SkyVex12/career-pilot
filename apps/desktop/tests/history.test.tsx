@@ -33,7 +33,7 @@ function routes(sessions: HistorySession[], next: string | null = null) {
   ipc.api("GET", /^\/sessions\/live$/, () => ({ sessions: [] }));
 }
 
-async function chooseKind(label: "Interviews" | "Mock interviews" | "Work") {
+async function chooseKind(label: "Live job interviews" | "Mock interviews" | "Work") {
   await userEvent.click(screen.getByRole("combobox", { name: "Session type" }));
   await userEvent.click(screen.getByRole("option", { name: label }));
 }
@@ -76,13 +76,16 @@ describe("History list", () => {
     expect(within(list).getAllByRole("button")).toHaveLength(2);
     expect(within(list).getByRole("button", { name: /Planning/ })).toHaveTextContent("Work");
     const mock = within(list).getByRole("button", { name: /Team leadership/ });
-    expect(mock).toHaveTextContent("Northwind · Engineering lead · Mock interview");
+    expect(within(mock).getByText("Mock", { exact: true })).toBeVisible();
+    expect(within(mock).getByText("Northwind · Engineering lead", { exact: true })).toBeVisible();
+    expect(mock).toHaveAccessibleName(/Mock interview/);
     expect(mock).toHaveTextContent("2 min");
     expect(mock).toHaveTextContent("Completed");
     await chooseKind("Mock interviews");
     expect(within(list).queryByText("Planning")).toBeNull();
     await userEvent.click(mock);
     await screen.findByRole("heading", { name: "Team leadership" });
+    expect(screen.getByTitle("Mock interview")).toBeVisible();
     expect(await screen.findByRole("tablist", { name: "Session review" })).toBeVisible();
     expect(screen.queryByRole("combobox", { name: /history/i })).toBeNull();
     expect(ipc.apiCalls("POST")).toHaveLength(0);
@@ -236,7 +239,7 @@ describe("History list", () => {
     await userEvent.click(screen.getByRole("button", { name: "Load older sessions" }));
     expect(await screen.findByText("Older one")).toBeInTheDocument();
     expect(screen.getByText("Standup")).toBeVisible();
-    await chooseKind("Interviews");
+    await chooseKind("Live job interviews");
     expect(screen.getByText("Northwind technical")).toBeVisible();
     expect(screen.queryByText("Standup")).toBeNull();
     expect(screen.queryByText("Older one")).toBeNull();
@@ -254,6 +257,33 @@ describe("History list", () => {
     expect(await screen.findByRole("list", { name: "Session history" })).toBeInTheDocument();
   });
 
+  it("distinguishes the type of each session from its status across rows, search and detail", async () => {
+    const ordinary = call("ordinary", "interview", " Interview ", "live");
+    routes([ordinary, { ...mockRow, title: "Interview" }, { ...call("work", "meeting", "Planning"), company: "AssetPanda" }]);
+    ipc.api("GET", /^\/sessions\/live$/, () => ({ sessions: [{ ...ordinary, connected: true }] }));
+    ipc.api("GET", /^\/sessions\/ordinary$/, () => ({ ...ordinary, status: "ready", questions: 0, outputs: {} }));
+    view();
+    const list = within(await screen.findByRole("list", { name: "Session history" }));
+    const live = list.getByRole("button", { name: /Job interview Live job interview/ });
+    expect(within(live).getByText("Live", { exact: true })).toBeVisible();
+    expect(within(live).getByText("In progress")).toBeVisible();
+    const work = within(list.getByRole("button", { name: /Planning Work/ }));
+    expect(work.getByText("AssetPanda", { exact: true })).toBeVisible();
+    const bannerTitle = await screen.findByText("Live now: Job interview");
+    const liveNow = within(bannerTitle.closest<HTMLElement>('[role="status"]')!);
+    expect(liveNow.getByTitle("Live job interview")).toBeVisible();
+    const search = screen.getByRole("searchbox", { name: "Search sessions" });
+    await userEvent.type(search, "mock");
+    expect(list.getAllByRole("button")).toHaveLength(1);
+    expect(list.getByRole("button", { name: /Interview Mock interview/ })).toBeVisible();
+    await userEvent.clear(search);
+    await userEvent.type(search, "live job interview");
+    expect(list.getAllByRole("button")).toHaveLength(1);
+    await userEvent.click(list.getByRole("button", { name: /Job interview/ }));
+    expect(await screen.findByRole("heading", { name: "Job interview" })).toBeVisible();
+    expect(screen.getByTitle("Live job interview")).toBeVisible();
+  });
+
   it("shows and searches the exact role and meeting names for calls at the same company", async () => {
     const interview = { ...call("s1", "interview", "Technical panel"), company: "Northwind", job_title: "Staff Engineer, Data Platform" };
     const meeting = { ...call("s2", "meeting", "Q4 design review"), company: "Northwind", job_title: "Staff Designer" };
@@ -265,7 +295,7 @@ describe("History list", () => {
     expect(within(list).getByTitle(interview.job_title)).toHaveTextContent(interview.job_title);
     expect(within(list).getByTitle("Q4 design review")).toHaveTextContent("Q4 design review");
     expect(await screen.findByText("Live now: Q4 design review")).toBeVisible();
-    expect(within(list).getByText("Northwind · Staff Designer · Work")).toBeVisible();
+    expect(within(list).getByText("Northwind · Staff Designer")).toBeVisible();
 
     const search = screen.getByRole("searchbox", { name: "Search sessions" });
     await userEvent.type(search, "designer northwind");
@@ -276,7 +306,8 @@ describe("History list", () => {
     expect(within(list).getAllByRole("button")).toHaveLength(1);
     await userEvent.click(within(list).getByRole("button", { name: /Staff Engineer/ }));
     expect(await screen.findByRole("heading", { name: interview.job_title })).toBeVisible();
-    expect(screen.getByText(/Northwind · Technical panel · Interview/)).toBeVisible();
+    expect(screen.getByText(/Northwind · Technical panel/)).toBeVisible();
+    expect(screen.getByTitle("Live job interview")).toBeVisible();
   });
 
   it("uses previously loaded workspace names for legacy calls and respects explicit empty server fields", async () => {
@@ -386,7 +417,7 @@ describe("History list", () => {
       counts: { total: 1, active: ended ? 0 : 1, completed: ended ? 1 : 0 }, next_before: null,
     }));
     const mounted = view({ running: true, liveId: "local" });
-    await screen.findByText("Live");
+    await screen.findByText("In progress");
     ended = true;
     mounted.rerender(<ToastProvider><History running={false} liveId={null} onOpenLive={async () => {}} /></ToastProvider>);
     await screen.findByText("Processing");
@@ -419,7 +450,7 @@ describe("History list", () => {
     await userEvent.type(screen.getByRole("searchbox", { name: "Search sessions" }), "Fernhill");
     expect(screen.queryByText("Northwind technical")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Standup Fernhill Logistics/ })).toBeInTheDocument();
-    await chooseKind("Interviews");
+    await chooseKind("Live job interviews");
     expect(screen.getByRole("heading", { name: "No matching sessions" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Load older sessions" })).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
@@ -643,9 +674,12 @@ describe("A call's detail", () => {
 
 describe("History helpers", () => {
   it("titles, minutes and status in words", () => {
-    expect(sessionLabels(call("a", "standup", null, "ready", "e1"), { company: "Fernhill" })).toEqual({ title: "Standup", context: "Fernhill" });
-    expect(sessionLabels(call("a", "interview", null))).toEqual({ title: "Interview", context: "" });
-    expect(sessionLabels({ mode: "meeting", title: "  ", job_title: "Team Lead", company: "Fernhill" })).toEqual({ title: "Team Lead", context: "Fernhill · Work" });
+    expect(sessionLabels(call("a", "standup", null, "ready", "e1"), { company: "Fernhill" })).toEqual({ title: "Standup session", context: "Fernhill" });
+    expect(sessionLabels(call("a", "interview", null))).toEqual({ title: "Job interview", context: "" });
+    expect(sessionLabels({ mode: "interview", title: "  INTERVIEW ", job_title: "Technical lead", company: "Fernhill" })).toEqual({ title: "Technical lead", context: "Fernhill" });
+    expect(sessionLabels({ mode: "interview", title: "Leadership panel", job_title: "Interview" })).toEqual({ title: "Leadership panel", context: "" });
+    expect(sessionLabels({ mode: "mock_interview", title: "Interview" })).toEqual({ title: "Interview", context: "" });
+    expect(sessionLabels({ mode: "meeting", title: "  ", job_title: "Team Lead", company: "Fernhill" })).toEqual({ title: "Team Lead", context: "Fernhill" });
     expect(minutes(call("a", "interview", null))).toBe("52 min");
     expect(minutes(call("a", "interview", null, "live"))).toBe("");
     expect(statusBadge("processing")).toEqual({ tone: "warning", text: "Processing" });
