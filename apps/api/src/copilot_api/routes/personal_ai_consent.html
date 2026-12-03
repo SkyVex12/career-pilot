@@ -1,24 +1,28 @@
 <p><strong>{{CLIENT}}</strong> is requesting access to your CoRuby account.</p>
-<fieldset id="permissions" class="permissions" {{PERMISSIONS_DISABLED}}>
-  <legend>Choose the permissions to allow</legend>
-  {{PERMISSIONS}}
-  <p>Access expires automatically. You can revoke it in CoRuby under Context from my AI.</p>
-</fieldset>
-<fieldset id="signin" {{SIGNIN_HIDDEN}}>
-  <legend>Sign in to review access</legend>
-  {{HUBRUBY}}
-  {{EMAIL_FORM}}
-</fieldset>
-<fieldset id="consent" tabindex="-1" {{CONSENT_HIDDEN}}>
-  <legend>Review this connection</legend>
-  <p id="identity">{{IDENTITY}}</p>
-  <div class="buttons">
-    <button id="approve" class="primary">Allow these permissions</button>
-    <button id="deny">Deny connection</button>
+<div class="personal-ai-layout">
+  <fieldset id="permissions" class="permissions" {{PERMISSIONS_DISABLED}}>
+    <legend>Choose the permissions to allow</legend>
+    {{PERMISSIONS}}
+    <p>Access expires automatically. You can revoke it in CoRuby under Context from my AI.</p>
+  </fieldset>
+  <div class="personal-ai-step">
+    <fieldset id="signin" {{SIGNIN_HIDDEN}}>
+      <legend>Sign in to review access</legend>
+      {{HUBRUBY}}
+      {{EMAIL_FORM}}
+    </fieldset>
+    <fieldset id="consent" tabindex="-1" {{CONSENT_HIDDEN}}>
+      <legend>Review this connection</legend>
+      <p id="identity">{{IDENTITY}}</p>
+      <div class="buttons">
+        <button id="approve" class="primary">Allow these permissions</button>
+        <button id="deny">Deny connection</button>
+      </div>
+    </fieldset>
+    <p id="status" role="status"></p>
+    <p id="error" role="alert"></p>
   </div>
-</fieldset>
-<p id="status" role="status"></p>
-<p id="error" role="alert"></p>
+</div>
 <script nonce="{{NONCE}}">
   const el = id => document.getElementById(id);
   let credentials = null;

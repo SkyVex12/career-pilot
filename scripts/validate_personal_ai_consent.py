@@ -14,6 +14,8 @@ import uvicorn
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
+from copilot_api.main import create_app
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -27,7 +29,8 @@ async def main():
     spec.loader.exec_module(module)
     fixture = module.api.__wrapped__()
     api = await anext(fixture)
-    app = api.client._transport.app
+    app = create_app(api.svc)
+    app.state.services = api.svc
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(128)
