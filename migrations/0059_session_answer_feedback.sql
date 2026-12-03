@@ -2,10 +2,12 @@
 set local role app_owner;
 
 create table app.session_answer_feedback (
-  session_id uuid primary key references app.sessions(id) on delete cascade,
+  session_id uuid primary key,
+  user_id uuid not null,
   mode text not null check (mode in ('interview','meeting')),
   rating text not null check (rating in ('yes','partially','no')),
-  submitted_at timestamptz not null default now()
+  submitted_at timestamptz not null default now(),
+  foreign key (session_id,user_id) references app.sessions(id,user_id) on delete cascade
 );
 create index session_answer_feedback_submitted
   on app.session_answer_feedback(submitted_at desc, session_id);
@@ -38,8 +40,8 @@ begin
     select 1 from app.questions q join app.answers a on a.question_id=q.id and a.user_id=q.user_id
      where q.session_id=sid and q.user_id=wid and q.speculative_kept
   ) then return 'ineligible'; end if;
-  insert into app.session_answer_feedback(session_id,mode,rating)
-    values(sid,case when session_mode='interview' then 'interview' else 'meeting' end,choice)
+  insert into app.session_answer_feedback(session_id,user_id,mode,rating)
+    values(sid,wid,case when session_mode='interview' then 'interview' else 'meeting' end,choice)
     on conflict(session_id) do update set rating=excluded.rating,submitted_at=now()
       where app.session_answer_feedback.rating is distinct from excluded.rating;
   return 'recorded';

@@ -74,9 +74,12 @@ async def test_host_votes_after_answers_are_flushed_and_only_staff_reads_them(
     assert (
         await api.client.put(vote, headers=shared, json={"rating": "partially"})
     ).status_code == 204
-    submitted = await api.admin.fetchval(
-        "select submitted_at from app.session_answer_feedback where session_id=$1", sid
+    saved = await api.admin.fetchrow(
+        "select user_id,submitted_at from app.session_answer_feedback where session_id=$1", sid
     )
+    assert saved is not None
+    assert saved["user_id"] == member
+    submitted = saved["submitted_at"]
     assert all(
         r.status_code == 204
         for r in await asyncio.gather(

@@ -213,6 +213,12 @@ ROWS: dict[str, Callable[[World, int], dict[str, Any]]] = {
         "started_at": NOW,
         "employer_id": w.employer_id,
     },
+    "session_answer_feedback": lambda w, n: {
+        "session_id": w.session_id,
+        "user_id": w.user_id,
+        "mode": "interview",
+        "rating": "yes",
+    },
     "transcript_segments": lambda w, n: {
         "session_id": w.session_id,
         "channel": "them",
@@ -475,12 +481,16 @@ def tenant_column(table: str) -> str:
 
 
 def can_read(role: str, table: str) -> bool:
+    if table == "session_answer_feedback":
+        return False
     if role == "app_worker":
         return table not in API_ONLY_TABLES | PRIVATE_API_TABLES
     return role != "app_gateway" or table in GATEWAY_TABLES
 
 
 def can_write(role: str, table: str | None = None) -> bool:
+    if table == "session_answer_feedback":
+        return False
     if role == "app_worker":
         return table not in API_ONLY_TABLES | PRIVATE_API_TABLES
     return role != "app_gateway"
@@ -702,6 +712,9 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
                            or (p.polname='payer_reads' and c.relname in
                                ('account_minute_allocations','minute_allocation_changes'))
                            or (c.relname='account_minute_defaults' and p.polname='minute_admin')
+                           or (c.relname='session_answer_feedback'
+                               and p.polname='feedback_operations'
+                               and p.polroles=array['app_owner'::regrole::oid])
                            or (c.relname='hubruby_account_delivery' and p.polname='migration_owner'
                                and p.polroles=array['app_owner'::regrole::oid])
                            or (c.relname='xruby_preparation_budgets'
@@ -940,6 +953,7 @@ REFERENCES = [
     ("documents", "application_id", "applications"),
     ("documents", "resume_version_id", "resume_versions"),
     ("session_seats", "session_id", "sessions"),
+    ("session_answer_feedback", "session_id", "sessions"),
 ]
 WRITE_ROLES = [r for r in APP_ROLES if can_write(r)]
 
@@ -1063,6 +1077,16 @@ async def test_cross_user_reference_fails_even_without_rls(db: Db) -> None:
         pytest.fail("superuser inserted an interview pointing at another user's job")
     except asyncpg.ForeignKeyViolationError:
         pass
+
+
+async def test_feedback_cannot_be_reassigned_to_another_workspace(db: Db) -> None:
+    with pytest.raises(asyncpg.ForeignKeyViolationError):
+        async with db.conn.transaction():
+            await db.conn.execute(
+                "update app.session_answer_feedback set user_id=$2 where session_id=$1",
+                db.a.session_id,
+                db.b.user_id,
+            )
 
 
 async def test_deleting_a_job_nulls_session_references_but_keeps_the_session(db: Db) -> None:
