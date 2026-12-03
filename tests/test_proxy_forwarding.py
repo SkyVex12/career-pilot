@@ -33,6 +33,19 @@ def docker(*args):
     return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=30, check=True)
 
 
+async def wait_for_proxy(http, edge):
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            response = await http.get(f"http://127.0.0.1:{edge}/healthz")
+            assert response.status_code == 200
+            return
+        except (httpx2.ConnectError, httpx2.RemoteProtocolError):
+            if time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(0.1)
+
+
 async def test_actual_nginx_companion_upgrade_and_rest_fallback(tmp_path):
     backend, edge = free_port(), free_port()
     config = (ROOT / "docker/proxy/nginx.conf").read_text(encoding="utf-8")
@@ -110,3 +123,85 @@ async def test_actual_nginx_companion_upgrade_and_rest_fallback(tmp_path):
             docker("stop", name)
         process.terminate()
         await asyncio.wait_for(process.wait(), 10)
+
+
+async def test_actual_nginx_forwarding_trusts_only_loopback(tmp_path):
+    """A local TLS proxy preserves identity; direct callers cannot forge proxy metadata."""
+    edge = free_port()
+    config = (ROOT / "docker/proxy/nginx.conf").read_text(encoding="utf-8")
+    config = config.replace("127.0.0.1:8081", "127.0.0.1:18080").replace(
+        "127.0.0.1:8080", "127.0.0.1:18080"
+    )
+    # A fictional upstream echoes only the forwarded values that the real proxy sends.
+    end = config.rfind("}")
+    config = (
+        config[:end]
+        + """
+    server {
+        listen 127.0.0.1:18080;
+        client_max_body_size 2m;
+        location / {
+            return 200 "$http_x_forwarded_for|$http_x_forwarded_proto|$http_host";
+        }
+    }
+}"""
+    )
+    path = tmp_path / "nginx.conf"
+    path.write_text(config, encoding="utf-8")
+    name = "forwarding-proxy-fixture-" + uuid4().hex[:12]
+    started = False
+    try:
+        docker(
+            "run",
+            "--detach",
+            "--rm",
+            "--name",
+            name,
+            "--publish",
+            f"127.0.0.1:{edge}:80",
+            "--mount",
+            f"type=bind,source={path.resolve().as_posix()},target=/etc/nginx/nginx.conf,readonly",
+            "mirror.gcr.io/library/nginx:1.29-alpine",
+        )
+        started = True
+        async with httpx2.AsyncClient(timeout=5) as http:
+            await wait_for_proxy(http, edge)
+            for route in (
+                "/v1/auth/config",
+                "/v1/session",
+                "/v1/seat",
+                "/v1/companion",
+                "/v1/personal-ai/mcp",
+            ):
+                response = await http.get(
+                    f"http://127.0.0.1:{edge}{route}",
+                    headers={
+                        "Host": "coruby.xruby.tech",
+                        "X-Forwarded-For": "198.51.100.20",
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+                assert response.status_code == 200
+                peer, scheme, host = response.text.split("|")
+                assert peer not in {"198.51.100.20", "127.0.0.1", "::1"}
+                assert (scheme, host) == ("http", "coruby.xruby.tech")
+
+                forwarded = docker(
+                    "exec",
+                    name,
+                    "wget",
+                    "-qO-",
+                    "--header=Host: coruby.xruby.tech",
+                    "--header=X-Forwarded-For: 198.51.100.20",
+                    "--header=X-Forwarded-Proto: https",
+                    f"http://127.0.0.1{route}",
+                ).stdout
+                assert forwarded == "198.51.100.20|https|coruby.xruby.tech"
+            body = b"a" * (1024 * 1024 + 1)
+            prefix = f"http://127.0.0.1:{edge}"
+            accepted = await http.post(prefix + "/v1/personal-ai/mcp", content=body)
+            assert accepted.status_code == 200
+            assert (await http.post(prefix + "/v1/other", content=body)).status_code == 413
+    finally:
+        if started:
+            docker("stop", name)

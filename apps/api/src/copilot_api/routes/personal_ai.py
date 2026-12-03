@@ -1,7 +1,7 @@
-"""Private Context from my AI REST workflow and two authenticated MCP tools.
+"""Private brief REST workflow and scoped work-context and brief MCP tools.
 
 Streamable HTTP JSON responses, protocol 2025-11-25 compatibility profile. No SSE/session
-state or delegated source credentials. Authentication is the API's existing bearer token.
+state or delegated source credentials.
 """
 
 import json
@@ -10,9 +10,11 @@ from typing import Any, cast
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import Field, ValidationError
 
+from copilot_api import work_context_documents, work_context_sync
 from copilot_api.deps import AccountDep, SvcDep, UserDep
 from copilot_api.routes.personal_ai_oauth import McpAccountDep, require_scope
 from copilot_core import keys, profiles
@@ -24,6 +26,15 @@ router = APIRouter(prefix="/personal-ai", tags=["personal-ai"])
 mcp_router = APIRouter(prefix="/personal-ai", tags=["personal-ai-mcp"])
 PROTOCOL_VERSION = "2025-11-25"
 MAX_MCP_BYTES = 65536
+TOOL_SCOPES = {
+    "get_context_request": "context:read",
+    "publish_context_brief": "context:publish",
+    "list_work_context_targets": "work:read",
+    "get_work_context": "work:read",
+    "get_work_document": "work:read",
+    "sync_work_facts": "work:write",
+    "upload_work_document": "work:documents",
+}
 # Compare ownership and context atomically; never recreate an expired session or replace
 # another account's sticky marker after a slow database/context lookup.
 CLAIM_PRIVATE = """
@@ -186,12 +197,79 @@ def tools() -> list[dict[str, Any]]:
                 "openWorldHint": False,
             },
         },
+        {
+            "name": "list_work_context_targets",
+            "description": "Find profiles and companies by name. Use the selected profile_id "
+            "and employer_id to read or update that company's work context.",
+            "inputSchema": work_context_sync.ListWorkContextTargets.model_json_schema(),
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "get_work_context",
+            "description": "Read the company's current work facts and document listings. "
+            "Use the saved fact identifiers and versions when updating existing information.",
+            "inputSchema": work_context_sync.GetWorkContext.model_json_schema(),
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "get_work_document",
+            "description": "Read a page of an existing company document by ID. Use next_offset "
+            "to continue and retain the current document ID when replacing its contents.",
+            "inputSchema": work_context_documents.GetWorkDocument.model_json_schema(),
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "sync_work_facts",
+            "description": "Save new facts or correct existing facts in the selected company's "
+            "work context. Review the company and requested changes with the user. Reuse the "
+            "same idempotency key on retry. Read the current facts again after a conflict.",
+            "inputSchema": work_context_sync.SyncWorkFacts.model_json_schema(),
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": True,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+        },
+        {
+            "name": "upload_work_document",
+            "description": "Add a text or Markdown document to company knowledge, or replace an "
+            "existing one using its expected_document_id. Review the target with the user. "
+            "Reuse the same idempotency key when retrying the same upload.",
+            "inputSchema": work_context_documents.UploadWorkDocument.model_json_schema(),
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": True,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+        },
     ]
 
 
 async def call_tool(
     name: str, arguments: dict[str, Any], svc: SvcDep, account: Principal
 ) -> dict[str, Any]:
+    if name == "list_work_context_targets":
+        return await work_context_sync.list_work_context_targets(
+            svc, account, work_context_sync.ListWorkContextTargets.model_validate(arguments)
+        )
+    if name == "get_work_context":
+        return await work_context_sync.get_work_context(
+            svc, account, work_context_sync.GetWorkContext.model_validate(arguments)
+        )
+    if name == "sync_work_facts":
+        return await work_context_sync.sync_work_facts(
+            svc, account, work_context_sync.SyncWorkFacts.model_validate(arguments)
+        )
+    if name == "get_work_document":
+        return await work_context_documents.get_work_document(
+            svc, account, work_context_documents.GetWorkDocument.model_validate(arguments)
+        )
+    if name == "upload_work_document":
+        return await work_context_documents.upload_work_document(
+            svc, account, work_context_documents.UploadWorkDocument.model_validate(arguments)
+        )
     if name not in {"get_context_request", "publish_context_brief"}:
         raise context.ContextError(404, "Unknown tool")
     parsed = (
@@ -237,18 +315,31 @@ async def mcp(request: Request, svc: SvcDep, account: McpAccountDep) -> Response
     version = request.headers.get("mcp-protocol-version")
     if version is not None and version != PROTOCOL_VERSION:
         raise HTTPException(400, f"Supported MCP protocol: {PROTOCOL_VERSION}")
+    limit = MAX_MCP_BYTES
+    if "work:documents" in request.state.mcp_scopes:
+        limit = work_context_documents.max_document_request_bytes(svc.settings.max_document_bytes)
     content = bytearray()
     async for chunk in request.stream():
+        if len(chunk) > limit - len(content):
+            raise HTTPException(413, "MCP request exceeds the permitted size")
         content.extend(chunk)
-        if len(content) > MAX_MCP_BYTES:
-            raise HTTPException(413, "MCP request exceeds 64 KiB")
     try:
         raw: Any = json.loads(content)
     except (ValueError, UnicodeDecodeError):
+        if len(content) > MAX_MCP_BYTES:
+            raise HTTPException(413, "Only document uploads may exceed 64 KiB") from None
         return rpc_error(None, -32700, "Invalid JSON")
     if not isinstance(raw, dict):
         return rpc_error(None, -32600, "Expected one JSON-RPC 2.0 message")
     message = cast(dict[str, Any], raw)
+    if len(content) > MAX_MCP_BYTES:
+        upload = message.get("params")
+        if (
+            message.get("method") != "tools/call"
+            or not isinstance(upload, dict)
+            or cast(dict[str, Any], upload).get("name") != "upload_work_document"
+        ):
+            raise HTTPException(413, "Only document uploads may exceed 64 KiB")
     if message.get("jsonrpc") != "2.0":
         return rpc_error(None, -32600, "Expected one JSON-RPC 2.0 message")
     request_id = message.get("id")
@@ -271,40 +362,48 @@ async def mcp(request: Request, svc: SvcDep, account: McpAccountDep) -> Response
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "career-pilot-context", "version": "1.0.0"},
-            "instructions": "Only read and publish requests you created in CoRuby. "
-            "Publishing needs user review. No conversation history is collected.",
+            "instructions": "For work sync, select an authorized company and read its current "
+            "facts before applying the user's updates. Company facts and documents are visible "
+            "to others with profile access. Only consented tools appear. For missing sync tools, "
+            "connect using OAuth and request work:read for existing context, work:write to sync "
+            "facts, or work:documents to upload. Private briefs use context:read and "
+            "context:publish.",
         }
     elif method == "ping":
         result = {}
     elif method == "tools/list":
         result = {
             "tools": [
-                tool
-                for tool in tools()
-                if ("context:read" if tool["name"] == "get_context_request" else "context:publish")
-                in request.state.mcp_scopes
+                tool for tool in tools() if TOOL_SCOPES[tool["name"]] in request.state.mcp_scopes
             ]
         }
     elif method == "tools/call":
-        require_scope(
-            request,
-            svc,
-            "context:publish" if params.get("name") == "publish_context_brief" else "context:read",
-        )
+        name = params.get("name")
         arguments = params.get("arguments", {})
-        if not isinstance(arguments, dict) or not isinstance(params.get("name"), str):
+        if not isinstance(arguments, dict) or not isinstance(name, str):
             return rpc_error(request_id, -32602, "Tool name and object arguments are required")
+        required = TOOL_SCOPES.get(name)
+        if required is not None:
+            require_scope(request, svc, required)
         try:
-            data = await call_tool(params["name"], cast(dict[str, Any], arguments), svc, account)
+            data = jsonable_encoder(
+                await call_tool(name, cast(dict[str, Any], arguments), svc, account)
+            )
             result = {
                 "content": [{"type": "text", "text": json.dumps(data)}],
                 "structuredContent": data,
                 "isError": False,
             }
-        except (context.ContextError, ValidationError) as exc:
-            message_text = (
-                str(exc) if isinstance(exc, context.ContextError) else "Invalid brief or arguments"
-            )
+        except (context.ContextError, ValidationError, HTTPException) as exc:
+            if isinstance(exc, ValidationError):
+                errors = exc.errors(include_url=False, include_input=False, include_context=False)
+                message_text = "; ".join(
+                    f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in errors[:5]
+                )
+            elif isinstance(exc, HTTPException):
+                message_text = str(exc.detail)
+            else:
+                message_text = str(exc)
             result = {"content": [{"type": "text", "text": message_text}], "isError": True}
     else:
         return rpc_error(request_id, -32601, "Method not supported")

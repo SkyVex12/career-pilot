@@ -42,7 +42,7 @@ from copilot_core.usage import (
     usage_session,
 )
 from copilot_core.valkey_client import text
-from copilot_core.workplace import local_today, memory_version
+from copilot_core.workplace import local_today, memory_version, normalize
 from copilot_worker import prompts
 from copilot_worker.context import Ctx
 from copilot_worker.llm import as_dict, as_list, complete_json
@@ -890,6 +890,11 @@ async def session_postcall(job: Job, ctx: Ctx) -> None:
         data = await complete_json(ctx.router, "postcall", req)
         outputs = render_outputs(mode, data, session["spoken_language"])
     async with ctx.user(uid) as conn:
+        reprocessing = await conn.fetchval(
+            "select outputs_ready_at is not null from app.sessions where id = $1 for update", sid
+        )
+        if reprocessing is None:
+            return
         await conn.execute("delete from app.session_outputs where session_id = $1", sid)
         for kind, content in outputs.items():
             oid = uuid7_for(sid.int >> 80, str(sid), kind)
@@ -913,11 +918,12 @@ async def session_postcall(job: Job, ctx: Ctx) -> None:
         ):
             # The standup's commitments go back into that company's memory and feed the next
             # standup pack. They are the user's own promises, so they are kept at once (the
-            # post-call screen shows them with a remove button). A rerun replaces them.
+            # post-call screen shows them with a remove button). Reruns retain owner edits.
             day = local_today(as_dict(session["settings"]), session["started_at"])
             added, closed = await replace_session_commitments(
                 conn, uid, employer_id, sid, day, as_list(data.get("commitments")),
                 as_list(data.get("closed_commitments")), closable,
+                reprocessing=reprocessing,
             )  # fmt: skip
             log.info(
                 "session %s: %d commitments for employer %s, %d closed",
@@ -939,21 +945,43 @@ async def replace_session_commitments(
     commitments: Sequence[Any],
     closed: Sequence[Any] = (),
     closable: Mapping[str, UUID] | None = None,
+    *,
+    reprocessing: bool = False,
 ) -> tuple[int, int]:
     """A standup's commitments as `commitment` nodes of its company (source: the session),
     at most `MAX_STANDUP_COMMITMENTS`, and the open ones it closed (by short id, from
-    `closable`) marked done with `closed_by` the session. A rerun replaces both."""
-    await reopen_commitments(conn, uid, employer_id, str(sid))
+    `closable`) marked done with `closed_by` the session. Reruns preserve owner edits."""
+    ref = str(sid)
+    await reopen_commitments(conn, uid, employer_id, ref, preserve_edits=reprocessing)
     await conn.execute(
-        "delete from app.memory_nodes where kind = 'commitment' and source->>'type' = 'session'"
-        " and source->>'ref' = $1",
-        str(sid),
+        "delete from app.memory_nodes where user_id=$1 and employer_id=$2 and kind='commitment'"
+        " and source->>'type'='session' and source->>'ref'=$3 and status='active'"
+        " and coalesce(body->>'edited','') <> 'true'",
+        uid,
+        employer_id,
+        ref,
     )
+    preserved = await conn.fetch(
+        "select title, body->>'extracted_as' as original_title from app.memory_nodes"
+        " where user_id=$1 and employer_id=$2 and kind='commitment'"
+        " and source->>'type'='session' and source->>'ref'=$3",
+        uid,
+        employer_id,
+        ref,
+    )
+    kept_titles = {
+        normalize(title)
+        for row in preserved
+        for title in (row["title"], row["original_title"])
+        if title
+    }
     rows: list[tuple[Any, ...]] = []
     for c in map(as_dict, commitments[:MAX_STANDUP_COMMITMENTS]):
         text_ = str(c.get("text") or "").strip()
-        if not text_:
+        key = normalize(text_)
+        if not text_ or key in kept_titles:
             continue
+        kept_titles.add(key)
         due = str(c.get("due_date") or "").strip()
         body = {"due_date": due if DATE.fullmatch(due) else "", "state": "open",
                 "session_id": str(sid)}  # fmt: skip
@@ -965,5 +993,5 @@ async def replace_session_commitments(
         " $7, $8)",
         rows,
     )
-    done = await close_commitments(conn, closed, closable or {}, str(sid))
+    done = await close_commitments(conn, closed, closable or {}, ref, preserve_edits=reprocessing)
     return len(rows), done

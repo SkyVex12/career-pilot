@@ -194,10 +194,10 @@ def mcp_api():
     app.include_router(routes.mcp_router)
     from fastapi import Request
 
-    from copilot_api.routes.personal_ai_oauth import SCOPES, mcp_account
+    from copilot_api.routes.personal_ai_oauth import BRIEF_SCOPES, mcp_account
 
     async def fixture_mcp_account(request: Request):
-        request.state.mcp_scopes = SCOPES
+        request.state.mcp_scopes = BRIEF_SCOPES
         if current_account in app.dependency_overrides:
             return app.dependency_overrides[current_account]()
         return await current_account(svc, None)

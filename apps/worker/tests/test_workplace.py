@@ -23,6 +23,7 @@ from copilot_core.packs import SessionPack, render_pack
 from copilot_core.storage import company_document_key, employer_prefix
 from copilot_core.teststack import as_role
 from copilot_core.workplace import memory_version, search
+from copilot_worker.knowledge import write_sections
 from copilot_worker.retention import delete_objects
 from copilot_worker.sessionlog import replace_session_commitments
 from copilot_worker.testing import FIXTURES, STARTED, GatewayLog, Stack
@@ -686,6 +687,53 @@ async def test_sections_are_published_for_live_calls_with_vectors(stack: Stack) 
     await stack.admin.execute("delete from app.company_documents where id = $1", doc)
     await stack.run(jobs.knowledge_publish(uid, eid, "empty"))
     assert await stack.ctx.valkey.get(keys.knowledge(uid, eid)) is None
+
+
+async def test_index_retires_failed_replacement_chain_and_preserves_edits(stack: Stack) -> None:
+    uid = await stack.new_user()
+    eid = await new_employer(stack, uid)
+    first = await seal_file(stack, uid, eid, "dispatch.md", DOC, None)
+    await index(stack, uid, first)
+    edited = await stack.admin.fetchval(
+        "update app.memory_nodes set summary='Owner correction', body=body || '{\"edited\":true}' "
+        "where employer_id=$1 and kind='constraint' returning id",
+        eid,
+    )
+    assert edited is not None
+    middle = await seal_file(stack, uid, eid, "dispatch.md", DOC, None)
+    middle_sha = await stack.admin.fetchval(
+        "update app.company_documents set replaces=$2,status='failed' where id=$1 returning sha256",
+        middle,
+        first,
+    )
+    latest = await seal_file(stack, uid, eid, "dispatch.md", DOC, None)
+    await stack.admin.execute(
+        "update app.company_documents set replaces=$2 where id=$1", latest, middle
+    )
+    await index(stack, uid, latest)
+    # The failed predecessor's delayed index job must not resurrect either retired version.
+    await stack.run(jobs.knowledge_index(uid, middle, middle_sha))
+    # An older worker may also have read the original bytes before the new version committed.
+    assert not await write_sections(
+        stack.ctx, uid, eid, middle, "dispatch.md", knowledge.split(DOC.decode("utf-8"))
+    )
+    docs = await stack.admin.fetch("select id from app.company_documents where employer_id=$1", eid)
+    assert [row["id"] for row in docs] == [latest]
+    corrected = await stack.admin.fetchrow(
+        "select summary,source->>'ref' as ref from app.memory_nodes where id=$1", edited
+    )
+    assert corrected is not None
+    assert tuple(corrected) == ("Owner correction", str(latest))
+    assert not await stack.admin.fetchval(
+        "select exists(select 1 from app.knowledge_chunks where document_id=any($1::uuid[]))",
+        [first, middle],
+    )
+    assert not await stack.admin.fetchval(
+        "select exists(select 1 from app.memory_nodes where employer_id=$1 "
+        "and source->>'ref'=any($2::text[]))",
+        eid,
+        [str(first), str(middle)],
+    )
 
 
 async def test_a_new_upload_of_the_same_file_replaces_the_old_one(stack: Stack) -> None:

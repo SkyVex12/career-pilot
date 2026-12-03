@@ -158,7 +158,7 @@ export function Work({ active = true, askEntry }: { active?: boolean; askEntry?:
           )}
         </>
       )}
-      {employers && <details className="work-personal-context feature-disclosure"><summary><span>Context from my AI</span><span className="work-personal-caption">Bring a private brief into your work</span></summary><PersonalAI /></details>}
+      {employers && <details className="work-personal-context feature-disclosure"><summary><span>Context from my AI</span><span className="work-personal-caption">Sync company facts and documents or prepare a private brief</span></summary><PersonalAI companyName={employer?.name} companyId={employer?.id} /></details>}
       </div>
       <EmployerForm
         open={form !== null}

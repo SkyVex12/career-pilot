@@ -84,6 +84,12 @@ github_repo        = "SkyVex12/career-pilot"
 career_os_url      = "https://career-os-backend-27mjonenmq-ue.a.run.app"
 career_os_site_url = "https://career-os-delta.vercel.app"
 
+# Claude Web and Desktop use the same remote MCP callback.
+personal_ai_oauth = {
+  issuer  = "https://coruby.xruby.tech"
+  clients = { claude = ["https://claude.ai/api/mcp/auth_callback"] }
+}
+
 # Every account must link a Career-OS account before it can use the app (decided 2026-10-29,
 # with sign-in open to any Google account).
 require_career_os = true

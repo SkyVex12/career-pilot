@@ -1,17 +1,17 @@
 <p><strong>{{CLIENT}}</strong> is requesting access to your CoRuby account.</p>
-<section class="permissions" aria-labelledby="permissions-title">
-  <h2 id="permissions-title">Requested permissions</h2>
-  <ul>{{PERMISSIONS}}</ul>
-  <p>These permissions cover preparation requests and briefs only. Other conversations, resumes, and the CoRuby app API stay private.</p>
-  <p>Only the permissions listed here will be granted. Access expires automatically. You can revoke it in CoRuby under Context from my AI.</p>
-</section>
-<fieldset id="signin">
+<fieldset id="permissions" class="permissions" {{PERMISSIONS_DISABLED}}>
+  <legend>Choose the permissions to allow</legend>
+  {{PERMISSIONS}}
+  <p>Access expires automatically. You can revoke it in CoRuby under Context from my AI.</p>
+</fieldset>
+<fieldset id="signin" {{SIGNIN_HIDDEN}}>
   <legend>Sign in to review access</legend>
+  {{HUBRUBY}}
   {{EMAIL_FORM}}
 </fieldset>
-<fieldset id="consent" tabindex="-1" hidden>
+<fieldset id="consent" tabindex="-1" {{CONSENT_HIDDEN}}>
   <legend>Review this connection</legend>
-  <p id="identity"></p>
+  <p id="identity">{{IDENTITY}}</p>
   <div class="buttons">
     <button id="approve" class="primary">Allow these permissions</button>
     <button id="deny">Deny connection</button>
@@ -26,7 +26,7 @@
 
   async function call(path, body, token) {
     const response = await fetch(path, {
-      method: 'POST', credentials: 'omit', body: JSON.stringify(body),
+      method: 'POST', credentials: 'same-origin', body: JSON.stringify(body),
       headers: {'Content-Type': 'application/json', ...(token ? {Authorization: 'Bearer ' + token} : {})}
     });
     const data = await response.json();
@@ -50,21 +50,32 @@
     }
   }
 
-  bindEmailSignIn(call, run, account => {
+  if (el('email-form')) bindEmailSignIn(call, run, account => {
     credentials = account;
     el('identity').textContent = 'Signed in as ' + account.email;
     el('signin').hidden = true;
+    el('permissions').disabled = false;
     el('consent').hidden = false;
     el('consent').focus();
   });
 
+  if (el('hubruby')) el('hubruby').onclick = () => run(async () => {
+    const result = await call('/v1/personal-ai/oauth/hubruby/start', {handle:'{{HANDLE}}'});
+    window.location.assign(result.authorize_url);
+  });
+
   async function decide(approve) {
-    const result = await call('/v1/personal-ai/oauth/consent', {
-      handle:'{{HANDLE}}', approve
-    }, credentials.access_token);
-    const refresh = credentials.refresh_token;
-    credentials = null;
-    try { await call('/v1/auth/email/signout', {refresh_token: refresh}); } catch {}
+    const scopes = Array.from(document.querySelectorAll('input[name="scope"]:checked'), input => input.value);
+    if (approve && !scopes.length) throw Error('Select a permission or deny the connection.');
+    const review = {{REVIEW}};
+    const result = await call('/v1/personal-ai/oauth/' + (review ? 'hubruby/consent' : 'consent'), {
+      handle:'{{HANDLE}}', approve, scopes
+    }, credentials?.access_token);
+    if (credentials) {
+      const refresh = credentials.refresh_token;
+      credentials = null;
+      try { await call('/v1/auth/email/signout', {refresh_token: refresh}); } catch {}
+    }
     window.location.assign(result.redirect_uri);
   }
   el('approve').onclick = () => run(() => decide(true));

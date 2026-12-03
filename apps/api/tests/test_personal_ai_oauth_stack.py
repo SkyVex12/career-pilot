@@ -24,7 +24,12 @@ PREFIX = "/v1/personal-ai/oauth"
 
 
 async def prepare(
-    api: Api, headers: dict[str, str], scope="context:read context:publish", **changes
+    api: Api,
+    headers: dict[str, str],
+    scope="context:read context:publish",
+    *,
+    selected=None,
+    **changes,
 ):
     params = {
         "client_id": "fixture-host",
@@ -45,7 +50,7 @@ async def prepare(
     handle = match.group(1)
     consent = await api.client.post(
         PREFIX + "/consent",
-        json={"handle": handle, "approve": True},
+        json={"handle": handle, "approve": True, **({"scopes": selected} if selected else {})},
         headers={**headers, "Origin": BASE},
     )
     assert consent.status_code == 200, consent.text
@@ -69,6 +74,74 @@ async def exchange(api: Api, code: str, **changes):
             **changes,
         },
     )
+
+
+async def test_work_sync_consent_discovery_and_document_envelope(api: Api, monkeypatch):
+    from copilot_api.routes import personal_ai
+
+    api.svc.settings.personal_ai_oauth_issuer = BASE
+    api.svc.settings.personal_ai_oauth_clients = {"fixture-host": [REDIRECT]}
+    _, alice = api.user("Work Sync OAuth")
+    assert (await api.client.get("/v1/me", headers=alice)).status_code == 200
+    rpc = "/v1/personal-ai/mcp"
+    setup = (await api.client.get(PREFIX + "/connections", headers=alice)).json()["setup"]
+    assert setup == {"available": True, "endpoint": BASE + rpc, "client_ids": ["fixture-host"]}
+    missing = await api.client.post(rpc, json={})
+    assert all(
+        s in missing.headers["www-authenticate"]
+        for s in ("work:read", "work:write", "work:documents")
+    )
+    requested = "work:read work:write work:documents"
+    grant = await exchange(api, await prepare(api, alice, requested, selected=["work:read"]))
+    assert grant.json()["scope"] == "work:read"
+    oauth = {"Authorization": "Bearer " + grant.json()["access_token"]}
+
+    async def invoke(headers, method, **params):
+        return await api.client.post(
+            rpc,
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        )
+
+    tools = (await invoke(oauth, "tools/list")).json()["result"]["tools"]
+    assert {tool["name"] for tool in tools} == {
+        "list_work_context_targets",
+        "get_work_context",
+        "get_work_document",
+    }
+    assert (await invoke(oauth, "tools/call", name="sync_work_facts")).status_code == 403
+    grant = await exchange(api, await prepare(api, alice, requested))
+    writer = {"Authorization": "Bearer " + grant.json()["access_token"]}
+    granted = (await invoke(writer, "tools/list")).json()["result"]["tools"]
+    assert {tool["name"] for tool in granted} == {
+        "list_work_context_targets",
+        "get_work_context",
+        "get_work_document",
+        "sync_work_facts",
+        "upload_work_document",
+    }
+    original = (await invoke(alice, "tools/list")).json()["result"]["tools"]
+    assert {tool["name"] for tool in original} == {"get_context_request", "publish_context_brief"}
+    assert (await invoke(alice, "tools/call", name="get_work_context")).status_code == 403
+
+    call = AsyncMock(return_value={"accepted": True})
+    monkeypatch.setattr(personal_ai, "call_tool", call)
+    large = {"content": "x" * personal_ai.MAX_MCP_BYTES}
+    assert (
+        await invoke(oauth, "tools/call", name="upload_work_document", arguments=large)
+    ).status_code == 413
+    assert (
+        await invoke(writer, "tools/call", name="sync_work_facts", arguments=large)
+    ).status_code == 413
+    upload = await invoke(writer, "tools/call", name="upload_work_document", arguments=large)
+    assert upload.json()["result"]["structuredContent"] == {"accepted": True}
+    call.assert_awaited_once()
+
+    api.svc.settings.personal_ai_oauth_issuer = None
+    unavailable = (await api.client.get(PREFIX + "/connections", headers=alice)).json()
+    assert not unavailable["setup"]["available"]
+    assert unavailable["setup"]["endpoint"] is None
+    assert len(unavailable["connections"]) == 2
 
 
 async def test_oauth_pkce_single_use_scopes_hash_storage_revocation_and_account_boundary(api: Api):
@@ -165,6 +238,17 @@ async def test_oauth_rejects_redirect_pkce_scope_origin_and_expired_codes(api: A
         assert response.status_code == 400
         assert "error" in response.json()
         assert "location" not in response.headers
+    response = await api.client.get(PREFIX + "/authorize", params=valid)
+    match = re.search(r"handle:'([A-Za-z0-9_-]+)'", response.text)
+    assert match is not None
+    handle = match.group(1)
+    broadened = await api.client.post(
+        PREFIX + "/consent",
+        headers={**alice, "Origin": BASE},
+        json={"handle": handle, "approve": True, "scopes": ["work:write"]},
+    )
+    assert broadened.status_code == 400
+    assert broadened.json()["error"] == "invalid_scope"
     response = await api.client.get(PREFIX + "/authorize", params=valid)
     match = re.search(r"handle:'([A-Za-z0-9_-]+)'", response.text)
     assert match is not None

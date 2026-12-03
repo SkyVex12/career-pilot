@@ -97,6 +97,10 @@ locals {
     COPILOT_CAREER_OS_SITE_URL = var.career_os_site_url
   }
   common_env = merge(local.common_base, local.token_key_env, local.email_env, local.career_os_sign_in_env)
+  personal_ai_oauth_env = var.personal_ai_oauth == null ? {} : {
+    COPILOT_PERSONAL_AI_OAUTH_ISSUER  = var.personal_ai_oauth.issuer
+    COPILOT_PERSONAL_AI_OAUTH_CLIENTS = jsonencode(var.personal_ai_oauth.clients)
+  }
   google_calendar_env = var.google_calendar_client_id == "" ? {} : {
     COPILOT_CALENDAR_GOOGLE_CLIENT_ID     = var.google_calendar_client_id
     COPILOT_CALENDAR_GOOGLE_CLIENT_SECRET = local.secret["calendar-google-client-secret"]
@@ -149,7 +153,7 @@ locals {
       # Company memory: live search and the pack render at session start (read only).
       COPILOT_GATEWAY_DATABASE_URL = local.db_url["app_gateway"]
     })
-    api = merge(local.data_env, local.google_calendar_env, local.outlook_calendar_env, {
+    api = merge(local.data_env, local.personal_ai_oauth_env, local.google_calendar_env, local.outlook_calendar_env, {
       COPILOT_MODEL_ROUTE_DEPLOYMENT = jsonencode({
         models   = var.openai_models, reasoning = var.openai_reasoning
         profiles = { expert = "terra-fast" }

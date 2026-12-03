@@ -161,7 +161,9 @@ def content_sha(log_text: str, attachment_shas: list[str]) -> str:
     return h.hexdigest()
 
 
-async def _refresh(svc: Services, conn: Conn, user: Principal, employer_id: UUID) -> None:
+async def refresh_work_memory(
+    svc: Services, conn: Conn, user: Principal, employer_id: UUID
+) -> None:
     """The company's memory changed: embed what is new and rebuild its packs."""
     version = await memory_version(conn, user.user_id, employer_id)
     await svc.accept(conn, jobs.workplace_refresh(user.user_id, employer_id, version))
@@ -177,17 +179,21 @@ async def _read_upload(
     if declared > svc.settings.max_document_bytes:
         raise HTTPException(413, f"files are at most {svc.settings.max_document_bytes} bytes")
     body = await request.body()
+    validate_upload_bytes(body, kind, svc.settings.max_document_bytes)
+    name = unquote(file_name or "").strip()[:255] or "document"
+    return body, kind, name
+
+
+def validate_upload_bytes(body: bytes, kind: str, max_bytes: int) -> None:
     if not body:
         raise HTTPException(422, "the file is empty")
-    if len(body) > svc.settings.max_document_bytes:
-        raise HTTPException(413, f"files are at most {svc.settings.max_document_bytes} bytes")
+    if len(body) > max_bytes:
+        raise HTTPException(413, f"files are at most {max_bytes} bytes")
     if kind != "application/pdf":
         try:
             body.decode("utf-8")
         except UnicodeDecodeError as e:
             raise HTTPException(422, "a text file must be UTF-8") from e
-    name = unquote(file_name or "").strip()[:255] or "document"
-    return body, kind, name
 
 
 async def _store_document(
@@ -199,9 +205,11 @@ async def _store_document(
     content_type: str,
     name: str,
     work_log_id: UUID | None,
+    *,
+    storage_id: UUID | None = None,
 ) -> dict[str, Any]:
     doc_id = uuid7()
-    key = company_document_key(user.user_id, employer_id, doc_id)
+    key = company_document_key(user.user_id, employer_id, storage_id or doc_id)
     sealed, version = await svc.crypto.encrypt_bytes(
         conn, user.user_id, "company_documents", str(doc_id), body
     )
@@ -237,7 +245,7 @@ async def _store_document(
     }
 
 
-async def _doc_name(svc: Services, conn: Conn, user: Principal, row: Any) -> str:
+async def company_document_name(svc: Services, conn: Conn, user: Principal, row: Any) -> str:
     return await svc.crypto.decrypt(
         conn, user.user_id, "company_documents", str(row["id"]), row["name_enc"],
         row["key_version"],
@@ -311,7 +319,7 @@ async def update_employer(
             )
         row = await _require_employer(conn, employer_id)
         if {"name", "title", "team"} & set(fields):
-            await _refresh(svc, conn, user, employer_id)  # the packs show these
+            await refresh_work_memory(svc, conn, user, employer_id)  # the packs show these
     return _employer(row)
 
 
@@ -386,7 +394,7 @@ async def _log_entry(
     attachments = [
         {
             "id": str(f["id"]),
-            "name": await _doc_name(svc, conn, user, f),
+            "name": await company_document_name(svc, conn, user, f),
             "content_type": f["content_type"],
             "size_bytes": f["size_bytes"],
         }
@@ -634,7 +642,7 @@ async def delete_log(employer_id: UUID, day: date, svc: SvcDep, user: UserDep) -
             raise HTTPException(404, "no log for that day")
         await _forget_log_nodes(conn, user, employer_id, row["id"])
         await conn.execute("delete from app.work_logs where id = $1", row["id"])  # cascades
-        await _refresh(svc, conn, user, employer_id)
+        await refresh_work_memory(svc, conn, user, employer_id)
     return Response(status_code=204)
 
 
@@ -703,7 +711,7 @@ async def list_documents(employer_id: UUID, svc: SvcDep, user: UserDep) -> dict[
         out = [
             {
                 "id": str(r["id"]),
-                "name": await _doc_name(svc, conn, user, r),
+                "name": await company_document_name(svc, conn, user, r),
                 "content_type": r["content_type"],
                 "size_bytes": r["size_bytes"],
                 "status": r["status"],
@@ -738,7 +746,7 @@ async def get_document(
         )
         if doc is None:
             raise HTTPException(404, "no such document")
-        name = await _doc_name(svc, conn, user, doc)
+        name = await company_document_name(svc, conn, user, doc)
         headings: list[str] = []
         for r in await conn.fetch(
             "select id, body_enc, key_version from app.knowledge_chunks"
@@ -787,17 +795,37 @@ async def upload_document(
     if kind not in KNOWLEDGE_TYPES:
         raise HTTPException(415, "Markdown and text files only for now (.md, .txt)")
     async with svc.tx(user) as conn:
-        await _require_employer(conn, employer_id)
-        older = await _same_name(svc, conn, user, employer_id, name)
-        doc = await _store_document(svc, conn, user, employer_id, upload, kind, name, None)
-        if older is not None:
-            await conn.execute(
-                "update app.company_documents set replaces = $2 where id = $1",
-                UUID(doc["id"]),
-                older,
-            )
-        sha = doc.pop("sha256")
-        await svc.accept(conn, jobs.knowledge_index(user.user_id, UUID(doc["id"]), sha))
+        await _require_employer(conn, employer_id, write=True)
+        return await store_knowledge_document(svc, conn, user, employer_id, upload, kind, name)
+
+
+async def store_knowledge_document(
+    svc: Services,
+    conn: Conn,
+    user: Principal,
+    employer_id: UUID,
+    upload: bytes,
+    kind: str,
+    name: str,
+    *,
+    replace: UUID | Literal["latest"] | None = "latest",
+    storage_id: UUID | None = None,
+) -> dict[str, Any]:
+    """Store a validated upload while the caller holds the company write lock."""
+    older = await _same_name(svc, conn, user, employer_id, name)
+    if replace != "latest" and older != replace:
+        raise HTTPException(
+            409, "The document for this filename changed. Read work context before replacing it."
+        )
+    doc = await _store_document(
+        svc, conn, user, employer_id, upload, kind, name, None, storage_id=storage_id
+    )
+    if older is not None:
+        await conn.execute(
+            "update app.company_documents set replaces = $2 where id = $1", UUID(doc["id"]), older
+        )
+    sha = doc.pop("sha256")
+    await svc.accept(conn, jobs.knowledge_index(user.user_id, UUID(doc["id"]), sha))
     return {
         **doc,
         "sections": 0,
@@ -821,7 +849,7 @@ async def _same_name(
         employer_id,
     )
     for r in rows:
-        if " ".join((await _doc_name(svc, conn, user, r)).lower().split()) == wanted:
+        if " ".join((await company_document_name(svc, conn, user, r)).lower().split()) == wanted:
             return r["id"]
     return None
 
@@ -860,7 +888,7 @@ async def delete_document(
                 employer_id,
                 str(document_id),
             )
-            await _refresh(svc, conn, user, employer_id)
+            await refresh_work_memory(svc, conn, user, employer_id)
             await _publish(svc, conn, user, employer_id)
         if log_id is not None:
             log_row = await conn.fetchrow(
@@ -917,32 +945,36 @@ async def update_memory(
         )
         if row is None:
             raise HTTPException(404, "no such memory node")
-        merged = {**_body(row["body"]), **(body.body or {}), "edited": True}
-        if body.title and "extracted_as" not in merged:
-            # A renamed fact from a work log is still the same item when the log is
-            # extracted again, so it is not added a second time.
-            merged["extracted_as"] = row["title"]
-        await conn.execute(
-            "update app.memory_nodes set title = coalesce($2, title),"
-            " summary = coalesce($3, summary), body = $4, updated_at = now(),"
-            " embedding = null, embedding_model = null where id = $1",
-            node_id,
-            body.title,
-            body.summary,
-            merged,
-        )
-        updated = await conn.fetchrow(
-            f"select {NODE_COLUMNS} from app.memory_nodes where id = $1", node_id
-        )
+        updated = await edit_memory_node(conn, node_id, row, body)
         await _after_memory_change(svc, conn, user, row["employer_id"])
     return _node(updated)
+
+
+async def edit_memory_node(
+    conn: Conn, node_id: UUID, row: Any, patch: NodePatch, *, valid_from: date | None = None
+) -> Any:
+    """Apply a Work edit to a locked row while preserving extraction identity."""
+    merged = {**_body(row["body"]), **(patch.body or {}), "edited": True}
+    if patch.title and "extracted_as" not in merged:
+        merged["extracted_as"] = row["title"]
+    return await conn.fetchrow(
+        "update app.memory_nodes set title = coalesce($2, title),"
+        " summary = coalesce($3, summary), body = $4, valid_from = coalesce($5, valid_from),"
+        " updated_at = now(),"
+        f" embedding = null, embedding_model = null where id = $1 returning {NODE_COLUMNS}",
+        node_id,
+        patch.title,
+        patch.summary,
+        merged,
+        valid_from,
+    )
 
 
 async def _after_memory_change(
     svc: Services, conn: Conn, user: Principal, employer_id: UUID | None
 ) -> None:
     if employer_id is not None:
-        await _refresh(svc, conn, user, employer_id)
+        await refresh_work_memory(svc, conn, user, employer_id)
         return
     # Career memory feeds the digest instead (debounced like approvals).
     stamp = datetime.now(UTC).strftime("%Y%m%d%H%M")
@@ -1009,7 +1041,7 @@ async def list_proposals(
                 doc_id,
             )
             if doc is not None:
-                names[doc_id] = await _doc_name(svc, conn, user, doc)
+                names[doc_id] = await company_document_name(svc, conn, user, doc)
         out = [_proposal(r, names.get(r["company_document_id"])) for r in rows]
     return {"proposals": out}
 
@@ -1065,7 +1097,7 @@ async def approve_proposal(
         node_id = await _approve(conn, user, row, body)
         if node_id is None:
             raise HTTPException(422, "this proposal cannot be approved here")
-        await _refresh(svc, conn, user, row["employer_id"])
+        await refresh_work_memory(svc, conn, user, row["employer_id"])
     return {"id": str(proposal_id), "status": "approved", "node_id": str(node_id)}
 
 
@@ -1115,7 +1147,7 @@ async def bulk_proposals(body: BulkDecision, svc: SvcDep, user: UserDep) -> dict
                 )
             decided += 1
         for employer_id in employers:
-            await _refresh(svc, conn, user, employer_id)
+            await refresh_work_memory(svc, conn, user, employer_id)
     return {"decided": decided, "action": body.action}
 
 
