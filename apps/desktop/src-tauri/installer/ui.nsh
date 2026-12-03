@@ -95,3 +95,13 @@ SectionEnd
     StrCpy $PassiveMode 1
   ${EndIf}
 !macroend
+
+!include "${__FILEDIR__}\session-feedback.nsh"
+
+!macro NSIS_HOOK_POSTINSTALL
+  !insertmacro CoRubyRegisterSessionFeedback
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  !insertmacro CoRubyUnregisterSessionFeedback
+!macroend

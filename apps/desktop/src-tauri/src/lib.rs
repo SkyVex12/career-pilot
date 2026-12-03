@@ -24,6 +24,8 @@ mod release;
 mod remote;
 #[cfg(any(target_os = "macos", test))]
 mod remote_macos;
+#[cfg(windows)]
+mod session_feedback;
 mod settings;
 mod shots;
 mod shutdown;
@@ -366,6 +368,8 @@ impl AppState {
     fn begin_login_change(&self) -> LoginChange<'_> {
         let revision = self.startup_credits.begin_change(self.secrets.as_ref());
         calendar_reminders::clear(&self.handle);
+        #[cfg(windows)]
+        session_feedback::clear(&self.handle);
         self.data_cache.clear();
         let _ = self.handle.emit(SETTINGS_EVENT, revision.to_string());
         LoginChange(self)
@@ -1518,9 +1522,14 @@ async fn launch(
     if state.seat.lock().unwrap().is_some() {
         return Err("Stop assisting before you start your own session.".into());
     }
-    let tokens = state.tokens()?;
-    tokens.current().await.map_err(|e| e.to_string())?;
+    let tokens = state.api_tokens()?;
+    #[cfg(windows)]
+    let feedback_context = state.data_cache.context();
+    let _token = tokens.current().await.map_err(|e| e.to_string())?;
     let settings = state.settings.lock().unwrap().clone();
+    #[cfg(windows)]
+    let feedback_scope =
+        namespace(settings.active_urls().1, &_token.access_token, settings.profile.as_deref());
     if settings.environment == Environment::Cloud {
         // A stage that requires a Career-OS link refuses the session anyway; say why first.
         // The check is best effort: when it cannot be made, the gateway decides.
@@ -1565,6 +1574,8 @@ async fn launch(
         },
     );
     config.adopt = adopt;
+    #[cfg(windows)]
+    let feedback = Mutex::new(session_feedback::Session::default());
     let sink = {
         let app = app.clone();
         let history = state.history.clone();
@@ -1572,6 +1583,10 @@ async fn launch(
         Arc::new(move |event: UiEvent| {
             if history.lock().unwrap().epoch() != epoch {
                 return;
+            }
+            #[cfg(windows)]
+            if let Some(sid) = feedback.lock().unwrap().observe(&event) {
+                session_feedback::offer(&app, sid, feedback_scope.clone(), feedback_context);
             }
             if let UiEvent::Connection { state: ConnectionState::Live { session_id, .. } } = &event {
                 let sid = *session_id;
@@ -2496,6 +2511,10 @@ pub fn run() {
     // same microphone and speakers, under two profiles). A second launch brings the running
     // app's window forward instead.
     let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        #[cfg(windows)]
+        if session_feedback::activation(app, &args) {
+            return;
+        }
         background::second_instance(app, &args);
     }));
     #[cfg(windows)]
@@ -2626,6 +2645,10 @@ pub fn run() {
             app.manage(shutdown::QuitState::default());
             background::setup(app.handle())?;
             calendar_reminders::setup(app.handle());
+            #[cfg(windows)]
+            if let Err(error) = session_feedback::setup(app.handle()) {
+                tracing::warn!("Session feedback unavailable: {error}");
+            }
             register_hotkeys(app.handle());
             // Passive startup checks never wake the VM. Foreground data reads and sign-in
             // still wake it when they need an online response.

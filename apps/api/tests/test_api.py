@@ -818,7 +818,8 @@ async def test_history_title_preserves_the_session_topic_and_interview_identity(
             await api.client.patch(title_url, headers=headers, json={"title": clear})
         ).json() == {"history_title": None}
     restored = (await api.client.get(detail_url, headers=headers)).json()
-    assert restored["history_title"] is None and restored["title"] == "Technical panel"
+    assert restored["history_title"] is None
+    assert restored["title"] == "Technical panel"
     for invalid in ({}, {"title": "a" * 201}, {"title": "Example", "role": "other"}):
         assert (await api.client.patch(title_url, headers=headers, json=invalid)).status_code == 422
     _, other = api.user()

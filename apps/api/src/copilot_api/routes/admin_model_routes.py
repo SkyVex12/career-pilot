@@ -18,7 +18,6 @@ from copilot_core.model_routes import (
 )
 
 router = APIRouter()
-_PATH = "/v1/admin/model-routes"
 
 
 async def staff_actor(
@@ -47,7 +46,9 @@ async def staff_actor(
     ):
         raise HTTPException(503, "staff authorization is unavailable")
     body = await request.body()
-    digest = hashlib.sha256(request.method.encode() + b"\n" + _PATH.encode() + b"\n" + body)
+    digest = hashlib.sha256(
+        request.method.encode() + b"\n" + request.url.path.encode() + b"\n" + body
+    )
     try:
         async with httpx2.AsyncClient(
             base_url=hub.base_url,
