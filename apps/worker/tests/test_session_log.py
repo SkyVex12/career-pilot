@@ -21,11 +21,12 @@ from copilot_worker.testing import STARTED, GatewayLog, Stack
 pytestmark = pytest.mark.stack
 
 
-async def test_legacy_pack_only_resolves_one_round_in_the_selected_application(stack: Stack) -> None:
+async def test_legacy_pack_resolves_one_round_in_its_application(stack: Stack) -> None:
     uid = await stack.new_user()
     job, other, pack = uuid7(), uuid7(), uuid7()
     await stack.admin.executemany(
-        "insert into app.applications(id,user_id,role,company,jd_text) values($1,$2,$3,'Sample','')",
+        "insert into app.applications(id,user_id,role,company,jd_text)"
+        " values($1,$2,$3,'Sample','')",
         [(job, uid, "Planner"), (other, uid, "Designer")],
     )
     chosen = uuid7()
@@ -37,10 +38,17 @@ async def test_legacy_pack_only_resolves_one_round_in_the_selected_application(s
     for selected, expected in ((None, None), (str(job), chosen)):
         session = uuid7()
         async with stack.ctx.user(uid) as conn:
-            await ensure_session(conn, uid, session, {
-                "mode": "interview", "started_at": STARTED.isoformat(),
-                "job_id": selected, "pack_id": str(pack),
-            })
+            await ensure_session(
+                conn,
+                uid,
+                session,
+                {
+                    "mode": "interview",
+                    "started_at": STARTED.isoformat(),
+                    "job_id": selected,
+                    "pack_id": str(pack),
+                },
+            )
         row = await stack.admin.fetchrow(
             "select interview_id,interview_role from app.sessions where id=$1", session
         )

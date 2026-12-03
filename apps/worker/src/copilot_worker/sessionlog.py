@@ -180,7 +180,8 @@ async def ensure_session(
     )
     interview_id = await conn.fetchval(
         "select id from app.interviews where id=$1 and user_id=$2",
-        _uuid(meta.get("interview_id")), uid,
+        _uuid(meta.get("interview_id")),
+        uid,
     )
     if not meta.get("interview_id") and (pack_id := _uuid(meta.get("pack_id"))):
         # Older starts sometimes identified a round only by its prepared pack. A pack
