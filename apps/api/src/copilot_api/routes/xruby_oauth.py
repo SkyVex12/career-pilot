@@ -19,7 +19,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from copilot_api.careeros_signin import SignInError
 from copilot_api.deps import AccountDep, Services, SvcDep, require_link
 from copilot_api.routes import consent_view
 from copilot_api.routes import personal_ai_oauth as oauth
@@ -424,7 +423,7 @@ async def token(request: Request, svc: SvcDep) -> JSONResponse:
     ):
         raise oauth.oauth_error("invalid_grant")
     account = Principal(UUID(grant["account_id"]), "XRuby client", None)
-    await check_browser_identity(svc, grant)
+    await oauth.check_browser_identity(svc, grant)
     binding = await authorize_selection(
         svc,
         account,
@@ -563,7 +562,7 @@ async def live_reference(svc: Services, ref: str) -> dict[str, Any]:
         UUID(record["profile_id"])
         if record["employer_id"] is not None:
             UUID(record["employer_id"])
-        await check_browser_identity(svc, record)
+        await oauth.check_browser_identity(svc, record)
         return record
     except (ValueError, TypeError, KeyError):
         raise HTTPException(
@@ -576,20 +575,6 @@ async def live_reference(svc: Services, ref: str) -> dict[str, Any]:
                 + '/.well-known/oauth-protected-resource/v1/xruby", error="invalid_token"',
             },
         ) from None
-
-
-async def check_browser_identity(svc: Services, record: dict[str, Any]) -> None:
-    subject = record.get("hubruby_subject")
-    if subject is None:
-        return
-    if svc.cos_sign_in is None:
-        raise HTTPException(403, "HubRuby sign-in is unavailable")
-    try:
-        current = await svc.cos_sign_in.consent_account(subject)
-    except SignInError as exc:
-        raise HTTPException(exc.status, exc.message) from exc
-    if str(current.user_id) != record["account_id"]:
-        raise HTTPException(403, "The HubRuby account link has changed. Reconnect.")
 
 
 async def delegated(request: Request, svc: SvcDep) -> Delegation:

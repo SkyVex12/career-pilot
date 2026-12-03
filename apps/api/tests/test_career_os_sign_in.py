@@ -142,6 +142,104 @@ def code_of(r: Any) -> tuple[int, str]:
 # --- Which account ------------------------------------------------------------------------------
 
 
+async def test_claude_work_sync_uses_hubruby_without_email_signin(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    public = "https://api.test"
+    oauth = public + "/v1/personal-ai/oauth"
+    browser = oauth + "/hubruby"
+    callback = public + "/v1/xruby/oauth/hubruby/callback"
+    resource = public + "/v1/personal-ai/mcp"
+    redirect = "https://claude.ai/api/mcp/auth_callback"
+    origin = {"Origin": public}
+    fake.consent_redirect = callback
+    monkeypatch.setattr(api.svc, "email", None)
+    monkeypatch.setattr(api.svc.settings, "personal_ai_oauth_issuer", public)
+    monkeypatch.setattr(api.svc.settings, "personal_ai_oauth_clients", {"claude": [redirect]})
+    uid, native_headers = await google_account(api, fake.emails["u1"])
+    await link_by_code(api, fake, native_headers, "u1")
+    creation = await api.client.post(
+        "/v1/employers", headers=native_headers, json={"name": "Claude trial"}
+    )
+    assert creation.status_code == 201
+    setup = (await api.client.get(oauth + "/connections", headers=native_headers)).json()["setup"]
+    assert setup == {"available": True, "client_ids": ["claude"], "endpoint": resource}
+    verifier = "A" * 43
+    page = await api.client.get(
+        oauth + "/authorize",
+        params={
+            "client_id": "claude",
+            "redirect_uri": redirect,
+            "response_type": "code",
+            "resource": resource,
+            "state": "claude-state",
+            "code_challenge": fake._b64(hashlib.sha256(verifier.encode()).digest()),
+            "code_challenge_method": "S256",
+        },
+    )
+    assert page.status_code == 200, page.text
+    assert "Continue with HubRuby" in page.text
+    assert '<fieldset id="permissions" class="permissions" disabled>' in page.text
+    assert '<form id="code-form"' not in page.text
+    assert re.search(r'value="context:read"\s+checked', page.text)
+    assert not re.search(r'value="work:write"\s+checked', page.text)
+    handle_match = re.search(r"handle:'([A-Za-z0-9_-]{43})'", page.text)
+    assert handle_match
+    handle = handle_match[1]
+    start = await api.client.post(browser + "/start", headers=origin, json={"handle": handle})
+    assert start.status_code == 200, start.text
+    signin = parse_qs(urlsplit(start.json()["authorize_url"]).query)
+    assert signin["redirect_uri"] == [callback]
+    fake.sign_in_codes["test-claude-code"] = ("u1", signin["code_challenge"][0], callback)
+    query = {"state": signin["state"][0], "code": "test-claude-code"}
+    wrong_cookie = {"Cookie": "__Host-coruby-mcp-browser=" + "x" * 43}
+    assert (await api.client.get(callback, params=query, headers=wrong_cookie)).status_code == 403
+    finish = await api.client.get(callback, params=query)
+    assert finish.status_code == 303, finish.text
+    assert finish.headers["location"] == browser + "/review?handle=" + handle
+    assert (await api.client.get(callback, params=query)).status_code == 400
+    review = await api.client.get(finish.headers["location"])
+    assert "Signed in as" in review.text
+    assert '<fieldset id="permissions" class="permissions" disabled>' not in review.text
+    assert '<input type="checkbox" name="scope" value="work:write"' in review.text
+    assert (await api.client.get(public + "/v1/me")).status_code == 401
+    decision = {"handle": handle, "approve": True, "scopes": ["work:read", "work:write"]}
+    approved = await api.client.post(browser + "/consent", json=decision, headers=origin)
+    assert approved.status_code == 200, approved.text
+    target = urlsplit(approved.json()["redirect_uri"])
+    assert target._replace(query="").geturl() == redirect
+    grant = parse_qs(target.query)
+    assert grant["state"] == ["claude-state"]
+    exchange = await api.client.post(
+        oauth + "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": grant["code"][0],
+            "client_id": "claude",
+            "redirect_uri": redirect,
+            "code_verifier": verifier,
+            "resource": resource,
+        },
+    )
+    assert exchange.status_code == 200, exchange.text
+    assert exchange.json()["scope"] == "work:read work:write"
+    headers = {"Authorization": "Bearer " + exchange.json()["access_token"]}
+    rpc = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "list_work_context_targets", "arguments": {}},
+    }
+    listing = await api.client.post(resource, headers=headers, json=rpc)
+    assert listing.status_code == 200, listing.text
+    targets = listing.json()["result"]["structuredContent"]["targets"]
+    assert [(row["profile_id"], row["name"]) for row in targets] == [(str(uid), "Claude trial")]
+    await api.admin.execute(
+        "delete from app.integrations where provider='career_os' and user_id=$1", uid
+    )
+    assert (await api.client.post(resource, headers=headers, json=rpc)).status_code == 403
+
+
 async def test_browser_consent_uses_verified_existing_account_without_email_or_app_tokens(
     api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Badge, Banner, Button, Card, EmptyState, Field, Input, Select, SkeletonList, Textarea } from "./ui";
+import { WorkSyncSetup, type WorkSyncConnectionSetup } from "./WorkSyncSetup";
 import "./feature-pages.css";
 type Item = { id: string; text: string; provenance: string; source_ids: string[] };
 type Brief = { title: string; prepared_at: string; items: Item[]; sources: { id: string; title: string; url?: string; attribution: string; source_date?: string }[]; coverage_gaps: string[] };
@@ -8,11 +9,33 @@ type Request = { id: string; scope: { title: string; questions?: string[]; date_
 const api = <T,>(method: string, path: string, body?: unknown) => invoke<T>("api_call", { method, path: `/personal-ai${path}`, body: body ?? null });
 const today = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0,10);
 const preparedDate = (value: string) => { const date = new Date(value); return Number.isNaN(date.getTime()) ? value : date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); };
-export function PersonalAI() {
+const scopeLabels: Record<string, string> = {
+  "context:read": "Read requests",
+  "context:publish": "Publish briefs",
+  "work:read": "Read company context",
+  "work:write": "Add and update company facts",
+  "work:documents": "Upload company documents",
+};
+export function PersonalAI({ companyName, companyId }: { companyName?: string; companyId?: string } = {}) {
   const alive = useRef(true); const connectionRevision = useRef(0); const viewRevision = useRef(0);
   const [connections, setConnections] = useState<{id:string;client_id:string;scope:string;expires_at:number}[]>([]);
+  const [setup, setSetup] = useState<WorkSyncConnectionSetup | null>(null);
   const [connectionsState, setConnectionsState] = useState<"loading" | "ready" | "failed">("loading");
-  const loadConnections = async () => { const revision = ++connectionRevision.current; setConnectionsState("loading"); try { const result = await api<{connections:typeof connections}>("GET", "/oauth/connections"); if(alive.current && revision === connectionRevision.current) { setConnections(result.connections); setConnectionsState("ready"); } } catch (e) { if(alive.current && revision === connectionRevision.current) setConnectionsState("failed"); throw e; } };
+  const loadConnections = async () => {
+    const revision = ++connectionRevision.current;
+    setConnectionsState("loading");
+    try {
+      const result = await api<{ connections: typeof connections; setup?: WorkSyncConnectionSetup }>("GET", "/oauth/connections");
+      if (alive.current && revision === connectionRevision.current) {
+        setConnections(result.connections);
+        setSetup(result.setup ?? null);
+        setConnectionsState("ready");
+      }
+    } catch (e) {
+      if (alive.current && revision === connectionRevision.current) setConnectionsState("failed");
+      throw e;
+    }
+  };
   useEffect(() => { alive.current = true; void loadConnections().catch(() => {}); return () => { alive.current = false; connectionRevision.current++; viewRevision.current++; }; }, []);
   const operation = useRef(false);
   const importAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
@@ -51,7 +74,8 @@ ${JSON.stringify({ request_id:r.id, request_revision:r.request_revision, scope:r
     await view(selected.id);
   };
   return <section className="personal-ai-workspace feature-page">
-    <header className="feature-heading"><div><h2>Bring your context together</h2><p>Prepare a private brief with the AI you already use.</p></div><Button variant={creating ? "ghost" : "secondary"} aria-expanded={creating} onClick={() => setCreating(!creating)}>{creating ? "Cancel request" : "Prepare context"}</Button></header>
+    <WorkSyncSetup companyName={companyName} companyId={companyId} setup={setup} state={connectionsState} retry={() => void loadConnections().catch(() => {})} />
+    <header className="feature-heading"><div><h2>Private preparation briefs</h2><p>Prepare a private brief with the AI you already use.</p></div><Button variant={creating ? "ghost" : "secondary"} aria-expanded={creating} onClick={() => setCreating(!creating)}>{creating ? "Cancel request" : "Prepare context"}</Button></header>
     <p className="feature-footnote">Briefs stay private to your account and can inform Ask, practice, and calls. They do not change approved resume facts.</p>
     {error && <Banner tone="danger" title="Could not complete the request">{error}</Banner>}
     {creating && <Card className="personal-ai-create" title="Preparation request">
@@ -83,8 +107,8 @@ ${JSON.stringify({ request_id:r.id, request_revision:r.request_revision, scope:r
       <Button size="sm" onClick={() => setHandoff(requestText(selected))}>Show AI request</Button>
     </Card>}
     <div className="personal-ai-connection-help">
-      <details className="feature-disclosure"><summary>Connect your AI or use copy and paste</summary><div className="personal-ai-instructions"><ol><li><strong>Create a request.</strong> Choose a question, context, and date range.</li><li><strong>Ask your AI to prepare it.</strong> Use Copy request or Show AI request.</li><li><strong>Review the brief here.</strong> A connected AI publishes directly. You can also paste its returned JSON.</li></ol><details><summary>MCP connection details</summary><p>Connect a compatible AI client to your CoRuby service’s HTTPS endpoint ending in <code>/v1/personal-ai/mcp</code>. Your deployment must have OAuth and a registered client configured. Sign in and review read and publish permissions in the browser.</p><p>Access expires automatically. MCP does not grant access to other chats or source credentials. Never paste credentials into a brief or chat. Your AI plan’s usage terms apply.</p></details></div></details>
-      <details className="feature-disclosure"><summary>Connected AI clients</summary><div className="personal-ai-connections"><p className="ui-field-hint">Disconnecting stops future reads and publications. Prepared briefs stay until you remove them.</p><Button size="sm" disabled={busy} onClick={() => void run(loadConnections)}>Refresh AI connections</Button>{connectionsState === "loading" && <p role="status">Checking connections…</p>}{connectionsState === "failed" && <p className="ui-field-error">Connection status is unavailable. Try refreshing.</p>}{connectionsState === "ready" && connections.length === 0 && <p className="ui-text-2">No active OAuth connections.</p>}{connections.map(c => <div key={c.id} className="personal-ai-connection"><div><strong>{c.client_id}</strong><p className="ui-field-hint">Expires {preparedDate(new Date(c.expires_at * 1000).toISOString())}</p><span className="ui-field-hint">{c.scope.split(" ").map(s => s === "context:read" ? "Read requests" : s === "context:publish" ? "Publish briefs" : s).join(" · ")}</span></div><Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => void run(async () => { connectionRevision.current++; await api("DELETE", `/oauth/connections/${c.id}`); await loadConnections(); })}>Disconnect {c.client_id}</Button></div>)}</div></details>
+      <details className="feature-disclosure"><summary>Connect your AI or use copy and paste</summary><div className="personal-ai-instructions"><ol><li><strong>Create a request.</strong> Choose a question, context, and date range.</li><li><strong>Ask your AI to prepare it.</strong> Use Copy request or Show AI request.</li><li><strong>Review the brief here.</strong> A connected AI publishes directly. You can also paste its returned JSON.</li></ol><details><summary>MCP connection details</summary><p>Connect a compatible AI client to your CoRuby service’s HTTPS endpoint ending in <code>/v1/personal-ai/mcp</code>. Your deployment must have OAuth and a registered client configured. Sign in and review the permissions for private preparation briefs in the browser.</p><p>Access expires automatically. MCP does not grant access to other chats or source credentials. Never paste credentials into a brief or chat. Your AI plan’s usage terms apply.</p></details></div></details>
+      <details className="feature-disclosure"><summary>Connected AI clients</summary><div className="personal-ai-connections"><p className="ui-field-hint">Disconnect an AI client to revoke its access to CoRuby.</p><Button size="sm" disabled={busy} onClick={() => void run(loadConnections)}>Refresh AI connections</Button>{connectionsState === "loading" && <p role="status">Checking connections…</p>}{connectionsState === "failed" && <p className="ui-field-error">Connection status is unavailable. Try refreshing.</p>}{connectionsState === "ready" && connections.length === 0 && <p className="ui-text-2">No active OAuth connections.</p>}{connections.map(c => <div key={c.id} className="personal-ai-connection"><div><strong>{c.client_id}</strong><p className="ui-field-hint">Expires {preparedDate(new Date(c.expires_at * 1000).toISOString())}</p><span className="ui-field-hint">{c.scope.split(" ").map(s => scopeLabels[s] ?? s).join(" · ")}</span></div><Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => void run(async () => { connectionRevision.current++; await api("DELETE", `/oauth/connections/${c.id}`); await loadConnections(); })}>Disconnect {c.client_id}</Button></div>)}</div></details>
     </div>
   </section>;
 }

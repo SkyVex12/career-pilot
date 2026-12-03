@@ -13,6 +13,11 @@ const strong = { fontSize: 17, lineHeight: 24, fontWeight: "600" as const };
 const base = "/personal-ai";
 const pathOf = (id: string) => `${base}/requests/${encodeURIComponent(id)}`;
 const defaultQuestion = "Summarize recent progress, decisions, blockers and next steps with sources and coverage gaps.";
+const permissionLabels: Record<string, string> = {
+  "context:read": "Read requests", "context:publish": "Publish briefs",
+  "work:read": "Read company context", "work:write": "Add and update company facts",
+  "work:documents": "Upload company documents",
+};
 const dateLabel = (value: string | number) => new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
 const confirm = (title: string, detail: string, label: string, action: () => void) => Alert.alert(title, detail, [{ text: "Cancel", style: "cancel" }, { text: label, style: "destructive", onPress: action }]);
 
@@ -41,7 +46,9 @@ export function PersonalAI({ api, visible = true }: { api: Api; visible?: boolea
   if (creating) return <CreateRequest api={api} visible={visible} onBack={() => setCreating(false)} onSaved={value => { setRequests(old => withPreparationRequest(old, value)); setCreating(false); setSelected(value); setMessage("Preparation request created."); }} />;
   if (selected) return <RequestDetail key={selected.id} api={api} visible={visible} initial={selected} initialMessage={message} onBack={value => { setRequests(old => withPreparationRequest(old, value)); setSelected(null); setMessage(""); }} onDeleted={() => { setRequests(old => old.filter(r => r.id !== selected.id)); setSelected(null); setMessage("Preparation request deleted."); }} />;
   return <View style={{ flex: 1 }}><Screen>
-    <ScreenTitle title="Personal AI" subtitle="Bring a private brief from the AI you already use into calls, practice, and Ask." action={<IconButton label="Refresh preparation requests" icon="refresh" onPress={() => void refresh()} disabled={work.loading} />} />
+    <ScreenTitle title="Personal AI" subtitle="Sync company context or prepare a private brief with your AI." action={<IconButton label="Refresh preparation requests" icon="refresh" onPress={() => void refresh()} disabled={work.loading} />} />
+    <AIConnections api={api} visible={visible} onMessage={setMessage} />
+    <Txt style={strong}>Private preparation briefs</Txt>
     <Button label="Prepare context" icon="plus" onPress={() => setCreating(true)} />
     {work.error ? <Notice tone="error" action={<Button label="Try again" secondary compact onPress={() => void refresh()} />}>{work.error}</Notice> : null}
     {!loaded && work.loading ? <Loading label="Loading preparation requests…" /> : null}
@@ -51,7 +58,6 @@ export function PersonalAI({ api, visible = true }: { api: Api; visible?: boolea
       <Txt muted>{request.scope.date_from} – {request.scope.date_to}</Txt>
       <Badge label={request.active_version_id ? "Brief ready" : "Awaiting brief"} tone={request.active_version_id ? "success" : "neutral"} />
     </ActionCard>)}
-    <AIConnections api={api} visible={visible} onMessage={setMessage} />
   </Screen><FloatingNotice message={message} onDismiss={() => setMessage("")} /></View>;
 }
 
@@ -221,21 +227,37 @@ function AIConnections({ api, visible, onMessage }: { api: Api; visible: boolean
   const work = useWorkspaceRequests(api);
   const [open, setOpen] = useState(false), [loaded, setLoaded] = useState(false), [setup, setSetup] = useState(false);
   const [connections, setConnections] = useState<AIConnection[]>([]);
-  const endpoint = `${api.base}/v1/personal-ai/mcp`;
+  const [serverSetup, setServerSetup] = useState<{ endpoint: string | null; available: boolean; clientIds: string[] } | null>(null);
   async function refresh() {
-    const value = await work.read(async request => parseAIConnections(await requestAI(request, `${base}/oauth/connections`)));
-    if (value) { setConnections(value); setLoaded(true); }
+    const value = await work.read(async request => {
+      const response = record(await requestAI(request, `${base}/oauth/connections`));
+      const server = response.setup ? record(response.setup) : {};
+      return {
+        connections: parseAIConnections(response),
+        setup: typeof server.available === "boolean" ? {
+          available: server.available,
+          endpoint: typeof server.endpoint === "string" ? server.endpoint : null,
+          clientIds: Array.isArray(server.client_ids) ? server.client_ids.filter((id): id is string => typeof id === "string") : [],
+        } : null,
+      };
+    });
+    if (value) { setConnections(value.connections); setServerSetup(value.setup); setLoaded(true); }
   }
-  useEffect(() => { if (visible && open && work.foreground) void refresh(); else work.cancelRead(); }, [api, visible, open, work.foreground]);
+  useEffect(() => { if (visible && (open || setup) && work.foreground) void refresh(); else work.cancelRead(); }, [api, visible, open, setup, work.foreground]);
   return <Card>
-    <Txt style={strong}>Your AI connections</Txt>
-    <Txt muted>Copy and paste works without a connection. Compatible AI clients can read your requests and publish briefs through MCP.</Txt>
+    <Txt style={strong}>Sync company context with your AI</Txt>
+    <Txt muted>Update saved facts and add documents from your AI conversation. People with access to the selected company’s profile can see the changes in Work.</Txt>
     <Button label={setup ? "Hide MCP setup" : "MCP setup"} secondary onPress={() => setSetup(!setup)} />
     {setup ? <>
-      <Txt>Choose Streamable HTTP in your AI client's MCP settings, then enter this server URL.</Txt><Txt selectable>{endpoint}</Txt>
-      <Txt muted>Long-press the URL to copy it. Your server must have OAuth and a registered client configured. Sign in through the AI client's browser flow and review the requested permissions.</Txt>
-      {!api.base.startsWith("https://") ? <Notice>Remote AI clients require a reachable HTTPS server. This HTTP test address can still create requests and import pasted briefs.</Notice> : null}
-      <Txt muted>MCP does not automatically read other chats. Only the brief your AI prepares is published here.</Txt>
+      {work.loading ? <Loading label="Checking MCP setup…" /> : work.error ? <Notice tone="error" action={<Button label="Retry setup" compact secondary onPress={() => void refresh()} />}>{work.error}</Notice> : serverSetup?.available && serverSetup.endpoint ? <>
+        <Txt>Choose Streamable HTTP and OAuth in your AI client. Long-press the server URL to copy it.</Txt><Txt selectable>{serverSetup.endpoint}</Txt>
+        {serverSetup.clientIds.length ? <Txt selectable>Registered client IDs · {serverSetup.clientIds.join(", ")}</Txt> : null}
+        <Txt muted>Choose work:read to read company context, work:write to add or update facts, and work:documents to upload Markdown and plain-text files. Reauthorize a brief-only connection to add these permissions.</Txt>
+        <Txt selectable>Try “Sync this conversation to my company in CoRuby. Read the existing facts, update what changed, and save these release notes to company documents.”</Txt>
+      </> : loaded && serverSetup ? <Notice>Work sync is unavailable on this server. Your administrator can enable MCP sign-in and register your AI client.</Notice> : loaded ? <>
+        <Txt>Update the CoRuby server to enable work sync. You can still use this URL for private preparation briefs.</Txt>
+        <Txt selectable>{`${api.base}/v1/personal-ai/mcp`}</Txt>
+      </> : null}
     </> : null}
     <Button label={open ? "Hide connected clients" : "Manage connected clients"} secondary onPress={() => setOpen(!open)} />
     {open ? <>
@@ -246,8 +268,8 @@ function AIConnections({ api, visible, onMessage }: { api: Api; visible: boolean
       {connections.map(connection => <View key={connection.id} style={{ gap: 8 }}>
         <Txt style={strong}>{connection.client_id}</Txt>
         <Txt muted>Expires {dateLabel(connection.expires_at * 1000)}</Txt>
-        <Txt muted>{connection.scope.split(" ").map(scope => scope === "context:read" ? "Read requests" : scope === "context:publish" ? "Publish briefs" : scope).join(" · ")}</Txt>
-        <Button label={`Disconnect ${connection.client_id}`} secondary danger disabled={work.busy} onPress={() => confirm("Disconnect this AI client?", "Future reads and publications will stop. Existing briefs stay saved.", "Disconnect", () => void work.mutate(request => requestAI(request, `${base}/oauth/connections/${encodeURIComponent(connection.id)}`, undefined, "DELETE")).then(result => { if (result) { setConnections(old => old.filter(c => c.id !== connection.id)); onMessage("AI client disconnected."); } }))} />
+        <Txt muted>{connection.scope.split(" ").map(scope => permissionLabels[scope] ?? scope).join(" · ")}</Txt>
+        <Button label={`Disconnect ${connection.client_id}`} secondary danger disabled={work.busy} onPress={() => confirm("Disconnect this AI client?", "This removes this connection’s access to CoRuby.", "Disconnect", () => void work.mutate(request => requestAI(request, `${base}/oauth/connections/${encodeURIComponent(connection.id)}`, undefined, "DELETE")).then(result => { if (result) { setConnections(old => old.filter(c => c.id !== connection.id)); onMessage("AI client disconnected."); } }))} />
       </View>)}
     </> : null}
   </Card>;

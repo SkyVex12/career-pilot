@@ -27,3 +27,14 @@ def test_companion_rest_paths_remain_on_api():
     assert fallback
     assert "proxy_pass http://api;" in fallback[1]
     assert not re.search(r"location\s+(?:\^~\s+)?/v1/companion\s*\{", text)
+
+
+def test_mcp_upload_streams_to_the_api_which_owns_the_file_size_limit():
+    text = (Path(__file__).resolve().parents[1] / "docker/proxy/nginx.conf").read_text()
+    match = re.search(r"location = /v1/personal-ai/mcp\s*\{([^}]+)\}", text)
+    assert match
+    assert "proxy_pass http://api;" in match[1]
+    assert "proxy_request_buffering off;" in match[1]
+    assert "proxy_http_version 1.1;" in match[1]
+    assert "client_max_body_size 0;" in match[1]
+    assert "client_max_body_size 1m;" in text

@@ -94,6 +94,23 @@ variable "elasticmq_image" {
 
 # --- Sign-in (Google, allow-listed) --------------------------------------------------------------
 
+variable "personal_ai_oauth" {
+  type = object({
+    issuer  = string
+    clients = map(list(string))
+  })
+  default     = null
+  description = "Public API origin and registered redirect URIs for personal AI MCP clients."
+  validation {
+    condition = var.personal_ai_oauth == null ? true : (
+      can(regex("^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?$", var.personal_ai_oauth.issuer)) &&
+      length(var.personal_ai_oauth.clients) > 0 &&
+      alltrue([for name, redirects in var.personal_ai_oauth.clients : trimspace(name) != "" && length(redirects) > 0])
+    )
+    error_message = "Specify the HTTPS API origin and at least one redirect URI per registered client."
+  }
+}
+
 variable "calendar_callback_origin" {
   type        = string
   default     = ""

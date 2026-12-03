@@ -1,9 +1,11 @@
-"""A short-lived browser sign-in used only by one pending XRuby consent request."""
+"""Browser-bound HubRuby sign-in for pending XRuby and MCP consent requests."""
 
 import base64
 import hashlib
 import json
 import secrets
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Annotated, Any
 from urllib.parse import urlencode
 from uuid import UUID
@@ -21,8 +23,33 @@ from copilot_core.auth import Principal
 
 PREFIX = xruby.PREFIX + "/hubruby"
 router = APIRouter(prefix=PREFIX, tags=["xruby-delegation"])
+mcp_router = APIRouter(prefix=oauth.PREFIX + "/hubruby", tags=["personal-ai-oauth"])
 PAGE_HEADERS = {**xruby.HEADERS, "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY"}
 Handle = Annotated[str, Query(pattern=r"^[A-Za-z0-9_-]{43}$")]
+
+
+@dataclass(frozen=True)
+class BrowserFlow:
+    prefix: str
+    cookie: str
+    key: Callable[[str, str], str]
+    origin: Callable[[Services], str]
+    issuer: Callable[[Services], str]
+    allowed: Callable[[Services, str, str], bool]
+
+
+XRUBY = BrowserFlow(
+    PREFIX, xruby.BROWSER_COOKIE, xruby.key, xruby.origin, xruby.issuer, xruby.allowed
+)
+MCP = BrowserFlow(
+    oauth.PREFIX + "/hubruby",
+    oauth.BROWSER_COOKIE,
+    oauth.key,
+    oauth.issuer,
+    oauth.issuer,
+    oauth.redirect_allowed,
+)
+FLOWS = {XRUBY.prefix: XRUBY, MCP.prefix: MCP}
 
 
 class Start(BaseModel):
@@ -36,22 +63,24 @@ def provider(svc: Services) -> CareerOsSignIn:
     return svc.cos_sign_in
 
 
-def browser_key(request: Request) -> str:
-    browser = request.cookies.get(xruby.BROWSER_COOKIE, "")
+def browser_key(request: Request, flow: BrowserFlow) -> str:
+    browser = request.cookies.get(flow.cookie, "")
     if not xruby.HANDLE.fullmatch(browser):
         raise HTTPException(403, "Continue in the browser where you started this connection.")
-    return xruby.key("browser", browser)
+    return flow.key("browser", browser)
 
 
-async def pending(svc: Services, request: Request, handle: str) -> dict[str, Any]:
-    browser = browser_key(request)
-    raw = await svc.valkey.get(xruby.key("pending", handle))
+async def pending(
+    svc: Services, request: Request, handle: str, flow: BrowserFlow
+) -> dict[str, Any]:
+    browser = browser_key(request, flow)
+    raw = await svc.valkey.get(flow.key("pending", handle))
     if not raw:
         raise HTTPException(400, "This connection request has expired or was already completed.")
     grant: dict[str, Any] = json.loads(raw)
     if not secrets.compare_digest(grant.get("browser", ""), browser):
         raise HTTPException(403, "Continue in the browser where you started this connection.")
-    if grant["issuer"] != xruby.issuer(svc) or not xruby.allowed(
+    if grant["issuer"] != flow.issuer(svc) or not flow.allowed(
         svc, grant["client_id"], grant["redirect_uri"]
     ):
         raise HTTPException(403, "This connection request is no longer available.")
@@ -60,21 +89,31 @@ async def pending(svc: Services, request: Request, handle: str) -> dict[str, Any
 
 @router.post("/start")
 async def start(body: Start, request: Request, svc: SvcDep) -> JSONResponse:
-    if request.headers.get("origin") != xruby.origin(svc):
+    return await begin(body, request, svc, XRUBY)
+
+
+@mcp_router.post("/start")
+async def mcp_start(body: Start, request: Request, svc: SvcDep) -> JSONResponse:
+    return await begin(body, request, svc, MCP)
+
+
+async def begin(body: Start, request: Request, svc: Services, flow: BrowserFlow) -> JSONResponse:
+    if request.headers.get("origin") != flow.origin(svc):
         raise HTTPException(403, "Start sign-in on the CoRuby consent page.")
     await oauth.bounded(svc, request, "xruby-hubruby-start", 20)
-    grant = await pending(svc, request, body.handle)
+    grant = await pending(svc, request, body.handle, flow)
     option = provider(svc).option()
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     )
-    callback_uri = xruby.origin(svc) + PREFIX + "/callback"
+    callback_uri = flow.origin(svc) + PREFIX + "/callback"
     # Keep the verifier on the back channel and the outer state on CoRuby.
     await svc.valkey.set(
         xruby.key("signin", state),
         json.dumps(
             {
+                "flow": flow.prefix,
                 "handle": body.handle,
                 "browser": grant["browser"],
                 "verifier": verifier,
@@ -97,7 +136,11 @@ async def start(body: Start, request: Request, svc: SvcDep) -> JSONResponse:
     )
 
 
-def failure(svc: Services, status: int, message: str) -> HTMLResponse:
+def failure(svc: Services, status: int, message: str, flow: BrowserFlow = XRUBY) -> HTMLResponse:
+    if flow is MCP:
+        return consent_view.connection_error(
+            status, "CoRuby connection interrupted", message, "Return to your AI to reconnect."
+        )
     return consent_view.connection_error(
         status,
         "CoRuby connection interrupted",
@@ -109,6 +152,7 @@ def failure(svc: Services, status: int, message: str) -> HTMLResponse:
 
 @router.get("/callback", response_model=None)
 async def callback(request: Request, svc: SvcDep) -> HTMLResponse | RedirectResponse:
+    flow = XRUBY
     try:
         await oauth.bounded(svc, request, "xruby-hubruby-return", 30)
         params = request.query_params
@@ -124,10 +168,15 @@ async def callback(request: Request, svc: SvcDep) -> HTMLResponse | RedirectResp
         if not raw:
             raise HTTPException(400, "This sign-in has expired or was already used.")
         tx = json.loads(raw)
-        if not secrets.compare_digest(tx["browser"], browser_key(request)):
+        # Read the flow from CoRuby's state. Previously issued XRuby sign-ins have no discriminator.
+        selected = FLOWS.get(tx.get("flow", XRUBY.prefix))
+        if selected is None:
+            raise HTTPException(400, "This sign-in request is invalid.")
+        flow = selected
+        if not secrets.compare_digest(tx["browser"], browser_key(request, flow)):
             raise HTTPException(403, "Continue in the browser where you started this connection.")
         handle = tx["handle"]
-        grant = await pending(svc, request, handle)
+        grant = await pending(svc, request, handle, flow)
         if not await svc.valkey.eval(oauth.CONSUME, 1, ref, raw):
             raise HTTPException(400, "This sign-in has already been used.")
         if "error" in params:
@@ -137,13 +186,13 @@ async def callback(request: Request, svc: SvcDep) -> HTMLResponse | RedirectResp
             raise HTTPException(400, "This sign-in code is invalid.")
         cos = provider(svc)
         identity = await cos.exchange_consent_identity(
-            code, tx["verifier"], xruby.origin(svc) + PREFIX + "/callback"
+            code, tx["verifier"], flow.origin(svc) + PREFIX + "/callback"
         )
         account = await cos.consent_account(identity.subject)
-        await pending(svc, request, handle)
+        await pending(svc, request, handle, flow)
         # Only one authenticated identity may finish a pending consent, even after multiple starts.
         saved = await svc.valkey.set(
-            xruby.key("proof", handle),
+            flow.key("proof", handle),
             json.dumps(
                 {
                     "account": str(account.user_id),
@@ -157,21 +206,21 @@ async def callback(request: Request, svc: SvcDep) -> HTMLResponse | RedirectResp
         if not saved:
             raise HTTPException(409, "This connection request already has a signed-in account.")
         return RedirectResponse(
-            xruby.origin(svc) + PREFIX + "/review?" + urlencode({"handle": handle}),
+            flow.origin(svc) + flow.prefix + "/review?" + urlencode({"handle": handle}),
             status_code=303,
             headers=PAGE_HEADERS,
         )
     except SignInError as exc:
-        return failure(svc, exc.status, exc.message)
+        return failure(svc, exc.status, exc.message, flow)
     except HTTPException as exc:
-        return failure(svc, exc.status_code, str(exc.detail))
+        return failure(svc, exc.status_code, str(exc.detail), flow)
 
 
 async def reviewed(
-    svc: Services, request: Request, handle: str
+    svc: Services, request: Request, handle: str, flow: BrowserFlow
 ) -> tuple[dict[str, Any], Principal, str]:
-    grant = await pending(svc, request, handle)
-    raw = await svc.valkey.get(xruby.key("proof", handle))
+    grant = await pending(svc, request, handle, flow)
+    raw = await svc.valkey.get(flow.key("proof", handle))
     if not raw:
         raise HTTPException(401, "Sign in with HubRuby to review this request.")
     proof = json.loads(raw)
@@ -188,13 +237,25 @@ async def reviewed(
 
 @router.get("/review")
 async def review(request: Request, svc: SvcDep, handle: str = "") -> HTMLResponse:
+    return await review_page(request, svc, handle, XRUBY)
+
+
+@mcp_router.get("/review")
+async def mcp_review(request: Request, svc: SvcDep, handle: str = "") -> HTMLResponse:
+    return await review_page(request, svc, handle, MCP)
+
+
+async def review_page(
+    request: Request, svc: Services, handle: str, flow: BrowserFlow
+) -> HTMLResponse:
     if not xruby.HANDLE.fullmatch(handle) or len(request.query_params.getlist("handle")) != 1:
-        return failure(svc, 422, "This review link is incomplete or invalid.")
+        return failure(svc, 422, "This review link is incomplete or invalid.", flow)
     try:
-        grant, account, _ = await reviewed(svc, request, handle)
+        grant, account, _ = await reviewed(svc, request, handle, flow)
     except HTTPException as exc:
-        return failure(svc, exc.status_code, str(exc.detail))
-    return xruby.consent_page(grant, handle, account_name="Signed in as " + account.display_name)
+        return failure(svc, exc.status_code, str(exc.detail), flow)
+    render = oauth.consent_page if flow is MCP else xruby.consent_page
+    return render(grant, handle, account_name="Signed in as " + account.display_name)
 
 
 @router.get("/choices")
@@ -205,7 +266,7 @@ async def choices(
     profile_id: UUID | None = None,
     after: UUID | None = None,
 ) -> JSONResponse:
-    _, account, _ = await reviewed(svc, request, handle)
+    _, account, _ = await reviewed(svc, request, handle, XRUBY)
     return JSONResponse(await xruby.choices(svc, account, profile_id, after), headers=PAGE_HEADERS)
 
 
@@ -213,7 +274,17 @@ async def choices(
 async def consent(body: xruby.Consent, request: Request, svc: SvcDep) -> JSONResponse:
     if request.headers.get("origin") != xruby.origin(svc):
         raise HTTPException(403, "Consent requires the same-origin page.")
-    _, account, subject = await reviewed(svc, request, body.handle)
+    _, account, subject = await reviewed(svc, request, body.handle, XRUBY)
     result = await xruby.decide(body, request, svc, account, hubruby_subject=subject)
     await svc.valkey.delete(xruby.key("proof", body.handle))
+    return result
+
+
+@mcp_router.post("/consent")
+async def mcp_consent(body: oauth.Consent, request: Request, svc: SvcDep) -> JSONResponse:
+    if request.headers.get("origin") != oauth.issuer(svc):
+        raise HTTPException(403, "Consent requires the same-origin page.")
+    _, account, subject = await reviewed(svc, request, body.handle, MCP)
+    result = await oauth.decide(body, request, svc, account, hubruby_subject=subject)
+    await svc.valkey.delete(oauth.key("proof", body.handle))
     return result

@@ -405,20 +405,28 @@ async def write_worklog_nodes(
     return count
 
 
-async def reopen_commitments(conn: Conn, uid: UUID, eid: UUID, ref: str) -> None:
+async def reopen_commitments(
+    conn: Conn, uid: UUID, eid: UUID, ref: str, *, preserve_edits: bool = False
+) -> None:
     """Commitments that `ref` (a work log or a session) closed are open again."""
     await conn.execute(
         "update app.memory_nodes set body = body - 'closed_by' || '{\"state\": \"open\"}',"
         " updated_at = now() where user_id = $1 and employer_id = $2 and kind = 'commitment'"
-        " and body->>'closed_by' = $3",
+        " and body->>'closed_by' = $3 and (not $4 or coalesce(body->>'edited','') <> 'true')",
         uid,
         eid,
         ref,
+        preserve_edits,
     )
 
 
 async def close_commitments(
-    conn: Conn, shorts: Sequence[Any], closable: Mapping[str, UUID], ref: str
+    conn: Conn,
+    shorts: Sequence[Any],
+    closable: Mapping[str, UUID],
+    ref: str,
+    *,
+    preserve_edits: bool = False,
 ) -> int:
     """Mark the commitments the model named by short id done, closed by `ref`."""
     closed = 0
@@ -426,13 +434,16 @@ async def close_commitments(
         short_id = str(short).strip().strip("[]")
         short_id = short_id if short_id.startswith("n:") else f"n:{short_id}"
         if (node_id := closable.get(short_id)) is not None:
-            await conn.execute(
+            changed = await conn.fetchval(
                 "update app.memory_nodes set body = body || $2, updated_at = now()"
-                " where id = $1 and kind = 'commitment'",
+                " where id=$1 and kind='commitment' and status='active'"
+                " and coalesce(body->>'state','open') in ('','open')"
+                " and (not $3 or coalesce(body->>'edited','') <> 'true') returning id",
                 node_id,
                 {"state": "done", "closed_by": ref},
+                preserve_edits,
             )
-            closed += 1
+            closed += int(changed is not None)
     return closed
 
 

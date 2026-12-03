@@ -3,6 +3,20 @@ import { expect, it } from "vitest";
 import { PersonalAI } from "../src/PersonalAI";
 import { ipc } from "./ipc";
 
+it("shows the deployed MCP endpoint and granted work permissions for the selected company", async () => {
+  const endpoint = "https://coruby.example/v1/personal-ai/mcp";
+  ipc.api("GET", /^\/personal-ai\/requests$/, () => ({ requests: [] }));
+  ipc.api("GET", /^\/personal-ai\/oauth\/connections$/, () => ({
+    setup: { available: true, endpoint },
+    connections: [{ id: "grant", client_id: "Work AI", scope: "work:read work:write work:documents", expires_at: 1790000000 }],
+  }));
+  render(<PersonalAI companyName="Acme" />);
+  expect(await screen.findByLabelText("MCP server URL")).toHaveValue(endpoint);
+  expect(screen.getByText(/Sync my latest work to Acme/)).toBeVisible();
+  fireEvent.click(screen.getByText("Connected AI clients"));
+  expect(screen.getByText("Read company context · Add and update company facts · Upload company documents")).toBeVisible();
+});
+
 const brief = { title: "Progress", prepared_at: "2026-11-19T12:00:00Z", items: [{ id:"i1", text:"Shipped queue", provenance:"user_report", source_ids:[] }], sources:[], coverage_gaps:["No tracker access"] };
 const request = () => ({ id:"r1", scope:{ title:"Standup", questions:["What shipped?"], date_from:"2026-11-18", date_to:"2026-11-19" }, request_revision:1, expected_brief_format:{ type:"object", required:["items","sources"] }, active_version_id:"v1", active_brief:{ id:"v1", brief, origin:"paste" } });
 

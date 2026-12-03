@@ -1,10 +1,35 @@
 # Context from my AI implementation
 
-Updated 2026-11-19. This is a bounded publishing service, not an importer of private chat histories or source credentials. Codex CLI 0.152.1 has completed real local HTTP MCP read/publish/refresh runs against a fictional account and migrated disposable database, including a scoped OAuth-issued token. Remote consumer-host/browser onboarding remains deployment verification.
+## Syncing company work context
+
+Users can ask their connected AI to update the company memory and knowledge documents they already manage in Work. The AI can use the current conversation, a supplied file, or another source the user has made available in that AI host.
+
+1. Connect the AI host to the deployment's `/v1/personal-ai/mcp` endpoint using its registered OAuth client. Request `work:read` to find companies and read current context, `work:write` to add or update facts, and `work:documents` to add documents. Existing brief-only connections need fresh consent for these permissions.
+2. In the AI host, try “Sync this conversation to Acme in CoRuby. Update the rollout status using today's decision and add these release notes to company knowledge.”
+3. The host uses `list_work_context_targets` to identify the profile and company and `get_work_context` to read the saved facts before making changes. If the company is ambiguous, the host should ask which one the user means.
+4. The host uses `sync_work_facts` to add facts or update identified records. It can use `get_work_document` to read an existing source document in pages and `upload_work_document` to add Markdown or plain text. To replace a file with the same name, supply the document ID read from CoRuby. A stale update should trigger a fresh read before the host retries. Users can inspect the results in Work under **Saved facts** and **Documents**.
+
+Changes to company work context follow the selected workspace's existing visibility. Private preparation briefs still use their own request and publication workflow. Work sync requires no preparation request.
+
+Fact updates carry the saved fact ID, the revision the host read, and a source label identifying the evidence or user report. A stale revision rejects the batch. Retrying the same write with the same idempotency key returns its original receipt.
+
+Document uploads take a filename and either UTF-8 text or base64-encoded original file bytes. The default document limit is 10 MiB. The host can read the saved original immediately. The normal company knowledge job indexes it for search and extracts facts asynchronously.
+
+### Connect Claude on another computer
+
+In Claude Desktop or claude.ai, open **Customize → Connectors → Add → Add custom connector**. Enter the name **CoRuby** and the remote URL `https://coruby.xruby.tech/v1/personal-ai/mcp`. Choose **Sign in now** and **Use your own OAuth client**. Use the public client ID `claude` and leave the client secret blank. Sign in to CoRuby with your linked HubRuby account and select the work permissions you want. Team and Enterprise workspaces may require an owner to add the connector. [Claude connector guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+
+For a first read, ask “Use CoRuby to list the companies I have access to. Read the current status of the rollout in the company I select.” To test a change, name the company and fact, give Claude the new status, and ask it to read the saved result back.
+
+## Private preparation briefs
+
+Codex CLI 0.152.1 completed local HTTP MCP read/publish/refresh runs for private briefs against a fictional account and migrated disposable database, including a scoped OAuth-issued token. Remote consumer-host/browser onboarding remains deployment verification.
 
 ## Contract and authorization
 
-The API router `/v1/personal-ai` uses the existing bearer authentication. REST request creation uses the selected profile header and verifies company/application ownership. Private tables use **account_id** RLS, independent of shared profile access; sealed request and version payloads use the account data key. MCP derives the profile and target from the stored request, then rechecks current profile membership. Generated text cannot choose an identity or target.
+The API router `/v1/personal-ai` authenticates each request. A work-sync tool requires its OAuth permission and checks current access to the selected profile and company. Fact updates and document uploads require workspace editor access. The authenticated account supplies the actor identity.
+
+For private briefs, REST request creation uses the selected profile header and verifies company or application ownership. Private tables use account-level row security and seal request and version payloads with the account data key. The brief tools derive the profile and target from the saved preparation request and recheck profile membership.
 
 `POST /requests` accepts title, purpose (`call`, `practice`, `ask`), one optional employer_id/job_id, questions and an ordered date_from/date_to range of at most 366 days. `GET /requests` returns context cards and active briefs; `GET /requests/{id}` includes the preparation contract. `POST /requests/{id}/refresh` accepts expected_revision and produces a new request revision while preserving the usable brief. `POST /requests/{id}/publish` is the visibly attributed `paste` fallback using the same Publication validator. `PATCH /requests/{id}/items/{item_id}` accepts expected_version_id and text (null removes); `DELETE /requests/{id}` removes the request and all encrypted versions.
 
@@ -14,7 +39,7 @@ Row locks serialize publication and correction. Obsolete request revisions and c
 
 ## MCP transport
 
-`POST /v1/personal-ai/mcp` supports stateless Streamable HTTP JSON responses with the **2025-11-25 compatibility protocol**, initialize, ping, tools/list and tools/call. It exposes exactly `get_context_request(request_id)` and `publish_context_brief(request_id, request_revision, idempotency_key, brief)`. Browser Origin is checked; requests are bounded to 64 KiB; every message authenticates. GET/SSE sessions, server-initiated tools and arbitrary execution are not implemented.
+`POST /v1/personal-ai/mcp` supports stateless Streamable HTTP JSON responses with the **2025-11-25 compatibility protocol**, initialize, ping, tools/list and tools/call. The private brief tools are `get_context_request(request_id)` and `publish_context_brief(request_id, request_revision, idempotency_key, brief)`. Tools are advertised according to the permissions on the connection. The server validates browser origins and authenticates each message.
 
 Current [MCP transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports) and [tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) were checked during implementation. The newer revision changes per-request metadata; this implementation deliberately advertises the earlier compatibility revision documented in [2025 tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). Do not advertise native 2026 protocol support. Remote deployment requires a stable HTTPS endpoint reachable while the host invokes tools. Existing bearer-token configuration can support a compatible client; A bounded OAuth authorization server supports pre-registered public clients, explicit email sign-in/consent, PKCE S256 and MCP-only scopes. It does not advertise DCR or client metadata URL fetching. Use the copy request / paste brief workflow when no authenticated compatible host is configured.
 
@@ -33,7 +58,7 @@ Release verification still requires remote host browser consent and deployment r
 
 ## OAuth deployment and client setup
 
-Configure `COPILOT_PERSONAL_AI_OAUTH_ISSUER` as the canonical externally reachable HTTPS API origin, with no path, query or fragment. Empty disables OAuth discovery/authorization. `COPILOT_EMAIL_SIGN_IN=true` and the normal deployment email sender must work for browser sign-in. The existing API verifier/authentication remains unchanged; MCP opaque tokens cannot authenticate ordinary application routes. The MCP router separately enforces the existing required Career-OS link policy.
+Configure `COPILOT_PERSONAL_AI_OAUTH_ISSUER` as the canonical externally reachable HTTPS API origin, with no path, query or fragment. Empty disables OAuth discovery/authorization. The deployment must support a browser sign-in method. Production uses linked HubRuby accounts. Email sign-in requires `COPILOT_EMAIL_SIGN_IN=true` and a working email sender. The existing API verifier/authentication remains unchanged; MCP opaque tokens cannot authenticate ordinary application routes. The MCP router separately enforces the existing required Career-OS link policy.
 
 `COPILOT_PERSONAL_AI_OAUTH_CLIENTS` is a JSON object mapping administrator-approved client IDs to redirect URI arrays. For example:
 
@@ -43,19 +68,19 @@ Configure `COPILOT_PERSONAL_AI_OAUTH_ISSUER` as the canonical externally reachab
 
 Only HTTPS redirects match exactly. Literal `127.0.0.1`/`[::1]` HTTP loopback callbacks permit the listener port to vary as RFC 8252 requires; scheme, literal host, path and query must match registration. There are no wildcard hosts, redirect prefixes, arbitrary metadata fetches or dynamic registration. Register ChatGPT's exact callback shown in its MCP connection management page, under the chosen pre-registered public client ID. Do not guess a ChatGPT callback or claim the remote connection is configured before registration and reachable deployment exist.
 
-For Codex, add the MCP URL with `--oauth-client-id codex-desktop`, register the callback the CLI prints, and request `context:read,context:publish` during login. A representative client configuration is:
+For Codex, add the MCP URL with `--oauth-client-id codex-desktop` and register the callback the CLI prints. This example requests company work sync. To use private preparation briefs as well, include `context:read` and `context:publish` in the scopes and authorize them in the consent page.
 
 ```toml
 [mcp_servers.career_pilot]
 url = "https://YOUR_API_ORIGIN/v1/personal-ai/mcp"
-scopes = ["context:read", "context:publish"]
+scopes = ["work:read", "work:write", "work:documents"]
 
 [mcp_servers.career_pilot.oauth]
 client_id = "codex-desktop"
 callback_url = "http://127.0.0.1/callback"
 ```
 
-`context:read` permits the request-reading tool; `context:publish` permits publication. Discovery includes protected-resource metadata and an RFC 8414 authorization-server document; 401 and insufficient-scope responses identify metadata/scopes. Browser consent displays the client and scopes after normal email verification. It uses a nonce CSP, no framing, same-origin consent checks, memory-only app credentials, and explicit Allow/Deny. The temporary sign-in refresh credential is revoked after consent. Authorization responses include `iss` and the client's state.
+`context:read` permits the request-reading tool; `context:publish` permits publication. Discovery includes protected-resource metadata and an RFC 8414 authorization-server document; 401 and insufficient-scope responses identify metadata/scopes. Browser consent displays the client and scopes after account sign-in. It uses a nonce CSP, no framing, same-origin consent checks, memory-only app credentials, and explicit Allow/Deny. The temporary sign-in refresh credential is revoked after consent. Authorization responses include `iss` and the client's state.
 
 Pending consent expires in 10 minutes, authorization codes in 120 seconds, and opaque access tokens after `COPILOT_PERSONAL_AI_OAUTH_TOKEN_TTL_S` (default 1,200 seconds; allowed 60–3,600). There are no OAuth refresh tokens; reauthorize when expired. Codes are single-use via atomic compare/delete after PKCE/client/redirect/resource verification. Only token hashes are stored in Valkey. Issuance is limited to 20 active grants per account with expired-reference cleanup; authorization/consent/token requests also have per-peer minute limits. Proxies should preserve intended peer isolation when configuring deployment rate limits.
 

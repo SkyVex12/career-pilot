@@ -97,7 +97,8 @@ async def knowledge_index(job: Job, ctx: Ctx) -> None:
     if not sections:
         await _fail(ctx, uid, doc_id, "The file has no text.")
         return
-    await write_sections(ctx, uid, eid, doc_id, name, sections)
+    if not await write_sections(ctx, uid, eid, doc_id, name, sections):
+        return
     try:
         data = await extract(ctx, uid, eid, str(doc["display_name"]), str(doc["name"]), sections)
     except Exception as e:
@@ -162,9 +163,18 @@ async def _after(ctx: Ctx, uid: UUID, eid: UUID, conn: Conn) -> None:
 
 async def write_sections(
     ctx: Ctx, uid: UUID, eid: UUID, doc_id: UUID, name: str, sections: Sequence[knowledge.Section]
-) -> None:
+) -> bool:
     """Replace the document's sections, each sealed with the user's data key."""
     async with ctx.user(uid) as conn:
+        # A newer index job can retire this document after the original file was read.
+        # Lock the document before its chunks, in the same order as replacement cleanup.
+        if not await conn.fetchval(
+            "select 1 from app.company_documents where id=$1 and employer_id=$2 "
+            "and (indexed_sha256 is distinct from sha256 or status <> 'ingested') for update",
+            doc_id,
+            eid,
+        ):
+            return False
         await conn.execute("delete from app.knowledge_chunks where document_id = $1", doc_id)
         rows: list[tuple[UUID, UUID, UUID, UUID, int, bytes, int]] = []
         for s in sections:
@@ -184,6 +194,7 @@ async def write_sections(
             doc_id,
             len(rows),
         )
+    return True
 
 
 def parts(sections: Sequence[knowledge.Section]) -> list[list[knowledge.Section]]:
@@ -343,34 +354,48 @@ async def write_facts(
 
 
 async def replace_older(conn: Conn, uid: UUID, eid: UUID, doc_id: UUID, older: UUID | None) -> None:
-    """Delete the earlier upload this document replaces, with its sections (they cascade)
-    and its facts. A fact the user edited stays, and now belongs to the new document.
-    The deletion trigger durably schedules the old object's cleanup."""
-    if older is None:
-        return None
+    """Retire every superseded upload while preserving its edited facts on the new document."""
+    ancestors: set[UUID] = set()
+    # An upload can replace another before its index job finishes. Lock each predecessor
+    # before reading its link, so an earlier job either finished or will find its row gone.
+    while older is not None and older != doc_id and older not in ancestors:
+        row = await conn.fetchrow(
+            "select replaces from app.company_documents where id=$1 and user_id=$2 "
+            "and employer_id=$3 and work_log_id is null for update",
+            older,
+            uid,
+            eid,
+        )
+        if row is None:
+            break
+        ancestors.add(older)
+        older = row["replaces"]
+    if not ancestors:
+        return
+    refs = [str(identifier) for identifier in ancestors]
     await conn.execute(
         "delete from app.memory_nodes where user_id = $1 and employer_id = $2"
-        " and source->>'type' = $3 and source->>'ref' = $4"
+        " and source->>'type' = $3 and source->>'ref' = any($4::text[])"
         " and coalesce(body->>'edited', '') <> 'true'",
         uid,
         eid,
         SOURCE,
-        str(older),
+        refs,
     )
     await conn.execute(
         "update app.memory_nodes set source = jsonb_set(source, '{ref}', to_jsonb($4::text))"
         " where user_id = $1 and employer_id = $2 and source->>'type' = $3"
-        " and source->>'ref' = $5",
+        " and source->>'ref' = any($5::text[])",
         uid,
         eid,
         SOURCE,
         str(doc_id),
-        str(older),
+        refs,
     )
     await conn.execute(
-        "delete from app.company_documents where id = $1 and employer_id = $2"
+        "delete from app.company_documents where id = any($1::uuid[]) and employer_id = $2"
         " and work_log_id is null",
-        older,
+        list(ancestors),
         eid,
     )
 

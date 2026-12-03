@@ -20,14 +20,24 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from copilot_api.deps import AccountDep, SvcDep, current_account, require_link
+from copilot_api.careeros_signin import SignInError
+from copilot_api.deps import AccountDep, Services, SvcDep, current_account, require_link
 from copilot_api.routes import consent_view
 from copilot_core.auth import Principal, bearer_token
 from copilot_core.db import actor_account
 from copilot_core.valkey_client import text
 
 router = APIRouter(tags=["personal-ai-oauth"])
-SCOPES = {"context:read", "context:publish"}
+BRIEF_SCOPES = {"context:read", "context:publish"}
+SCOPE_DESCRIPTIONS = {
+    "context:read": "Read your preparation requests and their private briefs",
+    "context:publish": "Publish brief versions to your preparation requests",
+    "work:read": "Read company facts and document contents across profiles you can access",
+    "work:write": "Add and update company work facts that other profile members can see",
+    "work:documents": "Add or replace company documents that other profile members can use",
+}
+SCOPES = set(SCOPE_DESCRIPTIONS)
+BROWSER_COOKIE = "__Host-coruby-mcp-browser"
 PREFIX = "/v1/personal-ai/oauth"
 OPAQUE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
@@ -49,8 +59,12 @@ def issuer(svc: SvcDep) -> str:
     if not base:
         raise HTTPException(404, "MCP OAuth is not configured")
     base = base.rstrip("/")
-    u = urlsplit(base)
-    if u.username or u.password or u.query or u.fragment or u.path or not u.hostname:
+    try:
+        u = urlsplit(base)
+        port = u.port
+    except ValueError as exc:
+        raise HTTPException(503, "MCP OAuth issuer must be a canonical origin") from exc
+    if u.username or u.password or u.query or u.fragment or u.path or not u.hostname or port == 0:
         raise HTTPException(503, "MCP OAuth issuer must be a canonical origin")
     if u.scheme != "https" and not (
         svc.settings.env in {"test", "dev", "local"}
@@ -96,12 +110,12 @@ def oauth_error(error: str, status: int = 400) -> OAuthError:
     return OAuthError(error, status)
 
 
-def challenge(svc: SvcDep, scope: str = "context:read", error: str | None = None) -> dict[str, str]:
+def challenge(svc: SvcDep, scope: str | None = None, error: str | None = None) -> dict[str, str]:
     value = (
         'Bearer resource_metadata="'
         + issuer(svc)
         + '/.well-known/oauth-protected-resource/v1/personal-ai/mcp", scope="'
-        + scope
+        + (scope or " ".join(sorted(SCOPES)))
         + '"'
     )
     if error:
@@ -196,7 +210,8 @@ async def authorize(request: Request, svc: SvcDep) -> HTMLResponse:
     client, redirect = params.get("client_id", ""), params.get("redirect_uri", "")
     if len(client) > 200 or not redirect_allowed(svc, client, redirect):
         raise oauth_error("invalid_client")
-    scopes = set(params.get("scope", "context:read").split())
+    requested = params.get("scope")
+    scopes = SCOPES if requested is None else set(requested.split())
     if not scopes or not scopes <= SCOPES:
         raise oauth_error("invalid_scope")
     if (
@@ -207,31 +222,78 @@ async def authorize(request: Request, svc: SvcDep) -> HTMLResponse:
         or len(params.get("state", "")) > 1024
     ):
         raise oauth_error("invalid_request")
-    if svc.email is None:
-        raise HTTPException(503, "Email sign-in must be enabled for MCP consent")
+    email, hubruby = signin_methods(svc)
+    if not email and not hubruby:
+        raise HTTPException(503, "This CoRuby server has no browser sign-in method configured.")
     handle = secrets.token_urlsafe(32)
     grant = {
         "client_id": client,
         "redirect_uri": redirect,
         "resource": resource(svc),
         "scope": " ".join(sorted(scopes)),
+        "scope_omitted": requested is None,
         "state": params.get("state", ""),
         "challenge": params["code_challenge"],
         "issuer": base,
     }
+    browser = request.cookies.get(BROWSER_COOKIE, "")
+    if hubruby:
+        if not OPAQUE.fullmatch(browser):
+            browser = secrets.token_urlsafe(32)
+        grant["browser"] = key("browser", browser)
     await svc.valkey.set(key("pending", handle), json.dumps(grant), ex=600)
-    descriptions = {
-        "context:read": "Read your preparation requests and their private briefs.",
-        "context:publish": "Publish brief versions to your preparation requests.",
-    }
+    response = consent_page(grant, handle, email=email, hubruby=hubruby)
+    if hubruby:
+        response.set_cookie(
+            BROWSER_COOKIE,
+            browser,
+            max_age=600,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+    return response
+
+
+def signin_methods(svc: SvcDep) -> tuple[bool, bool]:
+    return (
+        svc.email is not None and not getattr(svc.settings, "hubruby_accounts", False),
+        getattr(svc, "cos_sign_in", None) is not None,
+    )
+
+
+def consent_page(
+    grant: dict[str, Any],
+    handle: str,
+    *,
+    email: bool = False,
+    hubruby: bool = False,
+    account_name: str | None = None,
+) -> HTMLResponse:
+    checked = {"context:read"} if grant.get("scope_omitted") else set(grant["scope"].split())
+    permissions = "".join(
+        f'<label class="scope-option"><input type="checkbox" name="scope" value="{scope}" '
+        f"{'checked' if scope in checked else ''}><span>{html.escape(SCOPE_DESCRIPTIONS[scope])}"
+        "</span></label>"
+        for scope in grant["scope"].split()
+    )
     return consent_view.page(
         "Connect your AI",
         Path(__file__).with_name("personal_ai_consent.html").read_text("utf-8"),
         interactive=True,
-        email=True,
+        email=email,
         HANDLE=handle,
-        CLIENT=html.escape(client),
-        PERMISSIONS="".join(f"<li>{descriptions[scope]}</li>" for scope in sorted(scopes)),
+        CLIENT=html.escape(grant["client_id"]),
+        PERMISSIONS=permissions,
+        PERMISSIONS_DISABLED="disabled" if account_name is None else "",
+        HUBRUBY='<button id="hubruby" class="primary">Continue with HubRuby</button>'
+        if hubruby
+        else "",
+        SIGNIN_HIDDEN="hidden" if account_name is not None else "",
+        CONSENT_HIDDEN="" if account_name is not None else "hidden",
+        IDENTITY=html.escape(account_name or ""),
+        REVIEW="true" if account_name is not None else "false",
     )
 
 
@@ -239,17 +301,30 @@ class Consent(BaseModel):
     model_config = ConfigDict(extra="forbid")
     handle: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
     approve: bool
+    scopes: list[str] | None = Field(default=None, max_length=len(SCOPES))
 
 
 @router.post(PREFIX + "/consent")
 async def consent(
     body: Consent, request: Request, svc: SvcDep, account: AccountDep
 ) -> JSONResponse:
+    return await decide(body, request, svc, account)
+
+
+async def decide(
+    body: Consent,
+    request: Request,
+    svc: Services,
+    account: Principal,
+    *,
+    hubruby_subject: str | None = None,
+) -> JSONResponse:
     base = issuer(svc)
     if request.headers.get("origin") != base:
         raise HTTPException(403, "Consent requires the same-origin page")
     await bounded(svc, request, "consent", 20)
-    raw = await svc.valkey.getdel(key("pending", body.handle))
+    ref = key("pending", body.handle)
+    raw = await svc.valkey.get(ref)
     if not raw:
         raise oauth_error("invalid_request")
     grant = json.loads(raw)
@@ -257,10 +332,30 @@ async def consent(
         svc, grant["client_id"], grant["redirect_uri"]
     ):
         raise oauth_error("invalid_client")
+    if "browser" in grant:
+        browser = request.cookies.get(BROWSER_COOKIE, "")
+        if not OPAQUE.fullmatch(browser) or not secrets.compare_digest(
+            grant["browser"], key("browser", browser)
+        ):
+            raise HTTPException(403, "Continue in the browser where you started this connection.")
     response = {"state": grant["state"], "iss": base}
     if body.approve:
+        if body.scopes is not None:
+            selected = set(body.scopes)
+            if not selected or not selected <= set(grant["scope"].split()):
+                raise oauth_error("invalid_scope")
+            grant["scope"] = " ".join(sorted(selected))
+        elif grant.get("scope_omitted"):
+            grant["scope"] = "context:read"
         await require_link(svc, account)
         grant["account_id"] = str(account.user_id)
+        if hubruby_subject is not None:
+            grant["hubruby_subject"] = hubruby_subject
+    grant.pop("browser", None)
+    grant.pop("scope_omitted", None)
+    if not await svc.valkey.eval(CONSUME, 1, ref, raw):
+        raise oauth_error("invalid_request")
+    if body.approve:
         code = secrets.token_urlsafe(32)
         await svc.valkey.set(key("code", code), json.dumps(grant), ex=120)
         response["code"] = code
@@ -313,12 +408,15 @@ async def token(request: Request, svc: SvcDep) -> JSONResponse:
         or not redirect_allowed(svc, grant["client_id"], grant["redirect_uri"])
     ):
         return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=HEADERS)
+    await check_browser_identity(svc, grant)
     if not await svc.valkey.eval(CONSUME, 1, key("code", code), raw):
         return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=HEADERS)
     access = "mcp_" + secrets.token_urlsafe(32)
     ttl = svc.settings.personal_ai_oauth_token_ttl_s
     grant_id = secrets.token_urlsafe(16)
     record = {k: grant[k] for k in ("account_id", "client_id", "resource", "scope", "issuer")}
+    if "hubruby_subject" in grant:
+        record["hubruby_subject"] = grant["hubruby_subject"]
     record.update(id=grant_id, expires_at=int(time.time()) + ttl)
     token_key = key("access", access)
     # Store a hash reference only; the bearer value exists solely in this response.
@@ -388,7 +486,23 @@ async def connections(svc: SvcDep, account: AccountDep) -> dict[str, Any]:
             result.append({k: record[k] for k in ("id", "client_id", "scope", "expires_at")})
         else:
             await svc.valkey.hdel(index, text(identifier))
-    return {"connections": result}
+    try:
+        endpoint = resource(svc)
+    except (HTTPException, ValueError):
+        endpoint = None
+    client_ids = sorted(
+        client
+        for client, redirects in svc.settings.personal_ai_oauth_clients.items()
+        if client and any(redirect_allowed(svc, client, redirect) for redirect in redirects)
+    )
+    return {
+        "connections": result,
+        "setup": {
+            "endpoint": endpoint,
+            "available": bool(endpoint and client_ids and any(signin_methods(svc))),
+            "client_ids": client_ids,
+        },
+    }
 
 
 @router.delete(PREFIX + "/connections/{identifier}")
@@ -399,6 +513,20 @@ async def disconnect(identifier: str, svc: SvcDep, account: AccountDep) -> JSONR
         await svc.valkey.delete(text(token_key))
         await svc.valkey.hdel(index, identifier)
     return JSONResponse({}, headers=HEADERS)
+
+
+async def check_browser_identity(svc: Services, record: dict[str, Any]) -> None:
+    subject = record.get("hubruby_subject")
+    if subject is None:
+        return
+    if svc.cos_sign_in is None:
+        raise HTTPException(403, "HubRuby sign-in is unavailable")
+    try:
+        current = await svc.cos_sign_in.consent_account(subject)
+    except SignInError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+    if str(current.user_id) != record["account_id"]:
+        raise HTTPException(403, "The HubRuby account link has changed. Reconnect.")
 
 
 async def mcp_account(request: Request, svc: SvcDep) -> Principal:
@@ -426,6 +554,7 @@ async def mcp_account(request: Request, svc: SvcDep) -> Principal:
             raise HTTPException(
                 401, "MCP authorization expired", headers=challenge(svc, error="invalid_token")
             )
+        await check_browser_identity(svc, record)
         async with svc.tx(account) as conn:
             if not await conn.fetchval(
                 "select 1 from app.accounts where id=$1 and status='active'",
@@ -443,7 +572,7 @@ async def mcp_account(request: Request, svc: SvcDep) -> Principal:
             if exc.status_code == 401 and svc.settings.personal_ai_oauth_issuer:
                 exc.headers = challenge(svc)
             raise
-        request.state.mcp_scopes = SCOPES
+        request.state.mcp_scopes = BRIEF_SCOPES
     await require_link(svc, account)
     return account
 
@@ -453,8 +582,11 @@ McpAccountDep = Annotated[Principal, Depends(mcp_account)]
 
 def require_scope(request: Request, svc: SvcDep, scope: str) -> None:
     if scope not in request.state.mcp_scopes:
+        requested = " ".join(sorted(request.state.mcp_scopes | {scope}))
         raise HTTPException(
             403,
-            "MCP token does not grant this tool",
-            headers=challenge(svc, scope, "insufficient_scope"),
+            f"This tool needs OAuth permission {scope}. Reconnect to approve it.",
+            headers=challenge(svc, requested, "insufficient_scope")
+            if svc.settings.personal_ai_oauth_issuer
+            else HEADERS,
         )

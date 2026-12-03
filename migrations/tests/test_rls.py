@@ -640,6 +640,7 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
         "account_minute_allocations",
         "account_minute_defaults",
         "workspace_memberships",
+        "work_context_sync_receipts",  # covered by test_work_context_sync_facts
         "operations",
         "outbox_events",
         "hubruby_account_delivery",
@@ -1037,6 +1038,10 @@ async def test_every_reference_between_user_tables_is_same_user(db: Db) -> None:
                 ["session_id", "generation"],
             ),
             ("outbox_events", "operations"): (["operation_key"], ["idempotency_key"]),
+            ("work_context_sync_receipts", "employers"): (
+                ["employer_id", "user_id"],
+                ["id", "user_id"],
+            ),
             ("companion_attachments", "sessions"): (
                 ["session_id", "profile_id"],
                 ["id", "user_id"],
