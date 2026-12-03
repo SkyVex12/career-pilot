@@ -142,7 +142,7 @@ impl ClientConfig {
 #[derive(Debug)]
 pub enum Command {
     Frame(OutFrame),
-    Send(ClientMessage),
+    Send(Box<ClientMessage>),
     /// Send `session.end` and stop once the gateway closes; `summarize: false` skips the
     /// post-call outputs and keeps the transcript only.
     End {
@@ -226,7 +226,7 @@ impl ClientHandle {
     }
 
     pub async fn send(&self, message: ClientMessage) {
-        let _ = self.tx.send(Command::Send(message)).await;
+        let _ = self.tx.send(Command::Send(Box::new(message))).await;
     }
 
     pub fn try_send(&self, command: Command) -> bool {
