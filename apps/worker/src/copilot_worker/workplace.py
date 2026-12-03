@@ -549,7 +549,7 @@ async def employer_purge(job: Job, ctx: Ctx) -> None:
     eid = str(job.payload["employer_id"])
     removed = await ctx.store.delete_prefix(employer_prefix(uid, UUID(eid)))
     # The live copy of its document sections (copilot_core.knowledge) goes with it.
-    await ctx.valkey.delete(keys.knowledge(uid, eid))
+    await ctx.valkey.delete(keys.knowledge(uid, eid), keys.knowledge_bodies(uid, eid))
     index = await ctx.valkey.hgetall(keys.pack_index(uid))
     pack_ids: set[str] = set()
     for field, value in index.items():

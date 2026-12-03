@@ -10,7 +10,7 @@ import hashlib
 import math
 import re
 import struct
-from collections.abc import Iterable, Mapping
+from collections.abc import Container, Iterable, Mapping
 from typing import Literal
 from uuid import UUID
 
@@ -140,7 +140,7 @@ class MeetingContext(_Model):
 
 
 class FocusMaterial(_Model):
-    """A company document chosen for this call, and its approved facts."""
+    """A recent company document and its approved facts."""
 
     document_id: UUID
     items: list[PackItem] = []
@@ -187,9 +187,7 @@ class SessionPack(_Model):
     memory_version: str | None = None
     workplace: WorkplaceBrief | None = None
     meeting: MeetingContext | None = None
-    # A standup or meeting: the company documents the user chose on the start screen, and
-    # every approved fact from them, read before the rest. Set by the gateway on its own
-    # copy of the pack, never stored by workers.
+    # Recent eligible company documents and their approved facts for a workplace session.
     focus: list[FocusMaterial] = []
     # A company pack: the digest of its engineering context, shown as its own prompt block
     # before the pack (it changes with the documents, not with the day).
@@ -270,11 +268,10 @@ def short_ids(node_ids: Iterable[UUID], prefix: str = "") -> dict[UUID, str]:
     return out
 
 
-def _short_id(node_id: UUID, prefix: str, taken: Iterable[str]) -> str:
-    used = set(taken)
+def _short_id(node_id: UUID, prefix: str, taken: Container[str]) -> str:
     digest = hashlib.sha256(node_id.bytes).hexdigest()
     size = 4 - len(prefix)
-    while f"n:{prefix}{digest[:size]}" in used:
+    while f"n:{prefix}{digest[:size]}" in taken:
         size += 1
     return f"n:{prefix}{digest[:size]}"
 
@@ -331,7 +328,7 @@ def render_pack(pack: SessionPack, *, include_prepared: bool = True) -> str:
         lines.extend(_render_standup(pack.standup))
     focus = [m for m in pack.focus if m.items]
     if focus:
-        lines.append("## Material chosen for this call (look here first)")
+        lines.append("## Recent company documents (newest first)")
         for n, material in enumerate(focus, 1):
             if len(focus) > 1:
                 lines.append(f"Document {n}:")

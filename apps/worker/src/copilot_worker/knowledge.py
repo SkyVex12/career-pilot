@@ -130,12 +130,12 @@ async def knowledge_index(job: Job, ctx: Ctx) -> None:
             " and status = 'pending'",
             doc_id,
         )
-        await _after(ctx, uid, eid, conn)
         await conn.execute(
             "update app.company_documents set status = 'ingested', indexed_sha256 = sha256,"
             " error = null, replaces = null where id = $1",
             doc_id,
         )
+        await _after(ctx, uid, eid, conn)
     log.info("company document %s: %d sections, %d facts", doc_id, len(sections), count)
 
 
@@ -404,17 +404,25 @@ async def replace_older(conn: Conn, uid: UUID, eid: UUID, doc_id: UUID, older: U
 
 
 async def load_chunks(
-    ctx: Ctx, conn: Conn, uid: UUID, eid: UUID
-) -> tuple[list[knowledge.LiveChunk], int]:
-    """A company's sections, opened: the newest documents first, each in order, at most
-    LIVE_MAX_CHUNKS. Also how many it has in all."""
-    rows = await conn.fetch(
-        "select id, document_id, body_enc, key_version from app.knowledge_chunks"
-        " where employer_id = $1 order by document_id desc, ord",
+    ctx: Ctx, conn: Conn, uid: UUID, eid: UUID, *, for_session: bool = False
+) -> list[knowledge.LiveChunk]:
+    """Open current standalone company sections. The Work prompt requires approved sources.
+    Knowledge's own test-question view also serves indexed passages after extraction failed."""
+    eligible = (
+        "join app.work_session_documents($1,$2) w on w.document_id=d.id" if for_session else ""
+    )
+    source_time = "w.source_updated_at" if for_session else "d.created_at"
+    rows = conn.cursor(
+        "select k.id,k.document_id,k.body_enc,k.key_version from app.knowledge_chunks k "
+        "join app.company_documents d on d.id=k.document_id "
+        " and d.current_revision_id=k.document_revision_id "
+        f"{eligible} where k.user_id=$1 and k.employer_id=$2 and d.work_log_id is null "
+        f"and d.status in ('ingested','failed') order by {source_time} desc,d.id,k.ord",
+        uid,
         eid,
     )
     out: list[knowledge.LiveChunk] = []
-    for r in rows[: knowledge.LIVE_MAX_CHUNKS]:
+    async for r in rows:
         raw = await ctx.crypto.decrypt(
             conn, uid, "knowledge_chunks", str(r["id"]), r["body_enc"], r["key_version"]
         )
@@ -423,7 +431,19 @@ async def load_chunks(
                 {**json.loads(raw), "id": r["id"], "document_id": r["document_id"]}
             )
         )
-    return out, len(rows)
+    return out
+
+
+# Both keys share the workspace hash slot. A concurrent reader sees either complete
+# publication; stale overflow fields disappear along with replaced or removed sources.
+_PUBLISH_SECTIONS = """
+redis.call('DEL', KEYS[2])
+for i = 3, #ARGV, 2 do
+    redis.call('HSET', KEYS[2], ARGV[i], ARGV[i+1])
+end
+if #ARGV > 2 then redis.call('EXPIRE', KEYS[2], ARGV[1]) end
+return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[1])
+"""
 
 
 @handler("knowledge.publish")
@@ -433,7 +453,7 @@ async def knowledge_publish(job: Job, ctx: Ctx) -> None:
     async with ctx.user(uid) as conn:
         if await conn.fetchval("select 1 from app.employers where id = $1", eid) is None:
             return
-        chunks, total = await load_chunks(ctx, conn, uid, eid)
+        chunks = await load_chunks(ctx, conn, uid, eid, for_session=True)
         model = ctx.embedder.model_id if ctx.embedder is not None else None
         missing: set[UUID] = set()
         if model is not None:
@@ -447,17 +467,31 @@ async def knowledge_publish(job: Job, ctx: Ctx) -> None:
                 )
             }
     key = keys.knowledge(uid, eid)
+    bodies = keys.knowledge_bodies(uid, eid)
     if not chunks:
         async with ctx.cache_commit(uid):
-            await ctx.valkey.delete(key)
+            await ctx.valkey.delete(key, bodies)
         return
+    older = chunks[knowledge.LIVE_MAX_CHUNKS :]
     live = knowledge.LiveIndex(
-        version=knowledge.live_version(c.id for c in chunks), chunks=chunks, total=total
+        version=knowledge.live_version(c.id for c in chunks),
+        chunks=chunks[: knowledge.LIVE_MAX_CHUNKS],
+        overflow=[c.search_only() for c in older],
+        total=len(chunks),
     )
+    fields = [
+        value for c in older for value in (str(c.id), c.model_dump_json(exclude_defaults=True))
+    ]
     async with ctx.cache_commit(uid):
-        await ctx.valkey.set(key, live.model_dump_json(), ex=LIVE_TTL_S)
-    if total > len(chunks):
-        log.warning("employer %s: %d of %d sections are live (the cap)", eid, len(chunks), total)
+        await ctx.valkey.eval(
+            _PUBLISH_SECTIONS,
+            2,
+            key,
+            bodies,
+            LIVE_TTL_S,
+            live.model_dump_json(exclude_defaults=True),
+            *fields,
+        )
     await embed_chunks(ctx, uid, [c for c in chunks if c.id in missing])
     log.info("employer %s: %d sections published", eid, len(chunks))
 
@@ -574,7 +608,7 @@ async def answer(ctx: Ctx, uid: UUID, eid: UUID, question: str, mode: str) -> di
         pack = await workplace.render_employer_pack(conn, uid, eid, mode, today)
         if pack is None or pack.employer is None:
             raise ModelOutputError("no such company")
-        chunks, _ = await load_chunks(ctx, conn, uid, eid)
+        chunks = await load_chunks(ctx, conn, uid, eid)
         index = knowledge.Index.build(chunks)
         names = [*pack.keyterms, *(pack.knowledge.names if pack.knowledge else [])]
         sections = await find_sections(ctx, conn, uid, eid, index, question, names)

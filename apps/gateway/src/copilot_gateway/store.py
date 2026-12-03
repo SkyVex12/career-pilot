@@ -28,7 +28,7 @@ from valkey.exceptions import ConnectionError as ValkeyConnectionError
 from valkey.exceptions import TimeoutError as ValkeyTimeoutError
 
 from copilot_core import keys
-from copilot_core.knowledge import LiveIndex
+from copilot_core.knowledge import LiveChunk, LiveIndex
 from copilot_core.packs import Digest, SessionPack
 from copilot_gateway.admission import DurableSession, WriterOwnershipLost
 from copilot_gateway.config import Settings
@@ -431,6 +431,18 @@ class GatewayStore:
         """A company's document sections, as a worker opened them for live calls."""
         raw = await self.client.get(keys.knowledge(uid, employer_id))
         return None if raw is None else LiveIndex.model_validate_json(raw)
+
+    async def knowledge_bodies(
+        self, uid: UUID, employer: UUID, ids: list[UUID]
+    ) -> dict[UUID, LiveChunk]:
+        rows = await self.client.hmget(keys.knowledge_bodies(uid, employer), [str(i) for i in ids])
+        chunks: dict[UUID, LiveChunk] = {}
+        for expected, raw in zip(ids, rows, strict=True):
+            if raw is not None:
+                chunk = LiveChunk.model_validate_json(raw)
+                if chunk.id == expected and chunk.terms is None:
+                    chunks[expected] = chunk
+        return chunks
 
     async def put_session_pack(self, uid: UUID, pack: SessionPack, ttl_s: int) -> None:
         """A pack the gateway made for one session (rendered at start, or with the meeting's

@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -138,9 +139,24 @@ class LiveChunk(BaseModel):
     doc: str
     path: str = ""
     text: str
+    # Older passages keep only their word frequencies in the warm index. The gateway
+    # fetches the actual passage by ID if it is among the authorized search results.
+    terms: dict[str, int] | None = None
 
     def label(self) -> str:
         return f"{self.doc} > {self.path}" if self.path else self.doc
+
+    def word_counts(self) -> dict[str, int]:
+        return (
+            self.terms
+            if self.terms is not None
+            else dict(Counter(tokens(self.path) * 2 + tokens(self.text)))
+        )
+
+    def search_only(self) -> "LiveChunk":
+        return LiveChunk(
+            id=self.id, document_id=self.document_id, doc="", text="", terms=self.word_counts()
+        )
 
 
 class LiveIndex(BaseModel):
@@ -150,11 +166,11 @@ class LiveIndex(BaseModel):
     model_config = ConfigDict(extra="ignore")
     version: str = ""
     chunks: list[LiveChunk] = []
+    overflow: list[LiveChunk] = []
     total: int = 0  # sections the company has; more than len(chunks) when capped
 
 
-# The live copy holds at most this many sections (about 400,000 words), newest documents
-# first, so one company's key stays a few megabytes.
+# Keep this many recent passage bodies in the warm copy. All sections remain searchable.
 LIVE_MAX_CHUNKS = 2000
 
 
@@ -214,12 +230,11 @@ class Index:
         index = cls(chunks)
         for n, c in enumerate(chunks):
             # The heading path is the section's own summary: its words count twice.
-            words = tokens(c.path) * 2 + tokens(c.text)
-            index.lengths.append(len(words))
+            counts = c.word_counts()
+            index.lengths.append(sum(counts.values()))
             index.by_id[c.id] = n
-            for w in words:
-                at = index.postings.setdefault(w, {})
-                at[n] = at.get(n, 0) + 1
+            for word, frequency in counts.items():
+                index.postings.setdefault(word, {})[n] = frequency
         return index
 
     def search(self, query: str, limit: int) -> list[tuple[LiveChunk, float]]:
@@ -258,9 +273,21 @@ MIN_SHARED = 2
 
 # $1 user, $2 employer, $3 query vector (text), $4 its model id, $5 limit
 VECTOR_SQL = """
-select id from app.knowledge_chunks
-where user_id = $1 and employer_id = $2 and embedding_model = $4
-order by embedding <=> $3::vector
+select k.id from app.knowledge_chunks k
+join app.company_documents d on d.id=k.document_id and d.current_revision_id=k.document_revision_id
+where k.user_id=$1 and k.employer_id=$2 and k.embedding_model=$4
+  and d.work_log_id is null and d.status in ('ingested','failed')
+order by k.embedding <=> $3::vector, d.created_at desc, k.document_id, k.ord
+limit $5
+"""
+
+SESSION_VECTOR_SQL = """
+select k.id from app.knowledge_chunks k
+join app.work_session_documents($1, $2) d on d.document_id = k.document_id
+join app.company_documents source on source.id=k.document_id
+  and source.current_revision_id=k.document_revision_id
+where k.user_id = $1 and k.employer_id = $2 and k.embedding_model = $4
+order by k.embedding <=> $3::vector, d.source_updated_at desc, k.document_id, k.ord
 limit $5
 """
 
@@ -423,9 +450,8 @@ def digest_line(row: Any) -> str:
     return line if len(line) <= DIGEST_LINE_CHARS else line[: DIGEST_LINE_CHARS - 3] + "..."
 
 
-def _rank(row: Any) -> tuple[int, str, str]:
-    """A document's facts before a work log's mention of the same kind; decisions newest
-    first; otherwise by name. Stable for the same memory."""
+def _rank(row: Any) -> tuple[int, float, str, str]:
+    """Prefer recent source documents within a section, then decision date and title."""
     source = row["source"]
     if isinstance(source, str):
         source = json.loads(source)
@@ -433,7 +459,13 @@ def _rank(row: Any) -> tuple[int, str, str]:
     day = row.get("valid_from") or row.get("created_at")
     newest = "" if row["kind"] != "decision" or day is None else str(day)[:10]
     inverse = "".join(chr(ord("9") - ord(c) + ord("0")) if c.isdigit() else c for c in newest)
-    return from_doc, inverse, str(row["title"]).lower()
+    source_time = row.get("source_updated_at")
+    return (
+        from_doc,
+        -source_time.timestamp() if source_time else 0.0,
+        inverse,
+        str(row["title"]).lower(),
+    )
 
 
 def render_digest(company: str, nodes: Sequence[Any], sids: Mapping[UUID, str]) -> KnowledgeDigest:

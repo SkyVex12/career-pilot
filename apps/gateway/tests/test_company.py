@@ -3,6 +3,7 @@ the meeting's agenda, searches the company's memory live as app_gateway, and nev
 another company's or another user's memory. Needs Postgres from the docker compose stack."""
 
 import asyncio
+import hashlib
 import json
 import re
 from collections.abc import AsyncIterator
@@ -15,7 +16,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
-from copilot_core import keys
+from copilot_core import keys, workplace
 from copilot_core.db import create_pool
 from copilot_core.ids import uuid7
 from copilot_core.llm import LLMRequest
@@ -242,6 +243,24 @@ async def test_live_memory_skips_what_the_pack_shows(env: Env, db: Db) -> None:
     assert "Legacy" not in content
 
 
+async def source_document(db: asyncpg.Connection, uid: UUID, eid: UUID, *, age: int = 0,
+                          status: str = "ingested") -> UUID:  # fmt: skip
+    doc = uuid7()
+    await db.execute(
+        "insert into app.company_documents (id, user_id, employer_id, name_enc, key_version,"
+        " s3_key, sha256, content_type, size_bytes, status, created_at)"
+        " values ($1, $2, $3, 'test', 1, $4, $5, 'text/plain', 4, $6, $7)",
+        doc,
+        uid,
+        eid,
+        f"test/{doc}",
+        doc.hex * 2,
+        status,
+        datetime.now(UTC) - timedelta(days=age),
+    )
+    return doc
+
+
 async def doc_fact(db: asyncpg.Connection, uid: UUID, eid: UUID, doc: UUID, title: str,
                    summary: str) -> UUID:  # fmt: skip
     """An approved fact from a company document, older than the pack's two weeks."""
@@ -261,55 +280,133 @@ async def doc_fact(db: asyncpg.Connection, uid: UUID, eid: UUID, doc: UUID, titl
     return node_id
 
 
-async def test_chosen_material_is_in_the_pack_and_the_rest_is_searched(env: Env, db: Db) -> None:
-    """The documents chosen on the start screen put their facts in the pack, read first; the
-    company's other material is still found by live search; another company's is never used."""
-    chosen, other_doc = uuid7(), uuid7()
-    ids = [
-        await doc_fact(
-            db.admin,
-            USER_A,
-            db.fernhill,
-            chosen,
-            "Sorter firmware rollout",
-            "Rolled the sorter firmware out to all sort centers",
-        ),
-        await doc_fact(
-            db.admin,
-            USER_A,
-            db.fernhill,
-            other_doc,
-            "Dock scheduler rewrite",
-            "Rewrote the dock scheduler around time windows",
-        ),
-        # Same document id at another company: never this call's material.
-        await doc_fact(
-            db.admin, USER_A, db.oldcorp, chosen, "Old Corp firmware", "Old Corp sorter firmware"
-        ),
-    ]
-    cap = Capture()
+@pytest.mark.parametrize(("mode", "legacy_selection"), [("meeting", True), ("standup", False)])
+async def test_recent_material_is_automatic_and_older_facts_stay_searchable(
+    env: Env, db: Db, mode: str, legacy_selection: bool
+) -> None:
+    docs, facts = list[UUID](), list[UUID]()
     try:
+        for age in range(workplace.MAX_FOCUS_DOCUMENTS + 1):
+            doc = await source_document(db.admin, USER_A, db.fernhill, age=age)
+            docs.append(doc)
+            if age == 0:
+                title, summary = "Sorter firmware rollout", "Sorter firmware reached all sites"
+            elif age == workplace.MAX_FOCUS_DOCUMENTS:
+                title, summary = "Dock scheduler rewrite", "Rewrote the dock scheduler"
+            else:
+                title, summary = f"Rollout {age}", "Reviewed at the weekly board"
+            facts.append(await doc_fact(db.admin, USER_A, db.fernhill, doc, title, summary))
+        for employer, status, name in (
+            (db.fernhill, "uploaded", "Pending firmware draft"),
+            (db.oldcorp, "ingested", "Other employer firmware"),
+        ):
+            doc = await source_document(db.admin, USER_A, employer, status=status)
+            docs.append(doc)
+            facts.append(await doc_fact(db.admin, USER_A, employer, doc, name, "Dock scheduler"))
+        if legacy_selection:
+            # A pack cached by the previous worker carries its node-only fingerprint and
+            # never included selected materials. An unchanged company must still upgrade.
+            previous = await render_employer_pack(
+                db.admin, USER_A, db.fernhill, mode, local_today({})
+            )
+            assert previous is not None
+            stamped = await db.admin.fetch(
+                "select id, updated_at from app.memory_nodes where user_id=$1 and employer_id=$2"
+                " and status='active' order by id",
+                USER_A,
+                db.fernhill,
+            )
+            fingerprint = "".join(f"{r['id']}:{r['updated_at'].isoformat()};" for r in stamped)
+            previous.memory_version = hashlib.sha256(fingerprint.encode()).hexdigest()[:16]
+            previous.focus = []
+            vk: Any = env.client()
+            await vk.set(
+                keys.pack(USER_A, previous.pack_id), previous.model_dump_json(by_alias=True)
+            )
+            await vk.hset(
+                keys.pack_index(USER_A),
+                mapping={keys.employer_pack_field(db.fernhill, mode): str(previous.pack_id)},
+            )
+        cap = Capture()
         async with GatewayServer(services(env, db, cap, memory_fast_wait_ms=2000)) as server:
             c = ProtocolClient(server.url)
-            await c.start("meeting", employer_id=str(db.fernhill), material_ids=[str(chosen)])
+            legacy = (
+                {"material_ids": [str(docs[workplace.MAX_FOCUS_DOCUMENTS])]}
+                if legacy_selection
+                else {}
+            )
+            await c.start(mode, employer_id=str(db.fernhill), **legacy)
             await c.send(
                 {"type": "question.force", "text": "How did the dock scheduler rewrite go?"}
             )
             await c.wait_type("answer.done", pass_="fast")
             await c.send({"type": "session.end"})
             await c.closed()
+        [fast] = cap.of("fast")
+        pack = fast.system[2].text
+        assert "## Recent company documents (newest first)" in pack
+        assert pack.index("Sorter firmware reached all sites") < pack.index("Rollout 1:")
+        assert "Dock scheduler" not in pack
+        found = MEMORY.search(str(fast.content))
+        assert found is not None
+        assert "Rewrote the dock scheduler" in found.group(1)
+        for hidden in ("Pending firmware draft", "Other employer firmware"):
+            assert hidden not in pack + str(fast.content)
     finally:
-        await db.admin.execute("delete from app.memory_nodes where id = any($1)", ids)
-    [fast] = cap.of("fast")
-    pack = fast.system[2].text
-    assert "## Material chosen for this call (look here first)" in pack
-    assert "Rolled the sorter firmware out to all sort centers" in pack
-    assert "Old Corp" not in pack
-    assert "Dock scheduler" not in pack
-    found = MEMORY.search(str(fast.content))
-    assert found is not None
-    assert "Rewrote the dock scheduler" in found.group(1)
-    assert "sorter firmware" not in found.group(1)  # in the pack already
+        await db.admin.execute("delete from app.memory_nodes where id = any($1)", facts)
+        await db.admin.execute("delete from app.company_documents where id = any($1)", docs)
+
+
+async def test_document_revision_changes_priority_without_changing_the_facts(db: Db) -> None:
+    old = await source_document(db.admin, USER_A, db.fernhill, age=20)
+    recent = await source_document(db.admin, USER_A, db.fernhill, age=1)
+    # Reverse extraction order so node UUID and extraction time both favour the old document.
+    facts = [
+        await doc_fact(db.admin, USER_A, db.fernhill, doc, title, "Fluent relay assembly")
+        for doc, title in ((recent, "Beta process"), (old, "Alpha process"))
+    ]
+    vector = [1.0, *([0.0] * 1023)]
+    await db.admin.execute(
+        "update app.memory_nodes set embedding=$2::vector, embedding_model='test' where id=any($1)",
+        facts,
+        workplace.vector_literal(vector),
+    )
+    try:
+        async with db.pool.acquire() as conn, conn.transaction():
+            await conn.execute("select set_config('app.user_id', $1, true)", str(USER_A))
+            await conn.execute("select set_config('app.account_id', $1, true)", str(USER_A))
+            before = await render_employer_pack(
+                conn, USER_A, db.fernhill, "meeting", local_today({})
+            )
+            assert before is not None
+            assert [m.document_id for m in before.focus] == [recent, old]
+            hits = await workplace.search(conn, USER_A, db.fernhill, "fluent relay", hops=0)
+            assert [h.node_id for h in hits] == facts
+            # Updating the source revision does not touch the approved memory nodes.
+            await db.admin.execute(
+                "update app.company_documents set sha256=$2 where id=$1", old, "f" * 64
+            )
+            after = await render_employer_pack(
+                conn, USER_A, db.fernhill, "meeting", local_today({})
+            )
+            assert after is not None
+            assert [m.document_id for m in after.focus] == [old, recent]
+            assert after.memory_version != before.memory_version
+            hits = await workplace.search(conn, USER_A, db.fernhill, "fluent relay", hops=0)
+            assert [h.node_id for h in hits] == facts[::-1]
+            hybrid = await workplace.search(
+                conn, USER_A, db.fernhill, "fluent relay", vector, "test", hops=0
+            )
+            assert [h.node_id for h in hybrid] == facts[::-1]
+            assert not await conn.fetchval(
+                "select has_column_privilege(current_user, "
+                "'app.company_documents', 's3_key', 'SELECT')"
+            )
+    finally:
+        await db.admin.execute("delete from app.memory_nodes where id = any($1)", facts)
+        await db.admin.execute(
+            "delete from app.company_documents where id = any($1)", [old, recent]
+        )
 
 
 async def test_a_company_that_is_not_the_users_is_ignored(env: Env, db: Db) -> None:
@@ -409,6 +506,7 @@ async def test_a_standup_answers_from_the_companys_documents(env: Env, db: Db) -
     section. Another company's sections never reach the prompt."""
     from copilot_core.knowledge import LiveChunk, LiveIndex
 
+    source_doc = await source_document(db.admin, USER_A, db.fernhill)
     documented = uuid7()
     await db.admin.execute(
         "insert into app.memory_nodes (id, user_id, employer_id, kind, domain, title, summary,"
@@ -420,14 +518,24 @@ async def test_a_standup_answers_from_the_companys_documents(env: Env, db: Db) -
         json.dumps(
             {"why": "Ordering per route is enough", "alternatives": ["Kafka: no one runs it"]}
         ),
-        json.dumps({"type": "company_document", "ref": str(uuid7())}),
+        json.dumps({"type": "company_document", "ref": str(source_doc)}),
     )
     limits = LiveChunk(
         id=uuid7(),
-        document_id=uuid7(),
+        document_id=source_doc,
         doc="dispatch.md",
         path="Dispatch > Limits",
         text="A route takes at most 120 parcels; the 121st goes to the next.",
+    )
+    await db.admin.execute(
+        "insert into app.knowledge_chunks "
+        "(id,user_id,employer_id,document_id,ord,body_enc,key_version) "
+        "values ($1,$2,$3,$4,0,$5,1)",
+        limits.id,
+        USER_A,
+        db.fernhill,
+        source_doc,
+        b"fixture",
     )
     other = LiveChunk(
         id=uuid7(),
@@ -463,6 +571,7 @@ async def test_a_standup_answers_from_the_companys_documents(env: Env, db: Db) -
             await c.closed()
     finally:
         await db.admin.execute("delete from app.memory_nodes where id = $1", documented)
+        await db.admin.execute("delete from app.company_documents where id = $1", source_doc)
         await vk.delete(keys.knowledge(USER_A, db.fernhill), keys.knowledge(USER_A, db.oldcorp))
     assert shown["question_type"] == "technical"  # how_it_works, as every app knows it
     fast = next(r for j, r in requests if j == "fast")

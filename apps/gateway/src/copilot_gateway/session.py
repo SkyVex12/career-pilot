@@ -54,7 +54,6 @@ from copilot_core.packs import (
     PREPARED_DIGEST_POLICY,
     PREPARED_STANDUP_POLICY,
     Digest,
-    FocusMaterial,
     MeetingContext,
     NodeRef,
     PackItem,
@@ -487,6 +486,7 @@ class Session:
         # Engineering context: the company's document sections, searched by keyword here.
         self.sections: knowledge.Index | None = None
         self.sections_total = 0
+        self.sections_refresh_after: float | None = None
 
         self.last_speech = time.monotonic()
         self.last_force = 0.0
@@ -796,7 +796,11 @@ class Session:
         if not self._warm_current():
             return
         eid = self.info.employer_id
-        if eid is None or self.info.mode not in prompts.GROUP_MODES or self.sections is not None:
+        if (
+            eid is None
+            or self.info.mode not in prompts.GROUP_MODES
+            or (self.sections is not None and self.sections_refresh_after is None)
+        ):
             return
         uid = self.principal.user_id
         try:
@@ -806,18 +810,27 @@ class Session:
             return
         if not self._warm_current():
             return
-        if live is None:
+        truncated = live is not None and live.total > len(live.chunks) + len(live.overflow)
+        if live is None or truncated:
+            self.sections_refresh_after = time.monotonic() + 10
             stamp = datetime.now(UTC).strftime("%Y%m%d%H")
             with contextlib.suppress(Exception):
-                await self.svc.jobs.send(jobs.knowledge_publish(uid, eid, "missing", stamp))
-            return
+                await self.svc.jobs.send(
+                    jobs.knowledge_publish(
+                        uid, eid, "older-index" if truncated else "missing", stamp
+                    )
+                )
+            if live is None:
+                return
         # Tokenizing a few hundred sections takes tens of ms: off the event loop.
-        index = await asyncio.to_thread(knowledge.Index.build, live.chunks)
+        index = await asyncio.to_thread(knowledge.Index.build, [*live.chunks, *live.overflow])
         if not self._warm_current():
             return
         self.sections = index
-        self.sections_total = len(live.chunks)
-        log.info("loaded %d document sections of employer %s", len(live.chunks), eid)
+        if not truncated:
+            self.sections_refresh_after = None
+        self.sections_total = len(index.chunks)
+        log.info("loaded %d document sections of employer %s", self.sections_total, eid)
 
     def _context_names(self) -> list[str]:
         """The company's names a question may point back at: its pack's keyterms and its
@@ -836,23 +849,69 @@ class Session:
         detailed answer also gets the vector search's sections when they are in in time."""
         index, s = self.sections, self.settings
         want = s.knowledge_deep_sections if deep else s.knowledge_fast_sections
-        if index is None or want <= 0:
+        mem, eid = self.company_memory, self.info.employer_id
+        if (
+            self.sections_refresh_after is not None
+            and time.monotonic() >= self.sections_refresh_after
+            and (self._warm is None or self._warm.done())
+        ):
+            self.sections_refresh_after = time.monotonic() + 10
+            self._start_warm(self.load_sections)
+        if (
+            index is None
+            or want <= 0
+            or mem is None
+            or eid is None
+            or self.info.mode not in prompts.GROUP_MODES
+        ):
             return []
-        lists = [[c for c, _ in index.search(text, want)]]
+        # Leave room for changes in approval since the worker published the warm copy.
+        candidates = want * 4
+        ranked = [index.search(text, candidates)]
         names = self._context_names()
         if knowledge.needs_context(text, names):
             said = knowledge.context_names((call or self.conv.context()).recent, names)
             if said:
-                again = index.search(f"{text} {' '.join(said)}", want)
-                lists.append([c for c, _ in again])
-        if deep and self.company_memory is not None:
-            ids = await self.company_memory.section_ids(
-                self._vector(text), want, s.memory_deep_wait_ms
+                ranked.append(index.search(f"{text} {' '.join(said)}", candidates))
+        wait_ms = s.memory_deep_wait_ms if deep else s.memory_fast_wait_ms
+        deadline = time.monotonic() + wait_ms / 1000
+        candidate_ids = {c.id for result in ranked for c, _ in result}
+        authorized = mem.section_sources(candidate_ids, wait_ms)
+        vector: list[knowledge.LiveChunk] = []
+        if deep:
+            sources, ids = await asyncio.gather(
+                authorized, mem.section_ids(self._vector(text), want, wait_ms)
             )
-            found = [index.get(i) for i in ids]
-            lists.append([c for c in found if c is not None])
+            vector = [found for i in ids if (found := index.get(i)) is not None]
+        else:
+            sources = await authorized
+        lists = [
+            [
+                c
+                for c, _ in sorted(
+                    ((c, score) for c, score in result if c.id in sources),
+                    key=lambda v: (-v[1], -sources[v[0].id]),
+                )
+            ]
+            for result in ranked
+        ]
+        lists.append(vector)
         chunks = knowledge.merge(*lists, limit=want)
-        words = None if deep else knowledge.FAST_EXCERPT_WORDS
+        missing = [c.id for c in chunks if c.terms is not None]
+        if missing:
+            try:
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    bodies = await self.svc.store.knowledge_bodies(
+                        self.principal.user_id, eid, missing
+                    )
+            except (TimeoutError, *UNAVAILABLE, ValueError):
+                bodies = {}
+            chunks = [
+                c if c.terms is None else bodies[c.id]
+                for c in chunks
+                if c.terms is None or (c.id in bodies and bodies[c.id].document_id == c.document_id)
+            ]
+        words = knowledge.SECTION_MAX_WORDS if deep else knowledge.FAST_EXCERPT_WORDS
         return knowledge.memory_lines(chunks, self._refs, text, words)
 
     def _memory_on(self) -> bool:
@@ -3168,10 +3227,9 @@ class SessionManager:
         the stored pack is used as it is. None: the company is not this user's, or there is
         nothing to load.
 
-        A meeting gets its title and agenda, and the company's memory that matches the agenda,
-        and a standup or meeting the approved facts of the documents chosen for it (`materials`,
-        read first; live search still covers the whole company), on a copy with its own pack
-        id, kept in Valkey for a resume."""
+        The shared company pack includes recent approved documents. Older clients can still
+        send material IDs, which do not restrict company context. The meeting title, agenda
+        and related facts go on a session-specific copy for resume."""
         svc, s = self.svc, self.svc.settings
         stored: SessionPack | None = None
         try:
@@ -3181,7 +3239,6 @@ class SessionManager:
         if stored is not None and stored.employer is not None and stored.employer.id != employer_id:
             stored = None
         pack, fresh, related = stored, False, list[PackItem]()
-        focus: list[tuple[UUID, list[PackItem]]] = []
         if svc.pool is not None:
             try:
                 async with asyncio.timeout(s.pack_render_timeout_ms / 1000):
@@ -3219,10 +3276,6 @@ class SessionManager:
                                 for h in hits
                                 if h.node_id not in shown
                             ]
-                        if materials:
-                            focus = await workplace.material_facts(
-                                conn, uid, employer_id, materials
-                            )
             except (TimeoutError, OSError, asyncpg.PostgresError) as e:
                 log.warning("company pack render failed (%s); using the stored pack", e)
                 pack = stored
@@ -3250,22 +3303,6 @@ class SessionManager:
                 item.short_id = assign_short_id(item.node_id, refs)
                 refs[item.short_id] = NodeRef(node_id=item.node_id, label=item.text[:120])
             pack.meeting = MeetingContext(title=title or None, agenda=agenda, related=related)
-            fresh = True
-        if focus:
-            # Every fact of the chosen documents, even one another section shows too: this is
-            # what the user asked to be read first. An agenda match moves here.
-            pack = pack.model_copy(deep=True)
-            chosen = {i.node_id for _, items in focus for i in items}
-            if pack.meeting is not None:
-                pack.meeting.related = [i for i in pack.meeting.related if i.node_id not in chosen]
-            refs = ref_map(None, pack)
-            ids = {r.node_id: sid for sid, r in refs.items()}
-            pack.focus = []
-            for document_id, items in focus:
-                for item in items:
-                    item.short_id = ids.get(item.node_id) or assign_short_id(item.node_id, refs)
-                    refs[item.short_id] = NodeRef(node_id=item.node_id, label=item.text[:120])
-                pack.focus.append(FocusMaterial(document_id=document_id, items=items))
             fresh = True
         if fresh:
             pack.pack_id = uuid7()

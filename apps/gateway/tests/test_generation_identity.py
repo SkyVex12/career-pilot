@@ -4,6 +4,7 @@ import asyncio
 import time
 from types import MethodType, SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -180,7 +181,9 @@ async def test_retrieval_names_use_snapshot_but_next_question_gets_new_context(s
 
     host = SimpleNamespace(
         settings=settings_factory(answer_architecture="adaptive"),
-        company_memory=SimpleNamespace(hits=hits),
+        company_memory=SimpleNamespace(hits=hits, section_sources=AsyncMock(return_value={})),
+        sections_refresh_after=None,
+        info=SimpleNamespace(employer_id=uuid4(), mode="meeting"),
         _memory_on=lambda: True,
         _vector=lambda text: None,
         _context_names=lambda: ["Atlas", "Beacon"],

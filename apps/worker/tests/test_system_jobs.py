@@ -161,11 +161,18 @@ async def test_user_delete_takes_the_accounts_profiles(stack: Stack) -> None:
         await stack.ctx.valkey.set(keys.qa(pid, "abc"), "{}")
         profiles.append(pid)
     mine, theirs = profiles
+    for workspace in (uid, mine, theirs):
+        await stack.ctx.valkey.set(keys.knowledge(workspace, "example"), "{}")
+        await stack.ctx.valkey.hset(
+            keys.knowledge_bodies(workspace, "example"), "section", "example"
+        )
     assert await stack.ctx.store.list_keys(user_prefix(mine))
 
     await stack.run(jobs.envelope("user.delete", f"user.delete:{uid}", uid, {}))
 
     for gone in (uid, mine):
+        assert not await stack.ctx.valkey.exists(keys.knowledge(gone, "example"))
+        assert not await stack.ctx.valkey.exists(keys.knowledge_bodies(gone, "example"))
         assert await stack.admin.fetchval("select count(*) from app.users where id = $1", gone) == 0
         assert await stack.ctx.store.list_keys(user_prefix(gone)) == []
     assert await stack.ctx.valkey.get(keys.qa(mine, "abc")) is None
@@ -175,6 +182,8 @@ async def test_user_delete_takes_the_accounts_profiles(stack: Stack) -> None:
         assert await stack.admin.fetchval("select count(*) from app.users where id = $1", kept) == 1
     assert await stack.ctx.store.list_keys(user_prefix(theirs))
     assert await stack.ctx.valkey.get(keys.qa(theirs, "abc")) is not None
+    assert await stack.ctx.valkey.exists(keys.knowledge(theirs, "example"))
+    assert await stack.ctx.valkey.exists(keys.knowledge_bodies(theirs, "example"))
 
 
 async def test_user_delete_removes_the_cognito_user(stack: Stack) -> None:

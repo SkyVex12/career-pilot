@@ -102,6 +102,7 @@ def complete_host() -> Any:
     obj.info.mode = "standup"
     obj.sections = None
     obj.sections_total = 0
+    obj.sections_refresh_after = None
     obj.svc = SimpleNamespace(
         store=SimpleNamespace(get_knowledge=AsyncMock()),
         jobs=SimpleNamespace(send=AsyncMock()),
@@ -166,7 +167,7 @@ async def test_late_section_result_does_not_publish_or_continue_warming(
     obj = complete_host()
     del obj.load_sections
     entered, release = asyncio.Event(), asyncio.Event()
-    live = SimpleNamespace(chunks=["authored-section"])
+    live = SimpleNamespace(chunks=["authored-section"], overflow=[], total=1)
     candidate_index = object()
 
     async def held(value: Any) -> Any:
@@ -232,8 +233,10 @@ async def test_current_sections_publish_and_initial_warm_finishes(
 ) -> None:
     obj = complete_host()
     del obj.load_sections
-    obj.svc.store.get_knowledge.return_value = SimpleNamespace(chunks=["first", "second"])
-    candidate_index = object()
+    obj.svc.store.get_knowledge.return_value = SimpleNamespace(
+        chunks=["first", "second"], overflow=[], total=2
+    )
+    candidate_index = SimpleNamespace(chunks=["first", "second"])
     build = AsyncMock(return_value=candidate_index)
     monkeypatch.setattr(asyncio, "to_thread", build)
     obj.warm_models()
@@ -242,6 +245,31 @@ async def test_current_sections_publish_and_initial_warm_finishes(
     assert obj.sections_total == 2
     obj.router.warm.assert_awaited_once()
     obj.prewarm_prompts.assert_awaited_once()
+
+
+async def test_truncated_legacy_sections_remain_available_during_republication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    obj = complete_host()
+    del obj.load_sections
+    obj.svc.store.get_knowledge.side_effect = [
+        SimpleNamespace(chunks=["hot"], overflow=[], total=2),
+        SimpleNamespace(chunks=["hot"], overflow=["older"], total=2),
+    ]
+
+    async def build(_builder: Any, chunks: list[str]) -> Any:
+        return SimpleNamespace(chunks=chunks)
+
+    monkeypatch.setattr(asyncio, "to_thread", build)
+    obj.warm_models()
+    await obj._warm
+    assert obj.sections.chunks == ["hot"]
+    obj.svc.jobs.send.assert_awaited_once()
+    assert obj.sections_refresh_after is not None
+    obj._start_warm(obj.load_sections)
+    await obj._warm
+    assert obj.sections.chunks == ["hot", "older"]
+    assert obj.sections_refresh_after is None
 
 
 @pytest.mark.parametrize("stop", ["superseded", "ending", "cancelled"])

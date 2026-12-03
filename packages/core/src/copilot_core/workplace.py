@@ -42,6 +42,7 @@ from copilot_core.packs import (
     CompanyDigest,
     Digest,
     EmployerRef,
+    FocusMaterial,
     NodeRef,
     PackItem,
     PreparedAnswer,
@@ -49,6 +50,7 @@ from copilot_core.packs import (
     StandupBrief,
     WorkplaceBrief,
     assign_short_id,
+    render_item,
     render_pack,
     short_ids,
 )
@@ -114,27 +116,53 @@ async def employer(conn: Conn, employer_id: UUID) -> EmployerRef | None:
     return EmployerRef(id=row["id"], name=row["name"], title=row["title"], team=row["team"])
 
 
+# Document facts are usable only while their source belongs to this employer and is ready.
+# Work logs and other workplace memory retain their independent approval rules.
+def _document_join(workspace: str, company: str) -> str:
+    return (
+        f" left join app.work_session_document_sources({workspace}, {company}) d"
+        " on d.document_id::text = case when n.source->>'type' = 'company_document'"
+        " then n.source->>'ref' end "
+    )
+
+
+_ELIGIBLE_NODE = (
+    "(n.source->>'type' is distinct from 'company_document' or d.document_id is not null)"
+)
+
+
 async def memory_version(conn: Conn, user_id: UUID, employer_id: UUID) -> str:
-    """Changes whenever an active node of this company is added, changed or archived."""
+    """Include source eligibility and revision dates, as well as changes to approved facts."""
     rows = await conn.fetch(
-        "select id, updated_at from app.memory_nodes"
-        " where user_id = $1 and employer_id = $2 and status = 'active' order by id",
+        "select n.id, n.updated_at, d.source_updated_at from app.memory_nodes n"
+        + _document_join("$1", "$2")
+        + " where n.user_id = $1 and n.employer_id = $2 and n.status = 'active'"
+        f" and n.domain = 'workplace' and {_ELIGIBLE_NODE} order by n.id",
         user_id,
         employer_id,
     )
-    h = hashlib.sha256()
+    return _pack_version(rows)
+
+
+def _pack_version(rows: Sequence[Row]) -> str:
+    """Fingerprint node-id-ordered records from the exact snapshot used for the pack."""
+    # Earlier cached packs only contained focus when an individual session selected files.
+    h = hashlib.sha256(b"automatic-work-documents-v1|")
     for r in rows:
-        h.update(f"{r['id']}:{r['updated_at'].isoformat()};".encode())
+        h.update(f"{r['id']}:{r['updated_at'].isoformat()}:{r['source_updated_at']};".encode())
     return h.hexdigest()[:16]
 
 
 async def load_nodes(conn: Conn, user_id: UUID, employer_id: UUID) -> list[Row]:
     return list(
         await conn.fetch(
-            "select id, kind, title, summary, body, source, valid_from, created_at, updated_at"
-            " from app.memory_nodes"
-            " where user_id = $1 and employer_id = $2 and status = 'active'"
-            " and domain = 'workplace' order by id",
+            "select n.id, n.kind, n.title, n.summary, n.body, n.source, n.valid_from,"
+            " n.created_at, n.updated_at, d.document_id, d.source_updated_at"
+            " from app.memory_nodes n"
+            + _document_join("$1", "$2")
+            + " where n.user_id = $1 and n.employer_id = $2 and n.status = 'active'"
+            f" and n.domain = 'workplace' and {_ELIGIBLE_NODE}"
+            " order by d.source_updated_at desc nulls last, d.document_id desc, n.id",
             user_id,
             employer_id,
         )
@@ -439,7 +467,7 @@ async def render_employer_pack(
     if emp is None:
         return None
     nodes = await load_nodes(conn, user_id, employer_id)
-    version = await memory_version(conn, user_id, employer_id)
+    version = _pack_version(sorted(nodes, key=lambda n: n["id"]))
     build = standup_pack if mode == "standup" else meeting_pack
     pack = build(user_id, emp, nodes, today, version, built_at)
     digest = company_digest(emp.name, nodes)
@@ -447,8 +475,11 @@ async def render_employer_pack(
         # The digest holds these with their reasons; the meeting brief need not repeat them.
         for key in ("systems", "decisions", "terms"):
             pack.workplace.sections.pop(key, None)
-        pack.token_count = len(render_pack(pack)) // 4
-    return pack.model_copy(update={"keyterms": keyterms(emp.name, nodes), "knowledge": digest})
+    pack.keyterms = keyterms(emp.name, nodes)
+    pack.knowledge = digest
+    pack.focus = recent_material_facts(nodes)
+    pack.token_count = len(render_pack(pack)) // 4
+    return pack
 
 
 def company_digest(company: str, nodes: Sequence[Row]) -> CompanyDigest | None:
@@ -497,58 +528,65 @@ _TSQUERY = (
     " from unnest(tsvector_to_array(to_tsvector('english', $2))) l)::tsquery"
 )
 
+# Keep relevance first. A recent source revision wins when two facts match equally well.
+_SEARCH_NODES = (
+    "select n.*, d.source_updated_at from app.memory_nodes n"
+    + _document_join("$1", "$3")
+    + " where n.user_id = $1 and n.employer_id = $3 and n.status = 'active'"
+    f" and n.domain = 'workplace' and {_ELIGIBLE_NODE}"
+)
+_BY_SOURCE = "source_updated_at desc nulls last, n.id"
+
 # $1 user, $2 query text, $3 employer, $4 limit
 FTS_SQL = f"""
-with q as (select {_TSQUERY} as tsq)
+with q as (select {_TSQUERY} as tsq), nodes as ({_SEARCH_NODES})
 select n.id, n.kind, n.title, n.summary, n.body, n.source, n.valid_from,
        ts_rank(n.search, q.tsq) as rank
-from app.memory_nodes n, q
-where n.user_id = $1 and n.employer_id = $3 and n.status = 'active'
-  and n.domain = 'workplace' and q.tsq is not null and n.search @@ q.tsq
-order by rank desc, n.id
+from nodes n, q
+where q.tsq is not null and n.search @@ q.tsq
+order by rank desc, {_BY_SOURCE}
 limit $4
 """
 
 # $1 user, $2 query text, $3 employer, $4 limit, $5 query vector (text), $6 its model id
 HYBRID_SQL = f"""
-with q as (select {_TSQUERY} as tsq),
+with q as (select {_TSQUERY} as tsq), nodes as not materialized ({_SEARCH_NODES}),
 vec as (
-  select id, row_number() over (order by embedding <=> $5::vector) as r
-  from app.memory_nodes
-  where user_id = $1 and employer_id = $3 and status = 'active' and domain = 'workplace'
-    and embedding_model = $6
-  order by embedding <=> $5::vector
+  select n.id, row_number() over (order by n.embedding <=> $5::vector, {_BY_SOURCE}) as r
+  from nodes n where n.embedding_model = $6
+  order by n.embedding <=> $5::vector, {_BY_SOURCE}
   limit 40
 ),
 fts as (
-  select n.id, row_number() over (order by ts_rank(n.search, q.tsq) desc, n.id) as r
-  from app.memory_nodes n, q
-  where n.user_id = $1 and n.employer_id = $3 and n.status = 'active'
-    and n.domain = 'workplace' and q.tsq is not null and n.search @@ q.tsq
-  order by ts_rank(n.search, q.tsq) desc, n.id
+  select n.id, row_number() over (order by ts_rank(n.search, q.tsq) desc, {_BY_SOURCE}) as r
+  from nodes n, q where q.tsq is not null and n.search @@ q.tsq
+  order by ts_rank(n.search, q.tsq) desc, {_BY_SOURCE}
   limit 40
 ),
 fused as (
   select id, sum(1.0 / (60 + r)) as score
   from (select * from vec union all select * from fts) s
   group by id
-  order by score desc, id
-  limit $4
 )
 select n.id, n.kind, n.title, n.summary, n.body, n.source, n.valid_from, f.score as rank
-from fused f join app.memory_nodes n using (id)
-order by f.score desc, n.id
+from fused f join nodes n using (id)
+order by f.score desc, {_BY_SOURCE}
+limit $4
 """
 
-# $1 uuid[] of the hits, $2 employer, $3 limit
-HOPS_SQL = """
-select distinct on (n.id) e.rel, n.id, n.kind, n.title, n.summary, n.body, n.source,
-       n.valid_from
-from app.memory_edges e
-join app.memory_nodes n on n.id = case when e.src = any($1) then e.dst else e.src end
-where (e.src = any($1) or e.dst = any($1)) and n.status = 'active'
-  and n.employer_id = $2 and not (n.id = any($1))
-order by n.id
+# $1 uuid[] of the hits, $2 employer, $3 limit, $4 user
+HOPS_SQL = f"""
+with neighbours as (
+  select dst as id from app.memory_edges where src = any($1)
+  union select src as id from app.memory_edges where dst = any($1)
+)
+select n.id, n.kind, n.title, n.summary, n.body, n.source, n.valid_from
+from neighbours join app.memory_nodes n using (id)
+{_document_join("$4", "$2")}
+where n.status = 'active'
+  and n.user_id = $4 and n.employer_id = $2 and n.domain = 'workplace'
+  and {_ELIGIBLE_NODE} and not (n.id = any($1))
+order by {_BY_SOURCE}
 limit $3
 """
 
@@ -598,13 +636,14 @@ def latest_only(hits: list[Hit]) -> list[Hit]:
 
 
 # $1 user, $2 employer, $3 normalized titles, $4 a regex of ticket ids (or null)
-THREAD_SQL = """
-select id, kind, title, summary, body, source, valid_from, 0.0 as rank
-from app.memory_nodes
-where user_id = $1 and employer_id = $2 and status = 'active' and kind = 'work_item'
-  and (lower(title) = any($3::text[])
-       or ($4::text is not null and (title ~ $4 or summary ~ $4)))
-order by valid_from desc nulls last, id
+THREAD_SQL = f"""
+select n.id, n.kind, n.title, n.summary, n.body, n.source, n.valid_from, 0.0 as rank
+from app.memory_nodes n {_document_join("$1", "$2")}
+where n.user_id = $1 and n.employer_id = $2 and n.status = 'active' and n.kind = 'work_item'
+  and n.domain = 'workplace' and {_ELIGIBLE_NODE}
+  and (lower(n.title) = any($3::text[])
+       or ($4::text is not null and (n.title ~ $4 or n.summary ~ $4)))
+order by n.valid_from desc nulls last, {_BY_SOURCE}
 limit 30
 """
 
@@ -664,48 +703,50 @@ async def search(
         rows = await conn.fetch(FTS_SQL, user_id, text, employer_id, limit)
     hits = await newest_in_threads(conn, user_id, employer_id, [_hit(r) for r in rows])
     if hits and hops:
-        extra = await conn.fetch(HOPS_SQL, [h.node_id for h in hits], employer_id, hops)
+        extra = await conn.fetch(HOPS_SQL, [h.node_id for h in hits], employer_id, hops, user_id)
         hits += [_hit(r, hop=True) for r in extra]
     return hits
 
 
-# A call's focus is bounded: at most this many documents, and this many facts in all
-# (about 2,000 tokens), so the pack stays small enough for every answer.
+# Bound the always-present prompt. Live search uses the full eligible company corpus.
 MAX_FOCUS_DOCUMENTS = 20
 MAX_FOCUS_ITEMS = 60
+MAX_FOCUS_CHARS = 8_000
 
 
-async def material_facts(
-    conn: Conn, user_id: UUID, employer_id: UUID, document_ids: Sequence[UUID]
-) -> list[tuple[UUID, list[PackItem]]]:
-    """The approved facts of the chosen company documents, per document in the order given.
-    A document that is not this company's, or has no approved facts, gets none."""
-    ids = list(dict.fromkeys(document_ids))[:MAX_FOCUS_DOCUMENTS]
-    if not ids:
-        return []
-    rows = await conn.fetch(
-        "select id, kind, title, summary, body, valid_from, source->>'ref' as document_id"
-        " from app.memory_nodes"
-        " where user_id = $1 and employer_id = $2 and status = 'active'"
-        " and domain = 'workplace' and source->>'type' = 'company_document'"
-        " and source->>'ref' = any($3::text[])"
-        " order by id",
-        user_id,
-        employer_id,
-        [str(i) for i in ids],
-    )
-    by_doc: dict[str, list[PackItem]] = {}
-    for r in rows:
-        by_doc.setdefault(str(r["document_id"]), []).append(_item(r, {}, with_date=True))
-    # Every chosen document keeps a share of the budget, in the order chosen.
-    out: list[tuple[UUID, list[PackItem]]] = []
-    left = MAX_FOCUS_ITEMS
-    chosen = [i for i in ids if by_doc.get(str(i))]
-    for n, i in enumerate(chosen):
-        share = max(1, left // (len(chosen) - n))
-        items = by_doc[str(i)][:share]
-        left -= len(items)
-        out.append((i, items))
+def recent_material_facts(nodes: Sequence[Row]) -> list[FocusMaterial]:
+    """Share the prompt across recent source documents, ordered by load_nodes."""
+    by_doc: dict[UUID, list[Row]] = {}
+    for node in nodes:
+        doc = node["document_id"]
+        if doc is not None and (doc in by_doc or len(by_doc) < MAX_FOCUS_DOCUMENTS):
+            by_doc.setdefault(doc, []).append(node)
+    sids = short_ids([n["id"] for n in nodes], SHORT_PREFIX)
+    out: list[FocusMaterial] = []
+    items_left, chars_left = MAX_FOCUS_ITEMS, MAX_FOCUS_CHARS
+    for offset, (doc, facts) in enumerate(by_doc.items()):
+        remaining = len(by_doc) - offset
+        share = max(1, items_left // remaining)
+        # Reserve room for the rendered document header and a share for older documents.
+        room = chars_left // remaining - 25
+        items: list[PackItem] = []
+        for fact in facts[:share]:
+            item = _item(fact, sids, with_date=True)
+            line_length = len(render_item(item)) + 1
+            if line_length > room:
+                # A long fact can still introduce its source within the budget.
+                keep = len(item.text) - (line_length - room) - 1
+                if keep < 24:
+                    break
+                item.text = item.text[:keep].rstrip() + "…"
+                line_length = len(render_item(item)) + 1
+            items.append(item)
+            room -= line_length
+            chars_left -= line_length
+        if items:
+            out.append(FocusMaterial(document_id=doc, items=items))
+            chars_left -= 25
+            items_left -= len(items)
     return out
 
 

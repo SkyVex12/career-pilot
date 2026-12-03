@@ -155,6 +155,30 @@ class CompanyMemory:
             item.cancel()
         self.lookups.clear()
 
+    async def section_sources(self, chunk_ids: set[UUID], wait_ms: int) -> dict[UUID, float]:
+        """Verify only candidates from the warm index against current approved source revisions."""
+        if not chunk_ids:
+            return {}
+        try:
+            async with asyncio.timeout(min(self.budget_s, wait_ms / 1000)):
+                async with user_tx(self.pool, self.user_id) as conn:
+                    rows = await conn.fetch(
+                        "select k.id, s.source_updated_at from app.knowledge_chunks k "
+                        "join app.work_session_documents($1,$2) s on s.document_id=k.document_id "
+                        "join app.company_documents d on d.id=k.document_id "
+                        " and d.current_revision_id=k.document_revision_id "
+                        "where k.user_id=$1 and k.employer_id=$2 and k.id=any($3::uuid[])",
+                        self.user_id,
+                        self.employer_id,
+                        list(chunk_ids),
+                    )
+        except TimeoutError:
+            return {}
+        except (OSError, asyncpg.PostgresError) as exc:
+            log.warning("section eligibility lookup failed: %s", exc)
+            return {}
+        return {r["id"]: r["source_updated_at"].timestamp() for r in rows}
+
     async def section_ids(
         self, vector: VectorSource | None, limit: int, wait_ms: int
     ) -> list[UUID]:
@@ -171,7 +195,7 @@ class CompanyMemory:
                     return []
                 async with user_tx(self.pool, self.user_id) as conn:
                     rows = await conn.fetch(
-                        knowledge.VECTOR_SQL, self.user_id, self.employer_id,
+                        knowledge.SESSION_VECTOR_SQL, self.user_id, self.employer_id,
                         vector_literal(vec), self.embedding_model, limit,
                     )  # fmt: skip
         except TimeoutError:

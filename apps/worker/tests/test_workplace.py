@@ -383,6 +383,7 @@ async def test_purge_deletes_one_companys_files_packs_and_cached_answers(stack: 
         )
         await stack.ctx.valkey.set(keys.qa(uid, f"q-{e}"), json.dumps({"employer": str(e)}))
         await stack.ctx.valkey.set(keys.knowledge(uid, e), "{}")
+        await stack.ctx.valkey.hset(keys.knowledge_bodies(uid, e), "section", "source passage")
     await stack.run(
         jobs.envelope("employer.purge", f"employer.purge:{gone}", uid, {"employer_id": str(gone)})
     )
@@ -395,6 +396,8 @@ async def test_purge_deletes_one_companys_files_packs_and_cached_answers(stack: 
     assert await stack.ctx.valkey.get(keys.qa(uid, f"q-{keep}")) is not None
     assert await stack.ctx.valkey.get(keys.knowledge(uid, gone)) is None
     assert await stack.ctx.valkey.get(keys.knowledge(uid, keep)) is not None
+    assert not await stack.ctx.valkey.exists(keys.knowledge_bodies(uid, gone))
+    assert await stack.ctx.valkey.exists(keys.knowledge_bodies(uid, keep))
 
 
 async def test_standup_commitments_go_back_to_the_company(stack: Stack) -> None:
@@ -662,7 +665,10 @@ async def test_a_company_document_becomes_sealed_sections_and_facts_at_once(stac
     assert "Dispatch service" in first.names
 
 
-async def test_sections_are_published_for_live_calls_with_vectors(stack: Stack) -> None:
+async def test_sections_are_published_for_live_calls_with_vectors(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(knowledge, "LIVE_MAX_CHUNKS", 2)
     uid = await stack.new_user()
     eid = await new_employer(stack, uid)
     doc = await seal_file(stack, uid, eid, "dispatch.md", DOC, None)
@@ -675,10 +681,22 @@ async def test_sections_are_published_for_live_calls_with_vectors(stack: Stack) 
         stack.ctx.embedder = None
     raw = await stack.ctx.valkey.get(keys.knowledge(uid, eid))
     live = knowledge.LiveIndex.model_validate_json(raw)
-    assert len(live.chunks) == live.total == 6
+    assert len(live.chunks) == 2
+    assert len(live.overflow) == 4
+    assert live.total == 6
+    assert all(not c.text and not c.path and not c.doc and c.terms for c in live.overflow)
+    body_key = keys.knowledge_bodies(uid, eid)
+    assert await stack.ctx.valkey.hlen(body_key) == 4
     assert {c.doc for c in live.chunks} == {"dispatch.md"}
-    found = knowledge.Index.build(live.chunks).search("how many parcels does a route take", 2)
-    assert found[0][0].path.endswith("> Limits")
+    found = knowledge.Index.build([*live.chunks, *live.overflow]).search(
+        "how many parcels does a route take", 2
+    )
+    first = found[0][0]
+    if first.terms is not None:
+        first = knowledge.LiveChunk.model_validate_json(
+            await stack.ctx.valkey.hget(body_key, str(first.id))
+        )
+    assert first.path.endswith("> Limits")
     models = await stack.admin.fetch(
         "select embedding_model from app.knowledge_chunks where document_id = $1", doc
     )
@@ -687,6 +705,7 @@ async def test_sections_are_published_for_live_calls_with_vectors(stack: Stack) 
     await stack.admin.execute("delete from app.company_documents where id = $1", doc)
     await stack.run(jobs.knowledge_publish(uid, eid, "empty"))
     assert await stack.ctx.valkey.get(keys.knowledge(uid, eid)) is None
+    assert not await stack.ctx.valkey.exists(body_key)
 
 
 async def test_index_retires_failed_replacement_chain_and_preserves_edits(stack: Stack) -> None:
