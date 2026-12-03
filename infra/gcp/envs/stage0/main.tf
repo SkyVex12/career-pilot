@@ -53,6 +53,7 @@ locals {
     var.email_from == "" ? {} : local.smtp_secret,
     var.livekit_url == "" ? {} : local.livekit_secret,
     var.enable_usage_admin ? { usage-admin-token = "API credential for the external minute-assignment service" } : {},
+    var.hubruby_billing_origin == "" ? {} : { coruby-usage-token = "Gateway-only HubRuby interview usage credential" },
     var.hubruby_account_registry_url == "" ? {} : { hubruby-account-registry-token = "Worker credential for HubRuby account registration" },
   )
   secret = { for k, _ in local.secrets : k => "{{secret:${local.prefix}-${k}}}" }
@@ -152,6 +153,9 @@ locals {
       PORT = "8081"
       # Company memory: live search and the pack render at session start (read only).
       COPILOT_GATEWAY_DATABASE_URL = local.db_url["app_gateway"]
+      }, var.hubruby_billing_origin == "" ? {} : {
+      HUBRUBY_BILLING_ORIGIN   = var.hubruby_billing_origin
+      XRUBY_CORUBY_USAGE_TOKEN = local.secret["coruby-usage-token"]
     })
     api = merge(local.data_env, local.personal_ai_oauth_env, local.google_calendar_env, local.outlook_calendar_env, {
       COPILOT_MODEL_ROUTE_DEPLOYMENT = jsonencode({

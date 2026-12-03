@@ -275,6 +275,16 @@ variable "enable_usage_admin" {
   description = "Enable minute assignments from an external admin service. Populate the usage-admin-token secret before restarting the API."
 }
 
+variable "hubruby_billing_origin" {
+  type        = string
+  default     = ""
+  description = "HubRuby HTTPS API origin for paid interview time. Set the coruby-usage-token secret before enabling."
+  validation {
+    condition     = var.hubruby_billing_origin == "" || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$", var.hubruby_billing_origin))
+    error_message = "Use an HTTPS HubRuby origin without a path or credentials."
+  }
+}
+
 variable "hubruby_account_registry_url" {
   type        = string
   default     = ""
