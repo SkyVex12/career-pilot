@@ -1191,6 +1191,7 @@ struct StartRequest {
     job_id: Option<Uuid>,
     interview_id: Option<Uuid>,
     meeting_title: Option<String>,
+    calendar_material_id: Option<Uuid>,
     #[serde(default)]
     employer_id: Option<Uuid>,
     #[serde(default)]
@@ -1282,6 +1283,7 @@ async fn open_session(app: AppHandle, state: State<'_, AppState>, request: OpenR
         job_id: None,
         interview_id: None,
         meeting_title: None,
+        calendar_material_id: None,
         employer_id: None,
         agenda: None,
         material_ids: vec![],
@@ -1375,6 +1377,7 @@ async fn launch(
             job_id: request.job_id,
             interview_id: request.interview_id,
             meeting_title: request.meeting_title,
+            calendar_material_id: request.calendar_material_id,
             employer_id: request.employer_id,
             agenda: request.agenda,
             material_ids: request.material_ids,

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { CalendarEventActions } from "../src/CalendarEventActions";
@@ -7,12 +7,11 @@ import { ipc } from "./ipc";
 
 const context = { mode: "meeting" as const, employer_id: "acme" };
 const event = { provider: "outlook" as const, connection_id: "outlook-1", calendar_id: "calendar-1",
-  instance_id: "monday", title: "Standup", is_recurring: true, call_context: context };
+  instance_id: "monday", title: "Standup", is_recurring: true, supports_series_setup: true, call_context: context };
 const detail = { call_context: context, is_recurring: true, supports_series_setup: true };
 const route = /^\/calendars\/outlook\/context$/;
 
 it("opens the scope menu inside event details and returns focus there when dismissed", async () => {
-  ipc.api("GET", route, () => detail);
   const user = userEvent.setup(), onEdit = vi.fn(), onDialogChange = vi.fn();
   render(<Dialog open title="Standup" onOpenChange={onDialogChange}>
     <CalendarEventActions showLabels event={event} onEdit={onEdit} onStart={vi.fn()} />
@@ -20,8 +19,10 @@ it("opens the scope menu inside event details and returns focus there when dismi
   const dialog = screen.getByRole("dialog"), edit = within(dialog).getByRole("button", { name: "Edit setup" });
   vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue(new DOMRect(40, 70, 500, 360));
   const editBounds = vi.spyOn(edit, "getBoundingClientRect").mockReturnValue(new DOMRect(220, 150, 90, 30));
-  await user.click(edit);
-  const menu = await within(dialog).findByRole("menu", { name: "Call setup scope" });
+  fireEvent.click(edit);
+  const menu = within(dialog).getByRole("menu", { name: "Call setup scope" });
+  expect(edit).not.toHaveAttribute("aria-busy");
+  expect(ipc.apiCalls()).toHaveLength(0);
   expect(menu).toHaveStyle({ position: "absolute", top: "116px", left: "180px", width: "90px" });
   editBounds.mockReturnValue(new DOMRect(180.5, 140, 125.5, 32));
   act(() => { window.dispatchEvent(new Event("resize")); });
@@ -42,28 +43,28 @@ it("opens the scope menu inside event details and returns focus there when dismi
   expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ instance_id: "monday", scope: "series", context }));
 });
 
-it("keeps the chosen agenda event active when an earlier edit request finishes late", async () => {
-  let finishFirst!: (value: typeof detail) => void;
-  ipc.api("GET", route, path => new URLSearchParams(path.split("?")[1]).get("instance_id") === "monday"
-    ? new Promise<typeof detail>(resolve => { finishFirst = resolve; }) : detail);
+it("moves the open menu to the chosen agenda event and uses its latest synced context", async () => {
   const user = userEvent.setup(), onEdit = vi.fn();
-  render(<>
+  const agenda = (saved: typeof context | null, version: string) => <>
     <CalendarEventActions event={{ ...event, call_context: null }} onEdit={onEdit} />
-    <CalendarEventActions event={{ ...event, instance_id: "tuesday", call_context: null }} onEdit={onEdit} />
-  </>);
+    <CalendarEventActions event={{ ...event, instance_id: "tuesday", call_context: saved, setup_version: version }} onEdit={onEdit} />
+  </>;
+  const { rerender } = render(agenda(null, "v1"));
   const [first, second] = screen.getAllByRole("button", { name: "Add call context" });
   vi.spyOn(second, "getBoundingClientRect").mockReturnValue(new DOMRect(200, 100, 32, 32));
   await user.click(first);
+  expect(first).toHaveAttribute("aria-expanded", "true");
   await user.click(second);
   const menu = await screen.findByRole("menu");
   expect(parseFloat(menu.style.width)).toBeGreaterThan(32);
-  await act(async () => finishFirst(detail));
+  rerender(agenda(context, "v2"));
   expect(screen.getAllByRole("menu")).toHaveLength(1);
   expect(second).toHaveAttribute("aria-expanded", "true");
   expect(first).toHaveAttribute("aria-expanded", "false");
   await user.click(screen.getByRole("menuitem", { name: "Entire series" }));
   expect(onEdit).toHaveBeenCalledTimes(1);
-  expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ instance_id: "tuesday", scope: "series" }));
+  expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ instance_id: "tuesday", scope: "series", context, setup_version: "v2" }));
+  expect(ipc.apiCalls()).toHaveLength(0);
 });
 
 it("allows a single click on Start call outside the menu to launch with a freshly checked setup", async () => {
@@ -76,5 +77,5 @@ it("allows a single click on Start call outside the menu to launch with a freshl
   expect(screen.queryByRole("menu")).toBeNull();
   expect(onEdit).not.toHaveBeenCalled();
   expect(onStart).toHaveBeenCalledWith(event.title, context);
-  expect(ipc.apiCalls("GET")).toHaveLength(2);
+  expect(ipc.apiCalls("GET")).toHaveLength(1);
 });

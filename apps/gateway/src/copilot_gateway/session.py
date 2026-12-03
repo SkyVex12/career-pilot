@@ -182,6 +182,7 @@ class SessionInfo:
     agenda: str | None = None
     # The company documents chosen for this call: their facts are read first.
     material_ids: list[UUID] = field(default_factory=list[UUID])
+    calendar_material_id: UUID | None = None
     # An interview for an application: the resume version its digest and pack come from.
     resume_version_id: UUID | None = None
     resume_is_base: bool = False
@@ -313,6 +314,7 @@ class Session:
             "private_context_account_id"
         )
         self.private_context_versions: tuple[str, ...] = ()
+        self.calendar_materials: str | None = None
         self.digest = digest
         self.pack = pack
         restored = restored or {}
@@ -722,6 +724,7 @@ class Session:
         at_work = employer is not None and employer.id == self.info.employer_id
         return prompts.PromptContext(
             user_name=self.principal.display_name,
+            calendar_materials=self.calendar_materials,
             spoken_language=self.spoken_language,
             mode=self.info.mode,
             digest_text=self.digest.text if self.digest else None,
@@ -845,6 +848,49 @@ class Session:
     def _memory_on(self) -> bool:
         return self.company_memory is not None and self.info.mode in ("standup", "meeting")
 
+    async def load_calendar_materials(self) -> None:
+        material_id = self.info.calendar_material_id
+        if not material_id:
+            return
+        self.calendar_materials = None
+        self._prompt_ctx = self._build_prompt_ctx()
+        actor = self.account_id
+        profile = self.principal.user_id
+        try:
+            if not self.account_token or not actor:
+                raise ValueError("Missing call identity")
+            url = self.settings.calendar_api_url.rstrip("/")
+            async with httpx2.AsyncClient(timeout=2, trust_env=False) as client:
+                result = await client.get(
+                    f"{url}/v1/calendars/materials/{material_id}/call-context",
+                    params={"session_id": str(self.sid)},
+                    headers={
+                        "Authorization": "Bearer " + self.account_token,
+                        "x-copilot-profile": str(profile),
+                    },
+                )
+                result.raise_for_status()
+                payload = result.json()
+                text = (
+                    cast(dict[str, object], payload).get("text")
+                    if isinstance(payload, dict)
+                    else None
+                )
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("Empty calendar materials")
+            if (
+                not self.ending
+                and self.account_id == actor
+                and self.principal.user_id == profile
+                and self.private_context_account_id == str(actor)
+            ):
+                self.calendar_materials = text[:48_000]
+                self._prompt_ctx = self._build_prompt_ctx()
+        except (httpx2.HTTPError, ValueError):
+            self.set_status(
+                "memory", "degraded", "Calendar materials are unavailable for this call"
+            )
+
     async def private_memory(self) -> list[str]:
         url = self.settings.personal_ai_api_url
         if not url or not self.account_token or not self.account_id:
@@ -965,9 +1011,13 @@ class Session:
         return f"{digest}|{pack}|{self.info.mode}|{self.spoken_language}"
 
     async def qa_get(self, qhash: str) -> dict[str, Any] | None:
+        if self.info.calendar_material_id:
+            return None
         return await self.svc.store.qa_get(self.principal.user_id, qhash)
 
     async def qa_put(self, qhash: str, value: Mapping[str, Any]) -> None:
+        if self.info.calendar_material_id:
+            return
         await self.svc.store.qa_put(self.principal.user_id, qhash, value)
 
     def _cost(self, done: LLMDone) -> float | None:
@@ -1816,6 +1866,11 @@ class Session:
             "employer_id": str(self.info.employer_id) if self.info.employer_id else "",
             "agenda": self.info.agenda or "",
             "material_ids": ",".join(str(i) for i in self.info.material_ids),
+            **(
+                {"calendar_material_id": str(self.info.calendar_material_id)}
+                if self.info.calendar_material_id
+                else {}
+            ),
             "answer_style": self.info.answer_style,
             "response_length": self.info.response_length,
             "resume_version_id": str(self.info.resume_version_id)
@@ -3607,6 +3662,7 @@ class SessionManager:
             employer_id=employer_id,
             agenda=agenda,
             material_ids=material_ids if employer_id is not None else [],
+            calendar_material_id=msg.calendar_material_id,
             resume_version_id=resume_version_id,
             resume_is_base=resume_is_base,
             answer_style=msg.answer_style or "bullets",
@@ -3618,6 +3674,8 @@ class SessionManager:
         session.account_id = (account or principal).user_id
         session.usage_payer_account_id = session.account_id
         session.account_token = account_token
+        if info.calendar_material_id:
+            session.private_context_account_id = str(session.account_id)
         try:
             if self.svc.pool is not None:
                 session.durable = await DurableSession.acquire(
@@ -3692,12 +3750,15 @@ class SessionManager:
             digest is not None, loaded,
         )  # fmt: skip
         session.start_core()
-        if session.durable is not None and not await session.writer.drain(within_s=2):
+        if (session.durable or info.calendar_material_id) and not await session.writer.drain(
+            within_s=2
+        ):
             await session.end("admission_failed", CLOSE_INTERNAL)
             await self.reject(
                 ws, CLOSE_INTERNAL, "unavailable", "session state could not be saved; retry"
             )
             return
+        await session.load_calendar_materials()
         session.warm_models()
         session.emit(
             models.SessionReady,
@@ -3771,6 +3832,7 @@ class SessionManager:
             local.writer.set_state(account_id=str(actor))
             local.account_token = account_token
             local.principal = principal
+            await local.load_calendar_materials()
             local.log_entry({"kind": "resumed", "task_id": self.svc.task_id})
             await local.attach(ws, msg.last_seq)
             return
@@ -3902,6 +3964,7 @@ class SessionManager:
             employer_id=UUID(state["employer_id"]) if state.get("employer_id") else None,
             agenda=state.get("agenda") or None,
             material_ids=[UUID(i) for i in (state.get("material_ids") or "").split(",") if i],
+            calendar_material_id=UUID(mid) if (mid := state.get("calendar_material_id")) else None,
             resume_version_id=UUID(rv) if rv else None,
             resume_is_base=state.get("resume_base") == "1",
             answer_style=state.get("answer_style") or "bullets",
@@ -3930,6 +3993,7 @@ class SessionManager:
         session.writer.set_state(**session.state_fields())
         session.log_entry({"kind": "resumed", "task_id": self.svc.task_id})
         session.start_core()
+        await session.load_calendar_materials()
         await session.attach(ws, msg.last_seq, replay=replay)
 
     async def shutdown(self) -> None:

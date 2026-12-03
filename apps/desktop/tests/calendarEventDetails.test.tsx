@@ -30,6 +30,37 @@ const none = { call_context: null, target_label: null, material_labels: [] };
 const saved = { call_context: context, target_label: "Acme Studio", material_labels: ["Budget brief"] };
 const callbacks = () => ({ onClose: vi.fn(), onEdit: vi.fn(), onStart: vi.fn(), onSaved: vi.fn() });
 
+it("opens recurring setup immediately while the original invitation and saved setup are still loading", () => {
+  const props = callbacks();
+  ipc.api("GET", apiEvent, () => new Promise(() => {}));
+  ipc.api("GET", apiSetup, () => new Promise(() => {}));
+  const synced = { ...event, is_recurring: true, supports_series_setup: true, setup_version: "synced", call_context: null };
+  render(<CalendarEventDetails event={synced} {...props} />);
+  const configure = screen.getByRole("button", { name: "Set up call" });
+  fireEvent.click(configure);
+  expect(configure).not.toHaveAttribute("aria-busy");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Entire series" }));
+  expect(props.onEdit).toHaveBeenCalledWith(expect.objectContaining({ instance_id: event.instance_id,
+    context: null, supports_series_setup: true, scope: "series", setup_version: "synced" }));
+  expect(ipc.apiCalls("GET").map(call => call.path).sort()).toEqual([
+    "/calendars/google/context" + query, "/calendars/google/event-details" + query,
+  ]);
+});
+
+it("immediately opens the latest single-event setup when the synced event used to repeat", async () => {
+  const props = callbacks();
+  ipc.api("GET", apiEvent, () => ({ ...original, is_recurring: false }));
+  ipc.api("GET", apiSetup, () => ({ ...saved, supports_series_setup: false, is_recurring: false, setup_version: "fresh" }));
+  const synced = { ...event, is_recurring: true, supports_series_setup: true, setup_version: "synced", call_context: null };
+  render(<CalendarEventDetails event={synced} {...props} />);
+  await screen.findByRole("heading", { name: "Work at Acme Studio" });
+  const configure = screen.getByRole("button", { name: "Edit setup" });
+  fireEvent.click(configure);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(props.onEdit).toHaveBeenCalledWith(expect.objectContaining({ instance_id: event.instance_id, context, setup_version: "fresh" }));
+  expect(ipc.apiCalls("GET")).toHaveLength(2);
+});
+
 it.each([
   { snapshot: true, fresh: null, visible: true },
   { snapshot: undefined, fresh: true, visible: true },

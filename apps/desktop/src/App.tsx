@@ -292,7 +292,7 @@ export default function App() {
         if (saved) setCalendarSaveRevision(n => n + 1);
         setCalendarEditor(null);
       }}
-      active={visible && !(callPreset?.calendarEdit && profiles.state.switching)}
+      active={visible && !(profiles.state.switching && (callPreset?.calendarEdit || callPreset?.calendarContext))}
     />
   );
 

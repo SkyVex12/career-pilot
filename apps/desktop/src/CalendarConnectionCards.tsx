@@ -10,16 +10,18 @@ export type CalendarConnection = {
   available: boolean; connected: boolean; status: string; calendars: { id: string; name: string; unavailable?: boolean }[];
   selected_calendars: string[]; last_sync_at?: string | null; next_sync_at?: string | null;
   last_error?: string | null; authorization_pending?: boolean; outlook_read_consent_required?: boolean;
+  authorization_attempt_id?: string | null; authorization_expires_at?: string | null;
   event_details_granted?: boolean | null; shared_calendars_granted?: boolean | null; outlook_shared_consent_required?: boolean;
+  event_files_granted?: boolean | null;
 };
 
 export const accountKey = (c: CalendarConnection) => c.connection_id ?? c.provider;
 export const providerName = (provider: CalendarConnection["provider"]) => provider === "google" ? "Google Calendar" : "Outlook Calendar";
 
 function connectionStatus(account: CalendarConnection, waiting: boolean, syncIssue: boolean) {
-  if (waiting || account.authorization_pending) return "Waiting for sign-in";
+  if (waiting) return "Waiting for sign-in";
   if (account.status === "reauth_required") return "Reconnect needed";
-  if (account.status === "error" || syncIssue || (account.connected && account.last_error)) return "Sync needs attention";
+  if (account.status === "error" || syncIssue || (account.connected && account.last_error && !account.outlook_shared_consent_required)) return "Sync needs attention";
   if (account.connected) return "Connected";
   return account.available ? "Not connected" : "Setup needed";
 }
@@ -35,7 +37,7 @@ type Props = {
 export function CalendarConnectionCards({ connections, active, busy, confirming, isWaiting, hasSyncIssue, onAdd, controls }: Props) {
   const titleId = useId();
   const accounts = connections.filter(c => c.connection_id || c.connected || c.last_error ||
-    isWaiting(c) || c.authorization_pending || c.status === "reauth_required" || c.status === "error");
+    isWaiting(c) || c.status === "reauth_required" || c.status === "error");
   const [managedKey, setManagedKey] = useState<string | null>(null);
   const managed = accounts.find(c => accountKey(c) === managedKey);
   const managedStatus = managed ? connectionStatus(managed, isWaiting(managed), hasSyncIssue(managed)) : null;
@@ -67,22 +69,16 @@ export function CalendarConnectionCards({ connections, active, busy, confirming,
     const anchor = addTile.current;
     if (!anchor) return;
     const rect = anchor.getBoundingClientRect();
-    let top = 0, bottom = window.innerHeight, left = 0, right = window.innerWidth;
+    let top = 0, bottom = window.innerHeight;
     for (let parent = anchor.parentElement; parent; parent = parent.parentElement) {
       const style = getComputedStyle(parent), bounds = parent.getBoundingClientRect();
       if (/^(auto|scroll|hidden|clip)$/.test(style.overflowY)) {
         top = Math.max(top, bounds.top); bottom = Math.min(bottom, bounds.bottom);
       }
-      if (/^(auto|scroll|hidden|clip)$/.test(style.overflowX)) {
-        left = Math.max(left, bounds.left); right = Math.min(right, bounds.right);
-      }
     }
     const above = rect.top - top, below = bottom - rect.bottom;
-    const width = Math.min(208, Math.max(0, right - left - 8));
     anchor.dataset.placement = above > below ? "above" : "below";
     anchor.style.setProperty("--calendar-menu-space", `${Math.max(0, Math.max(above, below) - 8)}px`);
-    anchor.style.setProperty("--calendar-menu-width", `${width}px`);
-    anchor.style.setProperty("--calendar-menu-left", `${Math.max(left + 4, Math.min(rect.left, right - width - 4)) - rect.left}px`);
   }, []);
   useEffect(() => {
     if (!active) return;

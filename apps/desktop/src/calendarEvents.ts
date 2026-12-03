@@ -12,6 +12,8 @@ export type CalendarEvent = {
   end: string;
   all_day: boolean;
   is_recurring?: boolean | null;
+  supports_series_setup?: boolean;
+  setup_version?: string;
   call_context?: CalendarCallContext | null;
 };
 

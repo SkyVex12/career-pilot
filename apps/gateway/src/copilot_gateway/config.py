@@ -116,6 +116,8 @@ class Settings(CoreSettings):
 
     # Live settings (ARCHITECTURE.md "Settings").
     personal_ai_api_url: str | None = None
+    # Stage gateways and the API share a host. Other deployments can set a trusted API origin.
+    calendar_api_url: str = "http://127.0.0.1:8080"
     personal_ai_timeout_s: float = 0.35
     silence_timer_ms: int = 400
     speculative_start_ms: int = 300

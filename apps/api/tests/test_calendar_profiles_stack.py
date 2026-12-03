@@ -161,7 +161,10 @@ async def test_one_login_has_the_same_grants_chooser_and_sources_in_each_workspa
     grants = await request(api, c.colleague, "GET", "/v1/calendars?all_accounts=true")
     assert all(r["connection_id"] is None for r in grants["items"])
     work_events = await request(api, c.work, "GET", "/v1/calendars/events")
-    assert await request(api, c.home, "GET", "/v1/calendars/events") == work_events
+    home_events = await request(api, c.home, "GET", "/v1/calendars/events")
+    for home, work in zip(home_events["items"], work_events["items"], strict=True):
+        assert home["setup_version"] != work["setup_version"]
+        assert {**home, "setup_version": work["setup_version"]} == work
     assert {e["connection_id"] for e in work_events["items"]} == {c.primary, c.secondary}
     assert (await request(api, c.colleague, "GET", "/v1/calendars/events"))["items"] == []
     source = next(

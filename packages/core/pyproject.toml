@@ -8,12 +8,16 @@ dependencies = [
   "asyncpg>=0.30",
   "boto3>=1.40",
   "cryptography>=44",
+  "defusedxml>=0.7.1,<1",
   "httpx2[http2]>=2.13.1",
   "openai>=3.26.0",
+  "openpyxl>=3.1.5,<4",
   "pydantic>=2.9",
   "pydantic-settings>=2.6",
   "pyjwt[crypto]>=2.10",
+  "pypdf>=7.0.1,<8",
   "valkey>=6.1",
+  "xlrd>=2.0.2,<3",
 ]
 
 [project.scripts]

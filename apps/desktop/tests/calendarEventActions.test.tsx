@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -46,10 +46,9 @@ const edit = (context: CalendarCallContext | null, done = vi.fn()) => render(cal
 const starts = () => ipc.calls.filter(c => c.cmd === "start_session");
 const invites = () => ipc.apiCalls("POST").filter(c => c.path.endsWith("/seats"));
 
-it("loads only the selected account and occurrence when Add opens its call setup", async () => {
+it("opens Add immediately for the selected account and occurrence using the synced event", async () => {
   const onEdit = vi.fn(), onStart = vi.fn();
-  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: standup }));
-  render(<CalendarEventActions event={{ ...event, is_recurring: true }} onEdit={onEdit} onStart={onStart} />);
+  render(<CalendarEventActions event={{ ...event, is_recurring: false, call_context: null, setup_version: "v1" }} onEdit={onEdit} onStart={onStart} />);
   expect(screen.queryByRole("button", { name: "Start call" })).toBeNull();
   expect(ipc.apiCalls()).toHaveLength(0);
   const add = screen.getByRole("button", { name: "Add call context" });
@@ -58,8 +57,8 @@ it("loads only the selected account and occurrence when Add opens its call setup
   await userEvent.tab();
   expect(add).toHaveFocus();
   await userEvent.keyboard("{Enter}");
-  await waitFor(() => expect(onEdit).toHaveBeenCalledWith({ ...event, context: standup }));
-  expect(ipc.apiCalls("GET").map(c => c.path)).toEqual([readPath]);
+  expect(onEdit).toHaveBeenCalledWith({ ...event, context: null, setup_version: "v1" });
+  expect(ipc.apiCalls("GET")).toHaveLength(0);
   expect(ipc.apiCalls("PUT")).toHaveLength(0);
   expect(onStart).not.toHaveBeenCalled();
 });
@@ -72,16 +71,16 @@ describe.each([
     routes();
     const user = userEvent.setup();
     const done = vi.fn();
-    ipc.api("GET", /^\/calendars\/outlook\/context$/, () => legacyFollowingSetup);
     ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
     function EditorFlow() {
       const [target, setTarget] = useState<CalendarEditTarget | null>(null);
       return target ? call({ preset: { n: 1, target: "", calendarEdit: target }, onCalendarEditDone: done })
-        : <CalendarEventActions event={{ ...event, call_context: standup }} onEdit={setTarget} />;
+        : <CalendarEventActions event={{ ...event, ...legacyFollowingSetup, setup_version: "series-revision" }} onEdit={setTarget} />;
     }
     render(<EditorFlow />);
-    await user.click(screen.getByRole("button", { name: "Edit call context" }));
-    const choice = await screen.findByRole("menuitem", { name: label });
+    fireEvent.click(screen.getByRole("button", { name: "Edit call context" }));
+    const choice = screen.getByRole("menuitem", { name: label });
+    expect(ipc.apiCalls("GET")).toHaveLength(0);
     expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual(["This event", "Entire series"]);
     expect(screen.queryByRole("heading", { name: event.title })).toBeNull();
     await user.click(choice);
@@ -92,7 +91,7 @@ describe.each([
     await user.click(submit);
     await waitFor(() => expect(done).toHaveBeenCalledWith(true));
     expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: writePath, body: {
-      calendar_id: event.calendar_id, instance_id: event.instance_id, scope,
+      calendar_id: event.calendar_id, instance_id: event.instance_id, scope, expected_setup_version: "series-revision",
       call_context: action === "Remove context" ? null : standup,
     } }]);
     expect(starts()).toHaveLength(0);
@@ -109,14 +108,70 @@ it("starts a call inherited from a previously saved following rule", async () =>
   expect(ipc.apiCalls("PUT")).toHaveLength(0);
 });
 
-it("keeps a confirmed single event occurrence-only even if its earlier snapshot looked recurring", async () => {
+const materialsRoute = /^\/calendars\/outlook\/materials$/;
+const materialId = "8e65ef46-3e74-420b-9b95-8bd18f614707";
+
+it.each([true, false])("starts with the occurrence's private material reference (cached: %s)", async cached => {
+  const setup: CalendarCallContext = { mode: "meeting", employer_id: null };
+  const onStart = vi.fn();
   ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
-    call_context: null, is_recurring: false, supports_series_setup: true,
+    call_context: setup, supports_call_materials: true,
+    calendar_material_id: cached ? materialId : null, auto_import_materials: !cached,
   }));
+  ipc.api("POST", materialsRoute, () => ({ calendar_material_id: materialId }));
+  render(<CalendarEventActions event={{ ...event, call_context: setup }} onStart={onStart} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title, { ...setup, calendar_material_id: materialId }));
+  const posts = ipc.apiCalls("POST");
+  expect(posts).toHaveLength(cached ? 0 : 1);
+  if (!cached) expect(posts[0]).toMatchObject({ path: readPath.replace("/context?", "/materials?"), body: { automatic: true } });
+});
+
+it.each(["Start with guests", "Start privately"])("lets the host choose %s for this launch", async choice => {
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
+    call_context: standup, supports_call_materials: true, calendar_material_id: materialId,
+  }));
+  const onStart = vi.fn();
+  render(<CalendarEventActions event={{ ...event, call_context: standup }} onStart={onStart} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  const button = await screen.findByRole("button", { name: choice });
+  expect(onStart).not.toHaveBeenCalled();
+  await userEvent.click(button);
+  await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title,
+    choice === "Start privately" ? { ...standup, guests: [], calendar_material_id: materialId } : standup));
+  expect(ipc.apiCalls("PUT")).toHaveLength(0);
+});
+
+it("can start without materials after an import fails without changing the saved setup", async () => {
+  const setup: CalendarCallContext = { mode: "interview", application_id: null };
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({
+    call_context: setup, supports_call_materials: true, auto_import_materials: true,
+  }));
+  ipc.api("POST", materialsRoute, () => { throw Error("Provider offline"); });
+  const onStart = vi.fn();
+  render(<CalendarEventActions event={{ ...event, call_context: setup }} onStart={onStart} />);
+  await userEvent.click(screen.getByRole("button", { name: "Start call" }));
+  const button = await screen.findByRole("button", { name: "Start without materials" });
+  expect(onStart).not.toHaveBeenCalled();
+  await userEvent.click(button);
+  await waitFor(() => expect(onStart).toHaveBeenCalledWith(event.title, setup));
+  expect(ipc.apiCalls("POST")).toHaveLength(1);
+});
+
+it.each([
+  { is_recurring: false, supports_series_setup: true },
+  { is_recurring: true, supports_series_setup: false },
+  { is_recurring: true },
+  {},
+])("opens an occurrence-only edit directly when series editing is unavailable: %j", metadata => {
   const onEdit = vi.fn();
-  render(<CalendarEventActions event={{ ...event, is_recurring: true }} onEdit={onEdit} />);
-  await userEvent.click(screen.getByRole("button", { name: "Add call context" }));
-  await waitFor(() => expect(onEdit).toHaveBeenCalledWith({ ...event, context: null }));
+  render(<CalendarEventActions event={{ ...event, ...metadata, call_context: standup }} onEdit={onEdit} />);
+  const editButton = screen.getByRole("button", { name: "Edit call context" });
+  expect(editButton).not.toHaveAttribute("aria-haspopup");
+  fireEvent.click(editButton);
+  expect(onEdit).toHaveBeenCalledWith({ ...event, context: standup });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(ipc.apiCalls()).toHaveLength(0);
 });
 
 it("edits a standup with its documents, language, transcript and planned assistants", async () => {
@@ -195,11 +250,33 @@ it("can cancel without saving and remove only this event after retrying a reject
   expect(invites()).toHaveLength(0);
 });
 
+it("keeps the unsaved agenda and asks to reopen the event if its setup revision changed", async () => {
+  routes();
+  const done = vi.fn();
+  ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => { throw "Call setup changed (HTTP 409)"; });
+  render(call({ preset: { n: 1, target: "", calendarEdit: { ...event, context: standup, setup_version: "revision-before-edit" } },
+    onCalendarEditDone: done }));
+  const draft = "Confirm the revised launch checklist";
+  const agenda = await screen.findByRole("textbox", { name: "Agenda" });
+  fireEvent.change(agenda, { target: { value: draft } });
+  const save = screen.getByRole("button", { name: "Save context" });
+  await waitFor(() => expect(save).toBeEnabled());
+  await userEvent.click(save);
+  expect(await screen.findByText(/Reopen this event to review the latest setup before saving/)).toBeVisible();
+  expect(agenda).toHaveValue(draft);
+  expect(save).toBeEnabled();
+  expect(done).not.toHaveBeenCalled();
+  expect(ipc.apiCalls("PUT")).toHaveLength(1);
+  expect(ipc.apiCalls("PUT")[0]).toMatchObject({ path: writePath, body: {
+    expected_setup_version: "revision-before-edit", call_context: { agenda: draft },
+  } });
+});
+
 it("rechecks the complete setup before starting, including changed guest permissions and removal", async () => {
   let fresh: CalendarCallContext | null = { ...standup, guests: [{ ...guest, control: true }] };
-  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: fresh }));
-  const onStart = vi.fn();
-  render(<CalendarEventActions event={{ ...event, call_context: standup }} onStart={onStart} onEdit={vi.fn()} />);
+  ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: fresh, setup_version: "v2" }));
+  const onStart = vi.fn(), onEdit = vi.fn();
+  render(<CalendarEventActions event={{ ...event, call_context: standup, setup_version: "v1" }} onStart={onStart} onEdit={onEdit} />);
   const editAction = screen.getByRole("button", { name: "Edit call context" });
   const startAction = screen.getByRole("button", { name: "Start call" });
   expect(editAction).toHaveAttribute("title", "Edit call context");
@@ -213,6 +290,9 @@ it("rechecks the complete setup before starting, including changed guest permiss
   await userEvent.keyboard(" ");
   expect(await screen.findByText(/saved context changed/)).toBeVisible();
   expect(onStart).not.toHaveBeenCalled();
+  fireEvent.click(editAction);
+  expect(onEdit).toHaveBeenCalledWith({ ...event, context: fresh, setup_version: "v2" });
+  expect(ipc.apiCalls("GET")).toHaveLength(1);
   await userEvent.click(screen.getByRole("button", { name: "Start call" }));
   expect(onStart).toHaveBeenCalledWith(event.title, fresh);
   fresh = null;
@@ -223,7 +303,7 @@ it("rechecks the complete setup before starting, including changed guest permiss
 });
 
 it.each<CalendarCallContext>([
-  { mode: "interview", application_id: application.id },
+  { mode: "interview", application_id: application.id, calendar_material_id: materialId },
   { mode: "interview", application_id: null },
   { mode: "meeting", employer_id: null },
   standup,
@@ -242,6 +322,7 @@ it.each<CalendarCallContext>([
     mode: context.mode, job_id: context.mode === "interview" ? context.application_id : null,
     employer_id: context.mode === "interview" ? null : context.employer_id,
     meeting_title: event.title, no_call: false, agenda: context.agenda ?? null, material_ids: context.material_ids ?? [],
+    ...(context.calendar_material_id && { calendar_material_id: context.calendar_material_id }),
     ...(context.spoken_language && { spoken_language: context.spoken_language }),
     ...(context.answer_style && { answer_style: context.answer_style }),
     ...(context.response_length && { response_length: context.response_length }),

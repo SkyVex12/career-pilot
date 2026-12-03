@@ -113,9 +113,9 @@
 .calendar-add-tile .ui-menu {
   box-sizing: border-box;
   top: calc(100% + 4px);
-  right: auto;
-  left: var(--calendar-menu-left, 0px);
-  width: var(--calendar-menu-width, 208px);
+  left: 0;
+  right: 0;
+  width: 100%;
   min-width: 0;
   max-height: var(--calendar-menu-space, 100dvh);
   overflow-y: auto;
@@ -125,7 +125,9 @@
   top: auto;
   bottom: calc(100% + 4px);
 }
-.calendar-provider-option { display: inline-flex; align-items: center; gap: 9px; white-space: nowrap; }
+.calendar-provider-option { display: inline-flex; align-items: center; gap: 7px; }
+.calendar-provider-option svg, .calendar-provider-option img { flex: none; }
+.calendar-add-tile .ui-menu-item { padding-inline: 6px; }
 .calendar-account-settings { display: grid; gap: 10px; }
 .calendar-account-settings .calendar-connection-actions { margin: 0; }
 .calendar-shared-access { display: flex; align-items: center; gap: 8px; }
