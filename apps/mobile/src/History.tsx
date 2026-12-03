@@ -448,8 +448,8 @@ export function History({
   }
   const filtered = calls
     .map((row) => ({ row, ...historyLabels(row) }))
-    .filter(({ row, title, company, context, type }) =>
-      `${title} ${company} ${context} ${type.label} ${sessionStatusLabel(row)}`
+    .filter(({ row, title, companyLine, context, type }) =>
+      `${title} ${companyLine} ${context} ${type.label} ${sessionStatusLabel(row)}`
         .toLocaleLowerCase()
         .includes(query.trim().toLocaleLowerCase()),
     );

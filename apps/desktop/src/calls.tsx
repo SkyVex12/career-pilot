@@ -10,7 +10,7 @@ import { Badge, Banner, Button, ConfirmDialog, type Tone } from "./ui";
 export const MODE_LABEL: Record<string, string> = { interview: "Interview", standup: "Standup", meeting: "Work", mock_interview: "Mock interview" };
 
 export const SESSION_TYPES = {
-  interview: { badge: "Live", name: "Live job interview", fallback: "Job interview", tone: "success" },
+  interview: { badge: "Live", name: "Live job interview", fallback: "General interview", tone: "success" },
   mock_interview: { badge: "Mock", name: "Mock interview", fallback: "Mock interview", tone: "info" },
   meeting: { badge: "Work", name: "Work", fallback: "Work session", tone: "neutral" },
   standup: { badge: "Standup", name: "Standup", fallback: "Standup session", tone: "neutral" },
@@ -39,7 +39,7 @@ export function historyStatus(status: string): string | null {
 function cleanTitle(mode: HistorySession["mode"] | undefined, value?: string | null) {
   const name = value?.trim();
   const lower = name?.toLowerCase();
-  if (mode && (lower === SESSION_TYPES[mode]?.badge.toLowerCase() || (mode === "interview" && lower === "interview"))) return null;
+  if (mode && (lower === SESSION_TYPES[mode]?.badge.toLowerCase() || (mode === "interview" && /^(?:live )?(?:job )?interview$/.test(lower ?? "")))) return null;
   return name || null;
 }
 
@@ -50,11 +50,8 @@ export function sessionIdentity(session: Partial<HistorySession>, fallback?: Par
   };
 }
 
-export function missingIdentityAction({ job_title, company }: InterviewIdentity) {
-  if (!job_title && !company) return "Add role and company";
-  if (!job_title) return "Add role";
-  if (!company) return "Add company";
-  return null;
+export function hasIncompleteInterviewIdentity({ job_title, company }: InterviewIdentity) {
+  return !job_title || !company;
 }
 
 export function canEditInterviewIdentity(session: Partial<HistorySession>) {
@@ -74,8 +71,10 @@ export function sessionLabels(session: Partial<HistorySession>, fallback?: Parti
   const meeting = cleanTitle(session.mode, session.title);
   const interview = session.mode === "interview" || session.mode === "mock_interview";
   const [primary, secondary] = interview ? [role, meeting] : [meeting, role];
-  const title = primary || secondary || type?.fallback || "Session";
-  const context = [...new Set([company, secondary])].filter(value => value && value !== title).join(" · ");
+  const customTitle = session.mode === "interview" ? session.history_title?.trim() : undefined;
+  const title = customTitle || primary || secondary || type?.fallback || "Session";
+  const byline = company || (session.mode === "interview" && session.resume_kind === "base" ? "Base resume" : null);
+  const context = [...new Set([byline, customTitle && primary, secondary])].filter(value => value && value !== title).join(" · ");
   return { title, context };
 }
 

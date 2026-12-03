@@ -145,15 +145,33 @@ test("History titles distinguish live job interviews from mocks and honor role a
     job_title?: string,
     company?: string,
     mode = "interview",
+    resume_kind?: string,
   ) =>
     historyLabels(
       parseCalls({
-        sessions: [{ ...interview, mode, title, job_title, company }],
+        sessions: [
+          { ...interview, mode, title, job_title, company, resume_kind },
+        ],
       }).sessions[0],
     );
   const untitled = labels(null);
-  assert.equal(untitled.title, "Job interview");
-  assert.equal(untitled.companyLine, "Company not recorded");
+  assert.equal(untitled.title, "General interview");
+  assert.equal(untitled.companyLine, "");
+  const base = labels("Interview", undefined, undefined, "interview", "base");
+  assert.equal(base.title, "General interview");
+  assert.equal(base.companyLine, "Base resume");
+  assert.equal(
+    labels(null, "Engineer", undefined, "interview", "base").companyLine,
+    "Base resume",
+  );
+  assert.equal(
+    labels(null, undefined, undefined, "interview", "tailored").companyLine,
+    "",
+  );
+  assert.equal(
+    labels("Design round", "Engineer", "Acme", "interview", "base").companyLine,
+    "Acme",
+  );
   assert.equal(untitled.type.badge, "Live");
   assert.equal(untitled.type.label, "Live job interview");
   assert.equal(untitled.type.tone, "success");
@@ -178,6 +196,57 @@ test("History titles distinguish live job interviews from mocks and honor role a
     labels("Standup", undefined, undefined, "standup").title,
     "Standup session",
   );
+});
+
+test("a renamed general interview keeps its base resume byline across list and detail", () => {
+  const response = {
+    id: "g",
+    mode: "interview",
+    title: "Interview",
+    status: "ready",
+    started_at: "2026-12-03T02:00:00Z",
+  };
+  const row = parseCalls({
+    sessions: [
+      { ...response, resume_kind: "base", history_title: "First screening" },
+    ],
+  }).sessions[0];
+  for (const record of [row, parseHistoryDetail(row, response)]) {
+    const labels = historyLabels(record);
+    assert.equal(labels.title, "First screening");
+    assert.equal(labels.companyLine, "Base resume");
+    assert.equal(labels.context, "");
+    assert.equal(labels.role, "");
+  }
+  const cleared = parseHistoryDetail(row, { ...response, history_title: null });
+  assert.equal(historyLabels(cleared).title, "General interview");
+  assert.equal(historyLabels(cleared).companyLine, "Base resume");
+});
+
+test("a renamed linked interview retains its company, role, and original topic", () => {
+  const response = {
+    id: "j",
+    mode: "interview",
+    status: "ready",
+    title: "Technical panel",
+    job_title: "Staff engineer",
+    company: "Acme",
+    started_at: "2026-12-03T02:00:00Z",
+  };
+  const row = parseCalls({
+    sessions: [{ ...response, history_title: "Interview with Dani" }],
+  }).sessions[0];
+  const result = historyLabels(row);
+  assert.equal(result.title, "Interview with Dani");
+  assert.equal(result.companyLine, "Acme");
+  assert.equal(result.context, "Staff engineer · Technical panel");
+  assert.equal(result.role, "Staff engineer");
+  assert.equal(result.company, "Acme");
+  const detail = parseHistoryDetail(row, {
+    ...response,
+    history_title: "Second round",
+  });
+  assert.deepEqual(historyLabels(detail), { ...result, title: "Second round" });
 });
 
 test("interview corrections update only changed fields and use the confirmed server response", () => {
@@ -236,6 +305,17 @@ test("interview corrections update only changed fields and use the confirmed ser
     false,
   );
   assert.equal(historyLabels(parseHistoryDetail(row, raw)).title, "Engineer");
+  const base = parseCalls({ sessions: [{ ...raw, resume_kind: "base" }] })
+    .sessions[0];
+  assert.equal(
+    historyLabels(parseHistoryDetail(base, raw)).companyLine,
+    "Base resume",
+  );
+  assert.equal(
+    historyLabels(parseHistoryDetail(base, { ...raw, resume_kind: null }))
+      .companyLine,
+    "",
+  );
   assert.equal(
     historyLabels(parseHistoryDetail(row, { ...raw, company: null }))
       .companyLine,

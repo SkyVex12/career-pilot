@@ -4,8 +4,10 @@ import { parsePracticeSession, type PracticeSession } from "./practiceState.ts";
 export type Call = {
   id: string;
   title: string;
+  history_title?: string | null;
   job_title?: string;
   company?: string;
+  resume_kind?: "base" | "tailored";
   can_edit_interview_identity?: boolean;
   mode: string;
   status: string;
@@ -20,7 +22,13 @@ export type Call = {
 };
 export type HistorySelection = Pick<
   Call,
-  "id" | "mode" | "job_title" | "company" | "can_edit_interview_identity"
+  | "id"
+  | "mode"
+  | "history_title"
+  | "job_title"
+  | "company"
+  | "resume_kind"
+  | "can_edit_interview_identity"
 >;
 export type SavedSession = Call & { interview?: PracticeSession };
 
@@ -28,7 +36,7 @@ const historyTypes = {
   interview: {
     badge: "Live",
     label: "Live job interview",
-    fallback: "Job interview",
+    fallback: "General interview",
     tone: "success",
   },
   mock_interview: {
@@ -73,7 +81,7 @@ export function historyLabels(row: Call) {
   const saved = row.title.trim();
   const generic =
     row.mode === "interview"
-      ? /^(live job interview|live interview|job interview|interview)$/i
+      ? /^(live job interview|live interview|job interview|general interview|interview)$/i
       : row.mode === "meeting"
         ? /^(work|meeting)$/i
         : row.mode === "standup"
@@ -84,10 +92,14 @@ export function historyLabels(row: Call) {
     row.mode === "interview" && generic?.test(savedRole ?? "") ? "" : savedRole;
   const [primary, secondary] =
     row.mode === "interview" ? [role, name] : [name, role];
-  const title = primary || secondary || type.fallback;
-  const companyLine =
-    row.mode === "interview" ? company || "Company not recorded" : "";
-  const context = [...new Set([companyLine ? "" : company, secondary])]
+  const title =
+    row.history_title?.trim() || primary || secondary || type.fallback;
+  let companyLine = "";
+  if (row.mode === "interview") {
+    companyLine = company || (row.resume_kind === "base" ? "Base resume" : "");
+    if (!companyLine && (role || name)) companyLine = "Company not recorded";
+  }
+  const context = [...new Set([companyLine ? "" : company, primary, secondary])]
     .filter((value) => value && value !== title && value !== companyLine)
     .join(" · ");
   return {
@@ -196,6 +208,7 @@ export function parseHistoryDetail(
   row: HistorySelection,
   value: unknown,
 ): SavedSession {
+  const response = object(value);
   if (row.mode === "mock_interview") {
     const interview = parsePracticeSession(value);
     if (interview.id !== row.id)
@@ -204,8 +217,11 @@ export function parseHistoryDetail(
       );
     return {
       ...row,
+      ...(Object.hasOwn(response, "history_title")
+        ? { history_title: nullable(response.history_title) }
+        : {}),
       title: interview.setup.topic,
-      started_at: date(object(value).created_at),
+      started_at: date(response.created_at),
       status: interview.status === "finished" ? "ready" : "live",
       practice_status: interview.status,
       elapsed_seconds: interview.elapsed_seconds,
@@ -218,9 +234,12 @@ export function parseHistoryDetail(
       "The server returned a different saved session. Please retry.",
     );
   // Older detail endpoints may omit names already present in their history rows.
-  const response = object(value);
+  if (!Object.hasOwn(response, "history_title"))
+    session.history_title = row.history_title;
   if (!Object.hasOwn(response, "job_title")) session.job_title = row.job_title;
   if (!Object.hasOwn(response, "company")) session.company = row.company;
+  if (!Object.hasOwn(response, "resume_kind"))
+    session.resume_kind = row.resume_kind;
   if (!Object.hasOwn(response, "can_edit_interview_identity"))
     session.can_edit_interview_identity = row.can_edit_interview_identity;
   return session;
@@ -308,8 +327,14 @@ export function parseCall(value: unknown): Call {
   return {
     id: text(v.id),
     title: v.title == null ? "" : text(v.title),
+    ...(Object.hasOwn(v, "history_title")
+      ? { history_title: nullable(v.history_title) }
+      : {}),
     ...(v.job_title != null ? { job_title: text(v.job_title) } : {}),
     ...(v.company != null ? { company: text(v.company) } : {}),
+    ...(v.resume_kind === "base" || v.resume_kind === "tailored"
+      ? { resume_kind: v.resume_kind }
+      : {}),
     ...(v.can_edit_interview_identity != null
       ? { can_edit_interview_identity: bool(v.can_edit_interview_identity) }
       : {}),

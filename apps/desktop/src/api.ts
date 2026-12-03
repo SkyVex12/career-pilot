@@ -710,6 +710,8 @@ interface SessionJob {
 export type InterviewIdentity = Required<SessionJob>;
 
 export interface SessionItem extends SessionJob {
+  history_title?: string | null;
+  resume_kind?: "base" | "tailored" | null;
   id: string;
   mode: Mode;
   title: string | null;
@@ -781,6 +783,7 @@ export interface MySeat {
 
 /** GET /sessions/live: the profile's call still running on the gateway. */
 export interface LiveSession extends SessionJob {
+  resume_kind?: SessionItem["resume_kind"];
   id: string;
   mode: Mode;
   title: string | null;
@@ -1118,6 +1121,8 @@ export const rest = {
   session: (id: string, policy?: ReadPolicy) => call<SessionDetail>("GET", `/sessions/${id}`, undefined, policy),
   saveInterviewIdentity: (id: string, fields: { role?: string | null; company?: string | null }) =>
     call<InterviewIdentity>("PATCH", `/sessions/${encodeURIComponent(id)}/interview-identity`, fields),
+  updateSessionTitle: (id: string, title: string | null, workspaceScope?: WorkspaceRequestScope) =>
+    call<{ history_title: string | null }>("PATCH", `/sessions/${encodeURIComponent(id)}/title`, { title }, { workspaceScope }),
   sessionStatus: (id: string) => call<{ id: string; status: SessionDetail["status"]; revision: number }>("GET", `/sessions/${id}/status`, undefined, POLL_READ),
   saveSessionNotes: (id: string, text: string, expectedRevision?: number) => call<{ notes: string; revision?: number }>("PUT", `/sessions/${id}/notes`, { text, ...(expectedRevision === undefined ? {} : { expected_revision: expectedRevision }) }),
   transcript: (id: string) => call<{ stored: boolean; segments: Segment[] }>("GET", `/sessions/${id}/transcript`),

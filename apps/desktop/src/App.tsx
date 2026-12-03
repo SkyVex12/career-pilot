@@ -390,6 +390,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
               gate(null)
             ) : (
               <History
+                workspaceScope={calendarWorkspace}
                 active={tab === "history"}
                 focusMock={historyFocus?.owner === owner ? historyFocus : null}
                 ready={tokenSet}
