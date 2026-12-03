@@ -166,7 +166,7 @@ async def test_manual_sync_bypasses_only_local_cooldown_and_warms_selected_profi
     assert refreshed["selection_synced"]
     assert refreshed["event_count"] == 2
     assert warm.await_count == 2
-    _, account, workspace, provider, connection, rows = warm.await_args.args
+    _, account, workspace, provider, connection, rows = warm.await_args_list[-1].args
     assert (account.user_id, workspace.user_id, provider, str(connection)) == (
         c.owner,
         c.workspace,
@@ -175,7 +175,7 @@ async def test_manual_sync_bypasses_only_local_cooldown_and_warms_selected_profi
     )
     assert {e["instance_id"] for e in rows} == {"now", "next"}
     await select_folders(api, c.work, c.primary, "team", "main@example.test")
-    assert {r["calendar_id"] for r in warm.await_args.args[-1]} == {"main@example.test"}
+    assert {r["calendar_id"] for r in warm.await_args_list[-1].args[-1]} == {"main@example.test"}
     assert (
         await api.client.post(BASE + "/sync", headers=c.colleague, params=manual)
     ).status_code == 404

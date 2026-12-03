@@ -9,6 +9,8 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from copilot_api.deps import Services
+from copilot_api.routes import calendar
 from copilot_api.routes import calendar_materials as materials
 from copilot_core.auth import Principal
 from copilot_core.calendars import CalendarError
@@ -72,11 +74,10 @@ async def test_prefetch_skips_opt_out_and_continues_past_one_denied_event_with_b
         for row in rows:
             yield row
 
-    svc = SimpleNamespace(tx=lambda _account: nullcontext(SimpleNamespace(cursor=cursor)))
-    monkeypatch.setattr(
-        materials.calendar, "connection", AsyncMock(return_value={"last_sync_at": None})
-    )
-    monkeypatch.setattr(materials.calendar, "token_of", AsyncMock(return_value={}))
+    svc = Mock(spec=Services)
+    svc.tx.return_value = nullcontext(SimpleNamespace(cursor=cursor))
+    monkeypatch.setattr(calendar, "connection", AsyncMock(return_value={"last_sync_at": None}))
+    monkeypatch.setattr(calendar, "token_of", AsyncMock(return_value={}))
     events = [
         {"calendar_id": "cal", "instance_id": str(i), "has_attachments": True} for i in range(20)
     ]
@@ -96,24 +97,25 @@ async def test_prefetch_skips_opt_out_and_continues_past_one_denied_event_with_b
 async def test_permission_narrowing_during_an_import_discards_the_pending_snapshot(monkeypatch):
     account = Principal(uuid4(), "", None)
     ref = materials.EventRef(connection_id=uuid4(), calendar_id="cal", instance_id="event")
-    svc = SimpleNamespace(tx=lambda _account: nullcontext(object()))
+    svc = Mock(spec=Services)
+    svc.tx.return_value = nullcontext(object())
     source = {"last_sync_at": datetime.now(UTC), "updated_at": datetime.now(UTC)}
     granted = {"access_token": "token", "event_files_granted": True}
-    monkeypatch.setattr(materials.calendar, "connection", AsyncMock(return_value=source))
+    monkeypatch.setattr(calendar, "connection", AsyncMock(return_value=source))
     monkeypatch.setattr(
-        materials.calendar, "selected_event", AsyncMock(return_value={"source_version": "v1"})
+        calendar, "selected_event", AsyncMock(return_value={"source_version": "v1"})
     )
     monkeypatch.setattr(materials, "material_row", AsyncMock(return_value=None))
     monkeypatch.setattr(
-        materials.calendar,
+        calendar,
         "token_of",
         AsyncMock(side_effect=[granted, {**granted, "event_files_granted": False}]),
     )
     monkeypatch.setattr(
-        materials.calendar, "authorized_connection", AsyncMock(return_value=(granted, source, {}))
+        calendar, "authorized_connection", AsyncMock(return_value=(granted, source, {}))
     )
-    monkeypatch.setattr(materials.calendar, "provider_http", lambda: nullcontext(None))
-    monkeypatch.setattr(materials.calendar, "config_of", lambda _: None)
+    monkeypatch.setattr(calendar, "provider_http", lambda: nullcontext(None))
+    monkeypatch.setattr(calendar, "config_of", lambda _: None)
     client = SimpleNamespace(
         event_details=AsyncMock(return_value={}), event_attachments=AsyncMock(return_value=[])
     )
