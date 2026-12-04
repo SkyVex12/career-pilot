@@ -45,7 +45,7 @@ export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop,
   const quit = () => api.quitApp();
   return <>
     <IconButton onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} ref={gear} label="Quick settings" icon={<Icon name="settings" size={16} />} size="sm" aria-expanded={open} aria-haspopup="dialog" onClick={() => { hover.cancel(); hoverOpened.current = false; setOpen(v => !v); }} />
-    {error && <Banner tone="danger">{error}</Banner>}
+    {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}
     {open && createPortal(<div onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} ref={panel} className="ov-menu ov-quick-settings" role="dialog" aria-label="Quick settings" style={position}>
       <div className="ov-popover-heading"><strong>Quick settings</strong><IconButton label="Close quick settings" icon={<Icon name="close" size={14} />} size="sm" onClick={() => { close(); gear.current?.focus(); }} /></div>
       <TransparencyControl opacity={opacity} onChange={value => void run(async () => { await onOpacity(value); })} />

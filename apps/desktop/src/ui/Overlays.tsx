@@ -4,8 +4,7 @@ import * as RadixDialog from "@radix-ui/react-dialog";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, cx } from "./Button";
 import { Input } from "./Field";
-import { NotificationScope } from "./NotificationScope";
-import { Banner } from "./Feedback";
+import { NotificationScope, SessionNotificationsQuiet } from "./NotificationScope";
 
 /** Remembers what had focus when a dialog opened, and gives it back when it closes (the dialogs
  * open from our own buttons, not from a Radix trigger). */
@@ -150,9 +149,7 @@ export function ConfirmDialog({
               <Input id="ui-confirm-typed" value={text} onChange={(e) => setText(e.target.value)} autoComplete="off" spellCheck={false} />
             </div>
           )}
-          {error && (
-            <Banner tone="danger">{error}</Banner>
-          )}
+          {error && <p className="ui-field-error" role="alert">{error}</p>}
           <div className="ui-dialog-foot">
             <AlertDialog.Cancel asChild>
               <Button variant="ghost" disabled={busy}>
@@ -195,15 +192,19 @@ export function useToast() {
 let nextToast = 1;
 const TOAST_MS = 5000;
 
-export function ToastProvider({ children, persistent }: { children: ReactNode; persistent?: ReactNode }) {
+export function ToastProvider({ children, persistent, quiet = false }: { children: ReactNode; persistent?: ReactNode; quiet?: boolean }) {
+  const muted = useRef(quiet);
+  muted.current = quiet;
   const [items, setItems] = useState<ToastItem[]>([]);
+  useEffect(() => { if (quiet) setItems([]); }, [quiet]);
   const push = useCallback((t: Omit<ToastItem, "id">) => {
+    if (muted.current) return;
     setItems((cur) => [...cur.slice(-2), { ...t, id: nextToast++ }]);
   }, []);
   const remove = useCallback((id: number) => setItems((cur) => cur.filter((t) => t.id !== id)), []);
   return (
-    <ToastContext.Provider value={push}>
-      <NotificationScope notices={<>
+    <SessionNotificationsQuiet.Provider value={quiet}><ToastContext.Provider value={push}>
+      <NotificationScope notices={!quiet && <>
         {persistent}
         <div aria-live="polite" className="ui-toast-region">
           {items
@@ -222,7 +223,7 @@ export function ToastProvider({ children, persistent }: { children: ReactNode; p
       </>}>
         {children}
       </NotificationScope>
-    </ToastContext.Provider>
+    </ToastContext.Provider></SessionNotificationsQuiet.Provider>
   );
 }
 

@@ -218,6 +218,18 @@ pub(crate) fn suggestions_paused(app: &AppHandle) -> bool {
     app.state::<BackgroundState>().preferences.lock().unwrap().suggestions_paused
 }
 
+#[cfg(windows)]
+fn sync_notification_pause(app: &AppHandle, paused: bool) {
+    if let Err(error) = crate::calendar_reminders::sync_session_quiet(app) {
+        tracing::warn!("Calendar notification settings: {error}");
+    }
+    if paused {
+        crate::session_feedback::silence_banner(app);
+    } else {
+        crate::session_feedback::notifications_resumed(app);
+    }
+}
+
 fn toggle_pause(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<BackgroundState>();
     let mut current = state.preferences.lock().map_err(|e| e.to_string())?;
@@ -227,9 +239,8 @@ fn toggle_pause(app: &AppHandle) -> Result<(), String> {
     let paused = next.suggestions_paused;
     *current = next;
     drop(current);
-    if paused {
-        crate::calendar_reminders::clear(app);
-    }
+    #[cfg(windows)]
+    sync_notification_pause(app, paused);
     let _ = app.emit(EVENT, ());
     state.pause_item.set_text(pause_action_label(paused)).map_err(|e| e.to_string())
 }
@@ -374,12 +385,14 @@ pub(crate) fn background_set_preferences(
             }
             return Err(error);
         }
-        let newly_paused = !current.suggestions_paused && preferences.suggestions_paused;
+        #[cfg(windows)]
+        let pause_changed = current.suggestions_paused != preferences.suggestions_paused;
         *current = preferences;
         let paused = current.suggestions_paused;
         drop(current);
-        if newly_paused {
-            crate::calendar_reminders::clear(&app);
+        #[cfg(windows)]
+        if pause_changed {
+            sync_notification_pause(&app, paused);
         }
         state.pause_item.set_text(pause_action_label(paused)).map_err(|e| e.to_string())?;
     }
@@ -651,6 +664,9 @@ mod tests {
         };
         assert!(suggestion_allowed(&prefs, &cache, &suggestion, false));
         assert!(!suggestion_allowed(&prefs, &cache, &suggestion, true));
+        let end = detection::Suggestion { kind: "end", ..suggestion.clone() };
+        assert!(!suggestion_allowed(&prefs, &cache, &end, true));
+        assert!(!suggestion_allowed(&prefs, &cache, &end, false));
         prefs.hushed.serials = vec!["emulator-5556".into()];
         assert!(!suggestion_allowed(&prefs, &cache, &suggestion, false));
         cache.hushed_configuration = Some(prefs.hushed.clone());
@@ -1011,12 +1027,33 @@ pub(crate) struct DetectionStatus {
     hushed: Option<hushed::Status>,
 }
 
+pub(crate) fn silence_session_suggestions(app: &AppHandle) {
+    if !crate::session_notifications::is_quiet(app) {
+        return;
+    }
+    if let Some(state) = app.try_state::<BackgroundState>() {
+        if let Ok(mut detector) = state.detector.lock() {
+            detector.defer_pending();
+        }
+        if let Ok(mut accepted) = state.accepted.lock() {
+            *accepted = None;
+        }
+    }
+    if let Some(window) = app.get_webview_window("call-suggestion") {
+        let _ = window.hide();
+    }
+    #[cfg(target_os = "macos")]
+    macos::notify(None, || false);
+    let _ = app.emit(SUGGESTION_EVENT, Option::<detection::Suggestion>::None);
+}
+
 fn active_session(app: &AppHandle) -> bool {
-    app.try_state::<crate::AppState>().is_some_and(|s| {
-        s.gate.starting()
-            || s.engine.lock().map(|e| e.is_some()).unwrap_or(true)
-            || s.seat.lock().map(|e| e.is_some()).unwrap_or(true)
-    })
+    crate::session_notifications::is_quiet(app)
+        || app.try_state::<crate::AppState>().is_some_and(|s| {
+            s.gate.starting()
+                || s.engine.lock().map(|e| e.is_some()).unwrap_or(true)
+                || s.seat.lock().map(|e| e.is_some()).unwrap_or(true)
+        })
 }
 
 fn suggestion_allowed(
@@ -1028,14 +1065,10 @@ fn suggestion_allowed(
     prefs.call_suggestions
         && !prefs.suggestions_paused
         && !disabled_detection_apps(prefs).contains(&suggestion.platform)
-        && match suggestion.kind {
-            "start" => !active,
-            "end" => active,
-            _ => false,
-        }
+        && !active
+        && suggestion.kind == "start"
         && cache.diagnostics.as_ref().is_some_and(|diagnostics| diagnostics.notifications_allowed)
         && (suggestion.platform != "Hushed"
-            || suggestion.kind != "start"
             || (cache.hushed_pending_current && cache.hushed_configuration.as_ref() == Some(&prefs.hushed)))
 }
 
@@ -1219,6 +1252,9 @@ fn present_suggestion(
                 if !presentation_attempt_current(&pending, &current, queued.elapsed()) {
                     return Ok(());
                 }
+                if crate::session_notifications::is_quiet(&handle) {
+                    return Ok(());
+                }
                 crate::stealth::show(&window).map_err(|e| format!("Could not show call suggestion: {e}"))?;
                 window.unminimize().map_err(|e| e.to_string())?;
             }
@@ -1388,7 +1424,7 @@ fn start_detection(app: AppHandle) {
                     detector.defer_pending();
                 }
             }
-            let next = detector.pending.clone();
+            let next = detector.pending.clone().filter(|s| suggestion_allowed(&prefs, &cache, s, active));
             let changed = before != next;
             drop(detector);
             // The popup reads status as soon as it mounts. Publish the evidence
@@ -1406,7 +1442,9 @@ fn start_detection(app: AppHandle) {
             }
             #[cfg(target_os = "macos")]
             if changed || !can_present {
-                macos::notify(if can_present { next.as_ref() } else { None });
+                macos::notify(if can_present { next.as_ref() } else { None }, || {
+                    !crate::session_notifications::is_quiet(&app)
+                });
             }
             // Resend pending state too: a transient event delivery failure must be recoverable.
             if changed || next.is_some() {
@@ -1451,7 +1489,7 @@ pub(crate) fn background_respond(app: AppHandle, id: String, accept: bool) -> Re
         let _ = window.hide();
     }
     #[cfg(target_os = "macos")]
-    macos::notify(None);
+    macos::notify(None, || false);
     let _ = app.emit(SUGGESTION_EVENT, Option::<detection::Suggestion>::None);
     if accept {
         *state.accepted.lock().map_err(|e| e.to_string())? = Some(suggestion.kind);
@@ -1465,7 +1503,7 @@ pub(crate) fn background_respond(app: AppHandle, id: String, accept: bool) -> Re
 pub(crate) fn background_take_accepted(app: AppHandle) -> Result<Option<&'static str>, String> {
     let state = app.state::<BackgroundState>();
     let result = state.accepted.lock().map_err(|e| e.to_string())?.take();
-    Ok(result)
+    Ok(result.filter(|_| !crate::session_notifications::is_quiet(&app)))
 }
 
 #[tauri::command]

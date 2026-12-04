@@ -37,6 +37,8 @@ export function BackgroundSettings() {
   const [detection, setDetection] = useState<DetectionStatus | null>(null);
   const [detectionError, setDetectionError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState("");
   const alive = useRef(false);
   const revision = useRef(0);
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -63,6 +65,18 @@ export function BackgroundSettings() {
     } catch (e) { if (alive.current && current === revision.current) setDetectionError(`Detection could not be checked: ${String(e)}. Try again.`); }
     finally { if (alive.current && current === revision.current) setChecking(false); }
   };
+  const testNotification = async () => {
+    setTesting(true);
+    setTestResult("");
+    try {
+      await invoke("test_windows_notification");
+      if (alive.current) setTestResult("Test notification sent to Windows.");
+    } catch (e) {
+      if (alive.current) setTestResult(String(e));
+    } finally {
+      if (alive.current) setTesting(false);
+    }
+  };
   if (!inTauri) return null;
   if (!value) return error ? <Banner tone="danger" title="Background settings unavailable" action={<Button onClick={() => void load()}>Retry</Button>}>{error}</Banner> : <SkeletonList rows={3} label="Loading background settings" />;
   const save = async (patch: Partial<BackgroundStatus["preferences"]>) => {
@@ -84,7 +98,10 @@ export function BackgroundSettings() {
         <Switch label="Suggest assistance for detected calls" checked={value.preferences.call_suggestions ?? false} disabled={busy || !value.call_detection_available} onChange={on => void save({ call_suggestions: on })} />
         <Switch label={isWindows() ? "Pause notifications" : "Pause call suggestions"} checked={value.preferences.suggestions_paused} disabled={busy || (!isWindows() && !value.call_detection_available)} onChange={on => void save({ suggestions_paused: on })} />
       </div>
-      {isWindows() && <p className="ui-field-hint">Windows reminders appear 15, 10, and 5 minutes before timed events on your CoRuby calendar. Pause notifications to silence them.</p>}
+      {isWindows() && <div className="detection-check">
+        <Button size="sm" loading={testing} disabled={busy || testing || value.preferences.suggestions_paused} onClick={() => void testNotification()}>Test notification</Button>
+        <p className="ui-field-hint" aria-live="polite">{testResult || "Reminders appear 15, 10, and 5 minutes before timed events. Notifications pause during sessions."}</p>
+      </div>}
       <div className="detection-check"><Button size="sm" loading={checking} disabled={busy || checking} onClick={() => void checkDetection()}>{checking ? "Checking..." : "Check detection"}</Button><p className="ui-field-hint">Check the current call and notification status.</p></div>
       {detectionError ? <Banner tone="danger">{detectionError}</Banner> : detection && <Banner tone={detection.state === "error" || detection.state === "notifications_suppressed" ? "warning" : "neutral"}>{detectionMessage(detection)}{detection.diagnostics?.inspection_limited && " The call controls could not all be checked. Keep the call window visible and check again."}</Banner>}
       <details className="ui-disclosure"><summary>Detection support</summary><div className="ui-disclosure-body"><p className="ui-field-hint">{value.limitation}</p></div></details>

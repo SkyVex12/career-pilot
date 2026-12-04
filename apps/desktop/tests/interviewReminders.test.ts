@@ -46,7 +46,7 @@ describe("calendar reminders", () => {
   });
 
   it.each([
-    [16, [15, 10, 5]], [15, [10, 5]], [12, [10, 5]], [10, [5]], [5, []], [0, []], [-10, []],
+    [16, [15, 10, 5]], [15, [10, 5]], [12, [10, 5]], [10, [5]], [5, [5]], [3, [5]], [0, []], [-10, []],
   ] as const)("plans only still-future alerts when refreshed %i minutes before the interview", async (remaining, leads) => {
     const plan = await buildInterviewReminderPlan([event], start - remaining * minute);
     expect(plan.map(entry => entry.minutesBefore)).toEqual(leads);

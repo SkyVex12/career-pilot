@@ -164,3 +164,37 @@ it("keeps a finished session in the mock interviewer while its retry request is 
   expect(ipc.apiCalls("POST")[0].body).toMatchObject({ action: "retry", question_id: "q1" });
   expect(onReview).not.toHaveBeenCalled();
 });
+
+it("acknowledges native quiet before creating a mock and relinquishes its exact hold on tab exit", async () => {
+  setup();
+  let allow!: () => void;
+  ipc.handle("set_mock_notification_quiet", ({ active }) => active ? new Promise<void>(resolve => { allow = resolve; }) : null);
+  ipc.api("POST", /^\/practice\/sessions$/, () => fixture());
+  ipc.api("POST", /^\/practice\/sessions\/p1\/actions$/, () => ({ ...fixture(), status: "paused" }));
+  const entry = { launch: true, n: 11 };
+  const view = render(<Practice active running={false} entry={entry} />);
+  const holds = () => ipc.calls.filter(c => c.cmd === "set_mock_notification_quiet").map(c => c.args);
+  await waitFor(() => expect(allow).toBeDefined());
+  expect(ipc.apiCalls("POST")).toHaveLength(0);
+  expect(screen.queryByRole("region", { name: "Mock interview" })).toBeNull();
+  await act(async () => allow());
+  expect(await screen.findByRole("region", { name: "Mock interview" })).toBeVisible();
+  const here = holds().find(hold => hold.active === true)?.sessionId;
+  expect(typeof here).toBe("string");
+  view.rerender(<Practice active={false} running={false} entry={entry} />);
+  await waitFor(() => expect(holds().filter(hold => hold.sessionId === here)).toEqual([{ sessionId: here, active: true }, { sessionId: here, active: false }]));
+  expect(screen.queryByRole("region", { name: "Mock interview" })).toBeNull();
+});
+
+it("does not launch a mock or leave quiet stuck when a pending native claim finishes after a tab switch", async () => {
+  setup();
+  let allow!: () => void;
+  ipc.handle("set_mock_notification_quiet", ({ active }) => active ? new Promise<void>(resolve => { allow = resolve; }) : null);
+  const entry = { launch: true, n: 17 };
+  const view = render(<Practice active running={false} entry={entry} />);
+  await waitFor(() => expect(allow).toBeDefined());
+  view.rerender(<Practice active={false} running={false} entry={entry} />);
+  await act(async () => allow());
+  await waitFor(() => expect(ipc.calls.filter(c => c.cmd === "set_mock_notification_quiet").map(c => c.args.active)).toEqual([true, false]));
+  expect(ipc.apiCalls("POST")).toHaveLength(0);
+});

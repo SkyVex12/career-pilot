@@ -21,6 +21,8 @@ import { appointmentForm, type AppointmentForm } from "./AppointmentFields";
 import type { CalendarSlot } from "./calendarEvents";
 import { CallScreen, type CallPreset } from "./CallScreen";
 import { GuestInvitationProvider } from "./GuestInvitations";
+import { prepareForRealCall } from "./practiceAudio";
+import { holdSessionNotifications, useSessionNotificationQuiet } from "./sessionNotificationQuiet";
 import { useSession } from "./session";
 import { startVoice } from "./voice";
 import { startScreenHost } from "./screen";
@@ -76,6 +78,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     return () => { document.documentElement.style.removeProperty("--app-text-scale"); };
   }, [textScale]);
   const [session, dispatch, sessionReady] = useSession();
+  const notificationQuiet = useSessionNotificationQuiet(session.running);
   // Guest seats' voice lives in this window alone (voice.ts); the overlay drives it by events.
   useEffect(() => (inTauri ? startVoice() : undefined), []);
   // Sharing the screen runs in the window where the host clicked (screen.ts).
@@ -163,11 +166,11 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const link = useLinkRequired(tokenSet, account);
   const reminderError = useInterviewReminders(tokenSet && !link.locked ? view?.account_scope ?? null : null);
   const reminderGuard = useRef({ account, available: false });
-  reminderGuard.current = { account, available: tokenSet && !link.locked && !session.running };
+  reminderGuard.current = { account, available: tokenSet && !link.locked && !notificationQuiet };
   const reminderSequence = useRef(0);
   const reminderFailed = () => setProfileError("Couldn’t open the calendar reminder. Open the meeting from Calendar to try again.");
   useCalendarReminderAction(tokenSet && !link.locked ? view?.account_scope ?? null : null,
-    sessionReady && !profiles.state.loading && !profiles.state.switching, (event, action) => {
+    sessionReady && !notificationQuiet && !profiles.state.loading && !profiles.state.switching, (event, action) => {
       if (!reminderGuard.current.available) return;
       const sequence = ++reminderSequence.current;
       const current = () => reminderGuard.current.account === account && reminderGuard.current.available
@@ -194,7 +197,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     }, reminderFailed);
   useEffect(() => {
     if (tab !== "calendar" || !reminderGuard.current.available || (reminderStart && reminderStart.owner !== owner)) setReminderStart(null);
-  }, [tab, tokenSet, link.locked, session.running, owner, reminderStart]);
+    if (notificationQuiet) ++reminderSequence.current;
+  }, [tab, tokenSet, link.locked, notificationQuiet, owner, reminderStart]);
   useEffect(() => {
     if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
   }, [tab, tokenSet, link.locked, session.running]);
@@ -296,8 +300,9 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
 
   // "Open" on the profile's running call (Call and History, "Live now"): take it over here.
   const openLive = async (live: LiveSession) => {
-    await api.openSession(live);
-    setTab("start");
+    const release = holdSessionNotifications();
+    try { await prepareForRealCall(); await api.openSession(live); setTab("start"); }
+    finally { release(); }
   };
   const switchProfile = (id: string | null) => {
     setProfileError(null);
@@ -363,7 +368,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   );
 
   return (
-    <ToastProvider persistent={<><QuitNotification /><ServerNotification /><UpdateNotification update={update} running={session.running} /></>}>
+    <ToastProvider quiet={notificationQuiet} persistent={<><ServerNotification /><UpdateNotification update={update} running={session.running} /></>}>
+      <QuitNotification />
       <HostControlRequests s={session} />
       <Shell
         tab={tab}
@@ -382,7 +388,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         version={view?.version ?? null}
         showDebug={showDebug}
       >
-        <GuestInvitationProvider key={account} enabled={tokenSet && !locked} running={session.running} currentSeat={session.running ? session.seat?.seatId : undefined} onJoined={() => setTab("start")}>
+        <GuestInvitationProvider key={account} enabled={tokenSet && !locked} running={session.running} suppressNotices={notificationQuiet} currentSeat={session.running ? session.seat?.seatId : undefined} onJoined={() => setTab("start")}>
         {/* A profile switch or another account remounts every screen, so each one loads its data. */}
         <ProfileContext.Provider value={profiles.state} key={owner}>
           <SessionNoteDrafts>

@@ -143,7 +143,9 @@ describe("profile session boundaries", () => {
       await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent(me.id));
       expect(ipc.calls.some(call => call.cmd === "take_calendar_reminder_action")).toBe(false);
       await act(async () => finish());
-      await waitFor(() => expect(ipc.calls.some(call => call.cmd === "take_calendar_reminder_action")).toBe(true));
+      expect(await screen.findByRole("button", { name: /End session/ })).toBeVisible();
+      await act(async () => { await emit("copilot://calendar-reminder-action"); });
+      expect(ipc.calls.some(call => call.cmd === "take_calendar_reminder_action")).toBe(false);
       expect(screen.queryByRole("heading", { name: event.title })).toBeNull();
       expect(ipc.calls.some(call => call.cmd === "set_profile" || call.cmd === "start_session")).toBe(false);
     } finally { platform.mockRestore(); vi.unstubAllGlobals(); }

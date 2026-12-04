@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 
 /** A shared bottom-right destination. Dialogs own a scope so actions stay in their focus trap. */
+export const SessionNotificationsQuiet = createContext(false);
 export const NotificationVisibility = createContext(true);
 export const NotificationOutlet = createContext<HTMLElement | null>(null);
 /** Workspace requests remain actionable inside the frontmost dialog's focus trap. */

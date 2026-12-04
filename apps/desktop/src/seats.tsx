@@ -144,7 +144,7 @@ export function NotesLane({ s, dispatch }: { s: SessionView; dispatch: Dispatche
         ))}
       </ol>
       {error && (
-        <Banner tone="danger">
+        <Banner tone="danger" inlineWhenQuiet>
           {error}
         </Banner>
       )}
@@ -316,7 +316,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
       <header className="assistant-panel-head"><strong>Assistants</strong><span>{openSeats(s.seats).filter(isWatching).length} connected</span></header>
       <HostScreenSection s={s} />
       {progress && progress.pending > 0 && <p className="seat-hint" role="status">Sending invitations…</p>}
-      {progress && progress.failures.length > 0 && <Banner tone="danger"><p>{progress.failures.map(f => f.guest.name || f.guest.email).join(", ")}: invitation could not be sent.</p><p>{progress.failures[0].error}</p><Button size="sm" disabled={busy} onClick={() => guarded(() => invitePlannedGuests(sid, progress.scope, progress.failures.map(f => f.guest)))}>Retry invitations</Button></Banner>}
+      {progress && progress.failures.length > 0 && <Banner tone="danger" inlineWhenQuiet><p>{progress.failures.map(f => f.guest.name || f.guest.email).join(", ")}: invitation could not be sent.</p><p>{progress.failures[0].error}</p><Button size="sm" disabled={busy} onClick={() => guarded(() => invitePlannedGuests(sid, progress.scope, progress.failures.map(f => f.guest)))}>Retry invitations</Button></Banner>}
       <section className="seat-section" aria-label="Invite an assistant">
         <form
           className="seat-invite"
@@ -331,7 +331,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
           </Button>
         </form>
         {mediaError && (
-          <Banner tone="danger">
+          <Banner tone="danger" inlineWhenQuiet>
             Assistant options could not be loaded. {" "}
             <Button size="sm" variant="ghost" onClick={() => setMediaAttempt((attempt) => attempt + 1)}>Retry</Button>
           </Banner>
@@ -343,7 +343,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
         {showConsent && <p className="seat-hint">Invite people with the session participants' agreement.</p>}
         {message && <p className="seat-hint">{message}</p>}
         {error && (
-          <Banner tone="danger">
+          <Banner tone="danger" inlineWhenQuiet>
             {error}
           </Banner>
         )}
@@ -370,7 +370,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
               </div>
               {x.status === "admitted" && <PermChips label={`What ${x.name} may do`} caps={x.capabilities} media={media} disabled={busy} onToggle={(cap, on) => toggle(x, cap, on)} />}
               {seatErrors[x.seat_id] && (
-                <Banner tone="danger" title={"Could not update access for " + x.name}>
+                <Banner tone="danger" inlineWhenQuiet title={"Could not update access for " + x.name}>
                   {seatErrors[x.seat_id]}
                 </Banner>
               )}
@@ -411,7 +411,7 @@ export function GuestLeaveButton({ s }: { s: SessionView }) {
     catch (err) { setError(String(err)); }
     finally { setBusy(false); }
   };
-  return <span className="guest-leave"><button type="button" className="ov-ask-btn" disabled={busy} onClick={leave}>{busy ? "Stopping…" : "Stop assisting"}</button>{error && <Banner tone="danger">{error}</Banner>}</span>;
+  return <span className="guest-leave"><button type="button" className="ov-ask-btn" disabled={busy} onClick={leave}>{busy ? "Stopping…" : "Stop assisting"}</button>{error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}</span>;
 }
 /** The guest's notes to the host, when the host allows them. */
 export function GuestNoteBox({ s, dispatch }: { s: SessionView; dispatch: Dispatcher }) {
@@ -458,7 +458,7 @@ export function GuestNoteBox({ s, dispatch }: { s: SessionView; dispatch: Dispat
         </span>
       )}
       {error && (
-        <Banner tone="danger">
+        <Banner tone="danger" inlineWhenQuiet>
           {error}
         </Banner>
       )}
@@ -500,7 +500,7 @@ export function GuestInvites({ running, disabled, onJoined, open: controlledOpen
     <Button ref={button} size="sm" disabled={disabled || joining !== null} aria-haspopup="dialog" aria-expanded={open} title="Invitations to assist" onClick={() => setOpen(!open)}>Assist a session<span className="call-count">{shown.length}</span><Icon name="chevronDown" size={14} /></Button>
     {open && createPortal(<div ref={panel} className="call-popover call-join-menu" role="dialog" aria-label="Invitations to assist" style={position}>
       {shown.map(seat => <section key={seat.seat_id} className="call-invitation"><strong>{seat.host_name}</strong><p>{seat.title || MODE_LABEL[seat.mode] || seat.mode}</p><div className="ui-row-inline"><Button size="sm" variant="primary" loading={joining === seat.seat_id} disabled={disabled || joining !== null} onClick={async () => { if (await invitations.join(seat)) { setOpen(false); onJoined?.(); } }}>Assist</Button><Button size="sm" variant="ghost" disabled={joining !== null} onClick={() => invitations.hide(seat.seat_id)}>Not now</Button></div></section>)}
-      {invitations.error && <Banner tone="danger">{invitations.error.message}</Banner>}
+      {invitations.error && <Banner tone="danger" inlineWhenQuiet>{invitations.error.message}</Banner>}
     </div>, document.body)}
   </span>;
 }
@@ -575,7 +575,7 @@ export function HostVoice({ s }: { s: SessionView }) {
     <section className="seat-section seat-voice" aria-label="Assistants' voice">
       {status.host === "checking" && <span className="seat-hint">Connecting assistant audio…</span>}
       {status.host === "off" && status.error && (
-        <Banner tone="danger">
+        <Banner tone="danger" inlineWhenQuiet>
           {status.error}{" "}
           <Button size="sm" variant="ghost" onClick={() => void voiceCommand({ cmd: "host_on", sessionId: sid, allowed: wanted })}>
             Try again
@@ -634,7 +634,7 @@ export function GuestTalk({ s }: { s: SessionView }) {
       </label>
       {status.guest === "connecting" && <span className="ov-note-result">Connecting voice…</span>}
       {status.error && (
-        <Banner tone="danger">
+        <Banner tone="danger" inlineWhenQuiet>
           {status.error}
         </Banner>
       )}

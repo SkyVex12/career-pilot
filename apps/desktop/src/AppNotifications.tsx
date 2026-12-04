@@ -1,8 +1,10 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, onServer, type ServerState, type UpdateState } from "./api";
 import { bar } from "./updates";
-import { Button, IconButton } from "./ui";
+import { ActiveNotificationOutlet, SessionNotificationsQuiet } from "./ui/NotificationScope";
+import { Button, Dialog, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 
 /** Persistent system notices share the toast stack, outside page layout and scrolling. */
@@ -54,8 +56,35 @@ export function UpdateNotification({ update, running }: { update: UpdateState; r
 }
 
 export function QuitNotification() {
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => { const off = listen<string>("copilot://quit-error", e => setError(e.payload)); return () => { void off.then(stop => stop()); }; }, []);
-  if (!error) return null;
-  return <Notification title="Could not end the session" tone="danger" onDismiss={() => setError(null)} actions={<Button size="sm" onClick={() => { setError(null); void api.quitApp().catch(e => setError(String(e))); }}>Try Exit again</Button>}>{error}</Notification>;
+  const quiet = useContext(SessionNotificationsQuiet);
+  const outlet = useContext(ActiveNotificationOutlet);
+  const currentQuiet = useRef(quiet);
+  currentQuiet.current = quiet;
+  const [failure, setFailure] = useState<{ message: string; dialog: boolean } | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  useEffect(() => {
+    let mounted = true;
+    const off = listen<string>("copilot://quit-error", event => {
+      if (mounted) setFailure(previous => ({ message: event.payload, dialog: previous?.dialog || currentQuiet.current }));
+    });
+    return () => { mounted = false; void off.then(stop => stop()).catch(() => {}); };
+  }, []);
+  if (!failure) return null;
+  const dismiss = () => { if (!retrying) setFailure(null); };
+  const retry = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await api.quitApp();
+      setFailure(null);
+    } catch (error) {
+      setFailure(current => ({ message: String(error), dialog: current?.dialog || currentQuiet.current }));
+    } finally { setRetrying(false); }
+  };
+  if (quiet || failure.dialog) return <Dialog open onOpenChange={open => { if (!open) dismiss(); }} title="Could not exit CoRuby" size="sm"
+    footer={<><Button onClick={dismiss} disabled={retrying}>Keep CoRuby open</Button><Button variant="primary" loading={retrying} onClick={retry}>Try Exit again</Button></>}>
+    <p role="alert">{failure.message}</p>
+  </Dialog>;
+  return outlet && createPortal(<Notification title="Could not end the session" tone="danger" onDismiss={dismiss}
+    actions={<Button size="sm" loading={retrying} onClick={retry}>Try Exit again</Button>}>{failure.message}</Notification>, outlet);
 }

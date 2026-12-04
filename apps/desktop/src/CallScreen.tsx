@@ -1,4 +1,5 @@
 import { RESPONSE_LENGTHS, saveSessionAnswers, useAnswerStyle, useResponseLength, type SessionAnswers } from "./viewPreferences";
+import { holdSessionNotifications } from "./sessionNotificationQuiet";
 import { NotificationVisibility } from "./ui/NotificationScope";
 import { CompanionDevices } from "./CompanionDevices";
 import { prepareForRealCall } from "./practiceAudio";
@@ -395,6 +396,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const start = async (calendar?: CalendarCallContext) => {
     if (editor || starting.current || busy || joining || running || (!calendar && documentsPending)) return;
     if (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage)) { toast({ tone: "error", text: "Choose an available language in Customize before starting." }); return; }
+    const releaseNotifications = holdSessionNotifications();
     starting.current = true; setBusy(true); setMessage(null); setPendingCall(null);
     const planned = (calendar ? calendar.guests ?? [] : guests).map(guest => ({ ...guest }));
     const beforeId = session.sessionId;
@@ -426,7 +428,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       if (planned.length || eventAnswers) setPendingCall({ beforeId, scope, guests: planned, answers: eventAnswers });
       if (calendar) setGuests([]);
     } catch (error) { setMessage(String(error)); }
-    finally { starting.current = false; if (mounted.current) setBusy(false); }
+    finally { releaseNotifications(); starting.current = false; if (mounted.current) setBusy(false); }
   };
   const saveCalendar = async (remove = false) => {
     if (!editor || !active || running || joining || starting.current || (!remove && (!languageReady || (local && !slot)))) return;
@@ -788,7 +790,7 @@ function useLevels() {
   const [levels, setLevels] = useState<{ them_rms: number; me_rms: number } | null>(null);
   useEffect(() => {
     const t = setInterval(() => {
-      api.liveStatus().then((s) => setLevels(s.levels), () => undefined);
+      api.liveStatus().then((s) => setLevels(s?.levels ?? null), () => undefined);
     }, 300);
     return () => clearInterval(t);
   }, []);

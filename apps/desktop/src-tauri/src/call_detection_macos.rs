@@ -219,7 +219,12 @@ define_class!(
             _notification: &UNNotification,
             done: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            done.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+            let options = if APP.get().is_some_and(crate::session_notifications::is_quiet) {
+                UNNotificationPresentationOptions::empty()
+            } else {
+                UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List
+            };
+            done.call((options,));
         }
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn received(
@@ -256,7 +261,7 @@ pub(super) fn request_notifications() -> Result<bool, String> {
         .requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &block);
     rx.recv_timeout(Duration::from_secs(60)).map_err(|_| "Notification permission has not completed".into())
 }
-pub(super) fn notify(suggestion: Option<&Suggestion>) {
+pub(super) fn notify(suggestion: Option<&Suggestion>, can_present: impl FnOnce() -> bool) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     if let Ok(mut last) = LAST.lock() {
         if let Some(id) = last.take() {
@@ -265,7 +270,7 @@ pub(super) fn notify(suggestion: Option<&Suggestion>) {
             center.removeDeliveredNotificationsWithIdentifiers(&ids);
             center.removePendingNotificationRequestsWithIdentifiers(&ids);
         }
-        if let Some(s) = suggestion {
+        if let Some(s) = suggestion.filter(|_| can_present()) {
             let content = UNMutableNotificationContent::new();
             content.setTitle(&NSString::from_str(if s.kind == "end" {
                 "Call may have ended"
