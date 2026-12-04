@@ -1563,6 +1563,8 @@ fn start_detection(app: AppHandle) {
         let mut browser_recheck_until = started;
         #[cfg(windows)]
         let mut capture_burst = CaptureBurst::default();
+        #[cfg(windows)]
+        let mut zoom_windows = detection::ZoomMeetingWindows::default();
         let (hushed_requests, hushed_results) = spawn_hushed_sampler();
         let mut hushed_due = started;
         let mut hushed_in_flight = false;
@@ -1618,8 +1620,10 @@ fn start_detection(app: AppHandle) {
             #[cfg(windows)]
             let tracked_apps = state.detector.lock().map(|d| d.tracked_native_apps()).unwrap_or_default();
             #[cfg(windows)]
-            let (tracking, mut result) =
-                (!tracked_apps.is_empty(), enabled.then(|| detection::sample_for_apps(&tracked_apps)));
+            let (tracking, mut result) = (
+                !tracked_apps.is_empty(),
+                enabled.then(|| detection::sample_for_apps(&tracked_apps, &mut zoom_windows)),
+            );
             #[cfg(not(windows))]
             let tracking = state.detector.lock().map(|d| d.tracking()).unwrap_or(false);
             #[cfg(not(windows))]
@@ -1700,7 +1704,7 @@ fn start_detection(app: AppHandle) {
                     #[cfg(windows)]
                     {
                         native_match = sample.evidence[..native_count].iter().any(|call| call.audio);
-                        detector.retire(&sample.finished_browser_calls, now, active);
+                        detector.retire(&sample.finished_calls, now, active);
                         if observed.iter().any(|item| item.chrome.is_some()) {
                             browser_recheck_until = Instant::now() + Duration::from_secs(10);
                         }

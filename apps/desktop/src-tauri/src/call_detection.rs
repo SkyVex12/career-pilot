@@ -75,7 +75,7 @@ pub(super) struct DetectionSample {
     pub notifications: bool,
     pub diagnostics: DetectionDiagnostics,
     #[cfg(windows)]
-    pub finished_browser_calls: Vec<String>,
+    pub finished_calls: Vec<String>,
 }
 #[derive(Default)]
 struct Tracked {
@@ -270,8 +270,8 @@ impl Detector {
             let c = self.calls.entry(key).or_insert(Tracked {
                 // Notification IDs can be reused by the next call. Never let an
                 // old popup response target that new occurrence after retirement.
-                id: if e.app == "Browser" {
-                    format!("call:{}:Browser", self.sequence)
+                id: if matches!(e.app.as_str(), "Browser" | "Zoom") {
+                    format!("call:{}:{}", self.sequence, e.app)
                 } else if e.call_phase.is_some() {
                     format!("call:{}:{}", self.sequence, e.key)
                 } else {
@@ -632,6 +632,20 @@ fn chrome_document(
     }
 }
 
+#[cfg(any(windows, test))]
+fn window_has_microphone(
+    pid: u32,
+    app: &str,
+    exe: &str,
+    input_pids: &BTreeSet<u32>,
+    audio_apps: &BTreeSet<String>,
+) -> bool {
+    // These clients can assign capture to a helper running the same executable.
+    // Emulators and Phone Link need an exact process match to keep instances separate.
+    input_pids.contains(&pid)
+        || (matches!(app, "Browser" | "Zoom" | "Teams" | "Slack" | "Discord") && audio_apps.contains(exe))
+}
+
 #[cfg(windows)]
 fn single_meeting_executable<'a>(
     audio_apps: &'a BTreeSet<String>,
@@ -648,8 +662,60 @@ fn single_meeting_executable<'a>(
     Some(exe)
 }
 
+/// Positive Windows meeting-window identities let Zoom reuse the same process
+/// for a new call without rearming on mute or hidden controls.
 #[cfg(windows)]
-pub(super) fn sample_for_apps(tracked_apps: &BTreeSet<String>) -> Result<DetectionSample, String> {
+#[derive(Default)]
+pub(super) struct ZoomMeetingWindows(BTreeMap<u32, BTreeSet<usize>>);
+
+#[cfg(windows)]
+impl ZoomMeetingWindows {
+    fn update(
+        &mut self,
+        observed: BTreeMap<u32, BTreeSet<usize>>,
+        inspection_limited: bool,
+        still_exists: impl Fn(u32, usize) -> bool,
+    ) -> Vec<String> {
+        if inspection_limited {
+            return Vec::new();
+        }
+        let mut finished = Vec::new();
+        self.0.retain(|pid, handles| {
+            handles.retain(|handle| still_exists(*pid, *handle));
+            if handles.is_empty() {
+                finished.push(format!("{pid}:Zoom"));
+            }
+            !handles.is_empty()
+        });
+        for (pid, handles) in observed {
+            self.0.entry(pid).or_default().extend(handles);
+        }
+        finished
+    }
+}
+
+#[cfg(windows)]
+fn zoom_window_still_exists(pid: u32, handle: usize) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow},
+    };
+    let hwnd = HWND(handle as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+    // A failed owner query is inconclusive. A recycled handle owned by
+    // another process cannot be the original Zoom meeting.
+    owner == 0 || owner == pid
+}
+
+#[cfg(windows)]
+pub(super) fn sample_for_apps(
+    tracked_apps: &BTreeSet<String>,
+    zoom_windows: &mut ZoomMeetingWindows,
+) -> Result<DetectionSample, String> {
     use windows::Win32::{
         System::{Com::*, Variant::VARIANT},
         UI::{Accessibility::*, Shell::*},
@@ -737,7 +803,8 @@ pub(super) fn sample_for_apps(tracked_apps: &BTreeSet<String>) -> Result<Detecti
             button_cache.SetAutomationElementMode(AutomationElementMode_None)?;
             button_cache.AddProperty(UIA_NamePropertyId)?;
             let mut evidence = Vec::new();
-            let mut finished_browser_calls = Vec::new();
+            let mut finished_calls = Vec::new();
+            let mut observed_zoom = BTreeMap::<u32, BTreeSet<usize>>::new();
             let mut diagnostics = DetectionDiagnostics {
                 microphone_active: Some(!input_pids.is_empty()),
                 microphone_apps: audio_apps
@@ -773,7 +840,8 @@ pub(super) fn sample_for_apps(tracked_apps: &BTreeSet<String>) -> Result<Detecti
                 };
                 // Idle, unrelated applications cannot establish a new call. A tracked call
                 // remains inspectable after muting so that silence never ends assistance.
-                if !audio_apps.contains(&exe) && !tracked_apps.contains(app) {
+                let microphone_active = window_has_microphone(pid, app, &exe, &input_pids, &audio_apps);
+                if !microphone_active && !tracked_apps.contains(app) {
                     continue;
                 }
                 diagnostics.inspected_windows += 1;
@@ -781,13 +849,17 @@ pub(super) fn sample_for_apps(tracked_apps: &BTreeSet<String>) -> Result<Detecti
                 // text, URL, title, chat, screenshot or accessibility action is read/invoked.
                 // Cached reads avoid hundreds of cross-process round trips and find deep
                 // browser controls without the old arbitrary 12-level cutoff.
-                let zoom_view = if exe == "zoom.exe" {
-                    window.CachedNativeWindowHandle().ok().and_then(zoom_meeting_view)
+                let zoom_surface = if exe == "zoom.exe" {
+                    window
+                        .CachedNativeWindowHandle()
+                        .ok()
+                        .and_then(|hwnd| zoom_meeting_view(hwnd).map(|view| (hwnd, view)))
                 } else {
                     None
                 };
+                let zoom_view = zoom_surface.as_ref().map(|(_, view)| view);
                 let mut names = BTreeSet::new();
-                if !zoom_view.as_ref().is_some_and(|view| view.visible_video && view.owns_toolbar) {
+                if !zoom_view.is_some_and(|view| view.visible_video && view.owns_toolbar) {
                     let buttons =
                         match window.FindAllBuildCache(TreeScope_Descendants, &controls, &button_cache) {
                             Ok(buttons) => buttons,
@@ -808,14 +880,7 @@ pub(super) fn sample_for_apps(tracked_apps: &BTreeSet<String>) -> Result<Detecti
                         }
                     }
                 }
-                let microphone_active = if app == "Browser" || exe == "zoom.exe" {
-                    // Both Chrome and Zoom can assign microphone input to another process of the same executable.
-                    audio_apps.contains(&exe)
-                } else {
-                    input_pids.contains(&pid)
-                };
-                let matched =
-                    windows_call_evidence(pid, &exe, app, &names, microphone_active, zoom_view.as_ref());
+                let matched = windows_call_evidence(pid, &exe, app, &names, microphone_active, zoom_view);
                 #[cfg(test)]
                 println!(
                     "Candidate app={app}, controls={}, microphone={microphone_active}, call_controls={}",
@@ -831,10 +896,13 @@ pub(super) fn sample_for_apps(tracked_apps: &BTreeSet<String>) -> Result<Detecti
                 if left_meet && matched.is_none() {
                     let window_key = chrome_window_key(pid, &window);
                     let tab = chrome_selected_tab(&automation, &window);
-                    finished_browser_calls
+                    finished_calls
                         .push(tab.map_or_else(|| window_key.clone(), |id| format!("{window_key}/{id}")));
                 }
                 if let Some(mut call) = matched {
+                    if let Some((hwnd, _)) = zoom_surface {
+                        observed_zoom.entry(pid).or_default().insert(hwnd.0 as usize);
+                    }
                     if exe == "chrome.exe" {
                         let page = ChromePage {
                             window_key: chrome_window_key(pid, &window),
@@ -861,7 +929,12 @@ pub(super) fn sample_for_apps(tracked_apps: &BTreeSet<String>) -> Result<Detecti
                     }
                 }
             }
-            Ok(DetectionSample { evidence, notifications, diagnostics, finished_browser_calls })
+            finished_calls.extend(zoom_windows.update(
+                observed_zoom,
+                diagnostics.inspection_limited,
+                zoom_window_still_exists,
+            ));
+            Ok(DetectionSample { evidence, notifications, diagnostics, finished_calls })
         }
     })();
     result.map_err(|e| e.to_string())
@@ -873,6 +946,42 @@ mod tests {
     fn e() -> Evidence {
         Evidence { key: "42:Zoom".into(), app: "Zoom".into(), audio: true, call_phase: None, chrome: None }
     }
+    #[cfg(windows)]
+    #[test]
+    fn zoom_reopens_in_the_same_process_after_the_previous_meeting_window_is_destroyed() {
+        for dismiss in [true, false] {
+            let mut d = Detector::default();
+            let mut windows = ZoomMeetingWindows::default();
+            let first = BTreeMap::from([(42, BTreeSet::from([11, 12]))]);
+            assert!(windows.update(first, false, |_, _| true).is_empty());
+            d.tick(0, &[e()], true, false);
+            let old = d.pending.as_ref().unwrap().id.clone();
+            if dismiss {
+                d.respond(&old, false).unwrap();
+            }
+
+            // Partial accessibility, hiding/muting, and closing one of several
+            // surfaces are insufficient to retire the occurrence.
+            let second = BTreeMap::from([(42, BTreeSet::from([13]))]);
+            assert!(windows.update(second.clone(), true, |_, _| false).is_empty());
+            assert!(windows.update(BTreeMap::new(), false, |_, h| h == 12).is_empty());
+            d.tick(1, &[Evidence { audio: false, ..e() }], true, false);
+            assert_eq!(d.pending.as_ref().map(|s| &s.id), (!dismiss).then_some(&old));
+
+            let finished = windows.update(second, false, |_, _| false);
+            assert_eq!(finished, ["42:Zoom"]);
+            d.retire(&finished, 2, false);
+            d.tick(2, &[e()], true, false);
+            let new = d.pending.as_ref().unwrap().id.clone();
+            assert_ne!(new, old);
+            assert!(d.respond(&old, false).is_none());
+            d.respond(&new, false).unwrap();
+            assert!(windows.update(BTreeMap::new(), false, |_, h| h == 13).is_empty());
+            d.tick(3, &[e()], true, false);
+            assert!(d.pending.is_none());
+        }
+    }
+
     #[test]
     fn requires_specific_controls_not_identity_or_media() {
         assert_eq!(app_name("zoom.exe"), Some("Zoom"));
@@ -912,6 +1021,41 @@ mod tests {
             assert_eq!((offer.platform.as_str(), offer.kind), (expected, "start"), "{exe}");
         }
         assert!(app_name("unknown.exe").is_none());
+    }
+
+    #[test]
+    fn capture_in_a_matching_meeting_helper_can_confirm_a_call() {
+        let input_pids = BTreeSet::from([40]);
+        let window_pid = 75;
+        let media = BTreeSet::from(["mute".into(), "play".into()]);
+        for (exe, leave) in [
+            ("teams.exe", "leave"),
+            ("ms-teams.exe", "hang up"),
+            ("slack.exe", "leave huddle"),
+            ("discord.exe", "disconnect"),
+        ] {
+            let app = app_name(exe).unwrap();
+            let audio_apps = BTreeSet::from([exe.to_owned()]);
+            let mic = window_has_microphone(window_pid, app, exe, &input_pids, &audio_apps);
+            let controls = BTreeSet::from(["mute".into(), leave.into()]);
+            let call = windows_call_evidence(window_pid, exe, app, &controls, mic, None).unwrap();
+            let mut detector = Detector::default();
+            detector.tick(0, std::slice::from_ref(&call), true, false);
+            detector.tick(5, &[call], true, false);
+            assert_eq!(detector.pending.unwrap().platform, app);
+            assert!(windows_call_evidence(window_pid, exe, app, &media, mic, None).is_none());
+        }
+        let classic_teams = BTreeSet::from(["teams.exe".into()]);
+        for exe in ["slack.exe", "ms-teams.exe"] {
+            let app = app_name(exe).unwrap();
+            assert!(!window_has_microphone(window_pid, app, exe, &input_pids, &classic_teams));
+        }
+        for exe in ["dnplayer.exe", "hd-player.exe", "phoneexperiencehost.exe", "whatsapp.exe"] {
+            let app = app_name(exe).unwrap();
+            let audio_apps = BTreeSet::from([exe.to_owned()]);
+            assert!(!window_has_microphone(window_pid, app, exe, &input_pids, &audio_apps), "{exe}");
+            assert!(window_has_microphone(40, app, exe, &input_pids, &audio_apps), "{exe}");
+        }
     }
 
     #[cfg(windows)]
@@ -1157,7 +1301,7 @@ mod tests {
         let mut d = Detector::default();
         d.tick(0, &[e()], true, false);
         d.tick(5, &[e()], true, false);
-        d.respond("42:Zoom", true);
+        d.respond(&d.pending.as_ref().unwrap().id.clone(), true);
         let mut muted = e();
         muted.audio = false;
         d.tick(200, &[muted], true, true);
@@ -1175,7 +1319,7 @@ mod tests {
         assert!(d.pending.is_none());
         d.tick(10, &[e()], true, false);
         assert_eq!(d.pending.as_ref().unwrap().kind, "start");
-        d.respond("42:Zoom", true);
+        d.respond(&d.pending.as_ref().unwrap().id.clone(), true);
         d.tick(131, &[], true, true);
         assert_eq!(d.pending.as_ref().unwrap().kind, "end");
         d.tick(132, &[], false, true);
@@ -1191,7 +1335,7 @@ mod tests {
         d.defer_pending();
         d.tick(10, &[e()], true, false);
         assert!(d.pending.is_some());
-        d.respond("42:Zoom", false);
+        d.respond(&d.pending.as_ref().unwrap().id.clone(), false);
         d.defer_pending();
         d.tick(15, &[e()], true, false);
         assert!(d.pending.is_none());
@@ -1201,7 +1345,7 @@ mod tests {
         let mut d = Detector::default();
         d.tick(0, &[e()], true, false);
         d.tick(5, &[e()], true, false);
-        d.respond("42:Zoom", false);
+        d.respond(&d.pending.as_ref().unwrap().id.clone(), false);
         d.tick(10, &[e()], false, false);
         d.tick(15, &[e()], true, false);
         assert!(d.pending.is_none());
@@ -1521,7 +1665,7 @@ mod tests {
         let mut d = Detector::default();
         d.tick(0, &[e()], true, false);
         d.tick(5, &[e()], true, false);
-        d.respond("42:Zoom", true).unwrap();
+        d.respond(&d.pending.as_ref().unwrap().id.clone(), true).unwrap();
         d.tick(125, &[], true, true);
         let end_id = d.pending.as_ref().unwrap().id.clone();
         d.defer_end_review(126);
@@ -1591,7 +1735,7 @@ mod tests {
         let mut d = Detector::default();
         d.tick(0, &[e()], true, false);
         d.tick(5, &[e()], true, false);
-        d.respond("42:Zoom", true).unwrap();
+        d.respond(&d.pending.as_ref().unwrap().id.clone(), true).unwrap();
         d.tick(6, &[hushed(CallPhase::Active)], true, true);
         d.tick(200, &[], true, true);
         assert!(d.pending.is_none());
@@ -1631,7 +1775,7 @@ mod host_diagnostics {
     #[ignore = "requires an interactive Windows desktop; diagnostic only, not call certification"]
     fn windows_accessibility_sample() {
         let started = std::time::Instant::now();
-        let sample = super::sample_for_apps(&Default::default()).unwrap();
+        let sample = super::sample_for_apps(&Default::default(), &mut Default::default()).unwrap();
         println!("First-call sample duration: {}ms", started.elapsed().as_millis());
         println!("Native call diagnostic: {:?}", sample.diagnostics);
         println!("Active microphone matches: {}", sample.evidence.iter().filter(|e| e.audio).count());
