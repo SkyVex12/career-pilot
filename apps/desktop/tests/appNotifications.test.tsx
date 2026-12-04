@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { emit } from "@tauri-apps/api/event";
 import { expect, it, vi } from "vitest";
-import { ServerNotification, UpdateNotification } from "../src/AppNotifications";
+import { QuitNotification, ServerNotification, UpdateNotification } from "../src/AppNotifications";
 import { GuestInvitationProvider } from "../src/GuestInvitations";
 import { ASSIST_INVITATION_CHANNEL, type AssistInvitationMessage } from "../src/assistInvitationChannel";
 import { GuestInvites } from "../src/seats";
@@ -123,4 +123,28 @@ it("shows CoRuby progress again when a dismissed download starts installing", as
   expect(await screen.findByRole("region", { name: "App update" })).toHaveTextContent("Updating to 1.2.3… CoRuby will restart shortly.");
   expect(screen.getByRole("progressbar", { name: "App update progress" })).not.toHaveAttribute("aria-valuenow");
   expect(screen.queryByRole("button", { name: /restart/i })).not.toBeInTheDocument();
+});
+
+it("keeps an explicit Exit failure actionable in the foreground while notifications are quiet", async () => {
+  let attempts = 0;
+  ipc.handle("quit_app", () => { if (++attempts === 1) throw "The server is still unavailable"; });
+  const tree = (quiet: boolean) => <ToastProvider quiet={quiet}><QuitNotification /></ToastProvider>;
+  const view = render(tree(true));
+  await act(() => emit("copilot://quit-error", "The session could not be ended"));
+  const dialog = await screen.findByRole("dialog", { name: "Could not exit CoRuby" });
+  expect(within(dialog).getByRole("alert")).toHaveTextContent("The session could not be ended");
+  expect(dialog.closest(".ui-toast-viewport")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Try Exit again" }));
+  await within(dialog).findByText("The server is still unavailable");
+  view.rerender(tree(false));
+  expect(dialog).toBeVisible();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Keep CoRuby open" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(attempts).toBe(1);
+  await act(() => emit("copilot://quit-error", "Please retry"));
+  const notice = await screen.findByRole("region", { name: "Could not end the session" });
+  expect(notice.closest(".ui-toast-viewport")).not.toBeNull();
+  fireEvent.click(within(notice).getByRole("button", { name: "Try Exit again" }));
+  await waitFor(() => expect(notice).not.toBeInTheDocument());
+  expect(attempts).toBe(2);
 });

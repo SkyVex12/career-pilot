@@ -144,7 +144,11 @@ export function StatusBadge({ s }: { s: SessionView }) {
 export default function Overlay() {
   const [session, dispatch] = useSession();
   const quiet = useSessionNotificationQuiet(session.running);
-  return <ToastProvider quiet={quiet} persistent={<QuitNotification />}><OverlayContent s={session} dispatch={dispatch} />{!quiet && <OverlayInvitationNotices />}</ToastProvider>;
+  return <ToastProvider quiet={quiet}>
+    <QuitNotification />
+    <OverlayContent s={session} dispatch={dispatch} />
+    {!quiet && <OverlayInvitationNotices />}
+  </ToastProvider>;
 }
 
 function OverlayInvitationNotices() {
@@ -445,7 +449,7 @@ function AskBox({ disabled }: { disabled: boolean }) {
       <IconButton label="Capture screenshot" icon={<Icon name="monitor" size={16} />} size="sm" disabled={disabled || busy || shots.length >= 6} onClick={() => void run(api.codingAddShot)} />
       <input className="ov-ask-input" aria-label="Question" value={text} disabled={disabled || busy} onChange={e => setText(e.target.value)} placeholder={disabled ? "No session running" : "Ask anything…"} />
       <button type="submit" className="ov-ask-btn" disabled={disabled || busy} title={!text.trim() && shots.length ? "Answer from screenshots" : undefined}>{text.trim() ? "Ask" : "Answer"}</button>
-      {error && <Banner tone="danger">{error}</Banner>}
+      {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}
     </form>
   </div>;
 }

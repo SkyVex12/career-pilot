@@ -368,7 +368,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   );
 
   return (
-    <ToastProvider quiet={notificationQuiet} persistent={<><QuitNotification /><ServerNotification /><UpdateNotification update={update} running={session.running} /></>}>
+    <ToastProvider quiet={notificationQuiet} persistent={<><ServerNotification /><UpdateNotification update={update} running={session.running} /></>}>
+      <QuitNotification />
       <HostControlRequests s={session} />
       <Shell
         tab={tab}

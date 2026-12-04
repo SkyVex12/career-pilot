@@ -52,3 +52,22 @@ it("uses the current native session state on load and ignores superseded reads o
   await act(() => emit("copilot://session-notification-quiet", false));
   expect(await screen.findByText("Connection notice")).toBeVisible();
 });
+
+it("keeps quiet through a delayed release or a failed refresh until native confirms inactivity", async () => {
+  let nextRead: () => boolean | Promise<boolean> = () => true;
+  ipc.handle("session_notification_quiet", () => nextRead());
+  render(<Workspace />);
+  await act(() => emit("copilot://session-notification-quiet", true));
+  let release!: (busy: boolean) => void;
+  nextRead = () => new Promise<boolean>(resolve => { release = resolve; });
+  await act(() => emit("copilot://session-notification-quiet", false));
+  expect(screen.queryByText("Connection notice")).toBeNull();
+  await act(async () => release(true));
+  expect(screen.queryByText("Connection notice")).toBeNull();
+  nextRead = () => { throw Error("IPC disconnected"); };
+  await act(() => emit("copilot://session-notification-quiet", false));
+  expect(screen.queryByText("Connection notice")).toBeNull();
+  nextRead = () => false;
+  fireEvent.focus(window);
+  expect(await screen.findByText("Connection notice")).toBeVisible();
+});

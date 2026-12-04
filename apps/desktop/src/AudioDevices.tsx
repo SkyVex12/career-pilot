@@ -109,7 +109,7 @@ export function DevicePickers({ settings, onSaved, running = false, layout = "st
       {showEcho && <Switch label="Echo cancellation" hint="Removes the session's sound from the microphone. Needed without headphones." hintMode="tooltip" checked={echo} disabled={disabled} onChange={value => void pick({ key: "echo_cancellation", value })} />}
       {running && capturesAudio === false && <p className="ui-field-hint">This session does not capture audio on this computer.</p>}
       {saving && <span role="status" className={layout === "overlay" ? "ui-visually-hidden" : "ui-field-hint"}>{running ? "Updating live audio…" : "Saving audio settings…"}</span>}
-      {error && <Banner tone="danger">{error}</Banner>}
+      {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}
     </div>
   );
 }

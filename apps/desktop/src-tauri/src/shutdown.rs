@@ -63,10 +63,15 @@ pub(crate) async fn quit(app: &AppHandle) -> Res<()> {
         }
         // A failed end remains retryable instead of silently orphaning a live call.
         let _ = crate::background::open(app);
-        if app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+        // All windows were hidden before cleanup. Only the one restored for this
+        // explicit Exit attempt should ask the user whether to retry.
+        let target = if app.get_webview_window("overlay").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+            "overlay"
+        } else {
             let _ = app.emit_to("main", crate::OPEN_CALL_EVENT, ());
-        }
-        let _ = app.emit("copilot://quit-error", error);
+            "main"
+        };
+        let _ = app.emit_to(target, "copilot://quit-error", error);
     }
     result
 }

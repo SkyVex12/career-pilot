@@ -432,7 +432,7 @@ describe("the guest panel", () => {
     expect(savedInviteCaps()).toEqual(["note", "voice", "device.view"]);
   });
 
-  it("floats a screen permission error with the affected guest identified", async () => {
+  it("shows a screen permission error inline for the affected guest during the session", async () => {
     ipc.api("GET", /^\/sessions\/s1\/seats$/, () => ({ seats: [], voice: true, screen: true }));
     ipc.api("PATCH", /^\/sessions\/s1\/seats\/.+$/, () => {
       throw "Screen access could not be updated. (HTTP 422)";
@@ -444,7 +444,8 @@ describe("the guest panel", () => {
     await userEvent.click(screen.getByRole("option", { name: "View screen" }));
     const notice = (await screen.findByText("Could not update access for Blue Angel")).closest("[role=alert]")!;
     expect(notice).toHaveTextContent("Screen access could not be updated.");
-    expect(notice.closest(".ui-toast-viewport")).not.toBeNull();
+    expect(notice.closest(".ui-toast-viewport")).toBeNull();
+    expect(card).toContainElement(notice);
   });
 
   it("the host's Stop takes the guest's Control away, so it stays stopped until given again", async () => {

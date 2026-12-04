@@ -37,9 +37,11 @@ export function useSessionNotificationQuiet(running = false) {
     };
     const subscription = listen<boolean>("copilot://session-notification-quiet", ({ payload }) => {
       if (!active) return;
-      ++revision;
-      known = true;
-      setNative(payload);
+      // A release may arrive behind a new session's start. Only a current read can unmute.
+      if (payload) {
+        known = true;
+        setNative(true);
+      }
       void refresh();
     });
     void subscription.catch(() => {}).then(() => { if (active) void refresh(); });
