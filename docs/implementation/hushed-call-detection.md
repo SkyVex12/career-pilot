@@ -9,9 +9,9 @@ This is not yet a verified real-Hushed integration. Hushed explicitly does not s
 Use a desktop build containing the Telecom detector. The new local Windows preview is named `.implementation/artifacts/windows/CareerPilot-hushed-telecom-preview.exe`; its [build/test receipt](evidence/hushed-telecom-2026-11-20.json) records the source revision and checksum. Exit the existing Career Pilot process using its tray **Exit completely** action before opening the preview; closing the window can leave the older process running. The unsigned preview preserves existing settings. The earlier [notification-only preview receipt](evidence/hushed-call-detection-2026-11-20.json) does not validate the Telecom implementation.
 
 1. Start the LDPlayer instance containing Hushed and enable **local ADB** in LDPlayer. Identify the intended instance yourself; Career Pilot does not infer an instance from its display name.
-2. In Career Pilot desktop settings, open **Background**. Turn on **Suggest assistance for detected calls**, leave **Pause call suggestions** off, and enable **LDPlayer** under **Applications**.
+2. In Career Pilot desktop settings, open **Background**. Turn on **Suggest assistance for detected calls** and leave **Pause notifications** off.
 3. Expand **Hushed in LDPlayer**. Check the full **LDPlayer ADB executable** path. Use an existing `adb.exe` from LDPlayer or the Android SDK; a suggested path is only a starting value.
-4. Click **Find emulators** and select the intended connected instances, up to four. Enable **Detect Hushed calls**, then click **Save Hushed detection**. Editing the form or finding devices does not save the configuration.
+4. Click **Find emulators** and select the intended connected instances, up to four. Save the selection to use Hushed call detection. To disconnect, clear the selected emulators and save again.
 5. Click **Check detection** to read the latest background result. Keep Career Pilot running; enable **Keep running in the background** if you want closing its main window to leave detection available.
 
 If the instance is missing, expand **Connect a local emulator**, enter its explicit `127.0.0.1:PORT` address, and click **Connect local emulator**. Then select it and save. LDPlayer documents `PORT = 5555 + instance index × 2`: index 0 uses `5555`, index 1 uses `5557`. Verify the index in LDPlayer's instance manager or its documented listing commands. See the [official LDPlayer command-line guide](https://jp.ldplayer.net/support/ldconsole-command-line-guide.html).
@@ -26,7 +26,7 @@ Telecom process identity and emulator boot identity are both checked before and 
 
 When a registered Hushed Telecom provider has not been established, the notification fallback can recognize the framework `android.app.Notification$CallStyle` template with integer `android.callType`: `1` for incoming, `2` for ongoing. A tracked Telecom occurrence stays protected through an unknown Telecom sample. Screening notifications (`3`), malformed metadata, and unsupported formats do not produce a call prompt. Message, missed-call, voicemail, and group-summary notifications are excluded.
 
-When this mode is enabled, Hushed call metadata replaces generic LDPlayer microphone/control inference to avoid duplicate prompts. Other applications keep their existing detectors. Global pause, per-application settings, Windows notification suppression, and an already active Career Pilot session still apply. The prompt appears on the Windows desktop.
+With an emulator configured, Career Pilot uses Hushed call metadata for LDPlayer to avoid duplicate prompts. Saving an empty selection restores generic LDPlayer detection. Global pause, Windows notification suppression, and an active assistance session still apply. The prompt appears on the Windows desktop.
 
 The detector does not capture audio or save caller details, messages, or raw Telecom/notification dumps. Dumps are bounded and parsed transiently; diagnostics retain state and counts. Detecting a call does not establish that desktop capture can hear the emulator; validate audio routing separately when starting assistance.
 
@@ -44,7 +44,7 @@ The worker waits five seconds between checks. ADB commands have a 1.5-second tim
 | Unavailable / configuration error | Check the ADB executable, selected serial, local connection setting, and running instance. |
 | Unsupported | Current call metadata cannot establish call state. Start assistance manually and retain this as an unverified compatibility case. |
 | Partial | At least one selected instance works while another is unavailable, lacks Hushed, or has an unsupported format. Check each instance separately. |
-| Disabled | Enable the saved Hushed configuration and its global/application suggestion settings. |
+| Disabled | Save a local emulator selection and check that call suggestions are on and unpaused. |
 
 ## Evidence and remaining real-call validation
 
@@ -58,6 +58,6 @@ Record the Hushed, LDPlayer, Android, and Career Pilot versions, the selected in
 - Dismiss a prompt, receive consecutive calls, and try a missed call. Confirm dismissals remain dismissed and the next real call can prompt again; include short gaps to expose polling limits.
 - Receive SMS and voicemail notifications. They must not create call prompts.
 - Disconnect/reconnect local ADB, restart the emulator, then repeat with two selected instances and overlapping calls. Check unavailable/partial status, recovery, separate call identities, and fresh identity after restart.
-- Repeat with suggestions paused, LDPlayer disabled, Windows notifications suppressed, and an active Career Pilot session. Confirm those controls suppress new-call prompts.
+- Repeat with call suggestions turned off or paused, Windows notifications suppressed, and an active Career Pilot session. Confirm those controls suppress new-call prompts.
 
 Record parser/unit results, native synthetic fixture results, and actual Hushed call results separately, including failures and missing observations. A complete real-Hushed incoming/answer/end trial remains required before describing this integration as reliable.

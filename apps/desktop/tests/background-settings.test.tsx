@@ -12,7 +12,7 @@ it.each([
   ["disabled", "Call suggestions are off"], ["paused", "Call suggestions are paused"],
   ["waiting_microphone", "Waiting for microphone activity"], ["no_call_controls", "No supported call controls found"],
   ["notifications_suppressed", "System notification settings or Focus"], ["active_session", "already running a session"],
-  ["suggestion_pending", "suggestion is waiting"], ["app_disabled", "application's call suggestions are disabled"],
+  ["suggestion_pending", "suggestion is waiting"],
   ["error", "native check failed"], ["unavailable", "unavailable on this system"],
   ["watching_hushed", "Watching for Hushed call activity. Microphone activity is not required."],
 ])("explains %s without starting capture", async (state, message) => {
@@ -46,6 +46,15 @@ it("lets Windows users pause timed event reminders even when call detection is u
   } finally { platform.mockRestore(); }
 });
 
+it("uses one call suggestion setting for all supported apps", async () => {
+  setup("watching");
+  render(<BackgroundSettings />);
+  expect(await screen.findByRole("switch", { name: "Suggest assistance for detected calls" })).toBeChecked();
+  expect(screen.getByRole("switch", { name: /^Pause (?:call suggestions|notifications)$/ })).not.toBeChecked();
+  expect(screen.getByText(/calls in any supported app/i)).toBeVisible();
+  expect(screen.queryByText("Applications", { selector: "summary" })).not.toBeInTheDocument();
+  expect(ipc.calls.map(call => call.cmd)).toEqual(["background_status"]);
+});
 it("shows native transport failure and allows retry", async () => {
   setup("watching"); ipc.handle("background_detection_status", () => { throw new Error("native unavailable"); });
   render(<BackgroundSettings />); fireEvent.click(await screen.findByRole("button", { name: "Check detection" }));

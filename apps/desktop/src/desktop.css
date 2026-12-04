@@ -213,7 +213,6 @@ body:has(.shell-content:not([hidden]) .session-window:not([data-mini="full"])) .
 .settings-rows > .ui-switch-row + .ui-switch-row { border-top:1px solid var(--border); }
 .detection-check { display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px; }
 .detection-check p { margin:0; }
-.detection-apps { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 24px; }
 .background-settings .ui-field-hint { margin-block:0;line-height:20px; }
 .background-settings .hushed-settings { margin:0; }
 .companion-displays { margin-bottom:16px; }
@@ -228,7 +227,6 @@ body:has(.shell-content:not([hidden]) .session-window:not([data-mini="full"])) .
   #root .desktop-workspace .settings-link { width:auto;white-space:nowrap; }
 }
 @media(max-width:520px) {
-  .detection-apps { grid-template-columns:minmax(0,1fr); }
   #root .desktop-workspace .settings-nav ul { width:100%;flex-wrap:wrap;gap:8px; }
   #root .desktop-workspace .settings-link { padding-inline:8px; }
 }

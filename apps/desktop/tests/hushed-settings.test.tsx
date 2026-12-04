@@ -13,16 +13,22 @@ function form(overrides: Partial<Parameters<typeof HushedDetectionSettings>[0]> 
   return { ...view, onSave };
 }
 
-it("keeps opt-in edits local until an explicitly validated save", async () => {
-  const { onSave } = form();
-  expect(ipc.calls).toHaveLength(0);
-  fireEvent.click(screen.getByRole("switch", { name: "Detect Hushed calls" }));
-  fireEvent.change(screen.getByLabelText("LDPlayer ADB executable"), { target: { value: `${adb}x` } });
-  expect(ipc.calls).toHaveLength(0);
+it("connects previously inactive saved devices after validating the ADB path", async () => {
+  const { onSave } = form({ preferences: { ...preferences, serials: ["emulator-5554"] } });
+  expect(screen.getByRole("checkbox", { name: "emulator-5554" })).toBeChecked();
+  const save = screen.getByRole("button", { name: "Save Hushed detection" });
+  expect(save).toBeEnabled();
+  expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  const executable = screen.getByLabelText("LDPlayer ADB executable");
+  fireEvent.change(executable, { target: { value: " " } });
+  fireEvent.click(save);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Enter the full path");
   expect(onSave).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Save Hushed detection" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("select at least one");
-  expect(onSave).not.toHaveBeenCalled();
+  fireEvent.change(executable, { target: { value: adb } });
+  fireEvent.click(save);
+  expect(await screen.findByRole("status")).toHaveTextContent("settings saved");
+  expect(onSave).toHaveBeenCalledExactlyOnceWith({ enabled: true, adb_path: adb, serials: ["emulator-5554"] });
+  expect(ipc.calls).toHaveLength(0);
 });
 
 it("finds devices only on demand, limits selection to four, and saves the explicit selection", async () => {
@@ -34,7 +40,6 @@ it("finds devices only on demand, limits selection to four, and saves the explic
   expect(onSave).not.toHaveBeenCalled();
   for (const serial of ["emulator-5554", "emulator-5556", "emulator-5558", "emulator-5560"]) fireEvent.click(screen.getByRole("checkbox", { name: serial }));
   expect(screen.getByRole("checkbox", { name: "emulator-5562" })).toBeDisabled();
-  fireEvent.click(screen.getByRole("switch", { name: "Detect Hushed calls" }));
   fireEvent.click(screen.getByRole("button", { name: "Save Hushed detection" }));
   expect(await screen.findByRole("status")).toHaveTextContent("settings saved");
   expect(onSave).toHaveBeenCalledExactlyOnceWith({ enabled: true, adb_path: adb, serials: ["emulator-5554", "emulator-5556", "emulator-5558", "emulator-5560"] });
@@ -97,9 +102,10 @@ it("does not save or perform another command when an unmounted scan completes", 
 it("does not report success after a rejected preference save", async () => {
   const onSave = vi.fn(async () => false);
   form({ preferences: { ...preferences, enabled: true, serials: ["emulator-5554"] }, onSave });
-  fireEvent.click(screen.getByRole("switch", { name: "Detect Hushed calls" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "emulator-5554" }));
   fireEvent.click(screen.getByRole("button", { name: "Save Hushed detection" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("settings were not saved");
+  expect(onSave).toHaveBeenCalledExactlyOnceWith({ enabled: false, adb_path: adb, serials: [] });
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
 });
 
@@ -118,26 +124,28 @@ it.each(["immediate", "deferred"])("retains unsaved Hushed edits when unrelated 
   // Settle the asynchronous status load and draft initialization before editing.
   await act(async () => { render(<BackgroundSettings />); });
   fireEvent.click(screen.getByText("Hushed in LDPlayer"));
-  const detect = screen.getByRole("switch", { name: "Detect Hushed calls" });
+  ipc.handle("background_hushed_devices", () => ["emulator-5554"]);
+  fireEvent.click(screen.getByRole("button", { name: "Find emulators" }));
+  const emulator = await screen.findByRole("checkbox", { name: "emulator-5554" });
   const executable = screen.getByLabelText("LDPlayer ADB executable");
   const pause = screen.getByRole("switch", { name: "Pause call suggestions" });
-  fireEvent.click(detect);
-  expect(detect).toBeChecked();
+  fireEvent.click(emulator);
+  expect(emulator).toBeChecked();
   fireEvent.change(executable, { target: { value: "D:\\LDPlayer\\adb.exe" } });
   expect(executable).toHaveValue("D:\\LDPlayer\\adb.exe");
   fireEvent.click(pause);
-  expect(detect).toBeChecked();
+  expect(emulator).toBeChecked();
   expect(executable).toHaveValue("D:\\LDPlayer\\adb.exe");
   if (response === "deferred") {
     expect(pause).toBeDisabled();
-    expect(detect).toBeDisabled();
+    expect(emulator).toBeDisabled();
   }
   expect(ipc.calls.find(call => call.cmd === "background_set_preferences")?.args).toEqual({ preferences: { ...background.preferences, suggestions_paused: true } });
   await act(async () => { if (response === "deferred") finishSave(); });
   expect(screen.getByRole("switch", { name: "Pause call suggestions" })).toBeChecked();
   expect(screen.getByRole("switch", { name: "Pause call suggestions" })).toBeEnabled();
-  expect(screen.getByRole("switch", { name: "Detect Hushed calls" })).toBeChecked();
-  expect(screen.getByRole("switch", { name: "Detect Hushed calls" })).toBeEnabled();
+  expect(emulator).toBeChecked();
+  expect(emulator).toBeEnabled();
   expect(screen.getByLabelText("LDPlayer ADB executable")).toHaveValue("D:\\LDPlayer\\adb.exe");
 });
 
@@ -149,9 +157,9 @@ it("explains Windows support and shows separate Hushed detection diagnostics", (
   expect(ipc.calls).toHaveLength(0);
 });
 
-it("integrates an explicit Hushed save without enabling global suggestions or changing application exclusions", async () => {
+it("saves Hushed devices while global call suggestions are off and paused", async () => {
   const background = {
-    preferences: { launch_at_login: false, keep_running: true, suggestions_paused: true, call_suggestions: false, disabled_apps: ["LDPlayer"], hushed: preferences },
+    preferences: { launch_at_login: false, keep_running: true, suggestions_paused: true, call_suggestions: false, hushed: preferences },
     call_detection_available: true, hushed_supported: true, hushed_adb_default: adb, limitation: "",
   };
   ipc.handle("background_status", () => background);
@@ -162,7 +170,6 @@ it("integrates an explicit Hushed save without enabling global suggestions or ch
   fireEvent.click(await screen.findByText("Hushed in LDPlayer"));
   fireEvent.click(screen.getByRole("button", { name: "Find emulators" }));
   fireEvent.click(await screen.findByRole("checkbox", { name: "emulator-5554" }));
-  fireEvent.click(screen.getByRole("switch", { name: "Detect Hushed calls" }));
   fireEvent.click(screen.getByRole("button", { name: "Save Hushed detection" }));
   expect(await screen.findByText(/Hushed detection settings saved/)).toBeInTheDocument();
   expect(ipc.calls.find(call => call.cmd === "background_set_preferences")?.args).toEqual({ preferences: {

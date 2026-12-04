@@ -4,7 +4,7 @@ import { inTauri } from "./api";
 import { isWindows } from "./platform";
 import { Badge, Banner, Button, Card, SkeletonList, Switch } from "./ui";
 import { HushedDetectionSettings, type HushedDetectionStatus, type HushedPreferences } from "./HushedDetectionSettings";
-export type BackgroundStatus = { preferences: { launch_at_login: boolean; keep_running: boolean; suggestions_paused: boolean; call_suggestions?: boolean; disabled_apps?: string[]; hushed?: HushedPreferences }; background_start: boolean; launch_at_login_supported: boolean; login_entry_present: boolean; call_detection_available: boolean; accessibility_required?: boolean; hushed_supported?: boolean; hushed_adb_default?: string; limitation: string };
+export type BackgroundStatus = { preferences: { launch_at_login: boolean; keep_running: boolean; suggestions_paused: boolean; call_suggestions?: boolean; hushed?: HushedPreferences }; background_start: boolean; launch_at_login_supported: boolean; login_entry_present: boolean; call_detection_available: boolean; accessibility_required?: boolean; hushed_supported?: boolean; hushed_adb_default?: string; limitation: string };
 export type DetectionStatus = {
   state: string; last_checked_unix_ms: number | null; error: string | null; presentation_error: string | null;
   pending: { platform: string; kind: string } | null;
@@ -22,10 +22,9 @@ function detectionMessage(value: DetectionStatus): string {
     active_session: "CoRuby is already running a session. A new-call prompt is suppressed.",
     notifications_suppressed: "System notification settings or Focus are suppressing call prompts. Allow notifications, then check again.",
     suggestion_pending: `${value.pending?.platform || "A call"} detected. A suggestion is waiting for your response.`,
-    app_disabled: "This application's call suggestions are disabled. Enable it under Applications.",
-    waiting_microphone: "Waiting for microphone activity. Join the call and enable its microphone, then check again.",
-    no_call_controls: "No supported call controls found. Keep the call window open, then check again.",
-    watching: "Watching for a supported call. Checks run every five seconds.",
+    waiting_microphone: "Waiting for microphone activity. Turn on the microphone in your call app, then check again.",
+    no_call_controls: "No supported call controls found. Keep the microphone and call buttons visible, then check again.",
+    watching: "Watching for a supported call.",
     watching_hushed: "Watching for Hushed call activity. Microphone activity is not required.",
   };
   return messages[value.state] || "Detection status is unavailable. Check again to retry.";
@@ -60,7 +59,7 @@ export function BackgroundSettings() {
       const next = await invoke<DetectionStatus>("background_detection_status");
       if (!alive.current || current !== revision.current) return;
       setDetection(next);
-      // One delayed cached read lets the native five-second poll finish without extra scans.
+      // Read the cached status again after the native worker has had time to check.
       if (next?.state === "checking" && !followup) retryTimer.current = setTimeout(() => { if (alive.current) void checkDetection(true); }, 5500);
     } catch (e) { if (alive.current && current === revision.current) setDetectionError(`Detection could not be checked: ${String(e)}. Try again.`); }
     finally { if (alive.current && current === revision.current) setChecking(false); }
@@ -92,7 +91,8 @@ export function BackgroundSettings() {
       <Switch label="Keep running in the background" hint="Keep call suggestions available after closing the window." checked={value.preferences.keep_running} disabled={busy} onChange={on => void save({ keep_running: on })} />
     </div></Card>
     <Card title="Call suggestions" actions={<Badge tone="neutral" icon={false}>Experimental</Badge>}><div className="ui-stack">
-      <p className="ui-field-hint">Get a prompt when a supported call is detected. You choose when to start assistance.</p>
+      <p className="ui-field-hint">Get a prompt for calls in any supported app. You choose when to start assistance.</p>
+      {value.call_detection_available && !value.accessibility_required && <p className="ui-field-hint">In Google Meet, CoRuby shows one prompt as soon as it detects Chrome using the microphone with the microphone button and “Join now”, “Ask to join”, or “Leave call” visible. The prompt closes after 20 seconds. Detection checks button labels and microphone activity locally, without capturing your screen or recording audio.</p>}
       {value.accessibility_required && <><Button disabled={busy} onClick={()=>{setBusy(true);void invoke<boolean>("background_request_permissions").then(granted=>setError(granted ? null : "Enable notifications and Accessibility in System Settings, then return here.")).catch(e=>setError(String(e))).finally(()=>setBusy(false));}}>Allow macOS call suggestions</Button><p className="ui-field-hint">Accessibility reads call controls only. Notifications use macOS permissions and Focus settings. No screen recording permission is needed.</p></>}
       <div className="settings-rows">
         <Switch label="Suggest assistance for detected calls" checked={value.preferences.call_suggestions ?? false} disabled={busy || !value.call_detection_available} onChange={on => void save({ call_suggestions: on })} />
@@ -106,7 +106,6 @@ export function BackgroundSettings() {
       {detectionError ? <Banner tone="danger">{detectionError}</Banner> : detection && <Banner tone={detection.state === "error" || detection.state === "notifications_suppressed" ? "warning" : "neutral"}>{detectionMessage(detection)}{detection.diagnostics?.inspection_limited && " The call controls could not all be checked. Keep the call window visible and check again."}</Banner>}
       <details className="ui-disclosure"><summary>Detection support</summary><div className="ui-disclosure-body"><p className="ui-field-hint">{value.limitation}</p></div></details>
       <HushedDetectionSettings preferences={value.preferences.hushed} defaultAdb={value.hushed_adb_default} supported={value.hushed_supported ?? false} disabled={busy} detection={detection?.hushed} onSave={preferences => save({ hushed: preferences })} />
-      {value.call_detection_available && value.preferences.call_suggestions && <details className="ui-disclosure"><summary>Applications</summary><div className="ui-disclosure-body ui-stack"><div className="detection-apps">{["Zoom","Teams","Slack","Discord","WhatsApp","Browser","BlueStacks","LDPlayer","Phone Link", ...(value.accessibility_required ? ["FaceTime"] : [])].map(app=><Switch key={app} label={app} checked={!(value.preferences.disabled_apps ?? []).includes(app)} disabled={busy} onChange={on=>void save({disabled_apps:on ? (value.preferences.disabled_apps ?? []).filter(v=>v!==app) : [...(value.preferences.disabled_apps ?? []),app]})} />)}</div><p className="ui-field-hint">Experimental English call controls. Incoming calls and phone-side audio are not certified. Windows notification state and paused suggestions suppress prompts.</p></div></details>}
     </div></Card>
   </div>;
 }
