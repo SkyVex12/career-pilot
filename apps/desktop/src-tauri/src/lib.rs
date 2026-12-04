@@ -24,8 +24,10 @@ mod release;
 mod remote;
 #[cfg(any(target_os = "macos", test))]
 mod remote_macos;
-#[cfg(windows)]
 mod session_feedback;
+mod session_notifications;
+#[cfg(windows)]
+use session_notifications::notifications_blocked as session_notifications_blocked;
 mod settings;
 mod shots;
 mod shutdown;
@@ -1522,6 +1524,7 @@ async fn launch(
     if state.seat.lock().unwrap().is_some() {
         return Err("Stop assisting before you start your own session.".into());
     }
+    let notification_lease = session_notifications::SessionLease::begin(&app).await;
     let tokens = state.api_tokens()?;
     #[cfg(windows)]
     let feedback_context = state.data_cache.context();
@@ -1664,6 +1667,7 @@ async fn launch(
             state.activity.lock().unwrap().last_session_end = Some(now);
             finished_current
         };
+        drop(notification_lease);
         if finished_current {
             let restore_app = app2.clone();
             if let Err(error) = app2.run_on_main_thread(move || {
@@ -1937,6 +1941,7 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
     if state.engine.lock().unwrap().is_some() {
         return Err("End your session before joining someone else's.".into());
     }
+    let notification_lease = session_notifications::SessionLease::begin(&app).await;
     if let Some(old) = state.seat.lock().unwrap().take() {
         old.leave();
     }
@@ -1973,6 +1978,7 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
                 *slot = None;
             }
         }
+        drop(notification_lease);
     });
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = stealth::show(&overlay);
@@ -2515,6 +2521,10 @@ pub fn run() {
         if session_feedback::activation(app, &args) {
             return;
         }
+        if session_notifications::is_quiet(app) && args.get(1).is_some_and(|arg| arg == "--calendar-reminder")
+        {
+            return;
+        }
         calendar_reminders::handle_launch(app, &args);
         background::second_instance(app, &args);
     }));
@@ -2525,6 +2535,11 @@ pub fn run() {
     builder
         // Closing the main window quits the app. Otherwise the hidden overlay window kept the
         // process alive with no window to show, and a second launch had nothing to bring forward.
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
+                session_notifications::main_reloaded(webview.app_handle());
+            }
+        })
         .on_window_event(|window, event| {
             if background::on_window_event(window, event) {
                 return;
@@ -2644,6 +2659,7 @@ pub fn run() {
             #[cfg(not(feature = "release"))]
             let _ = (updated, journal);
             app.manage(shutdown::QuitState::default());
+            app.manage(session_notifications::QuietState::default());
             background::setup(app.handle())?;
             calendar_reminders::setup(app.handle());
             #[cfg(windows)]
@@ -2758,6 +2774,12 @@ pub fn run() {
             calendar_meeting::open_calendar_invitation_url,
             calendar_reminders::sync_calendar_interview_reminders,
             calendar_reminders::take_calendar_reminder_action,
+            session_notifications::session_notification_quiet,
+            session_notifications::set_mock_notification_quiet,
+            session_notifications::test_windows_notification,
+            session_feedback::pending_session_feedback,
+            session_feedback::choose_session_feedback,
+            session_feedback::dismiss_session_feedback,
             background::background_start_pending,
             background::background_status,
             background::background_detection_status,
