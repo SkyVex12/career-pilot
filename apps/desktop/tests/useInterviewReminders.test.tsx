@@ -115,6 +115,47 @@ it("rearms only remaining alerts on tray resume if the calendar is unavailable",
   expect(plans()[1]).toEqual({ accountScope, reminders: original.filter(entry => entry.minutesBefore < 11) });
 });
 
+it("refreshes background meetings without waking a sleeping server", async () => {
+  const { setInterval: original } = window;
+  let refresh: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation((handler, delay, ...args) => {
+    if (delay === 120_000 && typeof handler === "function") {
+      refresh = () => handler();
+    }
+    return original.call(window, handler, delay, ...args);
+  });
+  const [event] = events();
+  ipc.api("GET", route, () => ({ items: reads().length === 1 ? [] : [event] }));
+  renderHook(() => useInterviewReminders(accountScope));
+  await waitFor(() => expect(plans()).toHaveLength(1));
+  expect(refresh).toBeTypeOf("function");
+  await act(async () => refresh?.());
+  await waitFor(() => expect(plans()).toHaveLength(2));
+  expect(plans()[1].reminders).toHaveLength(3);
+  expect(reads()[1].args.wake).toBe(false);
+});
+
+it("reconciles the final lead after a session ends even while offline", async () => {
+  const [event] = events();
+  const start = Date.parse(event.start);
+  let offline = false;
+  ipc.api("GET", route, () => {
+    if (offline) throw Error("Offline");
+    return { items: [event] };
+  });
+  renderHook(() => useInterviewReminders(accountScope));
+  await waitFor(() => expect(plans()).toHaveLength(1));
+  offline = true;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start - 2 * 60_000);
+  await act(async () => { await emit("copilot://calendar-reminders-resumed", {}); });
+  await waitFor(() => expect(plans()).toHaveLength(2));
+  expect(plans()[1].reminders).toEqual([expect.objectContaining({ fireAtMs: start - 5 * 60_000, minutesBefore: 5 })]);
+  clock.mockReturnValue(start);
+  await act(async () => { await emit("copilot://calendar-reminders-resumed", {}); });
+  await waitFor(() => expect(plans()).toHaveLength(3));
+  expect(plans()[2].reminders).toEqual([]);
+});
+
 it("clears the scheduling-error indicator when Windows accepts a later reconciliation", async () => {
   let denied = true;
   ipc.api("GET", route, () => ({ items: [] }));

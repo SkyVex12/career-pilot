@@ -9,6 +9,7 @@ import type { MockInterviewCommand, MockInterviewSnapshot } from "./mockIntervie
 import { usePracticeOverlayHost } from "./practiceOverlayBridge";
 import { useMockInterviewAudio } from "./useMockInterviewAudio";
 import { usePracticeWindow } from "./usePracticeWindow";
+import { useMockNotificationQuiet } from "./sessionNotificationQuiet";
 import type { PracticeSession as Session } from "./practiceReviewTypes";
 
 export type PracticeEntry = { session_id?: string; question_id?: string; application_id?: string; source_question?: { session_id: string; channel: "them" | "me"; seg_id: number }; topic?: string; launch?: boolean; n: number };
@@ -18,6 +19,7 @@ const base = "/practice/sessions";
 const generalTopic = "General interview preparation";
 type InterviewSetup = { topic: string; application_id: string | null; interview_type: string; duration_minutes: number; retain_audio: false; source_question?: PracticeEntry["source_question"] };
 export function Practice({ active, running, entry, onReview }: { active: boolean; running: boolean; entry?: PracticeEntry | null; onReview?: (id: string) => void }) {
+  const quiet = useMockNotificationQuiet();
   const [current, setCurrent] = useState<Session | null>(null);
   const [topic, setTopic] = useState(generalTopic), [application, setApplication] = useState(""), [kind, setKind] = useState("behavioral"), [duration, setDuration] = useState(15);
   const [applications, setApplications] = useState<{ id: string; label: string }[]>([]);
@@ -51,7 +53,8 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
     act("answer", id, text);
   }, setError);
   const floating = usePracticeWindow(inRoom ? current.id : null, running, setError);
-  const accept = (next: Session) => {
+  const accept = (next: Session, resuming = false) => {
+    if (!resuming && !inProgress(next)) void quiet.leave().catch(() => {});
     state.current = next;
     setCurrent(next);
     if (next.status === "finished") setRoom(null);
@@ -60,7 +63,7 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
     allowLaunch.current = false;
     audio.stop();
     setRoom(null);
-    return floating.close();
+    return Promise.all([floating.close(), quiet.leave()]);
   };
   const action = async (name: string, questionId?: string, answer?: string) => {
     const session = state.current;
@@ -74,6 +77,10 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
     if (pending.current?.payload !== payload) pending.current = { payload, id: crypto.randomUUID() };
     try {
       const entering = ["resume", "retry_generation", "retry"].includes(name);
+      if (entering) {
+        await quiet.enter();
+        if (!stillCurrent() || !allowLaunch.current || !availability.current.active || availability.current.running) return;
+      }
       let next = await request<Session>("POST", `${base}/${session.id}/actions`, { ...body, request_id: pending.current.id });
       if (entering && inProgress(next) && (!alive.current || !allowLaunch.current || !availability.current.active || availability.current.running)) {
         next = await request<Session>("POST", `${base}/${session.id}/actions`, { action: "pause", request_id: crypto.randomUUID() });
@@ -83,7 +90,13 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
       if (name === "answer" || name === "skip") setUnsent(null);
       if (entering && allowLaunch.current && availability.current.active && !availability.current.running) setRoom(next.id);
       pending.current = null;
-    } catch (e) { if (stillCurrent()) setError(String(e)); throw e; }
+    } catch (e) {
+      if (stillCurrent()) {
+        if (!inProgress(session)) void quiet.leave().catch(() => {});
+        setError(String(e));
+      }
+      throw e;
+    }
     finally { if (stillCurrent()) { acting.current = false; setBusy(false); } }
   };
   function act(name: string, id?: string, answer?: string) { void action(name, id, answer).catch(() => {}); }
@@ -114,16 +127,20 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
       if (entry.session_id) {
         setBusy(true);
         try {
+          await quiet.enter();
+          if (!valid(ticket) || !availability.current.active || availability.current.running) return;
           const saved = await request<Session>("GET", `${base}/${entry.session_id}`, undefined, POLL_READ);
           if (!valid(ticket) || !availability.current.active || availability.current.running) return;
-          accept(saved);
+          accept(saved, saved.status === "paused" || !!entry.question_id);
           allowLaunch.current = true;
           audio.enter(false);
           if (entry.question_id) await action("retry", entry.question_id);
           else if (saved.status === "paused") await action("resume");
           else if (saved.status !== "finished") setRoom(saved.id);
           if (valid(ticket)) setOpeningEntry(null);
-        } catch (e) { if (valid(ticket)) setError(String(e)); }
+        } catch (e) {
+          if (valid(ticket)) { void quiet.leave().catch(() => {}); setError(String(e)); }
+        }
         finally { if (valid(ticket)) setBusy(false); }
       } else if (entry.launch) {
         if (directRequest.current?.entry !== entry.n) directRequest.current = { entry: entry.n, id: crypto.randomUUID() };
@@ -159,6 +176,8 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
     creating.current = ticket;
     audio.enter(handsFree); allowLaunch.current = true; setBusy(true); setError(null);
     try {
+      await quiet.enter();
+      if (!valid(ticket) || !allowLaunch.current || !availability.current.active || availability.current.running) return;
       let value = await request<Session>("POST", base, { ...setup, request_id: requestId });
       if ((!valid(ticket) || !allowLaunch.current || !availability.current.active || availability.current.running) && inProgress(value)) {
         value = await request<Session>("POST", `${base}/${value.id}/actions`, { action: "pause", request_id: crypto.randomUUID() });
@@ -166,8 +185,9 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
       if (!valid(ticket)) return;
       accept(value); pending.current = null; setOpeningEntry(null);
       if (allowLaunch.current && availability.current.active && !availability.current.running) setRoom(value.id);
-    } catch (e) { if (valid(ticket)) setError(String(e)); }
-    finally {
+    } catch (e) {
+      if (valid(ticket)) { void quiet.leave().catch(() => {}); setError(String(e)); }
+    } finally {
       if (creating.current === ticket) creating.current = null;
       if (valid(ticket)) setBusy(false);
     }
@@ -183,6 +203,15 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
     const ticket = generation.current, id = current?.id; await leaveRoom();
     try { if (id) await request("DELETE", `${base}/${id}`); if (!valid(ticket)) return; invalidate(); setCurrent(null); setUnsent(null); state.current = null; }
     catch (e) { if (valid(ticket)) setError(String(e)); }
+  };
+  const openRoom = async (session: Session) => {
+    const ticket = generation.current;
+    allowLaunch.current = true;
+    try {
+      if (inProgress(session)) await quiet.enter();
+      if (!valid(ticket) || !allowLaunch.current || !availability.current.active || availability.current.running) return;
+      audio.enter(false); setRoom(session.id);
+    } catch (error) { if (valid(ticket)) setError(String(error)); }
   };
   const returnToInterview = (name: "resume" | "retry" | "retry_generation", id?: string) => {
     if (running || !active || acting.current) return;
@@ -254,9 +283,7 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
         <Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => { audio.stopByUser(); setDeleting(true); }}>Delete mock interview</Button>
       </div>
     </> : <div className="ui-row-inline practice-session-actions">
-      {current.status !== "finished" && <Button disabled={busy || running} onClick={() => {
-        allowLaunch.current = true; audio.enter(false); setRoom(current.id);
-      }}>Open mock interview</Button>}
+      {current.status !== "finished" && <Button disabled={busy || running} onClick={() => void openRoom(current)}>Open mock interview</Button>}
       <Button onClick={() => onReview?.(current.id)}>View in session history</Button>
     </div>}
   </div><ConfirmDialog open={deleting} title="Delete mock interview?" confirmLabel="Delete" onOpenChange={setDeleting} onConfirm={remove}>Deletes questions, answers, feedback, and cached generated speech.</ConfirmDialog></>;

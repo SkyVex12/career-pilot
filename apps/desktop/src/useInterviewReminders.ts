@@ -46,7 +46,8 @@ export function useInterviewReminders(accountScope: string | null) {
             // A sleeping server or lost network is not an empty calendar. On tray resume
             // the native pause handler has cleared the queue, so replay the last good plan.
             if (active && !dirty && replayOnFailure && savedPlan) {
-              await apply(savedPlan.filter(reminder => reminder.fireAtMs > Date.now()));
+              await apply(savedPlan.filter(reminder => reminder.fireAtMs > Date.now() ||
+                (reminder.minutesBefore === 5 && reminder.fireAtMs + 5 * 60_000 > Date.now())));
             } else if (active && !dirty && !savedPlan) {
               setFailedAccount(accountScope);
             }
@@ -62,8 +63,12 @@ export function useInterviewReminders(accountScope: string | null) {
     const onResume = () => { resume = true; void refresh(); };
     const subscriptions = [
       listen("copilot://background", onResume),
+      listen("copilot://calendar-reminders-resumed", onResume),
       onServer(state => { if (state.state === "ready") void refresh(); }),
     ];
+    // Background sync can discover meetings even when the workspace never regains focus.
+    // POLL_READ keeps a sleeping server asleep and an offline read leaves Windows armed.
+    const timer = window.setInterval(() => { void refresh(); }, 2 * 60_000);
     const onChange = () => { void refresh(); };
     window.addEventListener(calendarChangedEvent, onChange);
     window.addEventListener("online", onChange);
@@ -72,6 +77,7 @@ export function useInterviewReminders(accountScope: string | null) {
     void refresh();
     return () => {
       active = false;
+      window.clearInterval(timer);
       window.removeEventListener(calendarChangedEvent, onChange);
       window.removeEventListener("online", onChange);
       window.removeEventListener("focus", onFocus);

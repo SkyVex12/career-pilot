@@ -2,6 +2,7 @@ import { Notification, QuitNotification } from "./AppNotifications";
 import { ASSIST_INVITATION_CHANNEL, type AssistInvitationMessage, type AssistInvitationNotice } from "./assistInvitationChannel";
 import { ActiveNotificationOutlet } from "./ui/NotificationScope";
 import { ToastProvider } from "./ui/Overlays";
+import { useSessionNotificationQuiet } from "./sessionNotificationQuiet";
 // The always-on-top overlay (docs/design/ui-proposal.md, "Overlay rules"). It is read
 // mid-sentence, so:
 // - the newest question ("Now") is always in the same place: the top of the answers pane (split
@@ -141,7 +142,9 @@ export function StatusBadge({ s }: { s: SessionView }) {
 }
 
 export default function Overlay() {
-  return <ToastProvider persistent={<QuitNotification />}><OverlayContent /><OverlayInvitationNotices /></ToastProvider>;
+  const [session, dispatch] = useSession();
+  const quiet = useSessionNotificationQuiet(session.running);
+  return <ToastProvider quiet={quiet} persistent={<QuitNotification />}><OverlayContent s={session} dispatch={dispatch} />{!quiet && <OverlayInvitationNotices />}</ToastProvider>;
 }
 
 function OverlayInvitationNotices() {
@@ -237,8 +240,7 @@ function AccountNotes({ open, onClose }: { open: boolean; onClose: () => void })
   </section>;
 }
 
-function OverlayContent() {
-  const [s, dispatch] = useSession();
+function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<typeof useSession>[1] }) {
   const mock = usePracticeOverlayClient();
   const requestExpansion = useCallback((id: string) => dispatch({ type: "deep_requested", id }), [dispatch]);
   const { opacity, compact, clickThrough, onTop, hotkeys, setCompact, setOpacityLive, setOnTop } = useOverlayPrefs();

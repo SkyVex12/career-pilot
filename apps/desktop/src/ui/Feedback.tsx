@@ -4,7 +4,7 @@ import { cloneElement, isValidElement, useContext, useEffect, useId, useLayoutEf
 import { createPortal } from "react-dom";
 import { cx } from "./Button";
 import { Icon } from "./Icon";
-import { NotificationOutlet, NotificationVisibility } from "./NotificationScope";
+import { NotificationOutlet, NotificationVisibility, SessionNotificationsQuiet } from "./NotificationScope";
 import { DataActivity } from "../usePolling";
 
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger";
@@ -44,9 +44,10 @@ export function Banner({
   const outlet = useContext(NotificationOutlet);
   const active = useContext(DataActivity);
   const visible = useContext(NotificationVisibility);
+  const quiet = useContext(SessionNotificationsQuiet);
   const identity = tone + ":" + noticeText(title) + ":" + noticeText(children);
   const [dismissed, setDismissed] = useState<string | null>(null);
-  if (!active || !visible || dismissed === identity) return null;
+  if (!active || !visible || (quiet && outlet) || dismissed === identity) return null;
   const notice = (
     <div className={cx("ui-banner", outlet && "ui-floating-notice", `ui-tone-${tone}`, className)} role={tone === "danger" ? "alert" : "status"}>
       <span className="ui-banner-icon" aria-hidden="true">

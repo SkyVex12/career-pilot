@@ -32,9 +32,17 @@ it("lets Windows users pause timed event reminders even when call detection is u
     const pause = await screen.findByRole("switch", { name: "Pause notifications" });
     expect(pause).toBeEnabled();
     expect(screen.getByText(/15, 10, and 5 minutes before timed events/)).toBeVisible();
+    const test = screen.getByRole("button", { name: "Test notification" });
+    ipc.handle("test_windows_notification", () => { throw new Error("Notifications will resume after your session ends."); });
+    fireEvent.click(test);
+    expect(await screen.findByText(/Notifications will resume after your session ends/)).toBeVisible();
+    ipc.handle("test_windows_notification", () => undefined);
+    fireEvent.click(test);
+    expect(await screen.findByText("Test notification sent to Windows.")).toBeVisible();
     fireEvent.click(pause);
     await act(async () => {});
     expect(pause).toBeChecked();
+    expect(test).toBeDisabled();
   } finally { platform.mockRestore(); }
 });
 

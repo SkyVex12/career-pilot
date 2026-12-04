@@ -333,7 +333,7 @@ it.each(["Cancel", "Save context"])("keeps the ordinary Call draft and retires i
 
   await userEvent.click(screen.getByRole("radio", { name: "Work" }));
   const original = screen.getByRole("textbox", { name: "Agenda" });
-  await userEvent.type(original, "My unsaved session agenda");
+  fireEvent.change(original, { target: { value: "My unsaved session agenda" } });
   await userEvent.click(calendar);
   await userEvent.click(await screen.findByRole("button", { name: "Edit session context" }));
   await screen.findByRole("heading", { name: event.title });
@@ -343,7 +343,7 @@ it.each(["Cancel", "Save context"])("keeps the ordinary Call draft and retires i
   const edited = screen.getByRole("textbox", { name: "Agenda" });
   expect(edited.id).not.toBe(original.id);
   expect(edited).toHaveValue("");
-  await userEvent.type(edited, "For the scheduled event");
+  fireEvent.change(edited, { target: { value: "For the scheduled event" } });
   await userEvent.click(screen.getByRole("button", { name: finish }));
   await screen.findByRole("heading", { name: "Calendar" });
   await userEvent.click(screen.getByRole("button", { name: "Session" }));

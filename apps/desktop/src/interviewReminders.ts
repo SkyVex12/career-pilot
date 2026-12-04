@@ -60,13 +60,15 @@ export async function buildInterviewReminderPlan(events: readonly InterviewRemin
     if (event.all_day !== false) return [];
     const start = instant(event.start);
     const end = instant(event.end);
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || start - 5 * minuteMs <= nowMs) return [];
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || start <= nowMs) return [];
     const key = await calendarReminderKey(event);
     const action = calendarReminderAction(event);
     const reminders: InterviewReminder[] = [];
     for (const minutesBefore of leadMinutes) {
       const fireAtMs = start - minutesBefore * minuteMs;
-      if (fireAtMs <= nowMs) continue;
+      // Keep the final lead at its nominal time. Native deduplication can issue it once
+      // when a new meeting is first seen (or a quiet session ends) within five minutes.
+      if (minutesBefore !== 5 && fireAtMs <= nowMs) continue;
       const expiresAtMs = minutesBefore === 5 ? end : fireAtMs + 5 * minuteMs;
       reminders.push({ key: `${key}-${minutesBefore}`, fireAtMs, expiresAtMs, minutesBefore, action });
     }

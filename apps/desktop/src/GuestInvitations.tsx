@@ -7,6 +7,8 @@ import { MODE_LABEL } from "./calls";
 import { Button } from "./ui";
 import { ActiveNotificationOutlet } from "./ui/NotificationScope";
 import { usePolling } from "./usePolling";
+import { prepareForRealCall } from "./practiceAudio";
+import { holdSessionNotifications } from "./sessionNotificationQuiet";
 
 interface Invitations {
   seats: MySeat[];
@@ -21,8 +23,8 @@ const InvitationContext = createContext<Invitations | null>(null);
 export const useGuestInvitations = () => useContext(InvitationContext);
 
 /** One account-scoped, non-waking read serves the workspace notices and Call's invitation menu. */
-export function GuestInvitationProvider({ enabled, running, currentSeat, onJoined, children }: {
-  enabled: boolean; running: boolean; currentSeat?: string; onJoined?: () => void; children: ReactNode;
+export function GuestInvitationProvider({ enabled, running, suppressNotices = false, currentSeat, onJoined, children }: {
+  enabled: boolean; running: boolean; suppressNotices?: boolean; currentSeat?: string; onJoined?: () => void; children: ReactNode;
 }) {
   const [seats, setSeats] = useState<MySeat[]>([]);
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
@@ -56,11 +58,14 @@ export function GuestInvitationProvider({ enabled, running, currentSeat, onJoine
   useEffect(() => { if (running && currentSeat) silence(currentSeat); }, [running, currentSeat, silence]);
   const join = async (seat: MySeat) => {
     if (!enabled || running || starting || joiningNow.current || !shown.some(s => s.seat_id === seat.seat_id)) return false;
+    const releaseNotifications = holdSessionNotifications();
     joiningNow.current = true;
     const version = revision.current;
     setJoining(seat.seat_id);
     setError(null);
     try {
+      await prepareForRealCall();
+      if (!active.current || revision.current !== version) return false;
       await api.seatJoin(seat.session_id, seat.seat_id);
       if (active.current && revision.current === version) { silence(seat.seat_id); onJoined?.(); }
       return true;
@@ -68,12 +73,21 @@ export function GuestInvitationProvider({ enabled, running, currentSeat, onJoine
       if (active.current && revision.current === version) setError({ seatId: seat.seat_id, message: String(err) });
       return false;
     } finally {
+      releaseNotifications();
       joiningNow.current = false;
       if (active.current) setJoining(null);
     }
   };
   const hide = (id: string) => setHidden(ids => new Set(ids).add(id));
-  const notices = shown.filter(seat => seat.seat_id !== currentSeat && !quiet.has(seat.seat_id));
+  const muted = suppressNotices || running || starting || joining !== null;
+  // Invitations stay in the menu. Suppress old pop-ups even after the current session ends.
+  useEffect(() => {
+    if (!running && !suppressNotices) return;
+    for (const seat of shown) if (seat.seat_id !== joining) silence(seat.seat_id);
+  }, [running, suppressNotices, joining, shown, silence]);
+  const notices = muted ? [] : shown.filter(seat => seat.seat_id !== currentSeat && !quiet.has(seat.seat_id));
+  const mutedNow = useRef(muted);
+  mutedNow.current = muted;
   const channel = useRef<BroadcastChannel | null>(null);
   const lastShared = useRef<AssistInvitationNotice[]>([]);
   useEffect(() => {
@@ -81,7 +95,7 @@ export function GuestInvitationProvider({ enabled, running, currentSeat, onJoine
     const port = new BroadcastChannel(ASSIST_INVITATION_CHANNEL);
     channel.current = port;
     port.onmessage = ({ data }: MessageEvent<AssistInvitationMessage>) => {
-      if (data?.type === "request") port.postMessage({ type: "snapshot", requests: lastShared.current } satisfies AssistInvitationMessage);
+      if (data?.type === "request") port.postMessage({ type: "snapshot", requests: mutedNow.current ? [] : lastShared.current } satisfies AssistInvitationMessage);
       if (data?.type === "dismiss" && typeof data.seatId === "string") silence(data.seatId);
     };
     return () => {
@@ -103,7 +117,6 @@ export function GuestInvitationProvider({ enabled, running, currentSeat, onJoine
       <Notification key={seat.seat_id} title="Invitation to assist" onDismiss={() => silence(seat.seat_id)}
         actions={<Button size="sm" variant="primary" disabled={running || starting || joining !== null} loading={joining === seat.seat_id} onClick={() => void join(seat)}>Assist</Button>}>
         <p><strong>{seat.host_name}</strong> invited you to assist with {seat.title || MODE_LABEL[seat.mode] || "a session"}.</p>
-        {running && <p>You can join after your current session ends.</p>}
         {error?.seatId === seat.seat_id && <p role="alert" className="ui-field-error">{error.message}</p>}
       </Notification>
     )), outlet)}

@@ -16,6 +16,7 @@ import { Banner, Button, Card, ConfirmDialog, EmptyState, Field, Menu, PageHeade
 import { canEditInterviewIdentity, InterviewContext, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
 import { InterviewIdentityEditor } from "./InterviewIdentityEditor";
 import { InlineInterviewTitle } from "./InlineInterviewTitle";
+import { EndedSessionFeedback } from "./EndedSessionFeedback";
 import { Icon } from "./ui/Icon";
 
 export type TranscriptFocus = { sessionId: string; startMs?: number; channel?: "me" | "them"; segId?: number };
@@ -75,6 +76,7 @@ export function SessionDetail({
   /** Open a cited transcript moment only when it belongs to this session. */
   transcriptFocus?: TranscriptFocus;
 }) {
+  const newSessionButton = useRef<HTMLButtonElement>(null);
   const [state, setState] = useState<PollState>({ phase: "waiting", session: null, elapsedMs: 0, error: null });
   const [round, setRound] = useState(0); // bumped by "Look again"
   const [replayRound, setReplayRound] = useState(0);
@@ -285,7 +287,7 @@ export function SessionDetail({
   );
 
   return (
-    <article className="session-detail">
+    <article className="session-detail" data-just-ended={justEnded || undefined}>
       <SessionReviewHeader
         onClose={onClose && !justEnded ? () => leave(onClose) : undefined}
         mode={session?.mode}
@@ -304,7 +306,7 @@ export function SessionDetail({
           <>
             <Button onClick={() => openAsk({ kind: "call", id: sessionId })}>Ask about this session</Button>
             {justEnded && onNewCall && (
-              <Button variant="primary" onClick={() => leave(onNewCall)}>
+              <Button ref={newSessionButton} variant="primary" onClick={() => leave(onNewCall)}>
                 New session
               </Button>
             )}
@@ -315,6 +317,7 @@ export function SessionDetail({
           </>
         }
       />
+      {justEnded && <EndedSessionFeedback key={sessionId} sessionId={sessionId} nextFocus={newSessionButton} />}
       {canEditIdentity && editingIdentity === sessionId && <InterviewIdentityEditor key={sessionId} id={sessionId} initial={identity}
         onClose={() => setEditingIdentity(null)} onSaved={names => {
           setState(current => current.phase !== "gone" && current.session?.id === sessionId

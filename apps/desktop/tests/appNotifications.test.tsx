@@ -8,7 +8,7 @@ import { GuestInvites } from "../src/seats";
 import { Dialog, ToastProvider } from "../src/ui";
 import { ipc } from "./ipc";
 
-it("keeps one invitation poll for the live overlay while the workspace is hidden", async () => {
+it("keeps one invitation poll while the live overlay only receives empty notice snapshots", async () => {
   vi.useFakeTimers();
   const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
   const send = vi.fn();
@@ -20,14 +20,12 @@ it("keeps one invitation poll for the live overlay while the workspace is hidden
     close() {}
   });
   try {
-    const requests = [{ seatId: "seat-8", hostName: "Riley" }];
     ipc.api("GET", /^\/seats$/, () => ({ seats: [{ seat_id: "seat-8", session_id: "call-8", host_name: "Riley", mode: "meeting", status: "admitted", expires_at: null }] }));
     render(<GuestInvitationProvider enabled running><GuestInvites running /></GuestInvitationProvider>);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(send).toHaveBeenLastCalledWith({ type: "snapshot", requests });
-    send.mockClear();
+    expect(send).not.toHaveBeenCalled();
     port.onmessage({ data: { type: "request" } });
-    expect(send).toHaveBeenCalledWith({ type: "snapshot", requests });
+    expect(send).toHaveBeenCalledWith({ type: "snapshot", requests: [] });
     act(() => port.onmessage({ data: { type: "dismiss", seatId: "seat-8" } }));
     expect(send).toHaveBeenLastCalledWith({ type: "snapshot", requests: [] });
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
@@ -36,31 +34,30 @@ it("keeps one invitation poll for the live overlay while the workspace is hidden
   } finally { hidden.mockRestore(); vi.unstubAllGlobals(); vi.useRealTimers(); }
 });
 
-it("shows other incoming requests inside a dialog during a call and never switches the active seat", async () => {
+it("silences workspace and dialog invitations during sessions and does not replay them after the session", async () => {
   vi.useFakeTimers();
   try {
     const seat = (id: string) => ({ seat_id: id, session_id: id, host_name: id, mode: "meeting", status: "admitted", expires_at: null });
     let seats = [seat("Current host"), seat("Morgan")];
     ipc.api("GET", /^\/seats$/, () => ({ seats }));
-    render(<ToastProvider><GuestInvitationProvider enabled running currentSeat="Current host"><Dialog open onOpenChange={() => {}} title="Edit draft"><input aria-label="Draft" /></Dialog></GuestInvitationProvider></ToastProvider>);
+    const tree = (running: boolean) => <ToastProvider><GuestInvitationProvider enabled running={running} currentSeat="Current host">
+      <Dialog open onOpenChange={() => {}} title="Edit draft"><input aria-label="Draft" /></Dialog>
+    </GuestInvitationProvider></ToastProvider>;
+    const view = render(tree(false));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     const dialog = within(screen.getByRole("dialog", { name: "Edit draft" }));
-    const notice = dialog.getByRole("region", { name: "Invitation to assist" });
-    expect(notice).toHaveTextContent("Morgan");
-    expect(notice).toHaveTextContent("after your current session ends");
-    expect(dialog.queryByText("Current host")).toBeNull();
-    const join = within(notice).getByRole("button", { name: "Assist" });
-    expect(join).toBeDisabled();
-    fireEvent.click(join);
-    expect(ipc.calls.some(call => call.cmd === "seat_join")).toBe(false);
-    fireEvent.click(within(notice).getByRole("button", { name: /Dismiss/ }));
+    const notice = () => dialog.queryByRole("region", { name: "Invitation to assist" });
+    expect(notice()).toHaveTextContent("Morgan");
+    view.rerender(tree(true));
+    expect(notice()).toBeNull();
     seats = [...seats, seat("Taylor")];
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-    expect(dialog.getAllByRole("region", { name: "Invitation to assist" })).toHaveLength(1);
-    expect(dialog.getByRole("region", { name: "Invitation to assist" })).toHaveTextContent("Taylor");
-    seats = [];
+    view.rerender(tree(false));
+    expect(notice()).toBeNull();
+    seats = [...seats, seat("New invitation")];
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-    expect(dialog.queryByRole("region", { name: "Invitation to assist" })).toBeNull();
+    expect(notice()).toHaveTextContent("New invitation");
+    expect(ipc.calls.some(call => call.cmd === "seat_join")).toBe(false);
   } finally { vi.useRealTimers(); }
 });
 
