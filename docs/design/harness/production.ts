@@ -3,7 +3,7 @@ import type { BackgroundStatus, DetectionStatus } from "../../../apps/desktop/sr
 
 const preferences: BackgroundStatus["preferences"] = {
   launch_at_login: false, keep_running: true, suggestions_paused: false,
-  call_suggestions: true, disabled_apps: [],
+  call_suggestions: true,
   hushed: { enabled: true, adb_path: "C:/Program Files/LDPlayer/adb.exe", serials: ["emulator-5554"] },
 };
 

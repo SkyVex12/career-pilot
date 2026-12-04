@@ -196,6 +196,7 @@ pub(super) fn sample(tracking: bool) -> Result<(Vec<Evidence>, bool), String> {
                 app: app.into(),
                 audio: microphone,
                 call_phase: None,
+                chrome: None,
             });
         }
     }
@@ -291,4 +292,29 @@ pub(super) fn notify(suggestion: Option<&Suggestion>, can_present: impl FnOnce()
             *last = Some(s.id.clone());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn supported_macos_applications_match_their_call_controls() {
+    for (bundle, expected, leave_button) in [
+        ("us.zoom.xos", "Zoom", "leave meeting"),
+        ("com.microsoft.teams", "Teams", "leave"),
+        ("com.microsoft.teams2", "Teams", "hang up"),
+        ("com.tinyspeck.slackmacgap", "Slack", "leave huddle"),
+        ("com.hnc.Discord", "Discord", "disconnect"),
+        ("net.whatsapp.WhatsApp", "WhatsApp", "end call"),
+        ("com.apple.FaceTime", "FaceTime", "end call"),
+        ("com.apple.Safari", "Browser", "leave call"),
+        ("com.google.Chrome", "Browser", "leave call"),
+        ("com.microsoft.edgemac", "Browser", "leave meeting"),
+        ("org.mozilla.firefox", "Browser", "hang up"),
+        ("com.brave.Browser", "Browser", "leave call"),
+    ] {
+        let app = application(bundle).unwrap_or_else(|| panic!("missing adapter for {bundle}"));
+        assert_eq!(app, expected, "{bundle}");
+        let buttons = BTreeSet::from(["mute".into(), leave_button.into()]);
+        assert!(super::detection::call_controls(app, &buttons), "{bundle}");
+    }
+    assert!(application("com.example.Other").is_none());
 }

@@ -4,6 +4,9 @@
 //! foreground startup work when `background_start_requested()` is true. The frontend
 //! must inspect `background_status` before starting its own API/bootstrap work.
 
+#[cfg(windows)]
+#[path = "call_detection_wake.rs"]
+mod capture_wake;
 #[path = "call_detection.rs"]
 mod detection;
 #[path = "hushed_detection.rs"]
@@ -11,6 +14,9 @@ mod hushed;
 #[cfg(target_os = "macos")]
 #[path = "call_detection_macos.rs"]
 mod macos;
+#[cfg(windows)]
+#[path = "call_suggestion_stack.rs"]
+mod suggestion_stack;
 
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -37,7 +43,6 @@ pub(crate) struct BackgroundPreferences {
     pub keep_running: bool,
     pub suggestions_paused: bool,
     pub call_suggestions: bool,
-    pub disabled_apps: Vec<String>,
     hushed: hushed::Config,
 }
 
@@ -263,7 +268,13 @@ pub(crate) fn background_status(app: AppHandle) -> Result<BackgroundStatus, Stri
         accessibility_required: cfg!(target_os = "macos"),
         hushed_supported: cfg!(windows),
         hushed_adb_default: default_adb_path(),
-        limitation: "Windows experimental detection checks accessible call controls and native microphone activity without recording. English control labels only; real app calls are not yet certified. macOS requires Accessibility and notification permission; system notifications respect Focus. macOS full app linking and device behavior are not yet verified. Login changes take effect at the next sign-in; OS policy may disable startup.",
+        limitation: if cfg!(windows) {
+            "CoRuby checks Zoom, Teams, Slack, Discord, WhatsApp, BlueStacks, LDPlayer, and Phone Link, plus browser calls in Chrome, Edge, Firefox, and Brave. Most calls are detected through microphone activity and English call controls."
+        } else if cfg!(target_os = "macos") {
+            "CoRuby checks Zoom, Teams, Slack, Discord, WhatsApp, and FaceTime, plus browser calls in Safari, Chrome, Edge, Firefox, and Brave. Detection uses microphone activity and accessible English call controls."
+        } else {
+            "Call suggestions are available on Windows and macOS."
+        },
     })
 }
 
@@ -321,26 +332,14 @@ pub(crate) async fn background_hushed_connect(
         .map_err(|_| "Emulator connection could not finish".to_string())?
 }
 
-fn disabled_detection_apps(prefs: &BackgroundPreferences) -> Vec<String> {
-    let mut disabled = prefs.disabled_apps.clone();
-    if !prefs.hushed.enabled || disabled.iter().any(|app| app == "LDPlayer") {
-        disabled.push("Hushed".into());
-    }
-    // Android notification identity cannot safely be matched to a Windows UIA
-    // process ID. Dedicated Hushed mode replaces generic LDPlayer inference,
-    // avoiding two offers for the same call without guessing the instance PID.
-    if prefs.hushed.enabled {
-        disabled.push("LDPlayer".into());
-    }
-    disabled
+fn inactive_emulator_adapter(prefs: &BackgroundPreferences) -> &'static str {
+    // Hushed and LDPlayer observe the same emulator calls with different identities.
+    // A bound Android bridge takes precedence over generic desktop inference.
+    if prefs.hushed.enabled { "LDPlayer" } else { "Hushed" }
 }
 
 fn should_monitor_hushed(prefs: &BackgroundPreferences) -> bool {
-    cfg!(windows)
-        && prefs.call_suggestions
-        && !prefs.suggestions_paused
-        && prefs.hushed.enabled
-        && !prefs.disabled_apps.iter().any(|app| app == "LDPlayer" || app == "Hushed")
+    cfg!(windows) && prefs.call_suggestions && !prefs.suggestions_paused && prefs.hushed.enabled
 }
 
 fn discard_stale_hushed_sample(
@@ -563,6 +562,7 @@ mod tests {
             app: "Hushed".into(),
             audio: false,
             call_phase: Some(detection::CallPhase::Incoming),
+            chrome: None,
         };
         detector.tick(0, &[old], true, false);
         let stale_id = detector.pending.as_ref().unwrap().id.clone();
@@ -585,6 +585,7 @@ mod tests {
             app: "Hushed".into(),
             audio: false,
             call_phase: Some(detection::CallPhase::Incoming),
+            chrome: None,
         };
         detector.tick(10, &[fresh], true, false);
         assert!(detector.pending.is_some());
@@ -614,6 +615,7 @@ mod tests {
             app: "Hushed".into(),
             audio: false,
             call_phase: Some(detection::CallPhase::Incoming),
+            chrome: None,
         };
         detector.tick(0, std::slice::from_ref(&existing), true, false);
         let id = detector.pending.as_ref().unwrap().id.clone();
@@ -673,9 +675,9 @@ mod tests {
         cache.hushed_pending_current = false;
         assert!(!suggestion_allowed(&prefs, &cache, &suggestion, false));
         cache.hushed_pending_current = true;
-        prefs.disabled_apps.push("LDPlayer".into());
+        prefs.hushed.enabled = false;
         assert!(!suggestion_allowed(&prefs, &cache, &suggestion, false));
-        prefs.disabled_apps.clear();
+        prefs.hushed.enabled = true;
         prefs.suggestions_paused = true;
         assert!(!suggestion_allowed(&prefs, &cache, &suggestion, false));
         prefs.suggestions_paused = false;
@@ -706,20 +708,58 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_hushed_mode_obeys_ldplayer_switch_and_excludes_generic_duplicate() {
+    fn dedicated_hushed_mode_replaces_generic_ldplayer_and_obeys_global_controls() {
         let mut prefs = BackgroundPreferences { call_suggestions: true, ..Default::default() };
-        assert!(disabled_detection_apps(&prefs).contains(&"Hushed".into()));
+        assert_eq!(inactive_emulator_adapter(&prefs), "Hushed");
         assert!(!should_monitor_hushed(&prefs));
         prefs.hushed.enabled = true;
-        assert!(disabled_detection_apps(&prefs).contains(&"LDPlayer".into()));
-        assert!(!disabled_detection_apps(&prefs).contains(&"Hushed".into()));
+        assert_eq!(inactive_emulator_adapter(&prefs), "LDPlayer");
         assert_eq!(should_monitor_hushed(&prefs), cfg!(windows));
-        prefs.disabled_apps.push("LDPlayer".into());
-        assert!(!should_monitor_hushed(&prefs));
-        assert!(disabled_detection_apps(&prefs).contains(&"Hushed".into()));
-        prefs.disabled_apps.clear();
         prefs.suggestions_paused = true;
         assert!(!should_monitor_hushed(&prefs));
+        prefs.suggestions_paused = false;
+        prefs.call_suggestions = false;
+        assert!(!should_monitor_hushed(&prefs));
+    }
+
+    #[test]
+    fn legacy_per_app_exclusions_do_not_block_native_offers() {
+        let platforms = [
+            "Zoom",
+            "Teams",
+            "Slack",
+            "Discord",
+            "WhatsApp",
+            "Browser",
+            "BlueStacks",
+            "LDPlayer",
+            "Phone Link",
+            "FaceTime",
+        ];
+        let prefs: BackgroundPreferences = serde_json::from_value(serde_json::json!({
+            "call_suggestions": true,
+            "disabled_apps": platforms,
+        }))
+        .unwrap();
+        let mut cache = DetectionCache {
+            diagnostics: Some(detection::DetectionDiagnostics {
+                notifications_allowed: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for platform in platforms {
+            let offer = detection::Suggestion {
+                id: platform.into(),
+                platform: platform.into(),
+                kind: "start",
+                phase: None,
+            };
+            assert!(suggestion_allowed(&prefs, &cache, &offer, false), "{platform}");
+        }
+        cache.diagnostics.as_mut().unwrap().matched_calls.push("Browser".into());
+        assert_eq!(detection_state(true, &prefs, false, &cache, false), "watching");
+        assert!(serde_json::to_value(prefs).unwrap().get("disabled_apps").is_none());
     }
 
     #[test]
@@ -737,9 +777,6 @@ mod tests {
         assert_eq!(detection_state(true, &prefs, false, &cache, false), "no_call_controls");
         cache.diagnostics.as_mut().unwrap().matched_calls.push("Browser".into());
         assert_eq!(detection_state(true, &prefs, false, &cache, false), "watching");
-        prefs.disabled_apps.push("Browser".into());
-        assert_eq!(detection_state(true, &prefs, false, &cache, false), "app_disabled");
-        prefs.disabled_apps.clear();
         cache.presentation_error = Some("Window creation failed".into());
         assert_eq!(detection_state(true, &prefs, false, &cache, true), "suggestion_pending");
         cache.diagnostics.as_mut().unwrap().notifications_allowed = false;
@@ -765,9 +802,11 @@ mod tests {
         let timely = std::time::Duration::from_millis(100);
         assert!(presentation_attempt_current(&pending, &pending, timely));
         // A failed show leaves the window hidden even though detector state did not change.
-        assert!(should_restore_suggestion(false, false, false));
-        assert!(should_restore_suggestion(false, true, true));
-        assert!(!should_restore_suggestion(false, true, false));
+        assert!(!suggestion_window_matches(true, false, false));
+        assert!(!suggestion_window_matches(true, true, true));
+        assert!(suggestion_window_matches(true, true, false));
+        assert!(!suggestion_window_matches(false, true, false));
+        assert!(suggestion_window_matches(false, false, false));
         assert!(!presentation_attempt_current(&pending, &None, timely));
         assert!(!presentation_attempt_current(&pending, &pending, std::time::Duration::from_secs(5)));
         assert!(!presentation_attempt_current(&None, &pending, std::time::Duration::from_secs(6)));
@@ -776,11 +815,65 @@ mod tests {
     }
 
     #[test]
-    fn suggestion_position_respects_negative_monitors_and_small_work_areas() {
-        assert_eq!(suggestion_position((0, 0), (1920, 1040), (340, 200), 16), (1564, 824));
-        assert_eq!(suggestion_position((-1920, -200), (1920, 1040), (340, 200), 16), (-356, 624));
-        assert_eq!(suggestion_position((50, 60), (200, 100), (340, 200), 16), (50, 60));
+    fn open_suggestion_only_publishes_changes_and_retries_failed_delivery() {
+        let incoming = Some(detection::Suggestion {
+            id: "call:1".into(),
+            platform: "Hushed".into(),
+            kind: "start",
+            phase: Some(detection::CallPhase::Incoming),
+        });
+        let mut active = incoming.clone();
+        active.as_mut().unwrap().phase = Some(detection::CallPhase::Active);
+        let mut published = None;
+        assert!(publish_suggestion_if_changed(&mut published, &incoming, |_| Err("offline".into())).is_err());
+        assert!(published.is_none());
+
+        let mut events = Vec::new();
+        for desired in [&incoming, &incoming, &active, &active, &None, &None, &active, &active] {
+            publish_suggestion_if_changed(&mut published, desired, |offer| {
+                events.push(offer.clone());
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(events, vec![incoming, active.clone(), None, active]);
+    }
+
+    #[test]
+    fn suggestion_uses_top_right_of_work_area_across_monitor_sizes() {
+        assert_eq!(suggestion_position((0, 0), (1920, 1040), (400, 64), 16), (1504, 16));
+        assert_eq!(suggestion_position((-1920, -200), (1920, 1040), (400, 64), 16), (-416, -184));
+        assert_eq!(suggestion_position((0, 48), (2560, 1392), (600, 96), 24), (1936, 72));
+        assert_eq!(suggestion_position((50, 60), (200, 50), (400, 64), 16), (50, 60));
+        assert_eq!(suggestion_position((50, 60), (405, 70), (400, 64), 16), (50, 66));
         assert_eq!(suggestion_position((i32::MAX, 0), (u32::MAX, 100), (1, 200), 16), (i32::MAX, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_burst_is_bounded_and_stops_on_a_verified_match() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let normal = Duration::from_millis(750);
+        let fast = Duration::from_millis(100);
+        let mut burst = CaptureBurst::default();
+        let mut sample =
+            detection::DetectionDiagnostics { notifications_allowed: true, ..Default::default() };
+        let mut scan = |ms, wake, sample: &detection::DetectionDiagnostics, matched| {
+            let t = start + Duration::from_millis(ms);
+            burst.wait_after_sample(t, t, wake, Some(sample), matched, normal)
+        };
+        assert_eq!(scan(0, false, &sample, false), normal);
+        assert_eq!(scan(10, true, &sample, false), fast);
+        sample.microphone_apps.push("Browser".into());
+        assert_eq!(scan(150, false, &sample, false), fast);
+        assert_eq!(scan(2000, false, &sample, false), Duration::from_millis(10));
+        assert_eq!(scan(2010, false, &sample, false), normal);
+        assert_eq!(scan(3500, false, &sample, false), normal);
+        sample.microphone_apps.push("Zoom".into());
+        assert_eq!(scan(3510, false, &sample, false), fast);
+        assert_eq!(scan(3600, true, &sample, true), normal);
+        assert_eq!(scan(3700, false, &sample, false), normal);
     }
 
     #[test]
@@ -875,6 +968,11 @@ fn native_activity_snapshot() -> Result<NativeActivitySnapshot, String> {
 
 #[cfg(windows)]
 fn native_activity_snapshot() -> Result<NativeActivitySnapshot, String> {
+    native_session_snapshot(true)
+}
+
+#[cfg(windows)]
+fn native_session_snapshot(include_playback: bool) -> Result<NativeActivitySnapshot, String> {
     use std::collections::BTreeMap;
     use windows::Win32::Media::Audio::{
         AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
@@ -904,6 +1002,9 @@ fn native_activity_snapshot() -> Result<NativeActivitySnapshot, String> {
     let mut processes: BTreeMap<u32, NativeAudioActivity> = BTreeMap::new();
     let mut warnings = Vec::new();
     for (flow, input) in [(eCapture, true), (eRender, false)] {
+        if !input && !include_playback {
+            continue;
+        }
         let devices =
             unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }.map_err(|e| e.to_string())?;
         let count = unsafe { devices.GetCount() }.map_err(|e| e.to_string())?;
@@ -977,7 +1078,15 @@ mod native_tests {
             suggestions_paused: true,
             ..Default::default()
         };
-        save(&path, &expected).unwrap();
+        let mut legacy = serde_json::to_value(&expected).unwrap();
+        legacy["disabled_apps"] = serde_json::json!(["Zoom", "Browser", "LDPlayer"]);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let migrated = load(&path).unwrap();
+        assert_eq!(migrated, expected);
+        save(&path, &migrated).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(stored.get("disabled_apps").is_none());
         assert_eq!(load(&path).unwrap(), expected);
         std::fs::write(&path, b"{broken").unwrap();
         assert!(load(&path).is_err());
@@ -1064,7 +1173,7 @@ fn suggestion_allowed(
 ) -> bool {
     prefs.call_suggestions
         && !prefs.suggestions_paused
-        && !disabled_detection_apps(prefs).contains(&suggestion.platform)
+        && suggestion.platform != inactive_emulator_adapter(prefs)
         && !active
         && suggestion.kind == "start"
         && cache.diagnostics.as_ref().is_some_and(|diagnostics| diagnostics.notifications_allowed)
@@ -1103,15 +1212,10 @@ fn detection_state(
     if pending {
         return "suggestion_pending";
     }
-    if prefs.hushed.enabled && !prefs.disabled_apps.iter().any(|app| app == "LDPlayer" || app == "Hushed") {
+    if should_monitor_hushed(prefs) {
         // Incoming Android call metadata does not require a live microphone.
         // Its separate status explains unavailable/unsupported emulator signals.
         return "watching_hushed";
-    }
-    if !diagnostics.matched_calls.is_empty()
-        && diagnostics.matched_calls.iter().all(|app| prefs.disabled_apps.contains(app))
-    {
-        return "app_disabled";
     }
     if diagnostics.microphone_active == Some(false) {
         return "waiting_microphone";
@@ -1153,17 +1257,27 @@ pub(crate) fn background_detection_status(app: AppHandle) -> Result<DetectionSta
 
 #[cfg(any(not(target_os = "macos"), test))]
 fn suggestion_position(origin: (i32, i32), area: (u32, u32), size: (u32, u32), margin: i32) -> (i32, i32) {
-    // Physical coordinates support negative monitor origins and mixed DPI layouts.
-    let coordinate = |start: i32, available: u32, extent: u32| {
-        (i64::from(start) + (i64::from(available) - i64::from(extent) - i64::from(margin)).max(0))
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-    };
-    (coordinate(origin.0, area.0, size.0), coordinate(origin.1, area.1, size.1))
+    let inset = margin.max(0) as u32;
+    let right = area.0.saturating_sub(size.0).saturating_sub(inset);
+    let top = area.1.saturating_sub(size.1).min(inset);
+    (origin.0.saturating_add_unsigned(right), origin.1.saturating_add_unsigned(top))
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-fn should_restore_suggestion(changed: bool, visible: bool, minimized: bool) -> bool {
-    changed || !visible || minimized
+fn suggestion_window_matches(has_offer: bool, visible: bool, minimized: bool) -> bool {
+    if has_offer { visible && !minimized } else { !visible }
+}
+
+fn publish_suggestion_if_changed(
+    published: &mut Option<detection::Suggestion>,
+    desired: &Option<detection::Suggestion>,
+    emit: impl FnOnce(&Option<detection::Suggestion>) -> Result<(), String>,
+) -> Result<(), String> {
+    if published.as_ref() != desired.as_ref() {
+        emit(desired)?;
+        published.clone_from(desired);
+    }
+    Ok(())
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -1176,46 +1290,107 @@ fn presentation_attempt_current(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn position_suggestion_window(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    offer: Option<&detection::Suggestion>,
+) -> Result<(), String> {
+    let monitor = app.get_webview_window("main").and_then(|main| main.current_monitor().ok().flatten());
+    let Some(monitor) = monitor.or_else(|| window.primary_monitor().ok().flatten()) else {
+        return window.center().map_err(|e| e.to_string());
+    };
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let current_scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let size = window
+        .outer_size()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(current_scale)
+        .to_physical::<u32>(scale);
+    let (x, y) = suggestion_position(
+        (area.position.x, area.position.y),
+        (area.size.width, area.size.height),
+        (size.width, size.height),
+        (16.0 * scale).round() as i32,
+    );
+    #[cfg(windows)]
+    let (x, y) = suggestion_stack::initial_slot(
+        (area.position.x, area.position.y),
+        (area.size.width, area.size.height),
+        (size.width, size.height),
+        (x, y),
+        scale,
+        offer
+            .is_some_and(|item| matches!(item.platform.as_str(), "Browser" | "Zoom") && item.kind == "start"),
+    );
+    #[cfg(not(windows))]
+    let _ = offer;
+    window.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_suggestion_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    // Creation marshals to the UI thread. Never hold state locks while waiting for it.
+    if let Some(window) = app.get_webview_window("call-suggestion") {
+        return Ok(window);
+    }
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        "call-suggestion",
+        tauri::WebviewUrl::App("index.html?call-suggestion".into()),
+    )
+    .title("Call assistance")
+    .inner_size(300.0, 60.0)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .resizable(false)
+    .minimizable(false)
+    .maximizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .closable(false)
+    .focused(false)
+    .visible(false)
+    // WebView2 requires matching browser arguments for windows that share a profile.
+    .additional_browser_args(crate::BROWSER_ARGS)
+    .build()
+    .map_err(|e| format!("Could not create call suggestion: {e}"))?;
+    position_suggestion_window(app, &window, None)?;
+    Ok(window)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn present_suggestion(
     app: &AppHandle,
     pending: Option<detection::Suggestion>,
-    changed: bool,
-) -> Result<(), String> {
-    if pending.is_none() && app.get_webview_window("call-suggestion").is_none() {
-        return Ok(());
-    }
-    // Creation marshals to the UI thread. Never hold state locks while waiting for it.
+    published: &Option<detection::Suggestion>,
+) -> Result<bool, String> {
+    let changed = published != &pending;
+    let new_offer = published.as_ref().map(|offer| &offer.id) != pending.as_ref().map(|offer| &offer.id);
     let window = match app.get_webview_window("call-suggestion") {
         Some(window) => window,
-        None => tauri::WebviewWindowBuilder::new(
-            app,
-            "call-suggestion",
-            tauri::WebviewUrl::App("index.html?call-suggestion".into()),
-        )
-        .title("Call detected")
-        .inner_size(340.0, 170.0)
-        .resizable(false)
-        .minimizable(false)
-        .maximizable(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .closable(false)
-        .focused(false)
-        .visible(false)
-        .build()
-        .map_err(|e| format!("Could not create call suggestion: {e}"))?,
+        None if pending.is_none() => return Ok(true),
+        None => ensure_suggestion_window(app)?,
     };
+    if !changed {
+        let visible = window.is_visible().map_err(|e| e.to_string())?;
+        let minimized = pending.is_some() && visible && window.is_minimized().map_err(|e| e.to_string())?;
+        if suggestion_window_matches(pending.is_some(), visible, minimized) {
+            return Ok(true);
+        }
+    }
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let handle = app.clone();
     let queued = std::time::Instant::now();
     app.run_on_main_thread(move || {
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> Result<bool, String> {
             // A response cannot interleave on the UI thread between this validation and show.
             // Release every state lock before invoking any native window operation.
             let state = handle.state::<BackgroundState>();
             let current = state.detector.lock().map_err(|e| e.to_string())?.pending.clone();
             if !presentation_attempt_current(&pending, &current, queued.elapsed()) {
-                return Ok(());
+                return Ok(false);
             }
             let prefs = state.preferences.lock().map_err(|e| e.to_string())?.clone();
             let cache = state.detection_status.lock().map_err(|e| e.to_string())?.clone();
@@ -1224,41 +1399,30 @@ fn present_suggestion(
             });
             if !allowed {
                 window.hide().map_err(|e| format!("Could not hide call suggestion: {e}"))?;
-                return Ok(());
+                return Ok(pending.is_none());
             }
-            if should_restore_suggestion(
-                changed,
+            let already_visible = suggestion_window_matches(
+                true,
                 window.is_visible().map_err(|e| e.to_string())?,
                 window.is_minimized().map_err(|e| e.to_string())?,
-            ) {
-                let monitor = handle
-                    .get_webview_window("main")
-                    .and_then(|main| main.current_monitor().ok().flatten())
-                    .or(window.primary_monitor().map_err(|e| e.to_string())?);
-                if let Some(monitor) = monitor {
-                    let area = monitor.work_area();
-                    let size = window.outer_size().map_err(|e| e.to_string())?;
-                    let (x, y) = suggestion_position(
-                        (area.position.x, area.position.y),
-                        (area.size.width, area.size.height),
-                        (size.width, size.height),
-                        (16.0 * monitor.scale_factor()).round() as i32,
-                    );
-                    window.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
-                } else {
-                    window.center().map_err(|e| e.to_string())?;
-                }
+            );
+            if !already_visible || new_offer {
+                position_suggestion_window(&handle, &window, pending.as_ref())?;
+            }
+            if !already_visible {
                 // A delayed callback must not revive a timed-out delivery attempt.
                 if !presentation_attempt_current(&pending, &current, queued.elapsed()) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if crate::session_notifications::is_quiet(&handle) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 crate::stealth::show(&window).map_err(|e| format!("Could not show call suggestion: {e}"))?;
                 window.unminimize().map_err(|e| e.to_string())?;
+                #[cfg(windows)]
+                suggestion_stack::watch(&window);
             }
-            Ok(())
+            Ok(true)
         })();
         let _ = sender.send(result);
     })
@@ -1306,6 +1470,7 @@ fn merge_hushed_sample(
                 key: call.key.clone(),
                 app: "Hushed".into(),
                 audio: false,
+                chrome: None,
                 call_phase: Some(if call.incoming {
                     detection::CallPhase::Incoming
                 } else {
@@ -1320,12 +1485,105 @@ fn merge_hushed_sample(
     Ok(sample)
 }
 
+/// Android probes can take several seconds. Their separate worker keeps a slow
+/// emulator from holding up the Windows microphone callback.
+fn spawn_hushed_sampler() -> (
+    std::sync::mpsc::Sender<BackgroundPreferences>,
+    std::sync::mpsc::Receiver<(BackgroundPreferences, hushed::Sample)>,
+) {
+    let (requests, incoming) = std::sync::mpsc::channel::<BackgroundPreferences>();
+    let (completed, results) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sampler = hushed::Sampler::default();
+        for prefs in incoming {
+            let sample = sampler.sample(&prefs.hushed);
+            if completed.send((prefs, sample)).is_err() {
+                break;
+            }
+        }
+    });
+    (requests, results)
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct CaptureBurst {
+    until: Option<std::time::Instant>,
+    browser_mic: bool,
+    zoom_mic: bool,
+}
+
+#[cfg(windows)]
+impl CaptureBurst {
+    fn wait_after_sample(
+        &mut self,
+        started: std::time::Instant,
+        now: std::time::Instant,
+        wake: bool,
+        diagnostics: Option<&detection::DetectionDiagnostics>,
+        matched: bool,
+        normal: std::time::Duration,
+    ) -> std::time::Duration {
+        use std::time::Duration;
+        let mut onset = wake;
+        if let Some(sample) = diagnostics {
+            let browser = sample.microphone_apps.iter().any(|app| app == "Browser");
+            let zoom = sample.microphone_apps.iter().any(|app| app == "Zoom");
+            onset |= (browser && !self.browser_mic) || (zoom && !self.zoom_mic);
+            self.browser_mic = browser;
+            self.zoom_mic = zoom;
+            if matched || !sample.notifications_allowed {
+                self.until = None;
+                return normal;
+            }
+        }
+        if onset && self.until.is_none_or(|deadline| deadline <= started) {
+            self.until = Some(started + Duration::from_secs(2));
+        }
+        match self.until.and_then(|deadline| deadline.checked_duration_since(now)) {
+            Some(remaining) if !remaining.is_zero() => normal.min(Duration::from_millis(100)).min(remaining),
+            _ => normal,
+        }
+    }
+}
+
 fn start_detection(app: AppHandle) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let mut hushed_sampler = hushed::Sampler::default();
+        use std::time::{Duration, Instant};
+        const REGULAR_CHECK: Duration = Duration::from_secs(5);
+        #[cfg(windows)]
+        const BROWSER_CHECK: Duration = Duration::from_millis(750);
+        let mut wait = Duration::ZERO;
+        #[cfg(windows)]
+        let mut capture_wake: Option<capture_wake::CaptureWake> = None;
+        #[cfg(windows)]
+        let mut retry_subscription = started;
+        #[cfg(windows)]
+        let mut browser_recheck_until = started;
+        #[cfg(windows)]
+        let mut capture_burst = CaptureBurst::default();
+        let (hushed_requests, hushed_results) = spawn_hushed_sampler();
+        let mut hushed_due = started;
+        let mut hushed_in_flight = false;
+        let mut hushed_scanned: Option<BackgroundPreferences> = None;
+        let mut hushed_sample = None;
+        let mut published = None;
+        #[cfg(windows)]
+        let mut prewarm_attempted = false;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            #[cfg(windows)]
+            let capture_event = if let Some(wake) = &capture_wake {
+                wake.wait_timeout(wait)
+            } else {
+                std::thread::sleep(wait);
+                false
+            };
+            #[cfg(windows)]
+            let scan_started = Instant::now();
+            #[cfg(not(windows))]
+            std::thread::sleep(wait);
+            wait = REGULAR_CHECK;
             let state = app.state::<BackgroundState>();
             if state.exiting.load(Ordering::SeqCst) || crate::shutdown::busy(&app) {
                 break;
@@ -1337,23 +1595,49 @@ fn start_detection(app: AppHandle) {
             let enabled = cfg!(any(windows, target_os = "macos"))
                 && prefs.call_suggestions
                 && !prefs.suggestions_paused;
+            #[cfg(windows)]
+            if !enabled {
+                capture_wake = None;
+                retry_subscription = Instant::now();
+            } else {
+                wait = BROWSER_CHECK;
+                if capture_wake.is_none() && Instant::now() >= retry_subscription {
+                    capture_wake = capture_wake::CaptureWake::subscribe().ok();
+                    retry_subscription = Instant::now() + Duration::from_secs(60);
+                }
+            }
+            if !hushed_in_flight
+                && Instant::now() >= hushed_due
+                && (should_monitor_hushed(&prefs)
+                    || (!prefs.hushed.enabled
+                        && hushed_scanned.as_ref().is_some_and(|last| last.hushed.enabled)))
+            {
+                hushed_in_flight = hushed_requests.send(prefs.clone()).is_ok();
+                hushed_due = Instant::now() + REGULAR_CHECK;
+            }
+            #[cfg(windows)]
+            let tracked_apps = state.detector.lock().map(|d| d.tracked_native_apps()).unwrap_or_default();
+            #[cfg(windows)]
+            let (tracking, mut result) =
+                (!tracked_apps.is_empty(), enabled.then(|| detection::sample_for_apps(&tracked_apps)));
+            #[cfg(not(windows))]
             let tracking = state.detector.lock().map(|d| d.tracking()).unwrap_or(false);
-            // ADB runs on the worker, concurrently with UIA, without a detector
-            // lock. It is opt-in and never starts an emulator, audio or backend.
-            let (mut result, mut hushed_sample) = std::thread::scope(|scope| {
-                let native = enabled.then(|| scope.spawn(|| detection::sample_with_tracking(tracking)));
-                let android = (should_monitor_hushed(&prefs) || !prefs.hushed.enabled)
-                    .then(|| hushed_sampler.sample(&prefs.hushed));
-                let native = native
-                    .map(|task| task.join().unwrap_or_else(|_| Err("Native call inspection failed".into())));
-                (native, android)
-            });
+            #[cfg(not(windows))]
+            let mut result = enabled.then(|| detection::sample_with_tracking(tracking));
+            let mut fresh_hushed = false;
+            if let Ok((scanned, sample)) = hushed_results.try_recv() {
+                hushed_scanned = Some(scanned);
+                hushed_sample = Some(sample);
+                fresh_hushed = true;
+                hushed_in_flight = false;
+            }
             let current_preferences = match state.preferences.lock() {
                 Ok(prefs) => prefs.clone(),
                 Err(_) => continue,
             };
-            let discarded_cleanup =
-                discard_stale_hushed_sample(&mut hushed_sample, &prefs, &current_preferences);
+            let discarded_cleanup = hushed_scanned.as_ref().map_or_else(Vec::new, |scanned| {
+                discard_stale_hushed_sample(&mut hushed_sample, scanned, &current_preferences)
+            });
             let prefs = current_preferences;
             if !prefs.call_suggestions || prefs.suggestions_paused {
                 result = None;
@@ -1369,8 +1653,10 @@ fn start_detection(app: AppHandle) {
             cache.hushed =
                 Some(hushed_sample.as_ref().map(|sample| sample.status.clone()).unwrap_or_else(|| {
                     hushed::Status {
-                        state: "disabled".into(),
-                        message: if prefs.hushed.enabled {
+                        state: if should_monitor_hushed(&prefs) { "checking" } else { "disabled" }.into(),
+                        message: if should_monitor_hushed(&prefs) {
+                            "Checking the configured Hushed emulator.".into()
+                        } else if prefs.hushed.enabled {
                             "Hushed monitoring is paused or disabled by call suggestion settings.".into()
                         } else {
                             "Hushed monitoring is off.".into()
@@ -1384,25 +1670,53 @@ fn start_detection(app: AppHandle) {
                 Ok(d) => d,
                 Err(_) => continue,
             };
-            let before = detector.pending.clone();
-            let disabled = disabled_detection_apps(&prefs);
-            detector.suppress_apps(&disabled);
+            let inactive_emulator = inactive_emulator_adapter(&prefs);
+            detector.suppress_adapter(inactive_emulator);
             let now = started.elapsed().as_secs();
             detector.retire(&discarded_cleanup, now, false);
-            if let Some(sample) = &hushed_sample {
-                detector.retire(&sample.retired, now, active);
-                detector.retire(&sample.forgotten, now, false);
+            if let Some(sample) = &mut hushed_sample {
+                detector.retire(&std::mem::take(&mut sample.retired), now, active);
+                detector.retire(&std::mem::take(&mut sample.forgotten), now, false);
                 if sample.block_end_review {
                     detector.defer_end_review(now);
                 }
             }
             let mut can_present = false;
-            let result = result.map(|native| merge_hushed_sample(native, hushed_sample.as_ref()));
+            #[cfg(windows)]
+            let mut native_match = false;
+            let result = result.map(|native| {
+                let android = hushed_sample.as_ref().filter(|_| native.is_ok() || fresh_hushed);
+                merge_hushed_sample(native, android)
+            });
             match result {
                 Some(Ok(mut sample)) => {
-                    sample.evidence.retain(|e| !disabled.contains(&e.app));
+                    sample.evidence.retain(|e| e.app != inactive_emulator);
                     can_present = sample.notifications;
-                    detector.tick(now, &sample.evidence, sample.notifications, active);
+                    // Cached Android calls keep an existing offer visible; only a
+                    // fresh Android observation can create or advance one.
+                    let native_count = sample.evidence.iter().take_while(|e| e.app != "Hushed").count();
+                    let observed =
+                        if fresh_hushed { &sample.evidence[..] } else { &sample.evidence[..native_count] };
+                    #[cfg(windows)]
+                    {
+                        native_match = sample.evidence[..native_count].iter().any(|call| call.audio);
+                        detector.retire(&sample.finished_browser_calls, now, active);
+                        if observed.iter().any(|item| item.chrome.is_some()) {
+                            browser_recheck_until = Instant::now() + Duration::from_secs(10);
+                        }
+                    }
+                    detector.tick(now, observed, sample.notifications, active);
+                    if cfg!(windows)
+                        && (native_count > 0
+                            || (tracking && sample.diagnostics.microphone_active == Some(false)))
+                        && !hushed_in_flight
+                    {
+                        wait = REGULAR_CHECK;
+                        #[cfg(windows)]
+                        if Instant::now() < browser_recheck_until {
+                            wait = BROWSER_CHECK;
+                        }
+                    }
                     // Keep identity through outages, but don't leave an old
                     // ringing prompt visible without a fresh Android signal.
                     if detector
@@ -1425,30 +1739,60 @@ fn start_detection(app: AppHandle) {
                 }
             }
             let next = detector.pending.clone().filter(|s| suggestion_allowed(&prefs, &cache, s, active));
-            let changed = before != next;
             drop(detector);
+            #[cfg(windows)]
+            if prefs.call_suggestions && !prefs.suggestions_paused && !active {
+                // The audio engine can wake before Chrome or Zoom exposes its call controls.
+                wait = capture_burst.wait_after_sample(
+                    scan_started,
+                    Instant::now(),
+                    capture_event,
+                    cache.diagnostics.as_ref(),
+                    native_match,
+                    wait,
+                );
+            } else {
+                capture_burst = CaptureBurst::default();
+            }
             // The popup reads status as soon as it mounts. Publish the evidence
             // before showing/emitting so it cannot read the previous scan.
             if let Ok(mut current) = state.detection_status.lock() {
                 *current = cache.clone();
             }
-            // Failed delivery retries next poll without resetting dismissal state.
-            #[cfg(not(target_os = "macos"))]
-            if let Err(error) =
-                present_suggestion(&app, if can_present { next.clone() } else { None }, changed)
+            #[cfg(windows)]
+            if !prewarm_attempted
+                && prefs.call_suggestions
+                && !prefs.suggestions_paused
+                && !active
+                && next.is_none()
             {
+                prewarm_attempted = true;
+                if let Err(error) = ensure_suggestion_window(&app) {
+                    tracing::warn!("Could not prepare the hidden call suggestion window: {error}");
+                }
+            }
+            let desired = if can_present { next } else { None };
+            #[cfg(not(target_os = "macos"))]
+            let presented = present_suggestion(&app, desired.clone(), &published);
+            #[cfg(target_os = "macos")]
+            let presented = {
+                if published != desired {
+                    macos::notify(desired.as_ref(), || !crate::session_notifications::is_quiet(&app));
+                }
+                Ok(true)
+            };
+            // An unsuccessful show retries on the next scan. Withdraw immediately if
+            // policy blocks the offer, even when native hiding itself needs a retry.
+            let publication = if desired.is_none() || matches!(presented, Ok(true)) {
+                publish_suggestion_if_changed(&mut published, &desired, |offer| {
+                    app.emit(SUGGESTION_EVENT, offer).map_err(|e| e.to_string())
+                })
+            } else {
+                Ok(())
+            };
+            if let Err(error) = presented.and(publication) {
                 tracing::warn!("Call suggestion presentation failed: {error}");
                 cache.presentation_error = Some(error);
-            }
-            #[cfg(target_os = "macos")]
-            if changed || !can_present {
-                macos::notify(if can_present { next.as_ref() } else { None }, || {
-                    !crate::session_notifications::is_quiet(&app)
-                });
-            }
-            // Resend pending state too: a transient event delivery failure must be recoverable.
-            if changed || next.is_some() {
-                let _ = app.emit(SUGGESTION_EVENT, &next);
             }
             if let Ok(mut current) = state.detection_status.lock() {
                 *current = cache;

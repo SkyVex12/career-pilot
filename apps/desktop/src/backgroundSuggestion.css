@@ -1,0 +1,136 @@
+html[data-window="suggestion"],
+html[data-window="suggestion"] body,
+html[data-window="suggestion"] #root {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+.call-notice {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  padding: 4px 8px 5px 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font);
+}
+
+.call-notice-message {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.call-notice-mark {
+  display: grid;
+  flex: 0 0 28px;
+  height: 28px;
+  place-items: center;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+
+.call-notice-mark img { display: block; width: 21px; height: 21px; }
+.call-notice-copy { min-width: 0; }
+
+.call-notice h1 {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 17px;
+}
+
+.call-notice-source {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 13px;
+}
+
+.call-notice-actions {
+  display: flex;
+  align-items: center;
+}
+
+.call-notice-actions .ui-btn {
+  width: auto;
+  height: 30px;
+  min-height: 30px;
+  padding-inline: 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.call-notice .call-notice-dismiss {
+  position: absolute;
+  inset-block-start: 2px;
+  inset-inline-start: 2px;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 50%;
+}
+
+.call-notice .call-notice-dismiss:hover:not(:disabled) { background: transparent; }
+
+.call-notice-dismiss > span {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.call-notice-dismiss:hover > span,
+.call-notice-dismiss:focus-visible > span {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .call-notice .call-notice-dismiss { opacity: 0; pointer-events: none; }
+  .call-notice:hover .call-notice-dismiss,
+  .call-notice:focus-within .call-notice-dismiss { opacity: 1; pointer-events: auto; }
+}
+
+.call-notice-actions button:focus-visible { outline-offset: 1px; }
+.call-notice-error { max-height: 30px; margin: 0; overflow: auto; color: var(--danger); font-size: 12px; line-height: 15px; }
+.call-notice-track { position: absolute; inset: auto 0 0; height: 2px; background: var(--accent-soft); }
+.call-notice-countdown {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left;
+  animation: call-notice-countdown var(--countdown-duration, 20000ms) linear forwards;
+}
+
+@keyframes call-notice-countdown {
+  from { transform: scaleX(var(--countdown-from, 1)); }
+  to { transform: scaleX(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .call-notice-countdown { animation: none; transform: scaleX(var(--countdown-from, 1)); }
+}
