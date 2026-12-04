@@ -445,7 +445,7 @@ describe("the guest panel", () => {
     const notice = (await screen.findByText("Could not update access for Blue Angel")).closest("[role=alert]")!;
     expect(notice).toHaveTextContent("Screen access could not be updated.");
     expect(notice.closest(".ui-toast-viewport")).toBeNull();
-    expect(card).toContainElement(notice);
+    expect(card.contains(notice)).toBe(true);
   });
 
   it("the host's Stop takes the guest's Control away, so it stays stopped until given again", async () => {
