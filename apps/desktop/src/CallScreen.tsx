@@ -12,22 +12,26 @@ import { AppointmentFields, appointmentForm, appointmentValues, type Appointment
 // - live: the call running, its last question and levels, mode and answer style, End call;
 // - just ended: the call's summary as it is written (SessionDetail).
 import { CallLanguage } from "./CallLanguage";
+import languages from "./callLanguages.json";
+import { MotionDisclosure } from "./ui/MotionDisclosure";
+import { CalendarSetupLayout } from "./CalendarSetupLayout";
+import type { SessionMcpContext } from "./PersonalAI";
 import { InterviewDocuments } from "./InterviewDocuments";
 import { CallTypePicker } from "./CallTypePicker";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
 import { InterviewTimeEstimate, useInterviewTimeLabel } from "./Wallet";
 import { SignIn, signInWays } from "./SignIn";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
-import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type DeviceInfo, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type WorkspaceRequestScope } from "./api";
+import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type WorkspaceRequestScope } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
 import { isTextFile, resumeStatusLabel } from "./pairing";
-import { DevicePickers, useDevices } from "./AudioDevices";
+import { DevicePickers } from "./AudioDevices";
 import { useWindowMode } from "./windowMode";
-import { Icon } from "./ui/Icon";
+import { Icon, type IconName } from "./ui/Icon";
 import { WorkspaceQuickSettings } from "./WorkspaceQuickSettings";
 import { RubyLauncher } from "./RubyLauncher";
 import { useWorkspaceCallBusy, useWorkspaceCompactWindow } from "./Shell";
@@ -37,10 +41,9 @@ import { GuestInvites, GuestPanel, Watching } from "./seats";
 import { useGuestInvitations } from "./GuestInvitations";
 import { STOPPED, stopMessage, postCallFor, type SessionView } from "./session";
 import { clock } from "./postcall";
-import { isMac } from "./platform";
 import { defaultEmployer, packLabel } from "./workday";
 import { useShowCount } from "./shared";
-import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, Field, HelpTip, IconButton, Input, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
+import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, Field, HelpTip, Input, PageHeader, SegmentedControl, Select, SkeletonList, Spinner, Textarea, useToast, type Tone } from "./ui";
 
 import { GuestPicker } from "./GuestPicker";
 import { guestScope, invitePlannedGuests, type PlannedGuest } from "./guestStorage";
@@ -49,23 +52,37 @@ import "./callDesign.css";
 // The post-call view (with the call's replay) loads when a call ends.
 const SessionDetail = lazy(() => import("./SessionDetail").then((m) => ({ default: m.SessionDetail })));
 
-const MODES = [
-  ["interview", "For interviews"],
-  ["meeting", "For work"],
-] as const;
-
 const ANSWER_STYLES = [
-  ["bullets", "Bulleted"],
-  ["paragraph", "Paragraph"],
+  ["bullets", "Bullets"],
+  ["paragraph", "Paragraphs"],
 ] as const;
 
-const CALENDAR_EDIT_NOTICE = {
-  occurrence: "You’re editing this event.",
-  series: "You’re editing the entire series.",
-};
+function calendarEditorSource(event: CalendarEditTarget) {
+  if (event.provider === "coruby") return "CoRuby Calendar";
+  const provider = event.provider === "google" ? "Google Calendar" : "Outlook Calendar";
+  if (event.scope === "series") return `${provider} · Entire series`;
+  const when = event.start && new Date(event.all_day ? event.start.slice(0, 10) + "T00:00:00" : event.start);
+  const time = when && Number.isFinite(when.getTime()) ? when.toLocaleString(undefined, {
+    weekday: "short", month: "short", day: "numeric",
+    ...(event.all_day ? {} : { hour: "numeric", minute: "2-digit" } as const),
+  }) : null;
+  return [provider, time, "This event"].filter(Boolean).join(" · ");
+}
 
 const LAST_COMPANY = "copilot.lastCompany";
 const NO_DOCUMENT_IDS: string[] = [];
+
+function SetupGroup({ title, icon, summary, children }: {
+  title: string;
+  icon: IconName;
+  summary: string;
+  children: React.ReactNode;
+}) {
+  return <details className="rd-context-group">
+    <summary><Icon name={icon} size={16} /><strong>{title}</strong><small>{summary}</small><Icon name="chevronDown" size={15} /></summary>
+    <div className="rd-context-group-body">{children}</div>
+  </details>;
+}
 
 function read(key: string): string | null {
   try {
@@ -84,6 +101,7 @@ function write(key: string, value: string) {
 }
 
 const atWorkMode = (mode: Mode) => mode === "standup" || mode === "meeting";
+const NEW_APPLICATION = "new-application";
 
 export type CallPreset = { target: string; n: number; meetingTitle?: string; mode?: Mode; calendarContext?: CalendarCallContext; calendarEdit?: CalendarEditTarget };
 
@@ -107,6 +125,7 @@ export interface CallProps {
   onResumes: () => void;
   onApplications?: (applicationId?: string) => void;
   onWork?: () => void;
+  onMcpContextChange?: (context: SessionMcpContext) => void;
   onHistory?: () => void;
   onOpenLive: (live: LiveSession) => Promise<void>;
   /** An interview to start a call for, chosen elsewhere (Applications' "Start"). */
@@ -266,11 +285,12 @@ function Step({ n, done, title, doneText, disabled, children }: { n: number; don
 
 // --- Ready and live -----------------------------------------------------------------------------
 
-function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings, onSettingsSaved, onSettings, onResumes, onWork, onOpenLive, preset, claimCalendarStart, onCalendarEditDone, calendarWorkspace, newAppointmentDraft, onAppointmentDraft, active = true }: CallProps) {
+function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings, onSettingsSaved, onSettings, onResumes, onWork, onMcpContextChange, onOpenLive, preset, claimCalendarStart, onCalendarEditDone, calendarWorkspace, newAppointmentDraft, onAppointmentDraft, active = true }: CallProps) {
   const editor = preset?.calendarEdit;
   const local = editor?.provider === "coruby";
+  const creating = Boolean(local && editor?.creating);
   const [localDraft, setLocalDraft] = useState(() => appointmentForm(editor ?? { title: "" }));
-  const appointment = newAppointmentDraft ?? localDraft;
+  const appointment = creating ? newAppointmentDraft ?? localDraft : localDraft;
   const slot = local ? appointmentValues(editor, appointment) : null;
   const fieldId = (name: string) => `${editor ? "calendar-call" : "call"}-${name}`;
   const initialContext = editor?.context;
@@ -283,6 +303,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const [meetingTitle, setMeetingTitle] = useState<string | null>(null);
   const [spokenLanguage, setSpokenLanguage] = useState(initialContext?.spoken_language ?? "en");
   const [languageReady, setLanguageReady] = useState(false);
+  const preferencesRef = useRef<HTMLDetailsElement>(null);
   const [checkedCalendarStart, setCheckedCalendarStart] = useState<number>();
   const calendarRequestId = preset?.calendarContext ? preset.n : undefined;
   const starting = useRef(false), mounted = useRef(true);
@@ -304,6 +325,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const [interviewCompany, setInterviewCompany] = useState("");
   const appliedPreset = useRef<CallPreset | null>(null);
   const [addingApplication, setAddingApplication] = useState(false);
+  const [savingApplication, setSavingApplication] = useState(false);
   const [consent, setConsent] = useState(initialContext?.store_transcript ?? true);
   const [busy, setBusy] = useState(false);
   const setStarting = useGuestInvitations()?.setStarting;
@@ -391,12 +413,19 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     return () => { cancelled = true; };
   }, [application?.id, shown]);
   const savedDetail = (value: ApplicationDetail) => { setDetail(value); catalog.includeApplication(value); };
-  const changeMode = (value: Mode) => { setMode(value); if (running) api.setMode(value).catch(() => undefined); };
+  const changeMode = (value: Mode) => { setAddingApplication(false); setMode(value); };
   const changeStyle = (value: AnswerStyle) => { if (editor) setEventStyle(value); else void setAnswerStyle(value).catch(error => setMessage(String(error))); };
   const changeLength = (value: ResponseLength) => { if (editor) setEventLength(value); else void setResponseLength(value).catch(error => setMessage(String(error))); };
   const start = async (calendar?: CalendarCallContext) => {
-    if (editor || starting.current || busy || joining || running || (!calendar && documentsPending)) return;
-    if (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage)) { toast({ tone: "error", text: "Choose an available language in Customize before starting." }); return; }
+    if (editor || starting.current || busy || joining || running || (!calendar && (documentsPending || addingApplication))) return;
+    if (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage)) {
+      if (preferencesRef.current) {
+        preferencesRef.current.open = true;
+        preferencesRef.current.querySelector("summary")?.focus();
+      }
+      toast({ tone: "error", text: "Choose an available language in Preferences before starting." });
+      return;
+    }
     const releaseNotifications = holdSessionNotifications();
     starting.current = true; setBusy(true); setMessage(null); setPendingCall(null);
     const planned = (calendar ? calendar.guests ?? [] : guests).map(guest => ({ ...guest }));
@@ -432,14 +461,15 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     finally { releaseNotifications(); starting.current = false; if (mounted.current) setBusy(false); }
   };
   const saveCalendar = async (remove = false) => {
-    if (!editor || !active || running || joining || starting.current || (!remove && (!languageReady || (local && !slot)))) return;
+    if (!editor || !active || running || joining || starting.current || (!remove && (addingApplication || (!creating && !languageReady) || (local && !slot)))) return;
     starting.current = true; setBusy(true); setMessage(null);
-    const options = { answer_style: eventStyle, response_length: eventLength, spoken_language: spokenLanguage,
+    const options = creating ? {} : { answer_style: eventStyle, response_length: eventLength, spoken_language: spokenLanguage,
       store_transcript: consent, guests };
     const context: CalendarCallContext = mode === "interview"
       ? { mode, application_id: application?.id ?? null, ...options }
       : { mode: mode === "standup" ? "standup" : "meeting", employer_id: employerId || null, agenda: agenda.trim() || null,
-          material_ids: [], ...options };
+          material_ids: local && initialContext && initialContext.mode !== "interview" && initialContext.employer_id === (employerId || null)
+            ? initialContext.material_ids ?? [] : [], ...options };
     try {
       await saveEventCallContext(!remove && slot ? { ...editor, ...slot } : editor, remove ? null : context, setupScope, calendarWorkspace);
       if (mounted.current) onCalendarEditDone?.(true);
@@ -463,133 +493,187 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   }, [active, preset, claimCalendarStart, checkedCalendarStart]);
   const endOther = async () => { setMessage(null); try { setMessage(`${await api.endOtherSession()}. You can start now.`); } catch (error) { setMessage(String(error)); } };
   const employer = work.employers?.find(e => e.id === employerId);
+  const mcpTargetId = atWork ? employer?.id : application?.id;
+  const mcpTargetLabel = atWork ? employer?.name : application ? [application.company, application.role].join(" · ") : undefined;
+  const mcpContext = useMemo<SessionMcpContext>(() => mcpTargetId
+    ? { kind: atWork ? "company" : "application", id: mcpTargetId, label: mcpTargetLabel, work: atWork }
+    : { kind: "profile", work: atWork }, [atWork, mcpTargetId, mcpTargetLabel]);
+  const targetResolved = !(atWork ? employerId : target) || Boolean(mcpTargetId);
+  useEffect(() => {
+    if (active && !running && !editor && targetResolved) onMcpContextChange?.(mcpContext);
+  }, [active, running, editor, targetResolved, onMcpContextChange, mcpContext]);
   const forWhat = atWork ? employer?.name ?? "No company" : application ? `${application.company} · ${application.role}` : "Base resume";
   const stopped = session.stopped && ["unauthorized", "session_active", "no_minutes", "retention_failed", "end_unconfirmed"].includes(session.stopped) && !running ? session.stopped : null;
   if (session.seat && running) return <Watching s={session} dispatch={dispatch ?? (() => undefined)} />;
-  if (running) return <Live session={session} settings={settings} onSettingsSaved={onSettingsSaved} mode={mode} onMode={changeMode} answerStyle={answerStyle} onAnswerStyle={changeStyle} responseLength={responseLength} onResponseLength={changeLength} forWhat={forWhat} consent={consent} message={message} onMessage={setMessage} />;
-  const disabled = busy || joining;
+  if (running) return <Live session={session} settings={settings} onSettingsSaved={onSettingsSaved} mode={mode} answerStyle={answerStyle} onAnswerStyle={changeStyle} responseLength={responseLength} onResponseLength={changeLength} forWhat={forWhat} consent={consent} message={message} onMessage={setMessage} />;
+  const disabled = busy || joining || savingApplication;
   const selectedResume = application ? (detail?.id === application.id ? detail : application).resume : baseResume.resume;
   const resumeSummary = selectedResume ? `Resume · ${selectedResume.label} · ${resumeStatusLabel(selectedResume.status)}`
     : application || baseResume.resume === null ? "No resume attached" : baseResume.error ? "Resume unavailable" : "Loading resume…";
+  const contextName = atWork ? employer?.name ?? "Choose a company" : application
+    ? `${application.company} · ${application.role}` : "General interview";
+  const languageName = languages.find(item => item.id === spokenLanguage)?.name ?? spokenLanguage;
+  const formatName = answerStyle === "bullets" ? "Bullets" : "Paragraphs";
+  const preferenceSummary = [languageName, formatName, guests.length > 0 ? `${guests.length} assistant${guests.length === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ");
   const full = Boolean(editor) || mini.mode === "full";
-  const canSave = languageReady && (!local || !!slot) && (!atWork ? !target || Boolean(application) : !employerId || Boolean(employer));
+  const canSave = !addingApplication && (creating || languageReady) && (!local || !!slot) && (!atWork ? !target || Boolean(application) : !employerId || Boolean(employer));
+  const notices = <div className="call-notices" hidden={!full || mini.busy}>
+    {mini.error && <Banner tone="danger">{mini.error}</Banner>}
+    {!editor && tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
+    {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other session</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
+    {message && <Banner tone="danger">{message}</Banner>}
+  </div>;
+  const selection = <div className="call-context-top">
+    <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
+    <div className="call-context-selection">
+      {atWork ? <>
+        <div className="call-row call-company-row">
+          <label className="call-row-label" htmlFor={fieldId("company")}>Company</label>
+          <div className="call-application-field">
+            <Select id={fieldId("company")} value={employerId} disabled={disabled} onChange={e => { companyChosen.current = true; setEmployerId(e.target.value); }}>
+              <option value="">Choose a company</option>
+              {work.employers?.filter(e => e.status === "active").map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+            </Select>
+          </div>
+          <Button className="call-row-action" size="sm" disabled={!onWork || disabled} onClick={onWork}>Manage</Button>
+        </div>
+        {work.error && <ContextLoadError label="Company context" detail={work.error} onSettings={onSettings} />}
+        {(pack?.status === "building" || pack?.status === "stale") && <div className="call-row-hint"><PackStateBadge state={pack} /></div>}
+      </> : <>
+        <div className="call-row call-application-row">
+          <label className="call-row-label" htmlFor={fieldId("application")}>Application</label>
+          <div className="call-application-field">
+            <Select id={fieldId("application")} aria-describedby={addingApplication ? undefined : fieldId("application-resume")}
+              fieldSearchPlaceholder="Search by company or role" pinnedValue={NEW_APPLICATION} popupClassName="rd-application-menu"
+              renderOption={(id, label) => <span className="rd-application-option"><Icon name={id === NEW_APPLICATION ? "plus" : id ? "briefcase" : "resume"} size={15} /><span>{label}</span></span>}
+              value={addingApplication ? NEW_APPLICATION : application?.id ?? ""} disabled={disabled} onChange={e => {
+                const next = e.target.value;
+                targetInitialized.current = true;
+                setAddingApplication(next === NEW_APPLICATION);
+                if (next !== NEW_APPLICATION) setTarget(next ? `job:${next}` : "");
+              }}>
+              <option value={NEW_APPLICATION}>New application…</option>
+              <option value="">General interview · Base resume</option>
+              {catalog.applications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}
+            </Select>
+            {!addingApplication && <div className="call-application-resume" id={fieldId("application-resume")}><Icon name="resume" size={13} /><span>{resumeSummary}</span>{!application && baseResume.resume === null && <Button variant="link" size="sm" disabled={disabled} onClick={onResumes}>Add resume</Button>}</div>}
+          </div>
+        </div>
+        <MotionDisclosure open={addingApplication}>
+          <AddApplication open={addingApplication} inline onBusyChange={setSavingApplication}
+            onOpenChange={open => {
+              setAddingApplication(open);
+              if (!open) requestAnimationFrame(() => document.getElementById(fieldId("application"))?.focus());
+            }}
+            onAdded={app => { catalog.includeApplication(app); setTarget(`job:${app.id}`); void reloadCatalog(); }} />
+        </MotionDisclosure>
+        {catalog.error && <ContextLoadError label="Applications" detail={catalog.error} onSettings={onSettings} />}
+      </>}
+    </div>
+  </div>;
+  const materials = addingApplication && !atWork ? null : atWork ?
+      <SetupGroup title="Agenda" icon="notebook" summary={agenda.trim() ? "Added" : "Optional"}>
+        <div className="call-row call-agenda-row">
+          <Textarea id={fieldId("agenda")} aria-label="Agenda" rows={3} maxLength={2000}
+            placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} />
+        </div>
+      </SetupGroup>
+    : <>
+      {!editor && !target && <SetupGroup title="Interview details" icon="briefcase" summary={[interviewRole.trim(), interviewCompany.trim()].filter(Boolean).join(" · ") || "Optional"}><fieldset className="call-interview-identity" aria-label="Interview details" disabled={disabled}>
+        <Field label="Role"><Input maxLength={200} value={interviewRole} onChange={e => setInterviewRole(e.target.value)} /></Field>
+        <Field label="Company"><Input maxLength={200} value={interviewCompany} onChange={e => setInterviewCompany(e.target.value)} /></Field>
+      </fieldset></SetupGroup>}
+      {application && <SetupGroup title="Job description" icon="document" summary={detailError ? "Unavailable" : detail ? (detail.jd_text?.trim() ? "Attached" : "Add details") : "Loading…"}>
+        <div className="call-jd-row">
+          <div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview" tabIndex={0}>
+            {detail?.jd_text.trim() || (detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…")}
+          </div>
+          <Button variant="ghost" size="sm" className="call-jd-action" disabled={disabled || !detail} onClick={() => setEditingJd(true)}>{detail?.jd_text ? "Edit" : "Add"}</Button>
+        </div>
+        {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
+      </SetupGroup>}
+      {!editor && <SetupGroup title="Documents" icon="files" summary={documentsPending ? "Preparing…" : interviewDocumentIds.length ? `${interviewDocumentIds.length} selected` : "Optional"}><InterviewDocuments key={documentScope} applicationId={application?.id ?? null}
+        selectedIds={interviewDocumentIds} onSelectionChange={selectInterviewDocuments}
+        onBusyChange={onDocumentBusy} active={active && tokenSet} disabled={disabled} /></SetupGroup>}
+    </>;
+  const preferences = <CallLanguage standalone onReady={setLanguageReady} savedLanguage={initialContext?.spoken_language ?? preset?.calendarContext?.spoken_language} requestKey={calendarRequestId} onSettled={() => setCheckedCalendarStart(calendarRequestId)} value={spokenLanguage} onChange={setSpokenLanguage} disabled={disabled}
+    answerFormat={<>
+      <div className="customize-row">
+        <span className="customize-label">Format<HelpTip label="Answer format">Show suggested answers as bullets or paragraphs.</HelpTip></span>
+        <div className="customize-control">
+          <SegmentedControl label="Answer format" value={answerStyle} options={ANSWER_STYLES} disabled={disabled} onChange={changeStyle} />
+        </div>
+      </div>
+      <div className="customize-row">
+        <span className="customize-label">Length<HelpTip label="Response length">Default adapts to the question. Choose Concise for shorter answers or Detailed for more explanation.</HelpTip></span>
+        <div className="customize-control">
+          <SegmentedControl label="Response length" value={responseLength} options={RESPONSE_LENGTHS} disabled={disabled} onChange={changeLength} />
+        </div>
+      </div>
+    </>}
+  >
+    <GuestPicker scope={scope} selected={guests} onChange={setGuests} disabled={disabled} />
+  </CallLanguage>;
+  const audio = settings ? <div className="ss-devices" role="group" aria-label="Audio devices">
+    <DevicePickers settings={settings} onSaved={onSettingsSaved} layout="inline" />
+  </div> : <Spinner label="Loading audio settings" />;
+  const transcript = <TranscriptConsent saving={consent} onChange={setConsent} disabled={disabled} />;
   return <div className="session-window" data-mini={editor ? "full" : mini.mode} data-menu-open={mini.menuOpen || undefined} onPointerEnter={mini.onPointerEnter} onPointerLeave={mini.onPointerLeave} onPointerDownCapture={mini.cancelHover}>
     <header ref={mini.compactRef} className="session-commandbar" data-shape={mini.mode === "dot" ? "dot" : "toolbar"} data-morphing={mini.busy || undefined} inert={Boolean(editor) || mini.busy || undefined} hidden={full} data-native-drag-region="header">
       <span className="session-compact-outline" aria-hidden="true" />
             {mini.mode === "toolbar" && inviteCount > 0 ? <Button className="window-mode-toggle" variant="ghost" aria-label={`Assist a session · ${inviteCount} invitation${inviteCount === 1 ? "" : "s"}`} title="Invitations to assist" onClick={async () => { if (await mini.change("full")) setJoinOpen(true); }} icon={<Icon name="users" size={16} />} /> : <Button className="window-mode-toggle" variant="ghost" disabled={mini.mode === "dot"} aria-label="Expand setup" title="Expand window" onClick={() => void mini.change("full")} icon={<Icon name="chevronDown" size={16} />} />}
       <RubyLauncher className="session-compact-ruby" label={mini.mode === "dot" ? "Expand compact toolbar" : "Keep medium window open"} title={mini.mode === "dot" ? "Hover to open · Drag to move" : "Click to keep open · Drag to move"} onOpen={() => void mini.change("toolbar")} onDrag={mini.drag} />
       {inviteCount > 0 && <span className="call-compact-invites" aria-label={`${inviteCount} invitations`}>{inviteCount}</span>}
-      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}
+      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending || addingApplication} onClick={startFromButton}
         title={atWork ? undefined : interviewTimeLabel} aria-description={atWork ? undefined : interviewTimeLabel}>Start session<Icon name="arrow" size={16} /></Button>
         <WorkspaceQuickSettings running={running} sessionId={session.sessionId} compact open={mini.menuOpen} onOpenChange={open => { void mini.setMenuOpen(open); }} /></>}
     </header>
-    <NotificationVisibility.Provider value={full && !mini.busy}><section className="call-design" hidden={!full}>
-      {editingJd && detail ? <CallJdEditor app={detail} onBack={() => setEditingJd(false)} onSaved={savedDetail} /> : <>
-        <div className="call-setup-scroll">
-          {editor ? <header className="call-design-heading call-setup-heading">
-            <div className="calendar-editor-heading">
-              <h1>{editor.creating ? "New calendar session" : editor.title || "Calendar event"}</h1>
-              {editor.creating ? <p>CoRuby Calendar</p> : <p>{CALENDAR_EDIT_NOTICE[setupScope]}</p>}
-            </div>
-          </header> : <>
-            <h1 className="ui-visually-hidden">Session</h1>
-            <div className="call-design-heading session-assist-actions"><GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} /></div>
-          </>}
-          <div className="call-design-body">
-            <div className="call-notices" hidden={!full || mini.busy}>
-              {mini.error && <Banner tone="danger">{mini.error}</Banner>}
-              {!editor && tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
-              {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other session</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
-              {message && <Banner tone="danger">{message}</Banner>}
-            </div>
-            <div className="call-setup-grid">
-              <section className={`call-setup-fields${atWork ? "" : " call-interview-context"}`} aria-label="Session context">
-                {local && <AppointmentFields value={appointment} event={editor} disabled={disabled}
-                  onChange={editor.creating && onAppointmentDraft ? onAppointmentDraft : setLocalDraft} />}
-                <div className="call-context-top">
-                  <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
-                  <div className="call-context-selection">
-                    {atWork ? <>
-                      <div className="call-row call-company-row">
-                        <label className="call-row-label" htmlFor={fieldId("company")}>Company</label>
-                        <div className="call-application-field">
-                          <Select id={fieldId("company")} value={employerId} disabled={disabled} onChange={e => { companyChosen.current = true; setEmployerId(e.target.value); }}>
-                            <option value="">Choose a company</option>
-                            {work.employers?.filter(e => e.status === "active").map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
-                          </Select>
-                        </div>
-                        <Button className="call-row-action" size="sm" disabled={!onWork || disabled} onClick={onWork}>Manage</Button>
-                      </div>
-                      {work.error && <ContextLoadError label="Company context" detail={work.error} onSettings={onSettings} />}
-                      {(pack?.status === "building" || pack?.status === "stale") && <div className="call-row-hint"><PackStateBadge state={pack} /></div>}
-                    </> : <>
-                      <div className="call-row call-application-row">
-                        <label className="call-row-label" htmlFor={fieldId("application")}>Application</label>
-                        <div className="call-application-field">
-                          <Select id={fieldId("application")} aria-describedby={fieldId("application-resume")} value={application?.id ?? ""} disabled={disabled} onChange={e => setTarget(e.target.value ? `job:${e.target.value}` : "")}><option value="">General interview · Base resume</option>{catalog.applications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}</Select>
-                          <div className="call-application-resume" id={fieldId("application-resume")}><span>{resumeSummary}</span>{!application && baseResume.resume === null && <Button variant="link" size="sm" disabled={disabled} onClick={onResumes}>Add resume</Button>}</div>
-                        </div>
-                        <Button className="call-row-action" size="sm" disabled={disabled} onClick={() => setAddingApplication(true)}>Add</Button>
-                      </div>
-                      {catalog.error && <ContextLoadError label="Applications" detail={catalog.error} onSettings={onSettings} />}
-                    </>}
-                  </div>
-                </div>
-                {atWork ?
-                  <div className="call-row call-agenda-row"><label className="call-row-label" htmlFor={fieldId("agenda")}>Agenda</label><Textarea id={fieldId("agenda")} rows={3} maxLength={2000} placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} /></div>
-                : <>
-                  {!editor && !target && <fieldset className="call-interview-identity" disabled={disabled}>
-                    <legend>Interview details (optional)</legend>
-                    <Field label="Role"><Input maxLength={200} value={interviewRole} onChange={e => setInterviewRole(e.target.value)} /></Field>
-                    <Field label="Company"><Input maxLength={200} value={interviewCompany} onChange={e => setInterviewCompany(e.target.value)} /></Field>
-                  </fieldset>}
-                  {application && <>
-                    <div className="call-jd-row">
-                      <div className="call-jd-heading">
-                        <span className="call-row-label">Job description</span>
-                        <Button variant="ghost" size="sm" disabled={disabled || !detail} onClick={() => setEditingJd(true)}>{detail?.jd_text ? "Edit" : "Add"}</Button>
-                      </div>
-                      <div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview" tabIndex={0}>
-                        {detail?.jd_text.trim() || (detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…")}
-                      </div>
-                    </div>
-                    {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
-                  </>}
-                  {!editor && <InterviewDocuments key={documentScope} applicationId={application?.id ?? null}
-                    selectedIds={interviewDocumentIds} onSelectionChange={selectInterviewDocuments}
-                    onBusyChange={onDocumentBusy} active={active && tokenSet} disabled={disabled} />}
-                </>}
-              </section>
-              <div className="call-optional-settings">
-                <CallLanguage onReady={setLanguageReady} savedLanguage={initialContext?.spoken_language ?? preset?.calendarContext?.spoken_language} requestKey={calendarRequestId} onSettled={() => setCheckedCalendarStart(calendarRequestId)} value={spokenLanguage} onChange={setSpokenLanguage} disabled={disabled}
-                  answerFormat={<><div className="customize-row"><span className="customize-label">Answers<HelpTip label="Answer format">Choose bullets or paragraphs for suggested answers.</HelpTip></span><div className="customize-control"><SegmentedControl label="Answer format" value={answerStyle} options={[["bullets", "Bullets"], ["paragraph", "Paragraphs"]] as const} disabled={disabled} onChange={changeStyle} /></div></div><div className="customize-row"><span className="customize-label">Response length<HelpTip label="Response length">Default adapts to the question. Concise keeps it brief; Detailed includes more explanation.</HelpTip></span><div className="customize-control"><SegmentedControl label="Response length" value={responseLength} options={RESPONSE_LENGTHS} disabled={disabled} onChange={changeLength} /></div></div></>}
-                >
-                  <GuestPicker scope={scope} selected={guests} onChange={setGuests} disabled={disabled} />
-                </CallLanguage>
-              </div>
-            </div>
-            {settings && <AudioSummary settings={settings} onSaved={onSettingsSaved} />}
+    <NotificationVisibility.Provider value={full && !mini.busy}><section className={editor ? "call-design ss-calendar" : "call-design rd-setup ss-launcher"} hidden={!full}>
+      {editingJd && detail ? <CallJdEditor app={detail} onBack={() => setEditingJd(false)} onSaved={savedDetail} /> : editor ? <CalendarSetupLayout
+        title={local ? "Edit scheduled session" : editor.title || "Event setup"}
+        source={calendarEditorSource(editor)} isLocal={local} creating={creating}
+        contextSummary={contextName} notices={notices}
+        durationMinutes={creating ? (Date.parse(appointment.end) - Date.parse(appointment.start)) / 60000 : undefined}
+        appointment={local && <AppointmentFields value={appointment} event={editor} disabled={disabled}
+          onChange={next => { setLocalDraft(next); if (creating) onAppointmentDraft?.(next); }} />}
+        context={<div className="ss-calendar-context">{selection}{materials}</div>}
+        preferences={preferences} audio={audio} consent={transcript} busy={busy} disabled={disabled} canSave={canSave}
+        onCancel={() => onCalendarEditDone?.(false)} onSave={() => void saveCalendar()}
+        onRemove={editor.context ? () => void saveCalendar(true) : undefined}
+      /> : <>
+        <h1 className="ui-visually-hidden">Session setup</h1>
+        <div className="ss-scroll">
+          {notices}
+          <div className="ss-essentials">
+            <section className="ss-selection" aria-label="Session context">
+              <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name={atWork ? "work" : "briefcase"} size={22} /></span>Session context</h2>
+              {selection}
+            </section>
+            <section className="ss-audio" aria-label="Audio setup">
+              <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name="headphones" size={22} /></span>Audio setup</h2>
+              {audio}
+            </section>
           </div>
-          <TranscriptConsent saving={consent} onChange={setConsent} disabled={disabled} />
+          <div className="ss-details">
+            {materials}
+            <details ref={preferencesRef} className="rd-context-group ss-preferences">
+              <summary><Icon name="sliders" size={16} /><strong>Session preferences</strong><small>{preferenceSummary}</small><Icon name="chevronDown" size={15} /></summary>
+              <div className="rd-context-group-body">{preferences}</div>
+            </details>
+          </div>
         </div>
-        <footer className={`call-design-footer ${editor ? "calendar-editor-footer" : "call-start-footer"}`}>
-          {editor ? <>
-            {editor.context && <IconButton label="Remove context" className="calendar-remove-context" icon={<Icon name="trash" size={17} />}
-              disabled={disabled} onClick={() => void saveCalendar(true)} />}
-            <span className="ui-spacer" />
-            <IconButton label="Cancel" variant="subtle" icon={<Icon name="close" size={17} />}
-              disabled={disabled} onClick={() => onCalendarEditDone?.(false)} />
-            <IconButton label={local ? "Save calendar session" : "Save context"} className="calendar-save-context"
-              icon={busy ? <Spinner size="sm" label={null} /> : <Icon name="save" size={17} />}
-              aria-busy={busy || undefined} disabled={!canSave || disabled} onClick={() => void saveCalendar()} />
-          </> : <>
-            {!atWork && <InterviewTimeEstimate />}
-            <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}
-              aria-description={atWork ? undefined : interviewTimeLabel}>Start session<Icon name="arrow" size={16} /></Button>
-          </>}
+        <footer className="ss-footer">
+          {transcript}
+          <div className="ss-footer-actions">
+            <GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} />
+            <div className="ss-start-action">
+              {!atWork && <InterviewTimeEstimate />}
+              <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending || addingApplication} onClick={startFromButton}
+                aria-description={atWork ? undefined : interviewTimeLabel}>Start session<Icon name="arrow" size={17} /></Button>
+            </div>
+          </div>
         </footer>
       </>}
-      <AddApplication open={addingApplication} onOpenChange={setAddingApplication} onAdded={app => { catalog.includeApplication(app); setTarget(`job:${app.id}`); void reloadCatalog(); }} />
     </section></NotificationVisibility.Provider>
   </div>;
 }
@@ -640,7 +724,6 @@ function Live({
   settings,
   onSettingsSaved,
   mode,
-  onMode,
   answerStyle,
   onAnswerStyle,
   responseLength,
@@ -654,7 +737,6 @@ function Live({
   settings: Settings | null;
   onSettingsSaved: () => void;
   mode: Mode;
-  onMode: (m: Mode) => void;
   answerStyle: AnswerStyle;
   onAnswerStyle: (s: AnswerStyle) => void;
   responseLength: ResponseLength;
@@ -666,6 +748,7 @@ function Live({
 }) {
   const [ending, setEnding] = useState(false);
   const [editingAudio, setEditingAudio] = useState(false);
+  const audioPanelId = useId();
   useEffect(() => { const review = () => setEnding(true); window.addEventListener("copilot:review-end-call", review); return () => window.removeEventListener("copilot:review-end-call", review); }, []);
   const elapsed = useElapsed(session);
   const last = [...session.questions].reverse().find((q) => !q.cancelled);
@@ -680,7 +763,7 @@ function Live({
     }
   };
   return (
-    <>
+    <div className="live-session-layout">
       <PageHeader
         title={
           <span className="ui-row-inline">
@@ -701,50 +784,49 @@ function Live({
         meta={<LiveUsage session={session} />}
       />
       <CompanionDevices sessionId={session.sessionId} />
-      <Card>
-        <div className="ui-stack">
-          <div className="live-row">
+      <Card className="live-overview">
+        <div className="live-overview-heading">
+          <div className="live-overview-subject">
             <span className="ui-muted">For</span>
-            <span className="ui-truncate">{forWhat}</span>
+            <strong>{forWhat}</strong>
           </div>
-          <div className="live-row">
-            <span className="ui-muted">Last question</span>
-            <span className="ui-clamp ui-clamp-2">{last ? `"${last.text}"` : "None yet. Press the hotkey to answer the last thing said."}</span>
-          </div>
-          <div className="live-row">
-            <div className="ui-stack">
-              <span className="ui-muted">Levels</span>
-              {settings && <Button size="sm" aria-expanded={editingAudio} onClick={() => setEditingAudio(open => !open)}>{editingAudio ? "Done" : "Change audio"}</Button>}
-            </div>
-            <div className="live-levels">
-              <Level label="Them" value={levels?.them_rms ?? 0} speaking={session.speaking.them} />
-              <Level label="You" value={levels?.me_rms ?? 0} speaking={session.speaking.me} />
-            </div>
-          </div>
-          {editingAudio && settings && <DevicePickers settings={settings} onSaved={onSettingsSaved} running showEcho />}
-          <div className="live-row">
-            <span className="ui-muted">Status</span>
-            <Badge tone={b.tone}>{b.text}</Badge>
+          <div className="live-overview-state" role="status"><Badge tone={b.tone}>{b.text}</Badge></div>
+        </div>
+        <div className="live-overview-question">
+          <span className="ui-muted">Last question</span>
+          <span className="ui-clamp ui-clamp-2">{last ? `"${last.text}"` : "None yet. Press the hotkey to answer the last thing said."}</span>
+        </div>
+        <div className="live-audio-row">
+          <button type="button" className="live-audio-toggle" aria-label="Audio settings" disabled={!settings}
+            aria-expanded={editingAudio && !!settings} aria-controls={audioPanelId} onClick={() => setEditingAudio(open => !open)}>
+            <span className="live-audio-title"><Icon name="headphones" size={17} />Audio</span>
+            <Icon name="chevronDown" size={15} />
+          </button>
+          <div className="live-audio-meters">
+            <Level label="Them" value={levels?.them_rms ?? 0} speaking={session.speaking.them} />
+            <Level label="You" value={levels?.me_rms ?? 0} speaking={session.speaking.me} />
           </div>
         </div>
+        <MotionDisclosure open={editingAudio && !!settings} id={audioPanelId} className="live-audio-disclosure">
+          <div className="live-audio-devices">{settings && <DevicePickers settings={settings} onSaved={onSettingsSaved} running showEcho />}</div>
+        </MotionDisclosure>
       </Card>
-      <Card>
-        <div className="form-2">
-          <Field label="Mode">
-            <SegmentedControl label="Mode" value={atWorkMode(mode) ? "meeting" : "interview"} options={MODES} onChange={onMode} />
-          </Field>
-          <Field label="Answer format" hint="Changes apply to the next answers.">
-            <SegmentedControl label="Answer format" value={answerStyle} options={ANSWER_STYLES} onChange={onAnswerStyle} />
-          </Field>
-          <Field label="Response length" hint="Changes apply to the next answers.">
-            <SegmentedControl label="Response length" value={responseLength} options={RESPONSE_LENGTHS} onChange={onResponseLength} />
-          </Field>
+      <section className="live-preferences" data-live-preferences aria-label="Session preferences">
+        <div className="live-preference-row live-preferences-format">
+          <span className="live-preference-label"><Icon name="textFormat" size={18} />Format</span>
+          <SegmentedControl label="Answer format" value={answerStyle} options={ANSWER_STYLES} onChange={onAnswerStyle} />
         </div>
-        <LiveCallLanguage key={session.sessionId} session={session} />
-      </Card>
-      <Card title="Assistants">
-        <GuestPanel s={session} />
-      </Card>
+        <div className="live-preference-row live-preferences-length">
+          <span className="live-preference-label"><Icon name="textLength" size={18} />Length</span>
+          <SegmentedControl equal label="Response length" value={responseLength} options={RESPONSE_LENGTHS} onChange={onResponseLength} />
+        </div>
+        <div className="live-preference-row live-preferences-language">
+          <span className="live-preference-label"><Icon name="globe" size={18} />Language</span>
+          <LiveCallLanguage key={session.sessionId} session={session} inPreferences />
+        </div>
+        <p className="live-preference-timing">Changes apply to future answers. Language also applies to new speech.</p>
+      </section>
+      <GuestPanel key={session.sessionId} s={session} />
       {message && <Banner tone="danger">{message}</Banner>}
       <ConfirmDialog
         open={ending}
@@ -764,7 +846,7 @@ function Live({
           : "Summarize if you will need this context later, as with standups and recurring meetings. Otherwise keep the transcript only."}
         {!consent && " The transcript is not being stored for this session, so without a summary only its length is kept."}
       </ConfirmDialog>
-    </>
+    </div>
   );
 }
 
@@ -826,25 +908,6 @@ function useElapsed(s: SessionView): string {
   return clock(now - since);
 }
 
-// --- Audio ------------------------------------------------------------------------------------
-
-/** One line about the devices, with Test and Change; Change shows the pickers. */
-function AudioSummary({ settings, onSaved }: { settings: Settings; onSaved: () => void }) {
-  const [open, setOpen] = useState(false);
-  const devices = useDevices();
-  const name = (list: DeviceInfo[] | undefined, id: string | null) => (id ? (list?.find((d) => d.id === id)?.name ?? "Unknown device") : "System default");
-  return (
-    <div className="audio-summary" role="group" aria-label="Audio devices">
-      <div className={`ui-row-inline audio-line${open ? " is-editing" : ""}`}>
-        {open ? <DevicePickers settings={settings} onSaved={onSaved} layout="inline" /> : <div className="audio-devices">
-          <div className="audio-device"><span>Microphone</span><strong>{name(devices?.inputs, settings.mic_device)}</strong></div>
-          <div className="audio-device"><span>{isMac() ? "System audio" : "Session audio from"}</span><strong>{isMac() ? "All apps" : name(devices?.outputs, settings.output_device)}</strong></div>
-        </div>}
-        <Button size="sm" aria-expanded={open} onClick={() => setOpen(o => !o)}>{open ? "Done" : "Change or test"}</Button>
-      </div>
-    </div>
-  );
-}
 
 // --- Companies and their material (standups and meetings) -------------------------------------
 

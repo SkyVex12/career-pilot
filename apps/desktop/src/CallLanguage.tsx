@@ -7,7 +7,7 @@ import { useDataActivity } from "./usePolling";
 
 type Preference = { spoken_language: string };
 /** Mounted under the account/profile boundary; a draft never crosses profiles. */
-export function CallLanguage({ value, onChange, disabled = false, onReady, onSettled, requestKey, savedLanguage, answerFormat, children }: { value: string; onChange: (value: string) => void; disabled?: boolean; onReady?: (ready: boolean) => void; onSettled?: () => void; requestKey?: number; savedLanguage?: string; answerFormat?: ReactNode; children?: ReactNode }) {
+export function CallLanguage({ value, onChange, disabled = false, standalone = false, onReady, onSettled, requestKey, savedLanguage, answerFormat, children }: { value: string; onChange: (value: string) => void; disabled?: boolean; standalone?: boolean; onReady?: (ready: boolean) => void; onSettled?: () => void; requestKey?: number; savedLanguage?: string; answerFormat?: ReactNode; children?: ReactNode }) {
   const active = useDataActivity();
   const initialized = useRef<{ key?: number } | null>(null);
   const edits = useRef(0);
@@ -51,14 +51,7 @@ export function CallLanguage({ value, onChange, disabled = false, onReady, onSet
     setError(null);
   };
   const selection = items.find(item => item.id === value);
-  return <details className="call-options ui-disclosure" open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary>
-      <Icon name="settings" size={16} /><span className="call-options-title">Customize</span>
-      <span className="ui-disclosure-meta">
-        {selection?.name ?? value} · session language
-      </span>
-    </summary>
-    <div className="ui-disclosure-body call-customize">
+  const controls = <div className="ui-disclosure-body call-customize">
       {error && <Banner tone="danger" title="Saved language">{error}</Banner>}
       {answerFormat && <div className="customize-group">{answerFormat}</div>}
       <div className="customize-group">
@@ -67,7 +60,7 @@ export function CallLanguage({ value, onChange, disabled = false, onReady, onSet
           <span className="customize-label">Language<HelpTip label="Language">Spoken language for transcription and answers.</HelpTip></span>
           <div className="customize-control customize-language-control">
             <Field label="Language" hideLabel>
-              <Select aria-label="Language" searchLabel="Search languages" value={value} disabled={disabled} onChange={e => change(e.target.value)}>
+              <Select aria-label="Language" searchLabel="Search languages" searchPlaceholder="Search" popupClassName="session-language-menu" value={value} disabled={disabled} onChange={e => change(e.target.value)}>
                 {!items.some(item => item.id === value) && <option value={value} disabled>{value} · unavailable</option>}
                 {items.map(item => <option key={item.id} value={item.id} lang={item.id} dir={item.direction ?? "auto"}>{item.native_name && item.native_name !== item.name ? `${item.native_name} · ${item.name}` : item.name}</option>)}
               </Select>
@@ -75,6 +68,15 @@ export function CallLanguage({ value, onChange, disabled = false, onReady, onSet
           </div>
         </div>
       </div>
-    </div>
+    </div>;
+  if (standalone) return controls;
+  return <details className="call-options ui-disclosure" open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>
+      <Icon name="settings" size={16} /><span className="call-options-title">Customize</span>
+      <span className="ui-disclosure-meta">
+        {selection?.name ?? value} · session language
+      </span>
+    </summary>
+    {controls}
   </details>;
 }

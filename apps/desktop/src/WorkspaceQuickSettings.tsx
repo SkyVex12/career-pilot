@@ -1,3 +1,4 @@
+import { useMotionPresence } from "./ui/MotionDisclosure";
 import { CaptureProtectionStatus } from "./captureProtection";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
@@ -24,6 +25,7 @@ export function WorkspaceQuickSettings({ running, sessionId, guest = false, open
 }) {
   const [localOpen, setLocalOpen] = useState(false);
   const open = controlledOpen ?? localOpen;
+  const present = useMotionPresence(open);
   const openRef = useRef(open);
   openRef.current = open;
   const gear = useRef<HTMLButtonElement>(null);
@@ -226,7 +228,7 @@ export function WorkspaceQuickSettings({ running, sessionId, guest = false, open
         if (openedByHover.current) { changeOpen(true); panel.current?.focus({ preventScroll: true }); }
         else changeOpen(!open);
       }} />
-    {open && createPortal(<div ref={panel} id={id} role="dialog" aria-label="Quick settings" tabIndex={-1} className="workspace-quick-settings" style={position} onKeyDown={onKeyDown}
+    {present && createPortal(<div ref={panel} id={id} data-rd-open={open} inert={!open || undefined} aria-hidden={!open || undefined} role="dialog" aria-label="Quick settings" tabIndex={-1} className="workspace-quick-settings" style={position} onKeyDown={onKeyDown}
       onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} onPointerDown={() => { openedByHover.current = false; }}>
       <section aria-labelledby={`${id}-window`} className="workspace-quick-settings-group">
         <h2 id={`${id}-window`}>Both windows</h2>
@@ -240,14 +242,16 @@ export function WorkspaceQuickSettings({ running, sessionId, guest = false, open
           }} onCommit={flushOpacity} />
           <Switch label="Keep on top" checked={prefs.on_top} disabled={busy} onChange={on => void run("on-top", async () => { await api.setWindowOnTop(on); await loadPrefs(); })} />
           <Switch label="Click-through" checked={prefs.click_through} disabled={busy}
-            hint={<>Clicks pass through both windows. {prefs.hotkeys.click_through_off && <>{prettyKey(prefs.hotkeys.click_through_off)} turns it off.</>}</>}
+            shortcut={prefs.hotkeys.click_through_off ? prettyKey(prefs.hotkeys.click_through_off) : undefined}
+            shortcutAction="Turn off click-through"
             onChange={on => void run("click-through", async () => { await api.setWindowClickThrough(on); await loadPrefs(); })} />
         </>}
         {prefsError && <Banner tone="danger">{prefsError}</Banner>}
       </section>
       <section className="workspace-quick-settings-group" aria-label="App settings">
         {stealth === null && !settingsError ? <p role="status">Loading app settings…</p> : <Switch label={isMac() ? "Stealth mode (experimental)" : "Stealth mode"}
-          checked={stealth ?? false} disabled={stealth === null || busy} hint={<>{isMac() ? "Experimental capture protection for app windows." : "Exclude app windows from supported screen capture."}{stealthKey && <> {prettyKey(stealthKey)} toggles it.</>}</>}
+          checked={stealth ?? false} disabled={stealth === null || busy}
+          shortcut={stealthKey ? prettyKey(stealthKey) : undefined}
           onChange={on => void run("stealth", async () => {
             const current = await api.getSettings();
             await api.saveSettings({ ...current.settings, stealth: on }, null);

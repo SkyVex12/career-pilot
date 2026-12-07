@@ -1,8 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { expect, it, vi } from "vitest";
-import { Dialog, Field, Select } from "../src/ui";
+import { ConfirmDialog, Dialog, Field, Select } from "../src/ui";
 
 function Example() {
   const [value, setValue] = useState("interview");
@@ -59,4 +59,49 @@ it("keeps a dialog open while choosing an option or dismissing only its list", a
   await userEvent.keyboard("{Escape}");
   expect(screen.queryByRole("listbox")).toBeNull();
   expect(onOpenChange).not.toHaveBeenCalled();
+});
+
+it.each(["dialog", "alertdialog"] as const)("dismisses a %s with Escape while a background combobox is expanded", async role => {
+  const user = userEvent.setup();
+  const onOpenChange = vi.fn();
+  render(<>
+    <input role="combobox" aria-label="Background search" aria-expanded="true" aria-controls="background-results" />
+    <div id="background-results" role="listbox" aria-label="Background results" />
+    {role === "dialog"
+      ? <Dialog open onOpenChange={onOpenChange} title="Transcript"><input aria-label="Note" /></Dialog>
+      : <ConfirmDialog open onOpenChange={onOpenChange} title="Delete draft?" confirmLabel="Delete" onConfirm={vi.fn()}>Delete this draft.</ConfirmDialog>}
+  </>);
+  const modal = screen.getByRole(role);
+  const inside = role === "dialog" ? within(modal).getByRole("textbox") : within(modal).getByRole("button", { name: "Cancel" });
+  inside.focus();
+  expect(inside).toHaveFocus();
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { hidden: true })).toHaveAttribute("aria-expanded", "true");
+  await user.keyboard("{Escape}");
+  expect(onOpenChange).toHaveBeenCalledOnce();
+  expect(onOpenChange).toHaveBeenCalledWith(false);
+});
+
+it("dismisses a searchable list first, then its dialog while the list is still animating out", () => {
+  const onOpenChange = vi.fn();
+  render(<Dialog open onOpenChange={onOpenChange} title="Session preferences">
+    <Select aria-label="Language" searchLabel="Search languages" defaultValue="en">
+      <option value="en">English</option><option value="es">Spanish</option>
+    </Select>
+  </Dialog>);
+  const trigger = screen.getByRole("button", { name: "Language" });
+  fireEvent.click(trigger);
+  const search = screen.getByRole("combobox", { name: "Search languages" });
+  expect(search).toHaveFocus();
+  expect(search).toHaveAttribute("aria-expanded", "true");
+
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(trigger).toHaveFocus();
+  expect(onOpenChange).not.toHaveBeenCalled();
+  expect(search).toBeInTheDocument();
+  expect(search.closest("[inert]")).toHaveAttribute("aria-hidden", "true");
+  expect(search).toHaveAttribute("aria-expanded", "false");
+  fireEvent.keyDown(trigger, { key: "Escape" });
+  expect(onOpenChange).toHaveBeenCalledOnce();
+  expect(onOpenChange).toHaveBeenCalledWith(false);
 });

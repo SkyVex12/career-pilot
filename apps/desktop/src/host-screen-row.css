@@ -1,0 +1,49 @@
+.rd-host-share {
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+.rd-host-share-row {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.rd-host-share-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--text-2);
+  background: var(--surface-2);
+}
+.rd-host-share-icon.is-sharing {
+  color: var(--success);
+  background: var(--success-soft);
+}
+.rd-host-share-info {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rd-host-share-info strong {
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.rd-host-share-info > span {
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+.rd-host-share-row > button { white-space: nowrap; }
+.rd-host-share-audience {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.rd-host-share > .ui-field-error { margin: 8px 0 0; }

@@ -13,6 +13,8 @@ import "./feature-pages.css";
 
 export { MODE_LABEL, minutes, sessionLabels } from "./calls";
 
+const HISTORY_ICONS = { interview: "briefcase", mock_interview: "mic", meeting: "work", standup: "users" } as const;
+
 const STATES = [
   ["all", "All"],
   ["active", "Active"],
@@ -282,10 +284,13 @@ export function History({
             <span><strong>{activeCount.toLocaleString()}</strong> active</span>
           </>}
         </div>
-        <Button size="sm" variant="ghost" loading={refreshing} disabled={loadingMore} onClick={() => void read({ refresh: true })}>Refresh</Button>
+        <Button size="sm" variant="ghost" icon={<Icon name="refresh" size={15} />} loading={refreshing} disabled={loadingMore} onClick={() => void read({ refresh: true })}>Refresh</Button>
       </div>
       <div className="history-controls">
-        <Input type="search" aria-label="Search sessions" placeholder="Search by role, company, title, or date" value={query} onChange={e => setQuery(e.target.value)} />
+        <div className="history-search-field">
+          <Icon name="search" size={16} />
+          <Input type="search" aria-label="Search sessions" placeholder="Search by role, company, title, or date" value={query} onChange={e => setQuery(e.target.value)} />
+        </div>
         <div className="history-filters">
           <SegmentedControl label="Session status" size="sm" value={view.state} options={STATES} onChange={state => changeView({ state })} />
           <div className="history-options">
@@ -322,7 +327,7 @@ export function History({
               const { title, context } = labelsFor(s);
               const names = identityFor(s);
               const editable = canEditInterviewIdentity(s) && !resolving(s);
-              const icon = <span className="history-session-icon"><Icon name={s.mode === "mock_interview" ? "headphones" : s.mode === "interview" ? "briefcase" : "call"} /></span>;
+              const icon = <span className="history-session-icon" data-mode={s.mode}><Icon name={HISTORY_ICONS[s.mode]} /></span>;
               const timestamp = s.started_at ? sessionDateTime(s.started_at) : "Date unavailable";
               return (
                 <ListRow
@@ -340,7 +345,7 @@ export function History({
                   trailing={
                     <>
                       <time dateTime={s.started_at ?? undefined}>{timestamp}</time>
-                      <span className="history-row-status"><span className="ui-num">{minutes(s)}</span>{status && <span>{status}</span>}</span>
+                      <span className="history-row-status"><span className="ui-num history-duration"><Icon name="clock" size={12} />{minutes(s)}</span>{status && <span>{status}</span>}</span>
                     </>
                   }
                 />

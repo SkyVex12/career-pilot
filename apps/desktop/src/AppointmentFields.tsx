@@ -1,4 +1,5 @@
 import { Field, Input } from "./ui";
+import { ScheduleDateTime } from "./ui/ScheduleDateTime";
 
 type Appointment = { title: string; start?: string; end?: string; all_day?: boolean };
 export type AppointmentForm = { title: string; start: string; end: string };
@@ -46,17 +47,15 @@ export function AppointmentFields({ value, event, disabled, onChange }: {
   value: AppointmentForm; event: Appointment; disabled: boolean; onChange: (value: AppointmentForm) => void;
 }) {
   const allDay = !!event.all_day;
-  const type = allDay ? "date" : "datetime-local";
   return <section aria-label="Appointment">
     <Field label="Title"><Input required maxLength={200} disabled={disabled} value={value.title}
       onChange={e => onChange({ ...value, title: e.target.value })} /></Field>
     <div className="calendar-appointment-times">
-      <Field label="Start"><Input required type={type} value={value.start} disabled={disabled}
-        onChange={e => onChange({ ...value, start: e.target.value })} /></Field>
-      <Field label={allDay ? "End (exclusive)" : "End"} error={value.start && value.end && !appointmentTimes(event, value) ? "Choose an end after the start." : null}>
-        <Input required type={type} value={value.end} disabled={disabled}
-          onChange={e => onChange({ ...value, end: e.target.value })} />
-      </Field>
+      <ScheduleDateTime label="Start" value={value.start} disabled={disabled} required dateOnly={allDay}
+        onChange={start => onChange({ ...value, start })} />
+      <ScheduleDateTime label={allDay ? "End (exclusive)" : "End"} value={value.end} disabled={disabled} required dateOnly={allDay}
+        error={value.start && value.end && !appointmentTimes(event, value) ? "Choose an end after the start." : null}
+        onChange={end => onChange({ ...value, end })} />
     </div>
   </section>;
 }

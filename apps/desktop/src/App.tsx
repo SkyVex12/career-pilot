@@ -36,6 +36,7 @@ import { Icon } from "./ui/Icon";
 import { type AskEntry, type AskScope } from "./Ask";
 import { type PracticeEntry } from "./Practice";
 import { Work } from "./Work";
+import { McpWorkspace, type SessionMcpContext } from "./PersonalAI";
 
 // Screens not needed at startup load when first opened: History (with the call replay, which
 // brings the overlay's components), Settings and the debug panel.
@@ -86,6 +87,10 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const [tab, setTab] = useState<Tab>("start");
   const beforeCredits = useRef<Tab>("start");
   const contextKey = useRef("");
+  const sessionMcpDraft = useRef<{ owner: string; context: SessionMcpContext } | null>(null);
+  const [mcpFromWork, setMcpFromWork] = useState<{
+    owner: string; context: SessionMcpContext; trigger: HTMLButtonElement;
+  } | null>(null);
   const [practiceEntry, setPracticeEntry] = useState<(PracticeEntry & { owner: string }) | null>(null);
   const [historyFocus, setHistoryFocus] = useState<{ id: string; n: number; owner: string } | null>(null);
   useEffect(() => { const open = (event: Event) => { setPracticeEntry({ ...(event as CustomEvent).detail, n: Date.now(), owner: contextKey.current }); setTab("applications"); }; window.addEventListener("copilot:open-practice", open); return () => window.removeEventListener("copilot:open-practice", open); }, []);
@@ -151,6 +156,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     setCalendarEditor(current => current?.initial ? { ...current, initial: null } : current);
     setCalendarSaveRevision(0);
     setAskEntry(null);
+    sessionMcpDraft.current = null;
+    setMcpFromWork(null);
     setPracticeEntry(null);
     setHistoryFocus(null);
     setFocusApp(null);
@@ -161,7 +168,28 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     accountScope: view.account_scope, profile: profiles.state.current,
   }, [view?.account_scope, profiles.state.current]);
   const owner = `${account}/${profiles.state.current ?? "me"}`;
+  const calendarAccount = profiles.state.profiles.find(profile => profile.me)?.id;
+  const calendarOrigin = environment === "cloud" ? view?.settings.cloud_api_url : view?.settings.api_url;
+  const colorOwner = view?.ready && !view.account_changing && !profiles.state.switching && calendarAccount
+    ? JSON.stringify([environment, calendarOrigin?.trim().replace(/\/+$/, "") ?? "", calendarAccount, profiles.state.current])
+    : undefined;
   contextKey.current = owner;
+  const rememberMcpDraft = useCallback((context: SessionMcpContext) => {
+    if (owner === contextKey.current) sessionMcpDraft.current = { owner, context };
+  }, [owner]);
+  const workMcp = mcpFromWork?.owner === owner ? mcpFromWork : null;
+  const openWorkMcp = (context: SessionMcpContext, trigger: HTMLButtonElement) => {
+    if (owner !== contextKey.current || profiles.state.switching) return;
+    setMcpFromWork({ owner, context, trigger });
+    setTab("mcp");
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('.desktop-workspace[data-page="mcp"] .workspace-card-body')?.focus());
+  };
+  const returnToWork = () => {
+    if (!workMcp || workMcp.owner !== contextKey.current) return;
+    setMcpFromWork(null);
+    setTab("work");
+    requestAnimationFrame(() => { if (workMcp.trigger.isConnected) workMcp.trigger.focus(); });
+  };
   calendarOwner.current = tokenSet && !profiles.state.switching ? owner : null;
   const link = useLinkRequired(tokenSet, account);
   const reminderError = useInterviewReminders(tokenSet && !link.locked ? view?.account_scope ?? null : null);
@@ -202,7 +230,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   useEffect(() => {
     if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
   }, [tab, tokenSet, link.locked, session.running]);
-  const canKeepEditor = tab === "credits" || tab === "calendar" || tab === "work" || tab === "applications" || tab === "settings";
+  const canKeepEditor = tab === "credits" || tab === "calendar" || tab === "work" || tab === "applications" || tab === "mcp" || tab === "settings";
   const editor = canKeepEditor && tokenSet && !link.locked && !session.running
     && calendarEditor?.account === account ? calendarEditor : null;
   useEffect(() => {
@@ -355,6 +383,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       onResumes={() => { setBaseResumeRequest(n => n + 1); setTab("applications"); }}
       onApplications={(id) => { if (id) setFocusApp({ id, n: Date.now() }); setTab("applications"); }}
       onWork={() => setTab("work")}
+      onMcpContextChange={rememberMcpDraft}
       onHistory={() => setTab("history")}
       onOpenLive={openLive}
       preset={callPreset}
@@ -375,6 +404,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         tab={tab}
         onTab={next => {
           if (next === "credits" && tab !== "credits") beforeCredits.current = tab;
+          if (next === "mcp" && tab !== "mcp") setMcpFromWork(null);
           setTab(next);
         }}
         onWindowActionsChanged={registerWindowActions}
@@ -385,6 +415,11 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         usageAccount={tokenSet ? account : undefined}
         walletScope={tokenSet ? view?.account_scope : null}
         lastKnownCredits={tokenSet ? view?.last_known_credits : null}
+        onSignOut={view && (view.release || environment === "cloud") && view.signed_in_as !== null ? async () => {
+          await api.signOut();
+          reload();
+          setTab("start");
+        } : undefined}
         signedInAs={tokenSet && environment === "cloud" ? view?.signed_in_as : null}
         version={view?.version ?? null}
         showDebug={showDebug}
@@ -404,7 +439,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
                 onBack={() => finishCalendarEdit(false)} render={callPreset => callScreen(callPreset, showingEditor)} />}
             </>, false, tab === "start" || showingEditor,
           )}
-          {page("calendar", gate(<MeetingPreparation standalone reminderError={reminderError} onEdit={session.running ? undefined : editCalendarEvent}
+          {page("calendar", gate(<MeetingPreparation standalone colorOwner={colorOwner} reminderError={reminderError} onEdit={session.running ? undefined : editCalendarEvent}
             onCreate={session.running ? undefined : createCalendarEvent}
             workspaceScope={calendarWorkspace}
             savedRevision={calendarSaveRevision} onStart={session.running ? undefined : startCalendarEvent} onChoose={(title, applicationId) => {
@@ -435,7 +470,10 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             ),
             true,
           )}
-          {page("work", gate(<Work active={tab === "work"} askEntry={askEntry?.owner === contextKey.current ? askEntry : null} />), true)}
+          {page("work", gate(<Work active={tab === "work"} askEntry={askEntry?.owner === contextKey.current ? askEntry : null} onOpenMcp={openWorkMcp} />), true)}
+          {tab === "mcp" && page("mcp", gate(<McpWorkspace
+            context={workMcp?.context ?? (sessionMcpDraft.current?.owner === owner ? sessionMcpDraft.current.context : undefined)}
+            onBackToWork={workMcp ? returnToWork : undefined} />), true)}
           {page(
             "history",
             locked ? (

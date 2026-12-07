@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { Credits } from "../src/Credits";
+import { WalletProvider } from "../src/Wallet";
 import { AccountUsageProvider, RemainingMinutes } from "../src/Usage";
 import type { CreditHistoryItem, UsageTotals } from "../src/api";
 import { ipc, pending } from "./ipc";
@@ -22,6 +23,21 @@ const page = (account = "scope-a", back = () => {}) =>
   </AccountUsageProvider>;
 
 describe("the account Credits page", () => {
+  it("shows the paid wallet and its estimate without presenting the local allowance as spendable", async () => {
+    ipc.api("GET", totals, () => balance);
+    ipc.api("GET", history, () => ({ items: [], next_cursor: null }));
+    ipc.api("GET", /^\/usage\/wallet$/, () => ({
+      mode: "paid", available_rubies: 18, rubies_per_hour: 20, estimated_minutes: 54,
+    }));
+    render(<WalletProvider accountScope="scope-a" refreshKey="credits">{page()}</WalletProvider>);
+    const wallet = screen.getByRole("region", { name: "Ruby wallet" });
+    expect(await within(wallet).findByText("18 Rubies")).toBeVisible();
+    expect(within(wallet).getByText(/About 54 min available/)).toBeVisible();
+    expect(within(wallet).getByText("Session time used")).toBeVisible();
+    expect(within(wallet).queryByText("Time assigned")).toBeNull();
+    expect(within(wallet).queryByRole("meter")).toBeNull();
+  });
+
   it("shares the header's balance and presents dated signed activity, including sub-minute debits", async () => {
     ipc.api("GET", totals, () => balance);
     ipc.api("GET", history, () => ({ items: [entry("adjust", -60), entry("short", -0.26, "meeting"), entry("call", -5, "interview"), entry("assign", 7200)], next_cursor: null }));

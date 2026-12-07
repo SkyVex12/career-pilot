@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { PageHeadingActive } from "./ui/Layout";
 import { request, POLL_READ } from "./api";
 import { usePolling } from "./usePolling";
-import { Banner, Button, Card, ConfirmDialog, Field, Input, Select, SkeletonList, Spinner, Textarea } from "./ui";
+import { Banner, Button, Card, ConfirmDialog, Dialog, Field, Input, Select, SkeletonList, Spinner, Textarea } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./feature-pages.css";
 export type AskScope = { kind: "auto" | "all" | "general" | "company" | "application" | "document" | "call"; id?: string; from_date?: string; to_date?: string };
@@ -14,7 +14,7 @@ type Conversation = { id: string; title: string; scope: AskScope; messages?: Mes
 const base = "/ask/conversations";
 const SavedCall = lazy(() => import("./SessionDetail").then(m => ({ default: m.SessionDetail })));
 const scopeLabels: Record<AskScope["kind"], string> = { auto: "This profile", all: "All available context", general: "General knowledge", company: "Company", application: "Application", document: "Document", call: "Saved session" };
-export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEntry | null }) {
+export function Ask({ active = true, entry, onBack }: { active?: boolean; entry?: AskEntry | null; onBack?: () => void }) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [current, setCurrent] = useState<Conversation | null>(null);
   const [scope, setScope] = useState<AskScope>({ kind: "auto" });
@@ -37,10 +37,18 @@ export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEnt
   const invalidate = () => { generation.current++; sourceGeneration.current++; sending.current = false; setBusy(false); setUpdateError(null); setDeleting(false); setLoadingConversation(false); setLoadingSource(false); };
   const currentRef = useRef(current); currentRef.current = current;
   const drafts = useRef(new Map<string, string>());
+  const newDraftKey = useRef("new");
   const [pendingRequest, setPendingRequest] = useState<{ id: string; question: string; scope: AskScope } | null>(null);
   const reload = () => { const ticket = generation.current; return request<{ conversations: Conversation[] }>("GET", base).then(data => { if (valid(ticket)) setConversations(data.conversations); }); };
   useEffect(() => { alive.current = true; void reload().catch(e => setError(String(e))); return () => { alive.current = false; generation.current++; sourceGeneration.current++; for (const m of currentRef.current?.messages ?? []) if (m.status === "pending") void request("POST", `${base}/${currentRef.current!.id}/messages/${m.id}/cancel`).catch(() => {}); }; }, []);
-  useEffect(() => { if (entry) { invalidate(); drafts.current.set(current?.id ?? "new", draft); setCurrent(null); setScope(entry.scope); setDraft(""); setSource(null); setPendingRequest(null); } }, [entry?.n]);
+  useEffect(() => {
+    if (!entry) return;
+    invalidate();
+    drafts.current.set(current?.id ?? newDraftKey.current, draft);
+    newDraftKey.current = "new/" + JSON.stringify(entry.scope);
+    setCurrent(null); setScope(entry.scope); setDraft(drafts.current.get(newDraftKey.current) ?? "");
+    setSource(null); setPendingRequest(null);
+  }, [entry?.n]);
   const pending = current?.messages?.some(m => m.status === "pending");
   usePolling(async () => {
     const conversation = currentRef.current;
@@ -66,9 +74,9 @@ export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEnt
   }, [scope.kind]);
   const choose = async (id: string) => {
     invalidate(); const ticket = generation.current;
-    drafts.current.set(current?.id ?? "new", draft); setSource(null); setError(null); setPendingRequest(null);
+    drafts.current.set(current?.id ?? newDraftKey.current, draft); setSource(null); setError(null); setPendingRequest(null);
     setCurrent(null); setDraft("");
-    if (!id) { setScope({ kind: "auto" }); setDraft(drafts.current.get("new") ?? ""); return; }
+    if (!id) { setScope(entry?.scope.kind === "company" ? entry.scope : { kind: "auto" }); setDraft(drafts.current.get(newDraftKey.current) ?? ""); return; }
     setLoadingConversation(true);
     try { const value = await request<Conversation>("GET", `${base}/${id}`); if (!valid(ticket)) return; setCurrent(value); setScope(value.scope); setDraft(value => value || drafts.current.get(id) || ""); } catch (e) { if (valid(ticket)) setError(String(e)); } finally { if (valid(ticket)) setLoadingConversation(false); }
   };
@@ -91,6 +99,7 @@ export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEnt
       // a brief outage cannot hide an accepted question or stop answer polling.
       setCurrent({ ...conversation, scope: attempt.scope, messages: [...(conversation.messages ?? []).filter(m => m.id !== message.id), message] });
       setDraft(value => value === attempt.question ? "" : value); drafts.current.delete(conversation.id); setPendingRequest(null);
+      if (!current) drafts.current.delete(newDraftKey.current);
       void reload().catch(() => {});
     } catch (e) { if (valid(ticket)) setError(String(e)); } finally { if (valid(ticket)) { sending.current = false; setBusy(false); } }
   };
@@ -103,7 +112,7 @@ export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEnt
     setShowCall(false);
     setLoadingSource(true);
     const ticket = generation.current, sourceTicket = ++sourceGeneration.current;
-    let element: Element | null = conversationElement.current;
+    let element: Element | null = messagesElement.current ?? conversationElement.current;
     while (element && element.scrollHeight <= element.clientHeight) element = element.parentElement;
     if (element) scrollPosition.current = { element, top: element.scrollTop };
     try { const value = await request<{ content: string; start_ms?: number }>("GET", `/ask/sources/${encodeURIComponent(item.kind)}/${encodeURIComponent(item.id)}`); if (valid(ticket) && sourceTicket === sourceGeneration.current) setSource({ ...item, ...value, label: item.label }); } catch (e) { if (valid(ticket) && sourceTicket === sourceGeneration.current) setError(`Source unavailable: ${String(e)}`); } finally { if (valid(ticket) && sourceTicket === sourceGeneration.current) setLoadingSource(false); }
@@ -115,20 +124,39 @@ export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEnt
   const callId = source?.kind === "transcript" ? source.target_id ?? source.id.split(":")[0] : null;
   const sourceParts = source?.id.split(":") ?? [];
   const hasMessages = !!current?.messages?.length;
-  const composer = <form className="ask-composer" onSubmit={e => { e.preventDefault(); void send(); }}>
-    <Field label="Ask a question"><Textarea ref={draftElement} dir="auto" value={draft} maxLength={8000} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); } }} placeholder="Ask about your work…" rows={2} /></Field>
-    <div className="ask-composer-footer"><span className="ui-field-hint">{needsContext ? "Choose a source in Context to continue." : invalidDates ? "Check the date range in Context." : pending ? "Your answer is being prepared." : "Ctrl / ⌘ + Enter to ask"}</span><Button type="submit" variant="primary" loading={busy} disabled={pending || loadingConversation || !draft.trim() || needsContext || invalidDates}>Ask</Button></div>
-  </form>;
-  return <div className="ask-workspace feature-page">
-    <header className="feature-heading">
-      <div><h2>Ask about your work</h2><p>Answers grounded in your sessions, documents, and experience.</p></div>
-      <span className="feature-heading-icon" aria-hidden="true"><Icon name="work" size={20} /></span>
+  const [panel, setPanel] = useState<"context" | "prompts" | null>(null);
+  useEffect(() => { if (!active) setPanel(null); }, [active]);
+  const messagesElement = useRef<HTMLDivElement>(null);
+  const followMessages = useRef(true);
+  const messages = current?.messages;
+  const lastMessage = messages?.[messages.length - 1];
+  useEffect(() => { followMessages.current = true; }, [current?.id]);
+  useEffect(() => {
+    const stream = messagesElement.current;
+    if (active && stream && !source && followMessages.current) stream.scrollTop = stream.scrollHeight;
+  }, [active, current?.id, lastMessage?.id, lastMessage?.answer, lastMessage?.status, source]);
+  const selectedScope = options.find(o => o.id === scope.id)?.label ?? scopeLabels[scope.kind];
+  const contextHint = needsContext ? "Choose a source to send your message." : invalidDates ? "Check the date range before sending." : null;
+  const sendMessage = () => { followMessages.current = true; void send(); };
+  const closePanel = () => setPanel(null);
+  return <section className="wc-chat" aria-label="Work chat">
+    <header className="wc-chat-head">
+      <div className="wc-chat-location">
+        {onBack && <button type="button" className="wc-chat-control wc-chat-back" aria-label="Back to work context" title="Back to work context" onClick={onBack}>
+          <Icon name="chevronRight" size={16}/>{!current && <span>Work context</span>}
+        </button>}
+        {(current || !onBack) && <h2 title={current?.title}>{current?.title || "Work chat"}</h2>}
+      </div>
+      <div className="wc-chat-actions">
+        <label className="wc-chat-control wc-chat-history" title="Saved conversations"><Icon name="history" size={17}/><span>History</span>
+          <select aria-label="Saved conversations" value={current?.id ?? ""} onChange={e => void choose(e.target.value)}>
+            <option value="">New conversation</option>{conversations.map(c => <option key={c.id} value={c.id}>{c.title}</option>)}
+          </select>
+        </label>
+        <button type="button" className="wc-chat-control" title="New conversation" aria-label="New conversation" onClick={() => { void choose(""); draftElement.current?.focus(); }}><Icon name="plus" size={18}/></button>
+        {current && <button type="button" className="wc-chat-control" title="Delete conversation" aria-label="Delete conversation" onClick={() => setDeleting(true)}><Icon name="trash" size={16}/></button>}
+      </div>
     </header>
-    <div className="feature-toolbar ask-toolbar">
-      <Field label="Saved conversations"><Select aria-label="Saved conversations" value={current?.id ?? ""} onChange={e => void choose(e.target.value)}><option value="">New conversation</option>{conversations.map(c => <option key={c.id} value={c.id}>{c.title}</option>)}</Select></Field>
-      <Button onClick={() => void choose("")}>New</Button>
-      {current && <Button variant="danger-ghost" size="sm" onClick={() => setDeleting(true)}>Delete conversation</Button>}
-    </div>
     {error && <Banner tone="danger" title="Could not complete your request" action={scope.id ? <Button size="sm" onClick={() => { setScope({ kind: "auto" }); setPendingRequest(null); setError(null); }}>Use profile context</Button> : undefined}>{error}</Banner>}
     {updateError && <Banner tone="warning" title="Answer connection interrupted">{updateError}</Banner>}
     {loadingSource && <p className="feature-loading" role="status"><Spinner size="sm" label={null} /> Opening source…</p>}
@@ -138,36 +166,72 @@ export function Ask({ active = true, entry }: { active?: boolean; entry?: AskEnt
       {callId && !showCall && <Button onClick={() => setShowCall(true)}>Open saved session at this passage</Button>}
       {callId && showCall && <PageHeadingActive.Provider value={false}><Suspense fallback={<SkeletonList rows={2} label="Loading saved session" />}><SavedCall sessionId={callId} transcriptFocus={{sessionId:callId,startMs:source.start_ms,channel:sourceParts[1] === "them" || sourceParts[1] === "me" ? sourceParts[1] : undefined,segId:Number(sourceParts[2])}} onClose={() => setShowCall(false)} onDeleted={() => { setShowCall(false); setSource(null); setError("The saved session was deleted. This citation is no longer available."); }} /></Suspense></PageHeadingActive.Provider>}
     </Card>}
-    <div ref={conversationElement} hidden={source !== null} className={`ask-conversation${hasMessages ? "" : " ask-conversation-empty"}`}>
-      <details className="ask-context feature-disclosure">
-        <summary><span>Context</span><span className="feature-summary-meta">{scopeLabels[scope.kind]}{scope.id ? ` · ${options.find(o => o.id === scope.id)?.label ?? "Selected source"}` : ""}</span></summary>
-        <div className="ui-stack">
+    <div ref={conversationElement} hidden={source !== null} className="wc-chat-body">
+      <div ref={messagesElement} className="wc-chat-stream" onScroll={e => {
+        const { scrollHeight, scrollTop, clientHeight } = e.currentTarget;
+        followMessages.current = scrollHeight - scrollTop - clientHeight < 48;
+      }}>
+        {loadingConversation ? <SkeletonList rows={3} label="Loading conversation"/> : !hasMessages
+          ? <div className="wc-chat-empty"><span className="wc-chat-mark"><ChatMark size={31}/></span><h3>Ask about your work</h3></div>
+          : <div className="wc-chat-messages" role="log" aria-label="Messages" aria-live="polite" aria-relevant="additions text">
+              {current?.messages?.map(m => <article key={m.id} className="wc-chat-turn">
+                <h3 className="wc-chat-question" dir="auto"><span className="ui-visually-hidden">You. </span>{m.question}</h3>
+                <div className="wc-chat-answer"><ChatMark size={18}/><div>
+                  <span className="ui-visually-hidden">CoRuby. </span>
+                  {m.answer ? <p className="wc-chat-text" dir="auto">{m.answer}</p>
+                    : m.status === "pending" ? <p className="feature-loading"><Spinner size="sm" label={null}/> Preparing an answer…</p>
+                    : <p>{m.error || (m.status === "cancelled" ? "Answer cancelled. Your question is saved." : "An answer could not be prepared. Try again.")}</p>}
+                  {!!m.sources.length && <div className="wc-chat-citations" aria-label="Sources">{m.sources.map(s =>
+                    <button type="button" key={s.kind + "/" + s.id} onClick={() => void inspect(s)}><Icon name="document" size={13}/>{s.label}{s.date ? " · " + s.date.slice(0, 10) : ""}</button>)}</div>}
+                  {m.status === "pending" && <Button size="sm" variant="ghost" onClick={() => void action(m, "cancel")}>Cancel answer</Button>}
+                  {["failed", "cancelled"].includes(m.status) && <Button size="sm" onClick={() => void action(m, "retry")}>Retry answer</Button>}
+                </div></div>
+              </article>)}
+            </div>}
+      </div>
+      <form className="wc-chat-composer" onSubmit={e => { e.preventDefault(); sendMessage(); }}>
+        <Textarea ref={draftElement} aria-label="Ask a question" placeholder="Message CoRuby…" dir="auto" value={draft} maxLength={8000} rows={2}
+          onChange={e => setDraft(e.target.value)} onKeyDown={e => {
+            if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); sendMessage(); }
+          }}/>
+        {contextHint && <p className="wc-chat-hint" role="status">{contextHint}</p>}
+        <div className="wc-chat-composer-tools">
+          <button type="button" className="wc-chat-context-btn" title="Choose context" aria-haspopup="dialog" aria-label={"Choose context: " + selectedScope} onClick={() => setPanel("context")}>
+            <Icon name="layers" size={15}/><span>{selectedScope}</span><Icon name="chevronDown" size={12}/>
+          </button>
+          <button type="button" className="wc-chat-control" title="Suggested questions" aria-haspopup="dialog" aria-label="Suggested questions" onClick={() => setPanel("prompts")}><Icon name="compass" size={16}/></button>
+          <button type="submit" className="wc-chat-send" aria-label="Ask" title="Send message" disabled={busy || pending || loadingConversation || !draft.trim() || needsContext || invalidDates}>
+            {busy ? <Spinner size="sm" label="Sending"/> : <Icon name="arrow" size={18}/>}
+          </button>
+        </div>
+      </form>
+    </div>
+    <Dialog open={panel === "prompts"} onOpenChange={v => { if (!v) closePanel(); }} title="Suggested questions" size="sm">
+      <div className="wc-chat-prompts">{([
+        ["history", "What did I decide in my last meeting?"],
+        ["briefcase", "Help me prepare for my next interview"],
+        ["notebook", "Summarize my recent work"],
+      ] as const).map(([icon, prompt]) =>
+        <button type="button" key={prompt} onClick={() => { setDraft(prompt); closePanel(); requestAnimationFrame(() => draftElement.current?.focus()); }}>
+          <Icon name={icon} size={16}/><span>{prompt}</span><Icon name="arrow" size={15}/>
+        </button>)}</div>
+    </Dialog>
+    <Dialog open={panel === "context"} onOpenChange={v => { if (!v) closePanel(); }} title="Conversation context" size="sm" footer={<Button variant="primary" onClick={closePanel}>Done</Button>}>
+      <div className="wc-chat-context">
           <Field label="Context"><Select value={scope.kind} onChange={e => setScope({ ...scope, kind: e.target.value as AskScope["kind"], id: undefined })}>{Object.entries(scopeLabels).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}</Select></Field>
           {!["auto", "all", "general"].includes(scope.kind) && <Field label="Selected source" hint={options.length ? undefined : "No available sources in this category."}><Select value={scope.id ?? ""} onChange={e => setScope({ ...scope, id: e.target.value })}><option value="">Choose context</option>{scope.id && !options.some(o => o.id === scope.id) && <option value={scope.id}>Selected source</option>}{options.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}</Select></Field>}
           <Field label="From date" optional><Input type="date" value={scope.from_date ?? ""} onChange={e => setScope({ ...scope, from_date: e.target.value || undefined })} /></Field>
           <Field label="To date" optional error={invalidDates ? "Choose a date on or after the start date." : null}><Input type="date" min={scope.from_date} value={scope.to_date ?? ""} onChange={e => setScope({ ...scope, to_date: e.target.value || undefined })} /></Field>
-        </div>
-      </details>
-      {!hasMessages && composer}
-      {loadingConversation ? <SkeletonList rows={3} label="Loading conversation" /> : <div aria-live="polite" aria-relevant="additions text" className="ask-messages">
-        {!current?.messages?.length && <div className="ask-empty">
-          <h3>What would you like to work through?</h3><p>Start with a question, or choose one below.</p>
-          <div className="ask-prompts">{["What did I decide in my last meeting?", "Help me prepare for my next interview", "Summarize my recent work"].map(prompt => <Button key={prompt} onClick={() => { setDraft(prompt); draftElement.current?.focus(); }}>{prompt}<span aria-hidden="true">↗</span></Button>)}</div>
-        </div>}
-        {current?.messages?.map(m => <article key={m.id} className="ask-message">
-          <div className="ask-question"><span className="feature-eyebrow">You asked</span><h3 dir="auto">{m.question}</h3></div>
-          <div className="ask-response">
-            {m.answer ? <div className="feature-prose" dir="auto">{m.answer}</div> : m.status === "pending" ? <p className="feature-loading"><Spinner size="sm" label={null} /> Preparing an answer…</p> : <p className="ui-text-2">{m.error || (m.status === "cancelled" ? "Answer cancelled. Your question is saved." : "An answer could not be prepared. Try again.")}</p>}
-            {!!m.sources.length && <div className="ask-citations"><span className="feature-eyebrow">Sources</span><div className="ui-row-inline">{m.sources.map(s => <Button size="sm" key={`${s.kind}/${s.id}`} onClick={() => void inspect(s)}>{s.label}{s.date ? ` · ${s.date.slice(0, 10)}` : ""}</Button>)}</div></div>}
-            {m.status === "pending" && <Button size="sm" variant="ghost" onClick={() => void action(m, "cancel")}>Cancel answer</Button>}
-            {["failed", "cancelled"].includes(m.status) && <Button size="sm" onClick={() => void action(m, "retry")}>Retry answer</Button>}
-          </div>
-        </article>)}
-      </div>}
-      {hasMessages && composer}
-      <p className="feature-footnote">{current?.retrieval_notice ?? "Answers use available information in this profile. Public web search is not connected."}</p>
-      {current?.retention_notice && <p className="feature-footnote">{current.retention_notice}</p>}
-    </div>
+        <p className="ui-field-hint">{current?.retrieval_notice ?? "Answers use available information in this profile. Public web search is not connected."}</p>
+        {current?.retention_notice && <p className="ui-field-hint">{current.retention_notice}</p>}
+      </div>
+    </Dialog>
     <ConfirmDialog open={deleting} onOpenChange={setDeleting} title="Delete conversation?" confirmLabel="Delete" onConfirm={remove}>This removes the saved questions, answers, and citations in this conversation.</ConfirmDialog>
-  </div>;
+  </section>;
+}
+
+export function ChatMark({ size }: { size: number }) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M5 4.5h14a2.5 2.5 0 0 1 2.5 2.5v8a2.5 2.5 0 0 1-2.5 2.5h-6.5L7 21v-3.5H5A2.5 2.5 0 0 1 2.5 15V7A2.5 2.5 0 0 1 5 4.5Z"/><path d="M7 10.8h1.8l1.6-2.5 2.5 5 1.5-2.5H17"/>
+  </svg>;
 }

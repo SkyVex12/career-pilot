@@ -1,0 +1,93 @@
+/* The message stream scrolls independently from the composer. */
+#root .desktop-workspace[data-page="work"] .shell-content:not([hidden]):has(.work-workspace > div:not([hidden]) > .wc-chat) {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+#root .desktop-workspace[data-page="work"] .work-workspace:has(> div:not([hidden]) > .wc-chat) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  gap: 0;
+}
+.work-workspace > div:not([hidden]):has(> .wc-chat) { display: flex; flex: 1; min-height: 0; }
+.wc-chat { display: flex; flex-direction: column; gap: 10px; width: 100%; min-width: 0; min-height: 0; }
+.wc-chat-head, .wc-chat-actions, .wc-chat-composer-tools, .wc-chat-context-btn, .wc-chat-history {
+  display: flex; align-items: center;
+}
+.wc-chat-head { justify-content: space-between; flex: none; gap: 8px; padding: 2px 0 10px; border-bottom: 1px solid var(--border); }
+.wc-chat-head h2 { overflow: hidden; margin: 0; color: var(--text); font-size: var(--text-md); font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
+.wc-chat-location { min-width: 0; display: flex; align-items: center; gap: 5px; }
+.wc-chat-back { flex: none; }
+.wc-chat-back .ui-symbol { transform: rotate(180deg); }
+.wc-chat-actions { gap: 4px; flex: none; }
+.wc-chat-control, .wc-chat-context-btn, .wc-chat-send {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 32px; min-width: 32px; padding: 5px 7px;
+  border: 1px solid transparent; border-radius: 7px; background: transparent;
+  color: var(--text-2); cursor: pointer; font: inherit; font-size: var(--text-sm);
+}
+.wc-chat-control:hover, .wc-chat-context-btn:hover { background: var(--surface-2); color: var(--text); }
+.wc-chat-history { position: relative; }
+.wc-chat-history select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.wc-chat-history:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
+.wc-chat-body { display: grid; grid-template-rows: minmax(0,1fr) auto; gap: 8px; flex: 1; min-height: 0; }
+.wc-chat-body[hidden] { display: none; }
+.wc-chat-stream { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px; }
+.wc-chat-empty { display: flex; min-height: 100%; align-items: center; justify-content: center; flex-direction: column; gap: 12px; text-align: center; }
+.wc-chat-mark {
+  display:grid; place-items:center; width:54px; height:54px; border-radius:18px; background:var(--accent-soft); color:var(--accent);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent);
+}
+.wc-chat-empty h3 { margin: 0; color: var(--text); font-size: var(--text-xl); font-weight: 620; letter-spacing: -.025em; }
+.wc-chat-messages, .wc-chat-turn { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.wc-chat-messages { max-width: 760px; margin: 0 auto; padding: 6px 0 8px; gap: 23px; }
+.wc-chat-turn > .wc-chat-question {
+  align-self: flex-end; max-width: 84%; margin: 0; padding: 9px 13px;
+  background: var(--accent-soft); border-radius: 13px 13px 4px 13px; color: var(--text);
+  font-size: var(--text-md); font-weight: 500; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.wc-chat-answer { display: grid; grid-template-columns: 22px minmax(0,1fr); gap: 8px; align-items: start; }
+.wc-chat-answer > svg { margin-top: 3px; color: var(--accent); }
+.wc-chat-answer p { font-size: var(--text-md); line-height: 1.55; margin: 0; overflow-wrap: anywhere; }
+.wc-chat-text { white-space: pre-wrap; }
+.wc-chat-answer .ui-btn { margin-top: 7px; }
+.wc-chat-citations { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; }
+.wc-chat-citations button, .wc-chat-prompts button {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; background: var(--surface-2);
+  border: 1px solid var(--border); color: var(--text-2); border-radius: 6px; padding: 5px 7px;
+  cursor: pointer; font: inherit; font-size: var(--text-xs); text-align: start; overflow-wrap: anywhere;
+}
+.wc-chat-citations button:hover, .wc-chat-prompts button:hover { color: var(--accent); }
+.wc-chat-citations svg, .wc-chat-prompts svg { flex: none; }
+.wc-chat-composer { align-self:end; width:100%; max-width:760px; margin:0 auto; padding:8px; background:var(--work-paper,var(--surface)); border:1px solid var(--border-strong); border-radius:13px; box-sizing:border-box; }
+.wc-chat-composer:focus-within { border-color: var(--accent); }
+.wc-chat-composer textarea.ui-input { display: block; width: 100%; min-height: 42px; max-height: 15vh; padding: 3px 5px; resize: none; border: 0; border-radius: 0; box-shadow: none; background: transparent; color: var(--text); font-size: var(--text-md); line-height: 1.45; }
+.wc-chat-composer textarea.ui-input:focus-visible { outline: 0; }
+.wc-chat-composer-tools { gap: 4px; }
+.wc-chat-context-btn { min-width: 0; max-width: 65%; }
+.wc-chat-context-btn span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.wc-chat-context-btn svg { flex: none; }
+.wc-chat-send { flex: none; width: 33px; height: 33px; margin-left: auto; border-radius: 10px; color: var(--on-action); background: var(--action); }
+.wc-chat-send:disabled { color: var(--text-3); background: var(--surface-2); cursor: default; }
+.wc-chat-send:not(:disabled):hover { background: var(--action-hover); }
+.wc-chat-send > .ui-symbol { transform: rotate(-90deg); }
+.wc-chat-hint { margin: 3px 5px; font-size: var(--text-xs); color: var(--text-2); }
+.wc-chat > .ask-source { flex: 1; min-height: 0; overflow: auto; }
+.wc-chat-context, .wc-chat-prompts { display: grid; gap: 12px; }
+.wc-chat-context .ui-field { margin: 0; min-width: 0; }
+.wc-chat-context .ui-field-hint { margin: 0; }
+.ui-dialog:has(.wc-chat-context) { transform: translate(0); }
+.wc-chat-prompts button { justify-content: space-between; padding: 10px; font-size: var(--text-sm); }
+.wc-chat-prompts button > span { flex:1; }
+.wc-chat-prompts button > .ui-symbol:first-child { color:var(--accent); }
+@media (pointer: coarse) {
+  .wc-chat-control, .wc-chat-context-btn, .wc-chat-send { min-height: 44px; min-width: 44px; }
+}
+@media (max-height: 405px) {
+  .wc-chat-mark { display: none; }
+  .wc-chat-empty h3 { font-size: var(--text-md); }
+}

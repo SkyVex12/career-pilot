@@ -1,3 +1,4 @@
+import { useMotionPresence } from "./ui/MotionDisclosure";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useOverlayPopover } from "./overlayPopover";
@@ -7,6 +8,7 @@ import { Icon } from "./ui/Icon";
 
 export function GuestPicker({ scope, selected, onChange, disabled }: { scope: string; selected: PlannedGuest[]; onChange: (guests: PlannedGuest[]) => void; disabled?: boolean }) {
   const [open, setOpen] = useState(false);
+  const present = useMotionPresence(open);
   const [search, setSearch] = useState("");
   const [recents, setRecents] = useState(() => recentGuests(scope));
   const button = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null), input = useRef<HTMLInputElement>(null);
@@ -17,7 +19,7 @@ export function GuestPicker({ scope, selected, onChange, disabled }: { scope: st
     update(); window.addEventListener("storage", update); window.addEventListener(GUESTS_CHANGED, update);
     return () => { window.removeEventListener("storage", update); window.removeEventListener(GUESTS_CHANGED, update); };
   }, [scope]);
-  useEffect(() => { if (open) input.current?.focus(); }, [open]);
+  useEffect(() => { if (open) input.current?.focus({ preventScroll: true }); }, [open]);
   useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
   const query = search.trim().toLowerCase();
   const people: GuestPerson[] = recents.filter(p => `${p.name ?? ""} ${p.email}`.toLowerCase().includes(query));
@@ -29,12 +31,17 @@ export function GuestPicker({ scope, selected, onChange, disabled }: { scope: st
     <div className="call-row"><span className="call-row-label">Assistants<HelpTip label="Assistants">Invite up to two assistants to send notes and talk to you. Invitations are sent when your session starts.</HelpTip></span><div className="call-guest-selection">
       <Button ref={button} size="sm" disabled={disabled} aria-expanded={open} aria-haspopup="dialog" aria-label={selected.length ? `Change assistants, ${selected.length} selected` : undefined} title={selected.length ? selected.map(p => p.name || p.email).join(", ") : undefined} onClick={() => setOpen(o => !o)}>{selected.length ? `${selected.length} assistant${selected.length === 1 ? "" : "s"}` : "Add assistants"}<Icon name="chevronDown" size={16} /></Button>
     </div></div>
-    {open && createPortal(<div ref={panel} className="call-popover guest-picker" role="dialog" aria-label="Add assistants" style={position}>
+    {present && createPortal(<div ref={panel} className="call-popover guest-picker" data-rd-open={open} inert={!open || undefined} aria-hidden={!open || undefined} role="dialog" aria-label="Add assistants" style={position}>
       <div className="guest-picker-search"><Input ref={input} aria-label="Find assistant by name or email" placeholder="Name or email" value={search} onChange={e => setSearch(e.target.value)} /><span className="guest-picker-count" aria-label={`${selected.length} of 2 assistants selected`}>{selected.length}/2</span></div>
       <div className="guest-picker-people">{people.length ? people.map(p => {
         const chosen = selected.find(g => g.email === p.email);
         return <div className="guest-picker-person" key={p.email}><Checkbox checked={!!chosen} disabled={!chosen && selected.length >= 2} onChange={on => toggle(p, on)} label={<span className="guest-person-name" title={p.name ? p.name + " · " + p.email : p.email}><strong>{p.name || p.email}</strong>{p.name && <small>{p.email}</small>}</span>} />
-          {chosen && <div className="guest-permissions"><Checkbox checked={chosen.screen} onChange={on => permission(p.email, "screen", on)} label="View my shared screen" /><Checkbox checked={chosen.control} onChange={on => permission(p.email, "control", on)} label="Control my mouse and keyboard" /></div>}
+          {chosen && <div className="guest-permissions">
+            <Checkbox checked={chosen.screen} onChange={on => permission(p.email, "screen", on)}
+              label={<span className="ha-menu-label"><Icon name="monitor" size={16} />View my shared screen</span>} />
+            <Checkbox checked={chosen.control} onChange={on => permission(p.email, "control", on)}
+              label={<span className="ha-menu-label"><Icon name="mouse" size={16} />Control my mouse and keyboard</span>} />
+          </div>}
         </div>;
       }) : query ? <p className="ui-muted">Enter a complete email address.</p> : null}</div>
     </div>, document.body)}

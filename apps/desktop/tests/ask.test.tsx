@@ -168,9 +168,10 @@ it("starts a distinct request when the retry context changes", async () => {
   fireEvent.change(screen.getByLabelText("Ask a question"), { target: { value: "Explain DNS" } });
   fireEvent.click(screen.getByRole("button", { name: "Ask" }));
   await screen.findByText(/Context temporarily unavailable/);
-  fireEvent.click(screen.getByText("Context", { selector: "summary span" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Choose context/ }));
   fireEvent.click(screen.getByRole("combobox", { name: "Context" }));
   fireEvent.click(screen.getByRole("option", { name: "General knowledge" }));
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
   fireEvent.click(screen.getByRole("button", { name: "Ask" }));
   expect(await screen.findByText("A general answer")).toBeVisible();
   expect(ids).toHaveLength(2);

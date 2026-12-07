@@ -56,7 +56,7 @@ it("opens Credits from the title bar with the keyboard and returns to the previo
   ipc.api("GET", /^\/usage\/history$/, () => ({ items: [], next_cursor: null }));
   await setup([], () => settingsView({ account_scope: "scope-a" }));
   expect(await screen.findByText("About 90 min available · 20 Rubies/hour")).toBeVisible();
-  await userEvent.click(await screen.findByRole("button", { name: "Session history" }));
+  await userEvent.click(await screen.findByRole("button", { name: "History" }));
   await userEvent.type(await screen.findByRole("searchbox", { name: "Search sessions" }), "Northwind");
   expect(ipc.apiCalls().some(read => read.path.startsWith("/usage/history"))).toBe(false);
 
@@ -113,7 +113,7 @@ it("clears the previous account's balance and activity before the new account's 
 });
 
 async function compact(mode: "toolbar" | "dot") {
-  await waitFor(() => expect(screen.getByRole("combobox", { name: "Profile" })).toHaveTextContent("DA"));
+  await waitFor(() => expect(screen.getByRole("button", { name: /^Account/ })).toHaveTextContent("DA"));
   await userEvent.click(screen.getByRole("button", { name: "Medium window" }));
   const ruby = await screen.findByRole("button", { name: "Keep medium window open" });
   await waitFor(() => expect(ruby.closest("header")).not.toHaveAttribute("inert"));
@@ -287,14 +287,15 @@ it("adds an application directly from Call and selects it for starting", async (
   ipc.api("POST", /^\/applications$/, () => { applications = [...applications, created]; return created; });
   ipc.api("GET", /^\/applications\/a3$/, () => created);
   const application = await screen.findByRole("combobox", { name: "Application" });
-  await userEvent.click(within(application.closest(".call-application-row")!).getByRole("button", { name: "Add" }));
-  const dialog = screen.getByRole("dialog", { name: "Add application" });
-  await userEvent.type(within(dialog).getByRole("textbox", { name: "Company" }), "New company");
-  await userEvent.type(within(dialog).getByRole("textbox", { name: "Role" }), "Engineer");
-  await userEvent.type(within(dialog).getByRole("textbox", { name: /Job description/ }), "Build reliable systems.");
-  await userEvent.click(within(dialog).getByRole("button", { name: "Add application" }));
-  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add application" })).not.toBeInTheDocument());
-  expect(application).toHaveValue("a3");
+  await userEvent.click(application);
+  await userEvent.click(screen.getByRole("option", { name: "New application…" }));
+  const form = screen.getByRole("form", { name: "New application" });
+  await userEvent.type(within(form).getByRole("textbox", { name: "Company" }), "New company");
+  await userEvent.type(within(form).getByRole("textbox", { name: "Role" }), "Engineer");
+  await userEvent.type(within(form).getByRole("textbox", { name: /Job description/ }), "Build reliable systems.");
+  await userEvent.click(within(form).getByRole("button", { name: "Add application" }));
+  await waitFor(() => expect(screen.queryByRole("form", { name: "New application" })).not.toBeInTheDocument());
+  expect(application).toHaveValue("New company · Engineer");
   expect(screen.getByRole("button", { name: "Session" })).toHaveAttribute("aria-current", "page");
   expect(screen.getByRole("button", { name: "Start session" })).toBeVisible();
 });
@@ -312,7 +313,7 @@ it("places Calendar immediately after Call and loads calendar preparation", asyn
   expect(await screen.findByText("No synced events for this day.")).toBeVisible();
 });
 
-it.each(["Cancel", "Save context"])("keeps the ordinary Call draft and retires its old launch while an event editor uses %s", async finish => {
+it.each(["Cancel", "Save setup"])("keeps the ordinary Call draft and retires its old launch while an event editor uses %s", async finish => {
   const start = new Date();
   start.setHours(10, 0, 0, 0);
   const event = { provider: "google", connection_id: "connection", calendar_id: "primary", instance_id: "event",
@@ -337,15 +338,18 @@ it.each(["Cancel", "Save context"])("keeps the ordinary Call draft and retires i
   await screen.findByText("Test audio disconnected");
 
   await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+  await userEvent.click(screen.getByText("Agenda", { selector: "summary > strong" }));
   const original = screen.getByRole("textbox", { name: "Agenda" });
   fireEvent.change(original, { target: { value: "My unsaved session agenda" } });
   await userEvent.click(calendar);
   await userEvent.click(await screen.findByRole("button", { name: "Edit session context" }));
-  await screen.findByRole("heading", { name: event.title });
+  const editor = within(await screen.findByRole("region", { name: event.title }));
+  expect(editor.getByRole("heading", { name: event.title })).toBeVisible();
   expect(screen.getByRole("button", { name: "Medium window" })).toBeDisabled();
   expect(screen.getByRole("radio", { name: "Interview" })).toBeChecked();
   await userEvent.click(screen.getByRole("radio", { name: "Work" }));
-  const edited = screen.getByRole("textbox", { name: "Agenda" });
+  await userEvent.click(editor.getByText("Agenda", { selector: "summary > strong" }));
+  const edited = editor.getByRole("textbox", { name: "Agenda" });
   expect(edited.id).not.toBe(original.id);
   expect(edited).toHaveValue("");
   fireEvent.change(edited, { target: { value: "For the scheduled event" } });
@@ -388,14 +392,14 @@ it("opens Ask inside Work and practice inside Interview prep without adding main
   const main = screen.getByRole("navigation", { name: "Main" });
   await act(async () => { window.dispatchEvent(new CustomEvent("copilot:open-ask", { detail: { kind: "general" } })); });
   expect(await screen.findByLabelText("Ask a question")).toBeVisible();
-  expect(within(main).getByRole("button", { name: "Work context" })).toHaveAttribute("aria-current", "page");
+  expect(within(main).getByRole("button", { name: "Work" })).toHaveAttribute("aria-current", "page");
   fireEvent.change(screen.getByLabelText("Ask a question"), { target: { value: "Keep this thought" } });
   fireEvent.click(screen.getByRole("button", { name: "Back to work context" }));
   fireEvent.click(screen.getByRole("button", { name: /^Ask a question$/ }));
   expect(screen.getByLabelText("Ask a question")).toHaveValue("Keep this thought");
   await act(async () => { window.dispatchEvent(new CustomEvent("copilot:open-practice", { detail: { topic: "A saved interview question" } })); });
   expect(await screen.findByLabelText("Role or topic")).toHaveValue("A saved interview question");
-  expect(within(main).getByRole("button", { name: "Interview prep" })).toHaveAttribute("aria-current", "page");
+  expect(within(main).getByRole("button", { name: "Applications" })).toHaveAttribute("aria-current", "page");
   expect(within(main).queryByRole("button", { name: /^Ask$/ })).toBeNull();
   expect(within(main).queryByRole("button", { name: /^Practice$/ })).toBeNull();
   expect(ipc.calls.some(call => ["start_session", "open_session"].includes(call.cmd))).toBe(false);

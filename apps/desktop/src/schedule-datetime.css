@@ -1,0 +1,271 @@
+/* Date and time controls on the scheduling form. The popup is portaled to the document body. */
+.schedule-datetime-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 32px;
+  padding: 5px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface-sunken);
+  text-align: start;
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 130ms ease, background-color 130ms ease;
+}
+.schedule-datetime-trigger > .ui-symbol { flex: none; color: var(--text-3); }
+.schedule-datetime-value {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.schedule-datetime-trigger > .ui-symbol:last-child {
+  inline-size: 13px;
+  margin-inline-start: auto;
+  transition: transform 140ms ease;
+}
+.schedule-datetime-trigger:enabled:hover { border-color: var(--text-3); }
+.schedule-datetime-trigger[aria-expanded="true"] { border-color: var(--focus); }
+.schedule-datetime-trigger[aria-expanded="true"] > .ui-symbol:last-child { transform: rotate(180deg); }
+.schedule-datetime-trigger:focus-visible,
+.schedule-datetime-popover :is(button, input):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.schedule-datetime-trigger:disabled { opacity: .55; cursor: default; }
+
+.schedule-datetime-popover {
+  --picker-rule: color-mix(in srgb, var(--border) 80%, var(--surface));
+  position: fixed;
+  /* The workspace draws scroll hints in a separate, fixed layer at 1000. */
+  z-index: 1001;
+  box-sizing: border-box;
+  inline-size: min(288px, calc(100vw - 16px));
+  max-block-size: calc(100vh - 16px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  padding: 10px 12px 11px;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 54%, var(--border));
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / .16), 0 1px 3px rgb(0 0 0 / .1);
+  scrollbar-width: thin;
+  animation: schedule-picker-open 130ms cubic-bezier(.2,.7,.3,1) both;
+}
+
+.schedule-datetime-month,
+.schedule-datetime-week { display: grid; align-items: center; }
+.schedule-datetime-month {
+  grid-template-columns: 30px minmax(0, 1fr) 30px;
+  gap: 4px;
+  min-block-size: 31px;
+  margin-block-end: 7px;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+.schedule-datetime-month button,
+.schedule-datetime-day {
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  color: var(--text);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+.schedule-datetime-month button {
+  inline-size: 28px;
+  block-size: 28px;
+  justify-self: center;
+  border-radius: 7px;
+  color: var(--text-2);
+}
+.schedule-datetime-week { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.schedule-datetime-weekday {
+  display: grid;
+  place-items: center;
+  block-size: 23px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.schedule-datetime-popover > :not(.schedule-datetime-grid) { flex: none; }
+.schedule-datetime-grid {
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-variant-numeric: tabular-nums;
+}
+.schedule-datetime-day {
+  position: relative;
+  inline-size: min(100%, 32px);
+  block-size: 31px;
+  margin-inline: auto;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+}
+.schedule-datetime-day:is([data-outside="true"], [data-outside=""]) { color: var(--text-3); }
+.schedule-datetime-day[aria-current="date"] {
+  color: var(--accent);
+  font-weight: 700;
+}
+.schedule-datetime-day[aria-current="date"]::after {
+  content: "";
+  position: absolute;
+  inset-block-end: 3px;
+  inline-size: 3px;
+  block-size: 3px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.schedule-datetime-month button:hover:enabled,
+.schedule-datetime-day:hover:enabled { background: var(--surface-2); }
+.schedule-datetime-grid :is(
+  [aria-selected="true"] > .schedule-datetime-day,
+  .schedule-datetime-day[data-selected="true"],
+  .schedule-datetime-day[data-selected=""],
+  .schedule-datetime-day[aria-selected="true"]
+) {
+  background: var(--action);
+  color: var(--on-action);
+  font-weight: 700;
+}
+.schedule-datetime-grid .schedule-datetime-day:focus-visible { z-index: 1; }
+.schedule-datetime-popover button:disabled { cursor: default; opacity: .5; }
+
+.schedule-datetime-time {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-block-start: 9px;
+  padding-block: 10px;
+  border-block-start: 1px solid var(--picker-rule);
+}
+.schedule-datetime-time > .ui-symbol { color: var(--text-3); }
+.schedule-datetime-time label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.schedule-datetime-time label small { color: var(--text-3); font-size: 11px; font-weight: 450; }
+.schedule-datetime-clock {
+  box-sizing: border-box;
+  inline-size: 74px;
+  min-inline-size: 0;
+  block-size: 30px;
+  margin-inline-start: auto;
+  padding: 3px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  color: var(--text);
+  text-align: center;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.schedule-datetime-clock[aria-invalid="true"] { border-color: var(--danger); }
+.schedule-datetime-error { margin: 0 0 8px; color: var(--danger); font-size: 12px; }
+.schedule-datetime-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-block-start: 9px;
+  border-block-start: 1px solid var(--picker-rule);
+}
+.schedule-datetime-controls > .schedule-datetime-actions:only-child { margin-block-start: 9px; }
+.schedule-datetime-actions button {
+  min-block-size: 29px;
+  padding-inline: 9px;
+  border-radius: 6px;
+}
+.schedule-datetime-actions button:not([data-primary]):not(.ui-btn-primary) {
+  border: 1px solid transparent;
+  color: var(--text-2);
+  background: transparent;
+}
+.schedule-datetime-actions button:not([data-primary]):not(.ui-btn-primary):enabled:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.schedule-datetime-actions :is([data-primary], .ui-btn-primary) { min-inline-size: 56px; margin-inline-start: auto; }
+
+/* Keep the picker attached to its field in short windows. Share the last row
+   between the clock and actions so there is room for the dates above them. */
+.schedule-datetime-popover[data-compact] {
+  padding: 6px 10px 7px;
+}
+.schedule-datetime-popover[data-compact] .schedule-datetime-month { min-block-size: 28px; margin-block-end: 2px; }
+.schedule-datetime-popover[data-compact] .schedule-datetime-weekday { block-size: 19px; }
+.schedule-datetime-popover[data-compact] .schedule-datetime-day { block-size: 28px; }
+.schedule-datetime-popover[data-compact] .schedule-datetime-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-block-start: 4px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--picker-rule);
+}
+.schedule-datetime-popover[data-compact] :is(.schedule-datetime-time, .schedule-datetime-actions) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.schedule-datetime-popover[data-compact] .schedule-datetime-time { gap: 4px; }
+.schedule-datetime-popover[data-compact] .schedule-datetime-time label {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.schedule-datetime-popover[data-compact] .schedule-datetime-clock { inline-size: 54px; padding-inline: 3px; }
+.schedule-datetime-popover[data-compact] .schedule-datetime-actions { flex: 1; justify-content: flex-end; gap: 2px; }
+.schedule-datetime-popover[data-compact] .schedule-datetime-actions button { padding-inline: 7px; }
+.schedule-datetime-popover[data-compact] .schedule-datetime-actions [data-primary] { min-inline-size: 48px; }
+.schedule-datetime-popover[data-compact] .schedule-datetime-error { flex-basis: 100%; order: 1; margin: 0; }
+
+@keyframes schedule-picker-open {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.schedule-datetime-popover[data-state="closing"] {
+  animation: schedule-picker-open 100ms ease-in reverse both;
+  pointer-events: none;
+}
+@media (pointer: coarse) {
+  .schedule-datetime-trigger { min-block-size: 44px; }
+  .schedule-datetime-day { block-size: 35px; }
+  .schedule-datetime-month button, .schedule-datetime-actions button { min-block-size: 34px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .schedule-datetime-popover,
+  .schedule-datetime-popover[data-state="closing"] { animation: none; }
+  .schedule-datetime-trigger, .schedule-datetime-trigger > .ui-symbol,
+  .schedule-datetime-month button, .schedule-datetime-day { transition: none; }
+}
+@media (forced-colors: active) {
+  .schedule-datetime-grid [aria-selected="true"] .schedule-datetime-day,
+  .schedule-datetime-grid .schedule-datetime-day[data-selected="true"] { outline: 2px solid Highlight; }
+}

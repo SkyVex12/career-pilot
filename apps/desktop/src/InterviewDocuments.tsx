@@ -1,3 +1,4 @@
+import { useMotionPresence } from "./ui/MotionDisclosure";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useOverlayPopover } from "./overlayPopover";
@@ -43,6 +44,7 @@ export function InterviewDocuments({ applicationId, selectedIds, onSelectionChan
   const searchInput = useRef<HTMLInputElement>(null);
   const pickerId = useId();
   const [open, setOpen] = useState(false), [search, setSearch] = useState("");
+  const present = useMotionPresence(open);
   const close = useCallback(() => { setOpen(false); setSearch(""); }, []);
   const position = useOverlayPopover(open, close, trigger, panel, "start", true);
   useEffect(() => { if (open) searchInput.current?.focus(); }, [open]);
@@ -162,7 +164,7 @@ export function InterviewDocuments({ applicationId, selectedIds, onSelectionChan
       <p className="call-row-hint">Word (.doc or .docx), text-based PDF (up to 25 pages), Markdown or plain text.</p>
       {uploading && <p className="call-row-hint" role="status">Uploading {uploading}…</p>}
       {chosen.some(doc => doc.status !== "ingested") && <p className="call-row-hint" role="status">{chosen.filter(doc => doc.status !== "ingested").map(doc => `${doc.label || "Untitled document"} · ${statusLabels[doc.status]}`).join(", ")}</p>}
-      {open && createPortal(<div ref={panel} role="dialog" aria-label="Saved materials" id={pickerId + "-materials"}
+      {present && createPortal(<div ref={panel} data-rd-open={open} inert={!open || undefined} aria-hidden={!open || undefined} role="dialog" aria-label="Saved materials" id={pickerId + "-materials"}
         className="call-popover interview-materials-picker" style={position} onKeyDown={event => {
           if (event.key !== "Tab") return;
           const controls = event.currentTarget.querySelectorAll<HTMLElement>("input:enabled, button:enabled");

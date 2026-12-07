@@ -1,12 +1,12 @@
-// The native workspace frame keeps navigation, the active profile and quick settings
-// in one stable header. Only an explicit Small or Medium action changes native bounds.
+// The workspace keeps the active profile with its navigation. Only an explicit
+// Small or Medium action changes native bounds.
 import { useCardWindow } from "./cardWindow";
 import { inTauri, type SettingsView } from "./api";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CoRubyWordmark, RubyMark } from "./ui/RubyMark";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Select, Tooltip } from "./ui";
+import { Menu, MenuList, Select, Tooltip, useToast, type MenuItem } from "./ui";
 import type { ProfileState } from "./profiles";
 import type { SessionView } from "./session";
 import { AccountUsageProvider } from "./Usage";
@@ -43,6 +43,20 @@ export function useWorkspaceCallBusy(busy: boolean) {
 }
 
 const NavigationContext = createContext<ReactNode>(null);
+const sidebarQuery = "(min-width: 720px)";
+function useSidebarLayout() {
+  const [wide, setWide] = useState(() => window.matchMedia?.(sidebarQuery).matches ?? window.innerWidth >= 720);
+  useEffect(() => {
+    const query = window.matchMedia?.(sidebarQuery);
+    if (!query) return;
+    const update = () => setWide(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return wide;
+}
+
 type ProfileSwitchProps = {
   state: ProfileState;
   signedInAs?: string | null;
@@ -55,7 +69,7 @@ export function WorkspaceProfileSwitch({ busy = false }: { busy?: boolean }) {
   const props = useContext(ProfileSwitchContext);
   return props && <ProfileSwitch {...props} running={props.running || busy} inline />;
 }
-export function WorkspaceMenu() {
+export function WorkspaceMenu({ currentPage, children }: { currentPage?: string; children?: ReactNode } = {}) {
   const navigation = useContext(NavigationContext);
   const menuRef = useRef<HTMLDetailsElement>(null);
   const id = useId();
@@ -70,7 +84,7 @@ export function WorkspaceMenu() {
   const contains = (target: Node | null) => {
     if (!target) return false;
     if (menuRef.current?.contains(target)) return true;
-    // A profile's listbox is portaled outside this details element.
+    // The account popup is portaled outside this navigation panel.
     return [...(menuRef.current?.querySelectorAll('[aria-controls]') ?? [])].some(control => {
       const popup = document.getElementById(control.getAttribute("aria-controls") ?? "");
       return popup?.contains(target);
@@ -113,23 +127,30 @@ export function WorkspaceMenu() {
       document.removeEventListener(WORKSPACE_MENU_OPEN, otherOpened);
     };
   }, [id]);
-  return <details ref={menuRef} onToggle={fitMenu} className="workspace-menu">
-    <summary aria-label="App menu" title="App menu" onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} onClick={event => {
+  return <details ref={menuRef} onToggle={fitMenu} className={currentPage ? "workspace-menu rd-page-jump" : "workspace-menu"}>
+    <summary aria-label={currentPage ? `Workspace navigation, current page: ${currentPage}` : "App menu"} title="Workspace navigation" onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} onClick={event => {
       event.preventDefault(); hover.cancel();
       if (openedByHover.current) openedByHover.current = false;
       else changeOpen(!menuRef.current?.open);
-    }}><Icon name="menu" size={20} /></summary>
-    <div className="workspace-menu-panel" onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} onClick={(e) => { if ((e.target as HTMLElement).closest("button.shell-link")) { hover.cancel(); changeOpen(false); } }}>{navigation}</div>
+    }}>{currentPage ? <><span>{currentPage}</span><Icon name="chevronDown" size={15} /></> : <Icon name="menu" size={20} />}</summary>
+    <div className="workspace-menu-panel" onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} onClick={event => {
+      if ((event.target as HTMLElement).closest("button.shell-link")) {
+        hover.cancel();
+        changeOpen(false);
+        menuRef.current?.querySelector("summary")?.focus();
+      }
+    }}>{navigation}{children}</div>
   </details>;
 }
 
-export type Tab = "start" | "calendar" | "applications" | "work" | "history" | "credits" | "settings" | "debug";
+export type Tab = "start" | "calendar" | "applications" | "work" | "mcp" | "history" | "credits" | "settings" | "debug";
 
 interface NavItem {
   tab: Tab;
   label: string;
   icon: IconName;
   badge?: ReactNode;
+  live?: boolean;
 }
 
 export function Shell({
@@ -143,6 +164,7 @@ export function Shell({
   walletScope,
   lastKnownCredits,
   signedInAs,
+  onSignOut,
   version,
   showDebug,
   pending,
@@ -159,6 +181,7 @@ export function Shell({
   walletScope?: string | null;
   lastKnownCredits?: SettingsView["last_known_credits"];
   signedInAs?: string | null;
+  onSignOut?: () => Promise<void>;
   version: string | null;
   showDebug: boolean;
   /** Facts waiting for review across companies (Work's count). */
@@ -168,6 +191,24 @@ export function Shell({
   children: ReactNode;
 }) {
   useCardWindow();
+  const showSidebar = useSidebarLayout();
+  const profileAlertId = useId();
+  const toast = useToast();
+  const signingOut = useRef(false);
+  const [signOutPending, setSignOutPending] = useState(false);
+  const signOut = async () => {
+    if (!onSignOut || signingOut.current) return;
+    signingOut.current = true;
+    setSignOutPending(true);
+    try {
+      await onSignOut();
+    } catch (error) {
+      toast({ tone: "error", text: String(error) });
+    } finally {
+      signingOut.current = false;
+      setSignOutPending(false);
+    }
+  };
   const [callBusy, setCallBusy] = useState(false);
   const [quickSettingsOpen, setQuickSettingsOpen] = useState(false);
   const openQuickSettings = useCallback(() => setQuickSettingsOpen(true), []);
@@ -188,24 +229,40 @@ export function Shell({
       else await win.close();
     } catch (error) { setWindowError(String(error)); }
   };
-  const groups: [string | null, NavItem[]][] = [
-    [null, [{ tab: "start", label: "Session", icon: "call", badge: live ? <span className="shell-live">Live</span> : undefined }, { tab: "calendar", label: "Calendar", icon: "calendar" }]],
+  const windowControls: { label: string; icon: IconName; disabled?: boolean; onSelect: () => void }[] = [
+    { label: "Medium window", icon: "chevronUp", disabled: !windowActions || live || callBusy,
+      onSelect: () => { onTab("start"); windowActions?.compact("toolbar"); } },
+    { label: "Minimize window", icon: "minus", onSelect: () => void windowAction("minimize") },
+    { label: "Maximize or restore window", icon: "square", onSelect: () => void windowAction("maximize") },
+  ];
+  const groups: [string, NavItem[]][] = [
+    ["Workspace", [
+      { tab: "start", label: "Session", icon: "call", live },
+      { tab: "calendar", label: "Calendar", icon: "calendar" },
+    ]],
     [
-      null,
+      "Preparation",
       [
-        { tab: "applications", label: "Interview prep", icon: "briefcase" },
-        { tab: "work", label: "Work context", icon: "work", badge: pending ? <span className="shell-count">{pending}</span> : undefined },
+        { tab: "applications", label: "Applications", icon: "briefcase" },
+        { tab: "work", label: "Work", icon: "work", badge: pending ? <span className="shell-count">{pending}</span> : undefined },
+        { tab: "mcp", label: "MCP", icon: "plug" },
       ],
     ],
-    [null, [{ tab: "history", label: "Session history", icon: "history" }]],
+    ["History and account", [
+      { tab: "history", label: "History", icon: "history" },
+      { tab: "credits", label: "Usage", icon: "clock" },
+      { tab: "settings", label: "Settings", icon: "settings" },
+    ]],
   ];
-  if (showDebug) groups.push([null, [{ tab: "debug", label: "Debug", icon: "code" }]]);
+  if (showDebug) groups.push(["Developer", [{ tab: "debug", label: "Debug", icon: "code" }]]);
+  const currentPage = groups.flatMap(([, items]) => items).find(item => item.tab === tab)?.label ?? "Workspace";
 
   const link = (it: NavItem) => (
     <li key={it.tab}>
-      <button type="button" className="shell-link" aria-label={it.label} aria-current={tab === it.tab ? "page" : undefined} onClick={() => onTab(it.tab)} title={it.label}>
+      <button type="button" className="shell-link" data-destination={it.tab} aria-label={it.label} aria-description={it.live ? "Session is live" : undefined} aria-current={tab === it.tab ? "page" : undefined} onClick={() => onTab(it.tab)} title={it.label}>
         <span className="shell-link-icon" aria-hidden="true">
           <Icon name={it.icon} />
+          {it.live && <span className="session-live-dot" />}
         </span>
         <span className="shell-link-text">{it.label}</span>
         {it.badge}
@@ -213,41 +270,48 @@ export function Shell({
     </li>
   );
   const navigation = <nav className="shell-side" aria-label="Main">
-        {groups.map(([group, items], i) => (
-          <div key={group ?? i}>
-            {group && <div className="shell-group">{group}</div>}
-            <ul className="shell-nav">{items.map(link)}</ul>
-          </div>
-        ))}
+        {groups.map(([group, items]) => <ul className="shell-nav" key={group} aria-label={group}>{items.map(link)}</ul>)}
       </nav>;
+  const account = <AccountMenu state={profiles} signedInAs={signedInAs} running={live || callBusy}
+    onSwitch={onSwitchProfile} onSignOut={onSignOut ? signOut : undefined} pending={signOutPending}
+    describedBy={profileError ? profileAlertId : undefined} />;
   return (
     <AccountUsageProvider account={usageAccount} lastKnown={lastKnownCredits} running={live && !session.seat}>
     <WalletProvider accountScope={walletScope} refreshKey={`${tab === "start" || tab === "credits" ? tab : "workspace"}/${live}`}>
     <NavigationContext.Provider value={navigation}>
     <div className="shell">
       <main className="shell-main" id="main">
-        <div className="workspace-card desktop-workspace">
+        <div className="workspace-card desktop-workspace" data-design="workspace" data-page={tab}>
           <div className="workspace-card-header" data-native-drag-region="header">
-            <div className="desktop-titlebar" data-native-drag-region="header" onDoubleClick={e => { if (!(e.target as Element).closest("button")) void windowAction("maximize"); }}>
+            <div className="desktop-titlebar" data-native-drag-region="header" onDoubleClick={e => { if (!(e.target as Element).closest("button, summary, input, select, a, [role=combobox]")) void windowAction("maximize"); }}>
               <span className="desktop-brand" title={version ? `CoRuby ${version}` : "CoRuby"}><RubyMark /><CoRubyWordmark /></span>
+              {!showSidebar && <WorkspaceMenu key={onSignOut ? "authenticated" : "other"} currentPage={currentPage}>{account}</WorkspaceMenu>}
               {usageAccount && <WalletBadge onOpen={() => onTab("credits")} current={tab === "credits"} />}
               <div className="desktop-title-actions">
                 <div className="desktop-command-tools">
-                  <ProfileSwitch state={profiles} signedInAs={signedInAs} running={live || callBusy} onSwitch={onSwitchProfile} error={profileError} inline avatar />
                   <WorkspaceQuickSettings running={live} sessionId={session.sessionId} guest={Boolean(session.seat)} open={quickSettingsOpen} onOpenChange={setQuickSettingsOpen} />
                 </div>
+                <div className="rd-window-options">
+                  <Menu label="Window controls" trigger={<Icon name="menu" size={18} />} items={windowControls.map(control => ({
+                    label: <span className="rd-window-option"><Icon name={control.icon} size={15} />{control.label}</span>,
+                    disabled: control.disabled,
+                    onSelect: control.onSelect,
+                  }))} />
+                </div>
                 <div className="desktop-window-actions">
-                  <button type="button" aria-label="Medium window" title="Medium window" disabled={!windowActions || live || callBusy} onClick={() => { onTab("start"); windowActions?.compact("toolbar"); }}><Icon name="chevronUp" size={16} /></button>
-                  <button type="button" aria-label="Minimize window" onClick={() => void windowAction("minimize")}><Icon name="minus" size={15} /></button>
-                  <button type="button" aria-label="Maximize or restore window" onClick={() => void windowAction("maximize")}><Icon name="square" size={13} /></button>
+                  {windowControls.map(control => <button key={control.label} type="button" aria-label={control.label} title={control.label}
+                    disabled={control.disabled} onClick={control.onSelect}><Icon name={control.icon} size={control.icon === "square" ? 13 : 16} /></button>)}
                   <button type="button" className="desktop-close" aria-label="Close window" onClick={() => void windowAction("close")}><Icon name="close" size={15} /></button>
                 </div>
               </div>
             </div>
-            <div className="desktop-commandbar">{navigation}</div>
           </div>
-          <div className="workspace-card-body" role="region" aria-label="Page content" tabIndex={tab === "start" ? undefined : 0}>
-            {windowError && <p className="ui-field-error" role="alert">{windowError}</p>}
+          {showSidebar && <aside className="rd-sidebar" aria-label="Workspace navigation">{navigation}{account}</aside>}
+          <div className="workspace-card-body" role="region" aria-label={`${currentPage} workspace`} tabIndex={tab === "start" ? undefined : 0}>
+            {(windowError || profileError) && <div className="workspace-notices">
+              {windowError && <p className="ui-field-error" role="alert">{windowError}</p>}
+              {profileError && <p className="ui-field-error" id={profileAlertId} role="alert">{profileError}</p>}
+            </div>}
             <ProfileSwitchContext.Provider value={{ state: profiles, signedInAs, running: live, onSwitch: onSwitchProfile, error: profileError }}>
               <CompactWindowRegistration.Provider value={registerCompactWindow}>
                 <CallBusyContext.Provider value={setCallBusy}>
@@ -280,6 +344,55 @@ export function Shell({
   );
 }
 
+function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, pending, describedBy }: {
+  state: ProfileState;
+  signedInAs?: string | null;
+  running: boolean;
+  onSwitch: (id: string | null) => void;
+  onSignOut?: () => Promise<void>;
+  pending: boolean;
+  describedBy?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const id = useId();
+  const current = state.profiles.find(p => state.here ? p.id === state.here : p.me);
+  const name = current?.name || (state.current === null ? signedInAs : null);
+  const words = name?.split("@")[0]?.trim().split(/\s+/).filter(Boolean) ?? [];
+  const initials = words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0]?.slice(0, 2) ?? "?";
+  const items: (MenuItem | "separator")[] = state.profiles.map(profile => ({
+    label: <span className="rd-account-item"><span>{profile.me ? `Me (${profile.name})` : profile.name}</span>
+      {profile.id === current?.id && <><Icon name="check" size={15} /><span className="ui-visually-hidden">Current profile</span></>}
+    </span>,
+    disabled: running || !!state.loading || !!state.switching || pending,
+    onSelect: () => { trigger.current?.focus(); if (profile.id !== current?.id) onSwitch(profile.id); },
+  }));
+  if (onSignOut) {
+    if (items.length) items.push("separator");
+    items.push({
+      label: <span className="rd-account-signout">
+        <Icon name="signOut" size={16} />Sign out</span>,
+      disabled: pending || !!state.switching,
+      onSelect: () => { trigger.current?.focus(); void onSignOut(); },
+    });
+  }
+  const blocked = pending || !items.some(item => item !== "separator" && !item.disabled);
+  return <div className="rd-account">
+    <button ref={trigger} type="button" className="rd-account-trigger" aria-label={name ? `Account: ${name}` : "Account"}
+      aria-haspopup="menu" aria-expanded={open && !blocked} aria-controls={open && !blocked ? id : undefined}
+      aria-describedby={describedBy} disabled={blocked} title={running ? "End the session to switch profiles" : state.loading ? "Loading profiles…" : name || "Account"}
+      onClick={() => setOpen(value => !value)} onKeyDown={event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); }
+      }}>
+      <span className="rd-account-identity"><span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span>
+        <span className="rd-account-name">{name || "Account"}</span><span className="rd-account-caption">Account</span>
+        <Icon name="chevronUp" size={14} />
+      </span>
+    </button>
+    {!blocked && <MenuList open={open} floating align="start" label="Account" id={id} items={items} button={trigger} close={() => setOpen(false)} />}
+  </div>;
+}
+
 /** Whom the app works for: "Me" or a Career-OS user an admin link reads. Its place is kept while
  * profiles load, so nothing shifts; locked during a call, with the reason said. */
 function ProfileSwitch({
@@ -289,18 +402,15 @@ function ProfileSwitch({
   onSwitch,
   error,
   inline = false,
-  avatar = false,
-}: ProfileSwitchProps & { inline?: boolean; avatar?: boolean }) {
-  const errorId = useId();
+}: ProfileSwitchProps & { inline?: boolean }) {
+  const localErrorId = useId();
   if (!inline && !state.profiles.some((p) => !p.me)) return null;
   const unavailable = state.profiles.length === 0;
   const current = state.profiles.find(p => state.here ? p.id === state.here : p.me);
   const name = current?.name || (state.current === null ? signedInAs : null);
-  const words = name?.split("@")[0]?.trim().split(/\s+/).filter(Boolean) ?? [];
-  const initials = words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0]?.slice(0, 2) ?? "?";
   const profileStatus = state.loading ? "Loading profiles…" : "Profiles unavailable — check your server connection";
   const select = (
-    <Select className={avatar ? "desktop-profile-select" : undefined} displayValue={avatar ? <span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span> : undefined} aria-label="Profile" aria-describedby={error ? errorId : undefined} title={unavailable ? [name, profileStatus].filter(Boolean).join(" · ") : running ? "Switch profiles when the session is stopped" : name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable || state.switching} onChange={(e) => onSwitch(e.target.value || null)}>
+    <Select aria-label="Profile" aria-describedby={error ? localErrorId : undefined} title={unavailable ? [name, profileStatus].filter(Boolean).join(" · ") : running ? "Switch profiles when the session is stopped" : name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable || state.switching} onChange={(e) => onSwitch(e.target.value || null)}>
       {unavailable && <option value={state.here ?? ""}>{name ?? profileStatus}</option>}
       {state.profiles.map((p) => (
         <option key={p.id} value={p.id}>
@@ -310,10 +420,10 @@ function ProfileSwitch({
     </Select>
   );
   return (
-    <div className={avatar ? "desktop-profile" : inline ? "call-profile" : "shell-profile shell-hide-narrow"}>
+    <div className={inline ? "call-profile" : "shell-profile shell-hide-narrow"}>
       {running ? <Tooltip content="End the session to switch profiles">{select}</Tooltip> : select}
       {error && (
-        <p className="ui-field-error" id={errorId} role="alert">
+        <p className="ui-field-error" id={localErrorId} role="alert">
           {error}
         </p>
       )}

@@ -1,3 +1,4 @@
+import { useMotionPresence } from "./ui/MotionDisclosure";
 import { CaptureProtectionStatus } from "./captureProtection";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -19,6 +20,7 @@ export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop,
   view: ViewPrefs; compact: boolean; onCompact: (on: boolean) => void;
 }) {
   const [open, setOpen] = useState(false), [quitting, setQuitting] = useState(false);
+  const present = useMotionPresence(open);
   const [stealth, setStealth] = useState<boolean | null>(null), [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [stealthKey, setStealthKey] = useState("");
@@ -46,13 +48,14 @@ export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop,
   return <>
     <IconButton onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} ref={gear} label="Quick settings" icon={<Icon name="settings" size={16} />} size="sm" aria-expanded={open} aria-haspopup="dialog" onClick={() => { hover.cancel(); hoverOpened.current = false; setOpen(v => !v); }} />
     {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}
-    {open && createPortal(<div onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} ref={panel} className="ov-menu ov-quick-settings" role="dialog" aria-label="Quick settings" style={position}>
+    {present && createPortal(<div onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} ref={panel} className="ov-menu ov-quick-settings" data-rd-open={open} inert={!open || undefined} aria-hidden={!open || undefined} role="dialog" aria-label="Quick settings" style={position}>
       <div className="ov-popover-heading"><strong>Quick settings</strong><IconButton label="Close quick settings" icon={<Icon name="close" size={14} />} size="sm" onClick={() => { close(); gear.current?.focus(); }} /></div>
       <TransparencyControl opacity={opacity} onChange={value => void run(async () => { await onOpacity(value); })} />
       <Switch label="Keep on top" checked={onTop} disabled={busy} onChange={on => void run(async () => { await onToggleOnTop(on); })} />
-      <Switch label="Click-through" hint={`${prettyKey(hotkeys.click_through_off || "CommandOrControl+Shift+G")} to restore`} checked={clickThrough} onChange={on => void run(() => api.setClickThrough(on))} />
+      <Switch label="Click-through" shortcut={hotkeys.click_through_off ? prettyKey(hotkeys.click_through_off) : undefined}
+        shortcutAction="Turn off click-through" checked={clickThrough} onChange={on => void run(() => api.setClickThrough(on))} />
       <div className="ov-menu-sep" />
-      <Switch label="Stealth mode" hint={stealthKey ? prettyKey(stealthKey) : undefined} checked={stealth ?? false} disabled={stealth === null || busy} onChange={on => void run(async () => {
+      <Switch label="Stealth mode" shortcut={stealthKey ? prettyKey(stealthKey) : undefined} checked={stealth ?? false} disabled={stealth === null || busy} onChange={on => void run(async () => {
         const current = await api.getSettings();
         await api.saveSettings({ ...current.settings, stealth: on }, null); setStealth(on);
       })} />

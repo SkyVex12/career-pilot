@@ -4,7 +4,6 @@
 import { useEffect, useState, type ComponentProps } from "react";
 import { BackgroundSettings } from "./BackgroundSettings";
 import { CalendarSettings } from "./CalendarSettings";
-import { MeetingPreparation } from "./MeetingPreparation";
 import { isMac } from "./platform";
 import { api, rest, type Settings, type SettingsView, type UpdateState } from "./api";
 import { cloudUrlsFor } from "./urls";
@@ -17,6 +16,7 @@ import { HOTKEYS, clashWith } from "./hotkeys";
 import { accountOf } from "./profiles";
 import { SignIn, signInWays } from "./SignIn";
 import { HotkeyInput } from "./ui/HotkeyInput";
+import { Icon, type IconName } from "./ui/Icon";
 import { Banner, Button, Card, ConfirmDialog, Field as BaseField, Input, PageHeader, SegmentedControl, Select, Switch as BaseSwitch, useTheme, useToast } from "./ui";
 
 function Field(props: ComponentProps<typeof BaseField>) {
@@ -37,6 +37,34 @@ const SECTIONS: [Section, string][] = [
   ["advanced", "Advanced"],
 ];
 
+const sectionIcons = {
+  general: "sliders", account: "user", calendar: "calendar", audio: "headphones",
+  background: "activity", overlay: "keyboard", advanced: "code",
+} as const satisfies Record<string, IconName>;
+
+function SectionIcon({ section }: { section: Section }) {
+  return <Icon name={sectionIcons[section]} size={19} />;
+}
+
+const themeOptions = [["system", "System"], ["light", "Light"], ["dark", "Dark"]] as const;
+
+function ThemeWindow({ mode }: { mode: "light" | "dark" }) {
+  return <span className={`prefs-mini-window prefs-mini-${mode}`}>
+    <span className="prefs-mini-rail" />
+    <span className="prefs-mini-body"><span /><span /></span>
+  </span>;
+}
+
+function ThemeOption({ mode, label }: { mode: "system" | "light" | "dark"; label: string }) {
+  return <span className={`prefs-choice prefs-choice-${mode}`}>
+    <span className="prefs-sample" aria-hidden="true">
+      <ThemeWindow mode={mode === "dark" ? "dark" : "light"} />
+      {mode === "system" && <ThemeWindow mode="dark" />}
+    </span>
+    <span className="prefs-choice-name">{label}<Icon name="check" size={14} /></span>
+  </span>;
+}
+
 export function SettingsScreen({
   view,
   running,
@@ -44,7 +72,6 @@ export function SettingsScreen({
   update,
   check,
   section: initial,
-  profileScope,
 }: {
   view: SettingsView;
   running: boolean;
@@ -77,14 +104,20 @@ export function SettingsScreen({
 
   return (
     <>
-      <PageHeader title="Settings" meta="Your workspace, connected accounts and session preferences." />
-      <div className="settings">
+      <PageHeader title="Settings" hideTitle />
+      <div className="settings prefs-workspace" data-section={section}>
         <nav className="settings-nav" aria-label="Settings sections">
+          <div className="prefs-compact-index">
+            <Select aria-label="Settings section" value={section} onChange={event => setSection(event.target.value as Section)}
+              displayValue={<span className="prefs-compact-value"><SectionIcon section={section} />{SECTIONS.find(([key]) => key === section)?.[1]}</span>}>
+              {SECTIONS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </Select>
+          </div>
           <ul>
             {SECTIONS.map(([s, label]) => (
               <li key={s}>
                 <button type="button" className="settings-link" aria-current={section === s ? "true" : undefined} onClick={() => setSection(s)}>
-                  {label}
+                  <SectionIcon section={s} /><span>{label}</span>
                 </button>
               </li>
             ))}
@@ -92,13 +125,11 @@ export function SettingsScreen({
         </nav>
         <div className="settings-body">
           {section === "general" && <General view={view} save={save} update={update} check={check} />}
-          {section === "calendar" && <>{view.ready && view.account_scope
+          {section === "calendar" && (view.ready && view.account_scope
             ? <CalendarSettings key={view.account_scope} accountScope={view.account_scope} />
             : <Card title="Session materials"><p className="ui-field-hint">{view.ready
               ? "Calendar settings are unavailable for this connection."
-              : "Sign in to manage calendar settings."}</p></Card>}
-            {view.ready && <MeetingPreparation key={profileScope ?? `${accountOf(view)}/${view.settings.profile ?? "me"}`} />}
-          </>}
+              : "Sign in to manage calendar settings."}</p></Card>)}
           {section === "background" && <BackgroundSettings />}
           {section === "account" && <Account view={view} onSaved={onSaved} />}
           {section === "audio" && (
@@ -133,17 +164,13 @@ function General({ view, save, update, check }: { view: SettingsView; save: Save
   };
   return (
     <>
-      <Card title="Appearance">
+      <Card title="Appearance" className="prefs-appearance">
         <Field label="Theme" hint="System follows Windows. The overlay stays dark.">
           <SegmentedControl
             label="Theme"
             value={theme}
             onChange={setTheme}
-            options={[
-              ["system", "System"],
-              ["light", "Light"],
-              ["dark", "Dark"],
-            ]}
+            options={themeOptions.map(([mode, label]) => [mode, <ThemeOption key={mode} mode={mode} label={label} />] as const)}
           />
         </Field>
       </Card>
@@ -214,42 +241,22 @@ function Account({ view, onSaved }: { view: SettingsView; onSaved: () => void })
   const toast = useToast();
   const settings = view.settings;
   const browser = Boolean(view.release) || settings.environment === "cloud";
+  const separateSignInMethods = !browser || settings.hubruby_accounts === false;
   const signedIn = (email: string) => {
     onSaved();
     toast({ tone: "success", text: `Signed in${email ? ` as ${email}` : ""}.` });
   };
-  const signOut = async () => {
-    try {
-      await api.signOut();
-      onSaved();
-      toast({ tone: "success", text: "Signed out." });
-    } catch (e) {
-      toast({ tone: "error", text: String(e) });
-    }
-  };
   return (
     <>
-      <Card title="Sign-in">
+      <Card title={browser && view.signed_in_as !== null ? "Signed in" : "Sign-in"}>
         {browser ? (
           view.signed_in_as !== null ? (
             <div className="ui-stack-tight">
-              <div className="ui-row-inline">
-                <span>
-                  Signed in{view.signed_in_as ? ` as ${view.signed_in_as}` : ""}
-                  {view.signed_in_with === "email"
-                    ? ", with an emailed code"
-                    : view.signed_in_with === "career_os"
-                      ? ", with HubRuby"
-                      : view.signed_in_with === "browser" && settings.oauth?.provider !== "cognito"
-                        ? ", with Google"
-                        : ""}
-                  .
-                </span>
-                <Button size="sm" onClick={signOut}>
-                  Sign out
-                </Button>
+              <div className="prefs-identity">
+                <span className="prefs-identity-mark"><Icon name="user" size={21} /></span>
+                <strong>{view.signed_in_as || "Current account"}</strong>
               </div>
-              <SignInMethods offered={settings.career_os_sign_in} onChanged={onSaved} />
+              {separateSignInMethods && <SignInMethods offered={settings.career_os_sign_in} onChanged={onSaved} />}
             </div>
           ) : (
             <div className="ui-stack-tight">
@@ -280,9 +287,9 @@ function Account({ view, onSaved }: { view: SettingsView; onSaved: () => void })
         )}
       </Card>
       {view.ready && <Card title="Usage"><AccountUsage key={accountOf(view)} showAssignment={!wallet || wallet.data?.mode === "legacy"} /></Card>}
-      <Card title="HubRuby">
+      {separateSignInMethods && <Card title="HubRuby">
         <CareerOsSettings key={accountOf(view)} ready={view.ready} />
-      </Card>
+      </Card>}
       {view.ready && <DeleteAccount />}
     </>
   );

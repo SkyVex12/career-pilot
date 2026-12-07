@@ -51,6 +51,14 @@ const detail: SessionDetail = {
   outputs: { summary: "The previous profile's completed session." }, questions: 0,
 };
 
+async function expectVisibleAgenda(expected: string) {
+  const toggle = await screen.findByText("Agenda", { selector: "summary strong" });
+  if (!toggle.closest("details")?.open) await userEvent.click(toggle);
+  const field = await screen.findByRole("textbox", { name: "Agenda" });
+  expect(field).toBeVisible();
+  await waitFor(() => expect(field).toHaveValue(expected));
+}
+
 function appRoutes(failSwitch = false) {
   mockWindows("main");
   let selected: string | null = null;
@@ -80,6 +88,34 @@ function appRoutes(failSwitch = false) {
 }
 
 describe("profile session boundaries", () => {
+  it("clears the previous profile's calendar account before the new profile finishes loading", async () => {
+    appRoutes();
+    ipc.handle("snapshot", () => [[], false, 0]);
+    ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [] }));
+    ipc.api("GET", /^\/calendars$/, () => ({ items: [{ provider: "google", available: true, connected: true,
+      connection_id: "personal", account_label: "Dana account", status: "active",
+      calendars: [{ id: "primary", name: "Dana calendar" }], selected_calendars: ["primary"], last_sync_at: new Date().toISOString() }] }));
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent(me.id));
+    await userEvent.click(screen.getByRole("button", { name: "Open calendar" }));
+    const accountName = "Manage Google Calendar · Dana account";
+    await userEvent.click(await screen.findByRole("button", { name: accountName }));
+    expect(screen.getByRole("checkbox", { name: "Dana calendar" })).toBeVisible();
+
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: accountName })).toBeVisible();
+    let finishRead!: () => void;
+    const pending = new Promise<void>(resolve => { finishRead = resolve; });
+    ipc.api("GET", /^\/calendars$/, async () => { await pending; return { items: [] }; });
+    await userEvent.click(screen.getByRole("button", { name: "Use Alex" }));
+    await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent(other.id));
+    expect(screen.queryByText("Dana calendar")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: accountName })).not.toBeInTheDocument();
+    await act(async () => finishRead());
+    expect(await screen.findByRole("button", { name: "Add calendar account" })).toBeVisible();
+  });
+
   it("opens notification setup under its owner and normalizes Me when starting from a later notification", async () => {
     appRoutes();
     const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
@@ -107,7 +143,7 @@ describe("profile session boundaries", () => {
       const context = { mode: "meeting", employer_id: null, agenda: "From the reminder", guests: [{ email: "guest@example.test" }] };
       ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: context, setup_version: "v1", supports_call_materials: true, auto_import_materials: true }));
       render(<App />);
-      expect(await screen.findByDisplayValue(context.agenda)).toBeVisible();
+      await expectVisibleAgenda(context.agenda);
       expect(screen.getByRole("heading", { name: event.title })).toBeVisible();
       expect(screen.getByLabelText("Current profile")).toHaveTextContent(otherId);
       event.setup_profile_id = meId; pending = "start";
@@ -198,12 +234,12 @@ describe("profile session boundaries", () => {
     expect(await screen.findByRole("heading", { name: "Shared review" })).toBeVisible();
     editing = true;
     await userEvent.click(screen.getByRole("button", { name: "Use Dana" }));
-    expect(await screen.findByDisplayValue("Dana's weekly plan")).toBeVisible();
+    await expectVisibleAgenda("Dana's weekly plan");
     expect(screen.getByRole("heading", { name: "Shared review" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Save context" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Save setup" })).toBeEnabled();
     expect(ipc.apiCalls("PUT")).toHaveLength(0);
     ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({}));
-    await userEvent.click(screen.getByRole("button", { name: "Save context" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save setup" }));
     await waitFor(() => expect(ipc.apiCalls("PUT")[0]?.body).toMatchObject({
       instance_id: "review", expected_setup_version: "dana-v2", call_context: { agenda: "Dana's weekly plan" },
     }));
@@ -238,18 +274,18 @@ describe("profile session boundaries", () => {
     await user.click(screen.getByRole("button", { name: "Open calendar" }));
     await user.click(await screen.findByRole("button", { name: "Edit session context" }));
     await user.click(await screen.findByRole("menuitem", { name: "Entire series" }));
-    expect(await screen.findByDisplayValue("Dana’s saved agenda")).toBeVisible();
+    await expectVisibleAgenda("Dana’s saved agenda");
     await user.click(screen.getByRole("button", { name: "Use Alex" }));
     expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Weekly review" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Save context" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save setup" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(finish).toBeTypeOf("function"));
     await user.click(screen.getByRole("button", { name: "Use Dana" }));
-    expect(await screen.findByDisplayValue("Dana’s saved agenda")).toBeVisible();
+    await expectVisibleAgenda("Dana’s saved agenda");
     await act(async () => finish());
     expect(screen.queryByDisplayValue("Alex’s saved agenda")).toBeNull();
-    expect(screen.getByText(/editing the entire series/i)).toBeVisible();
+    expect(screen.getByText("Outlook Calendar · Entire series")).toBeVisible();
   });
 
   it("cancels a claimed calendar launch if audio preparation finishes during a profile switch", async () => {

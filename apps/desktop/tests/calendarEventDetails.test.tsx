@@ -113,23 +113,23 @@ it("shows the original invitation with a one-line work setup and starts with the
   render(<CalendarEventDetails event={event} {...props} />);
   const dialog = await screen.findByRole("dialog", { name: "Quarterly planning" });
   const date = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
-  expect(dialog).toHaveAccessibleDescription(`${date.format(new Date(2026, 5, 1))} – ${date.format(new Date(2026, 5, 2))} · All day`);
+  expect(dialog).toHaveAccessibleDescription(`Team · Work account ${date.format(new Date(2026, 5, 1))} – ${date.format(new Date(2026, 5, 2))} · All day`);
   expect(ipc.apiCalls().map(call => call.path).sort()).toEqual([
     "/calendars/google/context" + query, "/calendars/google/event-details" + query,
   ]);
   const invite = within(within(dialog).getByRole("region", { name: "Calendar invitation" }));
-  for (const value of ["Team · Work account", original.description, "Atlas room", "Jordan", "Ada", "Ali"]) {
+  for (const value of [original.description, "Atlas room", "Jordan", "Ada", "Ali"]) {
     expect(invite.getByText(value)).toBeVisible();
   }
   expect(invite.getByText("Atlas room").closest("a")).toBeNull();
-  const header = invite.getByRole("heading", { name: "Google Calendar" }).closest("header")!;
-  const source = within(header).getByRole("link", { name: "Open in Google Calendar" });
+  const heading = within(dialog).getByRole("heading", { name: original.title });
+  const source = within(heading).getByRole("link", { name: "Open in Google Calendar" });
   expect(source).toHaveAttribute("title", "Open in Google Calendar");
   expect(source).toHaveAttribute("href", original.provider_url);
   expect(source).toHaveAttribute("target", "_blank");
   expect(source).toHaveAttribute("rel", "noopener noreferrer");
   expect(source.textContent).toBe("");
-  expect(source.querySelector("svg")).toBeTruthy();
+  expect(source.querySelector("img")).toHaveAttribute("alt", "");
   const clipboard = vi.spyOn(navigator.clipboard, "writeText");
   const meetingField = within(invite.getByText("Meeting link", { selector: "dt" }).parentElement!);
   const copy = meetingField.getByRole("button", { name: "Copy meeting link" });
@@ -273,7 +273,7 @@ it("shows the actual Outlook Safe Link when a provider supplies a URL as its dis
 it("offers call setup above an unconfigured invitation and opens the editor for that event", async () => {
   const props = callbacks();
   ipc.api("GET", apiEvent, () => original);
-  ipc.api("GET", apiSetup, () => none);
+  ipc.api("GET", apiSetup, () => ({ ...none, setup_version: "unconfigured-v1" }));
   render(<CalendarEventDetails event={event} {...props} />);
   const dialog = await screen.findByRole("dialog", { name: original.title });
   const panel = within(within(dialog).getByRole("region", { name: "CoRuby session setup" }));
@@ -283,7 +283,8 @@ it("offers call setup above an unconfigured invitation and opens the editor for 
   await userEvent.click(setUp);
   expect(props.onEdit).toHaveBeenCalledWith({
     provider: event.provider, connection_id: event.connection_id, calendar_id: event.calendar_id,
-    instance_id: event.instance_id, title: original.title, context: null,
+    instance_id: event.instance_id, title: original.title, context: null, setup_version: "unconfigured-v1",
+    start: event.start, end: event.end, all_day: event.all_day,
   });
   expect(props.onStart).not.toHaveBeenCalled();
 });

@@ -11,6 +11,7 @@ mod background;
 mod calendar_meeting;
 mod calendar_reminders;
 mod call_window;
+mod click_through;
 mod compact_window;
 mod event_delivery;
 mod history;
@@ -2334,7 +2335,7 @@ fn apply_click_through(app: &AppHandle, on: bool) -> Res<()> {
         if label == "main" {
             workspace_window::apply_click_through(&window, value)
         } else {
-            window.set_ignore_cursor_events(value).map_err(|error| error.to_string())
+            click_through::apply(&window, value)
         }
     })?;
     app.state::<AppState>().overlay.click_through.store(on, Ordering::SeqCst);
@@ -2536,8 +2537,16 @@ pub fn run() {
         // Closing the main window quits the app. Otherwise the hidden overlay window kept the
         // process alive with no window to show, and a second launch had nothing to bring forward.
         .on_page_load(|webview, payload| {
-            if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
+            if payload.event() != tauri::webview::PageLoadEvent::Started {
+                return;
+            }
+            if webview.label() == "main" {
                 session_notifications::main_reloaded(webview.app_handle());
+            }
+            if matches!(webview.label(), "main" | "overlay")
+                && let Some(window) = webview.get_webview_window(webview.label())
+            {
+                let _ = click_through::set_click_through_regions(window, Vec::new(), 0.0, 0.0);
             }
         })
         .on_window_event(|window, event| {
@@ -2799,6 +2808,7 @@ pub fn run() {
             workspace_window::set_window_opacity,
             workspace_window::set_window_on_top,
             workspace_window::set_window_click_through,
+            click_through::set_click_through_regions,
             workspace_window::screen_control_prompt,
             get_settings,
             save_settings,

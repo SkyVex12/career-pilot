@@ -31,7 +31,6 @@ struct DesktopWindows<'a>(&'a AppHandle);
 impl Windows for DesktopWindows<'_> {
     fn show_overlay(&self) -> Res<()> {
         let window = self.0.get_webview_window("overlay").ok_or("no overlay window")?;
-        window.set_ignore_cursor_events(false).map_err(|error| error.to_string())?;
         stealth::show(&window)?;
         if window.is_minimized().map_err(|error| error.to_string())? {
             window.unminimize().map_err(|error| error.to_string())?;

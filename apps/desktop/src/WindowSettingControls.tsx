@@ -28,11 +28,11 @@ export function ReadingSettings({ running, sessionId, guest = false, busy, run }
       <Button size="sm" variant="ghost" onClick={() => view.stepText(0)}>Reset</Button>
       <IconButton label="Larger text (Ctrl+plus)" icon="A+" size="sm" onClick={() => view.stepText(1)} />
     </div></div>
-    {!guest && <div className="window-answer-format"><span>Answer format</span>
+    {!guest && <div className="window-answer-format"><span>Format</span>
       <SegmentedControl equal label="Answer format" value={answerStyle} options={[["bullets", "Bullets"], ["paragraph", "Paragraphs"]] as const}
         size="sm" disabled={busy} onChange={value => run(() => changeAnswerStyle(value))} />
     </div>}
-    {!guest && <div className="window-answer-format"><span>Response length</span>
+    {!guest && <div className="window-answer-format"><span>Length</span>
       <SegmentedControl equal label="Response length" value={responseLength} options={RESPONSE_LENGTHS}
         size="sm" disabled={busy} onChange={value => run(() => changeResponseLength(value))} />
     </div>}
