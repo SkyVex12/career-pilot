@@ -35,6 +35,9 @@ async def test_resume_cache_repair_then_admission(
     stack: Stack, monkeypatch, legacy_cache: bool, application: bool
 ) -> None:
     workspace, actor, version = await stack.new_user(), await stack.new_user(), uuid4()
+    await stack.admin.execute(
+        "update app.account_minute_allocations set assigned_minutes=1 where account_id=$1", actor
+    )
     job_id = uuid4() if application else None
     sha = resumes.sha256_text("Current source resume")
     await stack.admin.execute(

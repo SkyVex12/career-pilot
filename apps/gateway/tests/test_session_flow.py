@@ -851,6 +851,7 @@ async def test_the_log_names_the_pack_and_counts_the_detector(env, caplog) -> No
 
 async def test_session_end_retains_delayed_provider_cancellation_before_releasing_lease(env):
     closing, closed = asyncio.Event(), asyncio.Event()
+    draining = asyncio.Event()
 
     class SlowCloseProvider(ScriptedProvider):
         async def stream(self, model, req, params):
@@ -859,6 +860,7 @@ async def test_session_end_retains_delayed_provider_cancellation_before_releasin
                     yield chunk
             finally:
                 if closing.is_set():
+                    draining.set()
                     await asyncio.sleep(0.05)
                     closed.set()
 
@@ -876,6 +878,9 @@ async def test_session_end_retains_delayed_provider_cancellation_before_releasin
         session = next(iter(gateway.manager.sessions.values()))
         closing.set()
         await client.send({"type": "session.end"})
+        await asyncio.wait_for(draining.wait(), 2)
+        # A final audio frame can arrive while the accepted session.end is still draining.
+        await client.frame(0, 0b10, capture_ms=9000)
         assert await client.closed() == 1000
         assert closed.is_set()
         assert not session.writer.pending()

@@ -2720,6 +2720,10 @@ class Session:
             reader = asyncio.create_task(self._reader(ws))
         try:
             await asyncio.wait({sender, reader}, return_when=asyncio.FIRST_COMPLETED)
+            # A late client frame or a stopped clock can end a pump during session.end.
+            # Keep the attachment until its finalizer sends the WebSocket close frame.
+            if self.ws is ws and self.end_task is not None:
+                await asyncio.shield(self.end_task)
         finally:
             if self.ws is ws:
                 self.stop_meter()
