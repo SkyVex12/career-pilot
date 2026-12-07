@@ -80,6 +80,34 @@ function appRoutes(failSwitch = false) {
 }
 
 describe("profile session boundaries", () => {
+  it("clears the previous profile's calendar account before the new profile finishes loading", async () => {
+    appRoutes();
+    ipc.handle("snapshot", () => [[], false, 0]);
+    ipc.api("GET", /^\/calendars\/events$/, () => ({ items: [] }));
+    ipc.api("GET", /^\/calendars$/, () => ({ items: [{ provider: "google", available: true, connected: true,
+      connection_id: "personal", account_label: "Dana account", status: "active",
+      calendars: [{ id: "primary", name: "Dana calendar" }], selected_calendars: ["primary"], last_sync_at: new Date().toISOString() }] }));
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent(me.id));
+    await userEvent.click(screen.getByRole("button", { name: "Open calendar" }));
+    const accountName = "Manage Google Calendar · Dana account";
+    await userEvent.click(await screen.findByRole("button", { name: accountName }));
+    expect(screen.getByRole("checkbox", { name: "Dana calendar" })).toBeVisible();
+
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: accountName })).toBeVisible();
+    let finishRead!: () => void;
+    const pending = new Promise<void>(resolve => { finishRead = resolve; });
+    ipc.api("GET", /^\/calendars$/, async () => { await pending; return { items: [] }; });
+    await userEvent.click(screen.getByRole("button", { name: "Use Alex" }));
+    await waitFor(() => expect(screen.getByLabelText("Current profile")).toHaveTextContent(other.id));
+    expect(screen.queryByText("Dana calendar")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: accountName })).not.toBeInTheDocument();
+    await act(async () => finishRead());
+    expect(await screen.findByRole("button", { name: "Add calendar account" })).toBeVisible();
+  });
+
   it("opens notification setup under its owner and normalizes Me when starting from a later notification", async () => {
     appRoutes();
     const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");

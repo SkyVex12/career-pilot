@@ -467,7 +467,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     const context: CalendarCallContext = mode === "interview"
       ? { mode, application_id: application?.id ?? null, ...options }
       : { mode: mode === "standup" ? "standup" : "meeting", employer_id: employerId || null, agenda: agenda.trim() || null,
-          material_ids: initialContext && initialContext.mode !== "interview" && initialContext.employer_id === (employerId || null)
+          material_ids: local && initialContext && initialContext.mode !== "interview" && initialContext.employer_id === (employerId || null)
             ? initialContext.material_ids ?? [] : [], ...options };
     try {
       await saveEventCallContext(!remove && slot ? { ...editor, ...slot } : editor, remove ? null : context, setupScope, calendarWorkspace);

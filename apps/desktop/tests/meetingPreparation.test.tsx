@@ -3,8 +3,6 @@ import { expect, it, vi } from "vitest";
 import { DataActivity } from "../src/usePolling";
 import { MeetingPreparation } from "../src/MeetingPreparation";
 import { ipc } from "./ipc";
-import { SettingsScreen } from "../src/SettingsScreen";
-import { settingsView } from "./fixtures";
 
 vi.mock("../src/SyncedCalendar", () => ({
   SyncedCalendar: ({ refreshKey, onRefresh, refreshing, onContextSaved }: { refreshKey: number; onRefresh: () => void; refreshing: boolean; onContextSaved: () => void }) => <>
@@ -111,23 +109,6 @@ it("closes a successful disconnect even if refresh fails and removes disconnecte
   expect(ipc.apiCalls("DELETE")).toHaveLength(1);
 });
 
-it("clears calendar settings immediately when the active profile changes", async () => {
-  ipc.handle("careeros_status", () => ({ connected: false }));
-  ipc.api("GET", /^\/calendars$/, () => ({ items: [{ provider: "google", ...recentlySynced(), available: true, connected: true, status: "connected", calendars: [{ id: "cal", name: "First profile calendar" }], selected_calendars: ["cal"] }] }));
-  ipc.api("GET", /^\/meeting-preparation$/, () => ({ connections: [], items: [] }));
-  ipc.api("GET", /^\/calendars\/preferences$/, () => ({ sync_invitation_materials: true }));
-  const props = { view: settingsView(), running: false, onSaved: () => {}, update: { state: "none" } as const, check: { busy: false, error: null, start: () => {} }, section: "calendar" as const };
-  const view = render(<SettingsScreen {...props} profileScope="account/first" />); openPreparation();
-  await screen.findByRole("group", { name: "Calendar accounts" });
-  const account = openAccount("Google");
-  expect(account.getByRole("checkbox", { name: "First profile calendar" })).toBeVisible();
-  ipc.api("GET", /^\/calendars$/, () => ({ items: [] }));
-  view.rerender(<SettingsScreen {...props} profileScope="account/second" />);
-  expect(screen.queryByText("First profile calendar")).not.toBeInTheDocument();
-  expect(screen.getByText("Meeting preparation").closest("details")).not.toHaveAttribute("open");
-  openPreparation();
-  expect(await screen.findByText(/Calendar is optional/)).toBeVisible();
-});
 it("loads calendar context only when opened and applies a confirmed match without starting a call", async () => {
   const onChoose = vi.fn();
   ipc.api("GET", /^\/calendars$/, () => ({items:[{...recentlySynced(),provider:"google",available:true,connected:true,status:"connected",calendars:[{id:"cal",name:"Interviews"}],selected_calendars:["cal"]}]}));

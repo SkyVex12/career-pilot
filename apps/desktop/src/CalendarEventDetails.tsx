@@ -272,7 +272,7 @@ function EventDetails({ event, sourceColor, workspaceScope, onClose, onEdit, onS
       {recurring && <span className="event-detail-recurring"><Icon name="repeat" size={14} />Recurring event</span>}
     </span>
   </span>;
-  return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={headline} description={schedule}>
+  return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={headline} titleLabel={title} description={schedule}>
     <div className="calendar-event-detail">
       <section className="event-detail-setup" aria-label="CoRuby session setup">
         <header className="event-detail-setup-heading">

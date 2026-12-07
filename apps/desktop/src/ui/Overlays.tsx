@@ -26,6 +26,7 @@ export function Dialog({
   open,
   onOpenChange,
   title,
+  titleLabel,
   description,
   children,
   footer,
@@ -34,6 +35,8 @@ export function Dialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: ReactNode;
+  /** Accessible heading when the visible title also contains a separate action. */
+  titleLabel?: string;
   description?: ReactNode;
   children?: ReactNode;
   footer?: ReactNode;
@@ -51,7 +54,7 @@ export function Dialog({
           }}>
           <NotificationScope>
           <div className="ui-dialog-head">
-            <RadixDialog.Title className="ui-dialog-title">{title}</RadixDialog.Title>
+            <RadixDialog.Title className="ui-dialog-title" aria-label={titleLabel}>{title}</RadixDialog.Title>
             <RadixDialog.Close className="ui-icon-btn ui-icon-btn-sm ui-icon-btn-ghost" aria-label="Close">
               <span aria-hidden="true">✕</span>
             </RadixDialog.Close>

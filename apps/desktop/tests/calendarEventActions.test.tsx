@@ -144,10 +144,10 @@ it("opens Add immediately for the selected account and occurrence using the sync
 });
 
 describe.each([
-  { scope: "occurrence", label: "This event", notice: "You’re editing this event." },
-  { scope: "series", label: "Entire series", notice: "You’re editing the entire series." },
-])("editing a recurring event with scope $scope", ({ scope, label, notice }) => {
-  it.each(["Save context", "Remove context"])("applies the displayed scope on %s", async action => {
+  { scope: "occurrence", label: "This event" },
+  { scope: "series", label: "Entire series" },
+])("editing a recurring event with scope $scope", ({ scope, label }) => {
+  it.each(["Save setup", "Remove context"])("applies the displayed scope on %s", async action => {
     routes();
     const user = userEvent.setup();
     const done = vi.fn();
@@ -164,7 +164,7 @@ describe.each([
     expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual(["This event", "Entire series"]);
     expect(screen.queryByRole("heading", { name: event.title })).toBeNull();
     await user.click(choice);
-    expect(await screen.findByText(notice)).toBeVisible();
+    expect(await screen.findByText(`Outlook Calendar · ${label}`)).toBeVisible();
     expect(screen.queryByRole("combobox", { name: "Apply to" })).toBeNull();
     const submit = screen.getByRole("button", { name: action });
     await waitFor(() => expect(submit).toBeEnabled());
@@ -262,20 +262,19 @@ it("edits an older standup with automatic document context and preserves its ses
   const done = vi.fn();
   edit(standup, done);
   expect(await screen.findByRole("heading", { name: event.title })).toBeVisible();
-  expect(screen.getByText("You’re editing this event.")).toBeVisible();
+  expect(screen.getByText("Outlook Calendar · This event")).toBeVisible();
   expect(screen.queryByRole("combobox", { name: "Apply to" })).toBeNull();
   expect(screen.getByRole("radio", { name: "Work" })).toBeChecked();
+  await userEvent.click(screen.getByText("Session preferences", { selector: "summary span" }));
   expect(screen.getByRole("radio", { name: "Paragraphs" })).toBeChecked();
   expect(screen.getByRole("radio", { name: "Concise" })).toBeChecked();
   expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
   expect(screen.getByRole("button", { name: "Change assistants, 1 selected" })).toBeVisible();
-  for (const name of ["Remove context", "Cancel", "Save context"]) {
-    const button = screen.getByRole("button", { name });
-    expect(button).toHaveAttribute("title", name);
-    expect(button.textContent).toBe("");
-    expect(button.querySelector("svg[aria-hidden='true']")).not.toBeNull();
+  for (const name of ["Remove context", "Cancel", "Save setup"]) {
+    expect(screen.getByRole("button", { name })).toBeVisible();
   }
   expect(screen.queryByRole("button", { name: "Start session" })).toBeNull();
+  await userEvent.click(screen.getByText("Agenda", { selector: "summary strong" }));
   const agenda = screen.getByRole("textbox", { name: "Agenda" });
   expect(agenda).toHaveValue("Team updates");
   await userEvent.clear(agenda);
@@ -283,7 +282,7 @@ it("edits an older standup with automatic document context and preserves its ses
   expect(screen.queryByText(/^Focus on documents/)).not.toBeInTheDocument();
   expect(screen.queryByRole("checkbox", { name: /Release plan/ })).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("radio", { name: "Detailed" }));
-  await userEvent.click(screen.getByRole("button", { name: "Save context" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save setup" }));
   await waitFor(() => expect(done).toHaveBeenCalledWith(true));
   expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: writePath,
     body: { calendar_id: event.calendar_id, instance_id: event.instance_id,
@@ -298,12 +297,12 @@ it.each([true, false])("saves the native interview setup with an explicit base r
   routes();
   ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({ saved: true }));
   edit({ mode: "interview", application_id: null });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Save context" })).toBeEnabled());
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save setup" })).toBeEnabled());
   if (!general) {
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(screen.getByRole("option", { name: "Northwind · Engineer" }));
   }
-  await userEvent.click(screen.getByRole("button", { name: "Save context" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save setup" }));
   expect(ipc.apiCalls("PUT")[0].body).toMatchObject({ call_context: { mode: "interview", application_id: general ? null : application.id } });
   expect(starts()).toHaveLength(0);
 });
@@ -339,9 +338,10 @@ it("keeps the unsaved agenda and asks to reopen the event if its setup revision 
   render(call({ preset: { n: 1, target: "", calendarEdit: { ...event, context: standup, setup_version: "revision-before-edit" } },
     onCalendarEditDone: done }));
   const draft = "Confirm the revised launch checklist";
+  await userEvent.click(await screen.findByText("Agenda", { selector: "summary strong" }));
   const agenda = await screen.findByRole("textbox", { name: "Agenda" });
   fireEvent.change(agenda, { target: { value: draft } });
-  const save = screen.getByRole("button", { name: "Save context" });
+  const save = screen.getByRole("button", { name: "Save setup" });
   await waitFor(() => expect(save).toBeEnabled());
   await userEvent.click(save);
   expect(await screen.findByText(/Reopen this event to review the latest setup before saving/)).toBeVisible();
@@ -419,9 +419,9 @@ it.each<CalendarCallContext>([
     expect(invites()[0].body).toMatchObject({ email: guest.email, capabilities: ["view", "note", "device.view"] });
   } else expect(invites()).toHaveLength(0);
   if (context.answer_style && context.response_length) {
-    expect(screen.getByRole("radio", { name: "Paragraph" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Paragraphs" })).toBeChecked();
     expect(screen.getByRole("radio", { name: "Concise" })).toBeChecked();
-    await userEvent.click(screen.getByRole("radio", { name: "Bulleted" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Bullets" }));
     await waitFor(() => expect(ipc.calls.filter(c => c.cmd === "set_answer_style").slice(-1)[0]?.args)
       .toEqual({ style: "bullets", responseLength: "concise" }));
   }
