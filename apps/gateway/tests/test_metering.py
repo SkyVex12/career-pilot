@@ -3,14 +3,18 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from valkey.exceptions import ConnectionError as ValkeyConnectionError
 
 from copilot_core import keys
+from copilot_gateway import ruby_usage
 from copilot_gateway.auth import Principal
 from copilot_gateway.metering import ConnectedLiveMeter, LivePrice
+from copilot_gateway.ruby_usage import Billing, InterviewClock, Window
 from copilot_gateway.session import HostSendQueue, Session
 from copilot_gateway.testing import GatewayServer, ProtocolClient
 
@@ -62,6 +66,34 @@ def test_monotonic_intervals_ignore_wall_clock_changes_and_include_silence() -> 
         assert start.microsecond % 1000 == end.microsecond % 1000 == 0
         assert (end - start).total_seconds() * 1000 == entry["duration_ms"]
         UUID(entry["event_id"])
+
+
+async def test_local_reservation_uses_ready_time_and_shrinks_to_the_metered_disconnect(monkeypatch):
+    clock, entries = Clock(), []
+    meter = make_meter(clock, entries)
+    monkeypatch.setattr(ruby_usage, "time", SimpleNamespace(monotonic=lambda: clock.seconds))
+    billing = AsyncMock(spec=Billing)
+    recorded = asyncio.Event()
+    billing.record_service_period.side_effect = lambda *args: recorded.set()
+    payer, op = uuid4(), uuid4()
+    window = Window(payer, op, 60, clock.seconds + 80, local=True)
+    interview = InterviewClock(billing, AsyncMock(), window, AsyncMock())
+    await asyncio.sleep(0)
+    billing.record_service_period.assert_not_called()
+    clock.advance(4)
+    meter.start(payer)
+    interview.start(meter.utc_mapping)
+    await asyncio.wait_for(recorded.wait(), 1)
+    clock.utc += timedelta(hours=1)
+    clock.advance(0.75)
+    meter.stop()
+    interview.stop()
+    await interview.task
+    start, end = (datetime.fromisoformat(entries[0][key]) for key in ("started_at", "ended_at"))
+    billing.record_service_period.assert_awaited_once_with(
+        payer, op, start, start + timedelta(seconds=60)
+    )
+    billing.finish.assert_awaited_once_with(payer, op, 1, (start, end))
 
 
 def test_reconnect_excludes_gap_and_has_a_new_epoch() -> None:

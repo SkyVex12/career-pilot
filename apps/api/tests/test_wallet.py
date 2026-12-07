@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -124,6 +125,15 @@ async def test_unpaid_falls_back_and_paid_stays_pinned(monkeypatch):
     assert paid.available_rubies == 0
 
 
+async def test_local_mode_does_not_grant_assigned_time_to_a_pinned_paid_payer():
+    svc = service(pinned="paid-user")
+    svc.settings.hubruby_billing_origin = ""
+    svc.settings.xruby_billing_read_token = None
+    with pytest.raises(HTTPException) as exc:
+        await wallet.get_wallet(svc, Principal(uuid4(), "user", None), Response())
+    assert exc.value.status_code == 503
+
+
 @pytest.mark.stack
 async def test_wallet_is_scoped_to_the_signed_in_payer(api: Api, monkeypatch):
     url = "/v1/usage/wallet"
@@ -166,3 +176,74 @@ async def test_wallet_is_scoped_to_the_signed_in_payer(api: Api, monkeypatch):
     assert free.json()["estimated_minutes"] == 8
     owner = await api.client.get(url, headers=auth)
     assert owner.json()["available_rubies"] == 30
+
+    # Local-only deployments enforce the same remaining seconds, including open reservations.
+    monkeypatch.setattr(api.svc.settings, "hubruby_billing_origin", "")
+    monkeypatch.setattr(api.svc.settings, "xruby_billing_read_token", None)
+    for assigned, expected_minutes in [(10, 8), (2, 0), (1, 0)]:
+        await api.admin.execute(
+            "update app.account_minute_allocations set assigned_minutes=$2 where account_id=$1",
+            other_id,
+            assigned,
+        )
+        local = await api.client.get(url, headers=other)
+        assert local.status_code == 200
+        assert local.json()["estimated_minutes"] == expected_minutes
+
+
+@pytest.mark.stack
+async def test_local_wallet_deducts_active_interview_seconds_only_once(api: Api):
+    payer, auth = api.user()
+    assert (await api.client.get("/v1/me", headers=auth)).status_code == 200
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    session, operation = uuid4(), uuid4()
+    await api.admin.execute(
+        "update app.account_minute_allocations set assigned_minutes=2 where account_id=$1", payer
+    )
+    await api.admin.execute(
+        "insert into app.coruby_ruby_payers(payer,opening_seconds,spent_legacy_seconds)"
+        " values($1,0,40)",
+        payer,
+    )
+    await api.admin.execute(
+        "insert into app.coruby_ruby_windows"
+        " (operation,payer,session_id,seconds,observed,service_period)"
+        " values($1,$2,$3,60,30,tstzrange($4,$5,'[)'))",
+        operation,
+        payer,
+        session,
+        start,
+        start + timedelta(seconds=60),
+    )
+    await api.admin.execute("insert into app.usage_prices values('hold-test','USD',0)")
+    add_usage = (
+        "insert into app.live_usage_sessions(session_id,workspace_id,payer_account_id,currency,"
+        "rate_minor_per_hour,price_version,covered)"
+        " values($1,$2,$2,'USD',0,'hold-test',tstzmultirange(tstzrange($3,$4,'[)')))"
+    )
+    await api.admin.execute(
+        add_usage, session, payer, start - timedelta(seconds=40), start + timedelta(seconds=30)
+    )
+
+    async def available():
+        quote = await api.client.get("/v1/usage/wallet", headers=auth)
+        assert quote.status_code == 200
+        return quote.json()["estimated_minutes"] * 60
+
+    # Thirty seconds of the 60-second reservation have already reached the usage ledger.
+    assert await available() == pytest.approx(20)
+    # Usage from another session still counts, even at exactly the same wall-clock time.
+    await api.admin.execute(add_usage, uuid4(), payer, start, start + timedelta(seconds=12))
+    assert await available() == pytest.approx(8)
+    # A fenced writer retains only its 30 observed seconds, even if later usage arrives.
+    await api.admin.execute(
+        "update app.coruby_ruby_windows set sealed=true where operation=$1", operation
+    )
+    await api.admin.execute(
+        "update app.live_usage_sessions set covered=tstzmultirange(tstzrange($2,$3,'[)'))"
+        " where session_id=$1",
+        session,
+        start - timedelta(seconds=40),
+        start + timedelta(seconds=40),
+    )
+    assert await available() == pytest.approx(28)

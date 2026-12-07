@@ -81,17 +81,18 @@ def warn_missing_prices(router: ModelRouter, settings: Settings) -> None:
 
 
 async def open_pool(settings: Settings) -> asyncpg.Pool | None:
-    """Postgres as app_gateway, for company memory. A database that is down at startup only
-    turns live memory search off: standups and meetings still get their packs."""
+    """Open Postgres for admission, minute reservations and company memory."""
     assert settings.database_url
     try:
         pool = await asyncio.wait_for(
             create_pool(settings.database_url, 1, settings.db_pool_max), timeout=10
         )
     except (OSError, TimeoutError, asyncpg.PostgresError) as e:
-        log.warning("no database for company memory (%s); live memory search is off", e)
+        log.warning(
+            "gateway database unavailable (%s); interview admission and memory search are off", e
+        )
         return None
-    log.info("company memory search on (pool of %d)", settings.db_pool_max)
+    log.info("gateway database ready (pool of %d)", settings.db_pool_max)
     return pool
 
 
@@ -128,15 +129,14 @@ def create_app(services: Services | None = None) -> FastAPI:
         if svc.identities is not None:
             svc.identities.pool = svc.pool
         billing_task = None
-        if svc.settings.hubruby_billing_origin or svc.settings.coruby_usage_token:
-            if svc.pool is None or svc.settings.coruby_usage_token is None:
-                raise RuntimeError(
-                    "Interview billing requires the database, HubRuby origin and CoRuby token."
-                )
+        token = svc.settings.coruby_usage_token
+        if svc.pool is None and (svc.settings.hubruby_billing_origin or token):
+            raise RuntimeError("Interview billing requires the gateway database.")
+        if svc.ruby_billing is None and svc.pool is not None:
             svc.ruby_billing = Billing(
                 svc.pool,
                 svc.settings.hubruby_billing_origin,
-                svc.settings.coruby_usage_token.get_secret_value(),
+                token.get_secret_value() if token is not None else "",
             )
             billing_task = asyncio.create_task(svc.ruby_billing.worker())
         app.state.manager = SessionManager(svc)
@@ -156,7 +156,9 @@ def create_app(services: Services | None = None) -> FastAPI:
                 billing_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await billing_task
-                await svc.ruby_billing.http.aclose()
+                if svc.ruby_billing.http is not None:
+                    await svc.ruby_billing.http.aclose()
+                svc.ruby_billing = None
             if owned_pool and svc.pool is not None:
                 await svc.pool.close()
 

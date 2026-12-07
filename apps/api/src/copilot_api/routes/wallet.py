@@ -58,14 +58,16 @@ async def get_wallet(svc: SvcDep, user: AccountDep, response: Response) -> Walle
     response.headers.update(PRIVATE)
     origin = svc.settings.hubruby_billing_origin
     reader = svc.settings.xruby_billing_read_token
-    if not origin and not reader:
-        return Wallet(mode="legacy")
-
     async with svc.tx(user, isolation="repeatable_read") as conn:
-        members = await conn.fetch(PAYER_BINDINGS, user.user_id)
         state = await conn.fetchrow("select * from app.coruby_wallet_state()")
-    if state is None:
-        raise HTTPException(503, "Interview allowance is unavailable.", headers=PRIVATE)
+        if state is None:
+            raise HTTPException(503, "Interview allowance is unavailable.", headers=PRIVATE)
+        local_wallet = Wallet(mode="legacy", estimated_minutes=state["available_seconds"] / 60)
+        if not origin and not reader:
+            if state["paid_member"]:
+                raise HTTPException(503, "Ruby balance is unavailable.", headers=PRIVATE)
+            return local_wallet
+        members = await conn.fetch(PAYER_BINDINGS, user.user_id)
     member = members[0]["member"] if len(members) == 1 else None
     pinned = state["paid_member"]
     if len(members) > 1 or (pinned and pinned != member):
@@ -85,4 +87,4 @@ async def get_wallet(svc: SvcDep, user: AccountDep, response: Response) -> Walle
                 rubies_per_hour=rate,
                 estimated_minutes=(units // rate) / 60 if rate else None,
             )
-    return Wallet(mode="legacy", estimated_minutes=state["available_seconds"] / 60)
+    return local_wallet

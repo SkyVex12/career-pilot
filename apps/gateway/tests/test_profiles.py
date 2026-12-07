@@ -50,6 +50,11 @@ async def db() -> AsyncIterator[Db]:
             uid, f"{uid.hex}@example.com", name, owner,
         )  # fmt: skip
     await admin.execute(
+        "update app.account_minute_allocations set assigned_minutes=10 where account_id in ($1,$2)",
+        USER_A,
+        USER_B,
+    )
+    await admin.execute(
         "insert into app.profiles (id, user_id, career_os_user_id, name)"
         " values ($1, $2, 'u3', 'Casey Poe')",
         profile, USER_A,

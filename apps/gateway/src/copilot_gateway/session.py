@@ -138,7 +138,7 @@ class Services:
     stt_me_providers: Sequence[tuple[str, STTFactory]] | None = None
     turn_model: TurnModel | None = None
     task_id: str = field(default_factory=lambda: str(uuid7()))
-    # Postgres as app_gateway (read only), for company memory; None without a database.
+    # Postgres as app_gateway for admission, interview minutes and company memory.
     pool: asyncpg.Pool | None = None
     # Which account a Google sign-in belongs to (app.identities), read through `pool`.
     identities: Identities | None = None
@@ -2472,7 +2472,9 @@ class Session:
         if self.end_task is None:
             self.end_task = asyncio.create_task(self.end(reason, code))
 
-    async def end(self, reason: str, code: int = CLOSE_NORMAL) -> None:
+    async def end(
+        self, reason: str, code: int = CLOSE_NORMAL, *, client_error: tuple[str, str] | None = None
+    ) -> None:
         """session.end, idle, or no resume: flush the log, enqueue session.ended, close."""
         if self.ending:
             return
@@ -2515,8 +2517,11 @@ class Session:
             await self.svc.store.release_active(self.principal.user_id, self.sid)
         if self.ws is not None:
             ws = self.ws
-            await self._flush_socket()
-            await close_ws(ws, code, reason)
+            if client_error is not None:
+                await self.manager.reject(ws, code, *client_error)
+            else:
+                await self._flush_socket()
+                await close_ws(ws, code, reason)
         await self._stop()
 
     async def abandon(self, code: int, reason: str) -> None:
@@ -2587,7 +2592,9 @@ class Session:
         self._cancel_warm()
         if self.ruby_clock is not None:
             self.ruby_clock.stop()
-            await self.ruby_clock.task
+            # The clock can itself end the session when its allowance runs out.
+            if self.ruby_clock.task is not asyncio.current_task():
+                await self.ruby_clock.task
         # Also covers lease-loss/core-stop paths that do not call end or abandon.
         if not await self._drain_forced(self._cancel_forced(), within_s=0.25):
             log.warning("forced-question cancellation exceeded the stop drain bound")
@@ -2642,13 +2649,20 @@ class Session:
             self.ruby_clock.stop()
 
     async def billing_denied(self, error: UsageDenied) -> None:
-        if self.ws is not None:
-            await self.manager.reject(self.ws, CLOSE_NO_MINUTES, "no_minutes", str(error))
-        self.request_end("billing", CLOSE_NO_MINUTES)
+        await self.end("billing", CLOSE_NO_MINUTES, client_error=("no_minutes", str(error)))
 
     async def interview_clock(self, mode: str) -> InterviewClock | None:
-        if self.svc.ruby_billing is None or mode != "interview" or self.info.no_call:
+        if mode != "interview" or self.info.no_call:
             return None
+        if self.svc.ruby_billing is None:
+            # Standalone dev and test gateways can run without an account database.
+            if (
+                self.settings.env in {"dev", "test"}
+                and not self.settings.database_url
+                and self.svc.pool is None
+            ):
+                return None
+            raise UsageUnavailable("Your interview time could not be verified. Try again shortly.")
         if self.usage_payer_account_id is None:
             raise UsageUnavailable("The paying account could not be verified.")
         billing, payer = self.svc.ruby_billing, self.usage_payer_account_id
@@ -2684,8 +2698,9 @@ class Session:
             try:
                 self.ruby_clock = await self.interview_clock(self.info.mode)
             except UsageDenied as exc:
+                # Release the active slot before the client can retry in another mode.
+                await self.end("billing", CLOSE_NO_MINUTES)
                 await self.manager.reject(ws, CLOSE_NO_MINUTES, "no_minutes", str(exc))
-                self.request_end("billing", CLOSE_NO_MINUTES)
                 return
             q = HostSendQueue(
                 self.settings.host_send_max_entries, self.settings.host_send_max_bytes

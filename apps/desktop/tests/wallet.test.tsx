@@ -40,6 +40,10 @@ it("refreshes purchasable minutes on focus after spending shared Rubies and on s
   view.rerender(page());
   await tick();
   expect(screen.getByRole("button", { name: "Session credits, 0 min left" })).toBeVisible();
+  balance = paid(-1);
+  fireEvent(window, new Event("focus"));
+  await tick();
+  expect(screen.getByRole("button", { name: "Session credits, 0 min left" })).toHaveAttribute("data-balance", "empty");
   expect(ipc.calls.filter(call => call.cmd === "api_call" && call.args.path === "/usage/wallet").every(call =>
     call.args.accountScope === "payer" && call.args.refresh === true)).toBe(true);
 });

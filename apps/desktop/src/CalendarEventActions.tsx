@@ -4,6 +4,7 @@ import { request, type WorkspaceRequestScope } from "./api";
 import { notifyCalendarChanged } from "./calendarEvents";
 import type { PlannedGuest } from "./guestStorage";
 import { useDataActivity } from "./usePolling";
+import { useInterviewMinutesExhausted } from "./Wallet";
 import { Button, IconButton, MenuList, Spinner } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./calendarCallActions.css";
@@ -110,10 +111,12 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
   const checked = checkedSetup?.path === readPath && checkedSetup.sourceContext === version && checkedSetup.sourceRevision === event.setup_version
     ? checkedSetup : null;
   const saved = checked ? checked.context : current;
+  const minutesExhausted = useInterviewMinutesExhausted();
+  const interviewBlocked = saved?.mode === "interview" && minutesExhausted;
   const setupVersion = checked ? checked.revision : event.setup_version;
   const active = useDataActivity();
-  const latest = useRef({ active, onStart, onSaved, onEdit });
-  latest.current = { active, onStart, onSaved, onEdit };
+  const latest = useRef({ active, onStart, onSaved, onEdit, minutesExhausted });
+  latest.current = { active, onStart, onSaved, onEdit, minutesExhausted };
   const revision = useRef(0), checking = useRef(false);
   const [starting, setStarting] = useState(false), [notice, setNotice] = useState("");
   const [materialChoice, setMaterialChoice] = useState<"guests" | "unavailable" | null>(null);
@@ -150,7 +153,7 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
       ...(canEditSeries && scope && { supports_series_setup: true, scope }) });
   };
   const startCall = async (materialMode?: "private" | "without") => {
-    if (!active || checking.current || (!saved && !startFromReminder) || !onStart) return;
+    if (!active || checking.current || (!saved && !startFromReminder) || !onStart || interviewBlocked) return;
     const ticket = revision.current;
     checking.current = true; setStarting(true); setNotice(""); setMaterialChoice(null); closeMenu();
     try {
@@ -178,6 +181,7 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
         latest.current.onSaved?.();
         setNotice(fresh ? "The saved context changed. Review it before starting." : "This event’s saved context was removed.");
       } else {
+        if (fresh.mode === "interview" && latest.current.minutesExhausted) return;
         const hasMaterials = event.provider !== "coruby" && setup.supports_call_materials;
         const autoImport = hasMaterials && setup.auto_import_materials;
         const materialId = event.provider === "coruby" ? null : setup.calendar_material_id;
@@ -200,6 +204,7 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
             return;
           }
           if (ticket !== revision.current || !latest.current.active) return;
+          if (fresh.mode === "interview" && latest.current.minutesExhausted) return;
         }
         const launch = materialMode === "private" ? { ...fresh, guests: [] } : fresh;
         const title = event.provider === "coruby" ? setup.title ?? event.title : event.title;
@@ -238,7 +243,7 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
   };
   const start = {
     icon: starting ? <Spinner size="sm" label={null} /> : <Icon name="phone" size={17} />,
-    disabled: !onStart || starting, "aria-busy": starting || undefined, onClick: () => void startCall(),
+    disabled: !onStart || starting || interviewBlocked, "aria-busy": starting || undefined, onClick: () => void startCall(),
   };
   return <span className="calendar-event-actions">
     {(!startFromReminder || saved) && (showLabels
@@ -247,10 +252,10 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
     <MenuList open={scopeOpen} floating matchButtonWidth={showLabels} label="Session setup scope" id={menuId} button={editButton} close={closeMenu}
       items={scopeOptions.map(([scope, label]) => ({ label, onSelect: () => editSetup(scope) }))} />
     {(saved || startFromReminder) && (showLabels
-      ? <Button variant="primary" {...start}>Start session</Button>
-      : <IconButton label="Start session" className="calendar-start-call" {...start} />)}
+      ? <Button variant="primary" {...start}>{interviewBlocked ? "No minutes left" : "Start session"}</Button>
+      : <IconButton label={interviewBlocked ? "Start session: no interview minutes left" : "Start session"} className="calendar-start-call" {...start} />)}
     {notice && <span role="status">{notice}</span>}
-    {materialChoice && saved && onStart && <>
+    {materialChoice && saved && onStart && !interviewBlocked && <>
       <Button variant="secondary" disabled={starting} onClick={() => void startCall("without")}>
         {materialChoice === "guests" ? "Start with guests" : "Start without materials"}
       </Button>

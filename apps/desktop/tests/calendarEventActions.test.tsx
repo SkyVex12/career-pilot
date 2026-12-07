@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "../src/CalendarEventActions";
+import { WalletBadge, WalletProvider } from "../src/Wallet";
 import { CallScreen, type CallProps } from "../src/CallScreen";
 import { dayFormat } from "../src/calendarEvents";
 import { initial } from "../src/session";
@@ -20,6 +21,22 @@ const options = { answer_style: "paragraph" as const, response_length: "concise"
   spoken_language: "es", store_transcript: false, guests: [guest] };
 const standup: CalendarCallContext = { mode: "standup", employer_id: company.id, agenda: "Team updates", material_ids: ["plan"], ...options };
 const legacyFollowingSetup = { call_context: standup, is_recurring: true, supports_series_setup: true, setup_scope: "following" };
+
+it("checks interview minutes when a reminder discovers the event type", async () => {
+  const onStart = vi.fn();
+  const interview: CalendarCallContext = { mode: "interview", application_id: application.id };
+  ipc.api("GET", /^\/usage\/wallet$/, () => ({ mode: "paid", estimated_minutes: 0 }));
+  ipc.api("GET", /^\/calendars\/outlook\/context/, () => ({ call_context: interview }));
+  const page = (reminder: boolean) => <WalletProvider accountScope="payer" refreshKey="calendar">
+    <WalletBadge current={false} onOpen={() => {}} />
+    {reminder && <CalendarEventActions event={event} onStart={onStart} showLabels startFromReminder />}
+  </WalletProvider>;
+  const view = render(page(false));
+  await screen.findByRole("button", { name: "Session credits, 0 min left" });
+  view.rerender(page(true));
+  expect(await screen.findByRole("button", { name: "No minutes left" })).toBeDisabled();
+  expect(onStart).not.toHaveBeenCalled();
+});
 
 function routes() {
   ipc.handle("get_settings", () => settingsView());

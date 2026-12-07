@@ -37,6 +37,10 @@ class _Attachment:
     monotonic_start: float
     emitted_ms: int = 0
 
+    def utc_at(self, moment: float) -> datetime:
+        elapsed_ms = max(0, int((moment - self.monotonic_start) * 1000))
+        return self.anchor + timedelta(milliseconds=elapsed_ms)
+
 
 class ConnectedLiveMeter:
     def __init__(
@@ -60,6 +64,11 @@ class ConnectedLiveMeter:
     @property
     def active(self) -> bool:
         return self._attachment is not None
+
+    @property
+    def utc_mapping(self) -> Callable[[float], datetime] | None:
+        """Map this attachment's interview windows to its metered UTC timeline."""
+        return self._attachment.utc_at if self._attachment is not None else None
 
     def start(self, payer: UUID) -> None:
         # A replacement must close its old attachment explicitly before starting another.

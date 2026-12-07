@@ -10,7 +10,7 @@ import asyncpg
 import httpx2
 import pytest
 
-from copilot_core.db import user_tx
+from copilot_core.db import create_pool, user_tx
 from copilot_core.teststack import as_role, temp_database
 from copilot_gateway import ruby_usage
 from copilot_gateway.ruby_usage import Billing, UsageDenied, UsageUnavailable
@@ -65,35 +65,42 @@ class Hub:
 
 
 @pytest.fixture
-async def account(env):
+async def funds_db(env):
     async with temp_database("interview_funds") as url:
         db = await asyncpg.connect(url)
-        pool = await asyncpg.create_pool(as_role(url, "app_gateway"), min_size=1, max_size=5)
-        hub = Hub()
-        billing = Billing(pool, "https://hub.invalid", "fixture")
-        await billing.http.aclose()
-        billing.http = httpx2.AsyncClient(
-            base_url="https://hub.invalid/v1/xruby/billing/usage/",
-            headers={"Authorization": "Bearer fixture"},
-            transport=httpx2.MockTransport(hub),
-        )
+        pool = await create_pool(as_role(url, "app_gateway"), 1, 5)
         try:
             await db.execute(
-                "insert into app.accounts(id,email,display_name) "
+                "insert into app.users(id,email,display_name) "
                 "values($1,'payer@fixture.invalid','Payer')",
                 env.user_a,
             )
-            await db.execute(
-                "insert into app.account_identities(account_id,provider,subject) "
-                "values($1,'career_os','user:' || $2::text)",
-                env.user_a,
-                MEMBER,
-            )
-            yield db, billing, hub
+            yield db, pool
         finally:
-            await billing.http.aclose()
             await pool.close()
             await db.close()
+
+
+@pytest.fixture
+async def account(env, funds_db):
+    db, pool = funds_db
+    await db.execute(
+        "insert into app.account_identities(account_id,provider,subject) "
+        "values($1,'career_os','user:' || $2::text)",
+        env.user_a,
+        MEMBER,
+    )
+    hub = Hub()
+    billing = Billing(pool, "https://hub.invalid", "fixture")
+    assert billing.http is not None
+    await billing.http.aclose()
+    async with httpx2.AsyncClient(
+        base_url="https://hub.invalid/v1/xruby/billing/usage/",
+        headers={"Authorization": "Bearer fixture"},
+        transport=httpx2.MockTransport(hub),
+    ) as client:
+        billing.http = client
+        yield db, billing, hub
 
 
 async def test_payer_isolation_and_bounded_restart_claim(env, account):
@@ -194,6 +201,8 @@ async def test_paid_member_never_falls_back_to_native_minutes(env, account):
     hub.paid = False  # Even an inconsistent upstream read cannot reset paid history.
     with pytest.raises(UsageDenied, match="Ruby balance"):
         await billing.open(env.user_a, uuid4(), None)
+    with pytest.raises(UsageUnavailable):
+        await Billing(billing.pool).open(env.user_a, uuid4(), None)
     await db.execute("delete from app.account_identities")
     with pytest.raises(UsageDenied, match="Reconnect"):
         await billing.open(env.user_a, uuid4(), None)
@@ -260,6 +269,106 @@ async def test_fenced_gateway_cannot_charge_after_another_writer_takes_over(env,
         await billing.open(env.user_a, session, 1, workspace)
 
 
+async def assert_interview_refused(url: str, *, code: str = "no_minutes", close_code: int = 4403):
+    client = ProtocolClient(url)
+    await client.connect()
+    await client.send(
+        {
+            "type": "session.start",
+            "mode": "interview",
+            "platform": "zoom",
+            "client_version": "test",
+            "consent": {"store_transcript": True},
+            "audio": {"sample_rate": 16000, "encoding": "pcm16"},
+        }
+    )
+    error = await client.wait_type("error")
+    assert error["code"] == code
+    assert error["fatal"]
+    assert await client.closed() == close_code
+    assert not client.of_type("session.ready")
+    return error["message"]
+
+
+async def test_native_interview_stops_at_last_second_without_hubruby(env, funds_db):
+    db, pool = funds_db
+    services = env.services(
+        env.settings(hubruby_billing_origin="", coruby_usage_token=None), pool=pool
+    )
+    async with GatewayServer(services) as gw:
+        assert "No interview time" in await assert_interview_refused(gw.url)
+        meeting = ProtocolClient(gw.url)
+        await meeting.start(mode="meeting")
+        await meeting.send({"type": "mode.set", "mode": "interview"})
+        assert (await meeting.wait_type("error"))["code"] == "no_minutes"
+        await meeting.send({"type": "session.end"})
+        assert await meeting.closed() == 1000
+
+        await db.execute(
+            "update app.account_minute_allocations set assigned_minutes=1 where account_id=$1",
+            env.user_a,
+        )
+        await db.execute(
+            "insert into app.coruby_ruby_payers(payer,opening_seconds,spent_legacy_seconds)"
+            " values($1,0,59) on conflict (payer) do update set spent_legacy_seconds=59",
+            env.user_a,
+        )
+        host = ProtocolClient(gw.url)
+        await host.start()
+        error = await host.wait_type("error")
+        assert error["fatal"]
+        assert error["code"] == "no_minutes"
+        assert "No interview time" in error["message"]
+        assert await host.closed() == 4403
+        assert (
+            await db.fetchval(
+                "select spent_legacy_seconds from app.coruby_ruby_payers where payer=$1", env.user_a
+            )
+            == 60
+        )
+        assert "No interview time" in await assert_interview_refused(gw.url)
+
+
+async def test_native_reconnect_rechecks_assignment_without_hubruby(env, funds_db):
+    db, pool = funds_db
+    assign = "update app.account_minute_allocations set assigned_minutes=$2 where account_id=$1"
+    await db.execute(assign, env.user_a, 1)
+    await db.execute(
+        "insert into app.coruby_ruby_payers(payer,opening_seconds,spent_legacy_seconds)"
+        " values($1,0,1)",
+        env.user_a,
+    )
+    services = env.services(
+        env.settings(hubruby_billing_origin="", coruby_usage_token=None), pool=pool
+    )
+    async with GatewayServer(services) as gw:
+        host = ProtocolClient(gw.url)
+        await host.start()
+        await host.wait_type("session.language")
+        clock = next(iter(gw.manager.sessions.values())).ruby_clock
+        assert clock is not None
+        await host.drop()
+        await asyncio.wait_for(clock.task, 3)
+        await db.execute(assign, env.user_a, 0)
+        assert (
+            await db.fetchval(
+                "select spent_legacy_seconds from app.coruby_ruby_payers where payer=$1", env.user_a
+            )
+            > 0
+        )
+        await host.resume()
+        error = await host.wait_type("error")
+        assert error["fatal"]
+        assert error["code"] == "no_minutes"
+        assert await host.closed() == 4403
+
+
+async def test_hosted_gateway_without_account_storage_refuses_interviews(env):
+    settings = env.settings(env="staging", hubruby_billing_origin="", coruby_usage_token=None)
+    async with GatewayServer(env.services(settings)) as gw:
+        await assert_interview_refused(gw.url, code="unavailable", close_code=4500)
+
+
 async def test_real_websocket_exhaustion_displays_reason_and_rejects_new_admission(env, account):
     _, billing, hub = account
     hub.available = 1
@@ -273,22 +382,7 @@ async def test_real_websocket_exhaustion_displays_reason_and_rejects_new_admissi
         assert message["code"] == "no_minutes"
         assert "Ruby balance" in message["message"]
         assert await host.closed() == 4403
-        await asyncio.sleep(0.1)
-        second = ProtocolClient(gw.url)
-        await second.connect()
-        await second.send(
-            {
-                "type": "session.start",
-                "mode": "interview",
-                "platform": "zoom",
-                "client_version": "test",
-                "consent": {"store_transcript": True},
-                "audio": {"sample_rate": 16000, "encoding": "pcm16"},
-            }
-        )
-        assert (await second.wait_type("error"))["code"] == "no_minutes"
-        assert await second.closed() == 4403
-        assert not any(m["type"] == "session.ready" for m in second.messages)
+        assert "Ruby balance" in await assert_interview_refused(gw.url)
     assert hub.available == 0
 
 

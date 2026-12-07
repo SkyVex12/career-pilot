@@ -53,6 +53,10 @@ async def db() -> AsyncIterator[Db]:
             "insert into app.users (id, email, display_name) values ($1, $2, $3)",
             uid, f"{uid.hex}@example.com", name,
         )  # fmt: skip
+    await admin.execute(
+        "update app.account_minute_allocations set assigned_minutes=10 where account_id=$1",
+        USER_A,
+    )
     on_base, on_tailored, other = uuid7(), uuid7(), uuid7()
     for app_id, uid, company in ((on_base, USER_A, "Globex"), (on_tailored, USER_A, "Initech"),
                                  (other, USER_B, "Hooli")):  # fmt: skip
