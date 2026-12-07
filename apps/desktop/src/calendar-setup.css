@@ -11,7 +11,6 @@
 .rd-calendar-back .ui-symbol { transform: rotate(180deg); }
 .rd-cal-heading > .rd-calendar-back { margin-block-end: 8px; }
 .rd-appointment-page {
-  container: scheduler / inline-size;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -20,7 +19,7 @@
   min-height: 0;
   overflow: hidden;
 }
-.rd-appointment-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
+.rd-appointment-scroll { container: scheduler / inline-size; flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
 .rd-appointment-content {
   box-sizing: border-box;
   width: 100%;
@@ -87,8 +86,6 @@
 }
 .rd-booking-footer > .ui-btn { min-height: 38px; }
 @media (min-width: 720px) {
-  /* The editor includes the action row shared with the sidebar Account divider. */
-  .session-window > .ss-calendar:not([hidden]) { grid-row: setup / version; }
   .rd-appointment-page > .rd-booking-footer {
     align-items: center;
     padding-block: var(--space-1);
@@ -116,7 +113,6 @@
 
 .rd-calendar-setup {
   --rd-cal-gutter: clamp(16px, 2.8vw, 34px);
-  container: calendar-setup / inline-size;
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
@@ -127,6 +123,14 @@
   overflow: hidden;
   color: var(--text);
   text-align: start;
+}
+/* Keep query containers inside the editor so its rows can inherit the shell grid. */
+.rd-cal-body, .rd-cal-actions { container: calendar-setup / inline-size; }
+.rd-cal-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
 }
 .rd-cal-header {
   display: flex;
@@ -227,16 +231,17 @@
 .rd-cal-setup-options .audio-line > .ui-btn { margin: 0; width: auto; min-width: 72px; }
 .rd-cal-actions {
   display: flex;
+  flex-wrap: wrap;
   flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px var(--rd-cal-gutter);
+  padding: var(--space-1) var(--rd-cal-gutter);
   border-top: 1px solid var(--border);
   background: var(--surface);
 }
 .rd-cal-finish { display: flex; gap: 8px; flex: none; margin-inline-start: auto; }
-.rd-cal-actions .ui-btn { min-height: 34px; }
+.rd-cal-actions .ui-btn { min-height: var(--control-h-md); }
 .rd-cal-save { min-width: 114px; }
 .rd-cal-actions .rd-cal-remove { color: var(--text-2); }
 .rd-cal-actions .rd-cal-remove:hover { color: var(--danger); }
@@ -253,13 +258,12 @@
   .rd-cal-calendar-icon { width: 32px; height: 32px; }
   .rd-cal-scroll { padding-block: 12px 16px; }
   .rd-cal-schedule .calendar-appointment-times { grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  .rd-cal-actions { flex-wrap: wrap; }
   .rd-cal-actions .ui-btn { padding-inline: 9px; }
   .rd-cal-fold > summary { gap: 6px; }
   .rd-cal-fold-value { font-size: var(--text-xs); }
 }
 @media (pointer: coarse) {
-  .rd-cal-actions .ui-btn, .rd-cal-fold > summary { min-height: 44px; }
+  .rd-cal-fold > summary { min-height: 44px; }
 }
 
 /* Keep the event options and save bar together at the installed window height. */

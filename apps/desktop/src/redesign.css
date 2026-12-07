@@ -284,20 +284,22 @@
 }
 @media(pointer:coarse) { .rd-context-group>:is(summary,button) {min-height:44px;} }
 
-/* The launcher uses the shell's Account divider for its action row. */
+/* Setup actions and Account start on the same shell grid line. */
 @media (min-width:720px) {
-  #root .desktop-workspace[data-design]:has(> .workspace-card-body > .shell-content:not([hidden]) .ss-launcher:not([hidden]) > .ss-footer) {
+  #root .desktop-workspace[data-design]:has(> .workspace-card-body > .shell-content:not([hidden]) .call-design:not([hidden]) :is(.ss-footer,.rd-booking-footer,.rd-cal-actions)) {
     & > .workspace-card-body, & > .workspace-card-body > .shell-content:not([hidden]),
-    & .shell-content:not([hidden]) > .session-window, & .ss-launcher:not([hidden]) {
+    & .shell-content:not([hidden]) > .session-window, & :is(.ss-launcher,.ss-calendar):not([hidden]),
+    & .ss-calendar > :is(.rd-appointment-page,.rd-calendar-setup) {
       display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:subgrid; min-height:0; row-gap:0;
     }
     & > .workspace-card-body > .workspace-notices { grid-row:notices / setup; }
     & > .workspace-card-body > .shell-content:not([hidden]),
-    & .shell-content:not([hidden]) > .session-window, & .ss-launcher:not([hidden]) {
+    & .shell-content:not([hidden]) > .session-window, & :is(.ss-launcher,.ss-calendar):not([hidden]),
+    & .ss-calendar > :is(.rd-appointment-page,.rd-calendar-setup) {
       grid-row:setup / version; height:auto;
     }
-    & .ss-launcher > .ss-scroll { grid-row:setup / actions; }
-    & .ss-launcher > .ss-footer { grid-row:actions / version; }
+    & :is(.ss-scroll,.rd-appointment-scroll,.rd-cal-body) { grid-row:setup / actions; }
+    & :is(.ss-footer,.rd-booking-footer,.rd-cal-actions) { grid-row:actions / version; }
   }
 }
 .rd-motion-disclosure {

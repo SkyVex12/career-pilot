@@ -13,7 +13,6 @@ html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design] {
   & .rd-cal-date-mark { width:46px; height:46px; border-radius:12px; border:0; color:var(--accent); background:var(--accent-soft); }
   & .rd-cal-date-mark svg { width:28px; height:28px; stroke-width:1.85; }
   & .ss-footer .session-start,& .rd-cal-save { border-radius:8px; font-size:var(--text-sm); font-weight:640; padding-inline:16px; }
-  & .rd-cal-save { min-height:40px; }
   & .ss-scroll { padding:var(--setup-space) var(--setup-space) 17px; }
   & .ss-essentials { gap:clamp(20px,2.8vw,34px); grid-template-columns:minmax(0,1.12fr) minmax(0,1fr); }
   & .ss-section-title,& .rd-cal-schedule-heading,& .rd-cal-options-title,& .rd-cal-event-context h2 {
@@ -64,7 +63,7 @@ html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design] .rd-
   & .rd-cal-fold-label { font-size:var(--text-sm); font-weight:560; }
   & .rd-cal-fold-value { color:var(--text-2); }
   & .rd-cal-setup-options { border:0; padding:0; }
-  & .rd-cal-actions { padding:9px var(--setup-space); background:transparent; }
+  & .rd-cal-actions { padding-inline:var(--setup-space); background:transparent; }
   & .rd-cal-event-context { padding-bottom:7px; }
   & .rd-cal-event-context h2 { margin-bottom:9px; }
   & .rd-cal-event-context .call-context-top { gap:7px; }
