@@ -1,5 +1,6 @@
 import React from "react";
 import { installWindowDragging } from "./windowDrag";
+import { installClickThroughRegions } from "./clickThroughRegions";
 import ReactDOM from "react-dom/client";
 import { api, inTauri } from "./api";
 import { createWorkspaceSettings } from "./workspaceSettings";
@@ -13,6 +14,7 @@ import "./desktop.css";
 import { startTheme } from "./ui/theme";
 import { installScrollAffordances } from "./ui/scrollAffordances";
 import "./ui/scrollAffordances.css";
+import "./redesign.css";
 
 const isSuggestion = new URLSearchParams(window.location.search).has("call-suggestion");
 const isOverlay = window.location.hash === "#overlay";
@@ -24,6 +26,8 @@ if (import.meta.hot) import.meta.hot.dispose(stopScrollAffordances);
 // Clicks, keys and scrolls in either window tell the updater the user is here, so an
 // automatic update waits for a quiet moment (src-tauri/src/release.rs, schedule).
 if (inTauri && !isSuggestion) {
+  const stopClickThroughRegions = installClickThroughRegions();
+  if (import.meta.hot) import.meta.hot.dispose(stopClickThroughRegions);
   const stopDragging = installWindowDragging();
   if (import.meta.hot) import.meta.hot.dispose(stopDragging);
   const report = throttled(() => void api.noteActivity().catch(() => {}), 20_000);

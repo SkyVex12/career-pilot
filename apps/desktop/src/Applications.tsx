@@ -1,12 +1,13 @@
 import { Practice, type PracticeEntry } from "./Practice";
 import { openAsk } from "./Ask";
+import { MotionDisclosure } from "./ui/MotionDisclosure";
 import { listen } from "@tauri-apps/api/event";
 // Applications: what the user applied to (company, role, stage, JD), each paired with a resume
 // version (ARCHITECTURE.md, "Resume versions"); added by hand or pulled from HubRuby. The
 // application workspace keeps each role, resume and interview context together.
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, rest, POLL_READ, type ReadPolicy, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage } from "./api";
-import { STAGES, isTextFile, pairingChoices, pairingValue, resumeStatusLabel } from "./pairing";
+import { STAGES, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
 import { upcoming } from "./catalog";
 import { BaseResumeUtility, RenameResume, statusTone } from "./Resumes";
 import "./prep.css";
@@ -23,15 +24,15 @@ import {
   Dialog,
   EmptyState,
   Field,
-  HelpTip,
+  IconButton,
   Input,
   List,
   ListRow,
   ListState,
   Menu,
-  PageHeader,
   Select,
   Textarea,
+  Tooltip,
   required,
   url,
   useToast,
@@ -150,12 +151,23 @@ export function filterApplications(list: ApplicationItem[], q: string): Applicat
 
 const mockInterviewNotice = "Microphone audio is discarded after transcription. Your transcript and feedback stay in Session history until you delete the interview.";
 
-function MockInterviewButton({ running, onStart, size }: { running: boolean; onStart: () => void; size?: "sm" }) {
+function MockInterviewButton({ running, onStart, applicationLabel }: {
+  running: boolean;
+  onStart: () => void;
+  applicationLabel?: string;
+}) {
   const noticeId = useId();
+  const disabledReason = "Finish the current session to start a mock interview.";
+  const label = applicationLabel ? `Start mock interview for ${applicationLabel}` : "Mock interview";
   return <span className="prep-mock-action">
-    <Button size={size} disabled={running} aria-describedby={noticeId} onClick={onStart}>Mock interview</Button>
-    <span id={noticeId} hidden>{mockInterviewNotice}</span>
-    <HelpTip label="mock interview privacy">{mockInterviewNotice}</HelpTip>
+    {applicationLabel
+      ? <Tooltip content={running ? disabledReason : label}>
+          <IconButton className="prep-row-mock" label={label} title="" icon={<Icon name="mic" size={17} />}
+            disabled={running} aria-describedby={noticeId} onClick={onStart} />
+        </Tooltip>
+      : <Button size="sm" variant="primary" title={running ? disabledReason : mockInterviewNotice}
+          icon={<Icon name="mic" size={16} />} disabled={running} aria-describedby={noticeId} onClick={onStart}>Mock interview</Button>}
+    <span id={noticeId} hidden>{running && disabledReason + " "}{mockInterviewNotice}</span>
   </span>;
 }
 
@@ -183,9 +195,9 @@ export function Applications({
     setPractice({ visible: true, entry: { ...entry, n: ++entrySequence.current } });
   };
   const closePractice = () => setPractice(panel => panel && { visible: false, entry: null });
-  const launchMock = (app?: Pick<ApplicationItem, "id" | "role">) => {
+  const launchMock = (app: Pick<ApplicationItem, "id" | "role">) => {
     if (!active || running) return;
-    openPractice({ launch: true, ...(app ? { application_id: app.id, topic: `Interview for ${app.role}` } : { topic: "General interview preparation" }) });
+    openPractice({ launch: true, application_id: app.id, topic: `Interview for ${app.role}` });
   };
   useEffect(() => { if (practiceEntry) openPractice(practiceEntry); }, [practiceEntry?.n]);
   useEffect(() => { if (focus || baseResumeRequest) closePractice(); }, [focus?.n, baseResumeRequest]);
@@ -194,66 +206,73 @@ export function Applications({
   const [adding, setAdding] = useState(false);
   const [pulling, setPulling] = useState(false);
   const [q, setQ] = useState("");
+  const origin = useRef<HTMLButtonElement | null>(null);
+  const search = useRef<HTMLInputElement | null>(null);
   const { conn } = useCareerOs(true);
 
   useEffect(() => { if (focus) setSelected(focus.id); }, [focus]);
-  useEffect(() => {
-    if (!focus && !selected && applications?.length && window.innerWidth >= 720) setSelected(applications[0].id);
-  }, [applications]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (baseResumeRequest) setSelected(null); }, [baseResumeRequest]);
+  const backToLibrary = () => {
+    setSelected(null);
+    requestAnimationFrame(() => (origin.current?.isConnected ? origin.current : search.current)?.focus());
+  };
   const shown = useMemo(() => (applications ? filterApplications(applications, q) : null), [applications, q]);
 
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
-      <PageHeader title="Interview prep" hideTitle actions={<>
-        {practicing && <Button variant="ghost" onClick={closePractice}>Back to applications</Button>}
-        {!selected && !practicing && <MockInterviewButton running={running} onStart={() => launchMock()} />}
-        {!practicing && conn?.connected && <Button onClick={() => setPulling(true)}>Pull from HubRuby…</Button>}
-        {!practicing && <Button variant="primary" onClick={() => setAdding(true)}>+ Add application</Button>}
-      </>} />
+      <h1 className="ui-visually-hidden">Interview prep</h1>
+      {practicing && <div className="prep-return"><Button variant="ghost" onClick={closePractice}>Back to applications</Button></div>}
       {!practicing && error && !!applications?.length && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
       {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry}
         onReview={id => { closePractice(); onReviewMock?.(id); }} /></div>}
-      <DataActivity.Provider value={active && !practicing}><div hidden={practicing} className={selected ? "apps-split prep-split has-selection" : "apps-split prep-split"}>
-        <section className="apps-list prep-sidebar" aria-label="Applications">
-          <h2 className="prep-sidebar-heading">Applications <span>{applications?.length ?? ""}</span></h2>
-          <Input type="search" aria-label="Search company or role" placeholder="Search applications" value={q} onChange={(e) => setQ(e.target.value)} />
+      <DataActivity.Provider value={active && !practicing}><div hidden={practicing} className="prep-library-layout">
+        <section className="prep-library" hidden={Boolean(selected)} aria-label="Applications">
+          <div className="prep-library-heading">
+            <h2>Applications {applications && <span>{applications.length}</span>}</h2>
+            <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding(true)}>Add application</Button>
+          </div>
+          <div className="prep-library-tools">
+            <div className="prep-search">
+              <Icon name="search" size={16} />
+              <Input ref={search} type="search" aria-label="Search company or role" placeholder="Search company or role" value={q} onChange={(e) => setQ(e.target.value)} />
+            </div>
+            {conn?.connected && <Button variant="ghost" icon={<Icon name="refresh" size={15} />} onClick={() => setPulling(true)}>Pull from HubRuby…</Button>}
+          </div>
           <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={applications?.length ?
-            <EmptyState title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
+            <EmptyState icon={<Icon name="search" size={28} />} title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
             <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding(true)}>Add application</Button>} />
           }>
-            {(list) => <List label="All applications">{list.map((a) => <ListRow
-              key={a.id} selected={a.id === selected} onClick={() => setSelected(a.id)} title={a.company}
-              fullTitle={`${a.company} · ${a.role}`}
-              meta={<><span className="prep-application-role">{a.role}</span><span className="prep-application-resume"><Icon name="document" size={12} /><span>{a.resume?.label ?? "No resume attached"}</span></span></>}
-              trailing={<PackDot pack={a.pack} />}
-            />)}</List>}
+            {(list) => <div className="prep-index">
+              <div className="prep-index-labels" aria-hidden="true"><span>Company &amp; role</span><span>Resume</span><span>Stage</span></div>
+              <ul aria-label="All applications">{list.map(a => <li key={a.id}>
+                <button type="button" className="prep-index-row" onClick={event => { origin.current = event.currentTarget; setSelected(a.id); }}>
+                  <span className="prep-index-identity">
+                    <span className="prep-company-initials" aria-hidden="true">{a.company.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase()}</span>
+                    <span><strong>{a.company}</strong><small>{a.role}</small></span>
+                  </span>
+                  <span className="prep-index-resume"><Icon name="document" size={15} /><span>{a.resume?.label ?? "No resume attached"}</span></span>
+                  <span className="prep-index-stage" data-stage={a.stage}>{stageLabel(a.stage)}</span>
+                </button>
+                <MockInterviewButton running={running} applicationLabel={`${a.role} at ${a.company}`} onStart={() => launchMock(a)} />
+              </li>)}</ul>
+            </div>}
           </ListState>
+          <div className="prep-default-resume"><span className="prep-default-icon"><Icon name="document" size={21} /></span>
           <BaseResumeUtility active={active} request={baseResumeRequest} revision={applications?.map(a => a.resume?.label).join("|")} onChanged={reload} />
+          </div>
         </section>
-        <section className="apps-detail prep-detail" aria-label="Application">
-          {selected ? <ApplicationView key={selected} id={selected}
+        {selected && <section className="prep-record" aria-label="Application">
+          <ApplicationView key={selected} id={selected}
             stamp={listStamp(applications?.find((a) => a.id === selected))}
             running={running} onMockInterview={launchMock}
-            onBack={() => setSelected(null)} onChanged={reload}
-            onDeleted={() => { setSelected(null); void reload(); }}
-          /> : applications && applications.length > 0 ? <EmptyState icon={<Icon name="briefcase" size={28} />} title="Choose an application" /> : null}
-        </section>
+            onBack={backToLibrary} onChanged={reload}
+            onDeleted={() => { backToLibrary(); void reload(); }}
+          />
+        </section>}
       </div></DataActivity.Provider>
       <AddApplication open={adding} onOpenChange={setAdding} onAdded={(app) => { void reload(); setSelected(app.id); }} />
       <PullDialog open={pulling} onOpenChange={setPulling} onPulled={(app) => { void reload(); setSelected(app.id); }} />
     </div>
-  );
-}
-
-/** The list's pack state: an icon with its words for screen readers and the tooltip. */
-function PackDot({ pack }: { pack: ApplicationItem["pack"] }) {
-  const pending = ["queued", "running"].includes(pack?.operation_state ?? "");
-  const [icon, text, tone] = pending ? ["◌", "Pack building", "warning"] : pack?.available ? ["●", "Pack ready", "success"] : pack?.operation_state === "failed" ? ["○", "Pack failed", "danger"] : ["○", pack?.availability === "expired" ? "Pack expired" : "Pack unavailable", "neutral"];
-  return (
-    <span className={`pack-dot ui-tone-${tone}`} title={text}>
-      <span aria-hidden="true">{icon}</span>
-      <span className="ui-visually-hidden">{text}</span>
-    </span>
   );
 }
 
@@ -282,32 +301,41 @@ function useChecks(fields: ApplicationFields) {
   return { errors, touch, shown, all, reset: () => setTouched(new Set()), ok: Object.keys(errors).length === 0 };
 }
 
-export function AddApplication({ open, onOpenChange, onAdded }: { open: boolean; onOpenChange: (o: boolean) => void; onAdded: (a: ApplicationDetail) => void }) {
+export function AddApplication({ open, inline = false, onOpenChange, onAdded, onBusyChange }: {
+  open: boolean; inline?: boolean; onOpenChange: (open: boolean) => void;
+  onAdded: (app: ApplicationDetail) => void; onBusyChange?: (busy: boolean) => void;
+}) {
+  const formRef = useRef<HTMLFormElement>(null);
+  const submitting = useRef(false);
   const [fields, setFields] = useState<ApplicationFields>(EMPTY);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fileNote, setFileNote] = useState<string | null>(null);
   const file = useRef<HTMLInputElement>(null);
+  const fileRead = useRef(0);
   const checks = useChecks(fields);
   const toast = useToast();
   const set = <K extends keyof ApplicationFields>(k: K, v: ApplicationFields[K]) => setFields((f) => ({ ...f, [k]: v }));
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) {
       setFields(EMPTY);
       checks.reset();
       setError(null);
       setFileNote(null);
     }
+    return () => { ++fileRead.current; };
   }, [open]);
 
   const submit = async () => {
-    if (busy) return;
+    if (submitting.current) return;
     checks.all();
     if (!checks.ok) {
-      document.querySelector<HTMLElement>(".ui-dialog [aria-invalid=true]")?.focus();
+      requestAnimationFrame(() => formRef.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus());
       return;
     }
+    submitting.current = true;
     setBusy(true);
+    onBusyChange?.(true);
     setError(null);
     try {
       const app = await rest.createApplication({
@@ -318,35 +346,29 @@ export function AddApplication({ open, onOpenChange, onAdded }: { open: boolean;
         resume_text: null,
         resume_label: null,
       });
-      toast({ tone: "success", text: `Added ${app.company}. Its interview pack is being built.` });
+      toast({ tone: "success", text: `Added ${app.company}.` });
       onOpenChange(false);
       onAdded(app);
     } catch (e) {
       setError(String(e));
     } finally {
+      submitting.current = false;
       setBusy(false);
+      onBusyChange?.(false);
     }
   };
 
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="Add application"
-      size="md"
-      footer={
-        <>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button variant="primary" loading={busy} onClick={submit}>
-            Add application
-          </Button>
-        </>
-      }
-    >
-      <form
-        className="application-create"
+  const actions = <>
+    <Button variant="ghost" type="button" disabled={busy}
+      // Blurring a required field can insert an error and move Cancel before pointerup.
+      onPointerDown={inline ? event => { if (event.button === 0) event.preventDefault(); } : undefined}
+      onClick={() => onOpenChange(false)}>Cancel</Button>
+    <Button variant="primary" type={inline ? "submit" : "button"} loading={busy}
+      onClick={inline ? undefined : () => void submit()}>Add application</Button>
+  </>;
+  const form = (
+      <form ref={formRef} aria-label={inline ? "New application" : undefined}
+        className={inline ? "application-create rd-inline-application" : "application-create"}
         onSubmit={(e) => {
           e.preventDefault();
           submit();
@@ -354,7 +376,7 @@ export function AddApplication({ open, onOpenChange, onAdded }: { open: boolean;
       >
         <div className="form-2">
           <Field label="Company" error={checks.shown("company")}>
-            <Input value={fields.company} onChange={(e) => set("company", e.target.value)} onBlur={checks.touch("company")} />
+            <Input autoFocus={inline} value={fields.company} onChange={(e) => set("company", e.target.value)} onBlur={checks.touch("company")} />
           </Field>
           <Field label="Role" error={checks.shown("role")}>
             <Input value={fields.role} onChange={(e) => set("role", e.target.value)} onBlur={checks.touch("role")} />
@@ -373,24 +395,31 @@ export function AddApplication({ open, onOpenChange, onAdded }: { open: boolean;
               const f = e.target.files?.[0];
               e.target.value = "";
               if (!f) return;
+              const request = ++fileRead.current;
               if (isTextFile(f.name)) {
                 try {
-                  set("jd_text", await f.text());
+                  const text = await f.text();
+                  if (fileRead.current !== request) return;
+                  set("jd_text", text);
                   setFileNote(`Loaded ${f.name}.`);
                   setError(null);
-                } catch (e) { setError(`Could not read ${f.name}: ${e}`); }
+                } catch (e) {
+                  if (fileRead.current === request) setError(`Could not read ${f.name}: ${e}`);
+                }
               } else setFileNote("A PDF can be uploaded once the application is added (in Job description). Paste the text for now.");
             }}
           />
-          <Button size="sm" onClick={() => file.current?.click()}>
+          <Button size="sm" type="button" onClick={() => file.current?.click()}>
             Load from a file…
           </Button>
         </div>
         {error && <Banner tone="danger">{error}</Banner>}
-        <button type="submit" hidden />
+        {inline ? <div className="rd-inline-application-actions">{actions}</div> : <button type="submit" hidden />}
       </form>
-    </Dialog>
   );
+  return inline ? form : <Dialog open={open} onOpenChange={onOpenChange} title="Add application" size="md" footer={actions}>
+    {form}
+  </Dialog>;
 }
 
 /** What the list knows of an application that its open view also shows: when the list reloads
@@ -425,24 +454,28 @@ function ApplicationView({ id, stamp, running, onMockInterview, onBack, onChange
   const saved = (a: ApplicationDetail | null) => { if (a) setApp(a); onChanged(); };
 
   return <div className="app-view prep-document">
-    <Button variant="ghost" size="sm" className="apps-back" onClick={onBack}>← Applications</Button>
+    <div className="prep-return"><Button autoFocus variant="ghost" size="sm" onClick={onBack} icon={<Icon name="chevronRight" size={15} />}>Applications</Button></div>
     {error && <Banner tone="danger" title="Could not refresh the application" action={<Button size="sm" onClick={() => void load({ refresh: true })}>Retry</Button>}>{error}</Banner>}
     {app ? <>
       <header className="app-view-head prep-document-head">
-        <div className="app-view-title"><h2>{app.company}</h2><p>{app.role}</p><div className="prep-document-status"><PackBadge pack={app.pack} /></div></div>
+        <div className="app-view-title"><p className="prep-record-company">{app.company}</p><h2>{app.role}</h2><div className="prep-document-status"><span className="prep-index-stage" data-stage={app.stage}>{stageLabel(app.stage)}</span><PackBadge pack={app.pack} /></div></div>
         <div className="prep-document-actions">
-          <MockInterviewButton size="sm" running={running} onStart={() => onMockInterview(app)} />
-          <Button size="sm" onClick={() => openAsk({ kind: "application", id: app.id })}>Ask about this role</Button>
-          <Button size="sm" onClick={() => setEditing(!editing)} aria-expanded={editing} aria-label="Edit application">Edit</Button>
-          <Menu label="Application actions" trigger="⋯" items={[
+          <MockInterviewButton running={running} onStart={() => onMockInterview(app)} />
+          <Button size="sm" icon={<Icon name="compass" size={15} />} onClick={() => openAsk({ kind: "application", id: app.id })}>Ask about this role</Button>
+          <Button size="sm" variant="ghost" icon={<Icon name="edit" size={15} />} onClick={() => setEditing(!editing)} aria-controls={`application-editor-${app.id}`} aria-expanded={editing} aria-label="Edit application">Edit</Button>
+          <Menu label="Application actions" trigger={<Icon name="menu" size={18} />} items={[
             { label: "Delete application…", danger: true, onSelect: () => setDeleting(true) },
           ]} />
         </div>
       </header>
-      {editing && <DetailsEditor app={app} onCancel={() => setEditing(false)} onSaved={a => { saved(a); setEditing(false); }} />}
-      <ResumeSection app={app} onSaved={saved} />
-      <JobDescription app={app} onSaved={saved} />
-      <ApplicationNotes app={app} onSaved={saved} />
+      <MotionDisclosure open={editing} id={`application-editor-${app.id}`}>
+        <DetailsEditor app={app} onCancel={() => setEditing(false)} onSaved={a => { saved(a); setEditing(false); }} />
+      </MotionDisclosure>
+      <div className="prep-record-materials">
+        <ResumeSection app={app} onSaved={saved} />
+        <ApplicationNotes app={app} onSaved={saved} />
+        <JobDescription app={app} onSaved={saved} />
+      </div>
     </> : !error && <div className="ui-skeleton-list" aria-busy="true"><span className="ui-visually-hidden" role="status">Loading the application…</span></div>}
     <ConfirmDialog open={deleting} onOpenChange={setDeleting} title={`Delete ${app?.company ?? "this application"}?`} confirmLabel="Delete application" onConfirm={async () => { await rest.deleteApplication(id); onDeleted(); }}>
       Its tailored resumes and its interviews are deleted too.
@@ -485,6 +518,15 @@ function DetailsEditor({ app, onSaved, onCancel }: { app: ApplicationDetail; onS
   </form>;
 }
 
+function measureDescription(text: HTMLSpanElement | null) {
+  if (!text) return;
+  const measure = () => text.parentElement?.style.setProperty("--full-description-height", `${Math.ceil(text.getBoundingClientRect().height)}px`);
+  const observer = new ResizeObserver(measure);
+  measure();
+  observer.observe(text);
+  return () => observer.disconnect();
+}
+
 function JobDescription({ app, onSaved }: { app: ApplicationDetail; onSaved: (a: ApplicationDetail | null) => void }) {
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -510,8 +552,8 @@ function JobDescription({ app, onSaved }: { app: ApplicationDetail; onSaved: (a:
     } catch (e) { setError(`${f.name}: ${e}`); } finally { setBusy(false); }
   };
   return <section className="prep-section" aria-labelledby={`jd-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`jd-${app.id}`}>Job description</h3><Button size="sm" onClick={() => { setText(app.jd_text); setError(null); setEditing(!editing); }} disabled={busy} aria-expanded={editing}>Edit job description</Button></div>
-    {editing ? <div className="prep-editor">
+    <div className="prep-section-head"><h3 id={`jd-${app.id}`}><Icon name="briefcase" size={16} />Job description</h3><Button size="sm" onClick={() => { setText(app.jd_text); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`jd-editor-${app.id}`} aria-expanded={editing}>Edit job description</Button></div>
+    <MotionDisclosure open={editing} id={`jd-editor-${app.id}`}><div className="prep-editor">
       <Field label="Job description" error={error}><Textarea autoFocus rows={7} value={text} onChange={e => setText(e.target.value)} /></Field>
       <div className="prep-inline-actions prep-editor-actions">
         <input ref={file} type="file" accept={ACCEPT} hidden onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void pick(f); }} />
@@ -519,10 +561,11 @@ function JobDescription({ app, onSaved }: { app: ApplicationDetail; onSaved: (a:
         <Button variant="ghost" disabled={busy} onClick={() => setEditing(false)}>Cancel</Button>
         <Button variant="primary" disabled={text === app.jd_text} loading={busy} onClick={save}>Save description</Button>
       </div>
-    </div> : <>
-      <p className={expanded ? "prep-description" : "prep-description is-collapsed"}>{app.jd_text || "No job description added."}</p>
-      {(app.jd_text.length > 340 || app.jd_text.split(/\r?\n/).length > 5) && <Button size="sm" variant="ghost" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>{expanded ? "Show less" : "Show full description"}</Button>}
-    </>}
+    </div></MotionDisclosure>
+    <MotionDisclosure open={!editing}><div className="prep-jd-preview">
+      <p className={expanded ? "prep-description" : "prep-description is-collapsed"} id={`jd-preview-${app.id}`}><span ref={measureDescription}>{app.jd_text || "No job description added."}</span></p>
+      {(app.jd_text.length > 340 || app.jd_text.split(/\r?\n/).length > 5) && <Button size="sm" variant="ghost" onClick={() => setExpanded(!expanded)} aria-controls={`jd-preview-${app.id}`} aria-expanded={expanded}>{expanded ? "Show less" : "Show full description"}</Button>}
+    </div></MotionDisclosure>
   </section>;
 }
 
@@ -537,11 +580,12 @@ function ApplicationNotes({ app, onSaved }: { app: ApplicationDetail; onSaved: (
     catch (e) { setError(String(e)); } finally { setBusy(false); }
   };
   return <section className="prep-section" aria-labelledby={`notes-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`notes-${app.id}`}>Session notes</h3><Button size="sm" onClick={() => { setText(app.note ?? ""); setError(null); setEditing(!editing); }} disabled={busy} aria-expanded={editing}>{app.note ? "Edit notes" : "Add notes"}</Button></div>
-    {editing ? <div className="prep-editor">
+    <div className="prep-section-head"><h3 id={`notes-${app.id}`}><Icon name="notebook" size={16} />Session notes</h3><Button size="sm" onClick={() => { setText(app.note ?? ""); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`notes-editor-${app.id}`} aria-expanded={editing}>{app.note ? "Edit notes" : "Add notes"}</Button></div>
+    <MotionDisclosure open={editing} id={`notes-editor-${app.id}`}><div className="prep-editor">
       <Field label="Session notes" error={error}><Textarea rows={3} autoFocus value={text} onChange={e => setText(e.target.value)} /></Field>
       <div className="prep-inline-actions prep-editor-actions"><Button variant="ghost" onClick={() => setEditing(false)} disabled={busy}>Cancel</Button><Button variant="primary" onClick={save} disabled={text === (app.note ?? "")} loading={busy}>Save notes</Button></div>
-    </div> : app.note ? <p className="prep-description">{app.note}</p> : null}
+    </div></MotionDisclosure>
+    {app.note && <MotionDisclosure open={!editing}><p className="prep-description">{app.note}</p></MotionDisclosure>}
   </section>;
 }
 
@@ -563,17 +607,17 @@ function ResumeSection({ app, onSaved }: { app: ApplicationDetail; onSaved: (a: 
   };
   const tailored = app.versions.filter(v => v.kind === "tailored");
   return <section className="prep-section prep-resume" aria-labelledby={`resume-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`resume-${app.id}`}>Resume</h3><Button size="sm" onClick={() => setEditing(!editing)} aria-expanded={editing} disabled={busy}>Change resume</Button></div>
+    <div className="prep-section-head"><h3 id={`resume-${app.id}`}><Icon name="document" size={16} />Resume</h3><Button size="sm" onClick={() => setEditing(!editing)} aria-controls={`resume-editor-${app.id}`} aria-expanded={editing} disabled={busy}>Change resume</Button></div>
     <div className="prep-attached-resume"><Icon name="document" size={21} /><div><strong title={app.resume?.label}>{app.resume?.label ?? "No resume attached"}</strong><span>{app.resume?.kind === "tailored" ? "Tailored for this application" : app.resume ? "Default resume" : "Add a resume for this application"}</span></div>{app.resume && <Badge tone={statusTone(app.resume.status)}>{resumeStatusLabel(app.resume.status)}</Badge>}</div>
-    {editing && <div className="prep-editor">
+    <MotionDisclosure open={editing} id={`resume-editor-${app.id}`}><div className="prep-editor">
       <Field label="Resume for this application"><Select value={pairingValue(app)} disabled={busy} onChange={e => run(() => rest.updateApplication(app.id, { resume_version_id: e.target.value }), "Application resume changed.")}>
         {pairingChoices(app).map(c => <option key={c.value} value={c.value}>{c.value === "auto" ? "Automatic · latest tailored resume or default" : c.label.replace("Base resume:", "Default:")}</option>)}
       </Select></Field>
       {tailored.length > 0 && <List label="Saved resumes for this application" className="prep-version-list">{tailored.map(v => <ListRow key={v.id} title={v.label} fullTitle={v.label} meta={v.id === app.resume?.version_id ? "In use" : resumeStatusLabel(v.status)} actions={<Menu label={`Actions for ${v.label}`} trigger="⋯" items={[
         { label: "Rename…", onSelect: () => setRenaming(v) }, "separator", { label: "Delete…", danger: true, onSelect: () => setDeleting(v) },
       ]} />}/>)}</List>}
-      <Button size="sm" onClick={() => setAdding(!adding)} aria-expanded={adding}>Add tailored resume</Button>
-      {adding && <div className="prep-add-resume">
+      <Button size="sm" onClick={() => setAdding(!adding)} aria-controls={`resume-add-${app.id}`} aria-expanded={adding}>Add tailored resume</Button>
+      <MotionDisclosure open={adding} id={`resume-add-${app.id}`}><div className="prep-add-resume">
         <Field label="Resume name" optional><Input value={label} onChange={e => setLabel(e.target.value)} placeholder={`${app.company} resume`} /></Field>
         <Field label="Resume text"><Textarea rows={5} value={text} onChange={e => setText(e.target.value)} placeholder="Paste your tailored resume" /></Field>
         <div className="prep-inline-actions prep-editor-actions">
@@ -581,9 +625,9 @@ function ResumeSection({ app, onSaved }: { app: ApplicationDetail; onSaved: (a: 
           <Button onClick={() => file.current?.click()} disabled={busy}>Upload file…</Button><span className="ui-spacer" />
           <Button variant="primary" disabled={!text.trim()} loading={busy} onClick={() => run(async () => { await rest.createResume({ kind: "tailored", application_id: app.id, label: label.trim() || null, text }); setText(""); setLabel(""); setAdding(false); }, "Tailored resume added.")}>Add pasted resume</Button>
         </div>
-      </div>}
+      </div></MotionDisclosure>
       {error && <Banner tone="danger">{error}</Banner>}
-    </div>}
+    </div></MotionDisclosure>
     <RenameResume version={renaming} onClose={() => setRenaming(null)} onDone={() => { void rest.application(app.id).then(onSaved).catch(e => setError(String(e))); }} />
     <ConfirmDialog open={deleting !== null} onOpenChange={open => { if (!open) setDeleting(null); }} title={`Delete "${deleting?.label ?? ""}"?`} confirmLabel="Delete resume" onConfirm={async () => {
       if (!deleting) return; await rest.deleteResume(deleting.id); onSaved(await rest.application(app.id)); toast({ tone: "success", text: "Resume deleted." });

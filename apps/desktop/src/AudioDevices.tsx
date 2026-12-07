@@ -83,6 +83,7 @@ export function DevicePickers({ settings, onSaved, running = false, layout = "st
     }
   };
   const deviceField = (part: "mic" | "call", list: DeviceInfo[] | undefined, value: string | null, key: "mic_device" | "output_device", label: string) => {
+    const deviceIcon = part === "mic" ? "mic" : "speaker";
     const select = <Select aria-label={label} title={layout === "overlay" ? label : undefined} value={value ?? ""} disabled={disabled} onChange={e => void pick({ key, value: e.target.value || null })}>
       <option value="">System default</option>
       {value && !list?.some(device => device.id === value) && <option value={value} disabled>{list ? "Selected device unavailable" : "Selected device"}</option>}
@@ -94,10 +95,10 @@ export function DevicePickers({ settings, onSaved, running = false, layout = "st
       ))}
     </Select>;
     if (layout === "overlay") return <div className="ov-audio-device">
-      <span title={label}><Icon name={part === "mic" ? "mic" : "headphones"} size={16} /></span>{select}
+      <span title={label}><Icon name={deviceIcon} size={16} /></span>{select}
     </div>;
     return <div className="ui-field">
-      <span className="ui-field-label">{label}</span>
+      <span className="ui-field-label rd-device-label"><Icon name={deviceIcon} size={15} />{label}</span>
       {running ? select : <DeviceTest part={part} micDevice={mic} outputDevice={output} disabled={saving} stableLayout>{select}</DeviceTest>}
       {part === "call" && layout === "stack" && <p className="ui-field-hint">{isMac() ? "Assistant audio and test tone. Transcription captures system audio from all apps." : "The speakers or headset the session plays on; captured in loopback."}</p>}
     </div>;

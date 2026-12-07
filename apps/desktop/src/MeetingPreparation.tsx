@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { POLL_READ, request as api, type WorkspaceRequestScope } from "./api";
-import { Banner, Button, Card, Checkbox, ConfirmDialog, Field, IconButton, PageHeader, Select, SkeletonList, Spinner, Textarea } from "./ui";
+import { Banner, Button, Card, Checkbox, ConfirmDialog, Dialog, Field, IconButton, PageHeader, Select, SkeletonList, Spinner, Textarea } from "./ui";
 import { useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import { SyncedCalendar } from "./SyncedCalendar";
+import { useCalendarSourceColors } from "./CalendarSourceColors";
 import { notifyCalendarChanged, type CalendarSlot } from "./calendarEvents";
 import type { AccessResult, EventAccess, EventPermission } from "./CalendarEventMaterials";
 import type { CalendarCallContext, CalendarEditTarget } from "./CalendarEventActions";
@@ -52,8 +53,9 @@ type Preparation = {
 };
 type PreparationResponse = { items: Preparation[]; connections: { connection_id: string; provider: string }[]; applications?: Application[]; saved_sessions?: SavedSession[] };
 
-export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, workspaceScope, savedRevision = 0, standalone = false, reminderError = false }: {
+export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, workspaceScope, colorOwner, savedRevision = 0, standalone = false, reminderError = false }: {
   workspaceScope?: WorkspaceRequestScope;
+  colorOwner?: string;
   onCreate?: (slot: CalendarSlot) => void;
   reminderError?: boolean;
   onEdit?: (event: CalendarEditTarget) => void;
@@ -64,6 +66,8 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
   const active = useDataActivity();
   const panelId = useId();
   const [open, setOpen] = useState(standalone), [connections, setConnections] = useState<Connection[]>([]);
+  const calendarColors = useCalendarSourceColors(colorOwner, connections);
+  const [notesOpen, setNotesOpen] = useState(false);
   const [preparation, setPreparation] = useState<PreparationResponse>({ items: [], connections: [] });
   const [error, setError] = useState<string | null>(null), [changing, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -376,7 +380,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
   const allowDetails = (id: string, permission: EventPermission = "invitation") => {
     const account = currentConnections.current.find(c => c.connection_id === id);
     if (!account?.available || !account.connected) {
-      setAccess(id, permission, "failed", "Reconnect this account in Calendar connections.");
+      setAccess(id, permission, "failed", "Reconnect this account in Calendars.");
       return;
     }
     const pending = waiting.current.get(id);
@@ -423,7 +427,10 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
       ) : <div className="ui-stack-tight">
         <p className="ui-field-hint">{c.last_sync_at ? `Last synced ${new Date(c.last_sync_at).toLocaleString()}` : "Choose calendars to prepare upcoming meetings."}</p>
         {c.last_error && !canAllowShared && c.last_error !== feedback?.message && <Banner tone="warning" title="Calendar needs attention">{c.last_error}</Banner>}
-        <div className="calendar-selection">{c.calendars.map(calendar => <Checkbox key={calendar.id} label={calendar.unavailable ? calendar.name + " (unavailable)" : calendar.name}
+        <div className="calendar-selection">{c.calendars.map(calendar => <Checkbox key={calendar.id}
+          label={<span className="rd-connection-calendar"><i className="rd-calendar-swatch" aria-hidden="true"
+            style={{backgroundColor:calendarColors.colorFor({provider:c.provider, connection_id:key, calendar_id:calendar.id})}}/>
+            {calendar.unavailable ? calendar.name + " (unavailable)" : calendar.name}</span>}
           checked={c.selected_calendars.includes(calendar.id)} disabled={busy || loading || (calendar.unavailable && !c.selected_calendars.includes(calendar.id))}
           onChange={on => void run(() => saveSelection(c, on
             ? [...c.selected_calendars, calendar.id]
@@ -465,9 +472,12 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
       {error && <Banner tone="danger" title="Calendar could not be loaded" action={<IconButton label="Retry loading calendar" icon={<Icon name="refresh" size={17} />}
         disabled={busy || loading} onClick={() => void run(async () => {})} />}>{error}</Banner>}
       {notice && <Banner tone="info">{notice}</Banner>}
-      {standalone && <SyncedCalendar refreshKey={refreshKey + savedRevision} workspaceScope={workspaceScope} onEdit={onEdit} onCreate={onCreate} refreshing={busy || loading}
-        invitationAccess={invitationAccess} onAllowDetails={allowDetails}
+      {standalone && <SyncedCalendar colorPreferences={calendarColors} refreshKey={refreshKey + savedRevision} workspaceScope={workspaceScope} onEdit={onEdit} onCreate={onCreate} refreshing={busy || loading}
+        onOpenMeetingNotes={() => setNotesOpen(true)} invitationAccess={invitationAccess} onAllowDetails={allowDetails}
         onRefresh={() => void reload(true, "manual")} onStart={onStart} onContextSaved={() => void reload(true)} />}
+      {standalone && active && notesOpen && <UpcomingMeetingNotes key={JSON.stringify([workspaceScope?.accountScope, workspaceScope?.profile])}
+        workspaceScope={workspaceScope} onClose={() => setNotesOpen(false)}
+        onChoose={onChoose && ((title, application) => { setNotesOpen(false); onChoose(title, application); })} />}
       {loading && !loaded && <SkeletonList rows={2} label="Loading calendars" />}
       <div className={standalone ? undefined : "calendar-layout"}>
         {!standalone && <section className="calendar-upcoming" aria-label="Upcoming meetings">
@@ -509,7 +519,53 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
   </details></>;
 }
 
-function Meeting({ item, provider, connectionId, applications, sessions, onSaved, onChoose }: {
+function UpcomingMeetingNotes({ workspaceScope, onClose, onChoose }: {
+  workspaceScope?: WorkspaceRequestScope; onClose: () => void; onChoose?: (title: string, applicationId: string | null) => void;
+}) {
+  const [data, setData] = useState<PreparationResponse | null>(null);
+  const [selected, setSelected] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const generation = useRef(0);
+  const reload = useCallback(async () => {
+    const ticket = ++generation.current;
+    setError(null);
+    try {
+      const response = await api<PreparationResponse>("GET", "/meeting-preparation?all_accounts=true", undefined, { refresh: true, workspaceScope });
+      if (ticket !== generation.current) return false;
+      setData(response);
+      return true;
+    } catch (e) {
+      if (ticket === generation.current) setError(String(e));
+      return false;
+    }
+  }, [workspaceScope?.accountScope, workspaceScope?.profile]);
+  useEffect(() => {
+    void reload();
+    return () => { generation.current++; };
+  }, [reload]);
+  const meetingKey = (item: Preparation) => JSON.stringify([item.meeting.account_id, item.meeting.calendar_id, item.meeting.instance_id]);
+  const item = data?.items.find(meeting => meetingKey(meeting) === selected) ?? data?.items[0];
+  return <Dialog open title="Meeting notes" onOpenChange={open => { if (!open) onClose(); }}>
+    <div className="ui-stack rd-meeting-notes">
+      {error && <Banner tone="danger" title="Couldn’t load meeting notes" action={<Button size="sm" onClick={() => void reload()}>Retry</Button>}>{error}</Banner>}
+      {!data && !error && <SkeletonList rows={2} label="Loading meeting notes" />}
+      {data && data.items.length > 1 && <Field label="Upcoming meeting">
+        <Select aria-label="Upcoming meeting" value={item && meetingKey(item)} onChange={e => setSelected(e.target.value)}>
+          {data.items.map(meeting => <option key={meetingKey(meeting)} value={meetingKey(meeting)}>{meeting.meeting.title} · {new Date(meeting.meeting.start).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</option>)}
+        </Select>
+      </Field>}
+      {data?.items.map(meeting => <div key={meetingKey(meeting)} hidden={meeting !== item}>
+        <Meeting item={meeting} provider={data.connections.find(connection => connection.connection_id === meeting.meeting.account_id)?.provider}
+          connectionId={meeting.meeting.account_id} applications={data.applications ?? meeting.candidates} sessions={data.saved_sessions ?? []}
+          workspaceScope={workspaceScope} onSaved={reload} onChoose={onChoose} />
+      </div>)}
+      {data && !item && <p className="ui-field-hint">No meetings in the next 30 minutes on your connected calendars.</p>}
+    </div>
+  </Dialog>;
+}
+
+function Meeting({ item, provider, connectionId, applications, sessions, onSaved, onChoose, workspaceScope }: {
+  workspaceScope?: WorkspaceRequestScope;
   item: Preparation; provider?: string; connectionId?: string; applications: Application[]; sessions: SavedSession[]; onSaved: () => Promise<boolean>;
   onChoose?: (title: string, applicationId: string | null) => void;
 }) {
@@ -529,7 +585,7 @@ function Meeting({ item, provider, connectionId, applications, sessions, onSaved
         calendar_id: item.meeting.calendar_id, instance_id: item.meeting.instance_id,
         application_id: application || null, session_id: session || null,
         unfinished_actions: [...new Set(actions.split("\n").map(value => value.trim()).filter(Boolean))],
-      });
+      }, { workspaceScope });
       notifyCalendarChanged();
       const refreshed = await onSaved();
       // A successful save is still authoritative if the subsequent read fails. Keep the

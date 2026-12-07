@@ -3,44 +3,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { inTauri } from "./api";
 import { isWindows } from "./platform";
 import { Badge, Banner, Button, Card, SkeletonList, Switch } from "./ui";
-import { HushedDetectionSettings, type HushedDetectionStatus, type HushedPreferences } from "./HushedDetectionSettings";
+import type { HushedPreferences } from "./HushedDetectionSettings";
 export type BackgroundStatus = { preferences: { launch_at_login: boolean; keep_running: boolean; suggestions_paused: boolean; call_suggestions?: boolean; hushed?: HushedPreferences }; background_start: boolean; launch_at_login_supported: boolean; login_entry_present: boolean; call_detection_available: boolean; accessibility_required?: boolean; hushed_supported?: boolean; hushed_adb_default?: string; limitation: string };
-export type DetectionStatus = {
-  state: string; last_checked_unix_ms: number | null; error: string | null; presentation_error: string | null;
-  pending: { platform: string; kind: string } | null;
-  diagnostics: { microphone_active: boolean | null; microphone_apps: string[]; inspected_windows: number; matched_calls: string[]; inspection_limited: boolean; notifications_allowed: boolean } | null;
-  hushed?: HushedDetectionStatus | null;
-};
-function detectionMessage(value: DetectionStatus): string {
-  if (value.presentation_error && value.state === "suggestion_pending") return `Call detected, but the suggestion could not open: ${value.presentation_error}. Check again to retry.`;
-  const messages: Record<string, string> = {
-    unavailable: "Call detection is unavailable on this system.",
-    disabled: "Call suggestions are off. Enable them above to detect calls.",
-    paused: "Call suggestions are paused. Resume them above to receive prompts.",
-    checking: "Waiting for the next detection check...",
-    error: `Detection could not complete: ${value.error || "native check failed"}. Check again to retry.`,
-    active_session: "CoRuby is already running a session. A new-call prompt is suppressed.",
-    notifications_suppressed: "System notification settings or Focus are suppressing call prompts. Allow notifications, then check again.",
-    suggestion_pending: `${value.pending?.platform || "A call"} detected. A suggestion is waiting for your response.`,
-    waiting_microphone: "Waiting for microphone activity. Turn on the microphone in your call app, then check again.",
-    no_call_controls: "No supported call controls found. Keep the microphone and call buttons visible, then check again.",
-    watching: "Watching for a supported call.",
-    watching_hushed: "Watching for Hushed call activity. Microphone activity is not required.",
-  };
-  return messages[value.state] || "Detection status is unavailable. Check again to retry.";
-}
 export function BackgroundSettings() {
   const [value, setValue] = useState<BackgroundStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [detection, setDetection] = useState<DetectionStatus | null>(null);
-  const [detectionError, setDetectionError] = useState<string | null>(null);
-  const [checking, setChecking] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState("");
   const alive = useRef(false);
-  const revision = useRef(0);
-  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const load = async () => {
     setError(null);
     try { const next = await invoke<BackgroundStatus>("background_status"); if (alive.current) setValue(next); }
@@ -49,21 +20,8 @@ export function BackgroundSettings() {
   useEffect(() => {
     alive.current = true;
     if (inTauri) void load();
-    return () => { alive.current = false; revision.current++; if (retryTimer.current) clearTimeout(retryTimer.current); };
+    return () => { alive.current = false; };
   }, []);
-  const checkDetection = async (followup = false) => {
-    const current = ++revision.current;
-    if (retryTimer.current) clearTimeout(retryTimer.current);
-    setChecking(true); setDetectionError(null);
-    try {
-      const next = await invoke<DetectionStatus>("background_detection_status");
-      if (!alive.current || current !== revision.current) return;
-      setDetection(next);
-      // Read the cached status again after the native worker has had time to check.
-      if (next?.state === "checking" && !followup) retryTimer.current = setTimeout(() => { if (alive.current) void checkDetection(true); }, 5500);
-    } catch (e) { if (alive.current && current === revision.current) setDetectionError(`Detection could not be checked: ${String(e)}. Try again.`); }
-    finally { if (alive.current && current === revision.current) setChecking(false); }
-  };
   const testNotification = async () => {
     setTesting(true);
     setTestResult("");
@@ -80,7 +38,7 @@ export function BackgroundSettings() {
   if (!value) return error ? <Banner tone="danger" title="Background settings unavailable" action={<Button onClick={() => void load()}>Retry</Button>}>{error}</Banner> : <SkeletonList rows={3} label="Loading background settings" />;
   const save = async (patch: Partial<BackgroundStatus["preferences"]>) => {
     if (!value) return false;
-    setBusy(true); setError(null); setDetection(null); setChecking(false); setDetectionError(null); revision.current++; if (retryTimer.current) clearTimeout(retryTimer.current);
+    setBusy(true); setError(null);
     try { const next = await invoke<BackgroundStatus>("background_set_preferences", { preferences: { ...value.preferences, ...patch } }); if (!alive.current) return false; setValue(next); return true; }
     catch (e) { if (alive.current) setError(String(e)); return false; } finally { if (alive.current) setBusy(false); }
   };
@@ -102,10 +60,6 @@ export function BackgroundSettings() {
         <Button size="sm" loading={testing} disabled={busy || testing || value.preferences.suggestions_paused} onClick={() => void testNotification()}>Test notification</Button>
         <p className="ui-field-hint" aria-live="polite">{testResult || "Reminders appear 15, 10, and 5 minutes before timed events. Notifications pause during sessions."}</p>
       </div>}
-      <div className="detection-check"><Button size="sm" loading={checking} disabled={busy || checking} onClick={() => void checkDetection()}>{checking ? "Checking..." : "Check detection"}</Button><p className="ui-field-hint">Check the current call and notification status.</p></div>
-      {detectionError ? <Banner tone="danger">{detectionError}</Banner> : detection && <Banner tone={detection.state === "error" || detection.state === "notifications_suppressed" ? "warning" : "neutral"}>{detectionMessage(detection)}{detection.diagnostics?.inspection_limited && " The call controls could not all be checked. Keep the call window visible and check again."}</Banner>}
-      <details className="ui-disclosure"><summary>Detection support</summary><div className="ui-disclosure-body"><p className="ui-field-hint">{value.limitation}</p></div></details>
-      <HushedDetectionSettings preferences={value.preferences.hushed} defaultAdb={value.hushed_adb_default} supported={value.hushed_supported ?? false} disabled={busy} detection={detection?.hushed} onSave={preferences => save({ hushed: preferences })} />
     </div></Card>
   </div>;
 }

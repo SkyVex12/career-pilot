@@ -1,3 +1,4 @@
+import { MotionDisclosure } from "./ui/MotionDisclosure";
 // Guest seats in the UI (ARCHITECTURE.md, "Guest seats"). The host invites another Copilot
 // account to follow a live call; the guest watches it read only in their own overlay and, if
 // allowed, sends notes that only the host sees.
@@ -8,12 +9,12 @@
 // Guests' voice turns on by itself on the call's audio output once a guest may talk.
 // The guest's side: the invites (Call screen), a notice that this is someone else's private
 // call, the note box when notes are allowed, and Leave.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch } from "react";
 import { createPortal } from "react-dom";
 import { useOverlayPopover } from "./overlayPopover";
 import { useHoverMenu } from "./ui/useHoverMenu";
 import { GUESTS_CHANGED, guestScope, invitePlannedGuests, inviteProgress, learnGuestNames, recentGuests, rememberGuest, validGuestEmail, type InviteProgress } from "./guestStorage";
-import { Icon } from "./ui/Icon";
+import { Icon, type IconName } from "./ui/Icon";
 import "./callDesign.css";
 import type { SeatInfo } from "@copilot/protocol";
 import { api, inTauri, rest } from "./api";
@@ -22,7 +23,7 @@ import { VOICE_OFF, onVoiceStatus, voiceCommand, type VoiceStatus } from "./voic
 import { MODE_LABEL } from "./calls";
 import { GuestScreenView, HostScreenSection, STOP_CONTROL_KEY } from "./screenui";
 import type { SentNote, SessionView } from "./session";
-import { Banner, Button, IconButton, Input, Select, Switch, cx } from "./ui";
+import { Banner, Button, IconButton, Input, MenuList, Select, Switch, cx, type MenuItem } from "./ui";
 
 type Dispatcher = Dispatch<{ type: "note_sent"; id: string; text: string } | { type: "note_asked"; id: string }>;
 
@@ -190,18 +191,74 @@ function grantable(caps: string[], media: Media): string[] {
   })];
 }
 
-function PermChips({ label, caps, media, disabled, onToggle }: { label: string; caps: string[]; media: Media; disabled?: boolean; onToggle: (cap: string, on: boolean) => void }) {
+const screenAccessOptions = [
+  { value: "off", label: "No screen access", icon: "shield" },
+  { value: "view", label: "View only", icon: "monitor" },
+  { value: "control", label: "Control by request", icon: "mouse" },
+] as const satisfies readonly { value: string; label: string; icon: IconName }[];
+type ScreenAccess = (typeof screenAccessOptions)[number]["value"];
+
+function screenAccessLabel(value: string, label: string) {
+  const option = screenAccessOptions.find(item => item.value === value);
+  return <span className="ha-menu-label">{option && <Icon name={option.icon} size={16} />}{label}</span>;
+}
+
+function screenAccess(caps: string[]): ScreenAccess {
+  return caps.includes("device.control") ? "control" : caps.includes("device.view") ? "view" : "off";
+}
+
+function withScreenAccess(caps: string[], access: ScreenAccess): string[] {
+  if (access === "off") return withCapability(caps, "device.view", false);
+  if (access === "control") return withCapability(caps, "device.control", true);
+  return withCapability(withCapability(caps, "device.control", false), "device.view", true);
+}
+
+function InviteScreenAccess({ caps, media, disabled, onChange }: { caps: string[]; media: Media; disabled?: boolean; onChange: (access: ScreenAccess) => void }) {
   if (!media.screen) return null;
-  const value = caps.includes("device.control") ? "control" : caps.includes("device.view") ? "view" : "off";
-  return <div className="assistant-access" role="group" aria-label={label}><span>Screen access</span>
-    <Select aria-label={label} value={value} disabled={disabled} onChange={event => {
-      const next = event.target.value;
-      if (next === "control") onToggle("device.control", true);
-      else if (next === "off") onToggle("device.view", false);
-      else if (caps.includes("device.control")) onToggle("device.control", false);
-      else onToggle("device.view", true);
-    }}><option value="off">No screen access</option><option value="view">View screen</option><option value="control">Remote control</option></Select>
+  return <div className="assistant-access"><span>Screen access</span>
+    <Select aria-label="What a new assistant may do" value={screenAccess(caps)} disabled={disabled}
+      renderOption={screenAccessLabel} popupMinWidth={192} popupClassName="ha-invite-access-menu"
+      onChange={event => onChange(event.target.value as ScreenAccess)}>
+      {screenAccessOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+    </Select>
   </div>;
+}
+
+function AssistantAccessMenu({ seat, busy, onAccess, onRemove }: {
+  seat: SeatInfo; busy: boolean; onAccess: (access: ScreenAccess) => void; onRemove: () => void;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menuId = useId();
+  const [open, setOpen] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
+  const access = screenAccess(seat.capabilities);
+  const selected = screenAccessOptions.find(option => option.value === access)!;
+  const items: (MenuItem | "separator")[] = screenAccessOptions.map(option => ({
+    label: screenAccessLabel(option.value, option.label),
+    hint: option.value === access && <><Icon name="check" size={14} /><span className="ui-visually-hidden">Selected</span></>,
+    disabled: busy,
+    onSelect: () => {
+      trigger.current?.focus({ preventScroll: true });
+      if (option.value !== access) onAccess(option.value);
+    },
+  }));
+  items.push("separator", {
+    label: <span className="ha-menu-label"><Icon name="trash" size={15} />Remove assistant</span>,
+    danger: true, disabled: busy,
+    onSelect: () => { trigger.current?.focus({ preventScroll: true }); onRemove(); },
+  });
+  return <span className="ha-actions ui-menu-wrap">
+    <button ref={trigger} type="button" className="ha-access-trigger" aria-haspopup="menu" aria-expanded={open}
+      aria-controls={open ? menuId : undefined} aria-label={"Screen access and actions for " + seat.name}
+      aria-description={selected.label} title={"Screen access: " + selected.label}
+      onClick={() => setOpen(value => !value)} onKeyDown={event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); }
+      }}>
+      <Icon name={selected.icon} size={16} /><span>{selected.label}</span><Icon name="chevronDown" size={13} />
+    </button>
+    <MenuList open={open} button={trigger} id={menuId} label={"Screen access for " + seat.name} items={items}
+      floating={!trigger.current?.closest(".ov-guests")} close={close} />
+  </span>;
 }
 const INVITE_CAPS_KEY = "seats.invite-caps";
 
@@ -230,6 +287,10 @@ function saveInviteCaps(caps: string[]) {
  * and pausing what guests see. In the overlay's Guests popover and on the Call screen. */
 export function GuestPanel({ s }: { s: SessionView }) {
   const sid = s.sessionId;
+  const panelId = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const inviteButton = useRef<HTMLButtonElement>(null);
+  const [inviting, setInviting] = useState(false);
   const [email, setEmail] = useState("");
   const [caps, setCaps] = useState(savedInviteCaps);
   const [busy, setBusy] = useState(false);
@@ -240,9 +301,14 @@ export function GuestPanel({ s }: { s: SessionView }) {
   const [mediaReady, setMediaReady] = useState(false);
   const [mediaError, setMediaError] = useState(false);
   const [mediaAttempt, setMediaAttempt] = useState(0);
-  const [showConsent] = useState(() => !consentSeen());
+  const [showConsent, setShowConsent] = useState(() => !consentSeen());
   const [scope, setScope] = useState<string | null>(null);
   const [progress, setProgress] = useState<InviteProgress | null>(() => sid ? inviteProgress(sid) : null);
+  const activeSeats = openSeats(s.seats);
+  const hasSpace = activeSeats.length < 2;
+  useEffect(() => {
+    if (!hasSpace) setInviting(false);
+  }, [hasSpace]);
   useEffect(() => {
     api.getSettings().then(value => { if (value?.settings) setScope(guestScope(value.settings, value.signed_in_as)); }, () => undefined);
   }, [sid]);
@@ -307,89 +373,119 @@ export function GuestPanel({ s }: { s: SessionView }) {
         // Shown again next time; harmless.
       }
       setEmail("");
+      setShowConsent(false);
+      setInviting(false);
+      heading.current?.focus({ preventScroll: true });
     }, "Invitation sent.");
-  const seats = s.seats.filter((x) => x.status !== "removed");
-  const toggle = (x: SeatInfo, cap: string, on: boolean) =>
-    forSeat(x.seat_id, () => rest.setGuestCapabilities(sid, x.seat_id, withCapability(x.capabilities, cap, on)));
+  const pastSeats = s.seats.filter(seat => seat.status !== "removed" && !OPEN.has(seat.status));
+  const showInvite = inviting && hasSpace;
+  const closeInvite = () => {
+    setInviting(false);
+    inviteButton.current?.focus({ preventScroll: true });
+  };
+  const recentName = showInvite && scope && recentGuests(scope).find(person => person.email === email.trim().toLowerCase())?.name;
+  const removeSeat = (seat: SeatInfo) => forSeat(seat.seat_id, async () => {
+    await rest.removeGuest(sid, seat.seat_id);
+    heading.current?.focus({ preventScroll: true });
+  });
+
   return (
-    <div className="seat-panel assistant-panel">
-      <header className="assistant-panel-head"><strong>Assistants</strong><span>{openSeats(s.seats).filter(isWatching).length} connected</span></header>
-      <HostScreenSection s={s} />
-      {progress && progress.pending > 0 && <p className="seat-hint" role="status">Sending invitations…</p>}
-      {progress && progress.failures.length > 0 && <Banner tone="danger" inlineWhenQuiet><p>{progress.failures.map(f => f.guest.name || f.guest.email).join(", ")}: invitation could not be sent.</p><p>{progress.failures[0].error}</p><Button size="sm" disabled={busy} onClick={() => guarded(() => invitePlannedGuests(sid, progress.scope, progress.failures.map(f => f.guest)))}>Retry invitations</Button></Banner>}
-      <section className="seat-section" aria-label="Invite an assistant">
-        <form
-          className="seat-invite"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (validGuestEmail(email) && mediaReady && !busy && openSeats(s.seats).length < 2) void invite();
-          }}
-        >
-          <Input type="email" aria-label="Assistant email" placeholder="Invite by email" value={email} onChange={(e) => setEmail(e.target.value)} disabled={busy} />
-          <Button size="sm" type="submit" disabled={busy || !mediaReady || !validGuestEmail(email) || openSeats(s.seats).length >= 2}>
-            Invite
-          </Button>
-        </form>
-        {mediaError && (
-          <Banner tone="danger" inlineWhenQuiet>
-            Assistant options could not be loaded. {" "}
-            <Button size="sm" variant="ghost" onClick={() => setMediaAttempt((attempt) => attempt + 1)}>Retry</Button>
-          </Banner>
-        )}
-        <PermChips label="What a new assistant may do" caps={caps} media={media} disabled={busy} onToggle={(cap, on) => setCaps((c) => withCapability(c, cap, on))} />
-        {scope && recentGuests(scope).find(p => p.email === email.trim().toLowerCase())?.name && <p className="seat-hint">{recentGuests(scope).find(p => p.email === email.trim().toLowerCase())?.name}</p>}
-        <p className="seat-hint">Assistants can send notes and talk to you.</p>
-        {openSeats(s.seats).length >= 2 && <p className="seat-hint">Two assistants maximum. Remove an assistant to invite someone else.</p>}
-        {showConsent && <p className="seat-hint">Invite people with the session participants' agreement.</p>}
-        {message && <p className="seat-hint">{message}</p>}
-        {error && (
-          <Banner tone="danger" inlineWhenQuiet>
-            {error}
-          </Banner>
-        )}
-      </section>
-      {seats.length > 0 && (
-        <ul className="seat-list" aria-label="Assistants">
-          {seats.map((x) => (
-            <li key={x.seat_id} className="seat-card">
-              <div className="seat-card-head">
-                <span className="assistant-avatar" aria-hidden="true">{x.name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join("").toUpperCase()}</span><span className="seat-name">{x.name}</span>
-                <span className={cx("seat-status", isWatching(x) && "is-watching")}>{isWatching(x) ? "Assisting" : STATUS_TEXT[x.status]}</span>
-                <span className="seat-card-actions">
-                  {x.status === "accepted" && (
-                    <Button size="sm" disabled={busy} onClick={() => forSeat(x.seat_id, () => rest.admitGuest(sid, x.seat_id))}>
-                      Let in
-                    </Button>
-                  )}
-                  {OPEN.has(x.status) && (
-                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => forSeat(x.seat_id, () => rest.removeGuest(sid, x.seat_id))}>
-                      {isWatching(x) ? "Remove" : "Cancel invite"}
-                    </Button>
-                  )}
-                </span>
-              </div>
-              {x.status === "admitted" && <PermChips label={`What ${x.name} may do`} caps={x.capabilities} media={media} disabled={busy} onToggle={(cap, on) => toggle(x, cap, on)} />}
-              {seatErrors[x.seat_id] && (
-                <Banner tone="danger" inlineWhenQuiet title={"Could not update access for " + x.name}>
-                  {seatErrors[x.seat_id]}
-                </Banner>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
+    <section className="host-assistants" aria-labelledby={panelId + "-title"}>
+      <header className="ha-header">
+        <Icon name="users" size={21} />
+        <h2 ref={heading} id={panelId + "-title"} tabIndex={-1}>Assistants</h2>
+        <span className="ha-capacity" title={activeSeats.length + " of 2 assistant places used"}>
+          <span aria-hidden="true">{activeSeats.length}/2</span>
+          <span className="ui-visually-hidden">{activeSeats.length} of 2 assistant places used</span>
+        </span>
+        {hasSpace && <Button ref={inviteButton} size="sm" variant={showInvite ? "ghost" : "secondary"}
+          icon={<Icon name={showInvite ? "close" : "plus"} size={15} />}
+          aria-label={showInvite ? "Cancel invitation form" : "Invite assistant"} aria-expanded={showInvite}
+          aria-controls={showInvite ? panelId + "-invite" : undefined} disabled={busy}
+          onClick={() => {
+            if (showInvite) closeInvite();
+            else { setError(null); setMessage(null); setInviting(true); }
+          }}>{showInvite ? "Cancel" : "Invite"}</Button>}
+      </header>
+
+      <MotionDisclosure open={showInvite}><form id={panelId + "-invite"} aria-label="Invite an assistant" className="ha-invite"
+        onKeyDown={event => {
+          if (event.key === "Escape" && !event.defaultPrevented && !busy && !event.currentTarget.querySelector('[aria-expanded="true"]')) {
+            event.preventDefault(); event.stopPropagation(); closeInvite();
+          }
+        }}
+        onSubmit={event => {
+          event.preventDefault();
+          if (validGuestEmail(email) && mediaReady && !busy && hasSpace) void invite();
+        }}>
+        <label htmlFor={panelId + "-email"}>Assistant email</label>
+        <Input id={panelId + "-email"} type="email" autoFocus placeholder="name@example.com" value={email}
+          onChange={event => setEmail(event.target.value)} disabled={busy} />
+        {recentName && <small className="ha-short-name" title={recentName}>{recentName}</small>}
+        <InviteScreenAccess caps={caps} media={media} disabled={busy}
+          onChange={access => setCaps(current => withScreenAccess(current, access))} />
+        {mediaReady && <small>{media.voice ? "Includes private notes and voice." : "Includes private notes."}</small>}
+        {showConsent && <small>Get the session participants’ agreement before inviting someone.</small>}
+        <Button type="submit" size="sm" variant="primary" disabled={busy || !mediaReady || !validGuestEmail(email)}>
+          Send invite
+        </Button>
+      </form></MotionDisclosure>
+
+      {mediaError && <Banner tone="danger" inlineWhenQuiet>Couldn’t load assistant options.{" "}
+        <Button size="sm" variant="ghost" onClick={() => setMediaAttempt(attempt => attempt + 1)}>Retry</Button>
+      </Banner>}
+      {progress && progress.pending > 0 && <p className="ha-feedback" role="status">Sending invitations…</p>}
+      {progress && progress.failures.length > 0 && <Banner tone="danger" inlineWhenQuiet>
+        <p>Couldn’t invite {progress.failures.map(f => f.guest.name || f.guest.email).join(", ")}.</p>
+        <p>{progress.failures[0].error}</p>
+        <Button size="sm" disabled={busy} onClick={() => guarded(() => invitePlannedGuests(sid, progress.scope, progress.failures.map(f => f.guest)))}>Retry invitations</Button>
+      </Banner>}
+      {message && <p className="ha-feedback" role="status">{message}</p>}
+      {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}
+
+      {activeSeats.length > 0 ? <ul className="ha-roster" aria-label="Assistants">
+        {activeSeats.map(seat => {
+          const watching = isWatching(seat);
+          const admitted = seat.status === "admitted";
+          return <li key={seat.seat_id} className="ha-member">
+            <div className="ha-member-bar">
+              <span className="ha-avatar" data-connected={watching} aria-hidden="true">
+                {seat.name.trim().split(/\s+/).slice(0, 2).map(part => part.charAt(0)).join("").toUpperCase()}
+              </span>
+              <span className="ha-identity"><strong className="ha-short-name" title={seat.name}>{seat.name}</strong>
+                <span className="ha-status">{watching ? "Connected" : STATUS_TEXT[seat.status]}</span>
+              </span>
+              {seat.status === "accepted" && <Button size="sm" aria-label={"Let in " + seat.name} disabled={busy}
+                onClick={() => forSeat(seat.seat_id, () => rest.admitGuest(sid, seat.seat_id))}>Let in</Button>}
+              {admitted && media.screen
+                ? <AssistantAccessMenu seat={seat} busy={busy} onRemove={() => void removeSeat(seat)}
+                    onAccess={access => void forSeat(seat.seat_id, () => rest.setGuestCapabilities(sid, seat.seat_id, withScreenAccess(seat.capabilities, access)))} />
+                : (!admitted || mediaReady || mediaError) && <button type="button" className="ha-cancel" disabled={busy}
+                    aria-label={(admitted ? "Remove " : "Cancel invite for ") + seat.name}
+                    title={(admitted ? "Remove " : "Cancel invite for ") + seat.name} onClick={() => void removeSeat(seat)}>
+                    <Icon name={admitted ? "trash" : "close"} size={15} />
+                    {seat.status !== "accepted" && <span>{admitted ? "Remove" : "Cancel invite"}</span>}
+                  </button>}
+            </div>
+            {seatErrors[seat.seat_id] && <Banner tone="danger" inlineWhenQuiet title={"Could not update access for " + seat.name}>{seatErrors[seat.seat_id]}</Banner>}
+          </li>;
+        })}
+      </ul> : !showInvite && <p className="ha-empty">No assistants yet</p>}
+      {pastSeats.length > 0 && <details className="ha-past">
+        <summary>Past invitations <span>{pastSeats.length}</span></summary>
+        <ul>{pastSeats.map(seat => <li key={seat.seat_id}><span className="ha-short-name" title={seat.name}>{seat.name}</span><span>{STATUS_TEXT[seat.status]}</span></li>)}</ul>
+      </details>}
+
+      <div className="ha-sharing">
+        <HostScreenSection s={s} />
+        {activeSeats.some(seat => seat.status === "admitted") && <div className="ha-session-sharing">
+          <Icon name="document" size={17} />
+          <Switch label="Share transcript and answers" checked={s.sharing} disabled={busy}
+            onChange={on => guarded(() => api.setSharing(on))} />
+        </div>}
+      </div>
       <HostVoice s={s} />
-      {openSeats(s.seats).some((x) => x.status === "admitted") && (
-        <section className="seat-section" aria-label="Sharing">
-          <Switch
-            label="Share the session with assistants"
-            hint={s.sharing ? "Assistants see the session as it happens" : "Paused: no new answers or transcript are shared"}
-            checked={s.sharing}
-            onChange={(on) => guarded(() => api.setSharing(on))}
-          />
-        </section>
-      )}
-    </div>
+    </section>
   );
 }
 

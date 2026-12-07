@@ -1,9 +1,10 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { CalendarEventActions, type CalendarCallContext, type CalendarEditTarget } from "../src/CalendarEventActions";
 import { CallScreen, type CallProps } from "../src/CallScreen";
+import { dayFormat } from "../src/calendarEvents";
 import { initial } from "../src/session";
 import { ToastProvider } from "../src/ui";
 import { app, detail, employer, SETTINGS, settingsView } from "./fixtures";
@@ -62,29 +63,38 @@ it.each([true, false])("saves a local appointment's timing and full call setup t
     context: creating ? null : standup, setup_version: creating ? undefined : "saved-revision" };
   render(call({ preset: { n: 1, target: "", calendarEdit: editor }, onCalendarEditDone: done, calendarWorkspace: scope }));
   const title = screen.getByLabelText("Title");
-  const save = screen.getByRole("button", { name: "Save calendar session" });
+  const save = screen.getByRole("button", { name: creating ? "Schedule session" : "Save changes" });
   if (creating) {
-    expect(await screen.findByRole("heading", { name: "New calendar session" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Schedule a session" })).toBeVisible();
     expect(save).toBeDisabled();
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(await screen.findByRole("option", { name: "Northwind · Engineer" }));
   } else {
     expect(title).toHaveValue(appointment.title);
+    await userEvent.click(screen.getByText("Session context", { selector: "summary span" }));
     expect(screen.getByRole("radio", { name: "Work" })).toBeChecked();
   }
   fireEvent.change(title, { target: { value: "  Prepare for Friday  " } });
-  const end = screen.getByLabelText("End", { exact: true }) as HTMLInputElement;
-  const previousEnd = end.value;
-  fireEvent.change(end, { target: { value: (screen.getByLabelText("Start") as HTMLInputElement).value } });
+  const changeEnd = async (instant: string) => {
+    const when = new Date(instant);
+    await userEvent.click(screen.getByRole("button", { name: /^End,/ }));
+    const picker = within(await screen.findByRole("dialog", { name: "Choose end" }));
+    await userEvent.click(picker.getByRole("button", { name: dayFormat.format(when) }));
+    const time = [when.getHours(), when.getMinutes()].map(n => String(n).padStart(2, "0")).join(":");
+    fireEvent.change(picker.getByRole("textbox", { name: /^Time/ }), { target: { value: time } });
+    await userEvent.click(picker.getByRole("button", { name: "Done" }));
+  };
+  await changeEnd(appointment.start);
   expect(save).toBeDisabled();
-  fireEvent.change(end, { target: { value: previousEnd } });
+  expect(screen.getByText("Choose an end after the start.")).toBeVisible();
+  await changeEnd(appointment.end);
   await waitFor(() => expect(save).toBeEnabled());
   await userEvent.click(save);
   await waitFor(() => expect(done).toHaveBeenCalledWith(true));
   expect(ipc.apiCalls("PUT")).toEqual([{ method: "PUT", path: localPath, body: {
     title: "Prepare for Friday", start: appointment.start, end: appointment.end, all_day: false,
     ...(creating ? {} : { expected_setup_version: "saved-revision" }),
-    call_context: creating ? expect.objectContaining({ mode: "interview", application_id: application.id }) : { ...standup, material_ids: [] },
+    call_context: creating ? expect.objectContaining({ mode: "interview", application_id: application.id }) : standup,
   } }]);
   expect(ipc.calls.find(c => c.cmd === "api_call" && c.args.path === localPath)?.args.workspaceScope).toEqual(scope);
   expect(starts()).toHaveLength(0);

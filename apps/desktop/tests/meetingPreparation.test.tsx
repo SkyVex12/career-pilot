@@ -609,7 +609,7 @@ it("shows a labeled Add tile in the empty account group and starts only the chos
     connection_id: "new-outlook", authorization_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
   }));
   render(<MeetingPreparation standalone />);
-  const section = await screen.findByRole("region", { name: "Calendar connections" });
+  const section = await screen.findByRole("region", { name: "Calendars" });
   const accounts = within(section).getByRole("group", { name: "Calendar accounts" });
   const add = within(accounts).getByRole("button", { name: "Add calendar account" });
   const reads = () => ipc.apiCalls("GET").filter(call => call.path === "/calendars?all_accounts=true").length;
@@ -734,7 +734,7 @@ it("manages the chosen provider account without loading the duplicate preparatio
   ipc.api("PATCH", /^\/calendars\/google\/selection$/, () => { selected = []; return {}; });
   ipc.api("DELETE", /^\/calendars\/google$/, () => { showWork = false; return {}; });
   render(<MeetingPreparation standalone />);
-  const section = await screen.findByRole("region", { name: "Calendar connections" });
+  const section = await screen.findByRole("region", { name: "Calendars" });
   const accounts = within(section).getByRole("group", { name: "Calendar accounts" });
   const personal = within(accounts).getByRole("button", { name: "Manage Google Calendar · Personal" });
   const workTile = within(accounts).getByRole("button", { name: "Manage Google Calendar · Work" });

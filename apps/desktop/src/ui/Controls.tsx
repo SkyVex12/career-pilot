@@ -3,6 +3,7 @@ import * as RadixTabs from "@radix-ui/react-tabs";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useOverlayPopover } from "../overlayPopover";
+import { useMotionPresence } from "./MotionDisclosure";
 import { cx } from "./Button";
 import { HelpTip } from "./Feedback";
 
@@ -93,6 +94,8 @@ export function Switch({
   checked,
   onChange,
   label,
+  shortcut,
+  shortcutAction,
   hint,
   hintMode = "inline",
   disabled,
@@ -100,6 +103,8 @@ export function Switch({
   checked: boolean;
   onChange: (on: boolean) => void;
   label: ReactNode;
+  shortcut?: string;
+  shortcutAction?: string;
   hint?: ReactNode;
   hintMode?: "inline" | "tooltip";
   disabled?: boolean;
@@ -107,10 +112,19 @@ export function Switch({
   const id = useId();
   const help = hint && hintMode === "tooltip";
   const heading = <span className="ui-switch-label" id={`${id}-label`}>{label}</span>;
+  const description = [shortcut && `${id}-shortcut`, hint && `${id}-hint`].filter(Boolean).join(" ");
   return (
     <div className="ui-switch-row">
       <div className="ui-switch-text">
-        {help ? <span className="ui-field-heading">{heading}<HelpTip label={label}>{hint}</HelpTip></span> : heading}
+        {shortcut ? (
+          <span className="rd-switch-heading">
+            {heading}
+            <kbd id={`${id}-shortcut`} title={shortcutAction}>
+              {shortcutAction && <span className="ui-visually-hidden">{shortcutAction} </span>}{shortcut}
+            </kbd>
+            {help && <HelpTip label={label}>{hint}</HelpTip>}
+          </span>
+        ) : help ? <span className="ui-field-heading">{heading}<HelpTip label={label}>{hint}</HelpTip></span> : heading}
         {hint && (
           <span className={help ? "ui-visually-hidden" : "ui-field-hint"} id={`${id}-hint`}>
             {hint}
@@ -122,7 +136,7 @@ export function Switch({
         role="switch"
         aria-checked={checked}
         aria-labelledby={`${id}-label`}
-        aria-describedby={hint ? `${id}-hint` : undefined}
+        aria-describedby={description || undefined}
         disabled={disabled}
         className={cx("ui-switch", checked && "is-on")}
         onClick={() => onChange(!checked)}
@@ -143,7 +157,8 @@ export interface MenuItem {
 
 /** A button that opens a list of actions: arrow keys move, Enter picks, Esc closes and
  * returns focus to the button. */
-export function MenuList({ label, id, items, button, close, align = "end", floating = false, matchButtonWidth = false }: {
+export function MenuList({ open = true, label, id, items, button, close, align = "end", floating = false, matchButtonWidth = false }: {
+  open?: boolean;
   label: string;
   id: string;
   items: (MenuItem | "separator")[];
@@ -154,26 +169,28 @@ export function MenuList({ label, id, items, button, close, align = "end", float
   matchButtonWidth?: boolean;
 }) {
   const list = useRef<HTMLDivElement>(null);
-  const position = useOverlayPopover(floating, close, button, list, align, matchButtonWidth);
+  const present = useMotionPresence(open);
+  const position = useOverlayPopover(open && floating, close, button, list, align, matchButtonWidth);
   const focusItem = (i: number) => {
     const els = list.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]:not(:disabled)");
     if (!els?.length) return;
     els[(i + els.length) % els.length].focus({ preventScroll: true });
   };
   useLayoutEffect(() => {
+    if (!open) return;
     if (!floating) { focusItem(0); return; }
     if (position.visibility !== "visible") return;
     const frame = requestAnimationFrame(() => focusItem(0));
     return () => cancelAnimationFrame(frame);
-  }, [floating, position.visibility]);
+  }, [open, floating, position.visibility]);
   useEffect(() => {
-    if (floating) return;
+    if (!open || floating) return;
     const onDown = (e: MouseEvent) => {
       if (!list.current?.contains(e.target as Node) && !button.current?.contains(e.target as Node)) close();
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
-  }, [button, close, floating]);
+  }, [open, button, close, floating]);
 
   const onKey = (e: KeyboardEvent) => {
     const els = [...(list.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]:not(:disabled)") ?? [])];
@@ -189,7 +206,9 @@ export function MenuList({ label, id, items, button, close, align = "end", float
       button.current?.focus({ preventScroll: true });
     }
   };
+  if (!present) return null;
   const menu = <div ref={list} id={id} role="menu" aria-label={label} onKeyDown={onKey}
+    data-rd-open={open} inert={!open || undefined} aria-hidden={!open || undefined}
     className={cx("ui-menu", floating ? "ui-menu-floating" : `ui-menu-${align}`, matchButtonWidth && "ui-menu-button-width")} style={floating ? position : undefined}>
     {items.map((item, index) => item === "separator" ? <div key={index} role="separator" className="ui-menu-sep" /> :
       <button key={index} type="button" role="menuitem" tabIndex={-1} disabled={item.disabled}
@@ -226,7 +245,7 @@ export function Menu({ label, trigger, items, align = "end" }: { label: string; 
       >
         <span aria-hidden="true">{trigger}</span>
       </button>
-      {open && <MenuList id={id} label={label} align={align} items={items} button={button} close={() => setOpen(false)} />}
+      <MenuList open={open} id={id} label={label} align={align} items={items} button={button} close={() => setOpen(false)} />
     </span>
   );
 }

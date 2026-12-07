@@ -6,7 +6,7 @@ import { Banner, Select } from "./ui";
 import "./liveCallLanguage.css";
 
 /** One selected language applies to both incoming speech and new answers. Existing text stays. */
-export function LiveCallLanguage({ session, compact = false }: { session: SessionView; compact?: boolean }) {
+export function LiveCallLanguage({ session, compact = false, inPreferences = false }: { session: SessionView; compact?: boolean; inPreferences?: boolean }) {
   const [pending, setPending] = useState<{ id: string; language: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
@@ -50,12 +50,14 @@ export function LiveCallLanguage({ session, compact = false }: { session: Sessio
   const disabled = !connected || !!session.seat || !session.languageSwitching || !value || !!pending;
   const hint = pending ? `Changing to ${pendingName}…` : !connected ? "Reconnect to change language." : !session.languageSwitching ? "Update the server to change language during sessions." : "Changes apply to new speech and answers.";
   return <div className={`live-call-language${compact ? " is-compact" : ""}`}>
-    {!compact && <span className="ui-field-label">Spoken language</span>}
-    <Select aria-label="Session language" searchLabel="Search session languages" openOnHover={compact} value={value} disabled={disabled} title={hint} onChange={event => void change(event.target.value)}>
+    {!compact && !inPreferences && <span className="ui-field-label">Spoken language</span>}
+    <Select aria-label="Session language" searchLabel="Search session languages" searchPlaceholder="Search" popupClassName="session-language-menu"
+      openOnHover={compact} popupMinWidth={compact ? 160 : 0} popupMaxHeight={252}
+      value={value} disabled={disabled} title={hint} onChange={event => void change(event.target.value)}>
       {!items.some(item => item.id === value) && <option value={value} disabled>{value || "Language unavailable"}</option>}
       {items.map(item => <option key={item.id} value={item.id} lang={item.id} dir={item.direction ?? "auto"}>{item.native_name && item.native_name !== item.name ? `${item.native_name} · ${item.name}` : item.name}</option>)}
     </Select>
-    {(pending || !compact) && <span className="ui-field-hint" role={pending ? "status" : undefined}>{hint}</span>}
+    {(pending || (!compact && (!inPreferences || disabled))) && <span className="ui-field-hint" role={pending ? "status" : undefined}>{hint}</span>}
     {error && <Banner tone="danger">{error}</Banner>}
   </div>;
 }

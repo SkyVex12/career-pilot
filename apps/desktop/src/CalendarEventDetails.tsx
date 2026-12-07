@@ -25,6 +25,7 @@ type SavedSetup = {
 };
 type Props = {
   workspaceScope?: WorkspaceRequestScope;
+  sourceColor?: string;
   invitationAccess?: EventAccess; onAllowDetails?: (connectionId: string, permission?: EventPermission) => void; authorizingDisabled?: boolean;
   event: CalendarEvent; onClose: () => void; onEdit?: (target: CalendarEditTarget) => void;
   onStart?: (title: string, context: CalendarCallContext) => void; onSaved: () => void;
@@ -239,7 +240,7 @@ function LocalEventDetails({ event, workspaceScope, onClose, onEdit, onStart, on
   </>;
 }
 
-function EventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved, invitationAccess, onAllowDetails, authorizingDisabled }: Props & { event: CalendarEvent & { provider: "google" | "outlook" } }) {
+function EventDetails({ event, sourceColor, workspaceScope, onClose, onEdit, onStart, onSaved, invitationAccess, onAllowDetails, authorizingDisabled }: Props & { event: CalendarEvent & { provider: "google" | "outlook" } }) {
   const query = new URLSearchParams({ connection_id: event.connection_id, calendar_id: event.calendar_id, instance_id: event.instance_id });
   const detailAccess = invitationAccess?.invitation;
   // Outlook uses the same calendar grant for invitation text and file attachments.
@@ -257,11 +258,21 @@ function EventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved
   const title = invitation?.title?.trim() || event.title || "Untitled event";
   const source = [event.calendar_name, event.account_label].filter(Boolean).join(" · ");
   const recurring = invitation?.is_recurring ?? saved?.is_recurring ?? event.is_recurring;
-  const schedule = <span className="event-detail-schedule">
-    <span>{eventSchedule(event, invitation)}</span>
-    {recurring && <span className="event-detail-recurring"><Icon name="repeat" size={14} />Recurring event</span>}
+  const mark = <CalendarProviderIcon provider={event.provider}/>;
+  const headline = <span className="event-detail-headline">
+    {sourceUrl
+      ? <a className="event-detail-provider-link" href={sourceUrl.href} aria-label={sourceLabel} title={sourceLabel} target="_blank" rel="noopener noreferrer">{mark}</a>
+      : <span className="event-detail-provider-mark" role="img" aria-label={provider} title={provider}>{mark}</span>}
+    <span>{title}</span>
   </span>;
-  return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={title} description={schedule}>
+  const schedule = <span className="event-detail-subhead">
+    {source && <span className="event-detail-origin">{sourceColor && <i aria-hidden="true" style={{ backgroundColor: sourceColor }}/>}<span>{source}</span></span>}
+    <span className="event-detail-schedule">
+      <span>{eventSchedule(event, invitation)}</span>
+      {recurring && <span className="event-detail-recurring"><Icon name="repeat" size={14} />Recurring event</span>}
+    </span>
+  </span>;
+  return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={headline} description={schedule}>
     <div className="calendar-event-detail">
       <section className="event-detail-setup" aria-label="CoRuby session setup">
         <header className="event-detail-setup-heading">
@@ -279,12 +290,6 @@ function EventDetails({ event, workspaceScope, onClose, onEdit, onStart, onSaved
         {!context && (saved || event.call_context === null) && <p className="event-detail-muted">No session context saved for this event.</p>}
       </section>
       <section className="event-detail-original" aria-label="Calendar invitation">
-        <header className="event-detail-heading">
-          <CalendarProviderIcon provider={event.provider} />
-          <div><h3>{provider}</h3>{source && <p className="event-detail-source">{source}</p>}</div>
-          {sourceUrl && <a className="ui-icon-btn ui-icon-btn-sm ui-icon-btn-ghost event-detail-source-link" href={sourceUrl.href}
-            aria-label={sourceLabel} title={sourceLabel} target="_blank" rel="noopener noreferrer"><Icon name="externalLink" size={16} /></a>}
-        </header>
         {original.state.status === "loading" && <p role="status" className="event-detail-muted">Loading invitation…</p>}
         {original.state.status === "error" && <div className="event-detail-retry">
           <span>Couldn’t load the original invitation.</span>

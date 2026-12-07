@@ -159,20 +159,26 @@ export function HostScreenSection({ s }: { s: SessionView }) {
     setError(null);
     try { await run(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   };
-  return <section className="seat-section host-screen" aria-label="Your screen">
-    <div className="host-screen-heading">
-      <Icon name="monitor" size={17} />
-      <div><strong>{on ? "Screen sharing on" : "Your screen"}</strong><span>{on ? (whole ? "Entire display" : "One window") : "Share only when you’re ready"}</span></div>
-      <Button size="sm" variant={on ? "danger" : "secondary"} disabled={status.host === "starting" || (!on && viewers.length === 0)} onClick={() => void action(on ? stopScreen : () => shareScreen(sid))}>
+  const audience = viewers.length
+    ? `${on ? "Visible to" : "Can share with"} ${viewers.join(", ")}`
+    : "No connected assistant has screen access";
+  return <section className="rd-host-share" aria-label="Your screen">
+    <div className="rd-host-share-row">
+      <span className={cx("rd-host-share-icon", on && "is-sharing")}><Icon name="monitor" size={18} /></span>
+      <div className="rd-host-share-info">
+        <strong>{on ? (whole ? "Sharing entire display" : "Sharing a window") : "Screen sharing"}</strong>
+        <span role="status" className={viewers.length ? "rd-host-share-audience" : undefined}
+          title={viewers.length ? audience : undefined}>{audience}</span>
+      </div>
+      <Button size="sm" variant={on ? "danger" : "secondary"} disabled={status.host === "starting" || (!on && viewers.length === 0)}
+        onClick={() => void action(on ? stopScreen : () => shareScreen(sid))}>
         {on ? "Stop sharing" : status.host === "starting" ? "Choosing…" : "Share screen"}
       </Button>
     </div>
-    {!on && viewers.length === 0 && <p className="host-screen-detail">Give an assistant screen access to share.</p>}
-    {viewers.length > 0 && <p className="host-screen-detail">{on ? "Visible to" : "Screen access"}: {viewers.join(", ")}</p>}
     {status.controller && <div className="host-control-status"><Icon name="mouse" size={15} /><span><strong>{status.controller.name} has control</strong><small>{STOP_CONTROL_KEY} to stop anytime</small></span><Button size="sm" variant="danger" onClick={() => void action(endControl)}>Stop control</Button></div>}
     {on && controllers.length > 0 && !whole && <p className="host-screen-detail">Remote control needs an entire display. Stop sharing to choose a display.</p>}
     {asking && <div className="host-control-status"><span>{asking.name} requests control. Respond to the approval prompt.</span></div>}
-    {(status.error || error) && <Banner tone="danger">{error || status.error}</Banner>}
+    {(status.error || error) && <p role="alert" className="ui-field-error">{error || status.error}</p>}
   </section>;
 }
 

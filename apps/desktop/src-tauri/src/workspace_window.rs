@@ -123,7 +123,7 @@ pub(crate) fn apply_on_top(window: &WebviewWindow, on: bool) -> Res<()> {
 
 pub(crate) fn apply_click_through(window: &WebviewWindow, on: bool) -> Res<()> {
     let prompt = window.state::<WorkspaceWindowState>().control_prompt.lock().unwrap().is_some();
-    window.set_ignore_cursor_events(effective_click_through(on, prompt)).map_err(|error| error.to_string())
+    crate::click_through::apply(window, effective_click_through(on, prompt))
 }
 
 /// Attempt both native windows even when one fails. Recovery must still reach the other.
@@ -159,11 +159,11 @@ fn finish_control_prompt(window: &WebviewWindow, key: &str) -> Res<()> {
     let previous = take_matching_prompt(&mut state.control_prompt.lock().unwrap(), key);
     if let Some(previous) = previous {
         // Restore both latest preferences, including a recovery hotkey used during the prompt.
-        let clicks = window.set_ignore_cursor_events(
-            window.state::<AppState>().overlay.click_through.load(Ordering::SeqCst),
+        let clicks = crate::click_through::apply(
+            window, window.state::<AppState>().overlay.click_through.load(Ordering::SeqCst),
         );
         let top = window.set_always_on_top(previous.restore_on_top);
-        clicks.map_err(|e| e.to_string())?;
+        clicks?;
         top.map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -220,7 +220,7 @@ pub(crate) async fn screen_control_prompt(
                 *prompt = Some(ControlPrompt { key: ui_key.clone(), restore_on_top });
             }
             let shown = (|| -> Res<()> {
-                window.set_ignore_cursor_events(false).map_err(|e| e.to_string())?;
+                crate::click_through::apply(&window, false)?;
                 // The live overlay may itself be always on top. Consent must be above it.
                 window.set_always_on_top(true).map_err(|e| e.to_string())?;
                 // The existing handler restores compact bounds before opening Call.
