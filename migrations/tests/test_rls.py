@@ -1160,6 +1160,8 @@ async def test_every_reference_between_user_tables_is_same_user(db: Db) -> None:
             assert ref_cols == ["id", "user_id", "employer_id"]
             continue
         special = {
+            # Settled interview time belongs to the same account as its payer ledger.
+            ("coruby_settled_interviews", "coruby_ruby_payers"): (["payer"], ["payer"]),
             ("session_writer_claims", "sessions"): (["session_id"], ["id"]),
             ("session_write_batches", "session_writer_claims"): (
                 ["session_id", "generation"],
