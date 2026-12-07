@@ -20,6 +20,7 @@ import { InterviewDocuments } from "./InterviewDocuments";
 import { CallTypePicker } from "./CallTypePicker";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
+import { useInterviewMinutesExhausted } from "./Wallet";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
@@ -306,8 +307,6 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const [checkedCalendarStart, setCheckedCalendarStart] = useState<number>();
   const calendarRequestId = preset?.calendarContext ? preset.n : undefined;
   const starting = useRef(false), mounted = useRef(true);
-  const canLaunch = useRef(false);
-  canLaunch.current = active && !session.running && !editor;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [preferredStyle, setAnswerStyle] = useAnswerStyle(running, session.sessionId);
   const [preferredLength, setResponseLength] = useResponseLength(running, session.sessionId);
@@ -354,6 +353,10 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const [agenda, setAgenda] = useState(initialContext?.agenda ?? "");
   const setupMode = atWorkMode(mode) ? "meeting" : "interview";
   const atWork = setupMode === "meeting";
+  const minutesExhausted = useInterviewMinutesExhausted();
+  const interviewBlocked = !atWork && minutesExhausted;
+  const launchState = useRef({ calendarActive: false, minutesExhausted });
+  launchState.current = { calendarActive: active && !running && !editor, minutesExhausted };
   const baseResume = useBaseResume(tokenSet && dataActive, shown);
   const companyChosen = useRef(Boolean(initialContext));
   useEffect(() => {
@@ -417,6 +420,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const changeLength = (value: ResponseLength) => { if (editor) setEventLength(value); else void setResponseLength(value).catch(error => setMessage(String(error))); };
   const start = async (calendar?: CalendarCallContext) => {
     if (editor || starting.current || busy || joining || running || (!calendar && (documentsPending || addingApplication))) return;
+    const launchMode = calendar?.mode ?? (mode === "standup" ? "standup" : setupMode);
+    if (launchMode === "interview" && minutesExhausted) return;
     if (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage)) {
       if (preferencesRef.current) {
         preferencesRef.current.open = true;
@@ -430,14 +435,14 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     const planned = (calendar ? calendar.guests ?? [] : guests).map(guest => ({ ...guest }));
     const beforeId = session.sessionId;
     try {
-      const launchMode = calendar?.mode ?? (mode === "standup" ? "standup" : setupMode);
       const picked = calendar?.mode === "interview" ? { job_id: calendar.application_id, interview_id: null }
         : launchMode === "interview" ? parseTarget(target, catalog.interviews ?? []) : { job_id: null, interview_id: null };
       const company = calendar ? (calendar.mode === "interview" ? null : calendar.employer_id) : atWork && employerId ? employerId : null;
       if (company) write(LAST_COMPANY, company);
       if (mini.mode !== "full" && !await mini.change("full")) return;
       await prepareForRealCall();
-      if (!mounted.current || (calendar && !canLaunch.current)) return;
+      if (!mounted.current || (calendar && !launchState.current.calendarActive) ||
+          (launchMode === "interview" && launchState.current.minutesExhausted)) return;
       const answers = { style: calendar?.answer_style ?? answerStyle, length: calendar?.response_length ?? responseLength };
       const workAgenda = calendar ? calendar.agenda : launchMode === "meeting" ? agenda : null;
       const launchDocuments = !calendar && launchMode === "interview" ? interviewDocumentIds : [];
@@ -514,6 +519,10 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const formatName = answerStyle === "bullets" ? "Bullets" : "Paragraphs";
   const preferenceSummary = [languageName, formatName, guests.length > 0 ? `${guests.length} assistant${guests.length === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ");
   const full = Boolean(editor) || mini.mode === "full";
+  const startButton = <Button className="session-start" variant="primary" loading={busy}
+    disabled={interviewBlocked || joining || documentsPending || addingApplication} onClick={startFromButton}>
+    {interviewBlocked ? "No minutes left" : "Start session"}<Icon name="arrow" size={full ? 17 : 16} />
+  </Button>;
   const canSave = !addingApplication && (creating || languageReady) && (!local || !!slot) && (!atWork ? !target || Boolean(application) : !employerId || Boolean(employer));
   const notices = <div className="call-notices" hidden={!full || mini.busy}>
     {mini.error && <Banner tone="danger">{mini.error}</Banner>}
@@ -622,7 +631,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             {mini.mode === "toolbar" && inviteCount > 0 ? <Button className="window-mode-toggle" variant="ghost" aria-label={`Assist a session · ${inviteCount} invitation${inviteCount === 1 ? "" : "s"}`} title="Invitations to assist" onClick={async () => { if (await mini.change("full")) setJoinOpen(true); }} icon={<Icon name="users" size={16} />} /> : <Button className="window-mode-toggle" variant="ghost" disabled={mini.mode === "dot"} aria-label="Expand setup" title="Expand window" onClick={() => void mini.change("full")} icon={<Icon name="chevronDown" size={16} />} />}
       <RubyLauncher className="session-compact-ruby" label={mini.mode === "dot" ? "Expand compact toolbar" : "Keep medium window open"} title={mini.mode === "dot" ? "Hover to open · Drag to move" : "Click to keep open · Drag to move"} onOpen={() => void mini.change("toolbar")} onDrag={mini.drag} />
       {inviteCount > 0 && <span className="call-compact-invites" aria-label={`${inviteCount} invitations`}>{inviteCount}</span>}
-      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending || addingApplication} onClick={startFromButton}>Start session<Icon name="arrow" size={16} /></Button>
+      {mini.mode === "toolbar" && <>{startButton}
         <WorkspaceQuickSettings running={running} sessionId={session.sessionId} compact open={mini.menuOpen} onOpenChange={open => { void mini.setMenuOpen(open); }} /></>}
     </header>
     <NotificationVisibility.Provider value={full && !mini.busy}><section className={editor ? "call-design ss-calendar" : "call-design rd-setup ss-launcher"} hidden={!full}>
@@ -663,7 +672,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           {transcript}
           <div className="ss-footer-actions">
             <GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} />
-            <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending || addingApplication} onClick={startFromButton}>Start session<Icon name="arrow" size={17} /></Button>
+            {startButton}
           </div>
         </footer>
       </>}

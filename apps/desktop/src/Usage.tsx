@@ -74,8 +74,8 @@ export function MinutesBadge({ onOpen, current, remaining, unavailable, assigned
   onOpen: () => void; current: boolean; remaining?: number | null; unavailable: boolean;
   assigned?: number | null; savedAt?: string; refreshFailed?: boolean;
 }) {
-  const state = remaining == null ? "unknown" : remaining === 0 ? "empty" : remaining < 1 ? "last-minute" : "available";
-  const whole = Math.floor(remaining ?? 0);
+  const state = remaining == null ? "unknown" : remaining <= 0 ? "empty" : remaining < 1 ? "last-minute" : "available";
+  const whole = Math.max(0, Math.floor(remaining ?? 0));
   const minutes = remaining == null ? "—" : state === "last-minute" ? "<1" : whole.toLocaleString();
   const shortMinutes = whole >= 1000 ? compactBalanceFormat.format(whole) : null;
   const status = remaining == null ? (unavailable ? "Minutes unavailable" : "Loading minutes…") : null;

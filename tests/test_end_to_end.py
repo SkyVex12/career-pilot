@@ -124,7 +124,8 @@ async def world() -> AsyncIterator[World]:
     verifier = StaticVerifier({token: Principal(uid, "Alex Doe", None, email="alex@example.com")})
     common = {**COMMON, "dev_master_key": base64.b64encode(master).decode()}
 
-    api_settings = ApiSettings(_env_file=None, **common)  # pyright: ignore[reportCallIssue]
+    api_options = {**common, "usage_admin_token": "e2e-minute-admin"}
+    api_settings = ApiSettings(_env_file=None, **api_options)  # pyright: ignore[reportCallIssue]
     store = S3Store(api_settings)
     await store.ensure_bucket()
     api_svc = ApiServices(
@@ -204,6 +205,12 @@ async def test_resume_to_interview_to_summary(world: World) -> None:
     w = world
     me = (await w.api.get("/v1/me", headers=w.headers)).json()  # first login creates the user
     assert me["display_name"] == "Alex Doe"
+    assignment = await w.api.put(
+        f"/v1/admin/accounts/{me['id']}/minutes",
+        headers={"Authorization": "Bearer e2e-minute-admin"},
+        json={"assigned_minutes": 10},
+    )
+    assert assignment.status_code == 200, assignment.text
 
     await upload(w, "resume", FIXTURES / "inputs" / "resume.md")
     job_id = await upload(w, "job_description", FIXTURES / "inputs" / "job.md")

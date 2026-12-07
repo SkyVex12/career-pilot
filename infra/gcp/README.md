@@ -117,6 +117,8 @@ For a separately configured deployment using the optional service credential, se
 
 ## Shared Ruby allowance for live interviews
 
+Stage 0 enforces assigned interview minutes using its gateway database even when shared Ruby billing is off. The API and gateway use the same available-seconds calculation from migration `0061`. An account with no available time must receive more minutes before it can start another live interview.
+
 Set the gateway environment `HUBRUBY_BILLING_ORIGIN` to the HTTPS origin of the HubRuby API and `XRUBY_CORUBY_USAGE_TOKEN` to its dedicated CoRuby usage credential. The gateway also needs its existing `COPILOT_GATEWAY_DATABASE_URL` connection. Deploy the HubRuby billing migrations and API before enabling these settings.
 
 For Stage 0, set `hubruby_billing_origin` in Terraform and apply its plan. Populate the gateway credential with `uv run infra/gcp/scripts/stage.py secrets set coruby-usage-token`. For the desktop balance, deploy HubRuby's `GET /v1/xruby/billing/wallet` endpoint and populate the API's read credential with `uv run infra/gcp/scripts/stage.py secrets set hubruby-billing-read`, using the value of HubRuby's `XRUBY_BILLING_READ_TOKEN`. Refresh the API and gateway through the normal Stage 0 deploy. Keep the origin configured during token rotation. The release deploy applies gateway migration 0045 before starting the new image.

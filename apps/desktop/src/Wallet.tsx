@@ -1,11 +1,18 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { rest, type AccountWallet } from "./api";
 import { usePolling } from "./usePolling";
-import { MinutesBadge, RemainingMinutes } from "./Usage";
+import { MinutesBadge, RemainingMinutes, useAccountCredits } from "./Usage";
 
 type WalletState = { data: AccountWallet | null; error: boolean };
 const Wallet = createContext<WalletState | null>(null);
 export const useWallet = () => useContext(Wallet);
+
+export function useInterviewMinutesExhausted() {
+  const wallet = useWallet()?.data;
+  const usage = useAccountCredits();
+  const remaining = wallet?.estimated_minutes ?? (wallet?.mode === "legacy" && !usage?.error ? usage?.data?.remaining_minutes : null);
+  return remaining != null && remaining <= 0;
+}
 
 /** All wallet displays share one read, pinned to the current native sign-in. */
 export function WalletProvider({ accountScope, refreshKey, children }: {

@@ -35,29 +35,34 @@ class Window:
     operation: UUID
     seconds: int
     expires_mono: float
+    local: bool = False
 
     def deadline(self, start: float) -> float:
         return min(start + self.seconds, self.expires_mono)
 
 
 class Billing:
-    def __init__(self, pool: asyncpg.Pool, origin: str, token: str):
-        if not billing_origin_valid(origin) or not token.strip():
-            raise ValueError(
-                "Configure an HTTPS HubRuby billing origin and the CoRuby usage token."
-            )
+    def __init__(self, pool: asyncpg.Pool, origin: str = "", token: str = ""):
         self.pool = pool
-        self.http = httpx2.AsyncClient(
-            base_url=origin.rstrip("/") + "/v1/xruby/billing/usage/",
-            headers={"Authorization": "Bearer " + token},
-            timeout=3,
-            follow_redirects=False,
-        )
+        self.http: httpx2.AsyncClient | None = None
+        if origin or token:
+            if not billing_origin_valid(origin) or not token.strip():
+                raise ValueError(
+                    "Configure an HTTPS HubRuby billing origin and the CoRuby usage token."
+                )
+            self.http = httpx2.AsyncClient(
+                base_url=origin.rstrip("/") + "/v1/xruby/billing/usage/",
+                headers={"Authorization": "Bearer " + token},
+                timeout=3,
+                follow_redirects=False,
+            )
         self.wake = asyncio.Event()
 
     async def call(
         self, path: str, *, params: dict[str, str] | None = None, body: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        if self.http is None:
+            raise UsageUnavailable("Interview billing is temporarily unavailable.")
         try:
             if body is None:
                 res = await self.http.get(path, params=params)
@@ -88,10 +93,9 @@ class Billing:
         except (asyncpg.PostgresError, OSError, TimeoutError, ValueError, KeyError, TypeError):
             raise UsageUnavailable("Interview billing is temporarily unavailable.") from None
 
-    async def _open(
-        self, payer: UUID, session: UUID, generation: int | None, workspace: UUID
-    ) -> Window:
-        operation = uuid4()
+    async def _hub_payer(self, payer: UUID) -> tuple[str | None, bool]:
+        if self.http is None:
+            return None, False
         async with user_tx(self.pool, payer, actor_account_id=payer) as db:
             ids = await db.fetch(PAYER_BINDINGS, payer)
             remembered = await db.fetchval(
@@ -106,22 +110,28 @@ class Billing:
             if type(state.get("hasPaidHistory")) is not bool:
                 raise UsageUnavailable("Interview billing is temporarily unavailable.")
             paid = state["hasPaidHistory"]
+        return member, paid
+
+    async def _open(
+        self, payer: UUID, session: UUID, generation: int | None, workspace: UUID
+    ) -> Window:
+        operation = uuid4()
+        member, paid = await self._hub_payer(payer)
         async with user_tx(self.pool, workspace, actor_account_id=payer) as db:
-            allowance = await db.fetchrow("select * from app.coruby_legacy_allowance()")
-            if allowance is None:
-                raise UsageUnavailable("Interview billing is temporarily unavailable.")
             await db.execute(
-                "insert into app.coruby_ruby_payers(payer,opening_seconds) values($1,$2)"
+                "insert into app.coruby_ruby_payers(payer,opening_seconds)"
+                " select $1,used from app.coruby_legacy_allowance()"
+                " where not exists (select 1 from app.coruby_ruby_payers where payer=$1)"
                 " on conflict do nothing",
                 payer,
-                allowance["used"],
             )
             record = await db.fetchrow(
-                "select paid_member,opening_seconds,spent_legacy_seconds"
-                " from app.coruby_ruby_payers where payer=$1 for update",
+                "select paid_member from app.coruby_ruby_payers where payer=$1 for update",
                 payer,
             )
             if record is None:
+                raise UsageUnavailable("Interview billing is temporarily unavailable.")
+            if record["paid_member"] and self.http is None:
                 raise UsageUnavailable("Interview billing is temporarily unavailable.")
             if record["paid_member"] and record["paid_member"] != member:
                 raise UsageDenied(
@@ -134,17 +144,18 @@ class Billing:
             else:
                 if record["paid_member"]:
                     raise UsageDenied("A paid HubRuby allowance is required.")
-                held = await db.fetchval(
-                    "select coalesce(sum(case when sealed then observed else seconds end),0)"
-                    " from app.coruby_ruby_windows"
-                    " where payer=$1 and member is null",
-                    payer,
+                # Check the same balance as the desktop after locking this payer.
+                available = await db.fetchval(
+                    "select available_seconds from app.coruby_wallet_state()"
                 )
-                used = max(
-                    allowance["used"], record["opening_seconds"] + record["spent_legacy_seconds"]
-                )
-                seconds = min(WINDOW, allowance["assigned"] - used - held)
+                if available is None:
+                    raise UsageUnavailable("Interview allowance is temporarily unavailable.")
+                seconds = min(WINDOW, available)
                 if seconds <= 0:
+                    if self.http is None:
+                        raise UsageDenied(
+                            "No interview time available. Check your assigned minutes."
+                        )
                     if member is None:
                         raise UsageDenied("Connect your HubRuby account to use your subscription.")
                     raise UsageDenied(
@@ -159,7 +170,9 @@ class Billing:
                     generation,
                     seconds,
                 )
-                return Window(payer, operation, seconds, time.monotonic() + seconds + 20)
+                return Window(
+                    payer, operation, seconds, time.monotonic() + seconds + 20, local=True
+                )
             # Journal before the network call. Recovery can release even if its reply was lost.
             await db.execute(
                 "insert into app.coruby_ruby_windows(operation,payer,session_id,generation,"
@@ -210,15 +223,37 @@ class Billing:
                 seconds,
             )
 
-    async def finish(self, payer: UUID, operation: UUID, seconds: int) -> None:
+    async def record_service_period(
+        self, payer: UUID, operation: UUID, start: datetime, end: datetime
+    ) -> None:
+        async with user_tx(self.pool, payer, actor_account_id=payer) as db:
+            await db.execute(
+                "update app.coruby_ruby_windows set service_period=tstzrange($2,$3,'[)')"
+                " where operation=$1 and member is null and not sealed",
+                operation,
+                start,
+                end,
+            )
+
+    async def finish(
+        self,
+        payer: UUID,
+        operation: UUID,
+        seconds: int,
+        service_period: tuple[datetime, datetime] | None = None,
+    ) -> None:
         # A durable record survives WebSocket closure, replacement and a lost HTTP response.
         async with user_tx(self.pool, payer, actor_account_id=payer) as db:
             await db.execute(
                 "update app.coruby_ruby_windows set observed=case when sealed then observed"
-                " else greatest(observed,$2) end, retry_at=now() where operation=$1"
+                " else greatest(observed,$2) end,"
+                " service_period=case when sealed then service_period"
+                " when $3::timestamptz is not null then tstzrange($3,$4,'[)') end,"
+                " retry_at=now() where operation=$1"
                 " and retry_at<'infinity'",
                 operation,
                 seconds,
+                *(service_period or (None, None)),
             )
             row = await db.fetchrow("select * from app.coruby_claim_window($1)", operation)
         self.wake.set()
@@ -288,13 +323,15 @@ class InterviewClock:
         self.window = window
         self.denied = denied
         self.started: float | None = None
+        self.utc_at: Callable[[float], datetime] | None = None
         self.stopped: float | None = None
         self.changed = asyncio.Event()
         self.permit = asyncio.Event()
         self.task = asyncio.create_task(self.run())
 
-    def start(self) -> None:
+    def start(self, utc_at: Callable[[float], datetime] | None) -> None:
         if self.started is None and self.stopped is None:
+            self.utc_at = utc_at
             self.started = time.monotonic()
             self.permit.set()
             self.changed.set()
@@ -319,13 +356,28 @@ class InterviewClock:
         end = min(self.stopped or time.monotonic(), self.window.deadline(self.started))
         return math.ceil(max(0.0, end - self.started))
 
+    def service_period(self, end: float) -> tuple[datetime, datetime] | None:
+        if not self.window.local or self.utc_at is None or self.started is None:
+            return None
+        return self.utc_at(self.started), self.utc_at(min(end, self.window.deadline(self.started)))
+
     async def run(self) -> None:
         pending = True
+        record_period = True
         try:
             # An attachment which never sends its ready replay cannot hold funds indefinitely.
             await asyncio.wait_for(self.changed.wait(), 20)
             while self.stopped is None and self.started is not None:
                 self.changed.clear()
+                if record_period:
+                    record_period = False
+                    period = self.service_period(self.window.deadline(self.started))
+                    if period is not None:
+                        await self.billing.record_service_period(
+                            self.window.payer, self.window.operation, *period
+                        )
+                    if self.stopped is not None:
+                        break
                 left = self.window.deadline(self.started) - time.monotonic()
                 if left > 0:
                     try:
@@ -337,13 +389,19 @@ class InterviewClock:
                     continue
                 self.permit.clear()
                 elapsed = self.used()
+                await self.billing.finish(
+                    self.window.payer,
+                    self.window.operation,
+                    elapsed,
+                    self.service_period(time.monotonic()),
+                )
                 self.started = None
-                await self.billing.finish(self.window.payer, self.window.operation, elapsed)
                 pending = False
                 if self.stopped is not None:
                     break
                 self.window = await self.renew()
                 pending = True
+                record_period = True
                 if self.stopped is None:
                     self.started = time.monotonic()
                     self.permit.set()
@@ -358,6 +416,11 @@ class InterviewClock:
             self.stop()
             if pending:
                 try:
-                    await self.billing.finish(self.window.payer, self.window.operation, self.used())
+                    await self.billing.finish(
+                        self.window.payer,
+                        self.window.operation,
+                        self.used(),
+                        self.service_period(self.stopped or time.monotonic()),
+                    )
                 except (UsageDenied, asyncpg.PostgresError, OSError, TimeoutError):
                     log.warning("Interview charge remains in the settlement queue.")

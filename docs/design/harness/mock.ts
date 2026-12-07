@@ -312,12 +312,6 @@ function rest(method: string, path: string, body?: unknown): unknown {
     return {};
   }
   if (p === "/me") return { id: "u1", email: "alex@example.com", display_name: "Alex Rivera", plan: "beta" };
-  if (p === "/usage/wallet") {
-    if (!signedIn) throw "Sign in to view your wallet (HTTP 401)";
-    if (q.get("wallet") !== "paid") return { mode: "legacy", estimated_minutes: null };
-    const rubies = empty ? 0 : 30;
-    return { mode: "paid", available_rubies: rubies, rubies_per_hour: 20, estimated_minutes: rubies * 60 / 20 };
-  }
   if (p === "/usage/history") {
     if (!signedIn) throw "Sign in to access credit activity (HTTP 401)";
     const items = [
@@ -328,12 +322,19 @@ function rest(method: string, path: string, body?: unknown): unknown {
     ];
     return { items: empty ? [] : items, next_cursor: null };
   }
-  if (p === "/usage/totals") {
+  if (p === "/usage/totals" || p === "/usage/wallet") {
     const sessionId = new URLSearchParams(path.split("?")[1]).get("session_id");
     const seconds = 90 + (["midcall", "stream", "degraded"].includes(call) ? Math.floor((Date.now() - usageStartedAt) / 1000) : 0);
     const totalMinutes = (9000 + seconds) / 60;
-    const assignedMinutes = 300;
-    return { tracking_only: true, measurement: "connected-v1", as_of: new Date().toISOString(), total_seconds: 9000 + seconds, total_minutes: totalMinutes, assigned_minutes: assignedMinutes, remaining_minutes: Math.max(0, assignedMinutes - totalMinutes), total_sessions: 4, session_id: sessionId, session_seconds: sessionId ? seconds : null, session_minutes: sessionId ? seconds / 60 : null, last_connected_at: new Date().toISOString() };
+    const assignedMinutes = empty ? 0 : 300;
+    const remainingMinutes = Math.max(0, assignedMinutes - totalMinutes);
+    if (p === "/usage/wallet") {
+      if (!signedIn) throw "Sign in to view your wallet (HTTP 401)";
+      if (q.get("wallet") !== "paid") return { mode: "legacy", estimated_minutes: remainingMinutes };
+      const rubies = empty ? 0 : 30;
+      return { mode: "paid", available_rubies: rubies, rubies_per_hour: 20, estimated_minutes: rubies * 60 / 20 };
+    }
+    return { tracking_only: true, measurement: "connected-v1", as_of: new Date().toISOString(), total_seconds: 9000 + seconds, total_minutes: totalMinutes, assigned_minutes: assignedMinutes, remaining_minutes: remainingMinutes, total_sessions: 4, session_id: sessionId, session_seconds: sessionId ? seconds : null, session_minutes: sessionId ? seconds / 60 : null, last_connected_at: new Date().toISOString() };
   }
   if (p === "/usage") return { period: "October", live_seconds: 9000, live_minutes: empty ? 0 : 150, sessions: empty ? 0 : 4 };
   if (p === "/profiles") {

@@ -302,8 +302,7 @@ class Settings(CoreSettings):
     )
     rerank_keep: int = 6
     retrieval_budget_ms: int = 100
-    # Live memory search (company workspaces). The gateway's own role, read only; unset, the
-    # gateway has no database and standups and meetings use their packs alone.
+    # The gateway's database role handles admission, interview minutes and live memory search.
     database_url: str | None = Field(default=None, validation_alias="COPILOT_GATEWAY_DATABASE_URL")
     db_pool_max: int = 5
     # How long a pass waits for search results: the fast pass only for full text (local

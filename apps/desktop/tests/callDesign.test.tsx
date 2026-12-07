@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { CallScreen, type CallProps } from "../src/CallScreen";
+import { WalletProvider } from "../src/Wallet";
 import { GuestInvites } from "../src/seats";
 import { GuestInvitationProvider } from "../src/GuestInvitations";
 import { guestCapabilities, guestScope, invitePlannedGuests, inviteProgress, recentGuests, rememberGuest } from "../src/guestStorage";
@@ -44,6 +45,33 @@ async function chooseGuest(email: string) {
 }
 
 describe("the Call setup design", () => {
+  it("blocks interviews with exhausted minutes and restores Start after a top-up", async () => {
+    routes();
+    let minutes = -1;
+    ipc.api("GET", /^\/usage\/wallet$/, () => ({ mode: "legacy", estimated_minutes: minutes }));
+    ipc.handle("start_session", () => {});
+    const page = (over: Partial<CallProps> = {}) =>
+      <WalletProvider accountScope="payer" refreshKey="start">{tree(over)}</WalletProvider>;
+    const view = render(page());
+    const blocked = await screen.findByRole("button", { name: "No minutes left" });
+    expect(blocked).toBeDisabled();
+    await userEvent.click(blocked);
+    expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(false);
+    await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+    expect(screen.getByRole("button", { name: "Start session" })).toBeEnabled();
+    const claimCalendarStart = vi.fn().mockReturnValueOnce(true);
+    view.rerender(page({ claimCalendarStart, preset: {
+      target: "job:a1", n: 42, calendarContext: { mode: "interview", application_id: "a1" },
+    } }));
+    await waitFor(() => expect(claimCalendarStart).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "No minutes left" })).toBeDisabled();
+    expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(false);
+    minutes = 0.25;
+    fireEvent.focus(window);
+    await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
+    await waitFor(() => expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(1));
+  });
+
   it("changes call type with arrow keys while keeping each context draft", async () => {
     routes();
     render(tree());
