@@ -244,7 +244,7 @@ describe("the host's overlay", () => {
     expect(await within(lane).findByRole("button", { name: "Asked" })).toBeDisabled();
   });
 
-  it("invites from the Guests button, with what the guest may do chosen there and remembered", async () => {
+  it("invites from the Assistants menu, with what the guest may do chosen there and remembered", async () => {
     window.localStorage.removeItem("seats.invite-caps");
     ipc.api("GET", /^\/sessions\/s1\/seats$/, () => ({ seats: [], voice: true, screen: true }));
     ipc.api("POST", /^\/sessions\/s1\/seats$/, () => ({ status: "sent" }));
@@ -252,17 +252,18 @@ describe("the host's overlay", () => {
     expect(screen.queryByText("Assistants", { selector: ".ov-menu-label" })).toBeNull(); // not in the gear any more
     await userEvent.click(await screen.findByRole("button", { name: "Assistants" }));
     const dialog = await screen.findByRole("dialog", { name: "Assistants" });
-    const chips = within(dialog).getByRole("group", { name: "What a new assistant may do" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Invite assistant" }));
+    const access = await within(dialog).findByRole("combobox", { name: "What a new assistant may do" });
     // Notes and voice are included; only optional screen permissions need controls.
     expect(within(dialog).queryByRole("button", { name: "Notes" })).not.toBeInTheDocument();
     expect(within(dialog).queryByRole("button", { name: "Voice" })).not.toBeInTheDocument();
-    await waitFor(() => expect(within(chips).getByRole("combobox")).toHaveTextContent("No screen access"));
+    await waitFor(() => expect(access).toHaveTextContent("No screen access"));
     // One permission level grants viewing and control together.
-    await userEvent.click(within(chips).getByRole("combobox"));
-    await userEvent.click(screen.getByRole("option", { name: "Remote control" }));
-    expect(within(chips).getByRole("combobox")).toHaveTextContent("Remote control");
+    await userEvent.click(access);
+    await userEvent.click(screen.getByRole("option", { name: "Control by request" }));
+    expect(access).toHaveTextContent("Control by request");
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Assistant email" }), "dana@example.com");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Invite" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Send invite" }));
     expect(ipc.apiCalls("POST")).toEqual([
       { method: "POST", path: "/sessions/s1/seats", body: { email: "dana@example.com", capabilities: ["view", "note", "voice", "device.view", "device.control"] } },
     ]);
@@ -402,8 +403,9 @@ describe("the guest panel", () => {
     const assistants = await open();
     expect(within(assistants).queryByRole("button", { name: "Notes" })).not.toBeInTheDocument();
     expect(within(assistants).queryByRole("button", { name: "Voice" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Invite assistant" }));
     await userEvent.type(screen.getByRole("textbox", { name: "Assistant email" }), "dana@example.com");
-    await userEvent.click(screen.getByRole("button", { name: "Invite" }));
+    await userEvent.click(screen.getByRole("button", { name: "Send invite" }));
     expect(ipc.apiCalls("POST")[0].body).toEqual({ email: "dana@example.com", capabilities: ["view", "note"] });
   });
 
@@ -416,13 +418,14 @@ describe("the guest panel", () => {
     ipc.api("POST", /^\/sessions\/s1\/seats$/, () => ({ status: "sent" }));
     start(events());
     await open();
-    await screen.findByText(/Assistant options could not be loaded/);
+    await screen.findByText(/Couldn’t load assistant options/);
+    await userEvent.click(screen.getByRole("button", { name: "Invite assistant" }));
     await userEvent.type(screen.getByRole("textbox", { name: "Assistant email" }), "dana@example.com");
-    expect(screen.getByRole("button", { name: "Invite" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Send invite" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Invite" })).toBeEnabled());
-    expect(screen.queryByText(/Assistant options could not be loaded/)).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Invite" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send invite" })).toBeEnabled());
+    expect(screen.queryByText(/Couldn’t load assistant options/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Send invite" }));
     expect(ipc.apiCalls("POST")[0].body).toMatchObject({ email: "dana@example.com" });
     expect(attempts).toBe(2);
   });
@@ -439,9 +442,10 @@ describe("the guest panel", () => {
     });
     start(events());
     await open();
-    const card = (await screen.findByRole("group", { name: "What Blue Angel may do" })).closest("li") as HTMLElement;
-    await userEvent.click(await within(card).findByRole("combobox"));
-    await userEvent.click(screen.getByRole("option", { name: "View screen" }));
+    const access = await screen.findByRole("button", { name: "Screen access and actions for Blue Angel" });
+    const card = access.closest("li")!;
+    await userEvent.click(access);
+    await userEvent.click(screen.getByRole("menuitem", { name: "View only" }));
     const notice = (await screen.findByText("Could not update access for Blue Angel")).closest("[role=alert]")!;
     expect(notice).toHaveTextContent("Screen access could not be updated.");
     expect(notice.closest(".ui-toast-viewport")).toBeNull();
@@ -471,23 +475,22 @@ describe("the guest panel", () => {
       srv({ type: "seats.update", seats: [{ seat_id: SEAT, name: "Blue Angel", status: "admitted", capabilities: ["view", "note", "device.view"], connected: true }] }),
     ]);
     await open();
-    const perms = await screen.findByRole("group", { name: "What Blue Angel may do" });
-    const chip = await within(perms).findByRole("combobox");
-    expect(chip).toHaveTextContent("View screen");
+    const chip = await screen.findByRole("button", { name: "Screen access and actions for Blue Angel" });
+    expect(chip).toHaveAccessibleDescription("View only");
     await userEvent.click(chip);
-    await userEvent.click(screen.getByRole("option", { name: "No screen access" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "No screen access" }));
     expect(ipc.apiCalls("PATCH")).toEqual([
       { method: "PATCH", path: `/sessions/s1/seats/${SEAT}`, body: { capabilities: ["view", "note"] } },
     ]);
-    await userEvent.click(within(perms).getByRole("combobox"));
-    await userEvent.click(screen.getByRole("option", { name: "Remote control" }));
+    await userEvent.click(chip);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Control by request" }));
     expect(ipc.apiCalls("PATCH")[1]).toEqual({
       method: "PATCH",
       path: `/sessions/s1/seats/${SEAT}`,
       body: { capabilities: ["view", "note", "device.view", "device.control"] },
     });
     const yours = screen.getByRole("region", { name: "Your screen" });
-    expect(within(yours).getByText(/Screen access: Blue Angel/)).toBeInTheDocument();
+    expect(within(yours).getByText(/Can share with Blue Angel/)).toBeInTheDocument();
     expect(within(yours).getByRole("button", { name: "Share screen" })).toBeEnabled();
   });
 

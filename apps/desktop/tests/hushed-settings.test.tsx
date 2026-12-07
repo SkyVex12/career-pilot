@@ -122,7 +122,7 @@ it.each(["immediate", "deferred"])("retains unsaved Hushed edits when unrelated 
     return new Promise(resolve => { finishSave = () => resolve(next); });
   });
   // Settle the asynchronous status load and draft initialization before editing.
-  await act(async () => { render(<BackgroundSettings />); });
+  await act(async () => { render(<BackgroundSettings diagnostics />); });
   fireEvent.click(screen.getByText("Hushed in LDPlayer"));
   ipc.handle("background_hushed_devices", () => ["emulator-5554"]);
   fireEvent.click(screen.getByRole("button", { name: "Find emulators" }));
@@ -166,7 +166,7 @@ it("saves Hushed devices while global call suggestions are off and paused", asyn
   ipc.handle("background_hushed_devices", () => ["emulator-5554"]);
   ipc.handle("background_set_preferences", args => ({ ...background, preferences: args.preferences }));
   ipc.handle("background_detection_status", () => ({ state: "paused", hushed: { state: "offline", message: "Selected emulator is offline", monitored: 1, connected: 0 } }));
-  render(<BackgroundSettings />);
+  render(<BackgroundSettings diagnostics />);
   fireEvent.click(await screen.findByText("Hushed in LDPlayer"));
   fireEvent.click(screen.getByRole("button", { name: "Find emulators" }));
   fireEvent.click(await screen.findByRole("checkbox", { name: "emulator-5554" }));
