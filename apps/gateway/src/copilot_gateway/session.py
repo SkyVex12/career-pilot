@@ -2649,6 +2649,8 @@ class Session:
             self.ruby_clock.stop()
 
     async def billing_denied(self, error: UsageDenied) -> None:
+        if self.send_q is not None:
+            self.send_q.close()
         await self.end("billing", CLOSE_NO_MINUTES, client_error=("no_minutes", str(error)))
 
     async def interview_clock(self, mode: str) -> InterviewClock | None:
