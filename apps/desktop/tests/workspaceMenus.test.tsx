@@ -35,7 +35,7 @@ function workspace() {
   </Shell>);
   const gear = screen.getByRole("button", { name: "Quick settings" });
   const note = screen.getByRole("textbox", { name: "Draft note" });
-  const profile = screen.getByRole("combobox", { name: "Profile" });
+  const profile = screen.getByRole("button", { name: /^Account/ });
   act(() => note.focus());
   return { gear, note, profile, onTab, onSwitch };
 }
@@ -43,11 +43,11 @@ function workspace() {
 it("keeps the primary destinations visible without a second navigation inside Interview prep", () => {
   const { onTab, note } = workspace();
   const navigation = screen.getByRole("navigation", { name: "Main" });
-  expect(within(navigation).getAllByRole("button").map(button => button.getAttribute("aria-label"))).toEqual(["Session", "Calendar", "Interview prep", "Work context", "Session history"]);
-  expect(within(navigation).getByRole("button", { name: "Interview prep" })).toHaveAttribute("aria-current", "page");
+  expect(within(navigation).getAllByRole("button").map(button => button.getAttribute("aria-label"))).toEqual(["Session", "Calendar", "Applications", "Work", "MCP", "History", "Usage", "Settings"]);
+  expect(within(navigation).getByRole("button", { name: "Applications" })).toHaveAttribute("aria-current", "page");
   expect(screen.queryByLabelText("App menu")).not.toBeInTheDocument();
   expect(note).toHaveFocus();
-  fireEvent.click(within(navigation).getByRole("button", { name: "Work context" }));
+  fireEvent.click(within(navigation).getByRole("button", { name: "Work" }));
   expect(onTab).toHaveBeenLastCalledWith("work");
   expect(screen.queryByRole("navigation", { name: "Interview preparation" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Resumes" })).not.toBeInTheDocument();
@@ -113,13 +113,13 @@ it("dismisses Quick settings when opening Profile, and dismisses Profile on an o
   act(() => profile.focus());
   fireEvent.click(profile);
   expect(screen.queryByRole("dialog", { name: "Quick settings" })).not.toBeInTheDocument();
-  expect(screen.getByRole("listbox")).toBeInTheDocument();
+  expect(screen.getByRole("menu", { name: "Account" })).toBeInTheDocument();
   fireEvent.pointerDown(note);
   act(() => note.focus());
-  expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+  expect(screen.queryByRole("menu", { name: "Account" })).not.toBeInTheDocument();
   expect(onSwitch).not.toHaveBeenCalled();
   fireEvent.click(profile);
-  fireEvent.click(screen.getByRole("option", { name: "Jordan Lee" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Jordan Lee" }));
   expect(onSwitch).toHaveBeenCalledWith("work");
 });
 

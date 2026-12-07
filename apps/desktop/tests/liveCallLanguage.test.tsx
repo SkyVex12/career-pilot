@@ -36,6 +36,8 @@ it("previews compact language options on hover without changing the language or 
   expect(dialog).toBeVisible();
   fireEvent.pointerLeave(dialog, { pointerType: "mouse" });
   await wait(300);
+  expect(screen.queryByRole("dialog", { name: "Session language" })).not.toBeInTheDocument();
+  await wait(200);
   expect(dialog).not.toBeInTheDocument();
   expect(composer).toHaveFocus();
   expect(sent()).toHaveLength(0);

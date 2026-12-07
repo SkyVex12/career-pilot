@@ -359,7 +359,7 @@ function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, pending,
     label: <span className="rd-account-item"><span>{profile.me ? `Me (${profile.name})` : profile.name}</span>
       {profile.id === current?.id && <><Icon name="check" size={15} /><span className="ui-visually-hidden">Current profile</span></>}
     </span>,
-    disabled: running || !!state.switching || pending,
+    disabled: running || !!state.loading || !!state.switching || pending,
     onSelect: () => { trigger.current?.focus(); if (profile.id !== current?.id) onSwitch(profile.id); },
   }));
   if (onSignOut) {
@@ -375,7 +375,7 @@ function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, pending,
   return <div className="rd-account">
     <button ref={trigger} type="button" className="rd-account-trigger" aria-label={name ? `Account: ${name}` : "Account"}
       aria-haspopup="menu" aria-expanded={open && !blocked} aria-controls={open && !blocked ? id : undefined}
-      aria-describedby={describedBy} disabled={blocked} title={running ? "End the session to switch profiles" : name || "Account"}
+      aria-describedby={describedBy} disabled={blocked} title={running ? "End the session to switch profiles" : state.loading ? "Loading profiles…" : name || "Account"}
       onClick={() => setOpen(value => !value)} onKeyDown={event => {
         if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); }
       }}>
