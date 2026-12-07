@@ -251,8 +251,8 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
       {searchLabel ? <>
         <div className="ui-select-search"><input ref={searchInput} type="text" role="combobox" className="ui-input" value={query}
           onFocus={() => { if (openMode === "hover") setOpenMode("active"); }}
-          aria-label={searchLabel} placeholder={searchPlaceholder ?? searchLabel} aria-expanded="true" aria-autocomplete="list" aria-controls={listId}
-          aria-activedescendant={matching.includes(active) ? `${listId}-${active}` : undefined} autoComplete="off" autoCorrect="off" spellCheck={false}
+          aria-label={searchLabel} placeholder={searchPlaceholder ?? searchLabel} aria-expanded={open} aria-autocomplete="list" aria-controls={listId}
+          aria-activedescendant={open && matching.includes(active) ? `${listId}-${active}` : undefined} autoComplete="off" autoCorrect="off" spellCheck={false}
           onChange={event => {
             const next = event.target.value; setQuery(next);
             setActive(options.findIndex(option => !option.disabled && searchText(`${option.label} ${option.value}`).includes(searchText(next))));

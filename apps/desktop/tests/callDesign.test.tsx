@@ -350,6 +350,7 @@ describe("the Call setup design", () => {
   });
 
   it("keeps session context, preferences and audio accessible in a 640px-wide setup window", async () => {
+    const user = userEvent.setup();
     const width = 640;
     const originalMatchMedia = window.matchMedia;
     vi.stubGlobal("innerWidth", width);
@@ -366,19 +367,19 @@ describe("the Call setup design", () => {
       await openSetupGroup("Job description");
       expect(await screen.findByText("We build routing.")).toBeVisible();
       expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
-      await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+      await user.click(screen.getByRole("radio", { name: "Work" }));
       expect(screen.getByRole("combobox", { name: "Company" })).toBeVisible();
       await openSetupGroup("Agenda");
-      await userEvent.type(screen.getByRole("textbox", { name: "Agenda" }), "Plan the launch");
+      await user.type(screen.getByRole("textbox", { name: "Agenda" }), "Plan the launch");
 
       await openSetupGroup("Session preferences");
       const customize = screen.getByText("Session preferences", { selector: "summary > strong" }).closest("details")!;
       expect(customize).toHaveAttribute("open");
       const language = within(customize).getByRole("button", { name: "Language" });
-      await userEvent.click(language);
-      await userEvent.click(screen.getByRole("option", { name: "Español · Spanish" }));
+      await user.click(language);
+      await user.click(screen.getByRole("option", { name: "Español · Spanish" }));
       expect(language).toHaveTextContent("Spanish");
-      await userEvent.click(within(customize).getByRole("radio", { name: "Paragraphs" }));
+      await user.click(within(customize).getByRole("radio", { name: "Paragraphs" }));
       expect(within(customize).getByRole("button", { name: "Add assistants" })).toBeVisible();
 
       const audio = within(screen.getByRole("group", { name: "Audio devices" }));
@@ -387,12 +388,13 @@ describe("the Call setup design", () => {
 
       expect(screen.getByText("Transcript saving on · Get everyone’s consent")).toBeVisible();
       expect(screen.queryByRole("checkbox", { name: "Save transcript" })).not.toBeInTheDocument();
-      await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));
+      await user.click(screen.getByRole("button", { name: "Change transcript settings" }));
       const transcript = screen.getByRole("dialog", { name: "Transcript" });
-      await userEvent.click(within(transcript).getByRole("checkbox", { name: "Save transcript" }));
-      await userEvent.keyboard("{Escape}");
+      await user.click(within(transcript).getByRole("checkbox", { name: "Save transcript" }));
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(transcript).not.toBeInTheDocument());
       expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
-      await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+      await user.click(screen.getByRole("button", { name: "Start session" }));
       expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
         mode: "meeting", agenda: "Plan the launch", spoken_language: "es", answer_style: "paragraph", store_transcript: false,
       });

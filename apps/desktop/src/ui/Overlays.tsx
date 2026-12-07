@@ -22,6 +22,16 @@ function useReturnFocus(open: boolean) {
   };
 }
 
+function handleDialogEscape(event: KeyboardEvent) {
+  if (!(event.target instanceof Element)) return;
+  const dialog = event.target.closest(".ui-dialog");
+  if (!dialog) return;
+  // Nested selects and menus handle Escape before their containing dialog.
+  if (event.target.closest('[role="menu"]') || dialog.querySelector('[role="combobox"][aria-expanded="true"]')) {
+    event.preventDefault();
+  }
+}
+
 export function Dialog({
   open,
   onOpenChange,
@@ -48,10 +58,7 @@ export function Dialog({
       <RadixDialog.Portal>
         <RadixDialog.Overlay className="ui-scrim" />
         <RadixDialog.Content className={cx("ui-dialog", "ui-dialog-window", `ui-dialog-${size}`)} onCloseAutoFocus={returnFocus}
-          onEscapeKeyDown={event => {
-            const inMenu = event.target instanceof Element && event.target.closest('[role="menu"]');
-            if (inMenu || document.querySelector('[role="combobox"][aria-expanded="true"]')) event.preventDefault();
-          }}>
+          onEscapeKeyDown={handleDialogEscape}>
           <NotificationScope>
           <div className="ui-dialog-head">
             <RadixDialog.Title className="ui-dialog-title" aria-label={titleLabel}>{title}</RadixDialog.Title>
@@ -138,7 +145,7 @@ export function ConfirmDialog({
     <AlertDialog.Root open={open} onOpenChange={change}>
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="ui-scrim" />
-        <AlertDialog.Content className={cx("ui-dialog", "ui-confirm", extra || secondaryAction ? "ui-dialog-md" : "ui-dialog-sm")} onCloseAutoFocus={returnFocus} onEscapeKeyDown={e => { if (document.querySelector('[role="combobox"][aria-expanded="true"]')) e.preventDefault(); }}>
+        <AlertDialog.Content className={cx("ui-dialog", "ui-confirm", extra || secondaryAction ? "ui-dialog-md" : "ui-dialog-sm")} onCloseAutoFocus={returnFocus} onEscapeKeyDown={handleDialogEscape}>
           <NotificationScope>
           <AlertDialog.Title className="ui-dialog-title">{title}</AlertDialog.Title>
           <AlertDialog.Description asChild>
