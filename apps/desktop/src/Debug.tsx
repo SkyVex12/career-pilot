@@ -1,6 +1,7 @@
 // The debug panel (Ctrl+Shift+D, or Settings, Advanced): audio levels, latency per question,
 // detected questions, the transcript and the connection log. A developer tool.
 import { useEffect, useState } from "react";
+import { BackgroundSettings } from "./BackgroundSettings";
 import { api, type LiveStatus } from "./api";
 import type { SessionView } from "./session";
 import { Card, PageHeader } from "./ui";
@@ -38,6 +39,7 @@ export function DebugPanel({ session }: { session: SessionView }) {
   return (
     <>
       <PageHeader title="Debug" />
+      <BackgroundSettings diagnostics />
       <Card title="Audio levels">
         {l ? (
           <div className="ui-stack-tight">

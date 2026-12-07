@@ -105,7 +105,7 @@ export function CalendarConnectionCards({ connections, active, busy, confirming,
   });
 
   return <section className="calendar-account-section" aria-labelledby={titleId}>
-    <h2 id={titleId} className="calendar-account-heading"><Icon name="calendar" size={16} />Calendar connections</h2>
+    <h2 id={titleId} className="calendar-account-heading"><Icon name="calendar" size={16} />Calendars</h2>
     <div className="calendar-account-grid" data-empty={accounts.length === 0 || undefined} role="group" aria-label="Calendar accounts">
       {accounts.map(c => {
         const key = accountKey(c), name = providerName(c.provider);

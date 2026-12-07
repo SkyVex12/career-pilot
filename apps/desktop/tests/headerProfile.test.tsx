@@ -1,5 +1,5 @@
 import { mockWindows } from "@tauri-apps/api/mocks";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { Shell, useWorkspaceCallBusy } from "../src/Shell";
@@ -15,31 +15,49 @@ const profiles: ProfileState = {
   ],
 };
 function Busy({ busy }: { busy: boolean }) { useWorkspaceCallBusy(busy); return null; }
-function view(onSwitch = vi.fn(), state = profiles, busy = false, error: string | null = null, signedInAs?: string) {
+function view(onSwitch = vi.fn(), state = profiles, busy = false, error: string | null = null, signedInAs?: string, onSignOut?: () => Promise<void>) {
   mockWindows("main");
-  return <Shell tab="start" onTab={() => {}} session={initial} profiles={state} signedInAs={signedInAs} onSwitchProfile={onSwitch} profileError={error} version={null} showDebug={false}>
+  return <Shell tab="start" onTab={() => {}} session={initial} profiles={state} signedInAs={signedInAs} onSwitchProfile={onSwitch} onSignOut={onSignOut} profileError={error} version={null} showDebug={false}>
     <Busy busy={busy} />
   </Shell>;
 }
 
-describe("header profile switch", () => {
+describe("sidebar account menu", () => {
   it("shows the authenticated Me identity while discovering profiles, including after returning from another account", () => {
     const loading = { profiles: [], here: null, current: null, loading: true };
     const shell = render(view(vi.fn(), loading, false, null, "dana@example.org"));
-    const profile = screen.getByRole("combobox", { name: "Profile" });
+    const profile = screen.getByRole("button", { name: /^Account/ });
     expect(profile).toHaveTextContent("DA");
     expect(profile).toBeDisabled();
     expect(profile).toHaveAttribute("title", expect.stringContaining("Loading profiles"));
     shell.rerender(view(vi.fn(), { ...loading, current: "p1", here: "p1" }, false, null, "dana@example.org"));
     expect(profile).toHaveTextContent("?");
   });
+  it("keeps sign-out accessible while cached profiles are refreshing", async () => {
+    const change = vi.fn();
+    const signOut = vi.fn(async () => {});
+    render(view(change, { ...profiles, loading: true }, false, null, "dana@example.org", signOut));
+    const account = screen.getByRole("button", { name: "Account: Dana" });
+    account.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitem", { name: "Alex Doe" })).toBeDisabled();
+    const action = screen.getByRole("menuitem", { name: "Sign out" });
+    await waitFor(() => expect(action).toHaveFocus());
+    await userEvent.keyboard("{Escape}");
+    expect(account).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Sign out" })).toHaveFocus());
+    await userEvent.keyboard("{Enter}");
+    expect(signOut).toHaveBeenCalledOnce();
+    expect(change).not.toHaveBeenCalled();
+  });
   it("uses the existing switching callback and retains the current profile on failure", async () => {
     const change = vi.fn();
     const { rerender } = render(view(change));
-    const profile = screen.getByRole("combobox", { name: "Profile" });
+    const profile = screen.getByRole("button", { name: /^Account/ });
     expect(profile).toHaveTextContent("DA");
     await userEvent.click(profile);
-    await userEvent.click(screen.getByRole("option", { name: "Alex Doe" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Alex Doe" }));
     expect(change).toHaveBeenCalledWith("p1");
     rerender(view(change, profiles, false, "Could not switch profiles"));
     expect(profile).toHaveTextContent("DA");
@@ -48,15 +66,15 @@ describe("header profile switch", () => {
   it("prevents changing profiles while starting a call", async () => {
     const change = vi.fn();
     render(view(change, profiles, true));
-    const profile = screen.getByRole("combobox", { name: "Profile" });
+    const profile = screen.getByRole("button", { name: /^Account/ });
     expect(profile).toBeDisabled();
     await userEvent.click(profile);
-    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(change).not.toHaveBeenCalled();
   });
   it("shows unavailable profiles without inventing an account", () => {
     render(view(vi.fn(), { profiles: [], here: null, current: null }));
-    const profile = screen.getByRole("combobox", { name: "Profile" });
+    const profile = screen.getByRole("button", { name: /^Account/ });
     expect(profile).toBeDisabled();
     expect(profile).toHaveTextContent("?");
   });

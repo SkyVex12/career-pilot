@@ -35,7 +35,7 @@ it("edits shared window controls and refreshes after each change", async () => {
   const dialog = screen.getByRole("dialog", { name: "Quick settings" });
   expect(within(dialog).getByRole("region", { name: "Both windows" })).toBeInTheDocument();
   expect(screen.getByRole("slider", { name: "Transparency" })).toHaveValue("80");
-  expect(screen.getByRole("switch", { name: "Click-through" })).toHaveAccessibleDescription("Clicks pass through both windows. Ctrl+Shift+G turns it off.");
+  expect(screen.getByRole("switch", { name: "Click-through" })).toHaveAccessibleDescription("Turn off click-through Ctrl+Shift+G");
   await userEvent.click(screen.getByRole("switch", { name: "Keep on top" }));
   await waitFor(() => expect(screen.getByRole("switch", { name: "Keep on top" })).toHaveAttribute("aria-checked", "false"));
   await userEvent.click(screen.getByRole("switch", { name: "Click-through" }));

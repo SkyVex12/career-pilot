@@ -1,15 +1,17 @@
 import "./feature-pages.css";
-import { PersonalAI } from "./PersonalAI";
-import { Ask, openAsk, type AskEntry } from "./Ask";
+import * as RadixTabs from "@radix-ui/react-tabs";
+import { PersonalAI, type SessionMcpContext } from "./PersonalAI";
+import { Ask, ChatMark, openAsk, type AskEntry } from "./Ask";
 // Work: the companies the user works at (apart from the jobs they apply to), and per company a
 // daily work log, its engineering context (documents kept as searchable sections and facts,
 // with a box to test a question against them) and its facts.
 // Standup and meeting calls answer from these (the Call screen picks the company).
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api, rest, POLL_READ, type AskResult, type CompanyDocument, type DocumentDetail, type Employer, type MemoryItem, type Proposal, type WorkLog } from "./api";
 import { ACCEPT, TEXT_ACCEPT, plural, useOnShow, when } from "./shared";
 import { DataActivity, usePolling } from "./usePolling";
-import { Icon } from "./ui/Icon";
+import { Icon, type IconName } from "./ui/Icon";
+import { MotionDisclosure } from "./ui/MotionDisclosure";
 import { KIND_LABELS, QUESTION_TYPE_LABELS, byKind, itemDetails, itemLine, localDay } from "./workday";
 import {
   Badge,
@@ -26,20 +28,59 @@ import {
   ListRow,
   ListState,
   Menu,
-  PageHeader,
   Select,
   SkeletonList,
   Spinner,
-  Tabs,
   Textarea,
   required,
   useToast,
 } from "./ui";
 
-export function Work({ active = true, askEntry }: { active?: boolean; askEntry?: AskEntry | null }) {
+const workTabs = [
+  ["log", "Work log", "notebook"],
+  ["material", "Documents", "document"],
+  ["facts", "Saved facts", "layers"],
+  ["personal", "AI context", "plug"],
+] as const;
+
+function workActionLabel(icon: IconName, label: string) {
+  return <span className="rd-work-menu-label"><Icon name={icon} size={16} />{label}</span>;
+}
+
+function CompanyIllustration() {
+  return <svg className="rd-work-building" viewBox="0 0 120 64" width="120" height="64" fill="none"
+    strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+    <path className="rd-building-ground" d="M12 57h74l18-11M22 61h37" />
+    <g className="rd-building-wing">
+      <path d="m58 34 10-7h27l-10 7z" />
+      <path d="M58 34h27v21H58zm27 0 10-7v21l-10 7z" />
+      <path className="rd-building-glass" d="M67 40h4v4h-4zm9 0h4v4h-4z" />
+    </g>
+    <g className="rd-building-tower">
+      <path className="rd-building-roof" d="m31 18 11-8h29l-11 8z" />
+      <path className="rd-building-side" d="m60 18 11-8v39l-11 8z" />
+      <path className="rd-building-face" d="M31 18h29v39H31z" />
+      <path className="rd-building-glass" d="M37 25h5v5h-5zm10 0h5v5h-5zM37 35h5v5h-5zm10 0h5v5h-5z" />
+      <path d="M42 57V46h8v11m14-33 3-2m-3 11 3-2m-3 11 3-2" />
+    </g>
+  </svg>;
+}
+
+export function Work({ active = true, askEntry, onOpenMcp }: {
+  active?: boolean; askEntry?: AskEntry | null;
+  onOpenMcp?: (context: SessionMcpContext, trigger: HTMLButtonElement) => void;
+}) {
   const [asking, setAsking] = useState(false);
   const [askOpened, setAskOpened] = useState(false);
-  useEffect(() => { if (askEntry) { setAsking(true); setAskOpened(true); } }, [askEntry?.n]);
+  const [chatEntry, setChatEntry] = useState<AskEntry | null>(null);
+  const lastChatCompany = useRef<string | null | undefined>(undefined);
+  const entryNumber = useRef(0);
+  useEffect(() => {
+    if (!askEntry) return;
+    setChatEntry({ scope: askEntry.scope, n: ++entryNumber.current });
+    setAsking(true);
+    setAskOpened(true);
+  }, [askEntry?.n]);
   const [employers, setEmployers] = useState<Employer[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -64,6 +105,19 @@ export function Work({ active = true, askEntry }: { active?: boolean; askEntry?:
   useOnShow(active, load);
 
   const employer = employers?.find((e) => e.id === selected) ?? null;
+  const roleId = useId();
+  const headingId = useId();
+  const role = [employer?.title, employer?.team].filter(Boolean).join(" · ");
+  const toggleChat = () => {
+    const companyId = employer?.id ?? null;
+    if (asking) {
+      lastChatCompany.current = companyId;
+    } else if (!askOpened || lastChatCompany.current !== companyId) {
+      setChatEntry({ scope: companyId ? { kind: "company", id: companyId } : { kind: "auto" }, n: ++entryNumber.current });
+    }
+    setAskOpened(true);
+    setAsking(!asking);
+  };
   const archive = async (e: Employer) => {
     const to = e.status === "archived" ? "active" : "archived";
     try {
@@ -85,79 +139,78 @@ export function Work({ active = true, askEntry }: { active?: boolean; askEntry?:
   };
 
   return (
-    <div className="work-workspace feature-page">
-      <PageHeader
-        title="Work context"
-        hideTitle
-        actions={
-          <>
-            <Button variant={asking ? "ghost" : "primary"} onClick={() => { setAsking(v => !v); setAskOpened(true); }}>{asking ? "Back to work context" : "Ask a question"}</Button>
-            {!asking && !!employers?.length && (
-              <Button variant="secondary" onClick={() => setForm("add")}>
-                + Add company
-              </Button>
-            )}
-            {!asking && employer && (
-              <Menu
-                label="Company actions"
-                trigger="⋯"
-                items={[
-                  { label: "Edit company…", onSelect: () => setForm("edit") },
-                  { label: employer.status === "archived" ? "Unarchive" : "Archive", hint: "Archived companies are not offered for sessions", onSelect: () => archive(employer) },
-                  "separator",
-                  { label: "Delete all its data…", danger: true, onSelect: () => setDeleting(true) },
-                ]}
-              />
-            )}
-          </>
-        }
-      />
-      {askOpened && <div hidden={!asking}><Ask active={active && asking} entry={askEntry} /></div>}
+    <section className="work-workspace feature-page" aria-labelledby={headingId}>
+      <h1 id={headingId} className="ui-visually-hidden">Work context</h1>
+      {!asking && <header className="rd-work-head">
+        {employer && <div className="rd-work-company">
+          <span className="rd-work-company-mark"><Icon name="work" size={23} /></span>
+          <div className="rd-work-company-details">
+            <Select aria-label="Company" aria-describedby={role ? roleId : undefined} value={selected ?? ""} popupMinWidth={260} onChange={(e) => setSelected(e.target.value)}>
+              {employers?.map((e) => <option key={e.id} value={e.id}>
+                {e.name}{e.status === "archived" ? " (archived)" : e.current ? "" : " (past)"}
+              </option>)}
+            </Select>
+            {role && <span id={roleId} className="rd-work-role" title={role}><bdi>{role}</bdi></span>}
+          </div>
+        </div>}
+        <div className="rd-work-company-actions">
+          <Button variant="secondary" aria-label="Ask a question" icon={<ChatMark size={17} />} onClick={toggleChat}>Ask</Button>
+          {employer && <Menu
+            label="Company actions"
+            trigger={<Icon name="menu" size={18} />}
+            items={[
+              { label: workActionLabel("plus", "Add company"), onSelect: () => setForm("add") },
+              { label: workActionLabel("edit", "Edit company…"), onSelect: () => setForm("edit") },
+              { label: employer.status === "archived" ? workActionLabel("restore", "Unarchive") : workActionLabel("archive", "Archive"), hint: "Archived companies are not offered for sessions", onSelect: () => archive(employer) },
+              "separator",
+              { label: workActionLabel("trash", "Delete all its data…"), danger: true, onSelect: () => setDeleting(true) },
+            ]}
+          />}
+        </div>
+      </header>}
+      {askOpened && <div hidden={!asking}><Ask active={active && asking} entry={chatEntry} onBack={toggleChat} /></div>}
       <div hidden={asking}>
       {!employers && !error && <SkeletonList rows={3} label="Loading companies" />}
       {error && <Banner tone="danger" title={employers ? "Could not refresh your companies" : "Could not load your companies"} action={<Button size="sm" onClick={load}>Retry</Button>}>{error}</Banner>}
       {!employers ? null : employers.length === 0 ? (
         <EmptyState
-          icon={<Icon name="work" size={28} />}
-          title="Add the company you work at"
+          icon={<CompanyIllustration />}
+          title="Add your first company"
           action={
-            <Button variant="primary" onClick={() => setForm("add")}>
+            <Button variant="primary" icon={<Icon name="plus" size={15} />} onClick={() => setForm("add")}>
               Add company
             </Button>
           }
         />
       ) : (
-        <>
-          <div className="work-company">
-            <Field label="Company" inline>
-              <Select value={selected ?? ""} onChange={(e) => setSelected(e.target.value)}>
-                {employers.map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {e.name}
-                    {e.status === "archived" ? " (archived)" : e.current ? "" : " (past)"}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            {employer && <span className="ui-text-2 ui-truncate">{[employer.title, employer.team].filter(Boolean).join(" · ")}</span>}
-            {employer?.status === "archived" && <Badge tone="neutral">Archived</Badge>}
-          </div>
-          {employer && (
-            <Tabs
-              key={employer.id}
-              label="Company"
-              value={tab}
-              onChange={setTab}
-              items={[
-                { value: "log", label: "Work log", content: <DataActivity.Provider value={active && !asking && tab === "log"}><LogTab employer={employer} /></DataActivity.Provider> },
-                { value: "material", label: "Documents", count: employer.pending_proposals ?? 0, content: <DataActivity.Provider value={active && !asking && tab === "material"}><MaterialTab employer={employer} onDecided={load} /></DataActivity.Provider> },
-                { value: "facts", label: "Saved facts", content: <DataActivity.Provider value={active && !asking && tab === "facts"}><FactsTab employer={employer} /></DataActivity.Provider> },
-              ]}
-            />
-          )}
-        </>
+        employer && (
+          <RadixTabs.Root value={tab} onValueChange={setTab} className="ui-tabs rd-work-tabs">
+            <RadixTabs.List aria-label="Company" className="ui-tablist rd-work-tablist">
+              {workTabs.map(([value, label, icon]) => (
+                <RadixTabs.Trigger key={value} value={value} className="ui-tab">
+                  <Icon name={icon} size={17} /><span>{label}</span>
+                  {value === "material" && !!employer.pending_proposals && <span className="ui-tab-count">{employer.pending_proposals}</span>}
+                </RadixTabs.Trigger>
+              ))}
+            </RadixTabs.List>
+            <RadixTabs.Content value="log" className="ui-tabpanel">
+              <DataActivity.Provider value={active && !asking && tab === "log"}><LogTab key={employer.id} employer={employer} /></DataActivity.Provider>
+            </RadixTabs.Content>
+            <RadixTabs.Content value="material" className="ui-tabpanel">
+              <DataActivity.Provider value={active && !asking && tab === "material"}><MaterialTab key={employer.id} employer={employer} onDecided={load} /></DataActivity.Provider>
+            </RadixTabs.Content>
+            <RadixTabs.Content value="facts" className="ui-tabpanel">
+              <DataActivity.Provider value={active && !asking && tab === "facts"}><FactsTab key={employer.id} employer={employer} /></DataActivity.Provider>
+            </RadixTabs.Content>
+            <RadixTabs.Content forceMount value="personal" className="ui-tabpanel" hidden={tab !== "personal"}>
+              <PersonalAI companyName={employer.name} companyId={employer.id} onOpenMcp={onOpenMcp} />
+            </RadixTabs.Content>
+          </RadixTabs.Root>
+        )
       )}
-      {employers && <details className="work-personal-context feature-disclosure"><summary><span>Context from my AI</span><span className="work-personal-caption">Sync company facts and documents or prepare a private brief</span></summary><PersonalAI companyName={employer?.name} companyId={employer?.id} /></details>}
+      {employers && !employer && <details className="work-personal-context feature-disclosure">
+        <summary><Icon name="plug" size={17} />Context from my AI<Icon name="chevronDown" size={15} /></summary><PersonalAI onOpenMcp={onOpenMcp} />
+      </details>}
       </div>
       <EmployerForm
         open={form !== null}
@@ -185,7 +238,7 @@ export function Work({ active = true, askEntry }: { active?: boolean; askEntry?:
           Its work logs and attachments, documents, facts, and its standup and meeting sessions with their transcripts. This cannot be undone.
         </ConfirmDialog>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -290,17 +343,26 @@ function shiftDay(day: string, by: number): string {
   return localDay(d);
 }
 
+const journalDayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+
 function LogTab({ employer }: { employer: Employer }) {
   const [day, setDay] = useState(localDay());
   const [entries, setEntries] = useState<WorkLog[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [dirty, setDirty] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const drafts = useRef(new Map<string, { text: string; revision?: number; conflict: boolean; latest: string | null }>());
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const editAction = useRef<HTMLButtonElement>(null);
+  const moveFocus = useRef(false);
   const [draftRevision, setDraftRevision] = useState<number | undefined>(undefined);
   const [conflict, setConflict] = useState(false);
   const [latestLog, setLatestLog] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [panel, setPanel] = useState<"history" | "facts" | null>(null);
+  const dateInput = useRef<HTMLInputElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const toast = useToast();
 
@@ -317,6 +379,12 @@ function LogTab({ employer }: { employer: Employer }) {
   }, [load]);
   useOnShow(true, load);
   const entry = entries?.find((e) => e.day === day) ?? null;
+  const writing = entries !== null && (editing || !entry);
+  useEffect(() => {
+    if (!moveFocus.current) return;
+    (writing ? editor.current : editAction.current)?.focus({ preventScroll: true });
+    moveFocus.current = false;
+  }, [writing]);
   useEffect(() => {
     if (!dirty) { setText(entry?.text ?? ""); setDraftRevision(entry ? entry.revision : -1); }
   }, [entry?.text, entry?.revision, day]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -331,17 +399,42 @@ function LogTab({ employer }: { employer: Employer }) {
   }, 3000, entries?.some((e) => e.status === "extracting") ?? false, { key: employer.id });
 
   const go = (d: string) => {
+    if (busy) return;
+    setPanel(null);
+    if (d === day) return;
+    if (dirty) drafts.current.set(day, { text, revision: draftRevision, conflict, latest: latestLog });
+    const stored = drafts.current.get(d);
+    const saved = entries?.find(log => log.day === d);
     setDay(d);
-    setDirty(false);
-    setConflict(false); setLatestLog(null); setDraftRevision(-1);
+    setText(stored ? stored.text : saved?.text ?? "");
+    setDirty(Boolean(stored));
+    setEditing(Boolean(stored));
+    setConflict(stored?.conflict ?? false);
+    setLatestLog(stored?.latest ?? null);
+    setDraftRevision(stored ? stored.revision : saved ? saved.revision : -1);
+  };
+  const cancel = () => {
+    drafts.current.delete(day);
+    setText(entry?.text ?? "");
+    setDraftRevision(entry ? entry.revision : -1);
+    setDirty(false); setConflict(false); setLatestLog(null);
+    moveFocus.current = Boolean(entry);
+    setEditing(false);
+    if (!entry) editor.current?.focus();
+  };
+  const rememberSaved = (saved: WorkLog) => {
+    setEntries(current => [saved, ...(current ?? []).filter(item => item.id !== saved.id)]);
+    setDraftRevision(saved.revision); setConflict(false); setLatestLog(null); setDirty(false);
+    drafts.current.delete(day);
   };
   const save = async () => {
     if (!text.trim()) return;
     setBusy(true);
     try {
       const saved = await rest.putLog(employer.id, day, text, draftRevision);
-      setDraftRevision(saved.revision); setConflict(false); setLatestLog(null);
-      setDirty(false);
+      rememberSaved(saved);
+      moveFocus.current = true;
+      setEditing(false);
       await load();
       toast({ tone: "success", text: "Saved. Its facts are being read." });
     } catch (e) {
@@ -356,9 +449,9 @@ function LogTab({ employer }: { employer: Employer }) {
     try {
       if (dirty || !entry) {
         const saved = await rest.putLog(employer.id, day, text, draftRevision);
-        setDraftRevision(saved.revision);
+        rememberSaved(saved);
       }
-      setDirty(false);
+      setEditing(true);
       await api.uploadCompanyFile(`/employers/${employer.id}/logs/${day}/attachments`, f);
       await load();
     } catch (e) {
@@ -380,88 +473,111 @@ function LogTab({ employer }: { employer: Employer }) {
   };
 
   return (
-    <div className="work-log feature-work-log">
-      <div className="work-log-main">
-        <div className="work-day">
-          <IconButton label="Previous day" icon="‹" variant="subtle" onClick={() => go(shiftDay(day, -1))} />
-          <Input type="date" aria-label="Day" value={day} onChange={(e) => go(e.target.value || localDay())} />
-          <IconButton label="Next day" icon="›" variant="subtle" onClick={() => go(shiftDay(day, 1))} />
-          {day !== localDay() && (
-            <Button size="sm" variant="ghost" onClick={() => go(localDay())}>
-              Today
-            </Button>
-          )}
-          <span className="ui-spacer" />
-          {dirty ? <span className="work-unsaved" role="status">Unsaved changes</span> : entry && <LogStatus log={entry} />}
+    <div className="rd-journal">
+      <header className="rd-journal-head">
+        <div className="rd-journal-datebar">
+        <IconButton label="Previous day" icon={<Icon name="chevronRight" size={18} />} className="rd-work-previous" variant="subtle" disabled={busy} onClick={() => go(shiftDay(day, -1))} />
+        <label className="rd-journal-date">
+          <Icon name="calendar" size={19} />
+          <span aria-hidden="true">{new Date(day + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" })}</span>
+          <Icon name="chevronDown" size={14} />
+          <Input ref={dateInput} type="date" aria-label="Day" value={day} disabled={busy} onChange={(e) => go(e.target.value || localDay())} />
+        </label>
+        <IconButton label="Next day" icon={<Icon name="chevronRight" size={18} />} variant="subtle" disabled={busy} onClick={() => go(shiftDay(day, 1))} />
+        {day !== localDay() && <Button size="sm" variant="ghost" disabled={busy} onClick={() => go(localDay())}>Today</Button>}
         </div>
-        <Field label="What you worked on" hint="Tasks, decisions, blockers and next steps." hintMode="tooltip">
-          <Textarea
-            disabled={busy}
-            rows={10}
-            placeholder="What moved forward today? Add decisions, blockers, and what comes next."
-            value={text}
-            onChange={(e) => {
-              setText(e.target.value);
-              setDirty(true);
-            }}
-          />
-        </Field>
-        <div className="form-actions work-log-toolbar">
-          <input
-            ref={file}
-            type="file"
-            accept={ACCEPT}
-            hidden
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              e.target.value = "";
-              if (f) attach(f);
-            }}
-          />
-          <Button disabled={busy || !text.trim()} onClick={() => file.current?.click()} title={!text.trim() ? "Write the day's log first" : undefined}>
-            Attach a file…
-          </Button>
-          {entry && (
-            <Button variant="danger-ghost" onClick={() => setDeleting(true)}>
-              Delete this day…
-            </Button>
-          )}
-          <span className="ui-spacer" />
-          <Button variant="primary" disabled={conflict || !text.trim() || (!dirty && entry?.status !== "failed")} loading={busy} onClick={save}>
-            Save
-          </Button>
+        <div className="rd-journal-head-actions">
+          <Button size="sm" variant="ghost" icon={<Icon name="history" size={16} />} className="rd-journal-history-trigger"
+            aria-controls="work-journal-history" aria-expanded={panel === "history"}
+            onClick={() => setPanel(panel === "history" ? null : "history")}>Past entries</Button>
+          {entry && !writing && <Button ref={editAction} size="sm" variant="secondary" className="rd-journal-edit" icon={<Icon name="edit" size={16} />}
+            onClick={() => { moveFocus.current = true; setEditing(true); }}>Edit entry</Button>}
         </div>
+      </header>
+      <MotionDisclosure open={panel === "history"} id="work-journal-history">
+        <section className="rd-journal-panel" aria-label="Past entries">
+          <ListState items={entries} error={error} onRetry={load} loadingLabel="the work log" empty={<p className="ui-field-hint">No entries saved yet.</p>}>
+            {logs => <ul className="rd-journal-history">
+              {logs.map(log => {
+                const selected = log.day === day;
+                const preview = log.text.trimStart();
+                return <li key={log.id}>
+                  <button type="button" className="rd-journal-history-row" disabled={busy}
+                    aria-current={selected || undefined} onClick={() => {
+                      go(log.day);
+                      dateInput.current?.focus({ preventScroll: true });
+                    }}>
+                    <time dateTime={log.day}>{journalDayFormat.format(new Date(log.day + "T12:00:00"))}</time>
+                    <span className="rd-journal-preview">{preview.length > 200 ? preview.slice(0, 200).trimEnd() + "…" : preview}</span>
+                    <span className="rd-journal-status"><LogStatus log={log} short /></span>
+                    <Icon name={selected ? "check" : "chevronRight"} size={15} />
+                  </button>
+                </li>;
+              })}
+            </ul>}
+          </ListState>
+        </section>
+      </MotionDisclosure>
+      {error && <Banner tone="danger" title="Work log unavailable" action={<Button size="sm" onClick={load}>Retry</Button>}>{error}</Banner>}
+      {entries === null && !error && <SkeletonList rows={2} label="Loading the work log" />}
+      <div className="rd-journal-entry">
+        {entry && !writing && <article className="rd-journal-reading" aria-label="Journal entry"><p>{entry.text}</p>
+          {(entry.status === "failed" || entry.status === "extracting") && <LogStatus log={entry} />}
+        </article>}
+        {writing && <div className="rd-journal-compose">
+          <Textarea ref={editor} aria-label="Work log entry" disabled={busy} rows={4} placeholder="Write an entry for this day…" value={text}
+            onChange={e => { setText(e.target.value); setDirty(true); }} />
+          <div className="rd-journal-toolbar">
+            <input
+              ref={file}
+              type="file"
+              accept={ACCEPT}
+              hidden
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (f) attach(f);
+              }}
+            />
+            <Button variant="ghost" icon={<Icon name="paperclip" size={16} />} disabled={busy || entries === null || !text.trim()} onClick={() => file.current?.click()} title={!text.trim() ? "Write the day's log first" : undefined}>
+              Attach file
+            </Button>
+            {entry && (
+              <IconButton label="Delete this day…" icon={<Icon name="trash" size={16} />} variant="subtle" disabled={busy} onClick={() => setDeleting(true)} />
+            )}
+            <span className="ui-spacer" />
+            {(entry || dirty) && <Button size="sm" variant="ghost" disabled={busy} onClick={cancel}>Cancel</Button>}
+            <Button variant="primary" icon={<Icon name="check" size={16} />} disabled={entries === null || conflict || !text.trim() || (!dirty && entry?.status !== "failed")} loading={busy} onClick={save}>
+              Save
+            </Button>
+          </div>
+        </div>}
         {conflict && <Banner tone="warning" title="This work log changed" action={<Button size="sm" loading={busy} onClick={reloadConflict}>Load latest log</Button>}>Your draft is preserved. Load the saved version before saving again.</Banner>}
         {latestLog !== null && <Card title="Latest saved log"><p>Your draft is preserved above. Review the saved version before saving again.</p><div className="feature-prose">{latestLog || "No saved text."}</div></Card>}
         {entry && entry.attachments.length > 0 && (
           <ul className="work-files" aria-label="Attachments">
             {entry.attachments.map((a) => (
               <li key={a.id}>
-                <span aria-hidden="true">📎</span> <span className="ui-truncate">{a.name}</span> <span className="ui-muted">{Math.ceil(a.size_bytes / 1024)} KB</span>
-                <RemoveAttachment name={a.name} onRemove={() => rest.deleteCompanyDocument(employer.id, a.id).then(load)} />
+                <Icon name="paperclip" size={15} /> <span className="ui-truncate" title={a.name}>{a.name}</span> <span className="ui-muted">{Math.ceil(a.size_bytes / 1024)} KB</span>
+                {writing && <RemoveAttachment name={a.name} onRemove={() => rest.deleteCompanyDocument(employer.id, a.id).then(load)} />}
               </li>
             ))}
           </ul>
         )}
-        {entry?.items && entry.items.length > 0 && (
-          <Card title="From this day's log" inset>
-            <p className="ui-field-hint">Your log is kept as it is; fix anything that came out wrong.</p>
-            <Facts items={entry.items} onChanged={load} />
-          </Card>
-        )}
       </div>
-      <aside className="work-log-past" aria-label="Past entries">
-        <h2 className="ui-section-title">Past entries</h2>
-        <ListState items={entries} error={error} onRetry={load} loadingLabel="the work log" empty={<p className="work-past-empty">Your saved daily logs will appear here. Start with today’s progress.</p>}>
-          {(list) => (
-            <List label="Past entries">
-              {list.map((e) => (
-                <ListRow key={e.id} selected={e.day === day} onClick={() => go(e.day)} title={e.day} meta={e.text.split("\n")[0]} trailing={<LogStatus log={e} short />} />
-              ))}
-            </List>
-          )}
-        </ListState>
-      </aside>
+      <button type="button" className="rd-journal-facts-trigger" aria-controls="work-journal-facts"
+        aria-expanded={panel === "facts"} onClick={() => setPanel(panel === "facts" ? null : "facts")}>
+        <Icon name="layers" size={16} /><span>Extracted facts</span>
+        {Boolean(entry?.items?.length) && <span className="rd-journal-count">{entry?.items?.length}</span>}
+        <Icon name="chevronDown" size={14} />
+      </button>
+      <MotionDisclosure open={panel === "facts"} id="work-journal-facts">
+        <section className="rd-journal-panel" aria-label="Extracted facts">
+        {entry?.items?.length
+          ? <Facts items={entry.items} onChanged={load} />
+          : <p className="ui-field-hint">No facts for this date.</p>}
+        </section>
+      </MotionDisclosure>
       <ConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
@@ -469,8 +585,10 @@ function LogTab({ employer }: { employer: Employer }) {
         confirmLabel="Delete log"
         onConfirm={async () => {
           await rest.deleteLog(employer.id, day);
-          setText("");
-          setDirty(false);
+          drafts.current.delete(day);
+          setEntries(current => (current ?? []).filter(log => log.day !== day));
+          setText(""); setDirty(false); setEditing(false);
+          setConflict(false); setLatestLog(null); setDraftRevision(-1);
           await load();
         }}
       >
@@ -485,8 +603,9 @@ function RemoveAttachment({ name, onRemove }: { name: string; onRemove: () => Pr
   return (
     <>
       <IconButton label={`Remove ${name}`} icon="✕" size="sm" onClick={() => setOpen(true)} />
-      <ConfirmDialog open={open} onOpenChange={setOpen} title={`Remove ${name}?`} confirmLabel="Remove" onConfirm={onRemove}>
-        The file and the facts read from it are deleted.
+      <ConfirmDialog open={open} onOpenChange={setOpen} title="Remove attachment?" confirmLabel="Remove" onConfirm={onRemove}>
+        <strong className="rd-work-confirm-target">{name}</strong>
+        <p>The file and its extracted facts will be deleted.</p>
       </ConfirmDialog>
     </>
   );
@@ -514,7 +633,8 @@ function MaterialTab({ employer, onDecided }: { employer: Employer; onDecided: (
   const [busy, setBusy] = useState(false);
   const [writing, setWriting] = useState(false);
   const [confirm, setConfirm] = useState<{ title: string; body: string; label: string; run: () => Promise<unknown> } | null>(null);
-  const [detail, setDetail] = useState<CompanyDocument | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [guidelines, setGuidelines] = useState(false);
   const file = useRef<HTMLInputElement>(null);
   const toast = useToast();
 
@@ -566,137 +686,87 @@ function MaterialTab({ employer, onDecided }: { employer: Employer; onDecided: (
       toast({ tone: "error", text: String(e) });
     }
   };
-  const pendingDocs = (docs ?? []).filter((d) => proposals.some((p) => p.company_document_id === d.id));
+  const selectedDocument = (docs ?? []).find(doc => doc.id === selectedId) ?? null;
+  const pending = proposals.filter(proposal => proposal.company_document_id === selectedId);
 
   return (
-    <div className="ui-stack">
-      <div className="form-actions material-add">
-        <input
-          ref={file}
-          type="file"
-          accept={TEXT_ACCEPT}
-          multiple
-          hidden
-          onChange={async (e) => {
-            const files = Array.from(e.target.files ?? []);
-            e.target.value = "";
-            // One at a time: each is sealed and stored before the next starts.
-            for (const f of files) await upload(f);
-          }}
-        />
-        <Button onClick={() => file.current?.click()} loading={busy}>
-          Upload files…
-        </Button>
-        <Button onClick={() => setWriting(true)}>Write or paste text…</Button>
-        <span className="ui-field-hint">
-          Architecture and design documents, decision records, READMEs, diagrams as text, notes: Markdown or text, several at once. A file with the name of an earlier one replaces it.
-        </span>
-      </div>
-
-      <TestQuestion employer={employer} ready={(docs ?? []).some((d) => (d.sections ?? 0) > 0)} />
-
-      {pendingDocs.length > 0 && (
-        <section className="ui-section" aria-labelledby="review-title">
-          <h2 className="ui-section-title" id="review-title">
-            To review ({proposals.length})
-          </h2>
-          <div className="ui-stack">
-            {pendingDocs.map((d) => {
-              const mine = proposals.filter((p) => p.company_document_id === d.id);
-              return (
-                <Card
-                  key={d.id}
-                  title={<span className="ui-truncate">{d.name}</span>}
-                  actions={
-                    <>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() =>
-                          setConfirm({
-                            title: `Reject all ${plural(mine.length, "fact")} from ${d.name}?`,
-                            body: "None of them is kept. The document stays.",
-                            label: "Reject all",
-                            run: () => decide(() => rest.decideDocument(d.id, "reject")),
-                          })
-                        }
-                      >
-                        Reject all
-                      </Button>
-                      <Button size="sm" variant="primary" onClick={() => decide(() => rest.decideDocument(d.id, "approve"))}>
-                        Approve all {mine.length}
-                      </Button>
-                    </>
-                  }
-                >
-                  <ul className="proposals">
-                    {mine.map((p) => (
-                      <ProposalRow key={p.id} proposal={p} decide={decide} />
-                    ))}
-                  </ul>
-                </Card>
-              );
+    <div className="rd-work-files">
+      <header className="rd-file-toolbar">
+        <span className="rd-file-count">{docs ? plural(docs.length, "file") : ""}</span>
+        <div className="rd-file-add">
+          <input
+            ref={file}
+            type="file"
+            accept={TEXT_ACCEPT}
+            multiple
+            hidden
+            onChange={async event => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              for (const item of files) await upload(item);
+            }}
+          />
+          <Menu label="Add document" trigger={<><Icon name="plus" size={16} /><span>Add document</span></>}
+            items={[
+              { label: workActionLabel("upload", "Upload files…"), disabled: busy, onSelect: () => file.current?.click() },
+              { label: workActionLabel("edit", "Write or paste text…"), onSelect: () => setWriting(true) },
+              "separator",
+              { label: workActionLabel("document", "Upload guidelines"), onSelect: () => setGuidelines(true) },
+            ]}
+          />
+        </div>
+      </header>
+      <ListState items={docs} error={error} onRetry={load} loadingLabel="documents"
+        empty={<EmptyState icon={<Icon name="document" size={26} />} title="No documents yet">Add a Markdown or text file, or write a note.</EmptyState>}>
+        {list => (
+          <ul className="rd-file-list" aria-label="Documents">
+            {list.map(doc => {
+              const pendingCount = proposals.filter(proposal => proposal.company_document_id === doc.id).length;
+              let status = "Ready";
+              if (doc.status === "failed") status = "Could not read";
+              else if (doc.status === "ingesting") status = "Reading";
+              else if ((doc.sections ?? 0) === 0) status = "Waiting to be read";
+              return <li key={doc.id} className="rd-file-row">
+                <button type="button" className="rd-file-open" onClick={() => setSelectedId(doc.id)}>
+                  <span className="rd-file-icon"><Icon name="document" size={19} /></span>
+                  <span className="rd-file-name" title={doc.name}>{doc.name}</span>
+                  <span className="rd-file-state" data-status={doc.status}>
+                    {pendingCount > 0 && <span className="rd-file-pending"><Icon name="layers" size={13} />{pendingCount} to review</span>}
+                    {(pendingCount === 0 || doc.status === "failed" || doc.status === "ingesting") && <span>{status}</span>}
+                  </span>
+                  <Icon name="chevronRight" size={15} />
+                </button>
+              </li>;
             })}
-          </div>
-        </section>
-      )}
-
-      <section className="ui-section" aria-labelledby="docs-title">
-        <h2 className="ui-section-title" id="docs-title">
-          Documents
-        </h2>
-        <ListState items={docs} error={error} onRetry={load} loadingLabel="documents" empty={<EmptyState icon={<Icon name="document" size={28} />} title="No documents yet">Upload or paste the company's engineering documents, so standups and meetings can answer how things work and why.</EmptyState>}>
-          {(list) => (
-            <List label="Documents">
-              {list.map((d) => (
-                <ListRow
-                  key={d.id}
-                  title={d.name}
-                  fullTitle={d.name}
-                  meta={documentMeta(d)}
-                  trailing={
-                    d.status === "ingesting" ? (
-                      <Badge tone="warning">Reading</Badge>
-                    ) : d.status === "failed" ? (
-                      <Badge tone="danger">Could not read it</Badge>
-                    ) : (d.sections ?? 0) === 0 ? (
-                      <Badge tone="neutral">Waiting to be read</Badge>
-                    ) : (
-                      <Badge tone="success">
-                        {plural(d.sections ?? 0, "section")}, {plural(d.facts ?? 0, "fact")}
-                      </Badge>
-                    )
-                  }
-                  actions={
-                    <Menu
-                      label={`Actions for ${d.name}`}
-                      trigger="⋯"
-                      items={[
-                        { label: "What it gave…", onSelect: () => setDetail(d) },
-                        {
-                          label: "Delete…",
-                          danger: true,
-                          onSelect: () =>
-                            setConfirm({
-                              title: `Delete ${d.name}?`,
-                              body: "The document, its sections and the facts taken from it are deleted. Facts you edited stay.",
-                              label: "Delete document",
-                              run: () => decide(() => rest.deleteCompanyDocument(employer.id, d.id)),
-                            }),
-                        },
-                      ]}
-                    />
-                  }
-                />
-              ))}
-            </List>
-          )}
-        </ListState>
-      </section>
-
+          </ul>
+        )}
+      </ListState>
+      <details className="rd-file-question">
+        <summary><ChatMark size={16} />Test a question<Icon name="chevronDown" size={14} /></summary>
+        <TestQuestion employer={employer} ready={(docs ?? []).some(doc => (doc.sections ?? 0) > 0)} />
+      </details>
       <WriteText open={writing} onOpenChange={setWriting} upload={upload} />
-      <DocumentGave employer={employer} document={detail} onClose={() => setDetail(null)} />
-      <ConfirmDialog open={confirm !== null} onOpenChange={(o) => !o && setConfirm(null)} title={confirm?.title ?? ""} confirmLabel={confirm?.label ?? "OK"} onConfirm={() => confirm?.run()}>
+      <Dialog open={guidelines} onOpenChange={setGuidelines} title="Upload guidelines"
+        footer={<Button onClick={() => setGuidelines(false)}>Done</Button>}>
+        <p>Choose one or more Markdown or plain text files. Uploading a file with the same name replaces the previous version once the new file has been read.</p>
+      </Dialog>
+      {selectedDocument && <WorkDocumentReview key={selectedDocument.id} employer={employer} document={selectedDocument} pending={pending} decide={decide}
+        onClose={() => setSelectedId(null)}
+        onDelete={() => setConfirm({
+          title: `Delete ${selectedDocument.name}?`,
+          body: "Deletes the document, its sections and the facts extracted from it. Facts you edited stay.",
+          label: "Delete document",
+          run: () => decide(() => rest.deleteCompanyDocument(employer.id, selectedDocument.id)),
+        })}
+        onRejectAll={() => setConfirm({
+          title: `Reject all ${plural(pending.length, "fact")} from ${selectedDocument.name}?`,
+          body: "Rejects these suggestions and keeps the document.",
+          label: "Reject all",
+          run: () => decide(() => rest.decideDocument(selectedDocument.id, "reject")),
+        })}
+      />}
+      <ConfirmDialog open={confirm !== null} onOpenChange={open => !open && setConfirm(null)}
+        title={confirm?.title ?? ""} confirmLabel={confirm?.label ?? "OK"} onConfirm={() => confirm?.run()}>
         {confirm?.body}
       </ConfirmDialog>
     </div>
@@ -709,77 +779,65 @@ function documentMeta(d: CompanyDocument): string | undefined {
   return parts.filter(Boolean).join(" · ") || undefined;
 }
 
-/// What one file gave: the headings of its sections and the facts taken from it, each with
-/// what its kind carries (a decision's reason and what was rejected, a flow's steps).
-function DocumentGave({ employer, document, onClose }: { employer: Employer; document: CompanyDocument | null; onClose: () => void }) {
+/** Review pending facts and inspect the sections and approved facts from a single file. */
+function WorkDocumentReview({ employer, document, pending, decide, onClose, onDelete, onRejectAll }: {
+  employer: Employer;
+  document: CompanyDocument;
+  pending: Proposal[];
+  decide: (fn: () => Promise<unknown>) => Promise<void>;
+  onClose: () => void;
+  onDelete: () => void;
+  onRejectAll: () => void;
+}) {
   const [detail, setDetail] = useState<DocumentDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const id = document?.id;
+  const [retry, setRetry] = useState(0);
+  const id = document.id;
   useEffect(() => {
-    setDetail(null);
+    let current = true;
     setError(null);
-    if (!id) return;
-    let live = true;
-    rest
-      .companyDocument(employer.id, id)
-      .then((d) => live && setDetail(d))
-      .catch((e) => live && setError(String(e)));
-    return () => {
-      live = false;
-    };
-  }, [employer.id, id]);
+    rest.companyDocument(employer.id, id)
+      .then(data => { if (current) setDetail(data); })
+      .catch(cause => { if (current) setError(String(cause)); });
+    return () => { current = false; };
+  }, [employer.id, id, pending.length, document.status, retry]);
+  const metadata = documentMeta(document);
   return (
-    <Dialog
-      open={document !== null}
-      onOpenChange={(o) => !o && onClose()}
-      size="lg"
-      title={document ? `What ${document.name} gave` : ""}
-      footer={
-        <Button variant="primary" onClick={onClose}>
-          Done
-        </Button>
-      }
-    >
-      {error && <Banner tone="danger">{error}</Banner>}
-      {!detail && !error && <Spinner label="Loading what the file gave" />}
-      {detail && (
-        <div className="ui-stack doc-gave">
-          {detail.error && <Banner tone="warning">{detail.error}</Banner>}
-          <section aria-label="Sections">
-            <h3 className="ui-section-title">Sections searched during a session ({detail.sections})</h3>
-            {detail.headings.length === 0 ? (
-              <p className="ui-text-2">{detail.sections > 0 ? "The file has no headings; it is cut by paragraphs." : "None yet."}</p>
-            ) : (
-              <ul className="doc-headings">
-                {detail.headings.map((h) => (
-                  <li key={h}>{h}</li>
-                ))}
-              </ul>
-            )}
-          </section>
-          {detail.facts.length === 0 && <p className="ui-text-2">No facts yet. They appear once the file is read.</p>}
-          {byKind(detail.facts).map(([kind, list]) => (
-            <section key={kind} aria-label={KIND_LABELS[kind]}>
-              <h3 className="ui-section-title">
-                {KIND_LABELS[kind]} ({list.length})
-              </h3>
-              <ul className="doc-facts">
-                {list.map((item) => (
-                  <li key={item.id}>
-                    <span>{itemLine(item)}</span>
-                    {itemDetails(item).map((line) => (
-                      <span key={line} className="ui-text-2">
-                        {line}
-                      </span>
-                    ))}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ))}
-          <p className="ui-field-hint">Edit or remove a fact under Facts.</p>
-        </div>
-      )}
+    <Dialog open onOpenChange={open => !open && onClose()} size="lg"
+      title={<span className="rd-file-heading"><Icon name="document" size={20} />{document.name}</span>}
+      footer={<div className="rd-file-footer"><Button size="sm" variant="danger-ghost" onClick={onDelete} icon={<Icon name="trash" size={15} />}>Delete document</Button>
+        <Button variant="primary" onClick={onClose}>Done</Button></div>}>
+      <div className="rd-file-review">
+        {metadata && <p className="rd-file-meta">{metadata}</p>}
+        {pending.length > 0 && <section aria-label="Suggested facts">
+          <div className="rd-review-bar"><h3>{pending.length} to review</h3><div>
+            <Button size="sm" variant="ghost" onClick={onRejectAll}>Reject all</Button>
+            <Button size="sm" onClick={() => void decide(() => rest.decideDocument(id, "approve"))}>Approve all {pending.length}</Button>
+          </div></div>
+          <ul className="proposals">{pending.map(proposal => <ProposalRow key={proposal.id} proposal={proposal} decide={decide} />)}</ul>
+        </section>}
+        {error && <Banner tone="danger" action={<Button size="sm" onClick={() => setRetry(n => n + 1)}>Retry</Button>}>{error}</Banner>}
+        {!detail && !error && <Spinner label="Loading document contents" />}
+        {detail && <div className="rd-file-contents">
+          {detail.error && detail.error !== document.error && <Banner tone="warning">{detail.error}</Banner>}
+          <details className="rd-file-sections">
+            <summary><Icon name="layers" size={16} />{plural(detail.sections, "searchable section")}<Icon name="chevronDown" size={14} /></summary>
+            {detail.headings.length ? <ul className="doc-headings">{detail.headings.map(h => <li key={h}>{h}</li>)}</ul>
+              : <p className="ui-text-2">{detail.sections ? "This file is split by paragraph." : "No sections yet."}</p>}
+          </details>
+          <details className="rd-file-sections">
+            <summary><Icon name="notebook" size={16} />{plural(detail.facts.length, "extracted fact")}<Icon name="chevronDown" size={14} /></summary>
+            {detail.facts.length === 0 ? <p className="ui-text-2">No facts yet.</p> : <>
+              {byKind(detail.facts).map(([kind, list]) => <section key={kind} aria-label={KIND_LABELS[kind]}>
+                <h4>{KIND_LABELS[kind]} ({list.length})</h4><ul className="doc-facts">{list.map(item => <li key={item.id}>
+                  <span>{itemLine(item)}</span>{itemDetails(item).map(line => <span key={line} className="ui-text-2">{line}</span>)}
+                </li>)}</ul>
+              </section>)}
+              <p className="ui-field-hint">Edit or remove a fact under Facts.</p>
+            </>}
+          </details>
+        </div>}
+      </div>
     </Dialog>
   );
 }
@@ -978,7 +1036,7 @@ function FactsTab({ employer }: { employer: Employer }) {
   }, [load]);
   useOnShow(true, load);
   return (
-    <div className="ui-stack">
+    <div className="ui-stack rd-work-facts">
       <p className="ui-field-hint">What standups and meetings at {employer.name} can draw on. Work logs add to it; documents add what you approve.</p>
       <ListState items={items} error={error} onRetry={load} loadingLabel="facts" empty={<EmptyState icon={<Icon name="layers" size={28} />} title="No facts yet">Write a work log or upload a document.</EmptyState>}>
         {(list) => <Facts items={list} onChanged={load} />}
@@ -1021,14 +1079,15 @@ function Facts({ items, onChanged }: { items: MemoryItem[]; onChanged: () => voi
       <ConfirmDialog
         open={removing !== null}
         onOpenChange={(o) => !o && setRemoving(null)}
-        title={`Remove "${removing?.title ?? ""}"?`}
+        title="Remove fact?"
         confirmLabel="Remove fact"
         onConfirm={async () => {
           if (removing) await rest.archiveMemory(removing.id);
           onChanged();
         }}
       >
-        Standups and meetings stop using it.
+        <strong className="rd-work-confirm-target">{removing?.title}</strong>
+        <p>Standups and meetings will stop using this fact.</p>
       </ConfirmDialog>
     </div>
   );

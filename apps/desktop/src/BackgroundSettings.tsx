@@ -29,7 +29,7 @@ function detectionMessage(value: DetectionStatus): string {
   };
   return messages[value.state] || "Detection status is unavailable. Check again to retry.";
 }
-export function BackgroundSettings() {
+export function BackgroundSettings({ diagnostics = false }: { diagnostics?: boolean } = {}) {
   const [value, setValue] = useState<BackgroundStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -86,11 +86,11 @@ export function BackgroundSettings() {
   };
   return <div className="background-settings ui-stack">
     {error && <Banner tone="danger" title="Change could not be saved">{error}</Banner>}
-    <Card title="Startup"><div className="settings-rows">
+    {!diagnostics && <Card title="Startup"><div className="settings-rows">
       <Switch label="Launch at login" hint={value.launch_at_login_supported ? "Open quietly when you sign in to your computer." : "Startup at login is unavailable in this build."} checked={value.preferences.launch_at_login} disabled={busy || !value.launch_at_login_supported} onChange={on => void save({ launch_at_login: on })} />
       <Switch label="Keep running in the background" hint="Keep call suggestions available after closing the window." checked={value.preferences.keep_running} disabled={busy} onChange={on => void save({ keep_running: on })} />
-    </div></Card>
-    <Card title="Call suggestions" actions={<Badge tone="neutral" icon={false}>Experimental</Badge>}><div className="ui-stack">
+    </div></Card>}
+    <Card title={diagnostics ? "Call detection" : "Call suggestions"} actions={!diagnostics && <Badge tone="neutral" icon={false}>Experimental</Badge>}><div className="ui-stack">
       <p className="ui-field-hint">Get a prompt for calls in any supported app. You choose when to start assistance.</p>
       {value.call_detection_available && !value.accessibility_required && <p className="ui-field-hint">In Google Meet, CoRuby shows one prompt as soon as it detects Chrome using the microphone with the microphone button and “Join now”, “Ask to join”, or “Leave call” visible. The prompt closes after 20 seconds. Detection checks button labels and microphone activity locally, without capturing your screen or recording audio.</p>}
       {value.accessibility_required && <><Button disabled={busy} onClick={()=>{setBusy(true);void invoke<boolean>("background_request_permissions").then(granted=>setError(granted ? null : "Enable notifications and Accessibility in System Settings, then return here.")).catch(e=>setError(String(e))).finally(()=>setBusy(false));}}>Allow macOS call suggestions</Button><p className="ui-field-hint">Accessibility reads call controls only. Notifications use macOS permissions and Focus settings. No screen recording permission is needed.</p></>}
@@ -98,14 +98,31 @@ export function BackgroundSettings() {
         <Switch label="Suggest assistance for detected calls" checked={value.preferences.call_suggestions ?? false} disabled={busy || !value.call_detection_available} onChange={on => void save({ call_suggestions: on })} />
         <Switch label={isWindows() ? "Pause notifications" : "Pause call suggestions"} checked={value.preferences.suggestions_paused} disabled={busy || (!isWindows() && !value.call_detection_available)} onChange={on => void save({ suggestions_paused: on })} />
       </div>
-      {isWindows() && <div className="detection-check">
+      {!diagnostics && isWindows() && <div className="detection-check">
         <Button size="sm" loading={testing} disabled={busy || testing || value.preferences.suggestions_paused} onClick={() => void testNotification()}>Test notification</Button>
         <p className="ui-field-hint" aria-live="polite">{testResult || "Reminders appear 15, 10, and 5 minutes before timed events. Notifications pause during sessions."}</p>
       </div>}
-      <div className="detection-check"><Button size="sm" loading={checking} disabled={busy || checking} onClick={() => void checkDetection()}>{checking ? "Checking..." : "Check detection"}</Button><p className="ui-field-hint">Check the current call and notification status.</p></div>
-      {detectionError ? <Banner tone="danger">{detectionError}</Banner> : detection && <Banner tone={detection.state === "error" || detection.state === "notifications_suppressed" ? "warning" : "neutral"}>{detectionMessage(detection)}{detection.diagnostics?.inspection_limited && " The call controls could not all be checked. Keep the call window visible and check again."}</Banner>}
-      <details className="ui-disclosure"><summary>Detection support</summary><div className="ui-disclosure-body"><p className="ui-field-hint">{value.limitation}</p></div></details>
-      <HushedDetectionSettings preferences={value.preferences.hushed} defaultAdb={value.hushed_adb_default} supported={value.hushed_supported ?? false} disabled={busy} detection={detection?.hushed} onSave={preferences => save({ hushed: preferences })} />
+      {diagnostics && <>
+        <div className="detection-check">
+          <Button size="sm" loading={checking} disabled={busy || checking} onClick={() => void checkDetection()}>
+            {checking ? "Checking..." : "Check detection"}
+          </Button>
+        </div>
+        {detectionError ? <Banner tone="danger">{detectionError}</Banner> : detection && (
+          <Banner tone={detection.state === "error" || detection.state === "notifications_suppressed" ? "warning" : "neutral"}>
+            {detectionMessage(detection)}
+            {detection.diagnostics?.inspection_limited && " The call controls could not all be checked. Keep the call window visible and check again."}
+          </Banner>
+        )}
+        {value.limitation && <details className="ui-disclosure">
+          <summary>Detection support</summary>
+          <div className="ui-disclosure-body"><p className="ui-field-hint">{value.limitation}</p></div>
+        </details>}
+        <HushedDetectionSettings
+          preferences={value.preferences.hushed} defaultAdb={value.hushed_adb_default} supported={value.hushed_supported ?? false}
+          disabled={busy} detection={detection?.hushed} onSave={preferences => save({ hushed: preferences })}
+        />
+      </>}
     </div></Card>
   </div>;
 }

@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { emit, listen } from "@tauri-apps/api/event";
 import { mockWindows } from "@tauri-apps/api/mocks";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Numbered, ShotView, UiEvent } from "../src/api";
 import Overlay from "../src/Overlay";
 import { CodingBar } from "../src/CodingBar";
@@ -257,11 +257,15 @@ describe("the approved overlay interactions", () => {
     expect(ipc.calls).toContainEqual(expect.objectContaining({ cmd: "set_spoken_language", args: expect.objectContaining({ language: "vi" }) }));
   });
 
-  it("keeps internal dropdown scrolling usable and dismisses on document scroll or window blur", async () => {
+  it("keeps internal scrolling usable and dismisses when the anchor moves or the window blurs", async () => {
     start();
     await userEvent.click(screen.getByRole("button", { name: "Quick settings" }));
     fireEvent.scroll(screen.getByRole("dialog", { name: "Quick settings" }));
     expect(screen.getByRole("dialog", { name: "Quick settings" })).toBeVisible();
+    fireEvent.scroll(document);
+    expect(screen.getByRole("dialog", { name: "Quick settings" })).toBeVisible();
+    const gear = screen.getByRole("button", { name: "Quick settings" });
+    vi.spyOn(gear, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 24, 32, 32));
     fireEvent.scroll(document);
     expect(screen.queryByRole("dialog", { name: "Quick settings" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Assistants" }));

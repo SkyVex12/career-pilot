@@ -1,0 +1,272 @@
+/* The calendar owns the schedule. Only the form body scrolls inside the desktop window. */
+.rd-calendar-back.ui-btn {
+  justify-self: start;
+  width: max-content;
+  min-height: 32px;
+  gap: 5px;
+  padding-inline: 4px 8px;
+  margin-inline-start: -4px;
+  color: var(--text-2);
+}
+.rd-calendar-back .ui-symbol { transform: rotate(180deg); }
+.rd-cal-heading > .rd-calendar-back { margin-block-end: 8px; }
+.rd-appointment-page {
+  container: scheduler / inline-size;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.rd-appointment-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
+.rd-appointment-content {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 720px;
+  margin-inline: auto;
+  padding: clamp(12px, 2vh, 22px) clamp(16px, 3.5vw, 36px) 20px;
+}
+.rd-appointment-content > h1 {
+  margin: 6px 0 15px;
+  color: var(--text);
+  font-size: clamp(24px, 3vw, 31px);
+  line-height: 1.14;
+  font-weight: 660;
+  letter-spacing: -.035em;
+}
+.rd-appointment-form, .rd-appointment-form > section { display: grid; min-width: 0; gap: 13px; }
+.rd-appointment-form .calendar-appointment-times { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; margin: 0; }
+.rd-appointment-form .ui-field { min-width: 0; margin: 0; }
+.rd-appointment-form .ui-input { box-sizing: border-box; width: 100%; min-width: 0; }
+.rd-booking-context {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin-top: 17px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.rd-booking-context > h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  font-size: var(--text-md, 15px);
+  font-weight: 620;
+  color: var(--text);
+}
+.rd-booking-context > h2 .ui-symbol { color: var(--accent); }
+#root .desktop-workspace .rd-booking-context .ss-calendar-context {
+  & .call-type-picker > legend, & .call-context-selection .call-row-label { margin:0 0 5px; padding:0; }
+  & .call-type-options { display:inline-flex; align-items:center; gap:3px; width:max-content; max-width:100%; padding:3px; border-radius:8px; background:var(--surface-sunken); }
+  & .call-type-option { display:flex; align-items:center; justify-content:center; position:relative; gap:7px; width:auto; min-width:85px; min-height:32px; padding:4px 13px; border:1px solid transparent; border-radius:6px; color:var(--text-2); background:transparent; }
+  & .call-type-option > span { flex:none; }
+  & .call-type-option > .ui-symbol { width:17px; height:17px; stroke-width:1.8; }
+  & .call-type-option:has(input:checked) { color:var(--text); background:var(--surface-2); border-color:var(--border-strong); box-shadow:var(--shadow-1); }
+  & .call-type-option:has(input:checked) .ui-symbol { color:var(--accent); }
+  & .call-type-option input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; }
+  & .call-type-option:has(input:focus-visible) { outline:2px solid var(--focus); outline-offset:1px; }
+}
+@container scheduler (min-width:540px) {
+  #root .desktop-workspace .rd-booking-context .ss-calendar-context .call-context-top {
+    display:grid; grid-template-columns:minmax(190px,max-content) minmax(0,1fr); align-items:start; gap:16px;
+    & > .call-type-picker { grid-area:1 / 1; width:max-content; max-width:100%; }
+    & > .call-context-selection { grid-area:1 / 2; min-width:0; }
+  }
+}
+.rd-booking-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 16px;
+  flex: none;
+  border-top: 1px solid var(--border);
+  padding: 10px max(clamp(16px, 3.5vw, 36px), calc((100% - 648px) / 2));
+  background: var(--bg);
+}
+.rd-booking-footer > .ui-btn { min-height: 38px; }
+@media (min-width: 720px) {
+  /* The editor includes the action row shared with the sidebar Account divider. */
+  .session-window > .ss-calendar:not([hidden]) { grid-row: setup / version; }
+  .rd-appointment-page > .rd-booking-footer {
+    align-items: center;
+    padding-block: var(--space-1);
+  }
+  .rd-appointment-page > .rd-booking-footer > .ui-btn { min-height: var(--control-h-md); }
+}
+.rd-appointment-duration {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-end: auto;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+@container scheduler (max-width: 460px) {
+  .rd-appointment-form .calendar-appointment-times { grid-template-columns: minmax(0,1fr); }
+  .rd-appointment-content > h1 { margin-block: 6px 14px; }
+  .rd-appointment-form, .rd-appointment-form > section { gap: 14px; }
+}
+@media (pointer: coarse) {
+  .rd-calendar-back.ui-btn, .rd-booking-footer > .ui-btn, .rd-appointment-form .ui-input { min-height: 44px; }
+  #root .desktop-workspace .rd-booking-context .ss-calendar-context .call-type-option { min-height:44px; }
+}
+
+.rd-calendar-setup {
+  --rd-cal-gutter: clamp(16px, 2.8vw, 34px);
+  container: calendar-setup / inline-size;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  color: var(--text);
+  text-align: start;
+}
+.rd-cal-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  padding: 19px var(--rd-cal-gutter) 16px;
+  border-bottom: 1px solid var(--border);
+}
+.rd-cal-calendar-icon {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--accent);
+}
+.rd-cal-heading { min-width: 0; }
+.rd-cal-heading p { margin: 0 0 2px; font-size: var(--text-xs); color: var(--text-2); }
+.rd-cal-heading h1 { margin: 0; font-size: var(--text-xl, 21px); line-height: 1.24; font-weight: 650; overflow-wrap: anywhere; }
+.rd-cal-scroll {
+  flex: 1 1 auto;
+  overflow: auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 18px var(--rd-cal-gutter) 24px;
+}
+.rd-cal-scroll > .call-notices:not(:empty) { margin-bottom: 12px; }
+.rd-cal-columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 17px; max-width: 1120px; }
+.rd-cal-schedule { min-width: 0; }
+.rd-cal-schedule > section { display: grid; gap: 12px; }
+.rd-cal-schedule .calendar-appointment-times { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 0; }
+.rd-cal-schedule .ui-field { min-width: 0; margin: 0; }
+.rd-cal-schedule input { box-sizing: border-box; width: 100%; min-width: 0; }
+.rd-cal-setup-options { min-width: 0; align-self: start; }
+.rd-cal-fold { border-block-start: 1px solid var(--border); }
+.rd-cal-fold:last-child { border-block-end: 1px solid var(--border); }
+.rd-cal-fold > summary {
+  display: grid;
+  grid-template-columns: 19px minmax(0, auto) minmax(0, 1fr) 16px;
+  align-items: center;
+  gap: 9px;
+  min-height: 44px;
+  padding: 4px 6px;
+  color: var(--text);
+  cursor: pointer;
+  list-style: none;
+  border-radius: 4px;
+}
+.rd-cal-fold > summary::-webkit-details-marker { display: none; }
+.rd-cal-fold > summary:hover { background: transparent; }
+.rd-cal-fold > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rd-cal-fold-label { font-size: var(--text-sm); font-weight: 600; }
+.rd-cal-fold-value {
+  min-width: 0;
+  justify-self: end;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: var(--text-xs);
+}
+.rd-cal-fold > summary > svg { color: var(--text-2); flex: none; }
+.rd-cal-fold > summary > :last-child { grid-column: 4; }
+.rd-cal-fold[open] > summary > :last-child { transform: rotate(180deg); }
+.rd-cal-fold-body { padding: 7px 5px 14px; }
+.rd-cal-event-context { padding: 0 0 16px; }
+.rd-cal-event-context h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 13px;
+  font-size: var(--text-md, 15px);
+  font-weight: 620;
+}
+.rd-cal-setup-options .call-setup-fields { display: flex; flex-direction: column; gap: 13px; }
+.rd-cal-setup-options .call-context-top { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+.rd-cal-setup-options .call-context-selection { min-width: 0; }
+.rd-cal-setup-options .call-application-row, .rd-cal-setup-options .call-company-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.rd-cal-setup-options .call-customize { display: grid; gap: 10px; min-width: 0; }
+.rd-cal-setup-options .customize-group { min-width: 0; }
+.rd-cal-setup-options .call-transcript-consent {
+  justify-content: flex-start;
+  margin-top: 12px;
+  padding: 9px 0 0;
+  border-top: 1px solid var(--border);
+  text-align: start;
+}
+.rd-cal-setup-options .audio-summary { padding: 0; border: none; margin: 0; }
+.rd-cal-setup-options .audio-line { display: flex; flex-wrap: wrap; gap: 10px; }
+.rd-cal-setup-options :is(.devices-inline, .audio-devices) { width: 100%; min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 10px; }
+.rd-cal-setup-options .audio-line > .ui-btn { margin: 0; width: auto; min-width: 72px; }
+.rd-cal-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px var(--rd-cal-gutter);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+.rd-cal-finish { display: flex; gap: 8px; flex: none; margin-inline-start: auto; }
+.rd-cal-actions .ui-btn { min-height: 34px; }
+.rd-cal-save { min-width: 114px; }
+.rd-cal-actions .rd-cal-remove { color: var(--text-2); }
+.rd-cal-actions .rd-cal-remove:hover { color: var(--danger); }
+@container calendar-setup (min-width: 810px) {
+  .rd-cal-columns:has(.rd-cal-schedule) { grid-template-columns: minmax(0, .94fr) minmax(0, 1.06fr); gap: 26px; }
+  .rd-cal-columns:has(.rd-cal-schedule) .rd-cal-setup-options { border-inline-start: 1px solid var(--border); padding-inline-start: 24px; }
+  .rd-cal-columns:has(.rd-cal-schedule) .rd-cal-fold:first-child { border-block-start: 0; }
+  .rd-cal-columns:not(:has(.rd-cal-schedule)) .rd-cal-setup-options { max-width: 850px; }
+  .rd-cal-event-context .call-context-top { display: grid; grid-template-columns: minmax(210px, .8fr) minmax(0, 1.3fr); gap: 20px; }
+  .rd-cal-event-context .call-context-top > * { grid-column: auto; }
+}
+@container calendar-setup (max-width: 460px) {
+  .rd-cal-header { padding-block: 12px; gap: 9px; }
+  .rd-cal-calendar-icon { width: 32px; height: 32px; }
+  .rd-cal-scroll { padding-block: 12px 16px; }
+  .rd-cal-schedule .calendar-appointment-times { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .rd-cal-actions { flex-wrap: wrap; }
+  .rd-cal-actions .ui-btn { padding-inline: 9px; }
+  .rd-cal-fold > summary { gap: 6px; }
+  .rd-cal-fold-value { font-size: var(--text-xs); }
+}
+@media (pointer: coarse) {
+  .rd-cal-actions .ui-btn, .rd-cal-fold > summary { min-height: 44px; }
+}
+
+/* Keep the event options and save bar together at the installed window height. */
+@media (max-height: 620px) {
+  .rd-calendar-setup:not([data-local]) .rd-cal-header { padding-block: 12px; }
+  .rd-calendar-setup:not([data-local]) .rd-cal-scroll { padding-block: 12px 8px; }
+  .rd-calendar-setup:not([data-local]) .rd-cal-event-context { padding-bottom: 7px; }
+  .rd-calendar-setup:not([data-local]) .rd-cal-event-context h2 { margin-bottom: 7px; }
+  #root .desktop-workspace .rd-calendar-setup:not([data-local]) .ss-calendar-context .call-context-top { gap: 8px; }
+}

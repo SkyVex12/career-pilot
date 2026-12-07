@@ -32,6 +32,13 @@ function routes() {
 }
 const wrap = (props: React.ComponentProps<typeof Applications> = {}) => render(<ToastProvider><Applications {...props} /></ToastProvider>);
 
+const roleMock = "Start mock interview for Backend engineer at Northwind";
+const generalMock = "Start general mock interview";
+async function openApplication() {
+  await userEvent.click(await screen.findByRole("button", { name: /^Northwind Backend engineer/ }));
+  return within(await screen.findByRole("region", { name: "Application" }));
+}
+
 describe("Interview prep workspace", () => {
   const interviewSession = {
     id: "mock-1", status: "answering", setup: { topic: "General interview preparation" },
@@ -58,12 +65,9 @@ describe("Interview prep workspace", () => {
   ])("starts a $entry mock interview from its entry button with one click", async ({ application, topic }) => {
     mockInterviewRoutes(application !== null);
     render(<StrictMode><ToastProvider><CatalogProvider enabled><Applications /></CatalogProvider></ToastProvider></StrictMode>);
-    await screen.findByRole("heading", { name: application ? "Northwind" : "No applications yet" });
-    const launch = screen.getByRole("button", { name: "Mock interview" });
+    const launch = await screen.findByRole("button", { name: application ? roleMock : generalMock });
     expect(launch).toHaveAccessibleDescription(/transcript/i);
-    const privacy = screen.getByRole("button", { name: "About mock interview privacy" });
-    expect(screen.queryByRole("tooltip")).toBeNull();
-    await userEvent.hover(privacy);
+    await userEvent.hover(launch);
     expect(await screen.findByRole("tooltip")).toHaveTextContent(/audio is discarded after transcription/i);
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("tooltip")).toBeNull();
@@ -82,21 +86,20 @@ describe("Interview prep workspace", () => {
   it.each([true, false])("disables the mock interview entry during a real call (selected application: %s)", async withRole => {
     mockInterviewRoutes(withRole);
     wrap({ running: true });
-    await screen.findByRole("heading", { name: withRole ? "Northwind" : "No applications yet" });
-    const launch = screen.getByRole("button", { name: "Mock interview" });
+    const launch = await screen.findByRole("button", { name: withRole ? roleMock : generalMock });
     expect(launch).toBeDisabled();
     await userEvent.click(launch);
     expect(ipc.apiCalls("POST")).toHaveLength(0);
   });
 
-  it("opens a completed interview in session history and keeps a single mock interview entry in prep", async () => {
+  it("opens a completed mock interview from its application in session history", async () => {
     mockInterviewRoutes(true);
     const onReviewMock = vi.fn();
     ipc.api("POST", /^\/practice\/sessions\/mock-1\/actions$/, () => ({ ...interviewSession, status: "finished" }));
     wrap({ onReviewMock });
-    await screen.findByRole("heading", { name: "Northwind" });
+    await screen.findByRole("button", { name: roleMock });
     expect(screen.queryByRole("button", { name: /interview history/i })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Mock interview" }));
+    await userEvent.click(screen.getByRole("button", { name: roleMock }));
     await userEvent.click(await screen.findByRole("button", { name: "End interview" }));
     await waitFor(() => expect(onReviewMock).toHaveBeenCalledExactlyOnceWith("mock-1"));
     expect(screen.queryByRole("combobox", { name: /history/i })).toBeNull();
@@ -105,10 +108,10 @@ describe("Interview prep workspace", () => {
 
   it("keeps the application, resume and job description together without nested tabs", async () => {
     routes(); wrap();
-    expect(await screen.findByRole("heading", { name: "Northwind" })).toBeInTheDocument();
+    const application = await openApplication();
+    expect(application.getByRole("heading", { name: "Backend engineer" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Interview prep" })).toHaveClass("ui-visually-hidden");
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
-    const application = within(screen.getByRole("region", { name: "Application" }));
     expect(application.getByRole("heading", { name: "Resume" })).toBeInTheDocument();
     expect(application.getByText("Northwind backend.pdf")).toBeInTheDocument();
     expect(application.getByRole("heading", { name: "Job description" })).toBeInTheDocument();
@@ -119,10 +122,12 @@ describe("Interview prep workspace", () => {
     await userEvent.click(application.getByRole("button", { name: "Application actions" }));
     expect(await screen.findByRole("menuitem", { name: /Delete application/ })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: /Schedule interview/ })).not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(application.getByRole("button", { name: "Applications" }));
     expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Northwind backend.pdf")).toBeInTheDocument();
   });
   it("changes the paired resume inside the application and refreshes its summary", async () => {
-    routes(); wrap();
+    routes(); wrap(); await openApplication();
     await userEvent.click(await screen.findByRole("button", { name: "Change resume" }));
     await userEvent.click(screen.getByRole("combobox", { name: "Resume for this application" }));
     await userEvent.click(screen.getByRole("option", { name: "Default: Alex general.pdf" }));
@@ -130,7 +135,7 @@ describe("Interview prep workspace", () => {
     expect(within(screen.getByRole("region", { name: "Resume" })).getByText("Alex general.pdf")).toBeInTheDocument();
   });
   it("edits the job description inline and returns to the saved document", async () => {
-    routes(); wrap();
+    routes(); wrap(); await openApplication();
     await userEvent.click(await screen.findByRole("button", { name: "Edit job description" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Job description" }), { target: { value: "Build reliable routing tools." } });
     await userEvent.click(screen.getByRole("button", { name: "Save description" }));
@@ -139,7 +144,7 @@ describe("Interview prep workspace", () => {
     expect(ipc.apiCalls("PATCH")[0].body).toEqual({ jd_text: "Build reliable routing tools." });
   });
   it("saves notes without overwriting identity or resume pairing", async () => {
-    routes(); wrap(); await userEvent.click(await screen.findByRole("button", { name: "Edit notes" }));
+    routes(); wrap(); await openApplication(); await userEvent.click(await screen.findByRole("button", { name: "Edit notes" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Session notes" }), { target: { value: "Mention cross-team work." } });
     await userEvent.click(screen.getByRole("button", { name: "Save notes" }));
     expect(await screen.findByText("Mention cross-team work.")).toBeInTheDocument();
@@ -153,7 +158,7 @@ describe("Interview prep workspace", () => {
       return resume("rt2", "tailored", values.label);
     });
     ipc.api("DELETE", /^\/resumes\/rt2$/, () => { state.set({ ...state.get(), versions: state.get().versions.filter(v => v.id !== "rt2") }); return null; });
-    wrap(); await userEvent.click(await screen.findByRole("button", { name: "Change resume" }));
+    wrap(); await openApplication(); await userEvent.click(screen.getByRole("button", { name: "Change resume" }));
     await userEvent.click(screen.getByRole("button", { name: "Add tailored resume" }));
     await userEvent.type(screen.getByLabelText(/Resume name/), "Northwind v3");
     await userEvent.type(screen.getByLabelText("Resume text"), "Experience building routing products.");

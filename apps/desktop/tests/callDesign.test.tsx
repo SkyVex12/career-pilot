@@ -27,10 +27,15 @@ function routes() {
   ipc.api("GET", /^\/seats$/, () => ({ seats: [] }));
   ipc.api("GET", /^\/sessions\/s1\/seats$/, () => ({ seats: [], voice: true, screen: true }));
 }
+async function openSetupGroup(title: string) {
+  const label = await screen.findByText(title, { selector: "summary > strong" });
+  const summary = label.closest("summary")!;
+  if (!summary.closest("details")!.open) await userEvent.click(summary);
+}
 const tree = (over: Partial<CallProps> = {}) => <ToastProvider><CallScreen {...props(over)} /></ToastProvider>;
 const inviteMenu = (props: Parameters<typeof GuestInvites>[0]) => <GuestInvitationProvider enabled running={props.running}><GuestInvites {...props} /></GuestInvitationProvider>;
 async function chooseGuest(email: string) {
-  if (!screen.getByText("Customize").closest("details")?.open) await userEvent.click(screen.getByText("Customize"));
+  await openSetupGroup("Session preferences");
   await userEvent.click(screen.getByRole("button", { name: /Add assistants|Change assistants/ }));
   const picker = screen.getByRole("dialog", { name: "Add assistants" });
   await userEvent.type(within(picker).getByRole("textbox", { name: "Find assistant by name or email" }), email);
@@ -52,12 +57,14 @@ describe("the Call setup design", () => {
     expect(work).toBeChecked();
     expect(interview).not.toBeChecked();
     expect(screen.getByRole("combobox", { name: "Company" })).toBeVisible();
+    await openSetupGroup("Agenda");
     await userEvent.type(screen.getByRole("textbox", { name: "Agenda" }), "Plan the release");
     act(() => work.focus());
     await userEvent.keyboard("{ArrowLeft}");
     expect(interview).toBeChecked();
-    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
     await userEvent.keyboard("{ArrowRight}");
+    await openSetupGroup("Agenda");
     expect(screen.getByRole("textbox", { name: "Agenda" })).toHaveValue("Plan the release");
     expect(ipc.calls.some(call => call.cmd === "start_session" || call.cmd === "set_mode")).toBe(false);
   });
@@ -100,7 +107,7 @@ describe("the Call setup design", () => {
     ipc.handle("live_status", () => ({ running: true, captures_audio: true, levels: null }));
     const onSettingsSaved = vi.fn();
     render(tree({ session: { ...initial, running: true, sessionId: "s1" }, onSettingsSaved }));
-    await userEvent.click(screen.getByRole("button", { name: "Change audio" }));
+    await userEvent.click(screen.getByRole("button", { name: "Audio settings" }));
     const output = screen.getByRole("combobox", { name: "Session audio from" });
     await waitFor(() => expect(output).toBeEnabled());
     outputs = [{ id: "headset", name: "USB headset" }];
@@ -123,7 +130,6 @@ describe("the Call setup design", () => {
     ipc.handle("audio_check", () => new Promise((_resolve, reject) => { fail = reject; }));
     render(tree());
     await screen.findByText("We build routing.");
-    await userEvent.click(screen.getByRole("button", { name: "Change or test" }));
     const feedback = document.querySelector(".device-test-stable .device-feedback")!;
     const meter = feedback.querySelector(".device-meter")!;
     expect(meter).not.toBeVisible();
@@ -152,16 +158,13 @@ describe("the Call setup design", () => {
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: "a1", meeting_title: "Team interview" });
   });
 
-  it("replaces the audio summaries with inline pickers and tests", async () => {
+  it("offers audio pickers and device tests directly in session setup", async () => {
     routes();
     render(tree());
     await screen.findByText("We build routing.");
-    await userEvent.click(screen.getByRole("button", { name: "Change or test" }));
     expect(screen.getByRole("combobox", { name: "Microphone" })).toBeVisible();
     expect(screen.getAllByRole("button", { name: "Test" })).toHaveLength(2);
-    expect(document.querySelector(".audio-pickers")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Done" }));
-    expect(screen.queryByRole("combobox", { name: "Microphone" })).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Session audio from" })).toBeVisible();
   });
 
   it.each([false, true])("uses the application's attached resume without changing its pairing (manual: %s)", async manual => {
@@ -175,18 +178,21 @@ describe("the Call setup design", () => {
     expect(screen.queryByRole("combobox", { name: "Resume" })).not.toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: "Round" })).not.toBeInTheDocument();
     expect(screen.queryByText("Upcoming")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Add" }));
-    expect(screen.getByRole("dialog", { name: "Add application" })).toBeVisible();
+    await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
+    await userEvent.click(screen.getByRole("option", { name: "New application…" }));
+    expect(screen.getByRole("form", { name: "New application" })).toBeVisible();
     expect(onApplications).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(ipc.apiCalls("PATCH")).toEqual([]);
+    await openSetupGroup("Job description");
     await userEvent.click(screen.getByRole("button", { name: "Edit" }));
     const editor = screen.getByRole("textbox", { name: "Job description" });
     await userEvent.clear(editor); await userEvent.type(editor, "Own reliable platform services.");
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await openSetupGroup("Job description");
     expect(await screen.findByText("Own reliable platform services.")).toBeVisible();
     expect(ipc.apiCalls("PATCH").map(call => call.body)).toEqual([{ jd_text: "Own reliable platform services." }]);
-    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: "a1", interview_id: null });
   });
@@ -195,7 +201,7 @@ describe("the Call setup design", () => {
     routes();
     render(tree({ preset: { target: "interview:i1", n: 1 } }));
     await screen.findByText("We build routing.");
-    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
     expect(screen.queryByRole("combobox", { name: "Round" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: "a1", interview_id: "i1" });
@@ -231,6 +237,7 @@ describe("the Call setup design", () => {
     expect(screen.queryByText("Role-specific")).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(screen.getByRole("option", { name: "Northwind · Backend" }));
+    await openSetupGroup("Job description");
     expect(await screen.findByText("We build routing.")).toBeVisible();
   });
 
@@ -242,6 +249,7 @@ describe("the Call setup design", () => {
     ipc.api("GET", /^\/documents$/, () => ({ documents: [roleDoc, generalDoc, otherRoleDoc], digest: null }));
     render(tree());
     await screen.findByText("We build routing.");
+    await openSetupGroup("Documents");
     await userEvent.click(screen.getByRole("button", { name: "Documents" }));
     await userEvent.click(await screen.findByRole("checkbox", { name: roleDoc.label }));
     await userEvent.click(screen.getByRole("checkbox", { name: generalDoc.label }));
@@ -250,6 +258,7 @@ describe("the Call setup design", () => {
     if (target === "general") {
       await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
       await userEvent.click(screen.getByRole("option", { name: "General interview · Base resume" }));
+      await openSetupGroup("Documents");
       await userEvent.click(screen.getByRole("button", { name: "Documents" }));
       const generalChoice = await screen.findByRole("checkbox", { name: generalDoc.label });
       expect(screen.queryByRole("checkbox", { name: roleDoc.label })).not.toBeInTheDocument();
@@ -271,6 +280,7 @@ describe("the Call setup design", () => {
     ipc.api("GET", /^\/documents$/, () => ({ documents: [draft], digest: null }));
     const view = render(tree());
     await screen.findByText("We build routing.");
+    await openSetupGroup("Documents");
     await userEvent.click(screen.getByRole("button", { name: "Documents" }));
     await userEvent.click(await screen.findByRole("checkbox", { name: draft.label }));
     await userEvent.keyboard("{Escape}");
@@ -289,12 +299,13 @@ describe("the Call setup design", () => {
     await screen.findByText("We build routing.");
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(screen.getByRole("option", { name: "General interview · Base resume" }));
+    await openSetupGroup("Interview details");
     await userEvent.type(screen.getByRole("textbox", { name: "Role" }), " Staff engineer ");
     await userEvent.type(screen.getByRole("textbox", { name: "Company" }), " Northwind ");
     view.rerender(tree({ active: false }));
     view.rerender(tree({ active: true }));
     await waitFor(() => expect(ipc.apiCalls("GET").filter(call => call.path === "/applications").length).toBeGreaterThan(1));
-    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("General interview · Base resume");
     expect(screen.queryByText("Job description", { exact: true })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
@@ -338,7 +349,8 @@ describe("the Call setup design", () => {
     expect(recentGuests(scope)).toEqual([]);
   });
 
-  it("keeps call context, Customize and audio inline in a 640px-wide setup window", async () => {
+  it("keeps session context, preferences and audio accessible in a 640px-wide setup window", async () => {
+    const user = userEvent.setup();
     const width = 640;
     const originalMatchMedia = window.matchMedia;
     vi.stubGlobal("innerWidth", width);
@@ -352,34 +364,37 @@ describe("the Call setup design", () => {
       ipc.api("GET", /^\/call-languages$/, () => ({ items: [{ id: "en", name: "English" }, { id: "es", name: "Spanish" }] }));
       ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
       render(tree());
+      await openSetupGroup("Job description");
       expect(await screen.findByText("We build routing.")).toBeVisible();
-      expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
-      await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+      expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
+      await user.click(screen.getByRole("radio", { name: "Work" }));
       expect(screen.getByRole("combobox", { name: "Company" })).toBeVisible();
-      await userEvent.type(screen.getByRole("textbox", { name: "Agenda" }), "Plan the launch");
+      await openSetupGroup("Agenda");
+      await user.type(screen.getByRole("textbox", { name: "Agenda" }), "Plan the launch");
 
-      const customize = screen.getByText("Customize").closest("details")!;
+      await openSetupGroup("Session preferences");
+      const customize = screen.getByText("Session preferences", { selector: "summary > strong" }).closest("details")!;
       expect(customize).toHaveAttribute("open");
       const language = within(customize).getByRole("button", { name: "Language" });
-      await userEvent.click(language);
-      await userEvent.click(screen.getByRole("option", { name: "Español · Spanish" }));
+      await user.click(language);
+      await user.click(screen.getByRole("option", { name: "Español · Spanish" }));
       expect(language).toHaveTextContent("Spanish");
-      await userEvent.click(within(customize).getByRole("radio", { name: "Paragraphs" }));
+      await user.click(within(customize).getByRole("radio", { name: "Paragraphs" }));
       expect(within(customize).getByRole("button", { name: "Add assistants" })).toBeVisible();
 
       const audio = within(screen.getByRole("group", { name: "Audio devices" }));
-      await userEvent.click(audio.getByRole("button", { name: "Change or test" }));
       expect(audio.getAllByRole("button", { name: "Test" })[0]).toBeVisible();
-      await userEvent.click(audio.getByRole("button", { name: "Done" }));
+      expect(audio.getByRole("combobox", { name: "Session audio from" })).toBeVisible();
 
       expect(screen.getByText("Transcript saving on · Get everyone’s consent")).toBeVisible();
       expect(screen.queryByRole("checkbox", { name: "Save transcript" })).not.toBeInTheDocument();
-      await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));
+      await user.click(screen.getByRole("button", { name: "Change transcript settings" }));
       const transcript = screen.getByRole("dialog", { name: "Transcript" });
-      await userEvent.click(within(transcript).getByRole("checkbox", { name: "Save transcript" }));
-      await userEvent.keyboard("{Escape}");
+      await user.click(within(transcript).getByRole("checkbox", { name: "Save transcript" }));
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(transcript).not.toBeInTheDocument());
       expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
-      await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+      await user.click(screen.getByRole("button", { name: "Start session" }));
       expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({
         mode: "meeting", agenda: "Plan the launch", spoken_language: "es", answer_style: "paragraph", store_transcript: false,
       });
@@ -420,6 +435,7 @@ describe("the Call setup design", () => {
     ipc.api("POST", /^\/employers\/e1\/packs$/, () => ({ status: "none" }));
     render(tree());
     await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+    await openSetupGroup("Agenda");
     await userEvent.type(screen.getByRole("textbox", { name: "Agenda" }), "Discuss routing decisions");
     expect(screen.queryByText("Focus on documents")).not.toBeInTheDocument();
     expect(screen.queryByText(/no pack yet|company context available at session start/i)).not.toBeInTheDocument();

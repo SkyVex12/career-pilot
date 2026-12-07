@@ -145,7 +145,7 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
     const { provider, connection_id, calendar_id, instance_id } = event;
     const { title, start, end, all_day } = checked?.appointment ?? event;
     onEdit({ provider, connection_id, calendar_id, instance_id, title, context: saved,
-      ...(provider === "coruby" && { start, end, all_day }),
+      ...((provider === "coruby" || start) && { start, end, all_day }),
       ...(setupVersion !== undefined && { setup_version: setupVersion }),
       ...(canEditSeries && scope && { supports_series_setup: true, scope }) });
   };
@@ -244,8 +244,8 @@ export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, o
     {(!startFromReminder || saved) && (showLabels
       ? <Button variant={saved ? "secondary" : "primary"} {...edit}>{saved ? "Edit setup" : "Set up session"}{canEditSeries && <Icon name="chevronDown" size={13} />}</Button>
       : <IconButton label={saved ? "Edit session context" : "Add session context"} variant="subtle" {...edit} />)}
-    {scopeOpen && <MenuList floating matchButtonWidth={showLabels} label="Session setup scope" id={menuId} button={editButton} close={closeMenu}
-      items={scopeOptions.map(([scope, label]) => ({ label, onSelect: () => editSetup(scope) }))} />}
+    <MenuList open={scopeOpen} floating matchButtonWidth={showLabels} label="Session setup scope" id={menuId} button={editButton} close={closeMenu}
+      items={scopeOptions.map(([scope, label]) => ({ label, onSelect: () => editSetup(scope) }))} />
     {(saved || startFromReminder) && (showLabels
       ? <Button variant="primary" {...start}>Start session</Button>
       : <IconButton label="Start session" className="calendar-start-call" {...start} />)}

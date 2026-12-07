@@ -1,3 +1,4 @@
+import { useMotionPresence } from "./ui/MotionDisclosure";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, onSettingsChanged, type Settings } from "./api";
@@ -11,6 +12,7 @@ import { useHoverMenu } from "./ui/useHoverMenu";
 export function OverlayAudio() {
   const [openedBy, setOpenedBy] = useState<"hover" | "activation" | null>(null);
   const open = openedBy !== null;
+  const present = useMotionPresence(open);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const button = useRef<HTMLButtonElement>(null);
@@ -56,7 +58,7 @@ export function OverlayAudio() {
       aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
       onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}
       onClick={() => { cancel(); setOpenedBy(current => current === "activation" ? null : "activation"); }} />
-    {open && createPortal(<div ref={panel} id={id} className="ov-menu ov-audio-menu" role="dialog" aria-label="Live audio" tabIndex={-1} style={position}
+    {present && createPortal(<div ref={panel} id={id} className="ov-menu ov-audio-menu" data-rd-open={open} inert={!open || undefined} aria-hidden={!open || undefined} role="dialog" aria-label="Live audio" tabIndex={-1} style={position}
       onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}>
       {settings && <DevicePickers settings={settings} running layout="overlay" />}
       {!settings && !error && <span role="status">Loading audio devices…</span>}

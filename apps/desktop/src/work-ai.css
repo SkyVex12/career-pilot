@@ -1,0 +1,30 @@
+.work-ai-home { width:min(100%, 44rem); margin:0 auto; }
+.work-ai-actions { overflow:hidden; border:1px solid var(--border); border-radius:13px; background:var(--surface); }
+.work-ai-action {
+  display:flex; align-items:center; gap:13px; width:100%; min-height:66px; padding:11px 16px;
+  border:0; color:var(--text); background:transparent; font:inherit; text-align:start; cursor:pointer;
+}
+.work-ai-action + .work-ai-action { border-top:1px solid var(--border); }
+.work-ai-action:hover { background:var(--surface-2); }
+.work-ai-action:focus-visible { outline:2px solid var(--focus); outline-offset:-3px; }
+.work-ai-action strong { flex:1; font-size:var(--text-md); font-weight:600; }
+.work-ai-action > .ui-symbol { color:var(--text-3); }
+.work-ai-mark { display:grid; place-items:center; width:38px; height:38px; flex:none; border-radius:10px; }
+.work-ai-connect { background:var(--accent-soft); color:var(--accent); }
+.work-ai-sync { background:var(--success-soft); color:var(--success); }
+.work-ai-brief { background:var(--surface-2); color:var(--text-2); }
+.work-ai-sync-body { display:grid; min-width:0; gap:13px; }
+.work-ai-sync-body p { color:var(--text-2); font-size:var(--text-sm); line-height:1.5; margin:0; }
+.work-ai-sync-body textarea {
+  box-sizing:border-box; width:100%; resize:vertical; padding:11px; min-width:0;
+  color:var(--text); border:1px solid var(--border); border-radius:8px;
+  background:var(--surface-2); font:inherit; line-height:1.5;
+}
+.work-ai-sync-body summary { display:flex; gap:7px; align-items:center; cursor:pointer; color:var(--text-2); font-size:var(--text-sm); }
+.work-ai-sync-body summary::after { content:"⌄"; margin-inline-start:auto; }
+.work-ai-sync-body details { padding-top:10px; border-top:1px solid var(--border); }
+.work-ai-sync-body details[open] p { margin-top:8px; }
+.work-ai-sync-body .ui-btn-label { display:inline-flex; gap:6px; align-items:center; }
+.ui-dialog:has(.work-private-briefs) { transform:translate(0); }
+.work-private-briefs .personal-ai-workspace { min-width:0; max-width:none; }
+.work-private-briefs .session-mcp-brief-tools:empty { display:none; }

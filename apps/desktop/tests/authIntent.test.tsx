@@ -1,6 +1,7 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { mockWindows } from "@tauri-apps/api/mocks";
+import App from "../src/App";
 import { describe, expect, it, vi } from "vitest";
 import { SettingsScreen } from "../src/SettingsScreen";
 import { SignIn } from "../src/SignIn";
@@ -46,11 +47,14 @@ describe("HubRuby sign-in intent", () => {
   });
 
   it("signs out of Google and starts a separate HubRuby sign-in for another email", async () => {
-    let current = settingsView({ settings, signed_in_as: googleEmail, signed_in_with: "browser" });
+    mockWindows("main");
+    let current = settingsView({ settings: { ...settings, hubruby_accounts: true }, signed_in_as: googleEmail, signed_in_with: "browser" });
+    ipc.handle("get_settings", () => current);
+    ipc.handle("snapshot", () => [[], false, 0]);
+    ipc.handle("update_status", () => ({ state: "none" }));
+    ipc.handle("list_devices", () => ({ inputs: [], outputs: [] }));
     ipc.api("GET", /.*/, () => pending());
-    ipc.api("GET", /^\/me$/, () => ({
-      sign_in_methods: [{ provider: current.signed_in_with === "career_os" ? "career_os" : "google", label: current.signed_in_as }],
-    }));
+    ipc.api("GET", /^\/profiles$/, () => ({ items: [{ id: "me", name: current.signed_in_as, me: true, career_os_user_id: null }] }));
     ipc.handle("sign_out", () => {
       current = { ...current, signed_in_as: null, signed_in_with: null, ready: false };
     });
@@ -58,17 +62,18 @@ describe("HubRuby sign-in intent", () => {
       current = { ...current, signed_in_as: hubrubyEmail, signed_in_with: "career_os", ready: true };
       return { status: "signed_in", name: hubrubyEmail, account: "existing" };
     });
-    function AccountSettings() {
-      const [view, setView] = useState(current);
-      return <SettingsScreen {...screenProps} view={view} onSaved={() => setView(current)} />;
-    }
-    render(<ToastProvider><AccountSettings /></ToastProvider>);
-    expect(screen.getByText(`Signed in as ${googleEmail}, with Google.`)).toBeVisible();
-
-    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await act(async () => { render(<App />); });
+    const navigation = () => screen.getByLabelText(/^Workspace navigation, current page:/);
+    await userEvent.click(navigation());
+    const account = await screen.findByRole("button", { name: `Account: ${googleEmail}` });
+    expect(account).toBeVisible();
+    await userEvent.click(account);
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }));
     await userEvent.click(await screen.findByRole("button", { name: "Continue with HubRuby" }));
 
-    expect(await screen.findByText(`Signed in as ${hubrubyEmail}, with HubRuby.`)).toBeVisible();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Continue with HubRuby" })).not.toBeInTheDocument());
+    await userEvent.click(navigation());
+    expect(await screen.findByRole("button", { name: `Account: ${hubrubyEmail}` })).toBeVisible();
     expect(ipc.calls.filter(call => call.cmd === "sign_out" || call.cmd === "career_os_sign_in")).toEqual([
       { cmd: "sign_out", args: {} },
       { cmd: "career_os_sign_in", args: { linkAccount: false } },
@@ -76,7 +81,7 @@ describe("HubRuby sign-in intent", () => {
     expect(screen.queryByText(/already linked to a different HubRuby account/)).not.toBeInTheDocument();
   });
 
-  it("adds HubRuby to the current account only through the explicit Settings action", async () => {
+  it("links an account on legacy workspaces only through the explicit Settings action", async () => {
     let added = false;
     ipc.api("GET", /.*/, () => pending());
     ipc.api("GET", /^\/me$/, () => ({
@@ -103,7 +108,18 @@ describe("HubRuby sign-in intent", () => {
       { cmd: "career_os_sign_in", args: { linkAccount: true } },
     ]);
     expect(onSaved).toHaveBeenCalledOnce();
-    expect(screen.getByText(`Signed in as ${googleEmail}, with Google.`)).toBeVisible();
+    expect(screen.getByText(googleEmail, { exact: true })).toBeVisible();
     await waitFor(() => expect(screen.queryByRole("button", { name: "Add HubRuby sign-in" })).not.toBeInTheDocument());
   });
+
+  it("keeps account linking and sign-out controls out of Settings on HubRuby workspaces", () => {
+    ipc.api("GET", /.*/, () => pending());
+    render(<ToastProvider><SettingsScreen {...screenProps}
+      view={settingsView({ settings: { ...settings, hubruby_accounts: true }, signed_in_as: hubrubyEmail })}
+      onSaved={() => {}} /></ToastProvider>);
+    expect(screen.getByText(hubrubyEmail, { exact: true })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Add HubRuby sign-in|Sign out/ })).not.toBeInTheDocument();
+    expect(ipc.calls.filter(call => call.cmd === "career_os_sign_in")).toEqual([]);
+  });
+
 });

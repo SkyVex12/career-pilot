@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { accessRejected, rest, type CreditHistoryItem } from "./api";
 import { useAccountCredits } from "./Usage";
-import { Button, EmptyState, PageHeader, SkeletonList } from "./ui";
+import { Button, EmptyState, SkeletonList } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./credits.css";
 
@@ -9,6 +9,7 @@ const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const date = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const sessionType = { interview: "Interview", meeting: "Work", standup: "Standup" };
+const sessionIcon = { interview: "briefcase", meeting: "work", standup: "users" } as const;
 
 function duration(seconds: number) {
   const total = Math.floor(Math.abs(seconds));
@@ -23,40 +24,70 @@ function duration(seconds: number) {
   return parts.join(" ");
 }
 
+function BalanceAmount({ seconds }: { seconds: number }) {
+  const wholeSeconds = Math.floor(seconds);
+  const minutes = Math.floor(wholeSeconds / 60);
+  const remainder = wholeSeconds % 60;
+  const secondsOnly = seconds > 0 && minutes === 0;
+  return <p className="minutes-amount ui-num" title={duration(seconds)}>
+    <span className="ui-visually-hidden">{duration(seconds)}</span>
+    <span className="minutes-number" aria-hidden="true">{secondsOnly ? remainder || "<1" : number.format(minutes)}</span>
+    <span className="minutes-unit" aria-hidden="true">{secondsOnly ? "sec" : "min"}</span>
+    {minutes > 0 && remainder > 0 && <span className="minutes-seconds" aria-hidden="true">{remainder} sec</span>}
+  </p>;
+}
+
 function CreditBalance() {
   const usage = useAccountCredits();
   const latest = usage?.data;
   const cached = !latest && !usage?.refused ? usage?.lastKnown : null;
   const remaining = latest?.remaining_minutes ?? cached?.remaining_minutes;
   const seconds = remaining == null ? null : remaining * 60;
-  return <section className="credits-balance" aria-label="Credit balance">
-    <div className="credits-available">
-      <h2><Icon name="clock" size={16} /> Available time</h2>
-      {seconds != null
-        ? <p className="credits-amount ui-num">{duration(seconds)}</p>
-        : <p className="credits-pending" role="status">{usage && !latest && !usage.error ? "Loading balance…" : "Balance unavailable"}</p>}
-      {cached && <span className="credits-balance-note">Last confirmed {new Date(cached.as_of).toLocaleString()}</span>}
-      {latest && usage?.error && <span className="credits-balance-note">Waiting for a balance update.</span>}
+  const assigned = latest?.assigned_minutes;
+  return <section className="minutes-balance" aria-label="Credit balance">
+    <h2 className="minutes-balance-title"><Icon name="clock" size={20} />Available time</h2>
+    <div className="minutes-balance-main">
+      <div className="minutes-available">
+        {seconds != null
+          ? <BalanceAmount seconds={seconds} />
+          : <p className="credits-pending" role="status">{usage && !latest && !usage.error ? "Loading balance…" : "Balance unavailable"}</p>}
+        {remaining != null && assigned != null && assigned > 0 && remaining >= 0 && remaining <= assigned &&
+          <meter className="minutes-meter" min={0} max={assigned} value={remaining}
+            aria-label="Available portion of assigned time"
+            aria-valuetext={`${duration(remaining * 60)} available of ${duration(Math.round(assigned * 60))} assigned`} />}
+        {cached && <span className="credits-balance-note">Last confirmed {new Date(cached.as_of).toLocaleString()}</span>}
+        {latest && usage?.error && <span className="credits-balance-note">Waiting for a balance update.</span>}
+      </div>
+      {latest && <dl className="minutes-totals">
+        {assigned != null && <div><dt>Time assigned</dt><dd>{duration(Math.round(assigned * 60))}</dd></div>}
+        <div><dt>Time used</dt><dd>{duration(latest.total_seconds)}</dd></div>
+      </dl>}
     </div>
-    {latest && <dl className="credits-totals">
-      {latest.assigned_minutes != null && <div><dt>Time assigned</dt><dd>{duration(Math.round(latest.assigned_minutes * 60))}</dd></div>}
-      <div><dt>Time used</dt><dd>{duration(latest.total_seconds)}</dd></div>
-    </dl>}
   </section>;
 }
 
 function ActivityTable({ items }: { items: CreditHistoryItem[] }) {
-  return <table className="credits-table" aria-label="Time history">
-    <thead><tr><th scope="col">Date</th><th scope="col">Details</th><th scope="col">Time</th><th scope="col">Session type</th></tr></thead>
+  return <table className="minutes-ledger" aria-label="Time history">
+    <thead><tr><th scope="col">Activity</th><th scope="col" className="minutes-when">Date</th><th scope="col">Time change</th></tr></thead>
     <tbody>{items.map(item => {
       const occurred = new Date(item.occurred_at);
+      const live = item.kind === "live_usage";
       const added = item.delta_seconds > 0;
-      const details = item.kind === "live_usage" ? "Session time used" : added ? "Time added" : item.delta_seconds < 0 ? "Time removed" : "Allocation updated";
+      const allocation = added ? "Time added" : item.delta_seconds < 0 ? "Time removed" : "Allocation updated";
+      const modeName = item.mode ? sessionType[item.mode] : "Live";
+      const modeIcon = item.mode ? sessionIcon[item.mode] : "call";
+      const allocationIcon = added ? "plus" : item.delta_seconds < 0 ? "minus" : "refresh";
+      const when = <time dateTime={item.occurred_at}>{date.format(occurred)}<span>{time.format(occurred)}</span></time>;
       return <tr key={`${item.kind}:${item.id}`}>
-        <td><time dateTime={item.occurred_at}>{date.format(occurred)}<span>{time.format(occurred)}</span></time></td>
-        <td>{details}</td>
-        <td className={`credits-delta ui-num${added ? " is-addition" : ""}`}>{added ? "+" : item.delta_seconds < 0 ? "−" : ""}{duration(item.delta_seconds)}</td>
-        <td>{item.mode ? sessionType[item.mode] : item.kind === "live_usage" ? "Live session" : <span aria-label="Not applicable">—</span>}</td>
+        <th scope="row"><div className="minutes-entry">
+          <span className={`minutes-entry-icon${added ? " is-addition" : ""}`}><Icon name={live ? modeIcon : allocationIcon} size={18} /></span>
+          <span className="minutes-entry-main">
+            <span>{live ? <><span>{modeName}</span> session</> : allocation}</span>
+            <span className="minutes-mobile-when">{when}</span>
+          </span>
+        </div></th>
+        <td className="minutes-when">{when}</td>
+        <td className={`minutes-change ui-num${added ? " is-addition" : ""}`}>{added ? "+" : item.delta_seconds < 0 ? "−" : ""}{duration(item.delta_seconds)}</td>
       </tr>;
     })}</tbody>
   </table>;
@@ -99,7 +130,7 @@ function CreditActivity({ accountScope, onRejected }: { accountScope: string; on
   }, [load]);
 
   return <section className="credits-activity" aria-labelledby="credit-history-title">
-    <h2 id="credit-history-title">Time history</h2>
+    <h2 id="credit-history-title"><Icon name="activity" size={21} />Time history</h2>
     {items?.length ? <ActivityTable items={items} /> : !error && (items
       ? <EmptyState icon={<Icon name="history" size={24} />} title="No credit activity yet" />
       : <SkeletonList rows={3} label="Loading time history" />)}
@@ -115,7 +146,7 @@ function AccountCredits({ accountScope }: { accountScope: string }) {
   const usage = useAccountCredits();
   const [denied, setDenied] = useState(false);
   const onRejected = useCallback(() => setDenied(true), []);
-  if (usage?.refused || denied) return <p role="status">Sign in again to view your credits.</p>;
+  if (usage?.refused || denied) return <p className="minutes-access" role="status">Sign in again to view your credits.</p>;
   return <>
     <CreditBalance />
     <CreditActivity accountScope={accountScope} onRejected={onRejected} />
@@ -123,8 +154,9 @@ function AccountCredits({ accountScope }: { accountScope: string }) {
 }
 
 export function Credits({ onBack, accountScope }: { onBack: () => void; accountScope: string }) {
-  return <div className="credits-page">
-    <PageHeader title="Credits" back={<Button size="sm" variant="ghost" onClick={onBack} icon={<span aria-hidden="true">←</span>}>Back</Button>} />
+  return <div className="credits-page minutes-page">
+    <h1 className="ui-visually-hidden">Credits</h1>
+    <Button className="minutes-back" size="sm" variant="ghost" onClick={onBack} icon={<Icon name="arrow" size={14} />}>Back</Button>
     <AccountCredits key={accountScope} accountScope={accountScope} />
   </div>;
 }
