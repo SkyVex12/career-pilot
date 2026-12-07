@@ -106,6 +106,7 @@ export function Work({ active = true, askEntry, onOpenMcp }: {
 
   const employer = employers?.find((e) => e.id === selected) ?? null;
   const roleId = useId();
+  const headingId = useId();
   const role = [employer?.title, employer?.team].filter(Boolean).join(" · ");
   const toggleChat = () => {
     const companyId = employer?.id ?? null;
@@ -138,8 +139,8 @@ export function Work({ active = true, askEntry, onOpenMcp }: {
   };
 
   return (
-    <div className="work-workspace feature-page">
-      <h1 className="ui-visually-hidden">Work context</h1>
+    <section className="work-workspace feature-page" aria-labelledby={headingId}>
+      <h1 id={headingId} className="ui-visually-hidden">Work context</h1>
       {!asking && <header className="rd-work-head">
         {employer && <div className="rd-work-company">
           <span className="rd-work-company-mark"><Icon name="work" size={23} /></span>
@@ -237,7 +238,7 @@ export function Work({ active = true, askEntry, onOpenMcp }: {
           Its work logs and attachments, documents, facts, and its standup and meeting sessions with their transcripts. This cannot be undone.
         </ConfirmDialog>
       )}
-    </div>
+    </section>
   );
 }
 

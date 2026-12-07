@@ -103,23 +103,25 @@ describe("Applications", () => {
     appRoutes();
     wrap(<Applications />);
     const list = await screen.findByRole("list", { name: "All applications" });
-    expect(within(list).getAllByRole("button")).toHaveLength(2);
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
     await userEvent.type(screen.getByRole("searchbox", { name: "Search company or role" }), "lum");
-    expect(within(list).getAllByRole("button")).toHaveLength(1);
+    expect(within(list).getAllByRole("listitem")).toHaveLength(1);
     await userEvent.clear(screen.getByRole("searchbox"));
     expect(screen.queryByRole("radio", { name: "Interviewing" })).not.toBeInTheDocument();
-    expect(within(list).getAllByRole("button")).toHaveLength(2);
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
     expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Northwind")).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: "Upcoming interviews" })).not.toBeInTheDocument();
     await userEvent.click(within(list).getByRole("button", { name: /^Northwind/ }));
-    expect(await screen.findByRole("heading", { name: "Northwind" })).toBeInTheDocument();
+    const role = await screen.findByRole("heading", { name: "Backend" });
+    expect(role).toBeVisible();
+    expect(within(role.closest("header")!).getByText("Northwind")).toBeVisible();
   });
 
   it("the Add dialog checks fields inline and adds nothing until they pass", async () => {
     appRoutes();
     ipc.api("POST", /^\/applications$/, (_p, body) => detail({ ...app("a9", (body as { company: string }).company, "Role"), id: "a9" }));
     wrap(<Applications />);
-    await userEvent.click(await screen.findByRole("button", { name: "+ Add application" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Add application" }));
     const dialog = screen.getByRole("dialog", { name: "Add application" });
     expect(within(dialog).queryByLabelText("Stage")).not.toBeInTheDocument();
     expect(within(dialog).queryByText(/More details/)).not.toBeInTheDocument();
@@ -269,7 +271,7 @@ describe("Work", () => {
     const doc = { content_type: "text/markdown", size_bytes: 10, created_at: new Date().toISOString(), pending_proposals: 0 };
     ipc.api("GET", /^\/employers\/e1\/documents$/, () => ({
       documents: [
-        { ...doc, id: "d1", name: "dispatch.md", status: "ingested", sections: 6, facts: 9 },
+        { ...doc, id: "d1", name: "dispatch.md", status: "ingested", sections: 6, facts: 1 },
         { ...doc, id: "d2", name: "scan.md", status: "failed", sections: 0, facts: 0, error: "The file has no text." },
         { ...doc, id: "d3", name: "new.md", status: "ingesting", sections: 0, facts: 0, replaces: "d1" },
       ],
@@ -295,6 +297,7 @@ describe("Work", () => {
         },
       ],
     }));
+    ipc.api("GET", /^\/employers\/e1\/documents\/(d2|d3)$/, () => ({ sections: 0, headings: [], facts: [] }));
     let polls = 0;
     ipc.api("POST", /^\/employers\/e1\/knowledge\/ask$/, () => ({ ask_id: "a1", status: "pending" }));
     ipc.api("GET", /^\/employers\/e1\/knowledge\/ask\/a1$/, () => {
@@ -310,24 +313,32 @@ describe("Work", () => {
     });
     wrap(<Work />);
     await userEvent.click(await screen.findByRole("tab", { name: /Documents/ }));
-    expect(await screen.findByText("6 sections, 9 facts")).toBeInTheDocument();
-    expect(screen.getByText("Could not read it")).toBeInTheDocument();
-    expect(screen.getByText(/The file has no text\./)).toBeInTheDocument();
-    expect(screen.getByText("Reading")).toBeInTheDocument();
-    expect(screen.getByText(/replaces the earlier upload once read/)).toBeInTheDocument();
+    const files = within(await screen.findByRole("list", { name: "Documents" }));
+    await userEvent.click(files.getByRole("button", { name: "scan.md Could not read" }));
+    const failed = within(screen.getByRole("dialog", { name: "scan.md" }));
+    expect(failed.getByText(/The file has no text\./)).toBeVisible();
+    await userEvent.click(failed.getByRole("button", { name: "Done" }));
 
-    await userEvent.click(screen.getByRole("button", { name: "Actions for dispatch.md" }));
-    await userEvent.click(screen.getByRole("menuitem", { name: "What it gave…" }));
-    const gave = await screen.findByRole("dialog", { name: "What dispatch.md gave" });
-    expect(await within(gave).findByText("Dispatch > Decisions")).toBeInTheDocument();
-    expect(within(gave).getByText("Keep SQS: Keep SQS FIFO for the dispatch queue")).toBeInTheDocument();
-    expect(within(gave).getByText("Why: Ordering per route is enough")).toBeInTheDocument();
-    expect(within(gave).getByText("Rejected: Kafka: nobody runs it")).toBeInTheDocument();
-    await userEvent.click(within(gave).getByRole("button", { name: "Done" }));
+    await userEvent.click(files.getByRole("button", { name: "new.md Reading" }));
+    const reading = within(screen.getByRole("dialog", { name: "new.md" }));
+    expect(reading.getByText(/replaces the earlier upload once read/)).toBeVisible();
+    await userEvent.click(reading.getByRole("button", { name: "Done" }));
 
-    const ask = screen.getByRole("button", { name: "Ask" });
+    await userEvent.click(files.getByRole("button", { name: "dispatch.md Ready" }));
+    const gave = within(screen.getByRole("dialog", { name: "dispatch.md" }));
+    await userEvent.click(await gave.findByText("6 searchable sections", { selector: "summary" }));
+    expect(gave.getByText("Dispatch > Decisions")).toBeVisible();
+    await userEvent.click(gave.getByText("1 extracted fact", { selector: "summary" }));
+    expect(gave.getByText("Keep SQS: Keep SQS FIFO for the dispatch queue")).toBeVisible();
+    expect(gave.getByText("Why: Ordering per route is enough")).toBeVisible();
+    expect(gave.getByText("Rejected: Kafka: nobody runs it")).toBeVisible();
+    await userEvent.click(gave.getByRole("button", { name: "Done" }));
+
+    await userEvent.click(screen.getByText("Test a question", { selector: "summary" }));
+    const question = within(screen.getByRole("region", { name: "Ask about this company" }));
+    const ask = question.getByRole("button", { name: "Ask" });
     expect(ask).toBeDisabled();
-    await userEvent.type(screen.getByLabelText("A question a teammate might ask"), "Why SQS for dispatch?");
+    await userEvent.type(question.getByLabelText("A question a teammate might ask"), "Why SQS for dispatch?");
     await userEvent.click(ask);
     const answer = await screen.findByLabelText("Answer", {}, { timeout: 5000 });
     expect(ipc.apiCalls("POST").slice(-1)[0].body).toEqual({ question: "Why SQS for dispatch?" });
@@ -528,7 +539,7 @@ function callRoutes() {
 }
 
 describe("Call", () => {
-  it("adds an application from call setup and returns with it selected", async () => {
+  it("adds an application inline and starts the session with it selected", async () => {
     callRoutes();
     const added = app("new-job", "Cedar", "Platform engineer");
     let saved = false;
@@ -539,14 +550,15 @@ describe("Call", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Change transcript settings" }));
     await userEvent.click(screen.getByRole("checkbox", { name: "Save transcript" }));
     await userEvent.keyboard("{Escape}");
-    await userEvent.click(within(screen.getByRole("combobox", { name: "Application" }).closest(".call-row")!).getByRole("button", { name: "Add" }));
-    const dialog = screen.getByRole("dialog", { name: "Add application" });
-    await userEvent.type(within(dialog).getByLabelText("Company"), "Cedar");
-    await userEvent.type(within(dialog).getByLabelText("Role"), "Platform engineer");
-    await userEvent.type(within(dialog).getByLabelText("Job description"), "Build reliable services.");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Add application" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add application" })).not.toBeInTheDocument());
-    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("new-job");
+    await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
+    await userEvent.click(screen.getByRole("option", { name: "New application…" }));
+    const form = within(screen.getByRole("form", { name: "New application" }));
+    await userEvent.type(form.getByLabelText("Company"), "Cedar");
+    await userEvent.type(form.getByLabelText("Role"), "Platform engineer");
+    await userEvent.type(form.getByLabelText("Job description"), "Build reliable services.");
+    await userEvent.click(form.getByRole("button", { name: "Add application" }));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "New application" })).toBeNull());
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Cedar · Platform engineer");
     expect(screen.getByText("Transcript saving off · Get everyone’s consent")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     await waitFor(() => expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(true));
@@ -672,7 +684,7 @@ describe("Call", () => {
     ipc.handle("get_settings", () => settingsView());
     ipc.handle("window_prefs", () => ({ opacity: 1, compact: false, click_through: false, on_top: true, hotkeys: {} }));
     wrapCallWindow(<CallScreen {...callProps()} />);
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
     await collapseToMedium();
     const surface = screen.getByRole("button", { name: "Keep medium window open" }).closest<HTMLElement>(".session-window")!;
     const gear = within(surface).getByRole("button", { name: "Quick settings" });
@@ -702,7 +714,7 @@ describe("Call", () => {
     await userEvent.click(within(surface).getByRole("button", { name: "Expand setup" }));
     await waitFor(() => expect(surface).toHaveAttribute("data-mini", "full"));
     expect(screen.queryByRole("dialog", { name: "Quick settings" })).toBeNull();
-    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
     expect(JSON.parse(JSON.stringify(ipc.calls.filter(c => c.cmd === "plugin:window|set_size").slice(-1)[0]?.args.value))).toEqual({ Logical: { width: 800, height: 672 } });
   });
   it("collapses to toolbar and dot, then restores the selected interview and native size", async () => {
@@ -712,7 +724,7 @@ describe("Call", () => {
     ipc.handle("plugin:window|is_decorated", () => true);
     ipc.handle("plugin:window|is_maximized", () => false);
     wrapCallWindow(<CallScreen {...callProps()} />);
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
     await collapseToMedium();
     const compactRuby = await screen.findByRole("button", { name: "Keep medium window open" });
     const outline = compactRuby.parentElement!.querySelector(".session-compact-outline");
@@ -724,7 +736,7 @@ describe("Call", () => {
     await screen.findByRole("button", { name: "Keep medium window open" });
     await userEvent.click(screen.getByRole("button", { name: "Expand setup" }));
     await screen.findByRole("button", { name: "Medium window" });
-    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
     expect(ipc.calls.filter((c) => c.cmd === "plugin:window|set_size").map((c) => JSON.parse(JSON.stringify(c.args.value)))).toEqual([
       { Logical: { width: 280, height: 56 } },
       { Physical: { width: 1080, height: 780 } },
@@ -763,7 +775,7 @@ describe("Call", () => {
     ipc.handle("plugin:window|is_focused", () => false);
     ipc.handle("plugin:window|is_minimized", () => false);
     wrapCallWindow(<CallScreen {...callProps()} />);
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
     await act(() => emit("tauri://blur"));
     const surface = screen.getByRole("combobox", { name: "Application" }).closest(".session-window")!;
     fireEvent.pointerLeave(surface);
@@ -780,7 +792,7 @@ describe("Call", () => {
     const expand = screen.getByRole("button", { name: "Expand setup" });
     await waitFor(() => expect(expand.closest("header")).not.toHaveAttribute("inert"));
     await userEvent.click(expand);
-    expect(await screen.findByRole("combobox", { name: "Application" })).toHaveValue("a1");
+    expect(await screen.findByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
   });
 
   it("floats notices outside the card and hides them throughout compact transitions without remounting data", async () => {
@@ -801,9 +813,7 @@ describe("Call", () => {
     expect(resumeNotice.closest(".ui-toast-viewport")).not.toBeNull();
     expect(resumeNotice.closest(".call-design")).toBeNull();
     expect(card).not.toBeNull();
-    const sessionHeading = screen.getByRole("heading", { level: 1, name: "Session" });
-    expect(card).toContainElement(sessionHeading);
-    expect(sessionHeading).toHaveClass("ui-visually-hidden");
+    expect(card).toContainElement(screen.getByRole("region", { name: "Session context" }));
     expect(resumeNotice).toBeVisible();
     const liveLoads = ipc.apiCalls("GET").filter(call => call.path === "/sessions/live").length;
 
@@ -838,7 +848,7 @@ describe("Call", () => {
     }
     await screen.findByRole("button", { name: "Medium window" });
     expect(await screen.findByText("Sign-in rejected")).toBeVisible();
-    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1");
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
     expect(ipc.apiCalls("GET").filter(call => call.path === "/sessions/live")).toHaveLength(liveLoads);
     await userEvent.click(screen.getByRole("button", { name: "Open settings" }));
     expect(settingsOpened).toBe(true);
@@ -879,7 +889,7 @@ describe("Call", () => {
     callRoutes();
     wrap(<CallScreen {...callProps()} />);
     expect(await screen.findByRole("option", { name: /Northwind · Backend/, hidden: true })).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("a1"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     const start = ipc.calls.find((c) => c.cmd === "start_session");
     expect(start?.args.request).toMatchObject({ mode: "interview", interview_id: null, job_id: "a1", store_transcript: true });
@@ -899,16 +909,14 @@ describe("Call", () => {
     expect(ipc.calls.find((c) => c.cmd === "set_coding_prefs")).toBeUndefined();
   });
 
-  it("keeps the live purpose picker to two choices and sends meeting only after an explicit change", async () => {
+  it("keeps the session type fixed once the session is live", async () => {
     callRoutes();
     const live: SessionView = { ...initial, running: true, sessionId: "s1", connection: { state: "live", session_id: "s1", resumed: false } };
     wrap(<CallScreen {...callProps({ session: live })} />);
-    const modes = await screen.findByRole("radiogroup", { name: "Mode" });
-    expect(within(modes).getAllByRole("radio")).toHaveLength(2);
-    expect(within(modes).getByRole("radio", { name: "For interviews" })).toBeChecked();
+    const preferences = await screen.findByRole("region", { name: "Session preferences" });
+    expect(within(preferences).getByRole("radio", { name: "Bullets" })).toBeEnabled();
+    expect(screen.queryByRole("radio", { name: /^(For )?(interviews?|work)$/i })).toBeNull();
     expect(ipc.calls.some(call => call.cmd === "set_mode")).toBe(false);
-    await userEvent.click(within(modes).getByRole("radio", { name: "For work" }));
-    expect(ipc.calls.find(call => call.cmd === "set_mode")?.args).toEqual({ mode: "meeting" });
   });
 
   it("shown again: an application pulled meanwhile appears in Call for without a restart", async () => {
@@ -968,10 +976,10 @@ describe("accessibility", () => {
     const screensToCheck: [string, ReactNode, () => Promise<unknown>][] = [
       ["Session", <CallScreen {...callProps()} />, () => screen.findByRole("combobox", { name: "Application" })],
       ["Session setup", <CallScreen {...callProps({ tokenSet: false, careerOs: null })} />, () => screen.findByRole("heading", { name: "Get ready for your first session" })],
-      ["Applications", <Applications />, () => screen.findByRole("heading", { name: "Resume" })],
+      ["Applications", <Applications />, () => screen.findByRole("list", { name: "All applications" })],
       ["Resumes", <Resumes />, () => screen.findByText("Northwind v2")],
       ["Work", <Work />, () => screen.findByRole("tab", { name: "Work log" })],
-      ["Settings", <SettingsScreen view={settingsView()} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />, () => screen.findByRole("heading", { name: "Settings" })],
+      ["Settings", <SettingsScreen view={settingsView()} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />, () => screen.findByRole("navigation", { name: "Settings sections" })],
     ];
     for (const [name, ui, ready] of screensToCheck) {
       const { unmount } = wrap(ui);
