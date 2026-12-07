@@ -50,19 +50,24 @@ function totals(remaining: number): UsageTotals {
 }
 
 it("opens Credits from the title bar with the keyboard and returns to the previous page", async () => {
+  ipc.api("GET", /^\/usage\/wallet$/, () => ({ mode: "paid", available_rubies: 30, estimated_minutes: 90, rubies_per_hour: 20 }));
   ipc.api("GET", /^\/usage\/totals$/, () => totals(83));
   ipc.api("GET", /^\/sessions$/, () => ({ sessions: [], next_before: null }));
   ipc.api("GET", /^\/usage\/history$/, () => ({ items: [], next_cursor: null }));
   await setup([], () => settingsView({ account_scope: "scope-a" }));
+  expect(await screen.findByRole("button", { name: "Session credits, 90 min left" })).toBeVisible();
+  expect(screen.queryByText(/20 Rubies\/hour/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Start session" })).not.toHaveAccessibleDescription(/Rubies|minutes|\bmin\b/);
   await userEvent.click(await screen.findByRole("button", { name: "History" }));
   await userEvent.type(await screen.findByRole("searchbox", { name: "Search sessions" }), "Northwind");
   expect(ipc.apiCalls().some(read => read.path.startsWith("/usage/history"))).toBe(false);
 
-  const credits = await screen.findByRole("button", { name: /Session credits, 83 min left/i });
+  const credits = await screen.findByRole("button", { name: "Session credits, 90 min left" });
   expect(credits.tagName).toBe("BUTTON");
   act(() => credits.focus());
   await userEvent.keyboard("{Enter}");
   expect(await screen.findByRole("heading", { name: "Credits" })).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "Ruby wallet" })).getByText("30 Rubies")).toBeVisible();
   expect(credits).toHaveAttribute("aria-current", "page");
   expect(await screen.findByRole("heading", { name: "No credit activity yet" })).toBeVisible();
   expect(ipc.calls.filter(c => c.cmd === "api_call" && String(c.args.path).startsWith("/usage/history")).map(c => c.args.accountScope)).toEqual(["scope-a"]);
@@ -74,6 +79,7 @@ it("opens Credits from the title bar with the keyboard and returns to the previo
 
 it("clears the previous account's balance and activity before the new account's history arrives", async () => {
   let account = "a";
+  ipc.api("GET", /^\/usage\/wallet$/, () => ({ mode: "legacy", available_rubies: null, estimated_minutes: account === "a" ? 82 : 3, rubies_per_hour: null }));
   type Page = { items: CreditHistoryItem[]; next_cursor: string | null };
   const firstPage: Page = {
     items: [{ id: "old", kind: "live_usage", occurred_at: "2026-12-01T10:00:00Z", delta_seconds: -420, mode: "standup" }],
@@ -86,16 +92,17 @@ it("clears the previous account's balance and activity before the new account's 
   ipc.api("GET", /^\/usage\/history$/, path => account === "b" ? newPage : path.includes("cursor=") ? oldPage : firstPage);
   ipc.api("GET", /^\/usage\/totals$/, () => totals(account === "a" ? 83 : 4));
   await setup([], () => settingsView({ signed_in_as: `${account}@example.com`, account_scope: `scope-${account}` }));
-  const button = await screen.findByRole("button", { name: /Session credits, 83 min left/i });
+  const button = await screen.findByRole("button", { name: /Session credits, 82 min left/i });
   act(() => button.focus());
   await userEvent.keyboard(" ");
   expect(await screen.findByText("−7 min")).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "Credit balance" })).getByText("1 hr 22 min")).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Load more activity" }));
   account = "b";
   await act(() => emit("copilot://settings", "scope-b"));
-  await screen.findByRole("button", { name: /Session credits, 4 min left/i });
+  await screen.findByRole("button", { name: /Session credits, 3 min left/i });
   expect(screen.queryByText("−7 min")).not.toBeInTheDocument();
-  expect(screen.queryByText("1 hr 23 min")).not.toBeInTheDocument();
+  expect(screen.queryByText("1 hr 22 min")).not.toBeInTheDocument();
   await act(async () => { completeOld(firstPage); });
   expect(screen.queryByText("−7 min")).not.toBeInTheDocument();
   await act(async () => { completeNew({

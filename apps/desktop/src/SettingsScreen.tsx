@@ -10,6 +10,7 @@ import { cloudUrlsFor } from "./urls";
 import { ago, settingsLine } from "./updates";
 import { CareerOsSettings } from "./CareerOs";
 import { AccountUsage } from "./Usage";
+import { useWallet } from "./Wallet";
 import { DevicePickers } from "./AudioDevices";
 import { HOTKEYS, clashWith } from "./hotkeys";
 import { accountOf } from "./profiles";
@@ -236,6 +237,7 @@ function General({ view, save, update, check }: { view: SettingsView; save: Save
 }
 
 function Account({ view, onSaved }: { view: SettingsView; onSaved: () => void }) {
+  const wallet = useWallet();
   const toast = useToast();
   const settings = view.settings;
   const browser = Boolean(view.release) || settings.environment === "cloud";
@@ -284,7 +286,7 @@ function Account({ view, onSaved }: { view: SettingsView; onSaved: () => void })
           </p>
         )}
       </Card>
-      {view.ready && <Card title="Usage"><AccountUsage key={accountOf(view)} /></Card>}
+      {view.ready && <Card title="Usage"><AccountUsage key={accountOf(view)} showAssignment={!wallet || wallet.data?.mode === "legacy"} /></Card>}
       {separateSignInMethods && <Card title="HubRuby">
         <CareerOsSettings key={accountOf(view)} ready={view.ready} />
       </Card>}

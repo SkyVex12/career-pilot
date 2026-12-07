@@ -6,6 +6,7 @@
   container: credits / inline-size;
 }
 .credits-page .ui-page-head { margin: 0; }
+.interview-time-estimate { color: var(--text-2); font-size: 13px; line-height: 18px; font-variant-numeric: tabular-nums; }
 .credits-page h2 { margin: 0; font-weight: 600; font-size: var(--text-md); }
 .credits-balance {
   display: flex;

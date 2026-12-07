@@ -6,6 +6,7 @@ import { productionCommand } from "./production";
 //   data     full (default) | empty | loading | error | long | locked | signedout
 //   call     none (default) | midcall | stream | ended | degraded | reconnecting | session_active
 //   update   none (default) | downloading | ready
+//   wallet   legacy (default) | paid
 //   opacity  shared window opacity, 0.1 to 1        compact=1   click-through: ct=1
 //   layout   split (default) | stacked              scale       text size, e.g. 1.3
 //   dev=1    a development build (shows the environment and dev token settings)
@@ -311,6 +312,12 @@ function rest(method: string, path: string, body?: unknown): unknown {
     return {};
   }
   if (p === "/me") return { id: "u1", email: "alex@example.com", display_name: "Alex Rivera", plan: "beta" };
+  if (p === "/usage/wallet") {
+    if (!signedIn) throw "Sign in to view your wallet (HTTP 401)";
+    if (q.get("wallet") !== "paid") return { mode: "legacy", estimated_minutes: null };
+    const rubies = empty ? 0 : 30;
+    return { mode: "paid", available_rubies: rubies, rubies_per_hour: 20, estimated_minutes: rubies * 60 / 20 };
+  }
   if (p === "/usage/history") {
     if (!signedIn) throw "Sign in to access credit activity (HTTP 401)";
     const items = [

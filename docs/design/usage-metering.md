@@ -128,14 +128,14 @@ Accounts created before signup allowances were introduced keep their individual 
 including zero for accounts with no assignment. The signed-in desktop reads
 `assigned_minutes` and `remaining_minutes` from `GET /v1/usage/totals`. The balance
 subtracts confirmed lifetime host time across the payer's workspaces, including usage
-before the first assignment. It stops at zero. Calls can continue at zero.
+before the first assignment. The reported balance stops at zero.
 
-The desktop title bar shows remaining meeting credits in minutes. The call screen and
-overlay show current-call usage. Past calls and Settings → Account show lifetime usage.
-The title-bar balance refreshes every 10 seconds during a call and every 30 seconds
-while the main window is visible and idle. It uses the server's confirmed balance.
-Historical estimates stay separate, and the desktop does not show prices.
-[Preview the desktop balance](screens/call-minute-balance.png).
+The desktop reads `GET /v1/usage/wallet` for the signed-in payer. For paid accounts the
+title-bar badge shows how many interview minutes the shared wallet covers at the current
+hourly rate. Opening the badge shows the Ruby balance and rate. Funds already reserved by other sessions or products
+are excluded. Opening interview setup or returning to the app refreshes the estimate.
+Accounts on the CoRuby minute allowance continue to see minutes. The overlay measures
+the current session, and the account's usage history reports connected time.
 
 ## Migration and deployment
 

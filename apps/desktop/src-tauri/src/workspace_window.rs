@@ -160,7 +160,8 @@ fn finish_control_prompt(window: &WebviewWindow, key: &str) -> Res<()> {
     if let Some(previous) = previous {
         // Restore both latest preferences, including a recovery hotkey used during the prompt.
         let clicks = crate::click_through::apply(
-            window, window.state::<AppState>().overlay.click_through.load(Ordering::SeqCst),
+            window,
+            window.state::<AppState>().overlay.click_through.load(Ordering::SeqCst),
         );
         let top = window.set_always_on_top(previous.restore_on_top);
         clicks?;

@@ -663,9 +663,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           {transcript}
           <div className="ss-footer-actions">
             <GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} />
-            <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending || addingApplication} onClick={startFromButton}>
-              Start session<Icon name="arrow" size={17} />
-            </Button>
+            <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending || addingApplication} onClick={startFromButton}>Start session<Icon name="arrow" size={17} /></Button>
           </div>
         </footer>
       </>}
