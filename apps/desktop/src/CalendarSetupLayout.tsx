@@ -80,27 +80,29 @@ export function CalendarSetupLayout({
   }
   const saveLabel = isLocal ? "Save changes" : "Save setup";
   return <section className="rd-calendar-setup" aria-labelledby={titleId} data-local={isLocal || undefined}>
-    <header className="rd-cal-header">
-      <div className="rd-cal-heading">
-        <BackToCalendar onClick={onCancel} disabled={disabled} />
-        <h1 id={titleId}>{title}</h1>
-        <p>{source}</p>
-      </div>
-    </header>
+    <div className="rd-cal-body">
+      <header className="rd-cal-header">
+        <div className="rd-cal-heading">
+          <BackToCalendar onClick={onCancel} disabled={disabled} />
+          <h1 id={titleId}>{title}</h1>
+          <p>{source}</p>
+        </div>
+      </header>
 
-    <div className="rd-cal-scroll">
-      {notices}
-      <div className="rd-cal-columns">
-        {isLocal && <div className="rd-cal-schedule">
-          <h2 className="rd-cal-schedule-heading"><span className="ss-section-icon"><Icon name="clock" size={22} /></span>Event details</h2>
-          {appointment}
-        </div>}
-        <div className="rd-cal-setup-options">
-          {isLocal && <h2 className="rd-cal-options-title"><span className="ss-section-icon"><Icon name="layers" size={22} /></span>Session setup</h2>}
-          {isLocal ? <CalendarFold icon="briefcase" label="Session context" value={contextSummary}>{context}</CalendarFold>
-            : <div className="rd-cal-event-context"><h2><Icon name="briefcase" size={17} />Session context</h2>{context}</div>}
-          <CalendarFold icon="settings" label="Session preferences">{preferences}{consent}</CalendarFold>
-          {audio && <CalendarFold icon="headphones" label="Audio devices" value="This computer">{audio}</CalendarFold>}
+      <div className="rd-cal-scroll">
+        {notices}
+        <div className="rd-cal-columns">
+          {isLocal && <div className="rd-cal-schedule">
+            <h2 className="rd-cal-schedule-heading"><span className="ss-section-icon"><Icon name="clock" size={22} /></span>Event details</h2>
+            {appointment}
+          </div>}
+          <div className="rd-cal-setup-options">
+            {isLocal && <h2 className="rd-cal-options-title"><span className="ss-section-icon"><Icon name="layers" size={22} /></span>Session setup</h2>}
+            {isLocal ? <CalendarFold icon="briefcase" label="Session context" value={contextSummary}>{context}</CalendarFold>
+              : <div className="rd-cal-event-context"><h2><Icon name="briefcase" size={17} />Session context</h2>{context}</div>}
+            <CalendarFold icon="settings" label="Session preferences">{preferences}{consent}</CalendarFold>
+            {audio && <CalendarFold icon="headphones" label="Audio devices" value="This computer">{audio}</CalendarFold>}
+          </div>
         </div>
       </div>
     </div>
