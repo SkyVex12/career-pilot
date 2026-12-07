@@ -137,7 +137,7 @@ function BriefWorkspace({ sessionContext, startWithList = false }: { sessionCont
     return () => { active = false; };
   }, [kind, sessionContext?.kind, sessionContext?.id, sessionContext?.label]);
   const run = async (work: () => Promise<void>) => { if (operation.current) return; operation.current = true; setBusy(true); setError(null); try { await work(); await reload(); } catch(e) { setError(String(e)); } finally { operation.current = false; setBusy(false); } };
-  const view = async (id: string) => { const revision = ++viewRevision.current; const result = await api<Request>("GET", `/requests/${id}`); if(!alive.current || revision !== viewRevision.current) return; setSelected(result); setPaste(""); setHandoff(""); };
+  const view = async (id: string, handoffText = "") => { const revision = ++viewRevision.current; const result = await api<Request>("GET", `/requests/${id}`); if(!alive.current || revision !== viewRevision.current) return; setSelected(result); setPaste(""); setHandoff(handoffText); };
   const requestText = (r: Request) => `Prepare context for CoRuby from this conversation and other sources you actually have permission to access. Do not assume access to other chats or memory. Preserve stable item IDs on refresh and state coverage gaps.
 
 If connected, call get_context_request with request_id "${r.id}" for current scope and revision, then publish_context_brief with that request_id, request_revision and a unique idempotency_key.
@@ -146,6 +146,14 @@ If the tools are unavailable, return only brief JSON matching the schema below f
 
 Preparation request:
 ${JSON.stringify({ request_id:r.id, request_revision:r.request_revision, scope:r.scope, instructions:r.instructions, expected_brief_format:r.expected_brief_format }, null, 2)}`;
+  const prepareRefresh = async (request: Request) => {
+    const revision = ++viewRevision.current;
+    setSelected(request);
+    setPaste("");
+    setHandoff("");
+    const updated = await api<Request>("POST", `/requests/${request.id}/refresh`, { expected_revision: request.request_revision });
+    if (alive.current && revision === viewRevision.current) await view(updated.id, requestText(updated));
+  };
   const importBrief = async () => {
     if (!selected) return;
     const raw = paste.trim().replace(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/, "$1");
@@ -180,7 +188,7 @@ ${JSON.stringify({ request_id:r.id, request_revision:r.request_revision, scope:r
     {!!requests.length && (!creating && !selected) && <div className="personal-ai-requests" aria-label="Preparation requests">{requests.map(r => <div key={r.id} className="personal-ai-request">
       <div className="personal-ai-request-title"><h3>{r.scope.title}</h3><p>{r.active_brief ? `${preparedDate(r.active_brief.brief.prepared_at)} · ${r.active_brief.brief.sources.length} sources` : "Share the request with your AI to prepare a brief."}</p></div>
       <Badge tone={r.active_brief ? "success" : "neutral"}>{r.active_brief ? "Brief ready" : "Awaiting brief"}</Badge>
-      <div className="personal-ai-request-actions"><Button size="sm" disabled={busy} onClick={() => void run(() => view(r.id))}>View</Button><Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(async () => { const updated = await api<Request>("POST", `/requests/${r.id}/refresh`, { expected_revision:r.request_revision }); await view(updated.id); setHandoff(requestText(updated)); })}>Prepare refresh request</Button><Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => void run(async () => { await api("DELETE", `/requests/${r.id}`); setHandoff(""); })}>Remove</Button></div>
+      <div className="personal-ai-request-actions"><Button size="sm" disabled={busy} onClick={() => void run(() => view(r.id))}>View</Button><Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => prepareRefresh(r))}>Prepare refresh request</Button><Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => void run(async () => { await api("DELETE", `/requests/${r.id}`); setHandoff(""); })}>Remove</Button></div>
     </div>)}</div>}
     {handoff && <Card className="personal-ai-handoff" title="Send this request to your AI" actions={<Button size="sm" onClick={() => void navigator.clipboard.writeText(handoff).catch(() => setError("Select and copy the request above."))}>Copy request</Button>}><p className="ui-field-hint">Paste this into your AI conversation. A connected AI can publish the brief directly; otherwise, paste its brief back below.</p><Field label="Request to run in your AI"><Textarea readOnly value={handoff} rows={5} /></Field></Card>}
     {selected && <Card className="personal-ai-brief" title={selected.scope.title} actions={<><Button size="sm" onClick={() => { viewRevision.current++; setSelected(null); setHandoff(""); }}>Close brief</Button><Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => view(selected.id))}>Refresh brief</Button></>}>
@@ -267,6 +275,7 @@ export function McpWorkspace({ context = profileContext, onBackToWork }: McpWork
   const [briefEntry, setBriefEntry] = useState<"prepare" | "saved" | null>(null);
   const [grantError, setGrantError] = useState("");
   const [revoking, setRevoking] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const pending = useRef(false);
   const opener = useRef<HTMLButtonElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -294,8 +303,10 @@ export function McpWorkspace({ context = profileContext, onBackToWork }: McpWork
     target?.focus({ preventScroll: true });
   }, [page]);
   const refresh = () => {
+    if (refreshing || pending.current) return;
+    setRefreshing(true);
     setGrantError("");
-    void loadConnections().catch(() => {});
+    void loadConnections().catch(() => {}).finally(() => setRefreshing(false));
   };
   const revoke = async (id: string) => {
     if (pending.current) return;
@@ -322,7 +333,7 @@ export function McpWorkspace({ context = profileContext, onBackToWork }: McpWork
     <header className="mcp-section-head">
       <h1 tabIndex={-1} ref={heading}>{title}</h1>
       {page.kind === "clients" && <button type="button" ref={refreshButton} className="mcp-refresh-button" aria-label="Refresh connections" title="Refresh connections"
-        aria-disabled={connectionsState === "loading" || revoking !== null} onClick={() => { if (connectionsState !== "loading" && revoking === null) refresh(); }}>
+        aria-disabled={refreshing || revoking !== null} onClick={refresh}>
         <Icon name="refresh" size={16}/>
       </button>}
     </header>

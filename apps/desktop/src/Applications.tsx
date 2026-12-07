@@ -151,23 +151,22 @@ export function filterApplications(list: ApplicationItem[], q: string): Applicat
 
 const mockInterviewNotice = "Microphone audio is discarded after transcription. Your transcript and feedback stay in Session history until you delete the interview.";
 
-function MockInterviewButton({ running, onStart, applicationLabel }: {
+function MockInterviewButton({ running, onStart, iconLabel }: {
   running: boolean;
   onStart: () => void;
-  applicationLabel?: string;
+  iconLabel?: string;
 }) {
   const noticeId = useId();
   const disabledReason = "Finish the current session to start a mock interview.";
-  const label = applicationLabel ? `Start mock interview for ${applicationLabel}` : "Mock interview";
   return <span className="prep-mock-action">
-    {applicationLabel
-      ? <Tooltip content={running ? disabledReason : label}>
-          <IconButton className="prep-row-mock" label={label} title="" icon={<Icon name="mic" size={17} />}
-            disabled={running} aria-describedby={noticeId} onClick={onStart} />
+    {iconLabel
+      ? <Tooltip content={running ? disabledReason : <><strong>{iconLabel}.</strong> {mockInterviewNotice}</>}>
+          <IconButton className="prep-row-mock" label={iconLabel} title="" icon={<Icon name="mic" size={17} />}
+            disabled={running} onClick={onStart} />
         </Tooltip>
       : <Button size="sm" variant="primary" title={running ? disabledReason : mockInterviewNotice}
           icon={<Icon name="mic" size={16} />} disabled={running} aria-describedby={noticeId} onClick={onStart}>Mock interview</Button>}
-    <span id={noticeId} hidden>{running && disabledReason + " "}{mockInterviewNotice}</span>
+    {!iconLabel && <span id={noticeId} hidden>{running && disabledReason + " "}{mockInterviewNotice}</span>}
   </span>;
 }
 
@@ -195,9 +194,9 @@ export function Applications({
     setPractice({ visible: true, entry: { ...entry, n: ++entrySequence.current } });
   };
   const closePractice = () => setPractice(panel => panel && { visible: false, entry: null });
-  const launchMock = (app: Pick<ApplicationItem, "id" | "role">) => {
+  const launchMock = (app?: Pick<ApplicationItem, "id" | "role">) => {
     if (!active || running) return;
-    openPractice({ launch: true, application_id: app.id, topic: `Interview for ${app.role}` });
+    openPractice(app ? { launch: true, application_id: app.id, topic: `Interview for ${app.role}` } : { launch: true });
   };
   useEffect(() => { if (practiceEntry) openPractice(practiceEntry); }, [practiceEntry?.n]);
   useEffect(() => { if (focus || baseResumeRequest) closePractice(); }, [focus?.n, baseResumeRequest]);
@@ -253,12 +252,13 @@ export function Applications({
                   <span className="prep-index-resume"><Icon name="document" size={15} /><span>{a.resume?.label ?? "No resume attached"}</span></span>
                   <span className="prep-index-stage" data-stage={a.stage}>{stageLabel(a.stage)}</span>
                 </button>
-                <MockInterviewButton running={running} applicationLabel={`${a.role} at ${a.company}`} onStart={() => launchMock(a)} />
+                <MockInterviewButton running={running} iconLabel={`Start mock interview for ${a.role} at ${a.company}`} onStart={() => launchMock(a)} />
               </li>)}</ul>
             </div>}
           </ListState>
           <div className="prep-default-resume"><span className="prep-default-icon"><Icon name="document" size={21} /></span>
-          <BaseResumeUtility active={active} request={baseResumeRequest} revision={applications?.map(a => a.resume?.label).join("|")} onChanged={reload} />
+          <BaseResumeUtility active={active} request={baseResumeRequest} revision={applications?.map(a => a.resume?.label).join("|")} onChanged={reload}
+            action={<MockInterviewButton running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />} />
           </div>
         </section>
         {selected && <section className="prep-record" aria-label="Application">

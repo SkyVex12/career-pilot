@@ -1,7 +1,7 @@
 // Resumes: the base resume and the tailored versions (each owned by one application), uploaded
 // as a file or pasted, with labels; their processing and each one's digest. Interview packs
 // for an application use only the version it is paired with (ARCHITECTURE.md, "Resume versions").
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, rest, POLL_READ, type ResumeVersion } from "./api";
 import { isTextFile, resumeStatusLabel } from "./pairing";
 import { ACCEPT, plural, useOnShow, when } from "./shared";
@@ -309,11 +309,12 @@ export function RenameResume({ version, onClose, onDone }: { version: Pick<Resum
 
 
 /** Shared default, kept in Interview prep beside the applications that may use it. */
-export function BaseResumeUtility({ active, request = 0, revision = "", onChanged }: {
+export function BaseResumeUtility({ active, request = 0, revision = "", onChanged, action }: {
   active: boolean;
   request?: number;
   revision?: string;
   onChanged: () => void;
+  action?: ReactNode;
 }) {
   const [base, setBase] = useState<ResumeVersion | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -346,7 +347,10 @@ export function BaseResumeUtility({ active, request = 0, revision = "", onChange
   return <section className="prep-base" aria-label="Default resume">
     <div className="prep-base-heading">
       <h2>Default resume</h2>
-      <Button size="sm" variant="ghost" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>Manage</Button>
+      <div className="ui-row-inline">
+        <Button size="sm" variant="ghost" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>Manage</Button>
+        {action}
+      </div>
     </div>
     <div className="prep-base-name" title={base?.label}>{base?.label ?? (loaded ? "No default resume" : "Loading…")}</div>
     {expanded && <div className="prep-base-editor">
