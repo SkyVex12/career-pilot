@@ -32,7 +32,7 @@ describe("the account Credits page", () => {
     render(<WalletProvider accountScope="scope-a" refreshKey="credits">{page()}</WalletProvider>);
     const wallet = screen.getByRole("region", { name: "Ruby wallet" });
     expect(await within(wallet).findByText("18 Rubies")).toBeVisible();
-    expect(within(wallet).getByText(/About 54 min available/)).toBeVisible();
+    expect(within(wallet).getByText(/20 Rubies\/hour/)).toBeVisible();
     expect(within(wallet).getByText("Session time used")).toBeVisible();
     expect(within(wallet).queryByText("Time assigned")).toBeNull();
     expect(within(wallet).queryByRole("meter")).toBeNull();
