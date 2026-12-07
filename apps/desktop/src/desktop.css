@@ -22,7 +22,7 @@
 .workspace-powered-by a:focus-visible { outline:2px solid var(--focus);outline-offset:2px; }
 #root .desktop-workspace:has(.shell-content:not([hidden]) .session-window:not([data-mini="full"])) > .workspace-version { display:none; }
 @media (min-width:521px) {
-  #root .desktop-workspace:has(.shell-content:not([hidden]) .call-start-footer):not(:has(.shell-content:not([hidden]) .calendar-editor-footer)) > .workspace-version { position:absolute;inset-inline:0;bottom:12px;min-height:32px;padding-block:0;pointer-events:none; }
+  #root .desktop-workspace:has(.shell-content:not([hidden]) .call-start-footer):not(:has(.shell-content:not([hidden]) :is(.calendar-editor-footer,.interview-time-estimate))) > .workspace-version { position:absolute;inset-inline:0;bottom:12px;min-height:32px;padding-block:0;pointer-events:none; }
 }
 @media (max-width:520px) {
   .workspace-version { padding-inline:16px; }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { accessRejected, rest, type CreditHistoryItem } from "./api";
 import { useAccountCredits } from "./Usage";
+import { InterviewTimeEstimate, rubyAmount, useWallet } from "./Wallet";
 import { Button, EmptyState, PageHeader, SkeletonList } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./credits.css";
@@ -25,9 +26,23 @@ function duration(seconds: number) {
 
 function CreditBalance() {
   const usage = useAccountCredits();
+  const wallet = useWallet();
   const latest = usage?.data;
-  const cached = !latest && !usage?.refused ? usage?.lastKnown : null;
-  const remaining = latest?.remaining_minutes ?? cached?.remaining_minutes;
+  if (wallet && wallet.data?.mode !== "legacy") {
+    const rubies = wallet.data?.available_rubies;
+    return <section className="credits-balance" aria-label="Ruby wallet">
+      <div className="credits-available">
+        <h2>Shared wallet</h2>
+        {rubies != null
+          ? <><p className="credits-amount ui-num">{rubyAmount(rubies)}</p><InterviewTimeEstimate /></>
+          : <p className="credits-pending" role="status">{wallet.error || wallet.data ? "Wallet unavailable" : "Loading wallet…"}</p>}
+      </div>
+      {latest && <dl className="credits-totals"><div><dt>Session time used</dt><dd>{duration(latest.total_seconds)}</dd></div></dl>}
+    </section>;
+  }
+  const legacyMinutes = wallet?.data?.estimated_minutes;
+  const cached = legacyMinutes == null && !latest && !usage?.refused ? usage?.lastKnown : null;
+  const remaining = legacyMinutes ?? latest?.remaining_minutes ?? cached?.remaining_minutes;
   const seconds = remaining == null ? null : remaining * 60;
   return <section className="credits-balance" aria-label="Credit balance">
     <div className="credits-available">

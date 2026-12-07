@@ -80,6 +80,7 @@ SECRETS = (
     "usage-admin-token",
     "hubruby-account-registry-token",
     "coruby-usage-token",
+    "hubruby-billing-read",
 )
 GENERATED_DB = ("db-postgres", "db-app-api", "db-app-gateway", "db-app-worker", "db-app-system")
 IMAGES = ("gateway", "api", "worker", "proxy")

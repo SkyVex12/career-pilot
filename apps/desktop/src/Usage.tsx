@@ -59,12 +59,12 @@ export function useAccountCredits() {
   return useContext(AccountTotals);
 }
 
-export function RemainingMinutes({ onOpen, current = false }: { onOpen: () => void; current?: boolean }) {
+export function RemainingMinutes({ onOpen, current = false, availableMinutes }: { onOpen: () => void; current?: boolean; availableMinutes?: number | null }) {
   const usage = useAccountCredits();
   if (!usage) return null;
   const { data, error } = usage;
-  const saved = !data && !usage.refused ? usage.lastKnown : null;
-  const remaining = data?.remaining_minutes ?? saved?.remaining_minutes;
+  const saved = availableMinutes == null && !data && !usage.refused ? usage.lastKnown : null;
+  const remaining = availableMinutes ?? data?.remaining_minutes ?? saved?.remaining_minutes;
   const state = remaining == null ? "unknown" : remaining === 0 ? "empty" : remaining < 1 ? "last-minute" : "available";
   const whole = Math.floor(remaining ?? 0);
   const minutes = remaining == null ? "—" : state === "last-minute" ? "<1" : whole.toLocaleString();
@@ -90,7 +90,7 @@ export function RemainingMinutes({ onOpen, current = false }: { onOpen: () => vo
   </button>;
 }
 
-export function AccountUsage({ active = true, running = false }: { active?: boolean; running?: boolean }) {
+export function AccountUsage({ active = true, running = false, showAssignment = true }: { active?: boolean; running?: boolean; showAssignment?: boolean }) {
   const shared = useContext(AccountTotals);
   const standalone = useUsageTotals(null, active && !shared, running);
   const { data, error } = shared ?? standalone;
@@ -98,7 +98,7 @@ export function AccountUsage({ active = true, running = false }: { active?: bool
     <span className="ui-num">
       {data ? <>
         <strong>{connectedMinutes(data.total_seconds)}</strong> total minutes used
-        {data.assigned_minutes != null && <> · <strong>{data.assigned_minutes.toLocaleString()}</strong> minutes assigned</>}
+        {showAssignment && data.assigned_minutes != null && <> · <strong>{data.assigned_minutes.toLocaleString()}</strong> minutes assigned</>}
       </> : error ? "Usage is temporarily unavailable." : "Loading total usage…"}
     </span>
     <span className="usage-note">Connected live time across all your workspaces. {error && data ? "Waiting for an update." : "Updates periodically."}</span>

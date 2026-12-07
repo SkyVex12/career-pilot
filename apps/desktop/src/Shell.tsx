@@ -9,7 +9,8 @@ import { createContext, useCallback, useContext, useEffect, useId, useRef, useSt
 import { Select, Tooltip } from "./ui";
 import type { ProfileState } from "./profiles";
 import type { SessionView } from "./session";
-import { AccountUsageProvider, RemainingMinutes } from "./Usage";
+import { AccountUsageProvider } from "./Usage";
+import { WalletBadge, WalletProvider } from "./Wallet";
 import { Icon, type IconName } from "./ui/Icon";
 
 import { WorkspaceQuickSettings } from "./WorkspaceQuickSettings";
@@ -139,6 +140,7 @@ export function Shell({
   onSwitchProfile,
   profileError,
   usageAccount,
+  walletScope,
   lastKnownCredits,
   signedInAs,
   version,
@@ -154,6 +156,7 @@ export function Shell({
   onSwitchProfile: (id: string | null) => void;
   profileError: string | null;
   usageAccount?: string;
+  walletScope?: string | null;
   lastKnownCredits?: SettingsView["last_known_credits"];
   signedInAs?: string | null;
   version: string | null;
@@ -219,6 +222,7 @@ export function Shell({
       </nav>;
   return (
     <AccountUsageProvider account={usageAccount} lastKnown={lastKnownCredits} running={live && !session.seat}>
+    <WalletProvider accountScope={walletScope} refreshKey={`${tab === "start" || tab === "credits" ? tab : "workspace"}/${live}`}>
     <NavigationContext.Provider value={navigation}>
     <div className="shell">
       <main className="shell-main" id="main">
@@ -226,7 +230,7 @@ export function Shell({
           <div className="workspace-card-header" data-native-drag-region="header">
             <div className="desktop-titlebar" data-native-drag-region="header" onDoubleClick={e => { if (!(e.target as Element).closest("button")) void windowAction("maximize"); }}>
               <span className="desktop-brand" title={version ? `CoRuby ${version}` : "CoRuby"}><RubyMark /><CoRubyWordmark /></span>
-              <RemainingMinutes onOpen={() => onTab("credits")} current={tab === "credits"} />
+              {usageAccount && <WalletBadge onOpen={() => onTab("credits")} current={tab === "credits"} />}
               <div className="desktop-title-actions">
                 <div className="desktop-command-tools">
                   <ProfileSwitch state={profiles} signedInAs={signedInAs} running={live || callBusy} onSwitch={onSwitchProfile} error={profileError} inline avatar />
@@ -271,6 +275,7 @@ export function Shell({
       </main>
     </div>
     </NavigationContext.Provider>
+    </WalletProvider>
     </AccountUsageProvider>
   );
 }

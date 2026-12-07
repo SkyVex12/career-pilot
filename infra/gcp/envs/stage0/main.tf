@@ -53,7 +53,10 @@ locals {
     var.email_from == "" ? {} : local.smtp_secret,
     var.livekit_url == "" ? {} : local.livekit_secret,
     var.enable_usage_admin ? { usage-admin-token = "API credential for the external minute-assignment service" } : {},
-    var.hubruby_billing_origin == "" ? {} : { coruby-usage-token = "Gateway-only HubRuby interview usage credential" },
+    var.hubruby_billing_origin == "" ? {} : {
+      coruby-usage-token   = "Gateway-only HubRuby interview usage credential"
+      hubruby-billing-read = "HubRuby wallet read credential for the CoRuby API"
+    },
     var.hubruby_account_registry_url == "" ? {} : { hubruby-account-registry-token = "Worker credential for HubRuby account registration" },
   )
   secret = { for k, _ in local.secrets : k => "{{secret:${local.prefix}-${k}}}" }
@@ -167,6 +170,9 @@ locals {
       PORT                         = "8080"
       COPILOT_API_DATABASE_URL     = local.db_url["app_api"]
       COPILOT_GOOGLE_CLIENT_SECRET = local.secret["google-oauth-client-secret"]
+      }, var.hubruby_billing_origin == "" ? {} : {
+      HUBRUBY_BILLING_ORIGIN   = var.hubruby_billing_origin
+      XRUBY_BILLING_READ_TOKEN = local.secret["hubruby-billing-read"]
       }, var.enable_usage_admin ? {
       COPILOT_USAGE_ADMIN_TOKEN = "{{secret:${local.prefix}-usage-admin-token}}"
       } : {}, local.own_tokens ? {

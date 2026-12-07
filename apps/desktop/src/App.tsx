@@ -383,6 +383,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         onSwitchProfile={switchProfile}
         profileError={profileError}
         usageAccount={tokenSet ? account : undefined}
+        walletScope={tokenSet ? view?.account_scope : null}
         lastKnownCredits={tokenSet ? view?.last_known_credits : null}
         signedInAs={tokenSet && environment === "cloud" ? view?.signed_in_as : null}
         version={view?.version ?? null}

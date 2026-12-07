@@ -3,30 +3,22 @@
 import asyncio
 import logging
 import math
-import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
-from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import asyncpg
 import httpx2
 
 from copilot_core.db import user_tx
+from copilot_core.ruby_billing import PAYER_BINDINGS, billing_origin_valid
 
 log = logging.getLogger(__name__)
 WINDOW = 60
-binding = """
-select substring(subject from 6) as member from app.identities
-where user_id=$1 and provider='career_os' and subject like 'user:_%'
-union
-select external_id from app.integrations where user_id=$1 and provider='career_os'
-  and status='active' and external_kind='user' and nullif(external_id,'') is not null
-"""
 
 
 class UsageDenied(Exception):
@@ -50,18 +42,7 @@ class Window:
 
 class Billing:
     def __init__(self, pool: asyncpg.Pool, origin: str, token: str):
-        url = urlsplit(origin)
-        if (
-            url.scheme != "https"
-            or not url.hostname
-            or url.username is not None
-            or url.password is not None
-            or url.path not in {"", "/"}
-            or url.query
-            or url.fragment
-            or re.search(r"[\s\\?#]", origin)
-            or not token.strip()
-        ):
+        if not billing_origin_valid(origin) or not token.strip():
             raise ValueError(
                 "Configure an HTTPS HubRuby billing origin and the CoRuby usage token."
             )
@@ -112,7 +93,7 @@ class Billing:
     ) -> Window:
         operation = uuid4()
         async with user_tx(self.pool, payer, actor_account_id=payer) as db:
-            ids = await db.fetch(binding, payer)
+            ids = await db.fetch(PAYER_BINDINGS, payer)
             remembered = await db.fetchval(
                 "select paid_member from app.coruby_ruby_payers where payer=$1", payer
             )

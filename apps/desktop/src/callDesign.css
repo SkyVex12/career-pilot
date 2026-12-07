@@ -86,6 +86,8 @@
 .call-transcript-consent { display:flex;align-items:center;justify-content:center;flex:none;gap:6px;padding:2px 16px 6px;color:var(--text-3);font-size:12px;line-height:16px;text-align:center; }
 .call-transcript-consent > .ui-btn { min-height:24px;padding:0 4px;font-size:inherit; }
 .call-design-footer { padding-block:12px;border-top:1px solid var(--border); }
+.interview-time-estimate { color:var(--text-2);font-size:13px;line-height:18px;font-variant-numeric:tabular-nums; }
+.call-start-footer .interview-time-estimate { grid-column:1 / 9; }
 .call-start-footer .session-start { grid-column:9 / -1;justify-self:end;min-width:112px;min-height:32px;padding:0 12px;font-size:13px; }
 .call-design .audio-summary { margin:0;padding:12px 0;border:0;border-top:1px solid var(--border);border-radius:0;background:transparent; }
 .call-design .audio-line { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:24px; }
@@ -174,6 +176,7 @@
   .call-setup-heading { row-gap:16px; }
   .call-setup-heading > h1 { grid-column:1 / -1; }
   .call-start-footer .session-start { grid-column:1 / -1;width:100%; }
+  .call-start-footer .interview-time-estimate { grid-column:1 / -1;text-align:center; }
 }
 @media (max-height:400px) {
   .call-design-heading,.call-design-footer { padding-block:8px; }

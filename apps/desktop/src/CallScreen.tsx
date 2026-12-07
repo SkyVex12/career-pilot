@@ -16,6 +16,7 @@ import { InterviewDocuments } from "./InterviewDocuments";
 import { CallTypePicker } from "./CallTypePicker";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
+import { InterviewTimeEstimate, useInterviewTimeLabel } from "./Wallet";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
@@ -450,6 +451,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       starting.current = false; if (mounted.current) setBusy(false);
     }
   };
+  const interviewTimeLabel = useInterviewTimeLabel();
   const startFromButton = () => {
     if (editor || (preset?.calendarContext && checkedCalendarStart !== preset.n)) return;
     const context = preset?.calendarContext && claimCalendarStart?.(preset.n) ? preset.calendarContext : undefined;
@@ -477,7 +479,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             {mini.mode === "toolbar" && inviteCount > 0 ? <Button className="window-mode-toggle" variant="ghost" aria-label={`Assist a session · ${inviteCount} invitation${inviteCount === 1 ? "" : "s"}`} title="Invitations to assist" onClick={async () => { if (await mini.change("full")) setJoinOpen(true); }} icon={<Icon name="users" size={16} />} /> : <Button className="window-mode-toggle" variant="ghost" disabled={mini.mode === "dot"} aria-label="Expand setup" title="Expand window" onClick={() => void mini.change("full")} icon={<Icon name="chevronDown" size={16} />} />}
       <RubyLauncher className="session-compact-ruby" label={mini.mode === "dot" ? "Expand compact toolbar" : "Keep medium window open"} title={mini.mode === "dot" ? "Hover to open · Drag to move" : "Click to keep open · Drag to move"} onOpen={() => void mini.change("toolbar")} onDrag={mini.drag} />
       {inviteCount > 0 && <span className="call-compact-invites" aria-label={`${inviteCount} invitations`}>{inviteCount}</span>}
-      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start session<Icon name="arrow" size={16} /></Button>
+      {mini.mode === "toolbar" && <><Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}
+        title={atWork ? undefined : interviewTimeLabel} aria-description={atWork ? undefined : interviewTimeLabel}>Start session<Icon name="arrow" size={16} /></Button>
         <WorkspaceQuickSettings running={running} sessionId={session.sessionId} compact open={mini.menuOpen} onOpenChange={open => { void mini.setMenuOpen(open); }} /></>}
     </header>
     <NotificationVisibility.Provider value={full && !mini.busy}><section className="call-design" hidden={!full}>
@@ -579,7 +582,11 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             <IconButton label={local ? "Save calendar session" : "Save context"} className="calendar-save-context"
               icon={busy ? <Spinner size="sm" label={null} /> : <Icon name="save" size={17} />}
               aria-busy={busy || undefined} disabled={!canSave || disabled} onClick={() => void saveCalendar()} />
-          </> : <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}>Start session<Icon name="arrow" size={16} /></Button>}
+          </> : <>
+            {!atWork && <InterviewTimeEstimate />}
+            <Button className="session-start" variant="primary" loading={busy} disabled={joining || documentsPending} onClick={startFromButton}
+              aria-description={atWork ? undefined : interviewTimeLabel}>Start session<Icon name="arrow" size={16} /></Button>
+          </>}
         </footer>
       </>}
       <AddApplication open={addingApplication} onOpenChange={setAddingApplication} onAdded={app => { catalog.includeApplication(app); setTarget(`job:${app.id}`); void reloadCatalog(); }} />

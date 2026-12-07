@@ -859,6 +859,13 @@ export interface Usage {
   days?: { day: string; live_seconds: number; measured_seconds: number; legacy_estimated_seconds: number }[];
 }
 
+export interface AccountWallet {
+  mode: "legacy" | "paid";
+  available_rubies: number | null;
+  rubies_per_hour: number | null;
+  estimated_minutes: number | null;
+}
+
 /** Confirmed connected live time for the signed-in account, across all workspaces. */
 export interface UsageTotals {
   tracking_only: true;
@@ -1051,6 +1058,8 @@ export function queryString(query: object): string {
 }
 
 export const rest = {
+  wallet: (accountScope: string, policy?: ReadPolicy) =>
+    call<AccountWallet>("GET", "/usage/wallet", undefined, { ...policy, accountScope, refresh: true }),
   me: () => call<Me>("GET", "/me"),
   creditHistory: (accountScope: string, cursor?: string | null) =>
     call<{ items: CreditHistoryItem[]; next_cursor: string | null }>("GET",

@@ -12,6 +12,10 @@ from copilot_core.livekit import LiveKit
 class ApiSettings(DataSettings):
     # Dedicated credential for server-to-server account minute assignments.
     usage_admin_token: SecretStr | None = None
+    hubruby_billing_origin: str = Field(default="", validation_alias="HUBRUBY_BILLING_ORIGIN")
+    xruby_billing_read_token: SecretStr | None = Field(
+        default=None, validation_alias="XRUBY_BILLING_READ_TOKEN"
+    )
     database_url: str = Field(
         default="postgresql://app_api:app_api-local@localhost:5432/copilot",
         validation_alias="COPILOT_API_DATABASE_URL",
