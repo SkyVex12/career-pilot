@@ -130,9 +130,9 @@ including zero for accounts with no assignment. The signed-in desktop reads
 subtracts confirmed lifetime host time across the payer's workspaces, including usage
 before the first assignment. The reported balance stops at zero.
 
-The desktop reads `GET /v1/usage/wallet` for the signed-in payer. Paid accounts see their
-available Rubies in the title bar. Interview setup shows how many minutes that balance
-covers at the current hourly rate. Funds already reserved by other sessions or products
+The desktop reads `GET /v1/usage/wallet` for the signed-in payer. For paid accounts the
+title-bar badge shows how many interview minutes the shared wallet covers at the current
+hourly rate. Opening the badge shows the Ruby balance and rate. Funds already reserved by other sessions or products
 are excluded. Opening interview setup or returning to the app refreshes the estimate.
 Accounts on the CoRuby minute allowance continue to see minutes. The overlay measures
 the current session, and the account's usage history reports connected time.

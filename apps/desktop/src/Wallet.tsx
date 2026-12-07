@@ -1,8 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { rest, type AccountWallet } from "./api";
 import { usePolling } from "./usePolling";
-import { RemainingMinutes } from "./Usage";
-import { Icon } from "./ui/Icon";
+import { MinutesBadge, RemainingMinutes } from "./Usage";
 
 type WalletState = { data: AccountWallet | null; error: boolean };
 const Wallet = createContext<WalletState | null>(null);
@@ -43,7 +42,6 @@ export function WalletProvider({ accountScope, refreshKey, children }: {
 }
 
 const rubyFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2, roundingMode: "trunc" } as Intl.NumberFormatOptions);
-const compactRubyFormat = new Intl.NumberFormat(undefined, { notation: "compact", maximumSignificantDigits: 2, roundingMode: "trunc" } as Intl.NumberFormatOptions);
 export function rubyAmount(value: number) {
   const amount = value > 0 && value < 0.01 ? "<0.01" : rubyFormat.format(value);
   return `${amount} ${value === 1 ? "Ruby" : "Rubies"}`;
@@ -52,16 +50,8 @@ export function rubyAmount(value: number) {
 export function WalletBadge({ onOpen, current }: { onOpen: () => void; current: boolean }) {
   const wallet = useWallet();
   if (wallet?.data?.mode === "legacy") return <RemainingMinutes onOpen={onOpen} current={current} availableMinutes={wallet.data.estimated_minutes} />;
-  const amount = wallet?.data?.mode === "paid" ? wallet.data.available_rubies : null;
-  const label = amount == null ? wallet?.error || wallet?.data ? "Wallet unavailable" : "Loading wallet…" : rubyAmount(amount);
-  const compact = amount != null && amount >= 1000;
-  return <button type="button" id="workspace-credits" className="desktop-minutes" onClick={onOpen}
-    data-balance={amount == null ? "unknown" : amount === 0 ? "empty" : "available"}
-    aria-current={current ? "page" : undefined} aria-label={amount == null ? label : `Wallet, ${label}`} title={`View credits and usage\n${label}`}>
-    <strong className={compact ? "desktop-minutes-full" : undefined}>{label}</strong>
-    {compact && <strong className="desktop-minutes-short">{compactRubyFormat.format(amount)} Rubies</strong>}
-    <Icon name="chevronRight" size={13} />
-  </button>;
+  return <MinutesBadge onOpen={onOpen} current={current} remaining={wallet?.data?.estimated_minutes}
+    unavailable={Boolean(wallet?.error || wallet?.data)} />;
 }
 
 export function useInterviewTimeLabel() {

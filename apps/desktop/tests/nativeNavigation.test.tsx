@@ -55,12 +55,14 @@ it("opens Credits from the title bar with the keyboard and returns to the previo
   ipc.api("GET", /^\/sessions$/, () => ({ sessions: [], next_before: null }));
   ipc.api("GET", /^\/usage\/history$/, () => ({ items: [], next_cursor: null }));
   await setup([], () => settingsView({ account_scope: "scope-a" }));
-  expect(await screen.findByText("About 90 min available · 20 Rubies/hour")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Session credits, 90 min left" })).toBeVisible();
+  expect(screen.queryByText(/20 Rubies\/hour/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Start session" })).not.toHaveAccessibleDescription(/Rubies|minutes|\bmin\b/);
   await userEvent.click(await screen.findByRole("button", { name: "History" }));
   await userEvent.type(await screen.findByRole("searchbox", { name: "Search sessions" }), "Northwind");
   expect(ipc.apiCalls().some(read => read.path.startsWith("/usage/history"))).toBe(false);
 
-  const credits = await screen.findByRole("button", { name: "Wallet, 30 Rubies" });
+  const credits = await screen.findByRole("button", { name: "Session credits, 90 min left" });
   expect(credits.tagName).toBe("BUTTON");
   act(() => credits.focus());
   await userEvent.keyboard("{Enter}");

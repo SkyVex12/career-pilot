@@ -1,50 +1,56 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { InterviewTimeEstimate, WalletBadge, WalletProvider } from "../src/Wallet";
+import { WalletBadge, WalletProvider } from "../src/Wallet";
+import { AccountUsageProvider } from "../src/Usage";
 import { ipc } from "./ipc";
 
 const route = /^\/usage\/wallet$/;
 const paid = (available: number, rate: number | null = 20) =>
   ({ mode: "paid", available_rubies: available, rubies_per_hour: rate, estimated_minutes: rate ? available * 60 / rate : null });
 const page = (accountScope = "payer", refreshKey = "start") =>
-  <WalletProvider accountScope={accountScope} refreshKey={refreshKey}>
-    <WalletBadge current={false} onOpen={() => {}} /><InterviewTimeEstimate />
-  </WalletProvider>;
+  <AccountUsageProvider account={accountScope} running={false} lastKnown={{ remaining_minutes: 99, as_of: "2026-12-01T12:00:00Z" }}>
+    <WalletProvider accountScope={accountScope} refreshKey={refreshKey}>
+      <WalletBadge current={false} onOpen={() => {}} />
+    </WalletProvider>
+  </AccountUsageProvider>;
 const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(0); });
 afterEach(() => vi.useRealTimers());
 
-it("refreshes shared funds on focus and session entry, retaining Rubies when the rate is unavailable", async () => {
+it("refreshes purchasable minutes on focus after spending shared Rubies and on session entry", async () => {
   vi.useFakeTimers();
   let balance = paid(30);
   ipc.api("GET", route, () => balance);
   const view = render(page());
   await tick();
-  expect(screen.getByRole("button", { name: "Wallet, 30 Rubies" })).toBeVisible();
-  expect(screen.getByText("About 90 min available · 20 Rubies/hour")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Session credits, 90 min left" })).toBeVisible();
+  balance = paid(28);
+  fireEvent(window, new Event("focus"));
+  await tick();
+  expect(screen.getByRole("button", { name: "Session credits, 84 min left" })).toBeVisible();
   balance = paid(0.25);
   fireEvent(window, new Event("focus"));
   await tick();
-  expect(screen.getByRole("button", { name: "Wallet, 0.25 Rubies" })).toBeVisible();
-  expect(screen.getByText("Less than 1 min available · 20 Rubies/hour")).toBeVisible();
+  expect(screen.getByRole("button", { name: /less than one minute left/i })).toBeVisible();
   balance = paid(1, null);
   view.rerender(page("payer", "workspace"));
   await tick();
-  expect(screen.getByRole("button", { name: "Wallet, 1 Ruby" })).toBeVisible();
-  expect(screen.getByText("Time estimate unavailable")).toBeVisible();
+  expect(screen.getByRole("button", { name: /unavailable/i })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /99 min left/i })).toBeNull();
   balance = paid(0);
   view.rerender(page());
   await tick();
-  expect(screen.getByText("0 min available · 20 Rubies/hour")).toBeVisible();
-  expect(ipc.calls.filter(call => call.cmd === "api_call").every(call =>
+  expect(screen.getByRole("button", { name: "Session credits, 0 min left" })).toBeVisible();
+  expect(ipc.calls.filter(call => call.cmd === "api_call" && call.args.path === "/usage/wallet").every(call =>
     call.args.accountScope === "payer" && call.args.refresh === true)).toBe(true);
 });
 
-it("omits the interview estimate on an installation without session billing", async () => {
+it("uses the account's minute balance on an installation without session billing", async () => {
   vi.useFakeTimers();
   ipc.api("GET", route, () => ({ mode: "legacy", available_rubies: null, rubies_per_hour: null, estimated_minutes: null }));
-  const view = render(page());
+  ipc.api("GET", /^\/usage\/totals$/, () => ({ session_id: null, remaining_minutes: 51, assigned_minutes: 60 }));
+  render(page());
   await tick();
-  expect(view.container.querySelector(".interview-time-estimate")).toBeNull();
+  expect(screen.getByRole("button", { name: "Session credits, 51 min left" })).toBeVisible();
 });
 
 it("isolates late responses by login and hides funding estimates after a failed read", async () => {
@@ -57,11 +63,10 @@ it("isolates late responses by login and hides funding estimates after a failed 
   view.rerender(page("second"));
   await tick();
   await act(async () => finish(paid(200)));
-  expect(screen.getByRole("button", { name: "Wallet, 2 Rubies" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Session credits, 6 min left" })).toBeVisible();
   ipc.api("GET", route, () => { throw new Error("HTTP 503"); });
   fireEvent(window, new Event("focus"));
   await tick();
-  expect(screen.getByRole("button", { name: "Wallet unavailable" })).toBeVisible();
-  expect(screen.getByText("Time estimate unavailable")).toBeVisible();
-  expect(screen.queryByText(/About .* min available/)).toBeNull();
+  expect(screen.getByRole("button", { name: /unavailable/i })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /\d+ min left/i })).toBeNull();
 });
