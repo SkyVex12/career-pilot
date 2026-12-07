@@ -116,9 +116,11 @@ it("refreshes the events after sync while retaining the selected month", async (
   const title = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(next);
   expect(screen.getByRole("heading", { name: title })).toBeVisible();
   const refresh = screen.getByRole("button", { name: "Refresh calendar" });
-  const today = screen.getByRole("button", { name: "Today" });
-  const buttons = Array.from(screen.getAllByRole("button"));
-  expect(buttons[buttons.indexOf(today) - 1]).toBe(refresh);
+  const dateNavigation = within(screen.getByRole("group", { name: "Date navigation" }));
+  expect(dateNavigation.getAllByRole("button")).toEqual(["Previous month", "Today", "Next month"].map(name =>
+    dateNavigation.getByRole("button", { name }),
+  ));
+  expect(dateNavigation.queryByRole("button", { name: "Refresh calendar" })).toBeNull();
   fireEvent.click(refresh);
   expect(onRefresh).toHaveBeenCalledTimes(1);
   rerender(<SyncedCalendar refreshKey={0} onRefresh={onRefresh} refreshing />);

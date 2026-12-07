@@ -51,6 +51,14 @@ const detail: SessionDetail = {
   outputs: { summary: "The previous profile's completed session." }, questions: 0,
 };
 
+async function expectVisibleAgenda(expected: string) {
+  const toggle = await screen.findByText("Agenda", { selector: "summary strong" });
+  if (!toggle.closest("details")?.open) await userEvent.click(toggle);
+  const field = await screen.findByRole("textbox", { name: "Agenda" });
+  expect(field).toBeVisible();
+  await waitFor(() => expect(field).toHaveValue(expected));
+}
+
 function appRoutes(failSwitch = false) {
   mockWindows("main");
   let selected: string | null = null;
@@ -135,7 +143,7 @@ describe("profile session boundaries", () => {
       const context = { mode: "meeting", employer_id: null, agenda: "From the reminder", guests: [{ email: "guest@example.test" }] };
       ipc.api("GET", /^\/calendars\/outlook\/context$/, () => ({ call_context: context, setup_version: "v1", supports_call_materials: true, auto_import_materials: true }));
       render(<App />);
-      expect(await screen.findByDisplayValue(context.agenda)).toBeVisible();
+      await expectVisibleAgenda(context.agenda);
       expect(screen.getByRole("heading", { name: event.title })).toBeVisible();
       expect(screen.getByLabelText("Current profile")).toHaveTextContent(otherId);
       event.setup_profile_id = meId; pending = "start";
@@ -226,12 +234,12 @@ describe("profile session boundaries", () => {
     expect(await screen.findByRole("heading", { name: "Shared review" })).toBeVisible();
     editing = true;
     await userEvent.click(screen.getByRole("button", { name: "Use Dana" }));
-    expect(await screen.findByDisplayValue("Dana's weekly plan")).toBeVisible();
+    await expectVisibleAgenda("Dana's weekly plan");
     expect(screen.getByRole("heading", { name: "Shared review" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Save context" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Save setup" })).toBeEnabled();
     expect(ipc.apiCalls("PUT")).toHaveLength(0);
     ipc.api("PUT", /^\/calendars\/outlook\/context$/, () => ({}));
-    await userEvent.click(screen.getByRole("button", { name: "Save context" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save setup" }));
     await waitFor(() => expect(ipc.apiCalls("PUT")[0]?.body).toMatchObject({
       instance_id: "review", expected_setup_version: "dana-v2", call_context: { agenda: "Dana's weekly plan" },
     }));
@@ -266,18 +274,18 @@ describe("profile session boundaries", () => {
     await user.click(screen.getByRole("button", { name: "Open calendar" }));
     await user.click(await screen.findByRole("button", { name: "Edit session context" }));
     await user.click(await screen.findByRole("menuitem", { name: "Entire series" }));
-    expect(await screen.findByDisplayValue("Dana’s saved agenda")).toBeVisible();
+    await expectVisibleAgenda("Dana’s saved agenda");
     await user.click(screen.getByRole("button", { name: "Use Alex" }));
     expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Weekly review" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Save context" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save setup" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(finish).toBeTypeOf("function"));
     await user.click(screen.getByRole("button", { name: "Use Dana" }));
-    expect(await screen.findByDisplayValue("Dana’s saved agenda")).toBeVisible();
+    await expectVisibleAgenda("Dana’s saved agenda");
     await act(async () => finish());
     expect(screen.queryByDisplayValue("Alex’s saved agenda")).toBeNull();
-    expect(screen.getByText(/editing the entire series/i)).toBeVisible();
+    expect(screen.getByText("Outlook Calendar · Entire series")).toBeVisible();
   });
 
   it("cancels a claimed calendar launch if audio preparation finishes during a profile switch", async () => {
