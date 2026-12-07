@@ -11,6 +11,7 @@ mod background;
 mod calendar_meeting;
 mod calendar_reminders;
 mod call_window;
+mod click_through;
 mod compact_window;
 mod event_delivery;
 mod history;
@@ -37,7 +38,6 @@ mod voice;
 mod window_drag;
 mod window_visibility;
 mod workspace_window;
-mod click_through;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2543,10 +2543,10 @@ pub fn run() {
             if webview.label() == "main" {
                 session_notifications::main_reloaded(webview.app_handle());
             }
-            if matches!(webview.label(), "main" | "overlay") {
-                if let Some(window) = webview.get_webview_window(webview.label()) {
-                    let _ = click_through::set_click_through_regions(window, Vec::new(), 0.0, 0.0);
-                }
+            if matches!(webview.label(), "main" | "overlay")
+                && let Some(window) = webview.get_webview_window(webview.label())
+            {
+                let _ = click_through::set_click_through_regions(window, Vec::new(), 0.0, 0.0);
             }
         })
         .on_window_event(|window, event| {
