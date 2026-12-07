@@ -2742,8 +2742,6 @@ class Session:
     ) -> None:
         for _, message in replay:
             await ws.send_text(message)
-        if self.ruby_clock is not None and self.ws is ws:
-            self.ruby_clock.start()
         if (
             self.ws is ws
             and self.send_q is q
@@ -2756,6 +2754,8 @@ class Session:
             # Initial replay includes session.ready. Until it is sent successfully there
             # is no confirmed connected service time to meter.
             self.usage_meter.start(self.usage_payer_account_id)
+        if self.ruby_clock is not None and self.ws is ws:
+            self.ruby_clock.start(self.usage_meter.utc_mapping)
         while True:
             message = await q.get()
             if message is None:
@@ -2945,9 +2945,12 @@ class Session:
                         return
                     if self.ruby_clock is not None:
                         self.ruby_clock.stop()
+                        await self.ruby_clock.task
+                        if self.ws is not host or self.ending or self.lost:
+                            return
                     self.ruby_clock = next_clock
                     if self.ruby_clock is not None:
-                        self.ruby_clock.start()
+                        self.ruby_clock.start(self.usage_meter.utc_mapping)
                 self.info.mode = message.mode
                 self._prompt_ctx = self._build_prompt_ctx()
                 self.writer.set_state(mode=message.mode)

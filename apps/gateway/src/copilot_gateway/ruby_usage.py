@@ -246,8 +246,9 @@ class Billing:
         async with user_tx(self.pool, payer, actor_account_id=payer) as db:
             await db.execute(
                 "update app.coruby_ruby_windows set observed=case when sealed then observed"
-                " else greatest(observed,$2) end, service_period=case when not sealed"
-                " and $3::timestamptz is not null then tstzrange($3,$4,'[)') end,"
+                " else greatest(observed,$2) end,"
+                " service_period=case when sealed then service_period"
+                " when $3::timestamptz is not null then tstzrange($3,$4,'[)') end,"
                 " retry_at=now() where operation=$1"
                 " and retry_at<'infinity'",
                 operation,
@@ -328,7 +329,7 @@ class InterviewClock:
         self.permit = asyncio.Event()
         self.task = asyncio.create_task(self.run())
 
-    def start(self, utc_at: Callable[[float], datetime] | None = None) -> None:
+    def start(self, utc_at: Callable[[float], datetime] | None) -> None:
         if self.started is None and self.stopped is None:
             self.utc_at = utc_at
             self.started = time.monotonic()

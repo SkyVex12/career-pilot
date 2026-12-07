@@ -4,7 +4,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import httpx2
@@ -225,6 +225,39 @@ async def test_explicit_native_minutes_cannot_be_spent_twice(env, account):
     assert hub.calls == []
 
 
+async def test_settled_native_time_and_late_checkpoints_charge_each_second_once(env, funds_db):
+    db, pool = funds_db
+    payer, interview = env.user_a, uuid4()
+    billing = Billing(pool)
+    assign = "update app.account_minute_allocations set assigned_minutes=$2 where account_id=$1"
+    await db.execute(assign, payer, 1)
+    window = await billing.open(payer, interview, None)
+    assert window.seconds == 60
+    end = datetime.now(UTC)
+    start = end - timedelta(seconds=30)
+    await billing.finish(payer, window.operation, 30, service_period=(start, end))
+
+    await db.execute("insert into app.usage_prices values('settled-time-test','USD',0)")
+    checkpoint = (
+        "insert into app.live_usage_sessions(session_id,workspace_id,payer_account_id,currency,"
+        "rate_minor_per_hour,price_version,covered) values($1,$2,$2,'USD',0,'settled-time-test',"
+        "tstzmultirange(tstzrange($3,$4,'[)')))"
+    )
+    # A different session's 30 seconds reach the usage ledger before this interview's.
+    await db.execute(checkpoint, uuid4(), payer, start - timedelta(seconds=30), start)
+    with pytest.raises(UsageDenied, match="No interview time"):
+        await billing.open(payer, uuid4(), None)
+    await db.execute(checkpoint, interview, payer, start, end)
+    with pytest.raises(UsageDenied, match="No interview time"):
+        await billing.open(payer, uuid4(), None)
+
+    # Raising the assignment by one minute makes exactly that minute available.
+    await db.execute(assign, payer, 2)
+    next_window = await billing.open(payer, uuid4(), None)
+    assert next_window.seconds == 60
+    await billing.finish(payer, next_window.operation, 0)
+
+
 async def test_lost_commit_response_and_restart_charge_same_operation_once(env, account):
     db, billing, hub = account
     win = await billing.open(env.user_a, uuid4(), None)
@@ -327,6 +360,37 @@ async def test_native_interview_stops_at_last_second_without_hubruby(env, funds_
             == 60
         )
         assert "No interview time" in await assert_interview_refused(gw.url)
+
+
+@pytest.mark.parametrize("starting_mode", ["interview", "meeting"])
+async def test_native_window_records_connected_service_period(env, funds_db, starting_mode):
+    db, pool = funds_db
+    await db.execute(
+        "update app.account_minute_allocations set assigned_minutes=2 where account_id=$1",
+        env.user_a,
+    )
+    settings = env.settings(hubruby_billing_origin="", coruby_usage_token=None)
+    async with GatewayServer(env.services(settings, pool=pool)) as gw:
+        host = ProtocolClient(gw.url)
+        await host.start(mode=starting_mode)
+        try:
+            if starting_mode == "meeting":
+                await host.send({"type": "mode.set", "mode": "interview"})
+            query = (
+                "select upper(service_period) - lower(service_period)"
+                " from app.coruby_ruby_windows where payer=$1 and session_id=$2 and member is null"
+            )
+            sid = UUID(host.session_id)
+            async with asyncio.timeout(5):
+                while True:
+                    period = await db.fetchval(query, env.user_a, sid)
+                    if period is not None:
+                        break
+                    await asyncio.sleep(0.05)
+            assert period == timedelta(minutes=1)
+        finally:
+            await host.send({"type": "session.end"})
+            assert await host.closed() == 1000
 
 
 async def test_native_reconnect_rechecks_assignment_without_hubruby(env, funds_db):
