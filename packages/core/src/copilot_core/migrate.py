@@ -61,30 +61,37 @@ async def _renumber_tracker_preview(
     *,
     status_only: bool,
 ) -> None:
-    """An early Tracker preview used 0062 before main shipped its session audit migration."""
-    if applied.get("0062", {}).get("name") != "0062_hubruby_application_baseline":
-        return
+    """Preserve the two Tracker preview layouts that predate main's audit and connector SQL."""
     by_name = {migration.name: migration for migration in migrations}
+    updated = applied.copy()
     moves: list[tuple[str, str, str]] = []
+    # Move placements first to free 0064 before promoting the previous baseline.
     for old, current_name in (
-        ("0063_tracker_placements", "0064_tracker_placements"),
-        ("0062_hubruby_application_baseline", "0063_hubruby_application_baseline"),
+        ("0064_tracker_placements", "0065_tracker_placements"),
+        ("0063_tracker_placements", "0065_tracker_placements"),
+        ("0063_hubruby_application_baseline", "0064_hubruby_application_baseline"),
+        ("0062_hubruby_application_baseline", "0064_hubruby_application_baseline"),
     ):
-        previous = applied.get(old[:4])
+        previous = updated.get(old[:4])
         current = by_name.get(current_name)
         if not current or not previous or previous["name"] != old:
             continue
-        if previous["checksum"] != current.checksum or current.version in applied:
+        if previous["checksum"] != current.checksum or current.version in updated:
             raise SystemExit(f"Cannot safely renumber previously applied migration {old}")
         moves.append((current.version, current.name, old[:4]))
-        applied.pop(old[:4])
-        applied[current.version] = {**previous, "name": current.name, "version": current.version}
-    if moves and not status_only:
-        # The caller holds the same advisory lock as ordinary migration application.
+        updated.pop(old[:4])
+        updated[current.version] = {**previous, "name": current.name, "version": current.version}
+    if not moves:
+        return
+    if not status_only:
+        # The caller holds the ordinary migration advisory lock. Update only receipts, retaining
+        # their original checksums/timestamps. All aliases are validated before writing anything.
         async with conn.transaction():
             await conn.executemany(
                 "update public.schema_migrations set version=$1, name=$2 where version=$3", moves
             )
+    applied.clear()
+    applied.update(updated)
 
 
 async def apply(database_url: str, directory: Path, *, status_only: bool = False) -> list[str]:
