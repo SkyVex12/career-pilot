@@ -33,6 +33,7 @@ locals {
     # Create the containers before enabling either calendar provider.
     calendar-google-client-secret  = "Google Calendar web OAuth client secret"
     calendar-outlook-client-secret = "Microsoft Outlook Calendar web application client secret"
+    session-audit-token            = "CoRuby API credential for XRuby staff session review"
   }
   token_key_secrets = {
     email-signing-key = "Ed25519 seed for the API's own access tokens (the API only)"
@@ -175,6 +176,8 @@ locals {
       XRUBY_BILLING_READ_TOKEN = local.secret["hubruby-billing-read"]
       }, var.enable_usage_admin ? {
       COPILOT_USAGE_ADMIN_TOKEN = "{{secret:${local.prefix}-usage-admin-token}}"
+      } : {}, var.enable_session_audit ? {
+      COPILOT_SESSION_AUDIT_TOKEN = local.secret["session-audit-token"]
       } : {}, local.own_tokens ? {
       COPILOT_EMAIL_SIGNING_KEY = "{{secret:${local.prefix}-email-signing-key}}"
       } : {}, var.email_from == "" ? {} : {

@@ -269,6 +269,12 @@ variable "career_os_site_url" {
   }
 }
 
+variable "enable_session_audit" {
+  type        = bool
+  default     = false
+  description = "Pass the staff review credential to the API. Enable after populating the session-audit-token secret."
+}
+
 variable "enable_usage_admin" {
   type        = bool
   default     = false

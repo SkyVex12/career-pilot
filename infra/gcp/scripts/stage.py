@@ -78,6 +78,7 @@ SECRETS = (
     "email-smtp-password",
     "livekit-api-secret",
     "usage-admin-token",
+    "session-audit-token",
     "hubruby-account-registry-token",
     "coruby-usage-token",
     "hubruby-billing-read",
@@ -563,6 +564,8 @@ def secrets_set(name: str) -> None:
     value = getpass.getpass(f"{name} (hidden): ").strip()
     if not value:
         sys.exit("empty; nothing stored")
+    if name == "session-audit-token" and (len(value) < 32 or any(c.isspace() for c in value)):
+        sys.exit("session-audit-token requires at least 32 characters without whitespace")
     put_secret(name, value)
     print(f"{secret_id(name)}: new version stored; `stage.py status` / restart picks it up")
 
