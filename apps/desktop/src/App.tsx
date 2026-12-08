@@ -164,7 +164,10 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     setFocusApp(null);
     setBaseResumeRequest(0);
   }, [session.running, dispatch]);
-  const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext);
+  const signedInAs = tokenSet && environment === "cloud" ? view?.signed_in_as?.trim() : undefined;
+  const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext, {
+    scope: view?.account_scope, signedInAs,
+  });
   // The authenticated account's own profile remains stable across sign-ins and delegated profiles.
   const primaryId = profiles.state.profiles.find(profile => profile.me)?.id;
   const tutorialOrigin = environment === "cloud" ? view?.settings.cloud_api_url : view?.settings.api_url;
@@ -427,7 +430,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           reload();
           setTab("start");
         } : undefined}
-        signedInAs={tokenSet && environment === "cloud" ? view?.signed_in_as : null}
+        signedInAs={signedInAs}
         version={view?.version ?? null}
         showDebug={showDebug}
       >

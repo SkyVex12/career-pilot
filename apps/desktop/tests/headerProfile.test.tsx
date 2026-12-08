@@ -31,7 +31,26 @@ describe("sidebar account menu", () => {
     expect(profile).toBeDisabled();
     expect(profile).toHaveAttribute("title", expect.stringContaining("Loading profiles"));
     shell.rerender(view(vi.fn(), { ...loading, current: "p1", here: "p1" }, false, null, "dana@example.org"));
-    expect(profile).toHaveTextContent("?");
+    expect(profile).toHaveAccessibleName("Account: signed in as dana@example.org");
+  });
+  it("identifies the signed-in person and offers retry and sign-out while workspace discovery is unavailable", async () => {
+    const retry = vi.fn(), signOut = vi.fn(async () => {});
+    render(view(vi.fn(), { profiles: [], here: "work", current: "work", signedInAs: "Dana Wells", retry }, false, null, "", signOut));
+    const account = screen.getByRole("button", { name: "Account: signed in as Dana Wells" });
+    expect(account).toHaveTextContent("DW");
+    await userEvent.click(account);
+    expect(screen.getByRole("menuitem", { name: "Signed in as Dana Wells" })).toBeDisabled();
+    expect(screen.getByRole("menuitem", { name: "Profiles unavailable" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Sign out" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("menuitem", { name: "Retry loading profiles" }));
+    expect(retry).toHaveBeenCalledOnce();
+  });
+  it("uses the authenticated account label for a nameless Me entry and preserves delegated workspace names", async () => {
+    const state = { ...profiles, profiles: [{ ...profiles.profiles[0], name: "" }, profiles.profiles[1]] };
+    render(view(vi.fn(), { ...state, signedInAs: "Dana Wells" }));
+    await userEvent.click(screen.getByRole("button", { name: "Account: Dana Wells" }));
+    expect(screen.getByRole("menuitem", { name: "Me (Dana Wells) Current profile" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Alex Doe" })).toBeVisible();
   });
   it("keeps sign-out accessible while cached profiles are refreshing", async () => {
     const change = vi.fn();
@@ -76,7 +95,8 @@ describe("sidebar account menu", () => {
     render(view(vi.fn(), { profiles: [], here: null, current: null }));
     const profile = screen.getByRole("button", { name: /^Account/ });
     expect(profile).toBeDisabled();
-    expect(profile).toHaveTextContent("?");
+    expect(profile).toHaveAccessibleName("Account");
+    expect(profile).not.toHaveTextContent("?");
   });
 });
 

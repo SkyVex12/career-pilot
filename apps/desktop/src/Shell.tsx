@@ -344,6 +344,12 @@ export function Shell({
   );
 }
 
+function profileLabel(profile: ProfileState["profiles"][number], owner?: string | null) {
+  if (!profile.me) return profile.name;
+  const name = profile.name?.trim() || owner?.trim();
+  return name ? `Me (${name})` : "Me";
+}
+
 function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, pending, describedBy }: {
   state: ProfileState;
   signedInAs?: string | null;
@@ -357,16 +363,24 @@ function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, pending,
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
   const current = state.profiles.find(p => state.here ? p.id === state.here : p.me);
-  const name = current?.name || (state.current === null ? signedInAs : null);
+  const owner = state.signedInAs || signedInAs?.trim();
+  const name = current?.name?.trim() || owner;
+  const showingOwner = !current?.name?.trim() && !!owner && state.current !== null;
+  const label = showingOwner ? `Signed in as ${owner}` : name || "Account";
   const words = name?.split("@")[0]?.trim().split(/\s+/).filter(Boolean) ?? [];
-  const initials = words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0]?.slice(0, 2) ?? "?";
+  const initials = words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0]?.slice(0, 2);
   const items: (MenuItem | "separator")[] = state.profiles.map(profile => ({
-    label: <span className="rd-account-item"><span>{profile.me ? `Me (${profile.name})` : profile.name}</span>
+    label: <span className="rd-account-item"><span>{profileLabel(profile, owner)}</span>
       {profile.id === current?.id && <><Icon name="check" size={15} /><span className="ui-visually-hidden">Current profile</span></>}
     </span>,
     disabled: running || !!state.loading || !!state.switching || pending,
     onSelect: () => { trigger.current?.focus(); if (profile.id !== current?.id) onSwitch(profile.id); },
   }));
+  if (!items.length && (state.loading || state.retry || owner)) {
+    if (owner) items.push({ label: `Signed in as ${owner}`, disabled: true, onSelect: () => {} });
+    items.push({ label: state.loading ? "Loading profiles…" : "Profiles unavailable", disabled: true, onSelect: () => {} });
+  }
+  if (state.retry) items.push({ label: "Retry loading profiles", disabled: pending || !!state.switching, onSelect: state.retry });
   if (onSignOut) {
     if (items.length) items.push("separator");
     items.push({
@@ -378,14 +392,14 @@ function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, pending,
   }
   const blocked = pending || !items.some(item => item !== "separator" && !item.disabled);
   return <div className="rd-account">
-    <button ref={trigger} type="button" className="rd-account-trigger" aria-label={name ? `Account: ${name}` : "Account"}
+    <button ref={trigger} type="button" className="rd-account-trigger" aria-label={showingOwner ? `Account: signed in as ${owner}` : name ? `Account: ${name}` : "Account"}
       aria-haspopup="menu" aria-expanded={open && !blocked} aria-controls={open && !blocked ? id : undefined}
-      aria-describedby={describedBy} disabled={blocked} title={running ? "End the session to switch profiles" : state.loading ? "Loading profiles…" : name || "Account"}
+      aria-describedby={describedBy} disabled={blocked} title={running ? "End the session to switch profiles" : state.loading ? "Loading profiles…" : label}
       onClick={() => setOpen(value => !value)} onKeyDown={event => {
         if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); }
       }}>
-      <span className="rd-account-identity"><span className="desktop-profile-initials" aria-hidden="true">{initials.toUpperCase()}</span>
-        <span className="rd-account-name">{name || "Account"}</span><span className="rd-account-caption">Account</span>
+      <span className="rd-account-identity"><span className="desktop-profile-initials" aria-hidden="true">{initials?.toUpperCase() || <Icon name="user" size={17} />}</span>
+        <span className="rd-account-name">{label}</span><span className="rd-account-caption">Account</span>
         <Icon name="chevronUp" size={14} />
       </span>
     </button>
@@ -407,14 +421,14 @@ function ProfileSwitch({
   if (!inline && !state.profiles.some((p) => !p.me)) return null;
   const unavailable = state.profiles.length === 0;
   const current = state.profiles.find(p => state.here ? p.id === state.here : p.me);
-  const name = current?.name || (state.current === null ? signedInAs : null);
+  const name = current?.name || (state.current === null ? state.signedInAs || signedInAs : null);
   const profileStatus = state.loading ? "Loading profiles…" : "Profiles unavailable — check your server connection";
   const select = (
     <Select aria-label="Profile" aria-describedby={error ? localErrorId : undefined} title={unavailable ? [name, profileStatus].filter(Boolean).join(" · ") : running ? "Switch profiles when the session is stopped" : name ?? "Profile"} value={state.here ?? current?.id ?? ""} disabled={running || unavailable || state.switching} onChange={(e) => onSwitch(e.target.value || null)}>
       {unavailable && <option value={state.here ?? ""}>{name ?? profileStatus}</option>}
       {state.profiles.map((p) => (
         <option key={p.id} value={p.id}>
-          {p.me ? `Me (${p.name})` : p.name}
+          {profileLabel(p, state.signedInAs || signedInAs)}
         </option>
       ))}
     </Select>

@@ -1068,7 +1068,7 @@ export function queryString(query: object): string {
 export const rest = {
   wallet: (accountScope: string, policy?: ReadPolicy) =>
     call<AccountWallet>("GET", "/usage/wallet", undefined, { ...policy, accountScope, refresh: true }),
-  me: () => call<Me>("GET", "/me"),
+  me: (accountScope?: string) => call<Me>("GET", "/me", undefined, accountScope ? { accountScope } : undefined),
   creditHistory: (accountScope: string, cursor?: string | null) =>
     call<{ items: CreditHistoryItem[]; next_cursor: string | null }>("GET",
       `/usage/history${queryString({ limit: 20, cursor })}`, undefined, { accountScope }),
