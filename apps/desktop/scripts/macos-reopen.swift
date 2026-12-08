@@ -16,10 +16,14 @@ func until(_ message: @autoclosure () -> String, _ condition: () -> Bool) throws
     }
 }
 
-func launch(_ executable: URL, _ arguments: [String]) throws -> Process {
+func launch(_ executable: URL, _ arguments: [String], output: FileHandle? = nil) throws -> Process {
     let process = Process()
     process.executableURL = executable
     process.arguments = arguments
+    if let output {
+        process.standardOutput = output
+        process.standardError = output
+    }
     try process.run()
     return process
 }
@@ -35,13 +39,44 @@ func workspace(_ pid: pid_t) -> WorkspaceWindow? {
     let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
     for window in windows {
         guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-              let id = window[kCGWindowNumber as String] as? Int,
+              let id = (window[kCGWindowNumber as String] as? NSNumber)?.intValue,
               let bounds = window[kCGWindowBounds as String] as? [String: NSNumber],
               let x = bounds["X"], let y = bounds["Y"], let w = bounds["Width"], let h = bounds["Height"],
               w.doubleValue >= 395 && h.doubleValue >= 235 else { continue }
         return WorkspaceWindow(id: id, frame: CGRect(x: x.doubleValue, y: y.doubleValue, width: w.doubleValue, height: h.doubleValue))
     }
     return nil
+}
+
+func describeReopen(_ pid: pid_t, log: URL, sampleURL: URL) -> String {
+    let app = NSRunningApplication(processIdentifier: pid)
+    let front = NSWorkspace.shared.frontmostApplication
+    let startup = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+    let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var report = [
+        "Original PID \(pid), AppKit finished launching \(app?.isFinishedLaunching == true), active \(app?.isActive == true), hidden \(app?.isHidden == true)",
+        "Frontmost \(front?.localizedName ?? "unknown") (\(front?.processIdentifier ?? -1)), Tauri reached workspace setup \(startup.contains(", stealth "))"
+    ]
+    for window in windows {
+        let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+        let owner = window[kCGWindowOwnerName as String] as? String ?? "unknown"
+        if ownerPID == pid || ownerPID == front?.processIdentifier || owner.localizedCaseInsensitiveContains("security") {
+            let onScreen = (window[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true
+            let bounds = window[kCGWindowBounds as String] as? [String: NSNumber] ?? [:]
+            report.append("\(owner) (\(ownerPID ?? -1)) window \(window[kCGWindowNumber as String] ?? "?"), on screen \(onScreen), bounds \(bounds)")
+        }
+    }
+    if let sample = try? launch(URL(fileURLWithPath: "/usr/bin/sample"), [String(pid), "1", "10", "-file", sampleURL.path]) {
+        sample.waitUntilExit()
+        if let contents = try? String(contentsOf: sampleURL, encoding: .utf8) {
+            let lines = contents.components(separatedBy: .newlines)
+            if let main = lines.firstIndex(where: { $0.contains("com.apple.main-thread") }) {
+                report += Array(lines[main...].prefix(45))
+            }
+        }
+    }
+    report.append("App startup output:\n" + startup.suffix(4000))
+    return report.joined(separator: "\n")
 }
 
 func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -135,7 +170,14 @@ func check(_ url: URL) throws {
     try Data(#"{"keep_running":true,"launch_at_login":false}"#.utf8).write(to: preferences, options: .withoutOverwriting)
     defer { try? files.removeItem(at: preferences) }
 
-    let main = try launch(executable, ["--background"])
+    let diagnosticDir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: diagnosticDir, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: diagnosticDir) }
+    let appLog = diagnosticDir.appendingPathComponent("app.log")
+    try Data().write(to: appLog)
+    let output = try FileHandle(forWritingTo: appLog)
+    defer { try? output.close() }
+    let main = try launch(executable, ["--background"], output: output)
     defer { if main.isRunning { main.terminate() } }
     let pid = main.processIdentifier
     try until("Background app did not finish launching") {
@@ -150,7 +192,8 @@ func check(_ url: URL) throws {
         let open = try launch(URL(fileURLWithPath: "/usr/bin/open"), ["-a", url.path])
         try until("Launch Services open did not finish") { !open.isRunning }
         guard open.terminationStatus == 0 else { throw Failure("Could not open the bundle") }
-        try until("Finder/Dock reopen did not show and focus the original process \(pid)") {
+        try until("Finder/Dock reopen did not show and focus the original process \(pid)\n" +
+            describeReopen(pid, log: appLog, sampleURL: diagnosticDir.appendingPathComponent("main.sample"))) {
             main.isRunning && workspace(pid) != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
         }
         print("Workspace visible and frontmost in original process \(pid)")

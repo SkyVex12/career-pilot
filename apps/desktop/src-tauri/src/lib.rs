@@ -113,7 +113,6 @@ const OPEN_CALL_EVENT: &str = "copilot://open-call";
 const SERVER_EVENT: &str = "copilot://server";
 /// A background call while the VM is stopped: it does not start the VM by itself.
 const SERVER_ASLEEP: &str = "The server is asleep; it starts when you use the app.";
-const CREDENTIAL_SERVICE: &str = "com.copilot.desktop";
 /// The Credential Manager entry older versions kept the recordings' key in.
 const OLD_RECORDING_KEY: &str = "me-audio-key";
 
@@ -664,8 +663,15 @@ struct SettingsView {
 }
 
 #[tauri::command]
-fn get_settings(app: AppHandle, state: State<'_, AppState>) -> SettingsView {
-    state.startup_credits.with_login(|scope| settings_view(&app, &state, scope))
+async fn get_settings(app: AppHandle) -> Res<SettingsView> {
+    // Both the first workspace frame and focus changes read settings. Keychain can
+    // ask for approval while loading the stored login, so keep AppKit responsive.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.startup_credits.with_login(|scope| settings_view(&app, &state, scope))
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 fn settings_view(app: &AppHandle, state: &AppState, scope: Option<u64>) -> SettingsView {
@@ -2784,18 +2790,23 @@ pub fn run() {
             }
             let needs_auth_config = release::config().is_some();
             let overlay_on_top = settings.overlay_on_top;
-            let secrets: Arc<dyn SecretStore> = Arc::new(OsSecretStore::new(CREDENTIAL_SERVICE));
+            // Production retains its com.copilot.desktop Keychain service. Independently
+            // identified app bundles must never read or create each other's credentials.
+            let secrets: Arc<dyn SecretStore> = Arc::new(OsSecretStore::new(&app.config().identifier));
             // Versions before live transcription recorded the user's audio for an upload after
             // the call; the gateway no longer takes those, so what is left goes, with its key.
             let leftover = app.path().app_local_data_dir()?.join("me-audio");
             if leftover.exists() {
-                let _ = std::fs::remove_dir_all(&leftover);
-                let _ = secrets.delete(OLD_RECORDING_KEY);
+                let secrets = secrets.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(leftover);
+                    let _ = secrets.delete(OLD_RECORDING_KEY);
+                });
             }
             app.manage(work_connector::WorkConnector::default());
             app.manage(work_connector::direct::LocalJobs::default());
             app.manage(workspace_window::WorkspaceWindowState::default());
-            let data_cache = DataCache::new(app.path().app_cache_dir()?.join("data-v1"), secrets.as_ref());
+            let data_cache = DataCache::new(app.path().app_cache_dir()?.join("data-v1"), secrets.clone());
             app.manage(AppState {
                 settings: Mutex::new(settings),
                 settings_path,

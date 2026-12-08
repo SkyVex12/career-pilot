@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::Engine;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -183,11 +185,28 @@ struct Flight {
 
 struct Disk {
     dir: PathBuf,
-    cipher: Aes256Gcm,
+    // Only cacheable reads poll this shared lookup. Dropping a read leaves the same
+    // lookup available for the next one, even if Keychain is still showing a prompt.
+    cipher: Shared<BoxFuture<'static, Option<Arc<Aes256Gcm>>>>,
 }
 
 impl Disk {
-    fn open(dir: PathBuf, secrets: &dyn SecretStore) -> Option<Self> {
+    fn open(dir: PathBuf, secrets: Arc<dyn SecretStore>) -> Option<Self> {
+        std::fs::create_dir_all(&dir).ok()?;
+        let cipher = async move {
+            let cipher =
+                tokio::task::spawn_blocking(move || Self::load_cipher(secrets.as_ref())).await.ok().flatten();
+            if cipher.is_none() {
+                tracing::warn!("data cache persistence unavailable; using memory only");
+            }
+            cipher.map(Arc::new)
+        }
+        .boxed()
+        .shared();
+        Some(Self { dir, cipher })
+    }
+
+    fn load_cipher(secrets: &dyn SecretStore) -> Option<Aes256Gcm> {
         let encoded = match secrets.get(KEY_NAME).ok()? {
             Some(key) => key,
             None => {
@@ -197,9 +216,7 @@ impl Disk {
             }
         };
         let key = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-        let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
-        std::fs::create_dir_all(&dir).ok()?;
-        Some(Self { dir, cipher })
+        Aes256Gcm::new_from_slice(&key).ok()
     }
 
     fn path(&self, ns: &str, path: &str) -> PathBuf {
@@ -215,6 +232,7 @@ impl Disk {
     }
 
     fn read(&self, ns: &str, path: &str) -> Option<Entry> {
+        let cipher = self.cipher.peek()?.as_deref()?;
         let file = self.path(ns, path);
         if std::fs::metadata(&file).ok()?.len() > MAX_DISK_ENTRY as u64 + 64 {
             return None;
@@ -224,8 +242,7 @@ impl Disk {
             return None;
         }
         let aad = format!("v1:{ns}:{path}");
-        let plain = self
-            .cipher
+        let plain = cipher
             .decrypt(Nonce::from_slice(&bytes[..12]), Payload { msg: &bytes[12..], aad: aad.as_bytes() })
             .ok()?;
         let mut entry: Entry = serde_json::from_slice(&plain).ok()?;
@@ -238,6 +255,9 @@ impl Disk {
     }
 
     fn write(&self, ns: &str, entry: &Entry) {
+        let Some(cipher) = self.cipher.peek().and_then(Option::as_deref) else {
+            return;
+        };
         let Ok(plain) = serde_json::to_vec(entry) else {
             return;
         };
@@ -251,7 +271,7 @@ impl Disk {
         let nonce = rand::random::<[u8; 12]>();
         let aad = format!("v1:{ns}:{}", entry.path);
         let Ok(encrypted) =
-            self.cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: &plain, aad: aad.as_bytes() })
+            cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: &plain, aad: aad.as_bytes() })
         else {
             return;
         };
@@ -377,7 +397,9 @@ impl Default for DataCache {
 }
 
 impl DataCache {
-    pub fn new(dir: PathBuf, secrets: &dyn SecretStore) -> Self {
+    /// The directory is available immediately so sign-out and invalidation can clear
+    /// old entries while a cacheable request waits for the OS to unlock its key.
+    pub fn new(dir: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
         let disk = Disk::open(dir, secrets);
         if disk.is_none() {
             tracing::warn!("data cache persistence unavailable; using memory only");
@@ -678,6 +700,12 @@ impl DataCache {
         crate::api::check_path(path)?;
         self.check(epoch)?;
         let policy = lifetime(path);
+        if policy.is_some()
+            && let Some(disk) = &self.disk
+        {
+            disk.cipher.clone().await;
+            self.check(epoch)?;
+        }
         let entry = policy.and_then(|_| self.entry(ns, path));
         if let Some(e) = &entry
             && e.validated
@@ -827,10 +855,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_locked_keychain_does_not_block_startup_or_account_changes() {
+        use crate::auth::AuthError;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct LockedKeychain {
+            store: Arc<MemorySecretStore>,
+            entered: tokio::sync::Notify,
+            lookups: AtomicU64,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl SecretStore for LockedKeychain {
+            fn get(&self, key: &str) -> Result<Option<String>, AuthError> {
+                self.lookups.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                self.store.get(key)
+            }
+            fn set(&self, key: &str, value: &str) -> Result<(), AuthError> {
+                self.store.set(key, value)
+            }
+            fn delete(&self, key: &str) -> Result<(), AuthError> {
+                self.store.delete(key)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        let previous = DataCache::new(dir.path().into(), store.clone());
+        for path in ["/applications", "/call-languages"] {
+            previous.read("a", path, false, 0, |_, _| async { Ok(response(json!("old"))) }).await.unwrap();
+        }
+        drop(previous);
+
+        let (unlock, release) = mpsc::channel();
+        let secrets = Arc::new(LockedKeychain {
+            store,
+            entered: Default::default(),
+            lookups: Default::default(),
+            release: Mutex::new(release),
+        });
+        let cache = Arc::new(DataCache::new(dir.path().into(), secrets.clone()));
+        cache.read("a", "/sessions/live", false, 0, |_, _| async { Ok(response(json!([]))) }).await.unwrap();
+        assert_eq!(secrets.lookups.load(Ordering::SeqCst), 0);
+        let request = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .read("a", "/applications", false, 0, |_, _| async {
+                        panic!("a signed-out request must never fetch")
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), secrets.entered.notified()).await.unwrap();
+        cache.invalidate("/applications");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        cache.clear();
+        unlock.send(()).unwrap();
+        assert!(request.await.unwrap().is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        cache
+            .read("b", "/applications", false, cache.context(), |_, _| async {
+                Ok(response(json!("other workspace")))
+            })
+            .await
+            .unwrap();
+        let disk = cache.disk.as_ref().unwrap();
+        assert_eq!(disk.read("b", "/applications").unwrap().value, "other workspace");
+        assert!(disk.read("a", "/applications").is_none());
+        assert_eq!(secrets.lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cold_offline_catalog_read_waits_for_its_existing_disk_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let warm = DataCache::new(dir.path().into(), secrets.clone());
+        let catalog = json!(["English"]);
+        warm.read("a", "/call-languages", false, 0, |_, _| async { Ok(response(catalog.clone())) })
+            .await
+            .unwrap();
+        drop(warm);
+        let cold = DataCache::new(dir.path().into(), secrets);
+        let value = cold
+            .read("a", "/call-languages", false, 0, |_, _| async { Err(ApiError::Invalid("offline".into())) })
+            .await
+            .unwrap();
+        assert_eq!(value, catalog);
+    }
+
+    #[tokio::test]
     async fn encrypted_private_disk_requires_online_validation_and_clear_removes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let secrets = MemorySecretStore::default();
-        let cache = DataCache::new(dir.path().into(), &secrets);
+        let secrets = Arc::new(MemorySecretStore::default());
+        let cache = DataCache::new(dir.path().into(), secrets.clone());
         cache
             .read("a", "/applications", false, 0, |_, _| async {
                 Ok(response(json!({"secret":"private text"})))
@@ -839,7 +960,7 @@ mod tests {
             .unwrap();
         let file = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
         assert!(!String::from_utf8_lossy(&std::fs::read(file).unwrap()).contains("private text"));
-        let cold = DataCache::new(dir.path().into(), &secrets);
+        let cold = DataCache::new(dir.path().into(), secrets.clone());
         let value = cold
             .read("a", "/applications", false, 0, |_, tag| async move {
                 assert_eq!(tag.as_deref(), Some("\"v1\""));
@@ -909,8 +1030,8 @@ mod tests {
     #[tokio::test]
     async fn sync_reset_still_allows_authoritative_cold_resource_validation() {
         let dir = tempfile::tempdir().unwrap();
-        let secrets = MemorySecretStore::default();
-        let cache = DataCache::new(dir.path().into(), &secrets);
+        let secrets = Arc::new(MemorySecretStore::default());
+        let cache = DataCache::new(dir.path().into(), secrets.clone());
         let path = "/sessions/00000000-0000-0000-0000-000000000001/transcript";
         let fetch = |p: String, _: Option<String>| async move {
             if p.starts_with("/sync?") {
@@ -920,7 +1041,7 @@ mod tests {
             }
         };
         cache.read("a", path, false, 0, fetch).await.unwrap();
-        let cold = DataCache::new(dir.path().into(), &secrets);
+        let cold = DataCache::new(dir.path().into(), secrets.clone());
         let value = cold
             .read("a", path, false, 0, |p, tag| async move {
                 if p.starts_with("/sync?") {
@@ -940,7 +1061,7 @@ mod tests {
     #[tokio::test]
     async fn forbidden_or_changed_scope_never_falls_back_to_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = DataCache::new(dir.path().into(), &MemorySecretStore::default());
+        let cache = DataCache::new(dir.path().into(), Arc::new(MemorySecretStore::default()));
         cache.read("a", "/applications", false, 0, |_, _| async { Ok(response(json!([1]))) }).await.unwrap();
         let denied = cache
             .read("a", "/applications", true, 0, |_, _| async {
@@ -963,8 +1084,8 @@ mod tests {
     #[tokio::test]
     async fn one_session_tombstone_preserves_other_persisted_transcripts() {
         let dir = tempfile::tempdir().unwrap();
-        let secrets = MemorySecretStore::default();
-        let cache = DataCache::new(dir.path().into(), &secrets);
+        let secrets = Arc::new(MemorySecretStore::default());
+        let cache = DataCache::new(dir.path().into(), secrets.clone());
         let first = "/sessions/00000000-0000-0000-0000-000000000001/transcript";
         let second = "/sessions/00000000-0000-0000-0000-000000000002/transcript";
         let fetch = |p: String, _: Option<String>| async move {
@@ -976,7 +1097,7 @@ mod tests {
         };
         cache.read("a", first, false, 0, &fetch).await.unwrap();
         cache.read("a", second, false, 0, &fetch).await.unwrap();
-        let cold = DataCache::new(dir.path().into(), &secrets);
+        let cold = DataCache::new(dir.path().into(), secrets.clone());
         cold.read("a", first, false, 0, &fetch).await.unwrap();
         assert!(cold.entry("a", second).is_some(), "bootstrap must retain other online-only candidates");
         cold.state.lock().unwrap().cursors.get_mut("a:history").unwrap().1 = 0;
@@ -992,14 +1113,14 @@ mod tests {
     #[tokio::test]
     async fn disk_tampering_and_no_store_never_produce_a_cache_hit() {
         let dir = tempfile::tempdir().unwrap();
-        let secrets = MemorySecretStore::default();
-        let cache = DataCache::new(dir.path().into(), &secrets);
+        let secrets = Arc::new(MemorySecretStore::default());
+        let cache = DataCache::new(dir.path().into(), secrets.clone());
         cache.read("a", "/applications", false, 0, |_, _| async { Ok(response(json!([1]))) }).await.unwrap();
         let path = cache.disk.as_ref().unwrap().path("a", "/applications");
         let mut bytes = std::fs::read(&path).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(path, bytes).unwrap();
-        let cold = DataCache::new(dir.path().into(), &secrets);
+        let cold = DataCache::new(dir.path().into(), secrets.clone());
         cold.read("a", "/applications", false, 0, |_, tag| async move {
             assert!(tag.is_none());
             let mut r = response(json!([2]));
@@ -1014,7 +1135,7 @@ mod tests {
     #[tokio::test]
     async fn local_note_and_fact_edits_preserve_unrelated_transcript_bodies() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = DataCache::new(dir.path().into(), &MemorySecretStore::default());
+        let cache = DataCache::new(dir.path().into(), Arc::new(MemorySecretStore::default()));
         let first = "/sessions/00000000-0000-0000-0000-000000000001/transcript";
         let second = "/sessions/00000000-0000-0000-0000-000000000002/transcript";
         let fetch = |p: String, _: Option<String>| async move {
