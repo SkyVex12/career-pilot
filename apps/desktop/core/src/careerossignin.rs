@@ -14,7 +14,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
-use crate::auth::{AuthError, BoxFuture, SecretStore, Token, TokenProvider};
+use crate::auth::{AuthError, BoxFuture, SecretStore, StoredLogin, Token, TokenProvider};
 use crate::oauth::{self, CareerOsOption};
 
 /// A port of its own, so a Google sign-in on 53682 can still be open.
@@ -196,17 +196,23 @@ struct Cached {
 pub struct CareerOsTokenProvider {
     stage: String,
     base: Arc<dyn ApiBase>,
-    store: Arc<dyn SecretStore>,
+    login: StoredLogin,
     http: reqwest::Client,
     cached: tokio::sync::Mutex<Option<Cached>>,
 }
 
 impl CareerOsTokenProvider {
     pub fn new(stage: impl Into<String>, base: Arc<dyn ApiBase>, store: Arc<dyn SecretStore>) -> Self {
-        Self {
-            stage: stage.into(),
-            base,
+        let stage = stage.into();
+        let login = StoredLogin::new(
             store,
+            format!("career-os-refresh:{stage}"),
+            Some(format!("career-os-user:{stage}")),
+        );
+        Self {
+            stage,
+            base,
+            login,
             http: reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().expect("an HTTP client"),
             cached: tokio::sync::Mutex::new(None),
         }
@@ -216,20 +222,13 @@ impl CareerOsTokenProvider {
         &self.stage
     }
 
-    fn refresh_key(&self) -> String {
-        format!("career-os-refresh:{}", self.stage)
-    }
-
-    fn user_key(&self) -> String {
-        format!("career-os-user:{}", self.stage)
-    }
-
     /// Who is signed in with Career-OS, if anyone: the name saved at sign-in.
     pub fn signed_in_as(&self) -> Option<String> {
-        match self.store.get(&self.refresh_key()) {
-            Ok(Some(_)) => Some(self.store.get(&self.user_key()).ok().flatten().unwrap_or_default()),
-            _ => None,
-        }
+        self.login.signed_in_as()
+    }
+
+    pub fn retry_login_lookup(&self) {
+        self.login.retry_lookup();
     }
 
     async fn post(
@@ -325,14 +324,9 @@ impl CareerOsTokenProvider {
             let mut cached = self.cached.lock().await;
             before_store();
             *cached = None;
-            crate::auth::save_login(
-                self.store.as_ref(),
-                &self.refresh_key(),
-                &self.user_key(),
-                &tokens.refresh_token,
-                &name,
-            )
-            .map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))?;
+            self.login
+                .save(&tokens.refresh_token, &name)
+                .map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))?;
             *cached = Some(Cached { token: token_of(&tokens), at: Instant::now() });
         }
         serde_json::from_value(value).map_err(|e| CareerOsFailure::new("unavailable", e.to_string()))
@@ -350,11 +344,8 @@ impl CareerOsTokenProvider {
     pub async fn clear_sign_in(&self) -> (Option<String>, Result<(), AuthError>) {
         // Wait for any token rotation, then forget access, refresh and user together.
         let mut cached = self.cached.lock().await;
-        let refresh = self.store.get(&self.refresh_key()).ok().flatten();
         *cached = None;
-        let refresh_deleted = self.store.delete(&self.refresh_key());
-        let user_deleted = self.store.delete(&self.user_key());
-        (refresh, refresh_deleted.and(user_deleted))
+        self.login.clear()
     }
 
     /// Revoke only the removed token. A subsequent local sign-in is independent of this request.
@@ -370,20 +361,24 @@ impl CareerOsTokenProvider {
                 return Ok(c.token.clone());
             }
         }
-        let Some(refresh) = self.store.get(&self.refresh_key())? else {
+        let Some(refresh) = self.login.credential()? else {
+            *cached = None;
             return Err(AuthError::NotSignedIn("sign in under Settings".into()));
         };
         match self.post("token/refresh", serde_json::json!({ "refresh_token": refresh }), None).await {
             Ok(text) => {
                 let tokens: TokenBody = serde_json::from_str(&text)
                     .map_err(|e| AuthError::NotSignedIn(format!("token response: {e}")))?;
-                self.store.set(&self.refresh_key(), &tokens.refresh_token)?;
+                if let Err(error) = self.login.rotate(&refresh, &tokens.refresh_token) {
+                    *cached = None;
+                    return Err(error);
+                }
                 let token = token_of(&tokens);
                 *cached = Some(Cached { token: token.clone(), at: Instant::now() });
                 Ok(token)
             }
             Err(f) if f.code == "invalid_refresh_token" => {
-                let _ = self.store.delete(&self.refresh_key());
+                let _ = self.login.delete_credential();
                 *cached = None;
                 Err(AuthError::NotSignedIn("the sign-in expired; sign in again under Settings".into()))
             }
@@ -401,7 +396,11 @@ fn token_of(tokens: &TokenBody) -> Token {
 
 impl TokenProvider for CareerOsTokenProvider {
     fn stored_login_id(&self) -> Option<String> {
-        crate::auth::stored_login_id(self.store.as_ref(), &self.refresh_key())
+        self.login.id()
+    }
+
+    fn session_only(&self) -> bool {
+        self.login.session_only()
     }
 
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
@@ -554,15 +553,15 @@ mod tests {
             result = &mut signing_out => panic!("sign-out did not wait for token rotation: {result:?}"),
             _ = std::future::ready(()) => {}
         }
-        store.set(&p.refresh_key(), "rt-2").unwrap();
+        store.set(&p.login.key, "rt-2").unwrap();
         drop(cached);
         signing_out.await.unwrap();
 
         let revoke = seen.lock().unwrap()[0].clone();
         assert!(revoke.starts_with("POST /v1/auth/token/signout "));
         assert!(revoke.contains("\"refresh_token\":\"rt-2\""));
-        assert!(store.get(&p.refresh_key()).unwrap().is_none());
-        assert!(store.get(&p.user_key()).unwrap().is_none());
+        assert!(store.get(&p.login.key).unwrap().is_none());
+        assert!(store.get(p.login.user_key.as_deref().unwrap()).unwrap().is_none());
         assert!(p.signed_in_as().is_none());
         assert!(matches!(p.current().await, Err(AuthError::NotSignedIn(_))));
     }

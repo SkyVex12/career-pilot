@@ -263,6 +263,16 @@ pub fn spawn(
     tokens: Arc<dyn TokenProvider>,
     events: mpsc::UnboundedSender<ClientEvent>,
 ) -> (ClientHandle, tokio::task::JoinHandle<StopReason>) {
+    let (handle, connection) = prepare(config, tokens, events);
+    (handle, tokio::spawn(connection))
+}
+
+/// Build the command channel without contacting the gateway until the caller starts the future.
+pub(crate) fn prepare(
+    config: ClientConfig,
+    tokens: Arc<dyn TokenProvider>,
+    events: mpsc::UnboundedSender<ClientEvent>,
+) -> (ClientHandle, impl std::future::Future<Output = StopReason> + Send + 'static) {
     let (tx, rx) = mpsc::channel(2048);
     let stats = Arc::new(Mutex::new(ClientStats::default()));
     let adopt = config.adopt;
@@ -287,8 +297,7 @@ pub fn spawn(
         rng: StdRng::from_os_rng(),
         token_expires_at: None,
     };
-    let task = tokio::spawn(client.run());
-    (ClientHandle { tx, stats }, task)
+    (ClientHandle { tx, stats }, client.run())
 }
 
 struct Client {
@@ -555,7 +564,7 @@ impl Client {
                     }
                 }
             }
-            Err(e @ AuthError::NotSignedIn(_)) | Err(e @ AuthError::Store(_)) => {
+            Err(e) => {
                 self.emit(ClientEvent::Warning { message: format!("token refresh failed: {e}") });
             }
         }

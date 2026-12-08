@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::auth::{AuthError, BoxFuture, SecretStore, Token, TokenProvider};
+use crate::auth::{AuthError, BoxFuture, SecretStore, StoredLogin, Token, TokenProvider};
 
 /// The loopback port the provider redirects to: Cognito's app client lists exactly this
 /// redirect (infra/modules/cognito), and Google's desktop clients accept any loopback port.
@@ -386,7 +386,7 @@ fn email_of(id_token: &str) -> Option<String> {
 
 pub struct OAuthTokenProvider {
     cfg: OAuthConfig,
-    store: Arc<dyn SecretStore>,
+    login: StoredLogin,
     http: reqwest::Client,
     cached: tokio::sync::Mutex<Option<Token>>,
     port: u16,
@@ -399,27 +399,25 @@ impl OAuthTokenProvider {
 
     /// Tests use another port.
     pub fn with_port(cfg: OAuthConfig, store: Arc<dyn SecretStore>, port: u16) -> Self {
-        Self { cfg, store, http: http(), cached: tokio::sync::Mutex::new(None), port }
+        let login = StoredLogin::new(
+            store,
+            format!("cognito-refresh:{}", cfg.client_id),
+            Some(format!("cognito-user:{}", cfg.client_id)),
+        );
+        Self { cfg, login, http: http(), cached: tokio::sync::Mutex::new(None), port }
     }
 
     pub fn config(&self) -> &OAuthConfig {
         &self.cfg
     }
 
-    fn refresh_key(&self) -> String {
-        format!("cognito-refresh:{}", self.cfg.client_id)
-    }
-
-    fn user_key(&self) -> String {
-        format!("cognito-user:{}", self.cfg.client_id)
-    }
-
     /// Who is signed in, if anyone: the email saved at sign-in.
     pub fn signed_in_as(&self) -> Option<String> {
-        match self.store.get(&self.refresh_key()) {
-            Ok(Some(_)) => Some(self.store.get(&self.user_key()).ok().flatten().unwrap_or_default()),
-            _ => None,
-        }
+        self.login.signed_in_as()
+    }
+
+    pub fn retry_login_lookup(&self) {
+        self.login.retry_lookup();
     }
 
     /// The browser sign-in: `open` shows the URL in the user's browser; this waits for the
@@ -463,13 +461,7 @@ impl OAuthTokenProvider {
         let mut cached = self.cached.lock().await;
         before_store();
         *cached = None;
-        crate::auth::save_login(
-            self.store.as_ref(),
-            &self.refresh_key(),
-            &self.user_key(),
-            &refresh,
-            &email,
-        )?;
+        self.login.save(&refresh, &email)?;
         *cached = Some(token);
         Ok(email)
     }
@@ -488,11 +480,8 @@ impl OAuthTokenProvider {
         // Refresh holds this lock through token rotation. Clear all local credentials
         // together before revoking, so an in-flight refresh cannot restore the sign-in.
         let mut cached = self.cached.lock().await;
-        let refresh = self.store.get(&self.refresh_key()).ok().flatten();
         *cached = None;
-        let refresh_deleted = self.store.delete(&self.refresh_key());
-        let user_deleted = self.store.delete(&self.user_key());
-        (refresh, refresh_deleted.and(user_deleted))
+        self.login.clear()
     }
 
     /// Revoke only the removed token. A subsequent local sign-in is independent of this request.
@@ -558,14 +547,18 @@ impl OAuthTokenProvider {
         {
             return Ok(token.clone());
         }
-        let Some(refresh) = self.store.get(&self.refresh_key())? else {
+        let Some(refresh) = self.login.credential()? else {
+            *cached = None;
             return Err(AuthError::NotSignedIn("sign in under Settings".into()));
         };
         match self.token_request(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)]).await {
             Ok(tokens) => {
                 // Cognito returns a new refresh token only when rotation is on; Google never.
-                if let Some(rotated) = &tokens.refresh_token {
-                    self.store.set(&self.refresh_key(), rotated)?;
+                if let Some(rotated) = &tokens.refresh_token
+                    && let Err(error) = self.login.rotate(&refresh, rotated)
+                {
+                    *cached = None;
+                    return Err(error);
                 }
                 let token = self.token_of(&tokens)?;
                 *cached = Some(token.clone());
@@ -573,7 +566,7 @@ impl OAuthTokenProvider {
             }
             Err(AuthError::NotSignedIn(msg)) if msg.contains("invalid_grant") => {
                 // Expired or revoked (the user was deleted or signed out elsewhere).
-                let _ = self.store.delete(&self.refresh_key());
+                let _ = self.login.delete_credential();
                 *cached = None;
                 Err(AuthError::NotSignedIn("the sign-in expired; sign in again under Settings".into()))
             }
@@ -584,7 +577,11 @@ impl OAuthTokenProvider {
 
 impl TokenProvider for OAuthTokenProvider {
     fn stored_login_id(&self) -> Option<String> {
-        crate::auth::stored_login_id(self.store.as_ref(), &self.refresh_key())
+        self.login.id()
+    }
+
+    fn session_only(&self) -> bool {
+        self.login.session_only()
     }
 
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
@@ -904,8 +901,8 @@ mod tests {
             OAuthConfig { provider: "google".into(), id_token_bearer: true, ..cfg(&domain) },
             store.clone(),
         ));
-        store.set(&p.refresh_key(), "rt-1").unwrap();
-        store.set(&p.user_key(), "sam@gmail.com").unwrap();
+        store.set(&p.login.key, "rt-1").unwrap();
+        store.set(p.login.user_key.as_deref().unwrap(), "sam@gmail.com").unwrap();
         let refreshing = {
             let p = p.clone();
             tokio::spawn(async move { p.refresh().await })
@@ -936,19 +933,19 @@ mod tests {
         let revoke = revoked_rx.await.unwrap();
         assert!(revoke.starts_with("POST /oauth2/revoke "));
         assert!(revoke.contains("token=rt-2"));
-        assert!(store.get(&p.refresh_key()).unwrap().is_none());
-        assert!(store.get(&p.user_key()).unwrap().is_none());
+        assert!(store.get(&p.login.key).unwrap().is_none());
+        assert!(store.get(p.login.user_key.as_deref().unwrap()).unwrap().is_none());
         assert!(p.signed_in_as().is_none());
         // Revocation is still waiting: local sign-out must already be complete and unlocked.
         let current = tokio::time::timeout(Duration::from_secs(1), p.current()).await.unwrap();
         assert!(matches!(current, Err(AuthError::NotSignedIn(_))));
-        store.set(&p.refresh_key(), "new-sign-in").unwrap();
-        store.set(&p.user_key(), "new@example.com").unwrap();
+        store.set(&p.login.key, "new-sign-in").unwrap();
+        store.set(p.login.user_key.as_deref().unwrap(), "new@example.com").unwrap();
         finish_tx.send(()).unwrap();
         revoking.await.unwrap();
         server.await.unwrap();
         assert_eq!(p.signed_in_as().as_deref(), Some("new@example.com"));
-        assert_eq!(store.get(&p.refresh_key()).unwrap().as_deref(), Some("new-sign-in"));
+        assert_eq!(store.get(&p.login.key).unwrap().as_deref(), Some("new-sign-in"));
     }
 
     #[tokio::test]
