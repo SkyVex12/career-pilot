@@ -33,9 +33,7 @@ ORIGINAL_DMG = (
 )
 ORIGINAL_SHA256 = "bcd8e9c168effed30f1768b8c5f1bb26c9daaa5cde1bea4618561c8858cb866f"
 PRIOR_RELEASE = "0.4.10"
-PRIOR_DMG = (
-    "/previews/482376f3dc4466ebe90fc0d13b2aa76e3f8373a4/48174491114-1/Copilot-universal.dmg"
-)
+PRIOR_DMG = "/previews/482376f3dc4466ebe90fc0d13b2aa76e3f8373a4/48174491114-1/Copilot-universal.dmg"
 PRIOR_SHA256 = "d0242fa98982f31c37504ae6faef2ee34c3374091c702eb5a1ce68ad2f004b75"
 
 
@@ -98,7 +96,9 @@ def check_public_upgrade(root, version, source_version, path, expected_digest):
             digest.update(chunk)
             output.write(chunk)
     if digest.hexdigest() != expected_digest:
-        raise RuntimeError(f"The public {source_version} installer differs from its pinned SHA-256.")
+        raise RuntimeError(
+            f"The public {source_version} installer differs from its pinned SHA-256."
+        )
     print(f"Archived {source_version} DMG SHA-256 {digest.hexdigest()}", flush=True)
     mount = root / "mount"
     mount.mkdir()
@@ -115,13 +115,16 @@ def check_public_upgrade(root, version, source_version, path, expected_digest):
         info["CFBundleIdentifier"] != "com.copilot.desktop"
         or info["CFBundleShortVersionString"] != source_version
     ):
-        raise RuntimeError(f"Expected the archived CoRuby {source_version} bundle, got {info!r}.")
+        raise RuntimeError(f"Expected the archived CoRuby {source_version} bundle.")
 
     home = root / "user"
     _, journal = enable_auto(home, info["CFBundleIdentifier"], source_version)
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(root)}
     verify_upgrade(installed, env, journal, version)
-    print(f"Archived {source_version} automatically updated to live {version} and restarted.", flush=True)
+    print(
+        f"Archived {source_version} automatically updated to live {version} and restarted.",
+        flush=True,
+    )
 
 
 def fetch(url):

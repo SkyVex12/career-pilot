@@ -552,6 +552,26 @@ function callRoutes() {
 }
 
 describe("Call", () => {
+  it("starts on a Mac with unknown system-audio access and offers the correct pane if capture is denied", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      callRoutes();
+      ipc.handle("get_audio_permissions", () => ({ microphone: "granted", system_audio: "unknown" }));
+      ipc.handle("start_session", () => { throw "macos_audio_permission:system_audio Allow CoRuby to record system audio in System Settings, then try again."; });
+      wrap(<CallScreen {...callProps()} />);
+      await screen.findByLabelText("macOS audio access");
+      expect(ipc.calls.some(call => call.cmd === "open_audio_privacy_settings" || call.cmd === "start_session")).toBe(false);
+      await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
+      await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+      const message = await screen.findByText("Allow CoRuby to record system audio in System Settings, then try again.");
+      expect(message).not.toHaveTextContent("macos_audio_permission");
+      const notice = message.closest('[role="alert"]') as HTMLElement;
+      await userEvent.click(within(notice).getByRole("button", { name: "Open Screen & System Audio Recording settings" }));
+      expect(ipc.calls).toContainEqual({ cmd: "open_audio_privacy_settings", args: { kind: "system_audio" } });
+      expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(1);
+    } finally { platform.mockRestore(); }
+  });
+
   it("adds an application inline and starts the session with it selected", async () => {
     callRoutes();
     const added = app("new-job", "Cedar", "Platform engineer");

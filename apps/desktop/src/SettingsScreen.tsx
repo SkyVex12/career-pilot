@@ -13,6 +13,7 @@ import { CareerOsSettings } from "./CareerOs";
 import { AccountUsage } from "./Usage";
 import { useWallet } from "./Wallet";
 import { DevicePickers } from "./AudioDevices";
+import { MacAudioAccessHint } from "./MacAudioPermissions";
 import { HOTKEYS, clashWith } from "./hotkeys";
 import { accountOf } from "./profiles";
 import { SignIn, signInWays } from "./SignIn";
@@ -154,6 +155,7 @@ export function SettingsScreen({
           {section === "account" && <Account view={view} onSaved={onSaved} />}
           {section === "audio" && (
             <Card title="Audio">
+              <MacAudioAccessHint active={!running} />
               <DevicePickers settings={settings} running={running} onSaved={onSaved} showEcho />
             </Card>
           )}
