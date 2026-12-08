@@ -18,6 +18,8 @@ mod history;
 mod hotkeys;
 mod layout;
 mod local_recording;
+#[cfg(target_os = "macos")]
+mod macos_window_menu;
 #[cfg(windows)]
 mod native_helpers;
 mod native_screen;
@@ -2671,6 +2673,8 @@ pub fn run() {
         calendar_reminders::handle_launch(app, &args);
         background::second_instance(app, &args);
     }));
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(macos_window_menu::build).on_menu_event(macos_window_menu::handle);
     #[cfg(windows)]
     let builder = builder.plugin(native_helpers::init());
     #[cfg(feature = "release")]

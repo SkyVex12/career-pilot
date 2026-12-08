@@ -1,5 +1,6 @@
 // Exercise the packaged app through Launch Services and WindowServer on an isolated CI Mac.
 import AppKit
+import ApplicationServices
 import CoreGraphics
 
 struct Failure: LocalizedError {
@@ -7,10 +8,10 @@ struct Failure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-func until(_ message: String, _ condition: () -> Bool) throws {
+func until(_ message: @autoclosure () -> String, _ condition: () -> Bool) throws {
     let deadline = Date().addingTimeInterval(15)
     while !condition() {
-        if Date() >= deadline { throw Failure(message) }
+        if Date() >= deadline { throw Failure(message()) }
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     }
 }
@@ -23,13 +24,100 @@ func launch(_ executable: URL, _ arguments: [String]) throws -> Process {
     return process
 }
 
-func hasWorkspace(_ pid: pid_t) -> Bool {
+struct WorkspaceWindow: CustomStringConvertible {
+    let id: Int
+    let frame: CGRect
+    var description: String { "window \(id) \(frame)" }
+}
+
+func workspace(_ pid: pid_t) -> WorkspaceWindow? {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
-    return windows.contains { window in
+    for window in windows {
         guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-              let bounds = window[kCGWindowBounds as String] as? [String: NSNumber] else { return false }
-        return (bounds["Width"]?.doubleValue ?? 0) >= 395 && (bounds["Height"]?.doubleValue ?? 0) >= 235
+              let id = window[kCGWindowNumber as String] as? Int,
+              let bounds = window[kCGWindowBounds as String] as? [String: NSNumber],
+              let x = bounds["X"], let y = bounds["Y"], let w = bounds["Width"], let h = bounds["Height"],
+              w.doubleValue >= 395 && h.doubleValue >= 235 else { continue }
+        return WorkspaceWindow(id: id, frame: CGRect(x: x.doubleValue, y: y.doubleValue, width: w.doubleValue, height: h.doubleValue))
+    }
+    return nil
+}
+
+func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    var result: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
+}
+
+func webButton(_ app: AXUIElement, name: String) -> AXUIElement? {
+    let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    var stack = windows.map { ($0, false) }
+    var visited = Set<CFHashCode>()
+    while let (node, inWebView) = stack.popLast(), visited.count < 600 {
+        guard visited.insert(CFHash(node)).inserted else { continue }
+        let role = attribute(node, kAXRoleAttribute) as? String
+        let web = inWebView || role == "AXWebArea"
+        if web && role == kAXButtonRole,
+           [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute].contains(where: { attribute(node, $0) as? String == name }) {
+            return node
+        }
+        let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        stack.append(contentsOf: children.reversed().map { ($0, web) })
+    }
+    return nil
+}
+
+func pressTitleButton(_ name: String, pid: pid_t, window: WorkspaceWindow) throws {
+    let app = AXUIElementCreateApplication(pid)
+    if AXIsProcessTrusted() {
+        AXUIElementSetMessagingTimeout(app, 0.4)
+        let end = Date().addingTimeInterval(8)
+        while Date() < end {
+            if let button = webButton(app, name: name) {
+                let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
+                print("WebKit AXPress '\(name)' on \(window): \(status.rawValue)")
+                if status == .success { return }
+                break
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+    }
+    // On runners without WebKit accessibility, click the actual toolbar. At the native
+    // default width its trailing controls are 35 CSS points wide in a 42-point header.
+    guard window.frame.width >= 720, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+          workspace(pid)?.id == window.id else { throw Failure("Cannot target '\(name)' on \(window)") }
+    let inset: CGFloat = name == "Close window" ? 18.5 : 88.5
+    let point = CGPoint(x: window.frame.maxX - inset, y: window.frame.minY + 22)
+    print("Clicking '\(name)' at \(point) on \(window); AX trusted: \(AXIsProcessTrusted())")
+    let source = CGEventSource(stateID: .hidSystemState)
+    // A just-restored WKWebView can still be mounting. Never send another click after the window hides.
+    for _ in 0..<10 {
+        guard let current = workspace(pid) else { return }
+        guard current.id == window.id, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            throw Failure("Window or frontmost app changed before the title-bar click")
+        }
+        for type: CGEventType in [.mouseMoved, .leftMouseDown, .leftMouseUp] {
+            guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else {
+                throw Failure("Could not generate title-bar mouse event")
+            }
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+            event.post(tap: .cghidEventTap)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.04))
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+    }
+}
+
+func pressCommand(_ key: CGKeyCode) throws {
+    let source = CGEventSource(stateID: .hidSystemState)
+    for (code, down, command) in [(CGKeyCode(55), true, true), (key, true, true), (key, false, true), (CGKeyCode(55), false, false)] {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else {
+            throw Failure("Could not generate Command shortcut")
+        }
+        if code == 55 { event.type = .flagsChanged }
+        event.flags = command ? .maskCommand : []
+        event.post(tap: .cghidEventTap)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.04))
     }
 }
 
@@ -55,7 +143,7 @@ func check(_ url: URL) throws {
     }
     let duplicate = try launch(executable, ["--background"])
     try until("Second background launch did not yield to the existing process") { !duplicate.isRunning }
-    guard main.isRunning, duplicate.terminationStatus == 0, !hasWorkspace(pid) else {
+    guard main.isRunning, duplicate.terminationStatus == 0, workspace(pid) == nil else {
         throw Failure("Background launch showed a workspace or replaced the original process")
     }
     func reopen() throws {
@@ -63,30 +151,30 @@ func check(_ url: URL) throws {
         try until("Launch Services open did not finish") { !open.isRunning }
         guard open.terminationStatus == 0 else { throw Failure("Could not open the bundle") }
         try until("Finder/Dock reopen did not show and focus the original process \(pid)") {
-            main.isRunning && hasWorkspace(pid) && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            main.isRunning && workspace(pid) != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
         }
         print("Workspace visible and frontmost in original process \(pid)")
     }
     try reopen()
     guard let running = NSRunningApplication(processIdentifier: pid) else { throw Failure("App exited after reopen") }
-    // Typing a shortcut requires Accessibility. The background launch above exercises the hidden window on every runner.
-    if CGPreflightPostEventAccess() {
-        for (key, action) in [(CGKeyCode(13), "Close Window"), (CGKeyCode(46), "Minimize")] {
-            for down in [true, false] {
-                guard let keyEvent = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) else {
-                    throw Failure("Could not generate \(action)")
-                }
-                keyEvent.flags = .maskCommand
-                keyEvent.postToPid(pid)
-            }
-            try until("\(action) did not hide the workspace") { !hasWorkspace(pid) }
-            guard main.isRunning else { throw Failure("\(action) stopped the background process") }
-            try reopen()
+    guard CGPreflightPostEventAccess() else {
+        throw Failure("The isolated Mac runner needs event posting to exercise the app's real window controls")
+    }
+    for action in ["Close window", "Minimize window", "Command-W", "Command-M"] {
+        guard let window = workspace(pid), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            throw Failure("Original app is not frontmost before \(action)")
         }
-    } else {
-        print("Shortcut injection unavailable. Testing native application hide and Finder reopen.")
-        guard running.hide() else { throw Failure("Could not hide the app") }
-        try until("Hidden app still shows its workspace") { !hasWorkspace(pid) }
+        if action == "Command-W" || action == "Command-M" {
+            print("Posting \(action) to frontmost process \(pid), \(window)")
+            try pressCommand(action == "Command-W" ? 13 : 46)
+        } else {
+            try pressTitleButton(action, pid: pid, window: window)
+        }
+        try until("\(action) left \(String(describing: workspace(pid))) on screen; original \(window), frontmost PID \(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1)") {
+            workspace(pid) == nil
+        }
+        guard main.isRunning else { throw Failure("\(action) exited the original background process \(pid)") }
+        print("\(action) hid \(window) with process \(pid) still running")
         try reopen()
     }
     guard running.terminate() else { throw Failure("Could not request explicit Quit") }
