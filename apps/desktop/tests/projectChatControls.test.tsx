@@ -1,6 +1,8 @@
+import { useState, type ComponentProps } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WorkConnectorAsk } from "../src/WorkConnectorAsk";
+import { chatFailure } from "../src/ProjectChatFailure";
 import { ProjectChatUsage, reportedLimits } from "../src/ProjectChatUsage";
 import { createProjectChat, type ChatTurn } from "../src/projectChatSession";
 import * as transport from "../src/workConnector";
@@ -21,6 +23,10 @@ const turn: ChatTurn = {
   owner: "view", revision: 1, writer: "view", started: 1000, attempt: 0, response: done,
 };
 const noLimits = { windows: [], observed: 0 };
+function Usage(props: Omit<ComponentProps<typeof ProjectChatUsage>, "open" | "onOpenChange">) {
+  const [open, setOpen] = useState(false);
+  return <ProjectChatUsage {...props} open={open} onOpenChange={setOpen} />;
+}
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -29,7 +35,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 it("distinguishes missing, partial, and zero usage, then restores keyboard focus on Escape", () => {
-  const page = render(<ProjectChatUsage connector={laptop} limits={noLimits} />);
+  const page = render(<Usage connector={laptop} limits={noLimits} />);
   const trigger = screen.getByRole("button", { name: "Usage" });
   fireEvent.click(trigger);
   const dialog = screen.getByRole("dialog", { name: "Usage and limits" });
@@ -37,12 +43,12 @@ it("distinguishes missing, partial, and zero usage, then restores keyboard focus
   expect(within(dialog).getByText("Available after the first reply.")).toBeInTheDocument();
   expect(within(dialog).getByText("Not reported by Codex.")).toBeInTheDocument();
   expect(within(dialog).queryByRole("progressbar")).toBeNull();
-  page.rerender(<ProjectChatUsage connector={laptop} limits={noLimits}
+  page.rerender(<Usage connector={laptop} limits={noLimits}
     turn={{ ...turn, response: { ...done, status: "running", usage: { context_tokens: 42 } } }} />);
   expect(within(dialog).getByText("42 tokens")).toBeInTheDocument();
   expect(within(dialog).getByText("Current request · " + detected.question)).toBeInTheDocument();
   expect(within(dialog).queryByRole("progressbar")).toBeNull();
-  page.rerender(<ProjectChatUsage connector={laptop}
+  page.rerender(<Usage connector={laptop}
     turn={{ ...turn, response: { ...done, usage: { context_tokens: 0, context_window: 200000, input_tokens: 0 } } }}
     limits={{ windows: [{ window_minutes: 300, used_percent: 0, status: "allowed", resets_at: 1800000000 }], observed: 0 }} />);
   expect(within(dialog).getByText("0%")).toBeInTheDocument();
@@ -68,6 +74,10 @@ it("consumes telemetry-only progress and prefers newer connector limits over an 
   const newer = { ...laptop, rate_limits: [{ used_percent: 70 }], rate_limits_observed_at: new Date(Date.now() + 3000).toISOString() };
   expect(reportedLimits(newer, [updated]).windows).toEqual([{ used_percent: 70 }]);
   expect(reportedLimits({ ...laptop, id: "other" }, [updated]).windows).toEqual([]);
+  store.received(first.key, first.jobId, { ...done, status: "failed", answer: null, partial_answer: null, error: "Stream closed" });
+  expect(store.getSnapshot().turns[0].response?.partial_answer).toBe("Working");
+  store.retry(store.getSnapshot().turns[0]);
+  expect(store.getSnapshot().turns[0].response?.partial_answer).toBeUndefined();
 });
 
 it("navigates slash commands from the keyboard, sends a grounded follow-up, and starts an independent question", async () => {
@@ -81,7 +91,7 @@ it("navigates slash commands from the keyboard, sends a grounded follow-up, and 
   expect(screen.getByRole("option", { name: "Summarize for the meeting" })).toHaveAttribute("aria-selected", "true");
   fireEvent.keyDown(field, { key: "Enter" });
   await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
-  expect(send.mock.calls[1][4]).toEqual({ parent_id: detected.id });
+  expect(send.mock.calls[1][4]).toMatchObject({ parent_id: detected.id, history: [{ question: detected.question }] });
   expect(send.mock.calls[1][2]).toMatch(/one-sentence/);
   await screen.findByText(/Replying to Give me a one-sentence version/);
   fireEvent.change(field, { target: { value: "/new" } });
@@ -99,7 +109,7 @@ it("navigates slash commands from the keyboard, sends a grounded follow-up, and 
 
 });
 
-it("keeps provider guidance and the draft while a limited job waits for its reported reset and retries", async () => {
+it("shows the reported reset and preserves a draft while allowing an explicit retry after an account change", async () => {
   let resolve!: (response: WorkQuestion) => void;
   const send = vi.mocked(transport.createWorkQuestion)
     .mockImplementationOnce(() => new Promise(finish => { resolve = finish; }))
@@ -111,33 +121,92 @@ it("keeps provider guidance and the draft while a limited job waits for its repo
   vi.useFakeTimers();
   const reset = Math.floor(Date.now() / 1000) + 60;
   await act(async () => resolve({ ...done, answer: null, status: "failed",
-    error: "Codex reached its usage limit. Check your plan on the work laptop.", usage: { rate_limits: [{ status: "limited", resets_at: reset }] } }));
-  expect(screen.getByText("Request failed")).toBeInTheDocument();
-  expect(screen.getByText(/Codex reached its usage limit/)).toBeInTheDocument();
-  expect(screen.getByText(/Provider limit resets/)).toBeInTheDocument();
+    error: "The work laptop’s AI account has reached its usage limit. Check Usage for a reset time, or review the account’s limits before retrying.", usage: { rate_limits: [{ status: "limited", resets_at: reset }] } }));
+  const feed = screen.getByRole("region", { name: "Project conversation" });
+  expect(within(feed).getByText("Codex reached its usage limit.")).toBeVisible();
+  expect(within(feed).queryByRole("region", { name: "Codex answer" })).toBeNull();
+  const recovery = screen.getByRole("region", { name: "Question recovery" });
+  expect(within(recovery).getByText("Usage limit reached")).toBeVisible();
+  expect(recovery.querySelector("time")).toHaveAttribute("datetime", new Date(reset * 1000).toISOString());
+  fireEvent.click(within(recovery).getByRole("button", { name: "View usage" }));
+  const usage = screen.getByRole("dialog", { name: "Usage and limits" });
+  expect(within(usage).getByText("Limited")).toBeVisible();
+  fireEvent.click(within(usage).getByRole("button", { name: "Close usage" }));
   const retry = screen.getByRole("button", { name: "Retry" });
-  expect(retry).toBeDisabled();
-  await act(async () => { await vi.advanceTimersByTimeAsync(60_010); });
   expect(retry).toBeEnabled();
   vi.useRealTimers();
   fireEvent.click(retry);
   await screen.findByText("In the ledger.");
   expect(send.mock.calls[1][1]).not.toBe(send.mock.calls[0][1]);
   expect(editor).toHaveValue("Keep my draft.");
+  expect(screen.queryByRole("region", { name: "Question recovery" })).toBeNull();
 });
 
 it("allows recovery for a confirmed regional error with no reported reset", async () => {
   const send = vi.mocked(transport.createWorkQuestion)
     .mockImplementationOnce(async (_, id) => ({ ...done, id, answer: null, status: "failed",
-      error: "Claude Code reported a regional restriction. Check the work laptop’s network." }))
+      error: "The AI provider does not support the region it sees for the work laptop. If you use a VPN, check that its location matches your supported work location, then retry." }))
     .mockImplementationOnce(async (_, id) => ({ ...done, id }));
   render(<WorkConnectorAsk accountScope="alice" requestedQuestion={detected} />);
-  expect(await screen.findByText(/Claude Code reported a regional restriction/)).toBeVisible();
+  expect(await screen.findByText("Codex is unavailable in the work laptop’s region.")).toBeVisible();
+  expect(screen.getByText(/If you use a VPN/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "View usage" })).toBeNull();
   const retry = screen.getByRole("button", { name: "Retry" });
   expect(retry).toBeEnabled();
   fireEvent.click(retry);
   await screen.findByText("In the ledger.");
   expect(send).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["the API rejected the token; check it in Settings", "CoRuby sign-in required", undefined],
+  ["this work connector already has eight pending questions (HTTP 429)", "Queue full", undefined],
+  ["Choose an available reasoning effort. (HTTP 422)", "Model setting unavailable", "edit"],
+  ["work connector not found (HTTP 404)", "Connection unavailable", "refresh"],
+  ["previous completed question not found (HTTP 404)", "Start a new question", "edit"],
+  ["Connection interrupted", "Question interrupted", undefined],
+])("provides targeted recovery for the relay response %s", (error, title, action) => {
+  const failure = chatFailure({ ...turn, error });
+  expect(failure?.title).toBe(title);
+  expect(failure?.action).toBe(action);
+  expect(failure?.usage).toBeUndefined();
+});
+
+it("keeps a partial answer and lets the user revise a failed question without clobbering an existing draft", async () => {
+  const send = vi.mocked(transport.createWorkQuestion).mockResolvedValue({ ...done, status: "failed", answer: null,
+    partial_answer: "Partial finding", error: "This request exceeded the model’s context limit. Start a new question with a shorter prompt, or select a model with a larger context window." });
+  render(<WorkConnectorAsk accountScope="alice" requestedQuestion={detected} />);
+  expect(await screen.findByText("Partial finding")).toBeVisible();
+  const edit = screen.getByRole("button", { name: "Edit question" });
+  const editor = screen.getByLabelText("Project question");
+  fireEvent.click(edit);
+  expect(editor).toHaveValue(detected.question);
+  expect(editor).toHaveFocus();
+  fireEvent.change(editor, { target: { value: "My edited question" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue draft" }));
+  expect(editor).toHaveValue("My edited question");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["The AI provider reported a billing or spending limit.", "Billing needs attention"],
+  ["The work laptop’s AI sign-in was rejected.", "Sign-in required"],
+  ["The AI provider denied access.", "Access denied"],
+  ["The AI provider temporarily limited requests from the work laptop.", "Requests temporarily limited"],
+  ["The registered agent returned an invalid ACP message.", "Agent setup needs attention"],
+])("keeps the provider's failure reason specific for %s", (error, title) => {
+  const failure = chatFailure({ ...turn, response: { ...done, status: "failed", error } });
+  expect(failure?.title).toBe(title);
+});
+
+it("keeps a generic diagnostic as text and leaves retry available despite unrelated quota telemetry", async () => {
+  vi.mocked(transport.createWorkQuestion).mockResolvedValue({ ...done, status: "failed", answer: null,
+    error: "Model setup failed. Check sign-in and usage limits. <b>Details</b>",
+    usage: { rate_limits: [{ status: "limited", resets_at: Math.floor(Date.now() / 1000) + 600 }] } });
+  render(<WorkConnectorAsk accountScope="alice" requestedQuestion={detected} />);
+  expect(await screen.findByText(/<b>Details<\/b>/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "View usage" })).toBeNull();
 });
 
 it("attributes a custom ACP agent's answer and keeps follow-ups on its CLI defaults", async () => {
@@ -153,7 +222,7 @@ it("attributes a custom ACP agent's answer and keeps follow-ups on its CLI defau
   fireEvent.click(screen.getByRole("button", { name: "Close usage" }));
   fireEvent.click(screen.getByRole("button", { name: "Show evidence" }));
   await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
-  expect(send.mock.calls[1][4]).toEqual({ parent_id: detected.id });
+  expect(send.mock.calls[1][4]).toMatchObject({ parent_id: detected.id, history: [{ question: detected.question }] });
 });
 
 it("keeps a previous model's reported context out of a new model's usage view", async () => {

@@ -5,6 +5,7 @@ import { useCatalog } from "./Applications";
 import { sessionDateTime, useOnShow } from "./shared";
 import { InlineInterviewTitle } from "./InlineInterviewTitle";
 import { SessionDetail } from "./SessionDetail";
+import { ProjectChatLibrary } from "./ProjectChatHistory";
 import { MockInterviewDetail } from "./MockInterviewDetail";
 import { canEditInterviewIdentity, historyStatus, InterviewContext, LiveNow, minutes, hasIncompleteInterviewIdentity, SESSION_TYPES, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
 import { Button, EmptyState, Input, List, ListRow, ListState, PageHeader, SegmentedControl, Select } from "./ui";
@@ -57,6 +58,7 @@ export function History({
   workspaceScope?: WorkspaceRequestScope;
   focusMock?: { id: string; n: number } | null;
 }) {
+  const [localChats, setLocalChats] = useState(false);
   const [sessions, setSessions] = useState<HistorySession[] | null>(null);
   const [next, setNext] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -105,7 +107,7 @@ export function History({
   useEffect(() => () => { ++reviewIntent.current; }, [active]);
   const handledFocus = useRef<number | null>(null);
   // Returning to this tab always starts at the list; cached data and filters stay ready.
-  useEffect(() => { if (!active) setOpen(null); }, [active]);
+  useEffect(() => { if (!active) { setOpen(null); setLocalChats(false); } }, [active]);
   useEffect(() => {
     if (active && ready && focusMock && handledFocus.current !== focusMock.n) {
       handledFocus.current = focusMock.n;
@@ -245,6 +247,10 @@ export function History({
     );
   }
 
+  if (localChats && workspaceScope) return <ProjectChatLibrary
+    key={JSON.stringify([workspaceScope.accountScope, workspaceScope.profile])}
+    workspaceScope={workspaceScope} onClose={() => setLocalChats(false)} />;
+
   if (open) {
     const close = () => setOpen(null);
     const deleted = () => { close(); void read({ refresh: true }); };
@@ -284,6 +290,7 @@ export function History({
             <span><strong>{activeCount.toLocaleString()}</strong> active</span>
           </>}
         </div>
+        {workspaceScope && <Button size="sm" variant="ghost" icon={<Icon name="bot" size={15} />} onClick={() => setLocalChats(true)}>Project AI chats</Button>}
         <Button size="sm" variant="ghost" icon={<Icon name="refresh" size={15} />} loading={refreshing} disabled={loadingMore} onClick={() => void read({ refresh: true })}>Refresh</Button>
       </div>
       <div className="history-controls">

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button, ConfirmDialog, Input } from "./ui";
 import { ProjectAIModelPicker } from "./ProjectAIModelPicker";
-import { WorkConnectorAsk } from "./WorkConnectorAsk";
+import { useStandaloneProjectChat, WorkConnectorAsk } from "./WorkConnectorAsk";
 import "./workConnector.css";
 import {
   chooseWorkProject,
@@ -25,7 +25,7 @@ const builtinAgents: WorkAgentProfile[] = [
   { id: "claude", provider: "claude", name: "Claude Code", available: true },
 ];
 
-export function WorkConnectorSettings({ accountReady = true, accountScope }: { accountReady?: boolean; accountScope?: string }) {
+export function WorkConnectorSettings({ accountReady = true, accountScope, profile: workspaceProfile }: { accountReady?: boolean; accountScope?: string; profile?: string | null }) {
   const [status, setStatus] = useState<LocalWorkConnector | null>(null);
   const [projectPath, setProjectPath] = useState("");
   const [hub, setHub] = useState<WorkAgentHub | null>();
@@ -37,6 +37,7 @@ export function WorkConnectorSettings({ accountReady = true, accountScope }: { a
   const [justSaved, setJustSaved] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [openedRemoteCheck, setOpenedRemoteCheck] = useState(false);
+  const standaloneId = useStandaloneProjectChat(accountScope, workspaceProfile);
   const [clearing, setClearing] = useState(false);
   const revision = useRef(0);
   const profiles = hub?.profiles.length ? hub.profiles : builtinAgents;
@@ -211,7 +212,7 @@ export function WorkConnectorSettings({ accountReady = true, accountScope }: { a
           if (event.currentTarget.open) setOpenedRemoteCheck(true);
         }}>
           <summary>Manage connected projects</summary>
-          {openedRemoteCheck && <WorkConnectorAsk accountScope={accountScope} manageConnections />}
+          {openedRemoteCheck && <WorkConnectorAsk accountScope={accountScope} profile={workspaceProfile} standaloneId={standaloneId} manageConnections />}
         </details>
       )}
       <ConfirmDialog open={clearing} onOpenChange={setClearing} title="Clear this laptop’s saved connection?" confirmLabel="Clear connection"

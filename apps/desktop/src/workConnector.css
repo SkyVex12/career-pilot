@@ -100,7 +100,23 @@
 .project-chat-turn-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 7px; padding-top: 5px; margin-top: 1px; border-top: 1px solid color-mix(in srgb, var(--chat-ink) 16%, transparent); }
 .project-chat-text-btn { min-height: 24px; }
 .project-chat-text-btn:disabled { opacity: .55; cursor: default; }
-.project-chat-answer .project-chat-error { display: grid; gap: 4px; line-height: 1.45; }
+.project-chat-interruption { padding: 2px 3px; min-width: 0; color: var(--chat-muted); }
+.project-chat-interruption > div { display: flex; gap: 7px; align-items: baseline; }
+.project-chat-interruption > div svg { flex: none; align-self: flex-start; margin-top: 2px; }
+.project-chat-interruption span, .project-chat-recovery p { overflow-wrap: anywhere; }
+.project-chat-interruption details { margin: 4px 0 0 22px; font-size: var(--text-xs); }
+.project-chat-interruption summary { width: fit-content; cursor: pointer; }
+.project-chat-interruption details p { margin-top: 4px; }
+.project-chat-recovery { display: grid; gap: 3px; margin: 0 0 8px; padding: 9px 11px;
+  border: 1px solid var(--chat-line); border-radius: 10px; color: var(--chat-fg);
+  background: color-mix(in srgb, var(--chat-raised) 55%, var(--chat-surface)); }
+.project-chat-recovery-heading { display: flex; align-items: center; gap: 7px; font-size: var(--text-sm); }
+.project-chat-recovery-heading svg { flex: none; color: var(--chat-muted); }
+.project-chat-recovery p { margin: 0; color: var(--chat-muted); font-size: var(--text-xs); }
+.project-chat-recovery-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 3px; }
+.project-chat-recovery-actions button { display: inline-flex; align-items: center; gap: 4px; min-height: 25px; padding: 2px 8px; cursor: pointer;
+  border: 1px solid var(--chat-line); border-radius: 5px; background: var(--chat-surface); color: var(--chat-fg); font: inherit; font-size: var(--text-xs); }
+.project-chat-recovery-actions button:hover { color: var(--chat-ink); border-color: currentColor; }
 .project-chat .project-chat-compose { flex: none; display: block; padding: 12px 13px 13px; margin: 0; border-top: 1px solid var(--chat-line); }
 .project-chat-compose > [role="status"] { margin: 0 0 6px; }
 .project-chat-input {

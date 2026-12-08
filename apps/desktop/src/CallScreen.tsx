@@ -138,6 +138,7 @@ export interface CallProps {
   claimCalendarStart?: (id: number) => boolean;
   onCalendarEditDone?: (saved: boolean) => void;
   calendarWorkspace?: WorkspaceRequestScope;
+  workspaceScope?: WorkspaceRequestScope;
   newAppointmentDraft?: AppointmentForm;
   onAppointmentDraft?: (draft: AppointmentForm) => void;
   /** The Call tab is shown. It stays mounted while hidden, so each time it is shown again it
@@ -188,7 +189,7 @@ export function CallScreen(props: CallProps) {
   if (postCall && !session.running) {
     return (
       <Suspense fallback={<SkeletonList rows={3} label="Loading the session" />}>
-        <SessionDetail sessionId={postCall} justEnded onNewCall={() => setPostCall(null)} />
+        <SessionDetail sessionId={postCall} workspaceScope={props.workspaceScope} justEnded onNewCall={() => setPostCall(null)} />
       </Suspense>
     );
   }

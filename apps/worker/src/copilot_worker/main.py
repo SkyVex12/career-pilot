@@ -18,6 +18,7 @@ from copilot_worker import (
     hubruby_registry,
     knowledge,
     packs,
+    project_evidence,
     sessionlog,
     system,
     workplace,
@@ -28,7 +29,7 @@ from copilot_worker.runtime import Consumer, JobRuns, SqsQueue
 
 SERVICE = "worker"
 # Importing them registers their handlers.
-HANDLER_MODULES = (documents, knowledge, packs, sessionlog, system, workplace)
+HANDLER_MODULES = (documents, knowledge, packs, project_evidence, sessionlog, system, workplace)
 
 
 def health_body() -> bytes:

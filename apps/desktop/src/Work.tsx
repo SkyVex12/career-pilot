@@ -201,7 +201,7 @@ export function Work({ active = true, askEntry, onOpenMcp, onOpenWorkLaptop }: {
               <DataActivity.Provider value={active && !asking && tab === "material"}><MaterialTab key={employer.id} employer={employer} onDecided={load} /></DataActivity.Provider>
             </RadixTabs.Content>
             <RadixTabs.Content value="facts" className="ui-tabpanel">
-              <DataActivity.Provider value={active && !asking && tab === "facts"}><FactsTab key={employer.id} employer={employer} /></DataActivity.Provider>
+              <DataActivity.Provider value={active && !asking && tab === "facts"}><FactsTab key={employer.id} employer={employer} onDecided={load} /></DataActivity.Provider>
             </RadixTabs.Content>
             <RadixTabs.Content forceMount value="personal" className="ui-tabpanel" hidden={tab !== "personal"}>
               <PersonalAI companyName={employer.name} companyId={employer.id} onOpenMcp={onOpenMcp} onOpenWorkLaptop={onOpenWorkLaptop} />
@@ -987,7 +987,7 @@ function WriteText({ open, onOpenChange, upload }: { open: boolean; onOpenChange
   );
 }
 
-function ProposalRow({ proposal, decide }: { proposal: Proposal; decide: (fn: () => Promise<unknown>) => void }) {
+function ProposalRow({ proposal, decide, disabled = false, detail }: { proposal: Proposal; decide: (fn: () => Promise<unknown>) => void; disabled?: boolean; detail?: string }) {
   const [summary, setSummary] = useState(proposal.summary);
   const [editing, setEditing] = useState(false);
   return (
@@ -997,18 +997,20 @@ function ProposalRow({ proposal, decide }: { proposal: Proposal; decide: (fn: ()
       </Badge>
       <div className="proposal-text">
         <strong>{proposal.title}</strong>
+        {detail && <small className="ui-muted">{detail}</small>}
         {editing ? <Input aria-label={`Summary of ${proposal.title}`} value={summary} onChange={(e) => setSummary(e.target.value)} /> : <span className="ui-text-2">{summary}</span>}
         {proposal.evidence && <span className="ui-muted proposal-evidence">"{proposal.evidence}"</span>}
       </div>
       <div className="proposal-actions">
-        <Button size="sm" variant="ghost" onClick={() => setEditing((v) => !v)} aria-label={`${editing ? "Done editing" : "Edit"} ${proposal.title}`}>
+        <Button size="sm" variant="ghost" disabled={disabled} onClick={() => setEditing((v) => !v)} aria-label={`${editing ? "Done editing" : "Edit"} ${proposal.title}`}>
           {editing ? "Done" : "Edit"}
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => decide(() => rest.rejectProposal(proposal.id))} aria-label={`Reject ${proposal.title}`}>
+        <Button size="sm" variant="ghost" disabled={disabled} onClick={() => decide(() => rest.rejectProposal(proposal.id))} aria-label={`Reject ${proposal.title}`}>
           Reject
         </Button>
         <Button
           size="sm"
+          disabled={disabled}
           onClick={() => decide(() => rest.approveProposal(proposal.id, summary !== proposal.summary ? { summary } : undefined))}
           aria-label={`Approve ${proposal.title}`}
         >
@@ -1021,9 +1023,22 @@ function ProposalRow({ proposal, decide }: { proposal: Proposal; decide: (fn: ()
 
 // --- Facts -------------------------------------------------------------------------------------
 
-function FactsTab({ employer }: { employer: Employer }) {
+function FactsTab({ employer, onDecided }: { employer: Employer; onDecided: () => void }) {
   const [items, setItems] = useState<MemoryItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<Proposal[]>([]);
+  const [reviewError, setReviewError] = useState("");
+  const [deciding, setDeciding] = useState(false);
+  const refreshProposals = useCallback(async () => {
+    try {
+      const { proposals } = await rest.proposals(employer.id, POLL_READ);
+      setPending(proposals.filter(p => p.status === "pending" && p.source?.type === "project_chat"));
+      setReviewError("");
+    } catch { setReviewError("Couldn’t load Project AI knowledge proposals."); }
+  }, [employer.id]);
+  useEffect(() => { void refreshProposals(); }, [refreshProposals]);
+  useOnShow(true, refreshProposals);
+  usePolling(refreshProposals, 30_000, true, { key: employer.id });
   const load = useCallback(async () => {
     try {
       setItems((await rest.memory(employer.id)).memory);
@@ -1036,8 +1051,24 @@ function FactsTab({ employer }: { employer: Employer }) {
     load();
   }, [load]);
   useOnShow(true, load);
+  const decide = async (action: () => Promise<unknown>) => {
+    if (deciding) return;
+    setDeciding(true);
+    try { await action(); await Promise.all([load(), refreshProposals()]); onDecided(); }
+    catch (cause) { setReviewError(String(cause)); }
+    finally { setDeciding(false); }
+  };
   return (
     <div className="ui-stack rd-work-facts">
+      {!!pending.length && <Card title="Project AI knowledge to review">
+        <ul className="proposals">{pending.map(proposal => {
+          const fact = items?.find(item => item.id === proposal.target_node_id);
+          const change = proposal.target_node_id ? (fact ? "Suggested correction to " + fact.title : "Suggested correction") : "Suggested new fact";
+          return <ProposalRow key={proposal.id} proposal={proposal} decide={decide} disabled={deciding}
+            detail={change + (proposal.source?.origin === "automatic" ? " · Post-meeting review" : " · Project AI chat")} />;
+        })}</ul>
+      </Card>}
+      {reviewError && <p role="alert" className="ui-field-hint">{reviewError} <Button size="sm" onClick={() => void refreshProposals()}>Retry review</Button></p>}
       <p className="ui-field-hint">What standups and meetings at {employer.name} can draw on. Work logs add to it; documents add what you approve.</p>
       <ListState items={items} error={error} onRetry={load} loadingLabel="facts" empty={<EmptyState icon={<Icon name="layers" size={28} />} title="No facts yet">Write a work log or upload a document.</EmptyState>}>
         {(list) => <Facts items={list} onChanged={load} />}

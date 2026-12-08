@@ -3,6 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { Button, ConfirmDialog, Dialog, Field, IconButton, Input, Tabs, Textarea } from "./ui";
 import { Icon, type IconName } from "./ui/Icon";
 import { AgentMcpServers } from "./AgentMcpServers";
+import { AgentIcon } from "./AgentIcon";
+import type { WorkspaceRequestScope } from "./api";
+import { ProjectChatStorageSetting } from "./ProjectChatStorage";
 import "./agents.css";
 
 type HubTab = "agents" | "catalog" | "behavior" | "mcp";
@@ -36,10 +39,12 @@ const tabLabel = (icon: IconName, text: string) => (
 
 export function AgentsWorkspace({
   initialTab = "agents",
+  workspaceScope,
   mcp,
   onPair,
 }: {
   initialTab?: HubTab;
+  workspaceScope?: WorkspaceRequestScope;
   mcp: ReactNode;
   onPair: () => void;
 }) {
@@ -49,7 +54,7 @@ export function AgentsWorkspace({
   const [busy, setBusy] = useState("");
   const [catalog, setCatalog] = useState<Entry[] | null>(null);
   const [search, setSearch] = useState("");
-  const [edit, setEdit] = useState<Profile | "new" | null>(null);
+  const [edit, setEdit] = useState<{ profile?: Profile; catalog?: Entry } | null>(null);
   const [removing, setRemoving] = useState<Profile | null>(null);
   const [installing, setInstalling] = useState<Entry | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -151,7 +156,7 @@ export function AgentsWorkspace({
             icon={<Icon name="refresh" size={15} />}
             onClick={refresh}
           />
-          <Button size="sm" disabled={!!busy} onClick={() => setEdit("new")}>
+          <Button size="sm" disabled={!!busy} onClick={() => setEdit({})}>
             Add custom agent
           </Button>
         </div>
@@ -161,7 +166,7 @@ export function AgentsWorkspace({
           {hub.profiles.map((profile) => (
             <li key={profile.id}>
               <span className={"agent-mark agent-" + profile.provider}>
-                <Icon name="bot" size={18} />
+                <AgentIcon id={profile.catalog_id ?? profile.provider} />
               </span>
               <div className="agent-row-text">
                 <div>
@@ -194,7 +199,7 @@ export function AgentsWorkspace({
                       label={"Edit " + profile.name}
                       disabled={!!busy}
                       icon={<Icon name="edit" size={14} />}
-                      onClick={() => setEdit(profile)}
+                      onClick={() => setEdit({ profile })}
                     />
                     <IconButton
                       label={"Remove " + profile.name}
@@ -253,8 +258,8 @@ export function AgentsWorkspace({
       <ul className="agents-list catalog-list">
         {rows.map((item) => (
           <li key={item.id}>
-            <span className="agent-mark catalog-mark" aria-hidden="true">
-              {item.name.slice(0, 1).toUpperCase()}
+            <span className="agent-mark">
+              <AgentIcon id={item.id} />
             </span>
             <div className="agent-row-text">
               <strong>{item.name}</strong>
@@ -290,7 +295,10 @@ export function AgentsWorkspace({
                   Install
                 </Button>
               ) : (
-                <Button size="sm" disabled={!!busy} onClick={() => setEdit("new")}>
+                <Button size="sm" disabled={!!busy} onClick={() => setEdit({
+                  profile: hub?.profiles.find((profile) => profile.catalog_id === item.id),
+                  catalog: item,
+                })}>
                   Add installed agent
                 </Button>
               )}
@@ -339,6 +347,7 @@ export function AgentsWorkspace({
         </Button>
       </div>
       {saved && <p role="status">Meeting instructions saved.</p>}
+      <ProjectChatStorageSetting workspaceScope={workspaceScope} />
     </section>
   );
   return (
@@ -385,8 +394,9 @@ export function AgentsWorkspace({
       />
       {edit && (
         <ProfileEditor
-          key={edit === "new" ? "new" : edit.id}
-          profile={edit === "new" ? null : edit}
+          key={edit.profile?.id ?? edit.catalog?.id ?? "new"}
+          profile={edit.profile}
+          catalog={edit.catalog}
           onClose={() => setEdit(null)}
           onSaved={setHub}
         />
@@ -433,14 +443,16 @@ export function AgentsWorkspace({
 
 function ProfileEditor({
   profile,
+  catalog,
   onClose,
   onSaved,
 }: {
-  profile: Profile | null;
+  profile?: Profile;
+  catalog?: Entry;
   onClose: () => void;
   onSaved: (state: Hub) => void;
 }) {
-  const [name, setName] = useState(profile?.name ?? "");
+  const [name, setName] = useState(profile?.name ?? catalog?.name ?? "");
   const [program, setProgram] = useState(profile?.program ?? "");
   const [args, setArgs] = useState(profile?.args.join("\n") ?? "");
   const [busy, setBusy] = useState(false);
@@ -463,6 +475,7 @@ function ProfileEditor({
     try {
       const next = await invoke<Hub>("agent_hub_save", {
         id: profile?.id ?? null,
+        ...(catalog && { catalogId: catalog.id }),
         name: name.trim(),
         program,
         args: args.split(/\r?\n/).filter(Boolean),

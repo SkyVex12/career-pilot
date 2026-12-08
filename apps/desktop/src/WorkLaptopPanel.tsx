@@ -4,7 +4,7 @@ import { canAskProject } from "./useProjectSidebar";
 import { IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import { createWorkspaceSettings } from "./workspaceSettings";
-import { WorkConnectorAsk, type WorkQuestionRequest } from "./WorkConnectorAsk";
+import { useStandaloneProjectChat, WorkConnectorAsk, type WorkQuestionRequest } from "./WorkConnectorAsk";
 
 interface WorkLaptopPanelProps {
   questions: readonly QuestionView[];
@@ -38,11 +38,14 @@ export function WorkLaptopPanel({ questions, overlay = false, open, onClose, req
   const candidates = useMemo(() => mounted ? questions
     .filter(canAskProject)
     .map(q => ({ id: q.id, question: q.text })) : [], [mounted, questions]);
-  const scope = view?.ready && !failed ? view.account_scope ?? null : null;
-  if (previousScope.current != null && previousScope.current !== scope) blockedRequest.current = requestedQuestion?.requestKey;
-  previousScope.current = scope;
+  const scope = view?.ready && !view.account_changing && !failed ? view.account_scope ?? null : null;
+  const profile = view?.settings?.profile ?? null;
+  const standaloneId = useStandaloneProjectChat(scope, profile, sessionId);
+  const workspace = scope == null ? null : JSON.stringify([scope, profile]);
+  if (previousScope.current != null && previousScope.current !== workspace) blockedRequest.current = requestedQuestion?.requestKey;
+  previousScope.current = workspace;
   const content = scope != null
-    ? <WorkConnectorAsk key={JSON.stringify([scope, sessionId])} accountScope={scope} sessionId={sessionId} candidates={candidates}
+    ? <WorkConnectorAsk key={JSON.stringify([workspace, sessionId])} accountScope={scope} profile={profile} sessionId={sessionId} standaloneId={standaloneId} candidates={candidates}
         requestedQuestion={requestedQuestion?.requestKey === blockedRequest.current ? null : requestedQuestion} />
     : <div className="project-chat-account" role="status">
         {failed ? "Couldn’t load your account." : view ? "Sign in to use Project AI." : "Loading account…"}

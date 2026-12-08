@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { atBottom } from "./follow";
+import { inTauri } from "./api";
+import { useProjectChatStorage, type ChatDestination } from "./ProjectChatStorage";
+import { createProjectChatWriter } from "./localProjectChat";
 import { ProjectChatComposer, entryQuestion, evidenceQuestion, summaryQuestion } from "./ProjectChatComposer";
 import { ProjectChatUsage, reportedLimits } from "./ProjectChatUsage";
+import { ProjectChatRecovery, chatFailure } from "./ProjectChatFailure";
 import { ProjectChatDelivery, ProjectChatTurn } from "./ProjectChatTurn";
 import { createProjectChat, pendingTurn, type ChatTurn } from "./projectChatSession";
 import { Button, ConfirmDialog, IconButton } from "./ui";
@@ -22,17 +26,36 @@ export interface WorkQuestionRequest extends WorkQuestionCandidate {
 interface WorkConnectorAskProps {
   candidates?: readonly WorkQuestionCandidate[];
   accountScope?: string;
+  profile?: string | null;
   manageConnections?: boolean;
   sessionId?: string;
+  standaloneId?: string;
   requestedQuestion?: WorkQuestionRequest | null;
 }
 
-export function WorkConnectorAsk(props: WorkConnectorAskProps) {
-  return <WorkConnectorQuestions key={JSON.stringify([props.accountScope, props.sessionId])} {...props} />;
+/** Keep a standalone conversation attached to this surface across temporary account reads. */
+export function useStandaloneProjectChat(accountScope?: string | null, profile?: string | null, sessionId?: string) {
+  const groups = useRef(new Map<string, string>());
+  let id: string | undefined;
+  if (accountScope && !sessionId) {
+    const workspace = JSON.stringify([accountScope, profile ?? null]);
+    id = groups.current.get(workspace);
+    if (!id) { id = crypto.randomUUID(); groups.current.set(workspace, id); }
+  }
+  return id;
 }
 
-function WorkConnectorQuestions({ candidates, accountScope, manageConnections = false, sessionId, requestedQuestion }: WorkConnectorAskProps) {
-  const [store] = useState(() => createProjectChat(accountScope, sessionId));
+export function WorkConnectorAsk(props: WorkConnectorAskProps) {
+  return <WorkConnectorQuestions key={JSON.stringify([props.accountScope, props.profile, props.sessionId, props.standaloneId])} {...props} />;
+}
+
+function WorkConnectorQuestions({ candidates, accountScope, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion }: WorkConnectorAskProps) {
+  const storage = useProjectChatStorage(accountScope ? { accountScope, profile } : undefined);
+  const [saveFailed, setSaveFailed] = useState<ChatDestination | null>(null);
+  const [history] = useState(() => inTauri && accountScope
+    ? createProjectChatWriter({ accountScope, profile }, sessionId, setSaveFailed, standaloneId) : undefined);
+  const [store] = useState(() => createProjectChat(accountScope, sessionId, profile, history?.record));
+  useEffect(() => history?.connect(), [history]);
   const { turns, preferences } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   useEffect(store.connect, [store]);
   const { project: selectedId, automatic } = preferences;
@@ -41,6 +64,7 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
   const [notice, setNotice] = useState("");
+  const [usageOpen, setUsageOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<WorkConnector | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [replyFocus, setReplyFocus] = useState<{ project: string; key: string | null } | null>(null);
@@ -83,8 +107,10 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
   const selected = connectors.find(item => item.id === selectedId);
   const visibleTurns = turns.filter(turn => turn.connector.id === selectedId);
   const latest = visibleTurns[visibleTurns.length - 1];
+  const failure = latest && chatFailure(latest);
   const focused = replyFocus?.project === selectedId ? visibleTurns.find(t => t.key === replyFocus.key) : latest;
-  const reply = focused?.response?.status === "completed" && selected && supportsProjectAIFollowups(selected) ? focused : null;
+  const reply = focused?.response?.status === "completed" && selected && supportsProjectAIFollowups(selected)
+    && (storage.destination !== "server" || focused.destination === "server") ? focused : null;
   const text = drafts[selectedId] ?? "";
   const settings = selected ? preferences.options ?? projectAIOptions(selected) : null;
   // Context belongs to a particular request. Changing the selected model must
@@ -97,6 +123,14 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
   function editDraft(value: string) {
     if (!text && value) setReplyFocus({ project: selectedId, key: reply?.key ?? null });
     setDrafts(prev => ({ ...prev, [selectedId]: value }));
+  }
+
+  function reviseQuestion(turn: ChatTurn) {
+    if (!text.trim()) {
+      setDrafts(prev => ({ ...prev, [selectedId]: turn.question }));
+      setReplyFocus({ project: selectedId, key: null });
+    }
+    composer.current?.focus();
   }
 
   function pickProject(id: string) {
@@ -119,11 +153,16 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
     const pref = store.getSnapshot().preferences;
     let options: WorkQuestionOptions | undefined;
     if (supportsProjectAIOptions(target) && target.id === pref.project && pref.options) options = { ...pref.options };
-    if (supportsProjectAIFollowups(target) && parent?.connector.id === target.id && parent.response?.status === "completed") {
-      options = { ...options, parent_id: parent.jobId };
+    if (supportsProjectAIFollowups(target) && parent?.connector.id === target.id && parent.response?.status === "completed"
+        && parent.response.answer && (storage.destination !== "server" || parent.destination === "server")) {
+      const exchange = {
+        question: Array.from(parent.question).slice(0, 500).join(""),
+        answer: Array.from(parent.response.answer).slice(0, 1500).join(""),
+      };
+      options = { ...options, parent_id: parent.jobId, history: [...(parent.options?.history ?? []).slice(-2), exchange] };
     }
-    return store.add({ jobId: questionId ?? crypto.randomUUID(), connector: target, source, question, options });
-  }, [store]);
+    return store.add({ jobId: questionId ?? crypto.randomUUID(), connector: target, source, question, options, destination: storage.destination });
+  }, [store, storage.destination]);
 
   useEffect(() => {
     for (const item of candidates ?? []) {
@@ -201,6 +240,10 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
           <IconButton size="sm" label="Refresh work laptops" icon={<Icon name="refresh" size={14} />} onClick={() => setRefresh(n => n + 1)} />
         </div>
         {listError && <p role="alert" className="project-chat-error">{listError}</p>}
+        <p className="project-chat-hint">New questions · {storage.destination === "server" ? "Server History and knowledge" : "Device History"}</p>
+        {storage.error && <p role="status" className="project-chat-hint">{storage.error} <button className="project-chat-text-btn" onClick={storage.reload}>Refresh</button></p>}
+        {saveFailed && <div role="status" className="project-chat-hint">Couldn’t save this chat to {saveFailed === "server" ? "server" : "device"} History.{" "}
+          <button type="button" className="project-chat-text-btn" onClick={history?.retry}>Retry saving</button></div>}
         {selected && !selected.online && <p className="project-chat-hint" role="status">This laptop is offline. Questions can wait up to five minutes for it to reconnect.</p>}
         {manageConnections && selected && <Button size="sm" variant="danger-ghost" onClick={() => setRemoveTarget(selected)}>Remove from account…</Button>}
         {candidates !== undefined && selected && <label className="project-chat-auto">
@@ -225,7 +268,7 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
               Find the project entry point <Icon name="arrow" size={13} /></button>)}
         </div>}
         {visibleTurns.map(turn => <ProjectChatTurn key={turn.key} turn={turn} activeReply={reply?.key === turn.key}
-          limits={limits.windows} onEvidence={() => sendDraft(evidenceQuestion, turn, Boolean(text))} onSummary={() => sendDraft(summaryQuestion, turn, Boolean(text))}
+          hasDraft={Boolean(text.trim()) && text !== turn.question} hasRecovery={turn.key === latest?.key} onRefresh={() => setRefresh(n => n + 1)} onEdit={() => reviseQuestion(turn)} limits={limits.windows} onEvidence={() => sendDraft(evidenceQuestion, turn, Boolean(text))} onSummary={() => sendDraft(summaryQuestion, turn, Boolean(text))}
           onRetry={() => store.retry(turn)} onReply={() => { setReplyFocus({ project: selectedId, key: turn.key }); composer.current?.focus(); }} />)}
       </div>
       {awayFromLatest && visibleTurns.length > 0 && <button type="button" className="project-chat-latest" onClick={() => {
@@ -236,7 +279,9 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
         onOptionsChange={options => store.setPreferences({ options })} editor={composer} text={text} onTextChange={editDraft}
         replyTo={reply?.question} onNewQuestion={() => setReplyFocus({ project: selectedId, key: null })}
         onSend={(question, asReply, keepDraft) => sendDraft(question, asReply ? reply : null, keepDraft)} notice={notice}
-        usage={<ProjectChatUsage connector={selected} turn={usageTurn} limits={limits} />} />}
+        recovery={latest && failure && <ProjectChatRecovery turn={latest} failure={failure} limits={limits.windows} hasDraft={Boolean(text.trim()) && text !== latest.question}
+          onRefresh={() => setRefresh(n => n + 1)} onRetry={() => store.retry(latest)} onEdit={() => reviseQuestion(latest)} onUsage={() => setUsageOpen(true)} />}
+        usage={<ProjectChatUsage connector={selected} turn={usageTurn} limits={limits} open={usageOpen} onOpenChange={setUsageOpen} />} />}
       {manageConnections && removeTarget && <ConfirmDialog open onOpenChange={open => { if (!open) setRemoveTarget(null); }}
         title={`Remove ${removeTarget.label} from this account?`} confirmLabel="Remove work laptop" onConfirm={() => revoke(removeTarget)}>
         The laptop will lose access to questions for {removeTarget.project_label}. This removes its queued questions and answers.

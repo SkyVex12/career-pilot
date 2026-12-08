@@ -4,17 +4,19 @@ import hashlib
 import json
 import secrets
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from importlib.resources import files
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import asyncpg
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from copilot_api import work_connector_wake as wake
 from copilot_api.deps import AccountDep, Services, SvcDep, require_link
+from copilot_api.private_delivery import MEMORY_VERSION, DeliveryExpired, PrivateDelivery
 from copilot_core.auth import bearer_token
 from copilot_core.db import Conn, user_tx
 
@@ -56,7 +58,15 @@ class Enrollment(Settings, Capabilities):
         return label
 
 
+class PriorExchange(Input):
+    question: str = Field(min_length=1, max_length=500)
+    answer: str = Field(min_length=1, max_length=1500)
+
+
 class Question(Settings):
+    # The strict body rejects this on an older server instead of silently writing to disk.
+    delivery: Literal["memory"] | None = None
+    history: list[PriorExchange] = Field(default_factory=list[PriorExchange], max_length=3)
     id: UUID
     question: str = Field(min_length=1, max_length=4000)
     parent_id: UUID | None = None
@@ -168,15 +178,28 @@ async def device_tx(
         yield conn, account_id, agent
 
 
+def private_store(svc: Services) -> PrivateDelivery:
+    if svc.private_delivery is None:
+        raise HTTPException(503, "Private delivery is unavailable. Retry when the relay is ready.")
+    return svc.private_delivery
+
+
 async def seal(
-    svc: Services, conn: Conn, account_id: UUID, record_key: str, text: str
+    svc: Services, conn: Conn, account_id: UUID, record_key: str, text: str, *, memory: bool = False
 ) -> tuple[bytes, int]:
-    return await svc.crypto.encrypt(conn, account_id, "work_connectors", record_key, text)
+    ciphertext, version = await svc.crypto.encrypt(
+        conn, account_id, "work_connectors", record_key, text
+    )
+    if memory:
+        return await private_store(svc).put(ciphertext, version), MEMORY_VERSION
+    return ciphertext, version
 
 
 async def unseal(
     svc: Services, conn: Conn, account_id: UUID, record_key: str, data: bytes, version: int
 ) -> str:
+    if version == MEMORY_VERSION:
+        data, version = await private_store(svc).get(data)
     return await svc.crypto.decrypt(conn, account_id, "work_connectors", record_key, data, version)
 
 
@@ -188,20 +211,25 @@ async def question_view(
     partial = None
     if status in ("completed", "failed"):
         record_key = f"{row['connector_id']}:{row['id']}:result"
-        result = await unseal(
-            svc, conn, account_id, record_key, row["result_enc"], row["result_key_version"]
-        )
+        try:
+            result = await unseal(
+                svc, conn, account_id, record_key, row["result_enc"], row["result_key_version"]
+            )
+        except DeliveryExpired:
+            status = "expired"
     elif row["expires_at"] <= datetime.now(UTC):
         status = "expired"
     elif status == "running" and row["partial_enc"] is not None:
-        partial = await unseal(
-            svc,
-            conn,
-            account_id,
-            f"{row['connector_id']}:{row['id']}:partial",
-            row["partial_enc"],
-            row["partial_key_version"],
-        )
+        # A later partial or the terminal result can still arrive after a snapshot expires.
+        with suppress(DeliveryExpired):
+            partial = await unseal(
+                svc,
+                conn,
+                account_id,
+                f"{row['connector_id']}:{row['id']}:partial",
+                row["partial_enc"],
+                row["partial_key_version"],
+            )
     return {
         "id": row["id"],
         "status": status,
@@ -346,11 +374,13 @@ async def update_settings(
 @router.delete("/{connector_id}", status_code=204)
 async def revoke(connector_id: UUID, account: AccountDep, svc: SvcDep) -> Response:
     async with svc.tx(account) as conn:
-        await conn.execute(
-            "delete from app.work_connectors where id=$1 and account_id=$2",
+        revoked = await conn.fetchval(
+            "delete from app.work_connectors where id=$1 and account_id=$2 returning id",
             connector_id,
             account.user_id,
         )
+    if revoked:
+        await wake.notify(svc.valkey, wake.key(connector_id))
     return Response(status_code=204)
 
 
@@ -370,25 +400,43 @@ async def enqueue(
             uid,
         )
         record_key = f"{connector_id}:{body.id}:question"
-        if existing:
-            original = await unseal(
-                svc,
-                conn,
-                uid,
-                record_key,
-                existing["question_enc"],
-                existing["question_key_version"],
+        memory = body.delivery == "memory"
+        if body.history and (not memory or body.parent_id is None):
+            raise HTTPException(422, "Prior exchanges require a private follow-up question.")
+        payload = (
+            json.dumps(
+                {"question": body.question, "history": [h.model_dump() for h in body.history]},
+                ensure_ascii=False,
             )
+            if memory
+            else body.question
+        )
+        if existing:
+            if (existing["question_key_version"] == MEMORY_VERSION) != memory:
+                raise HTTPException(409, "this question ID is already in use")
+            try:
+                original = await unseal(
+                    svc,
+                    conn,
+                    uid,
+                    record_key,
+                    existing["question_enc"],
+                    existing["question_key_version"],
+                )
+            except DeliveryExpired:
+                return {
+                    "id": body.id,
+                    "status": "expired",
+                    "partial_answer": None,
+                    "answer": None,
+                    "error": None,
+                }
             changed_options = any(
                 getattr(body, field) != existing[field]
                 for field in ("model", "effort")
                 if field in body.model_fields_set
             )
-            if (
-                original != body.question
-                or changed_options
-                or body.parent_id != existing["parent_id"]
-            ):
+            if original != payload or changed_options or body.parent_id != existing["parent_id"]:
                 raise HTTPException(409, "this question ID is already in use")
             return await question_view(svc, conn, uid, existing)
         await conn.execute(
@@ -420,7 +468,7 @@ async def enqueue(
         )
         if pending >= 8:
             raise HTTPException(429, "this work connector already has eight pending questions")
-        encrypted, version = await seal(svc, conn, uid, record_key, body.question)
+        encrypted, version = await seal(svc, conn, uid, record_key, payload, memory=memory)
         row = await conn.fetchrow(
             """insert into app.work_connector_questions
                (connector_id,account_id,id,question_enc,question_key_version,model,effort,parent_id)
@@ -435,25 +483,70 @@ async def enqueue(
             body.parent_id,
         )
         assert row is not None
-        return await question_view(svc, conn, uid, row)
+        view = await question_view(svc, conn, uid, row)
+    await wake.notify(svc.valkey, wake.key(connector_id))
+    return view
 
 
 @router.get("/{connector_id}/questions/{question_id}")
 async def get_question(
-    connector_id: UUID, question_id: UUID, account: AccountDep, svc: SvcDep, response: Response
+    connector_id: UUID,
+    question_id: UUID,
+    account: AccountDep,
+    svc: SvcDep,
+    response: Response,
+    watch: bool = False,
+    after: Annotated[str | None, Query(max_length=64)] = None,
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
-    async with svc.tx(account) as conn:
-        row = await conn.fetchrow(
-            """select * from app.work_connector_questions
-               where connector_id=$1 and id=$2 and account_id=$3""",
-            connector_id,
-            question_id,
-            account.user_id,
-        )
-        if row is None:
-            raise HTTPException(404, "question not found")
-        return await question_view(svc, conn, account.user_id, row)
+
+    async def read(skip_revision: str | None = None) -> dict[str, Any] | None:
+        async with svc.tx(account) as conn:
+            row = await conn.fetchrow(
+                """select q.*, q.xmin::text as row_version from app.work_connector_questions q
+                   where connector_id=$1 and id=$2 and account_id=$3""",
+                connector_id,
+                question_id,
+                account.user_id,
+            )
+            if row is None:
+                raise HTTPException(404, "question not found")
+            revision = None
+            if watch:
+                # An opaque per-question token changes on every committed row update,
+                # including lease replacement, without hashing or decrypting partial text.
+                revision = hashlib.blake2s(
+                    question_id.bytes + row["row_version"].encode(), digest_size=12
+                ).hexdigest()
+                if (
+                    revision == skip_revision
+                    and row["status"] in ("queued", "running")
+                    and row["expires_at"] > datetime.now(UTC)
+                ):
+                    return None
+            view = await question_view(svc, conn, account.user_id, row)
+            if revision is not None:
+                view["revision"] = revision
+            return view
+
+    snapshot = await read(after)
+    if snapshot is not None:
+        return snapshot
+    # Authorize before touching the broker. Capturing its cursor before the
+    # second DB read closes the gap between reading a snapshot and starting XREAD.
+    channel = wake.key(connector_id, question_id)
+    cursor = await wake.cursor(svc.valkey, channel)
+    watching = False
+    if cursor is not None:
+        snapshot = await read(after)
+        if snapshot is not None:
+            return snapshot
+        watching = await wake.wait(svc.valkey, channel, cursor)
+    snapshot = await read()
+    assert snapshot is not None
+    if not watching:
+        snapshot.pop("revision", None)
+    return snapshot
 
 
 async def question_history(
@@ -476,12 +569,17 @@ async def question_history(
     history: list[dict[str, str]] = []
     for row in rows:
         key = f"{connector_id}:{row['id']}"
-        question = await unseal(
-            svc, conn, uid, key + ":question", row["question_enc"], row["question_key_version"]
-        )
-        answer = await unseal(
-            svc, conn, uid, key + ":result", row["result_enc"], row["result_key_version"]
-        )
+        try:
+            question = await unseal(
+                svc, conn, uid, key + ":question", row["question_enc"], row["question_key_version"]
+            )
+            answer = await unseal(
+                svc, conn, uid, key + ":result", row["result_enc"], row["result_key_version"]
+            )
+        except DeliveryExpired:
+            continue
+        if row["question_key_version"] == MEMORY_VERSION:
+            question = json.loads(question)["question"]
         history.append({"question": question[:500], "answer": answer[:1500]})
     return history
 
@@ -493,10 +591,31 @@ async def poll(
     response: Response,
     authorization: Bearer = None,
     body: Capabilities | None = None,
+    wait: bool = False,
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     caps = body or Capabilities()
+    channel = wake.key(connector_id)
+    job, since = await claim(svc, connector_id, authorization, caps, channel if wait else None)
+    waited = False
+    if job is None and since is not None:
+        # Release the row lock and database connection while the laptop is idle.
+        waited = await wake.wait(svc.valkey, channel, since)
+        # Recheck after timeouts for legacy writers, revoked devices and expired leases.
+        job, _ = await claim(svc, connector_id, authorization, caps, None)
+    if job is not None:
+        await wake.notify(svc.valkey, wake.key(connector_id, job["id"]))
     protocol = {"accepts_usage": True} if caps.supports_streaming else {}
+    return {"job": job, **protocol, **({"wait_supported": waited} if wait else {})}
+
+
+async def claim(
+    svc: Services,
+    connector_id: UUID,
+    authorization: str | None,
+    caps: Capabilities,
+    channel: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
     async with device_tx(svc, connector_id, authorization) as (conn, uid, agent):
         supports_settings = caps.supports_model_settings and agent != "acp"
         supports_history = supports_settings or (agent == "acp" and caps.supports_streaming)
@@ -509,7 +628,10 @@ async def poll(
             caps.supports_streaming,
         )
         if agent == "acp" and not caps.supports_streaming:
-            return {"job": None, **protocol}
+            return None, None
+        # Only an authenticated device may block on this channel. Read the cursor before
+        # looking for work under the same lock used by enqueue, closing the missed-wake race.
+        since = await wake.cursor(svc.valkey, channel) if channel is not None else None
         lease = uuid4()
         row = await conn.fetchrow(
             """update app.work_connector_questions set status='running', lease_token=$2,
@@ -531,19 +653,35 @@ async def poll(
             supports_history,
         )
         if row is None:
-            return {"job": None, **protocol}
+            return None, since
         record_key = f"{connector_id}:{row['id']}:question"
-        text = await unseal(
-            svc, conn, uid, record_key, row["question_enc"], row["question_key_version"]
-        )
-        job = {"id": row["id"], "question": text, "lease_token": lease}
+        try:
+            text = await unseal(
+                svc, conn, uid, record_key, row["question_enc"], row["question_key_version"]
+            )
+        except DeliveryExpired:
+            await conn.execute(
+                "update app.work_connector_questions set expires_at=now()"
+                " where connector_id=$1 and id=$2",
+                connector_id,
+                row["id"],
+            )
+            return None, None
+        private = json.loads(text) if row["question_key_version"] == MEMORY_VERSION else None
+        job = {
+            "id": row["id"],
+            "question": private["question"] if private else text,
+            "lease_token": lease,
+        }
         if supports_history:
             job.update(
                 model=row["model"],
                 effort=row["effort"],
-                history=await question_history(svc, conn, uid, connector_id, row["parent_id"]),
+                history=private["history"]
+                if private
+                else await question_history(svc, conn, uid, connector_id, row["parent_id"]),
             )
-        return {"job": job, **protocol}
+        return job, None
 
 
 async def record_usage(
@@ -576,7 +714,8 @@ async def progress(
 ) -> Response:
     async with device_tx(svc, connector_id, authorization) as (conn, uid, _):
         row = await conn.fetchrow(
-            """select partial_enc, partial_key_version, usage from app.work_connector_questions
+            """select partial_enc, partial_key_version, question_key_version, usage
+                 from app.work_connector_questions
                where connector_id=$1 and id=$2 and status='running' and lease_token=$3
                  and least(lease_until,expires_at)>now()""",
             connector_id,
@@ -586,19 +725,29 @@ async def progress(
         if row is None:
             raise HTTPException(409, "this question lease is no longer current")
         partial = body.partial_answer
+        previous = None
         if partial is not None:
             key = f"{connector_id}:{question_id}:partial"
-            previous = None
             if row["partial_enc"] is not None:
-                previous = await unseal(
-                    svc, conn, uid, key, row["partial_enc"], row["partial_key_version"]
-                )
+                try:
+                    previous = await unseal(
+                        svc, conn, uid, key, row["partial_enc"], row["partial_key_version"]
+                    )
+                except DeliveryExpired:
+                    previous = ""
                 if partial != previous and previous.startswith(partial):
                     return Response(status_code=204)
                 if not partial.startswith(previous):
                     raise HTTPException(409, "partial answer must extend the previous text")
             if partial != previous:
-                encrypted, version = await seal(svc, conn, uid, key, partial)
+                encrypted, version = await seal(
+                    svc,
+                    conn,
+                    uid,
+                    key,
+                    partial,
+                    memory=row["question_key_version"] == MEMORY_VERSION,
+                )
                 await conn.execute(
                     """update app.work_connector_questions set partial_enc=$3,partial_key_version=$4
                        where connector_id=$1 and id=$2""",
@@ -609,6 +758,9 @@ async def progress(
                 )
         if body.usage is not None:
             await record_usage(conn, connector_id, question_id, row["usage"], body.usage)
+    if partial is not None and row["partial_key_version"] == MEMORY_VERSION and partial != previous:
+        await private_store(svc).retire(row["partial_enc"])
+    await wake.notify(svc.valkey, wake.key(connector_id, question_id))
     return Response(status_code=204)
 
 
@@ -622,7 +774,7 @@ async def complete(
 ) -> Response:
     async with device_tx(svc, connector_id, authorization) as (conn, uid, _):
         row = await conn.fetchrow(
-            """select status, result_enc, result_key_version, usage,
+            """select status, result_enc, result_key_version, question_key_version, usage,
                       least(lease_until,expires_at)>now() as current
                from app.work_connector_questions
                where connector_id=$1 and id=$2 and lease_token=$3""",
@@ -637,9 +789,12 @@ async def complete(
         assert text is not None
         record_key = f"{connector_id}:{question_id}:result"
         if row["status"] in ("completed", "failed"):
-            previous = await unseal(
-                svc, conn, uid, record_key, row["result_enc"], row["result_key_version"]
-            )
+            try:
+                previous = await unseal(
+                    svc, conn, uid, record_key, row["result_enc"], row["result_key_version"]
+                )
+            except DeliveryExpired as exc:
+                raise HTTPException(409, "this question delivery has expired") from exc
             if row["status"] != status or previous != text:
                 raise HTTPException(409, "a different result was already recorded")
             if body.usage is not None:
@@ -649,7 +804,14 @@ async def complete(
                 ):
                     raise HTTPException(409, "different usage was already recorded for this result")
         elif row["current"]:
-            encrypted, version = await seal(svc, conn, uid, record_key, text)
+            encrypted, version = await seal(
+                svc,
+                conn,
+                uid,
+                record_key,
+                text,
+                memory=row["question_key_version"] == MEMORY_VERSION,
+            )
             await conn.execute(
                 """update app.work_connector_questions
                    set status=$3, result_enc=$4, result_key_version=$5,
@@ -665,4 +827,5 @@ async def complete(
                 await record_usage(conn, connector_id, question_id, row["usage"], body.usage)
         else:
             raise HTTPException(409, "this question lease has expired")
+    await wake.notify(svc.valkey, wake.key(connector_id, question_id))
     return Response(status_code=204)

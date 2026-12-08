@@ -40,6 +40,7 @@ VISIBILITY: dict[str, int] = {
     "session.ended": 300,
     "me_audio.transcribe": 60,  # legacy: deletes a leftover upload, starts post-call
     "session.postcall": 900,
+    "session.project_evidence": 900,
     "memory.extract": 900,
     "resume.extract": 900,
     "resume.original": 60,

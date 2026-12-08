@@ -22,6 +22,7 @@ mod local_recording;
 mod native_helpers;
 mod native_screen;
 mod program_name;
+mod project_chat_history;
 mod recording_audio;
 mod recording_playback;
 mod recording_webm;
@@ -1378,10 +1379,10 @@ async fn delete_account(app: AppHandle, state: State<'_, AppState>) -> Res<Value
             return Err("Your sign-in changed. Reopen Settings.".into());
         }
         store.purge_account(&root, &account)
-            .map_err(|e| format!("Could not finish removing recordings on this device. Account deletion has not been requested. {e}"))
+            .map_err(|e| format!("Could not finish removing recordings and Project AI chats on this device. Account deletion has not been requested. {e}"))
     })?;
     let mut result = api.delete("/me").await.map_err(|e| {
-        format!("Recordings for this account were removed from this device. Account deletion could not be confirmed. {}", api_error(&app, e))
+        format!("Recordings and Project AI chats for this account were removed from this device. Account deletion could not be confirmed. {}", api_error(&app, e))
     })?;
     if let Some(next) = state.startup_credits.begin_change_if(Some(revision), state.secrets.as_ref()) {
         let _change = state.publish_login_change(next);
@@ -2702,6 +2703,7 @@ pub fn run() {
         })
         .plugin(tauri_plugin_opener::init())
         .manage(local_recording::RecordingStore::default())
+        .manage(project_chat_history::ChatStore::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -3011,6 +3013,12 @@ pub fn run() {
             ask_note,
             set_sharing,
             voice_devices,
+            project_chat_history::project_chat_preference,
+            project_chat_history::project_chat_set_preference,
+            project_chat_history::project_chat_save,
+            project_chat_history::project_chat_list,
+            project_chat_history::project_chat_groups,
+            project_chat_history::project_chat_delete,
             local_recording::recording_begin,
             local_recording::recording_append,
             local_recording::recording_finish,

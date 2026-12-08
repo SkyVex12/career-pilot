@@ -15,6 +15,7 @@ from copilot_api.emailauth import EmailSignIn
 from copilot_api.interactive import InteractiveRunner
 from copilot_api.mailer import MemoryMailer
 from copilot_api.main import create_app
+from copilot_api.private_delivery import PrivateDelivery
 from copilot_api.testing import Api, api_settings
 from copilot_api.tokens import TokenService
 from copilot_core.auth import (
@@ -56,6 +57,7 @@ async def api() -> AsyncIterator[Api]:
         settings=settings,
         pool=pool,
         valkey=valkey,
+        private_delivery=PrivateDelivery(make_valkey(settings.project_delivery_url)),
         queue=jobs,
         store=store,
         crypto=UserCrypto(
@@ -105,6 +107,8 @@ async def api() -> AsyncIterator[Api]:
         await system_pool.close()
         await svc.pool.close()
         await svc.valkey.aclose()
+        assert svc.private_delivery is not None
+        await svc.private_delivery.client.aclose()
         await db.__aexit__(None, None, None)
 
 

@@ -146,7 +146,7 @@ fn claude_meeting_launch_limits_retries_and_passes_selected_model_and_effort() {
     let command = cmd.as_std();
     let env: std::collections::HashMap<_, _> = command.get_envs().collect();
     use std::ffi::OsStr;
-    assert_eq!(env.get(OsStr::new("CLAUDE_CODE_MAX_RETRIES")), Some(&Some(OsStr::new("1"))));
+    assert_eq!(env.get(OsStr::new("CLAUDE_CODE_MAX_RETRIES")), Some(&Some(OsStr::new("0"))));
     assert_eq!(env.get(OsStr::new("CLAUDE_CODE_RETRY_WATCHDOG")), Some(&None));
     let args: Vec<_> = command.get_args().map(|s| s.to_string_lossy()).collect();
     assert!(args.windows(2).any(|pair| pair == ["--model", "sonnet"]));
@@ -161,4 +161,47 @@ fn shared_model_catalog_checks_the_requested_provider_and_effort() {
     assert!(settings.validate(Provider::Codex).is_err());
     assert!(AgentSettings { model: None, effort: Some("other".into()) }.validate(Provider::Claude).is_err());
     assert!(AgentSettings::default().validate(Provider::Codex).is_ok());
+}
+
+#[tokio::test]
+async fn codex_delivers_a_terminal_quota_error_before_the_turn_closes() {
+    let (updates, _) = watch::channel(super::usage::Progress::default());
+    let (mut provider, socket) = duplex(2048);
+    let quota =
+        codex_event("error", json!({"error":{"codexErrorInfo":"usageLimitExceeded"},"willRetry":false}));
+    provider.write_all(&lines(&[quota])).await.unwrap();
+    let mut reader = BufReader::new(socket);
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        read_codex(&mut reader, &mut sink(), "thread-1", &updates),
+    )
+    .await
+    .expect("the terminal error must arrive before stdout closes")
+    .unwrap_err();
+    assert!(error.contains("usage limit"));
+
+    // A retryable notification alone is not terminal. A successful retry is authoritative.
+    let retry_success = lines(&[
+        codex_event("error", json!({"error":{"codexErrorInfo":"rateLimitExceeded"},"willRetry":true})),
+        codex_event("item/completed", json!({"item":{"type":"agentMessage","id":"a","text":"Recovered."}})),
+        codex_event("turn/completed", json!({"turn":{"status":"completed"}})),
+    ]);
+    assert_eq!(
+        read_codex(&mut &retry_success[..], &mut sink(), "thread-1", &updates).await.unwrap(),
+        "Recovered."
+    );
+}
+
+#[tokio::test]
+async fn explicit_region_error_needs_no_cli_reconnects() {
+    let (updates, _) = watch::channel(super::usage::Progress::default());
+    let event = codex_event(
+        "error",
+        json!({"willRetry":true, "error":{
+            "message":"Reconnecting... 1/5", "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":403}},
+            "additionalDetails":"unexpected status 403 Forbidden: Country, region, or territory not supported."
+        }}),
+    );
+    let error = read_codex(&mut &lines(&[event])[..], &mut sink(), "thread-1", &updates).await.unwrap_err();
+    assert!(error.contains("region"));
 }

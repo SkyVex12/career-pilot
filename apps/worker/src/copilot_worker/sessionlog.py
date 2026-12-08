@@ -478,8 +478,8 @@ async def write_question(
         text_enc, version = await ctx.crypto.encrypt(conn, uid, "questions", str(qid), d["text"])
     await conn.execute(
         "insert into app.questions (id, session_id, user_id, text_enc, key_version, type,"
-        " addressed_to_user, speculative_kept, forced_by_hotkey, detected_at)"
-        " values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict (id) do nothing",
+        " addressed_to_user, speculative_kept, forced_by_hotkey, detected_at, user_typed)"
+        " values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) on conflict (id) do nothing",
         qid,
         sid,
         uid,
@@ -490,6 +490,7 @@ async def write_question(
         bool(d.get("speculative_kept", True)),
         bool(d.get("forced_by_hotkey", False)),
         _when(d.get("detected_at")) or datetime.now(UTC),
+        store and d.get("user_typed") is True,
     )
 
 
@@ -636,13 +637,21 @@ async def session_ended(job: Job, ctx: Ctx) -> None:
             " billed_seconds = case when metering_version = 'connected-v1' then $3::int"
             " else greatest(0, ceil(extract(epoch from"
             " (coalesce(ended_at, $2) - started_at))))::int end"
-            " where id = $1 returning id",
+            ", project_evidence_allowed = case when $4 then false"
+            " when ended_at is null and $5 then coalesce(project_evidence_allowed, true)"
+            " else project_evidence_allowed end"
+            " where id = $1 returning mode,employer_id,private_context_account_id,"
+            " created_by_account_id,project_evidence_allowed",
             sid,
             ended_at,
             measured_microseconds // 1_000_000,
+            result.state.get("summarize") == "0",
+            # The end preference lives in this hash. An expired or recreated partial hash
+            # cannot establish that a previously unfinalized meeting permitted extraction.
+            result.state.get("user_id") == str(uid),
         )
         assert row is not None
-        if result.state.get("summarize") == "0":
+        if row["project_evidence_allowed"] is False:
             # The user chose the transcript only: no post-call outputs, so the session is
             # ready now and nothing is written to the company's memory.
             await conn.execute(
@@ -652,6 +661,20 @@ async def session_ended(job: Job, ctx: Ctx) -> None:
             )
             log.info("session %s: ended without a summary, as asked", sid)
             return
+        if (
+            row["mode"] in ("meeting", "standup")
+            and row["employer_id"] is not None
+            and row["private_context_account_id"] is None
+            and row["project_evidence_allowed"]
+        ):
+            owner = row["created_by_account_id"] or uid
+            await ctx.enqueue(
+                "session.project_evidence",
+                f"session.project_evidence:{sid}:{owner}:0",
+                uid,
+                {"session_id": str(sid), "account_id": str(owner)},
+                conn=conn,
+            )
         await ctx.enqueue(
             "session.postcall",
             f"session.postcall:{sid}",

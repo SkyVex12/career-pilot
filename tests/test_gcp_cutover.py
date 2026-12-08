@@ -418,6 +418,28 @@ chmod() { log "chmod $*"; }
         assert "chmod 700" in trace
 
 
+def test_private_relay_starts_with_volatile_storage_only(tmp_path):
+    result = shell(
+        tmp_path,
+        """
+image() { test "$1" = valkey && echo valkey:test; }
+docker() {
+  log "docker $*"
+  test "$1" != inspect
+}
+ensure_project_delivery
+""",
+    )
+    assert result.returncode == 0, result.stderr
+    trace = (tmp_path / "trace").read_text()
+    assert "--name copilot-project-delivery" in trace
+    assert "--memory 96m --memory-swap 96m" in trace
+    assert "--read-only --tmpfs /data:" in trace
+    assert "--bind 127.0.0.1 --port 6380" in trace
+    assert "--save  --appendonly no --slowlog-log-slower-than -1" in trace
+    assert "healthy project-delivery" in trace
+
+
 def test_tls_workload_has_no_application_credentials_and_retains_certificates(tmp_path):
     result = shell(
         tmp_path,
@@ -448,7 +470,14 @@ docker_run tls wait
     assert "caddy:test" in trace
 
 
-def test_proxy_keeps_existing_forwarding_config_writable_for_maintenance(tmp_path):
+@pytest.mark.parametrize("has_include", [False, True])
+def test_proxy_keeps_existing_forwarding_config_writable_for_maintenance(tmp_path, has_include):
+    include = "        include /etc/nginx/coruby-project-*.conf;\n"
+    fallback = "        location / {\n            proxy_pass http://api;\n        }\n"
+    original = "# host-specific forwarding\n"
+    (tmp_path / "forwarding.conf").write_text(
+        original + (include if has_include else "") + fallback
+    )
     result = shell(
         tmp_path,
         """
@@ -460,14 +489,14 @@ def test_proxy_keeps_existing_forwarding_config_writable_for_maintenance(tmp_pat
 }
 cp() {
   test "$1" = /var/lib/copilot/nginx.conf
-  printf 'existing forwarding configuration\\n' > "$2"
+  command cp "$STATE/forwarding.conf" "$2"
 }
 workload proxy
 printf '%s\\n' "${ARGS[@]}" > "$STATE/proxy-args"
 """,
     )
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "run/nginx.conf").read_text() == "existing forwarding configuration\n"
+    assert (tmp_path / "run/nginx.conf").read_text() == original + include + fallback
     args = (tmp_path / "proxy-args").read_text().splitlines()
     assert "./run/nginx.conf:/etc/nginx/nginx.conf" in args
     assert "./run/nginx.conf:/etc/nginx/nginx.conf:ro" not in args
