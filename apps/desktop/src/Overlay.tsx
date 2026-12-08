@@ -34,6 +34,7 @@ export { textKeyStep, useViewPrefs, type ViewPrefs } from "./viewPreferences";
 import { Banner, Button, ConfirmDialog, IconButton, Kbd, MenuList, cx } from "./ui";
 import { RubyMark } from "./ui/RubyMark";
 import { LiveCallLanguage } from "./LiveCallLanguage";
+import { useProjectSidebar } from "./useProjectSidebar";
 import { WorkLaptopPanel } from "./WorkLaptopPanel";
 import { OverlayNotes } from "./OverlayNotes";
 import { createWorkspaceSettings } from "./workspaceSettings";
@@ -276,6 +277,7 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
   const offKey = prettyKey(hotkeys.click_through_off || "CommandOrControl+Shift+G");
   // Watching someone else's call (a guest seat): read only, nothing acts on the call.
   const guest = s.seat !== null;
+  const project = useProjectSidebar(s.running && !guest ? s.sessionId : null);
   const host = s.seat?.hostName ?? "";
   const canViewScreen = !guest || s.seat?.capabilities.includes("device.view");
   useEffect(() => { setTab("conversation"); }, [s.sessionId, guest]);
@@ -311,6 +313,10 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
         </div>
         {!guest && <div className="ov-call-tools">
           {s.running && <Fragment key={s.sessionId}>
+            {s.sessionId && <button type="button" className="ov-project-toggle" aria-expanded={project.open}
+              aria-controls="overlay-project-chat" onClick={event => project.toggle(event.currentTarget)}>
+              <Icon name="split" size={15} /><span>Project AI</span>
+            </button>}
             <LiveCallLanguage session={s} compact />
             <OverlayAudio />
           </Fragment>}
@@ -334,26 +340,31 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
         </div>
       </div>}
       {guest && canViewScreen && <div id="ov-screen-panel" className="ov-shared-screen-panel" role="tabpanel" aria-labelledby="ov-screen-tab" hidden={!screenOpen}><GuestScreenView s={s} active={screenOpen} window="overlay" /></div>}
-      <div id="ov-conversation-panel" className="ov-conversation-workarea" role={guest ? "tabpanel" : undefined} aria-labelledby={guest && !compact ? "ov-conversation-tab" : undefined} hidden={guest && screenOpen}>
-      <ConversationView
-        s={s}
-        compact={compact}
-        layout={view.layout}
-        textScale={view.textScale}
-        live
-        readOnly={guest}
-        meLabel={guest ? host : undefined}
-        onExpand={requestExpansion}
-        emptyAnswers={
-          guest
-            ? `Watching ${host}'s session. Answers appear here as ${host} gets them.`
-            : s.running
-              ? "Listening"
-              : "No session running. Start one in the main window."
-        }
-        emptyTranscript={s.running ? "Nothing heard yet." : "No session."}
-        showMe={guest}
-      />
+      <div id="ov-conversation-panel" className={cx("ov-conversation-workarea", project.open && "has-project-chat")} role={guest ? "tabpanel" : undefined} aria-labelledby={guest && !compact ? "ov-conversation-tab" : undefined} hidden={guest && screenOpen}>
+        <ConversationView
+          s={s}
+          compact={compact}
+          layout={view.layout}
+          textScale={view.textScale}
+          live
+          readOnly={guest}
+          meLabel={guest ? host : undefined}
+          onExpand={requestExpansion}
+          onAskProject={!guest && s.running && s.sessionId ? project.ask : undefined}
+          emptyAnswers={
+            guest
+              ? `Watching ${host}'s session. Answers appear here as ${host} gets them.`
+              : s.running
+                ? "Listening"
+                : "No session running. Start one in the main window."
+          }
+          emptyTranscript={s.running ? "Nothing heard yet." : "No session."}
+          showMe={guest}
+        />
+        {!guest && s.running && s.sessionId && <div className="ov-project-dock" id="overlay-project-chat" hidden={!project.open}>
+          <WorkLaptopPanel key={s.sessionId} sessionId={s.sessionId} questions={s.questions} overlay
+            open={project.open} onClose={project.close} requestedQuestion={project.request} />
+        </div>}
       </div>
       {guest ? (
         <footer className="ov-guest-footer">
@@ -363,7 +374,6 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
       ) : (
         <>
           <NotesLane s={s} dispatch={dispatch} />
-          {s.running && s.sessionId && <WorkLaptopPanel key={s.sessionId} questions={s.questions} overlay />}
           <AskBox key={composer.generation} disabled={!s.running} connected={s.connection?.state === "live" && !s.socketClosed} sessionId={activeSessionId} />
         </>
       )}

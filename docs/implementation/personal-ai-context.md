@@ -4,12 +4,24 @@
 
 Install the CoRuby desktop app on both laptops and sign in to the same account on the same CoRuby deployment. The work laptop also needs a working local Codex or Claude Code installation. The meeting laptop only needs CoRuby.
 
-1. On the work laptop, open **Settings → Work laptop**. You can also open these settings from **Work → AI context** or from the **Project AI** section in **MCP**. Select the project folder, choose Codex or Claude Code, give the connection a recognizable name, and enable it.
+1. On the work laptop, open **Settings → Work laptop**. You can also open these settings from **Work → AI context** or from **Agents → My agents → Connect a work laptop**. Select the project folder and choose a local agent profile. Set the default model and reasoning effort, give the connection a recognizable name, and enable it. For live meetings, start with GPT-6.2 Sol or Claude Sonnet at low effort. Choose medium when a question needs more reasoning. You can change these defaults later.
 2. Keep CoRuby running on the work laptop. It connects out to the CoRuby API, so the laptops can use different networks.
-3. On the second laptop, open **Project AI** in the live Call screen or the meeting overlay, select the work connection, and ask a project question. You can also enable automatic forwarding of newly detected meeting questions for that session. Answers appear in the same panel.
-4. Turn off the connector on the work laptop to withdraw project access. You can also revoke a lost or offline laptop from **Settings → Work laptop → Manage connected projects** on another signed-in computer. That same screen lets you test a project question before starting a meeting.
+3. On the meeting laptop, click **Ask Project AI** on a detected question, or open **Project AI** in the live Call screen or overlay to type your own. Select the work laptop and project in the right sidebar. You can use its defaults or choose a model and effort for new questions during this session. To send each newly confirmed question automatically, enable **Auto-send meeting questions**.
+4. Read the answer in the card labeled with your agent’s name. With both apps updated and a streaming-capable local CLI, text appears as the agent writes. Choose **Follow up** to ask about that answer or use **Copy answer** once it finishes.
+5. Turn off the connector on the work laptop to withdraw project access. You can also revoke a lost or offline laptop from **Settings → Work laptop → Manage connected projects** on another signed-in computer. That same screen lets you test a project question before starting a meeting.
 
 For each question, the work laptop selects up to ten excerpts from project text and supplies their relative paths and line numbers to the local agent. The selected provider processes those excerpts. To include a decision that lives only in an earlier AI conversation, save it in a project note. The relay carries questions and answers between the laptops. If the work laptop sleeps or loses connectivity, queued questions wait up to five minutes for it to reconnect.
+
+## Managing agents and MCP
+
+Open **Agents** in the sidebar on the work laptop.
+
+- **My agents** detects Codex and Claude Code. Select a default for new pairings, or add a trusted local executable that speaks the Agent Client Protocol (ACP) over stdio. Enter its launch arguments one per line. An ACP program runs with your operating-system user permissions. The meeting laptop sends questions to the paired profile. Only the work laptop chooses its executable and arguments.
+- **Catalog** searches a bundled snapshot of the [official ACP registry](https://github.com/agentclientprotocol/registry/releases/tag/v2026.12.08-3d05896). CoRuby installs supported packages into its own folder. It checks published file hashes for binary downloads and pins npm installs to the listed version. Entries with provider-specific installation requirements link to the provider’s guide. Sign in to the agent on the work laptop before using it in a meeting.
+- **Behavior** saves local instructions for answering project questions. Changes apply to the next question, including on an existing pairing.
+- **MCP** manages machine-local HTTP and stdio server profiles. Copy their Claude Code or Codex configuration into the client you want to use. The same page also contains CoRuby’s OAuth connections for external AI clients and the existing private brief workflow.
+
+Open **Usage** next to the chat composer to see the context used by the selected request and the account limits the provider last reported. Reset times and percentages appear when available. API-key and custom-agent sessions can expose fewer metrics. A regional restriction refers to the connection from the work laptop to its AI provider. Check that laptop’s network or VPN settings. An access-denied error without a region-specific explanation is shown as a permissions problem.
 
 ## Syncing company work context
 

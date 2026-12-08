@@ -143,7 +143,7 @@ export function WorkspaceMenu({ currentPage, children }: { currentPage?: string;
   </details>;
 }
 
-export type Tab = "start" | "calendar" | "applications" | "work" | "mcp" | "history" | "credits" | "settings" | "debug";
+export type Tab = "start" | "calendar" | "applications" | "work" | "agents" | "history" | "credits" | "settings" | "debug";
 
 interface NavItem {
   tab: Tab;
@@ -245,7 +245,7 @@ export function Shell({
       [
         { tab: "applications", label: "Tracker", icon: "briefcase" },
         { tab: "work", label: "Work", icon: "work", badge: pending ? <span className="shell-count">{pending}</span> : undefined },
-        { tab: "mcp", label: "MCP", icon: "plug" },
+        { tab: "agents", label: "Agents", icon: "layers" },
       ],
     ],
     ["History and account", [

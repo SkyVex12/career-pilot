@@ -108,7 +108,7 @@ it("skips and replays the guided tour through the real pages, then restores focu
     }
     await user.click(card.getByRole("button", { name: index === steps.length - 1 ? "Finish" : "Next" }));
   }
-  expect(pages).toEqual(["start", "calendar", "applications", "work", "mcp", "history", "credits", "settings"]);
+  expect(pages).toEqual(["start", "calendar", "applications", "work", "agents", "history", "credits", "settings"]);
   await waitFor(() => expect(document.querySelector(".guided-tour")).toBeNull());
   expect(localStorage.getItem(receipt)).toBe("completed");
   expect(document.querySelector(".desktop-workspace")?.closest("[inert]")).toBeNull();
@@ -233,7 +233,7 @@ it("opens the same work laptop setup from the new Work and MCP screens and the S
   await userEvent.click(await screen.findByText("Context from my AI", { selector: "summary" }));
   await userEvent.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
   expect(await projectFolderButton()).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "MCP" }));
+  await userEvent.click(screen.getByRole("button", { name: "Agents" }));
   await userEvent.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
   expect(await projectFolderButton()).toBeVisible();
   const nav = within(screen.getByRole("navigation", { name: "Settings sections" }));

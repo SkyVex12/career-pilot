@@ -39,6 +39,7 @@ import { type AskEntry, type AskScope } from "./Ask";
 import { type PracticeEntry } from "./Practice";
 import { Work } from "./Work";
 import { McpWorkspace, type SessionMcpContext } from "./PersonalAI";
+import { AgentsWorkspace } from "./AgentsWorkspace";
 
 // Screens not needed at startup load when first opened: History (with the call replay, which
 // brings the overlay's components), Settings and the debug panel.
@@ -220,8 +221,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const openWorkMcp = (context: SessionMcpContext, trigger: HTMLButtonElement) => {
     if (owner !== contextKey.current || profiles.state.switching) return;
     setMcpFromWork({ owner, context, trigger });
-    setTab("mcp");
-    requestAnimationFrame(() => document.querySelector<HTMLElement>('.desktop-workspace[data-page="mcp"] .workspace-card-body')?.focus());
+    setTab("agents");
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('.desktop-workspace[data-page="agents"] .workspace-card-body')?.focus());
   };
   const returnToWork = () => {
     if (!workMcp || workMcp.owner !== contextKey.current) return;
@@ -269,7 +270,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   useEffect(() => {
     if (tab !== "start" || !tokenSet || link.locked || session.running) pendingCalendarStart.current = null;
   }, [tab, tokenSet, link.locked, session.running]);
-  const canKeepEditor = tab === "credits" || tab === "calendar" || tab === "work" || tab === "applications" || tab === "mcp" || tab === "settings";
+  const canKeepEditor = tab === "credits" || tab === "calendar" || tab === "work" || tab === "applications" || tab === "agents" || tab === "settings";
   const editor = canKeepEditor && tokenSet && !link.locked && !session.running
     && calendarEditor?.account === account ? calendarEditor : null;
   useEffect(() => {
@@ -446,7 +447,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         tab={tab}
         onTab={next => {
           if (next === "credits" && tab !== "credits") beforeCredits.current = tab;
-          if (next === "mcp" && tab !== "mcp") setMcpFromWork(null);
+          if (next === "agents" && tab !== "agents") setMcpFromWork(null);
           setTab(next);
         }}
         onWindowActionsChanged={registerWindowActions}
@@ -528,9 +529,9 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             true,
           )}
           {page("work", gate(<Work active={tab === "work"} askEntry={askEntry?.owner === contextKey.current ? askEntry : null} onOpenMcp={openWorkMcp} onOpenWorkLaptop={openWorkLaptop} />), true)}
-          {tab === "mcp" && page("mcp", gate(<McpWorkspace
+          {tab === "agents" && page("agents", <AgentsWorkspace key={owner} initialTab={workMcp ? "mcp" : "agents"} onPair={openWorkLaptop} mcp={gate(<McpWorkspace
             context={workMcp?.context ?? (sessionMcpDraft.current?.owner === owner ? sessionMcpDraft.current.context : undefined)}
-            onBackToWork={workMcp ? returnToWork : undefined} onOpenWorkLaptop={openWorkLaptop} />), true)}
+            onBackToWork={workMcp ? returnToWork : undefined} onOpenWorkLaptop={openWorkLaptop} />)} />, true)}
           {page(
             "history",
             locked ? (

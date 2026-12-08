@@ -1282,6 +1282,10 @@ async def test_every_reference_between_user_tables_is_same_user(db: Db) -> None:
                 ["request_id", "account_id"],
                 ["id", "account_id"],
             ),
+            ("work_connector_questions", "work_connector_questions"): (
+                ["connector_id", "parent_id"],
+                ["connector_id", "id"],
+            ),
             ("work_connector_questions", "work_connectors"): (
                 ["connector_id", "account_id"],
                 ["id", "account_id"],

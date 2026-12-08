@@ -1,0 +1,394 @@
+use super::agent::{AgentSettings, Diagnostic, Provider, command, finished_text};
+use super::{
+    provider_error,
+    usage::{self, Publisher},
+};
+use serde_json::{Value, json};
+use std::path::Path;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+const MAX_EVENT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ANSWER_CHARS: usize = 16_000;
+
+pub(super) async fn event(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Value>, String> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let length = (&mut *reader)
+            .take(MAX_EVENT_BYTES + 1)
+            .read_until(b'\n', &mut buf)
+            .await
+            .map_err(|_| "Couldn't read the local agent stream.")?;
+        if length == 0 {
+            return Ok(None);
+        }
+        if length as u64 > MAX_EVENT_BYTES {
+            return Err("The local agent sent an oversized event.".into());
+        }
+        if buf.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        return serde_json::from_slice(&buf)
+            .map(Some)
+            .map_err(|_| "The local agent sent an invalid event.".into());
+    }
+}
+
+fn bounded(value: &str) -> String {
+    value.chars().take(MAX_ANSWER_CHARS).collect()
+}
+
+#[derive(Default)]
+pub(super) struct Draft {
+    pub(super) text: String,
+    length: usize,
+}
+
+impl Draft {
+    fn push(&mut self, delta: &str) {
+        for c in delta.chars().take(MAX_ANSWER_CHARS - self.length) {
+            self.text.push(c);
+            self.length += 1;
+        }
+    }
+
+    pub(super) fn append(&mut self, delta: &str, partial: &Publisher) {
+        let old = self.length;
+        self.push(delta);
+        if self.length != old {
+            partial.send_modify(|snapshot| snapshot.text.clone_from(&self.text));
+        }
+    }
+}
+
+pub(super) fn claude_command(
+    binary: &Path,
+    scratch: &Path,
+    settings: &AgentSettings,
+) -> Result<tokio::process::Command, String> {
+    let mut cmd = command(binary, scratch)?;
+    // Interactive meeting questions need a prompt retry result; Claude defaults to ten retries.
+    cmd.env("CLAUDE_CODE_MAX_RETRIES", "1").env_remove("CLAUDE_CODE_RETRY_WATCHDOG");
+    cmd.args(Provider::Claude.args());
+    if let Some(model) = &settings.model {
+        cmd.args(["--model", model]);
+    }
+    if let Some(effort) = &settings.effort {
+        cmd.args(["--effort", effort]);
+    }
+    Ok(cmd)
+}
+
+pub(super) async fn claude(
+    binary: &Path,
+    scratch: &Path,
+    prompt: &str,
+    settings: &AgentSettings,
+    partial: &Publisher,
+) -> Result<String, String> {
+    let mut cmd = claude_command(binary, scratch, settings)?;
+    let mut child = cmd.spawn().map_err(|_| "Couldn't start Claude Code on the work laptop.")?;
+    let mut diagnostic = Diagnostic::capture(&mut child);
+    let mut input = child.stdin.take().ok_or("Claude Code input unavailable.")?;
+    let output = child.stdout.take().ok_or("Claude Code output unavailable.")?;
+    let write = async move {
+        input.write_all(prompt.as_bytes()).await.map_err(|_| "Couldn't write to Claude Code.")?;
+        input.shutdown().await.map_err(|_| "Couldn't finish writing to Claude Code.".to_string())
+    };
+    let mut reader = BufReader::new(output);
+    let (_, text) = match tokio::try_join!(write, read_claude(&mut reader, partial)) {
+        Ok(result) => result,
+        Err(error) => return Err(diagnostic.failure(error).await),
+    };
+    if !child.wait().await.map_err(|_| "Couldn't wait for Claude Code.")?.success() {
+        return Err(diagnostic.failure("Claude Code couldn't answer. Check the selected model, sign-in and usage limit on the work laptop.".into()).await);
+    }
+    Ok(text)
+}
+
+pub(super) async fn read_claude(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    partial: &Publisher,
+) -> Result<String, String> {
+    let mut draft = Draft::default();
+    let mut last_message = None;
+    let mut model = None;
+    let mut provider_failure = None;
+    while let Some(msg) = event(reader).await? {
+        usage::claude_event(partial, &msg, &mut model);
+        if msg["type"] == "assistant" && !msg["error"].is_null() {
+            provider_failure = provider_error::from_event(&msg).or(provider_failure);
+            continue;
+        }
+        match msg["type"].as_str() {
+            Some("stream_event")
+                if msg.pointer("/event/type").and_then(Value::as_str) == Some("content_block_delta")
+                    && msg.pointer("/event/delta/type").and_then(Value::as_str) == Some("text_delta") =>
+            {
+                if let Some(text) = msg.pointer("/event/delta/text").and_then(Value::as_str) {
+                    draft.append(text, partial);
+                }
+            }
+            Some("assistant") => {
+                if let Some(blocks) = msg.pointer("/message/content").and_then(Value::as_array) {
+                    let texts: Vec<_> = blocks
+                        .iter()
+                        .filter(|b| b["type"] == "text")
+                        .filter_map(|b| b["text"].as_str())
+                        .collect();
+                    if !texts.is_empty() {
+                        last_message = Some(bounded(&texts.join("\n")));
+                    }
+                }
+            }
+            Some("result") => {
+                if msg["is_error"] == true || msg["subtype"] != "success" {
+                    if let Some(guidance) = provider_error::from_event(&msg).or(provider_failure) {
+                        return Err(guidance.into());
+                    }
+                    return Err("Claude Code couldn't answer. Check the selected model, sign-in and usage limit on the work laptop.".into());
+                }
+                return finished_text(
+                    msg["result"].as_str().or(last_message.as_deref()).unwrap_or(&draft.text),
+                );
+            }
+            _ => {}
+        }
+    }
+    Err("Claude Code closed the stream before finishing its answer.".into())
+}
+
+pub(super) async fn rpc(input: &mut (impl AsyncWrite + Unpin), msg: Value) -> Result<(), String> {
+    let mut line = msg.to_string();
+    line.push('\n');
+    input.write_all(line.as_bytes()).await.map_err(|_| "Couldn't write to the local agent.")?;
+    input.flush().await.map_err(|_| "Couldn't flush the local agent request.".into())
+}
+
+async fn reject_request(input: &mut (impl AsyncWrite + Unpin), msg: &Value) -> Result<(), String> {
+    if msg.get("method").is_some()
+        && let Some(id) = msg.get("id")
+    {
+        rpc(input, json!({"id":id,"error":{"code":-32601,"message":"CoRuby does not grant tool requests."}}))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn response(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    input: &mut (impl AsyncWrite + Unpin),
+    id: i32,
+) -> Result<Value, String> {
+    while let Some(msg) = event(reader).await? {
+        if msg.get("method").is_none() && msg["id"] == id {
+            return msg
+                .get("result")
+                .cloned()
+                .ok_or_else(|| "The installed Codex CLI rejected the isolated streaming session.".into());
+        }
+        reject_request(input, &msg).await?;
+    }
+    Err("Codex closed before the session was ready.".into())
+}
+
+/// App-server lacks exec's ignore-user-config flag. Inspect the effective layers before starting
+/// a thread; use the existing isolated exec path for custom execution settings we can't suppress.
+pub(super) fn isolated_thread_config(result: &Value) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    let effective = &result["config"];
+    let enabled = &effective["features"];
+    let layers = result["layers"].as_array()?;
+    for layer in layers {
+        if layer["name"]["type"] == "sessionFlags" || layer["disabledReason"].is_string() {
+            continue;
+        }
+        for (key, value) in layer["config"].as_object()? {
+            match key.as_str() {
+                "model"
+                | "model_reasoning_effort"
+                | "service_tier"
+                | "desktop"
+                | "mcp_servers"
+                | "notice"
+                | "tui"
+                | "projects"
+                | "cli_auth_credentials_store"
+                | "forced_login_method"
+                | "forced_chatgpt_workspace_id"
+                | "hide_agent_reasoning"
+                | "show_raw_agent_reasoning"
+                | "history"
+                | "check_for_update_on_startup" => {}
+                // Desktop/UI metadata has no effect on the stdio server. Extensions and
+                // notifications are permitted in user config only after verifying our overrides.
+                "notify" if effective["notify"].as_array()?.is_empty() => {}
+                "apps" if enabled["apps"] == false => {}
+                "plugins" | "marketplaces"
+                    if enabled["plugins"] == false && enabled["remote_plugin"] == false => {}
+                "windows"
+                    if value
+                        .as_object()?
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "sandbox" | "sandbox_private_desktop")) => {}
+                "features"
+                    if value.as_object()?.iter().all(|(name, setting)| {
+                        setting.as_bool() == Some(false)
+                            || (enabled[name] == false
+                                && matches!(
+                                    name.as_str(),
+                                    "hooks"
+                                        | "apps"
+                                        | "plugins"
+                                        | "shell_tool"
+                                        | "unified_exec"
+                                        | "in_app_browser"
+                                        | "browser_use"
+                                        | "computer_use"
+                                        | "view_image"
+                                        | "remote_plugin"
+                                        | "remote_control"
+                                ))
+                    }) => {}
+                _ => return None,
+            }
+        }
+    }
+    if let Some(servers) = result["config"]["mcp_servers"].as_object() {
+        for name in servers.keys() {
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+                return None;
+            }
+            out.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+pub(super) async fn codex(
+    binary: &Path,
+    scratch: &Path,
+    prompt: &str,
+    settings: &AgentSettings,
+    partial: &Publisher,
+) -> Result<String, String> {
+    let mut cmd = command(binary, scratch)?;
+    cmd.args(["app-server", "--listen", "stdio://", "--strict-config"]);
+    Provider::codex_config(&mut cmd);
+    cmd.args(["-c", "features.remote_control=false", "-c", "features.remote_plugin=false"]);
+    let mut child = cmd.spawn().map_err(|_| "Couldn't start Codex on the work laptop.")?;
+    let mut diagnostic = Diagnostic::capture(&mut child);
+    let mut input = child.stdin.take().ok_or("Codex input unavailable.")?;
+    let mut output = BufReader::new(child.stdout.take().ok_or("Codex output unavailable.")?);
+    let setup = async {
+        rpc(&mut input,json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"coruby","version":"1"},"capabilities":{}}})).await?;
+        response(&mut output, &mut input, 1).await?;
+        rpc(&mut input, json!({"method":"initialized"})).await?;
+        rpc(&mut input, json!({"id":2,"method":"config/read","params":{"includeLayers":true,"cwd":scratch}}))
+            .await?;
+        let config = response(&mut output, &mut input, 2).await?;
+        let overrides =
+            isolated_thread_config(&config).ok_or("Use isolated exec for customized local configuration.")?;
+        rpc(
+            &mut input,
+            json!({"id":3,"method":"thread/start","params":{"cwd":scratch,"ephemeral":true,
+            "model":settings.model, "approvalPolicy":"never","config":overrides}}),
+        )
+        .await?;
+        let thread = response(&mut output, &mut input, 3).await?;
+        thread
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "Invalid Codex thread.".to_string())
+    };
+    // The setup sends no prompt or filenames. Fallback cannot duplicate a billed request.
+    let thread = match tokio::time::timeout(std::time::Duration::from_secs(8), setup).await {
+        Ok(Ok(thread)) => thread,
+        _ => {
+            let _ = child.kill().await;
+            return super::agent::codex_exec(binary, scratch, prompt, settings, partial).await;
+        }
+    };
+    rpc(
+        &mut input,
+        json!({"id":4,"method":"turn/start","params":{"threadId":thread,
+        "input":[{"type":"text","text":prompt}],"effort":settings.effort}}),
+    )
+    .await?;
+    // Ask the same local CLI for account limits after dispatching the turn. A failed or slow
+    // quota lookup cannot block tokens or completion, and never creates another model request.
+    let _ = rpc(
+        &mut input,
+        json!({"id":5,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}),
+    )
+    .await;
+    match read_codex(&mut output, &mut input, &thread, partial).await {
+        Ok(answer) => Ok(answer),
+        Err(error) => Err(diagnostic.failure(error).await),
+    }
+}
+
+pub(super) async fn read_codex(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    input: &mut (impl AsyncWrite + Unpin),
+    thread: &str,
+    partial: &Publisher,
+) -> Result<String, String> {
+    let mut active = String::new();
+    let mut separate_item = false;
+    let mut draft = Draft::default();
+    let mut complete = Draft::default();
+    while let Some(msg) = event(reader).await? {
+        usage::codex_event(partial, &msg, thread);
+        if msg["id"] == 4 && msg.get("error").is_some() {
+            if let Some(guidance) = provider_error::from_event(&msg) {
+                return Err(guidance.into());
+            }
+            return Err("Codex rejected the question. Check the selected model, effort and sign-in.".into());
+        }
+        reject_request(input, &msg).await?;
+        let p = &msg["params"];
+        if p["threadId"].as_str() != Some(thread) {
+            continue;
+        }
+        let item = &p["item"];
+        let answer_item = item["type"] == "agentMessage"
+            && matches!(item["phase"].as_str(), None | Some("partial_answer" | "final_answer"));
+        match msg["method"].as_str() {
+            Some("item/started") if answer_item => {
+                active = item["id"].as_str().unwrap_or_default().to_string();
+                separate_item = !draft.text.is_empty();
+            }
+            Some("item/agentMessage/delta") if !active.is_empty() && p["itemId"] == active => {
+                if let Some(text) = p["delta"].as_str().filter(|text| !text.is_empty()) {
+                    if separate_item {
+                        draft.push("\n\n");
+                        separate_item = false;
+                    }
+                    draft.append(text, partial);
+                }
+            }
+            Some("item/completed") if answer_item => {
+                if let Some(text) = item["text"].as_str() {
+                    if !complete.text.is_empty() {
+                        complete.push("\n\n");
+                    }
+                    complete.push(text);
+                }
+            }
+            Some("turn/completed") => {
+                if p["turn"]["status"] != "completed" {
+                    if let Some(guidance) = provider_error::from_event(&msg) {
+                        return Err(guidance.into());
+                    }
+                    return Err("Codex couldn't answer. Check the selected model, sign-in and usage limit on the work laptop.".into());
+                }
+                // The final item is authoritative, including on CLI versions that omit deltas.
+                return finished_text(if complete.text.is_empty() { &draft.text } else { &complete.text });
+            }
+            _ => {}
+        }
+    }
+    Err("Codex closed the stream before finishing its answer.".into())
+}

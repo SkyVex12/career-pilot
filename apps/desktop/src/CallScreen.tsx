@@ -18,6 +18,7 @@ import { CalendarSetupLayout } from "./CalendarSetupLayout";
 import type { SessionMcpContext } from "./PersonalAI";
 import { InterviewDocuments } from "./InterviewDocuments";
 import { CallTypePicker } from "./CallTypePicker";
+import { canAskProject, useProjectSidebar } from "./useProjectSidebar";
 import { WorkLaptopPanel } from "./WorkLaptopPanel";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
@@ -760,6 +761,7 @@ function Live({
   const [ending, setEnding] = useState(false);
   const [editingAudio, setEditingAudio] = useState(false);
   const audioPanelId = useId();
+  const project = useProjectSidebar(session.sessionId);
   useEffect(() => { const review = () => setEnding(true); window.addEventListener("copilot:review-end-call", review); return () => window.removeEventListener("copilot:review-end-call", review); }, []);
   const elapsed = useElapsed(session);
   const last = [...session.questions].reverse().find((q) => !q.cancelled);
@@ -774,90 +776,102 @@ function Live({
     }
   };
   return (
-    <div className="live-session-layout">
-      <PageHeader
-        title={
-          <span className="ui-row-inline">
-            <Badge tone="success" icon="●">
-              Live
-            </Badge>
-            {MODE_LABEL[mode]} <span className="ui-num ui-text-2">{elapsed}</span>
-          </span>
-        }
-        actions={
-          <>
-            <Button onClick={() => api.showOverlay(true)}>Show overlay</Button>
-            <Button variant="danger" onClick={() => setEnding(true)}>
-              End session…
-            </Button>
-          </>
-        }
-        meta={<LiveUsage session={session} />}
-      />
-      <CompanionDevices sessionId={session.sessionId} />
-      <Card className="live-overview">
-        <div className="live-overview-heading">
-          <div className="live-overview-subject">
-            <span className="ui-muted">For</span>
-            <strong>{forWhat}</strong>
+    <div className={project.open ? "live-project-workarea has-project-chat" : "live-project-workarea"}>
+      <div className="live-session-layout">
+        <PageHeader
+          title={
+            <span className="ui-row-inline">
+              <Badge tone="success" icon="●">
+                Live
+              </Badge>
+              {MODE_LABEL[mode]} <span className="ui-num ui-text-2">{elapsed}</span>
+            </span>
+          }
+          actions={
+            <>
+              {session.sessionId && <Button aria-expanded={project.open} aria-controls="live-project-chat"
+                onClick={event => project.toggle(event.currentTarget)}><Icon name="split" size={15} />Project AI</Button>}
+              <Button onClick={() => api.showOverlay(true)}>Show overlay</Button>
+              <Button variant="danger" onClick={() => setEnding(true)}>
+                End session…
+              </Button>
+            </>
+          }
+          meta={<LiveUsage session={session} />}
+        />
+        <CompanionDevices sessionId={session.sessionId} />
+        <Card className="live-overview">
+          <div className="live-overview-heading">
+            <div className="live-overview-subject">
+              <span className="ui-muted">For</span>
+              <strong>{forWhat}</strong>
+            </div>
+            <div className="live-overview-state" role="status"><Badge tone={b.tone}>{b.text}</Badge></div>
           </div>
-          <div className="live-overview-state" role="status"><Badge tone={b.tone}>{b.text}</Badge></div>
-        </div>
-        <div className="live-overview-question">
-          <span className="ui-muted">Last question</span>
-          <span className="ui-clamp ui-clamp-2">{last ? `"${last.text}"` : "None yet. Press the hotkey to answer the last thing said."}</span>
-        </div>
-        <div className="live-audio-row">
-          <button type="button" className="live-audio-toggle" aria-label="Audio settings" disabled={!settings}
-            aria-expanded={editingAudio && !!settings} aria-controls={audioPanelId} onClick={() => setEditingAudio(open => !open)}>
-            <span className="live-audio-title"><Icon name="headphones" size={17} />Audio</span>
-            <Icon name="chevronDown" size={15} />
-          </button>
-          <div className="live-audio-meters">
-            <Level label="Them" value={levels?.them_rms ?? 0} speaking={session.speaking.them} />
-            <Level label="You" value={levels?.me_rms ?? 0} speaking={session.speaking.me} />
+          <div className="live-overview-question">
+            <span className="ui-muted">Last question</span>
+            <span className="ui-clamp ui-clamp-2">{last ? `"${last.text}"` : "None yet. Press the hotkey to answer the last thing said."}</span>
           </div>
-        </div>
-        <MotionDisclosure open={editingAudio && !!settings} id={audioPanelId} className="live-audio-disclosure">
-          <div className="live-audio-devices">{settings && <DevicePickers settings={settings} onSaved={onSettingsSaved} running showEcho />}</div>
-        </MotionDisclosure>
-      </Card>
-      {session.sessionId && <WorkLaptopPanel key={session.sessionId} questions={session.questions} />}
-      <section className="live-preferences" data-live-preferences aria-label="Session preferences">
-        <div className="live-preference-row live-preferences-format">
-          <span className="live-preference-label"><Icon name="textFormat" size={18} />Format</span>
-          <SegmentedControl label="Answer format" value={answerStyle} options={ANSWER_STYLES} onChange={onAnswerStyle} />
-        </div>
-        <div className="live-preference-row live-preferences-length">
-          <span className="live-preference-label"><Icon name="textLength" size={18} />Length</span>
-          <SegmentedControl equal label="Response length" value={responseLength} options={RESPONSE_LENGTHS} onChange={onResponseLength} />
-        </div>
-        <div className="live-preference-row live-preferences-language">
-          <span className="live-preference-label"><Icon name="globe" size={18} />Language</span>
-          <LiveCallLanguage key={session.sessionId} session={session} inPreferences />
-        </div>
-        <p className="live-preference-timing">Changes apply to future answers. Language also applies to new speech.</p>
-      </section>
-      <GuestPanel key={session.sessionId} s={session} />
-      {message && <Banner tone="danger">{message}</Banner>}
-      <ConfirmDialog
-        open={ending}
-        onOpenChange={setEnding}
-        title="End this session?"
-        danger={false}
-        cancelLabel="Keep going"
-        confirmLabel="Summarize and end"
-        onConfirm={() => endNow(true)}
-        secondaryAction={{
-          label: consent ? "End, transcript only" : "End without a summary",
-          onConfirm: () => endNow(false),
-        }}
-      >
-        {mode === "standup"
-          ? "Summarize if you will need this later: the standup report and your commitments feed the next standup."
-          : "Summarize if you will need this context later, as with standups and recurring meetings. Otherwise keep the transcript only."}
-        {!consent && " The transcript is not being stored for this session, so without a summary only its length is kept."}
-      </ConfirmDialog>
+          {session.sessionId && last && canAskProject(last) && (
+            <button type="button" className="project-card-action" onClick={event => project.ask(last, event.currentTarget)}>
+              <Icon name="code" size={14} />Ask Project AI
+            </button>
+          )}
+          <div className="live-audio-row">
+            <button type="button" className="live-audio-toggle" aria-label="Audio settings" disabled={!settings}
+              aria-expanded={editingAudio && !!settings} aria-controls={audioPanelId} onClick={() => setEditingAudio(open => !open)}>
+              <span className="live-audio-title"><Icon name="headphones" size={17} />Audio</span>
+              <Icon name="chevronDown" size={15} />
+            </button>
+            <div className="live-audio-meters">
+              <Level label="Them" value={levels?.them_rms ?? 0} speaking={session.speaking.them} />
+              <Level label="You" value={levels?.me_rms ?? 0} speaking={session.speaking.me} />
+            </div>
+          </div>
+          <MotionDisclosure open={editingAudio && !!settings} id={audioPanelId} className="live-audio-disclosure">
+            <div className="live-audio-devices">{settings && <DevicePickers settings={settings} onSaved={onSettingsSaved} running showEcho />}</div>
+          </MotionDisclosure>
+        </Card>
+        <section className="live-preferences" data-live-preferences aria-label="Session preferences">
+          <div className="live-preference-row live-preferences-format">
+            <span className="live-preference-label"><Icon name="textFormat" size={18} />Format</span>
+            <SegmentedControl label="Answer format" value={answerStyle} options={ANSWER_STYLES} onChange={onAnswerStyle} />
+          </div>
+          <div className="live-preference-row live-preferences-length">
+            <span className="live-preference-label"><Icon name="textLength" size={18} />Length</span>
+            <SegmentedControl equal label="Response length" value={responseLength} options={RESPONSE_LENGTHS} onChange={onResponseLength} />
+          </div>
+          <div className="live-preference-row live-preferences-language">
+            <span className="live-preference-label"><Icon name="globe" size={18} />Language</span>
+            <LiveCallLanguage key={session.sessionId} session={session} inPreferences />
+          </div>
+          <p className="live-preference-timing">Changes apply to future answers. Language also applies to new speech.</p>
+        </section>
+        <GuestPanel key={session.sessionId} s={session} />
+        {message && <Banner tone="danger">{message}</Banner>}
+        <ConfirmDialog
+          open={ending}
+          onOpenChange={setEnding}
+          title="End this session?"
+          danger={false}
+          cancelLabel="Keep going"
+          confirmLabel="Summarize and end"
+          onConfirm={() => endNow(true)}
+          secondaryAction={{
+            label: consent ? "End, transcript only" : "End without a summary",
+            onConfirm: () => endNow(false),
+          }}
+        >
+          {mode === "standup"
+            ? "Summarize if you will need this later: the standup report and your commitments feed the next standup."
+            : "Summarize if you will need this context later, as with standups and recurring meetings. Otherwise keep the transcript only."}
+          {!consent && " The transcript is not being stored for this session, so without a summary only its length is kept."}
+        </ConfirmDialog>
+      </div>
+      {session.sessionId && <div id="live-project-chat" className="live-project-dock" hidden={!project.open}>
+        <WorkLaptopPanel key={session.sessionId} sessionId={session.sessionId} questions={session.questions}
+          open={project.open} onClose={project.close} requestedQuestion={project.request} />
+      </div>}
     </div>
   );
 }

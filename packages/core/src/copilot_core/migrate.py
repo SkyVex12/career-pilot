@@ -61,26 +61,28 @@ async def _renumber_tracker_preview(
     *,
     status_only: bool,
 ) -> None:
-    """Preserve the two Tracker preview layouts that predate main's audit and connector SQL."""
+    """Recognize exact Tracker receipt names displaced by main's audit and connector migrations."""
     by_name = {migration.name: migration for migration in migrations}
     updated = applied.copy()
     moves: list[tuple[str, str, str]] = []
-    # Move placements first to free 0064 before promoting the previous baseline.
-    for old, current_name in (
-        ("0064_tracker_placements", "0065_tracker_placements"),
-        ("0063_tracker_placements", "0065_tracker_placements"),
-        ("0063_hubruby_application_baseline", "0064_hubruby_application_baseline"),
-        ("0062_hubruby_application_baseline", "0064_hubruby_application_baseline"),
+    for name, old_versions in (
+        ("0068_tracker_placements", ("0063", "0064", "0065")),
+        ("0067_hubruby_application_baseline", ("0062", "0063", "0064")),
     ):
-        previous = updated.get(old[:4])
-        current = by_name.get(current_name)
-        if not current or not previous or previous["name"] != old:
+        current = by_name.get(name)
+        if current is None:
             continue
-        if previous["checksum"] != current.checksum or current.version in updated:
-            raise SystemExit(f"Cannot safely renumber previously applied migration {old}")
-        moves.append((current.version, current.name, old[:4]))
-        updated.pop(old[:4])
-        updated[current.version] = {**previous, "name": current.name, "version": current.version}
+        suffix = name.split("_", 1)[1]
+        for version in old_versions:
+            old_name = f"{version}_{suffix}"
+            previous = updated.get(version)
+            if previous is None or previous["name"] != old_name:
+                continue
+            if previous["checksum"] != current.checksum or current.version in updated:
+                raise SystemExit(f"Cannot safely renumber previously applied migration {old_name}")
+            moves.append((current.version, name, version))
+            del updated[version]
+            updated[current.version] = {**previous, "name": name, "version": current.version}
     if not moves:
         return
     if not status_only:

@@ -48,9 +48,9 @@ const steps: readonly TourStep[] = [
     body: "Add or select a company to keep a work log, upload documents, and review saved facts. Use Ask to find answers in your saved material.",
   },
   {
-    id: "mcp", tab: "mcp", section: "MCP", target: '[data-tour="mcp-briefs"]', placement: "top",
-    title: "Bring a brief from your AI",
-    body: "Prepare a brief to give your AI a question and a date range. A connected AI client can return the brief here through MCP, or you can paste it yourself.",
+    id: "agents", tab: "agents", section: "Agents", target: '.agents-workspace [role="tablist"]', placement: "bottom",
+    title: "Choose an agent for project questions",
+    body: "Use My agents to choose a local agent for questions during a meeting. Open Behavior to set its instructions or MCP to connect tools and prepare a brief.",
   },
   {
     id: "history", tab: "history", section: "History", target: '[data-tour="history-filters"]', placement: "bottom",

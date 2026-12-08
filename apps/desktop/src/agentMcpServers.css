@@ -1,0 +1,17 @@
+.agent-mcp-servers { display: grid; min-width: 0; gap: var(--space-3, 12px); padding: var(--space-4, 16px); border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); }
+.agent-mcp-heading, .agent-mcp-selection, .agent-mcp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.agent-mcp-heading { align-items: flex-start; justify-content: space-between; }
+.agent-mcp-heading > div { flex: 1 1 220px; }
+.agent-mcp-servers h2 { margin: 0 0 4px; font: 650 var(--text-md)/1.4 var(--font); }
+.agent-mcp-servers p { margin: 0; color: var(--text-2); font: 400 var(--text-sm)/1.45 var(--font); }
+.agent-mcp-servers .agent-mcp-empty { padding: 12px; background: var(--surface-2); border-radius: 8px; }
+.agent-mcp-editor, .agent-mcp-export, .agent-mcp-form fieldset { display: grid; min-width: 0; gap: 10px; }
+.agent-mcp-export { padding-top: 12px; border-top: 1px solid var(--border); }
+.agent-mcp-selection { align-items: flex-end; }
+.agent-mcp-selection > .ui-field { flex: 1 1 135px; min-width: 0; }
+.agent-mcp-form fieldset { margin: 0; padding: 0; border: 0; }
+.agent-mcp-form legend { padding: 0 0 8px; font-weight: 600; }
+.agent-mcp-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); gap: 9px; }
+.agent-mcp-servers pre { margin: 0; max-height: 14em; overflow: auto; padding: 10px 12px; border-radius: 7px; background: var(--surface-2); color: var(--text); font: 12px/1.5 var(--mono); }
+.agent-mcp-servers .agent-mcp-error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--danger); }
+.agent-mcp-servers .agent-mcp-message { color: var(--text-2); }
