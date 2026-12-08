@@ -3,15 +3,17 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const invoke = vi.hoisted(() => vi.fn());
 const capture = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
-vi.mock("../src/nativeScreen", () => ({ captureNativeScreen: capture }));
+const shares = vi.hoisted(() => new WeakMap<object, { dimensions: { width: number; height: number } }>());
+vi.mock("../src/nativeScreen", () => ({ captureNativeScreen: capture, nativeShares: shares }));
 import { listLocalRecordings, openLocalRecording, recordingMime, startLocalRecording, stopLocalRecording } from "../src/localRecording";
 
 const session = "test-session";
 const saved = { id: "file", session_id: session, mode: "screen", size_bytes: 524290, duration_ms: 100, started_at_ms: 1 };
 const track = { stop: vi.fn() };
-const video = { mediaStreamTrack: new EventTarget(), stop: vi.fn() };
+const video = { mediaStreamTrack: Object.assign(new EventTarget(), { getSettings: vi.fn() }), stop: vi.fn() };
 const chosen = { id: 12, kind: "window" as const, title: "Slides" };
 const combined = vi.fn();
+const encoderOptions = vi.fn();
 const resumed = vi.fn().mockResolvedValue(undefined);
 const media = { getTracks: () => [track], getAudioTracks: () => [track] };
 const source = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn() };
@@ -24,7 +26,7 @@ class Encoder {
   state = "inactive";
   ondataavailable?: (e: { data: Blob }) => void;
   onstop?: () => void;
-  constructor() { encoder = this; }
+  constructor(_: MediaStream, options: MediaRecorderOptions) { encoder = this; encoderOptions(options); }
   start() { this.state = "recording"; }
   stop() {
     this.state = "inactive";
@@ -48,6 +50,9 @@ class Context {
 beforeEach(() => {
   vi.clearAllMocks();
   pcm.length = frames.length = 0;
+  shares.delete(video.mediaStreamTrack);
+  video.mediaStreamTrack.getSettings.mockReturnValue({ width: 1920, height: 1080 });
+  vi.stubGlobal("navigator", {});
   vi.stubGlobal("MediaRecorder", Encoder);
   vi.stubGlobal("MediaStream", class { constructor(tracks: unknown[]) { combined(tracks); } });
   capture.mockReset().mockResolvedValue([video]);
@@ -72,7 +77,7 @@ afterEach(async () => {
 });
 
 it("selects a playable video and audio encoder and rejects video without codec support", () => {
-  expect(recordingMime()).toBe("video/webm;codecs=vp8,opus");
+  expect(recordingMime()).toBe("video/webm;codecs=vp9,opus");
   vi.stubGlobal("MediaRecorder", { isTypeSupported: (type: string) => type.startsWith("audio/") });
   expect(() => recordingMime()).toThrow(/no compatible/);
   vi.stubGlobal("MediaRecorder", undefined);
@@ -102,7 +107,7 @@ it("resolves the overlay's current display in the Record gesture, mixes call PCM
   await opening;
   expect(capture).toHaveBeenCalledWith(expect.any(AbortSignal), "recording", { id: 7, kind: "monitor", title: "Monitor with overlay" });
   expect(combined).toHaveBeenCalledWith([track, video.mediaStreamTrack]);
-  expect(invoke).toHaveBeenCalledWith("recording_begin", { sessionId: session, mode: "screen", mime: "video/webm;codecs=vp8,opus" });
+  expect(invoke).toHaveBeenCalledWith("recording_begin", { sessionId: session, mode: "screen", mime: "video/webm;codecs=vp9,opus" });
   expect(pcm.length).toBe(1);
   expect(source.connect).toHaveBeenCalledOnce();
   encoder.ondataavailable!({ data: new Blob([new Uint8Array(524289).fill(7)]) });
@@ -170,4 +175,46 @@ it("fails when a selected window closes instead of recording audio alone or sele
   await expect(startLocalRecording(session, chosen)).rejects.toThrow("Window closed");
   expect(invoke).not.toHaveBeenCalledWith("native_recording_monitor");
   expect(invoke).not.toHaveBeenCalledWith("recording_begin", expect.anything());
+});
+
+it.each([
+  { width: 640, height: 360, bitrate: 550_000 },
+  { width: 1920, height: 1080, bitrate: 2_385_000 },
+  { width: 1440, height: 2560, bitrate: 4_239_000 },
+  { width: 3840, height: 2160, bitrate: 9_539_000 },
+])("sets a bounded encoder target for the first $width×$height native frame", async ({ width, height, bitrate }) => {
+  video.mediaStreamTrack.getSettings.mockReturnValue({ width: 300, height: 150 });
+  shares.set(video.mediaStreamTrack, { dimensions: { width, height } });
+  await startLocalRecording(session, chosen);
+  expect(encoderOptions).toHaveBeenCalledWith({
+    mimeType: "video/webm;codecs=vp9,opus", videoBitsPerSecond: bitrate, audioBitsPerSecond: 48_000,
+  });
+});
+
+it("uses the faster supported fallback if this WebView cannot encode VP9 smoothly at the requested geometry", async () => {
+  const encodingInfo = vi.fn().mockResolvedValue({ supported: true, smooth: false });
+  vi.stubGlobal("navigator", { mediaCapabilities: { encodingInfo } });
+  await startLocalRecording(session, chosen);
+  expect(encodingInfo).toHaveBeenCalledWith({ type: "record", video: {
+    contentType: "video/webm;codecs=vp9", width: 1920, height: 1080, framerate: 24, bitrate: 2_385_000,
+  } });
+  expect(encoderOptions).toHaveBeenCalledWith({
+    mimeType: "video/webm;codecs=vp8,opus", videoBitsPerSecond: 3_732_000, audioBitsPerSecond: 48_000,
+  });
+  expect(invoke).toHaveBeenCalledWith("recording_begin", { sessionId: session, mode: "screen", mime: "video/webm;codecs=vp8,opus" });
+});
+
+it("tries other containers if the installed WebView advertises a codec but rejects it at construction", async () => {
+  vi.stubGlobal("MediaRecorder", class extends Encoder {
+    static isTypeSupported() { return true; }
+    constructor(stream: MediaStream, options: MediaRecorderOptions) {
+      if (!options.mimeType?.includes("mp4")) throw new Error("Encoder unavailable");
+      super(stream, options);
+    }
+  });
+  await startLocalRecording(session, chosen);
+  expect(encoderOptions).toHaveBeenCalledWith({
+    mimeType: "video/mp4;codecs=avc1,mp4a.40.2", videoBitsPerSecond: 3_732_000, audioBitsPerSecond: 64_000,
+  });
+  expect(invoke).toHaveBeenCalledWith("recording_begin", { sessionId: session, mode: "screen", mime: "video/mp4;codecs=avc1,mp4a.40.2" });
 });

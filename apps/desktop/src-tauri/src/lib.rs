@@ -23,6 +23,8 @@ mod native_helpers;
 mod native_screen;
 mod program_name;
 mod recording_audio;
+mod recording_playback;
+mod recording_webm;
 mod release;
 mod remote;
 #[cfg(any(target_os = "macos", test))]
@@ -2658,6 +2660,7 @@ pub fn run() {
     #[cfg(feature = "release")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     builder
+        .register_asynchronous_uri_scheme_protocol("recording", recording_playback::handle)
         // Closing the main window quits the app. Otherwise the hidden overlay window kept the
         // process alive with no window to show, and a second launch had nothing to bring forward.
         .on_page_load(|webview, payload| {
@@ -3011,6 +3014,7 @@ pub fn run() {
             native_screen::native_recording_monitor,
             native_screen::native_screen_start,
             native_screen::native_screen_frame,
+            native_screen::native_recording_frame,
             native_screen::native_screen_stop,
             native_screen::native_screen_quality,
             remote_monitors,

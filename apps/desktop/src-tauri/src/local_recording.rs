@@ -217,7 +217,8 @@ impl RecordingStore {
             dirs.mode(0o700);
         }
         dirs.create(&dir).map_err(io_error)?;
-        let media = File::create_new(dir.join(name)).map_err(io_error)?;
+        let media =
+            File::options().read(true).write(true).create_new(true).open(dir.join(name)).map_err(io_error)?;
         *active =
             Some(Writer { id, session, dir, media, revision, profile, next_sequence: 0, accepted_bytes: 0 });
         Ok(id)
@@ -256,7 +257,8 @@ impl RecordingStore {
         if active.as_ref().is_none_or(|w| w.id != id) {
             return Err("This recording is no longer active.".into());
         }
-        let writer = active.take().unwrap();
+        let mut writer = active.take().unwrap();
+        crate::recording_webm::finish(&mut writer.media, duration).map_err(io_error)?;
         writer.media.sync_data().map_err(io_error)?;
         drop(writer.media);
         let mut details = description(&writer.dir, writer.session, id).ok_or_else(|| {
@@ -490,15 +492,37 @@ pub(crate) async fn recording_list(
     store.list(&dir, session_id)
 }
 
-async fn saved_clip(window: &WebviewWindow, state: &AppState, session: Uuid, id: Uuid) -> Res<PathBuf> {
+pub(crate) struct SavedClip {
+    pub(crate) path: PathBuf,
+    pub(crate) mime: &'static str,
+    pub(crate) duration_ms: u64,
+    pub(crate) revision: u64,
+    pub(crate) profile: Option<String>,
+}
+
+pub(crate) async fn saved_clip(
+    window: &WebviewWindow,
+    state: &AppState,
+    session: Uuid,
+    id: Uuid,
+) -> Res<SavedClip> {
     require(window, "main")?;
-    let (parent, _, _) = session_dir(state, session).await?;
+    let (parent, revision, profile) = session_dir(state, session).await?;
     let dir = parent.join(id.to_string());
-    if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+    let root = recording_root(state)?;
+    if dir.starts_with(&root)
+        && dir
+            .ancestors()
+            .take_while(|p| p.starts_with(&root))
+            .all(|p| fs::symlink_metadata(p).is_ok_and(|meta| is_real_directory(&meta)))
         && let Some((_, path, meta)) = media_entry(&dir)
         && meta.len() > 0
+        && let Some((_, mime, _)) =
+            FORMATS.iter().find(|(_, _, name)| path.file_name().is_some_and(|f| f == *name))
     {
-        return Ok(path);
+        let duration_ms =
+            fs::read_to_string(dir.join("duration-ms")).ok().and_then(|d| d.parse().ok()).unwrap_or(0);
+        return Ok(SavedClip { path, mime, duration_ms, revision, profile });
     }
     Err("This recording is unavailable on this device.".into())
 }
@@ -510,7 +534,7 @@ pub(crate) async fn recording_open(
     session_id: Uuid,
     id: Uuid,
 ) -> Res<()> {
-    let path = saved_clip(&window, &state, session_id, id).await?;
+    let path = saved_clip(&window, &state, session_id, id).await?.path;
     window.opener().open_path(path.to_string_lossy().into_owned(), None::<&str>).map_err(|e| e.to_string())
 }
 
@@ -521,7 +545,7 @@ pub(crate) async fn recording_reveal(
     session_id: Uuid,
     id: Uuid,
 ) -> Res<()> {
-    let path = saved_clip(&window, &state, session_id, id).await?;
+    let path = saved_clip(&window, &state, session_id, id).await?.path;
     window.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
 }
 

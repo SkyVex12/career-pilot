@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { captureNativeScreen, type NativeScreenSource } from "./nativeScreen";
+import { captureNativeScreen, nativeShares, type NativeScreenSource } from "./nativeScreen";
 
 export type RecordingMode = "audio" | "screen";
 export type LocalRecording = {
@@ -19,12 +19,62 @@ const SAMPLE_RATE = 16000;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-export function recordingMime(): string {
+const VP9 = "video/webm;codecs=vp9,opus";
+const RECORDING_MIMES = [VP9, "video/webm;codecs=vp8,opus", "video/mp4;codecs=avc1,mp4a.40.2", "video/mp4", "video/webm"];
+
+function supportedMimes() {
   if (typeof MediaRecorder === "undefined") throw new Error("This desktop runtime cannot encode recordings.");
-  const candidates = ["video/webm;codecs=vp8,opus", "video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm"];
-  const selected = candidates.find(value => MediaRecorder.isTypeSupported(value));
-  if (!selected) throw new Error("This desktop runtime has no compatible recording encoder.");
-  return selected;
+  const supported = RECORDING_MIMES.filter(mime => MediaRecorder.isTypeSupported(mime));
+  if (!supported.length) throw new Error("This desktop runtime has no compatible recording encoder.");
+  return supported;
+}
+
+export function recordingMime(): string { return supportedMimes()[0]; }
+
+function screenVideoBitrate(pixels: number, mime: string) {
+  // Variable-rate targets for a 24 fps desktop. Static text uses only a fraction of this.
+  const bitsPerPixelPerSecond = mime === VP9 ? 1.15 : 1.8;
+  return Math.round(Math.min(14_000_000, Math.max(550_000, pixels * bitsPerPixelPerSecond)) / 1000) * 1000;
+}
+
+async function vp9CanKeepUp(width: number, height: number) {
+  const capabilities = navigator.mediaCapabilities;
+  if (!capabilities?.encodingInfo) return true;
+  // Some WebViews implement MediaRecorder but have no encoding estimates. In that case
+  // let the actual recorder decide. Capability discovery must not delay native startup.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const info = await Promise.race([
+      capabilities.encodingInfo({ type: "record", video: {
+        contentType: "video/webm;codecs=vp9", width, height, framerate: 24,
+        bitrate: screenVideoBitrate(width * height, VP9),
+      } }),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 300); }),
+    ]);
+    return !info || (info.supported && info.smooth);
+  } catch { return true; }
+  finally { clearTimeout(timer); }
+}
+
+async function createScreenRecorder(stream: MediaStream, track: MediaStreamTrack, candidates: string[]) {
+  // The first decoded native frame is authoritative. WebView canvas track settings
+  // can still report its default 300×150 surface when the recorder is constructed.
+  const frame = nativeShares.get(track)?.dimensions ?? track.getSettings?.();
+  const width = frame?.width || 1920, height = frame?.height || 1080;
+  if (candidates.length > 1 && candidates[0] === VP9 && !(await vp9CanKeepUp(width, height))) {
+    candidates = [...candidates.slice(1), VP9];
+  }
+  let failure: unknown;
+  for (const mime of candidates) {
+    try {
+      const recorder = new MediaRecorder(stream, { mimeType: mime,
+        videoBitsPerSecond: screenVideoBitrate(width * height, mime),
+        audioBitsPerSecond: mime.includes("mp4") ? 64_000 : 48_000,
+      });
+      return { recorder, mime };
+    } catch (error) { failure = error; }
+  }
+  throw new Error("Could not start a compatible screen recording encoder. " + message(failure));
 }
 
 export const listLocalRecordings = (sessionId: string) =>
@@ -97,7 +147,7 @@ class LocalRecorder {
   }
 
   async open() {
-    const mime = recordingMime();
+    const candidates = supportedMimes();
     try {
       // Chromium can clock the encoder without opening or feeding a speaker device.
       // WebKit ignores the optional sink and uses its normal media clock.
@@ -113,10 +163,10 @@ class LocalRecorder {
       if (!video) throw new Error("The selected screen has no video track.");
       this.video = video;
       this.checkStarting();
-      this.recorder = new MediaRecorder(new MediaStream([audio, video.mediaStreamTrack]), {
-        mimeType: mime, audioBitsPerSecond: 96000, videoBitsPerSecond: 3000000,
-      });
-      this.id = await invoke<string>("recording_begin", { sessionId: this.sessionId, mode: "screen", mime });
+      const encoding = await createScreenRecorder(new MediaStream([audio, video.mediaStreamTrack]), video.mediaStreamTrack, candidates);
+      this.checkStarting();
+      this.recorder = encoding.recorder;
+      this.id = await invoke<string>("recording_begin", { sessionId: this.sessionId, mode: "screen", mime: encoding.mime });
       this.checkStarting();
       await invoke("recording_audio_start", this.args());
       this.audioStarted = true;

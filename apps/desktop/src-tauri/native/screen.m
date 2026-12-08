@@ -49,13 +49,42 @@ uint32_t copilot_window_display_id(void *handle) {
     return number.unsignedIntValue;
 }
 
+static CGSize copilot_display_pixels(SCDisplay *display) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.displayID);
+    if (!mode) return CGSizeMake(CGDisplayPixelsWide(display.displayID), CGDisplayPixelsHigh(display.displayID));
+    CGFloat width = CGDisplayModeGetPixelWidth(mode), height = CGDisplayModeGetPixelHeight(mode);
+    CGDisplayModeRelease(mode);
+    // Normalize a physically rotated monitor to ScreenCaptureKit's coordinate space.
+    if ((width > height) != (display.frame.size.width > display.frame.size.height)) return CGSizeMake(height, width);
+    return CGSizeMake(width, height);
+}
+
 // Resolve the exact display or window in ScreenCaptureKit's permission-filtered source list.
 static SCContentFilter *copilot_source_filter(SCShareableContent *content, uint32_t identifier, bool window, CGSize *size) {
     if (window) {
         for (SCWindow *item in content.windows) {
             if (item.windowID == identifier && item.owningApplication.processID != getpid()) {
-                *size = CGSizeMake(item.frame.size.width * 2, item.frame.size.height * 2);
-                return [[SCContentFilter alloc] initWithDesktopIndependentWindow:item];
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:item];
+                CGFloat scale = 1.0;
+                CGSize points = item.frame.size;
+                if (@available(macOS 14.0, *)) {
+                    scale = filter.pointPixelScale;
+                    points = filter.contentRect.size;
+                } else {
+                    // Ventura reports window frames in points. Select the display covering most of the window.
+                    CGFloat largestArea = 0;
+                    for (SCDisplay *display in content.displays) {
+                        CGRect overlap = CGRectIntersection(item.frame, display.frame);
+                        if (CGRectIsNull(overlap) || display.frame.size.width <= 0) continue;
+                        CGFloat area = overlap.size.width * overlap.size.height;
+                        if (area > largestArea) {
+                            largestArea = area;
+                            scale = copilot_display_pixels(display).width / display.frame.size.width;
+                        }
+                    }
+                }
+                *size = CGSizeMake(points.width * scale, points.height * scale);
+                return filter;
             }
         }
     } else {
@@ -65,8 +94,13 @@ static SCContentFilter *copilot_source_filter(SCShareableContent *content, uint3
                 for (SCRunningApplication *app in content.applications) {
                     if (app.processID == getpid()) [excluded addObject:app];
                 }
-                *size = CGSizeMake(CGDisplayPixelsWide(identifier), CGDisplayPixelsHigh(identifier));
-                return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
+                if (@available(macOS 14.0, *)) {
+                    *size = CGSizeMake(filter.contentRect.size.width * filter.pointPixelScale, filter.contentRect.size.height * filter.pointPixelScale);
+                } else {
+                    *size = copilot_display_pixels(display);
+                }
+                return filter;
             }
         }
     }
@@ -74,7 +108,7 @@ static SCContentFilter *copilot_source_filter(SCShareableContent *content, uint3
 }
 
 // Called on a Rust worker, never the main thread: ScreenCaptureKit completions must run.
-void *copilot_screen_start(uint32_t identifier, bool window, uint64_t token, FrameFn frame, ErrorFn error) {
+void *copilot_screen_start(uint32_t identifier, bool window, bool recording, uint64_t token, FrameFn frame, ErrorFn error) {
     @autoreleasepool {
         __block SCShareableContent *content = nil;
         __block NSError *failure = nil;
@@ -88,11 +122,13 @@ void *copilot_screen_start(uint32_t identifier, bool window, uint64_t token, Fra
         SCContentFilter *filter = copilot_source_filter(content, identifier, window, &size);
         CGFloat width = size.width, height = size.height;
         if (!filter || width <= 0 || height <= 0) { error(token, "The selected screen or window is no longer available."); return NULL; }
-        CGFloat scale = MIN(1.0, MIN(1920.0 / width, 1080.0 / height));
+        CGFloat maxWidth = recording ? (width >= height ? 3840.0 : 2160.0) : 1920.0;
+        CGFloat maxHeight = recording ? (width >= height ? 2160.0 : 3840.0) : 1080.0;
+        CGFloat scale = MIN(1.0, MIN(maxWidth / width, maxHeight / height));
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         config.width = MAX(2, ((NSUInteger)(width * scale) / 2) * 2);
         config.height = MAX(2, ((NSUInteger)(height * scale) / 2) * 2);
-        config.minimumFrameInterval = CMTimeMake(1, 60);
+        config.minimumFrameInterval = CMTimeMake(1, recording ? 24 : 60);
         config.queueDepth = 3;
         config.showsCursor = YES;
         config.capturesAudio = NO;

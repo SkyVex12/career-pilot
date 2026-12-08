@@ -1,6 +1,8 @@
 //! Windows capture uses Ruby's explicit source picker and stop controls, rather than a
 //! second WebView2 sharing toolbar. Frames stay in memory and only the newest is retained.
-use super::{Frame, Source};
+use super::{CapturePurpose, Frame, Source, recording_packet};
+#[path = "recording_jpeg_windows.rs"]
+mod recording_jpeg;
 use base64::Engine;
 use std::sync::{
     Arc, Mutex,
@@ -56,6 +58,7 @@ struct Running {
     cancel: Arc<AtomicBool>,
     latest: Arc<Mutex<Latest>>,
     height: Arc<AtomicU32>,
+    purpose: CapturePurpose,
 }
 #[derive(Default)]
 struct Latest {
@@ -177,7 +180,7 @@ fn encode(image: image::RgbaImage, height: u32) -> Result<(Vec<u8>, u32, u32), S
     Ok((bytes, width, height))
 }
 
-pub fn start(owner: String, id: u32, kind: String) -> Result<u64, String> {
+pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> Result<u64, String> {
     // Validate before creating the lease. No input permission is granted by capture itself.
     Capture::find(id, &kind)?;
     let mut running = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
@@ -197,9 +200,15 @@ pub fn start(owner: String, id: u32, kind: String) -> Result<u64, String> {
         cancel: cancel.clone(),
         latest: latest.clone(),
         height: height.clone(),
+        purpose,
     });
     let started = std::thread::Builder::new().name("ruby-screen-capture".into()).spawn(move || {
         let capture = Capture::find(id, &kind);
+        let is_recording = purpose == CapturePurpose::Recording;
+        let mut encoder = is_recording.then(recording_jpeg::Encoder::new);
+        let interval = if is_recording { Duration::from_nanos(1_000_000_000 / 24) } else { FRAME_INTERVAL };
+        let mut previous: Option<image::RgbaImage> = None;
+        let mut last_change = Instant::now();
         if let Err(error) = &capture
             && let Ok(mut frame) = latest.lock()
         {
@@ -222,7 +231,21 @@ pub fn start(owner: String, id: u32, kind: String) -> Result<u64, String> {
             }
             let started = Instant::now();
             if let Ok(capture) = &capture {
-                let result = capture.image().and_then(|image| encode(image, height.load(Ordering::Acquire)));
+                let result = capture.image().and_then(|image| {
+                    let Some(encoder) = &mut encoder else {
+                        return encode(image, height.load(Ordering::Acquire)).map(Some);
+                    };
+                    if previous.as_ref().is_some_and(|old| {
+                        old.dimensions() == image.dimensions() && old.as_raw() == image.as_raw()
+                    }) {
+                        return Ok(None);
+                    }
+                    let encoder = encoder.as_ref().map_err(Clone::clone)?;
+                    let result = encoder.encode(&image)?;
+                    // Avoid re-encoding an idle editor while bounding memory on very large desktops.
+                    previous = (image.as_raw().len() <= 64 * 1024 * 1024).then_some(image);
+                    Ok(Some(result))
+                });
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -233,21 +256,28 @@ pub fn start(owner: String, id: u32, kind: String) -> Result<u64, String> {
                 }
                 if let Ok(mut frame) = latest.lock() {
                     match result {
-                        Ok((data, width, height)) => {
+                        Ok(Some((data, width, height))) => {
+                            last_change = Instant::now();
                             frame.sequence += 1;
                             frame.width = width;
                             frame.height = height;
                             frame.data = data;
                             frame.error = None;
                         }
+                        Ok(None) => {}
                         Err(error) => {
-                            frame.error = Some(format!("Screen sharing stopped: {error}"));
+                            frame.error = Some(format!("Screen capture stopped: {error}"));
                         }
                     }
                 }
             }
             // The renderer reads the newest frame. Nothing queues behind a slow connection.
-            std::thread::sleep(FRAME_INTERVAL.saturating_sub(started.elapsed()));
+            let delay = if is_recording && last_change.elapsed() >= Duration::from_secs(1) {
+                Duration::from_millis(120)
+            } else {
+                interval
+            };
+            std::thread::sleep(delay.saturating_sub(started.elapsed()));
         }
     });
     if let Err(error) = started {
@@ -267,7 +297,10 @@ pub fn start(owner: String, id: u32, kind: String) -> Result<u64, String> {
 
 pub fn frame(owner: &str, token: u64, after: u64) -> Result<Option<Frame>, String> {
     let mut active = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
-    let running = active.as_mut().filter(|v| v.owns(owner, token)).ok_or("Screen sharing has stopped.")?;
+    let running = active
+        .as_mut()
+        .filter(|v| v.owns(owner, token) && v.purpose == CapturePurpose::Sharing)
+        .ok_or("Screen sharing has stopped.")?;
     running.last_read = Instant::now();
     let latest = running.latest.lock().map_err(|_| "Screen frame is unavailable.")?;
     if latest.sequence <= after && latest.error.is_none() {
@@ -280,6 +313,24 @@ pub fn frame(owner: &str, token: u64, after: u64) -> Result<Option<Frame>, Strin
         data: base64::engine::general_purpose::STANDARD.encode(&latest.data),
         error: latest.error.clone(),
     }))
+}
+
+pub fn recording_frame(owner: &str, token: u64, after: u64) -> Result<Vec<u8>, String> {
+    let mut active = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
+    let running = active
+        .as_mut()
+        .filter(|v| v.owns(owner, token) && v.purpose == CapturePurpose::Recording)
+        .ok_or("Screen recording has stopped.")?;
+    running.last_read = Instant::now();
+    let latest = running.latest.lock().map_err(|_| "Screen frame is unavailable.")?;
+    recording_packet(
+        latest.sequence,
+        latest.width,
+        latest.height,
+        &latest.data,
+        after,
+        latest.error.as_deref(),
+    )
 }
 
 pub fn stop(owner: Option<&str>, token: u64) -> Result<(), String> {
@@ -296,7 +347,10 @@ pub fn stop(owner: Option<&str>, token: u64) -> Result<(), String> {
 
 pub fn quality(owner: &str, token: u64, height: u32) -> Result<(), String> {
     let active = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
-    let running = active.as_ref().filter(|v| v.owns(owner, token)).ok_or("Screen sharing has stopped.")?;
+    let running = active
+        .as_ref()
+        .filter(|v| v.owns(owner, token) && v.purpose == CapturePurpose::Sharing)
+        .ok_or("Screen sharing has stopped.")?;
     running.height.store(height, Ordering::Release);
     Ok(())
 }
@@ -401,6 +455,26 @@ mod tests {
         let left = image.get_pixel(width / 4, height / 2);
         let right = image.get_pixel(width * 3 / 4, height / 2);
         assert!(left[0] > 180 && left[2] < 70 && right[2] > 180 && right[0] < 70);
+
+        let token = start("overlay".into(), id, "window".into(), CapturePurpose::Recording).unwrap();
+        let until = Instant::now() + Duration::from_secs(6);
+        let packet = loop {
+            let packet = recording_frame("overlay", token, 0).unwrap();
+            if !packet.is_empty() {
+                break packet;
+            }
+            assert!(Instant::now() < until, "No recording frame from the fixture's HWND.");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(recording_frame("main", token, 0).is_err());
+        assert!(frame("overlay", token, 0).is_err());
+        assert!(quality("overlay", token, 720).is_err());
+        stop(Some("overlay"), token).unwrap();
+        let decoded = image::load_from_memory(&packet[16..]).unwrap().into_rgb8();
+        assert_eq!(decoded.dimensions(), (width & !1, height & !1));
+        let left = decoded.get_pixel(width / 4, height / 2);
+        let right = decoded.get_pixel(width * 3 / 4, height / 2);
+        assert!(left[0] > 180 && left[2] < 70 && right[2] > 180 && right[0] < 70);
     }
 
     #[test]
@@ -414,6 +488,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             latest: Arc::new(Mutex::new(Latest::default())),
             height: Arc::new(AtomicU32::new(1080)),
+            purpose: CapturePurpose::Sharing,
         };
         assert!(active.owns("overlay", 8));
         assert!(!active.owns("main", 8));
@@ -434,6 +509,7 @@ mod tests {
             cancel: cancel.clone(),
             latest: latest.clone(),
             height: Arc::new(AtomicU32::new(1080)),
+            purpose: CapturePurpose::Sharing,
         });
         // A blocked capture/publisher must not prevent the independent lease from
         // freeing the slot. In particular, expiry must not wait for this mutex.
@@ -454,6 +530,7 @@ mod tests {
             cancel: cancel.clone(),
             latest: Arc::new(Mutex::new(Latest::default())),
             height: Arc::new(AtomicU32::new(1080)),
+            purpose: CapturePurpose::Sharing,
         });
         assert!(!expire_current(&mut active, 8, now + LEASE + Duration::from_secs(2)));
         assert!(!cancel.load(Ordering::Acquire));
@@ -475,6 +552,7 @@ mod tests {
             cancel: cancel.clone(),
             latest: Arc::new(Mutex::new(Latest::default())),
             height: Arc::new(AtomicU32::new(1080)),
+            purpose: CapturePurpose::Sharing,
         });
         assert!(expire_current(&mut active, 10, now + LEASE + Duration::from_millis(1)));
         assert!(active.is_none());

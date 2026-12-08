@@ -15,16 +15,26 @@ vi.mock("livekit-client", () => ({
 }));
 const source = { id: 7, kind: "monitor", title: "Main display" } as const;
 const frame = { sequence: 1, width: 1920, height: 1080, data: "jpeg", error: null };
+function packet(sequence: number, width: number, height: number) {
+  const buffer = new ArrayBuffer(18);
+  const header = new DataView(buffer);
+  header.setUint32(0, sequence, true);
+  header.setUint32(8, width, true);
+  header.setUint32(12, height, true);
+  return buffer;
+}
 let track: MediaStreamTrack;
 beforeEach(() => {
   vi.clearAllMocks();
   track = Object.assign(new EventTarget(), { stop: vi.fn() }) as unknown as MediaStreamTrack;
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
   Object.defineProperty(HTMLCanvasElement.prototype, "captureStream", { configurable: true, value: () => ({ getVideoTracks: () => [track] }) });
+  vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ close: vi.fn() })));
   vi.stubGlobal("Image", class { src = ""; decode = async () => undefined; });
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "native_screen_sources") return [source];
     if (command === "native_screen_start") return 42;
+    if (command === "native_recording_frame") return (args as { after: number }).after === 0 ? packet(1, 2560, 1440) : new ArrayBuffer(0);
     if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? frame : null;
     return undefined;
   });
@@ -116,7 +126,9 @@ it("shows inline recording tiles and starts the selected source directly", async
   inline.unmount();
   const [local] = await captureNativeScreen(undefined, "recording", source);
   expect(invoke).not.toHaveBeenCalledWith("native_screen_sources");
-  expect(invoke).toHaveBeenCalledWith("native_screen_start", { id: source.id, kind: source.kind });
+  expect(invoke).toHaveBeenCalledWith("native_screen_start", { id: source.id, kind: source.kind, purpose: "recording" });
+  expect(nativeShares.get(track)?.dimensions).toEqual({ width: 2560, height: 1440 });
+  expect(nativeShares.get(track)?.setQuality).toBeUndefined();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   local.stop();
   await expect(captureNativeScreen(undefined, "recording")).rejects.toThrow("Choose a display or window");
@@ -257,4 +269,49 @@ it("publishes dimensions only after the resized native frame has been decoded an
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("native_screen_frame", { token: 42, after: 3 }));
     expect(resize).toHaveBeenCalledTimes(1);
   } finally { local.stop(); }
+});
+
+it("retains recording geometry and aspect as a window changes shape, and timestamps a still frame", async () => {
+  vi.useFakeTimers();
+  const bitmap = { close: vi.fn() };
+  vi.stubGlobal("createImageBitmap", vi.fn(async () => bitmap));
+  const context = { drawImage: vi.fn(), fillRect: vi.fn() };
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  const requestFrame = vi.fn();
+  Object.assign(track, { requestFrame });
+  const capture = vi.spyOn(HTMLCanvasElement.prototype, "captureStream");
+  let sequence = 1;
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "native_screen_start") return 42;
+    if (cmd === "native_recording_frame") {
+      if ((args as { after: number }).after >= sequence) return new ArrayBuffer(0);
+      return sequence === 1 ? packet(sequence, 1440, 2560) : packet(sequence, 1920, 1080);
+    }
+  });
+  try {
+    const [local] = await captureNativeScreen(undefined, "recording", source);
+    try {
+      expect(capture).toHaveBeenCalledWith(24);
+      expect(requestFrame).toHaveBeenCalledOnce();
+      expect(nativeShares.get(track)?.dimensions).toEqual({ width: 1440, height: 2560 });
+      sequence = 2;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(context.drawImage).toHaveBeenCalledWith(bitmap, 0, 875, 1440, 810);
+      expect(context.fillRect).toHaveBeenCalledWith(0, 0, 1440, 2560);
+      expect(bitmap.close).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1300);
+      expect(requestFrame).toHaveBeenCalledTimes(2);
+      expect(nativeShares.get(track)?.dimensions).toEqual({ width: 1440, height: 2560 });
+      expect(invoke).not.toHaveBeenCalledWith("native_screen_frame", expect.anything());
+    } finally { local.stop(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it("releases the native recording lease after a malformed binary frame", async () => {
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "native_screen_start") return 42;
+    if (command === "native_recording_frame") return new ArrayBuffer(5);
+  });
+  await expect(captureNativeScreen(undefined, "recording", source)).rejects.toThrow("incomplete frame");
+  expect(invoke).toHaveBeenCalledWith("native_screen_stop", { token: 42 });
 });

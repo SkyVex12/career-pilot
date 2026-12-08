@@ -66,15 +66,72 @@ pub async fn native_recording_monitor(window: tauri::WebviewWindow) -> Result<u3
     Err("Native screen capture is unavailable on this platform.".into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapturePurpose {
+    Sharing,
+    Recording,
+}
+
+// Recording traffic stays binary through the Tauri bridge. No data URL or JSON string per frame.
+#[cfg(any(windows, target_os = "macos"))]
+fn recording_packet(
+    sequence: u64,
+    width: u32,
+    height: u32,
+    jpeg: &[u8],
+    after: u64,
+    error: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if let Some(error) = error {
+        return Err(error.to_owned());
+    }
+    if sequence <= after {
+        return Ok(Vec::new());
+    }
+    let mut packet = Vec::with_capacity(16 + jpeg.len());
+    packet.extend_from_slice(&sequence.to_le_bytes());
+    packet.extend_from_slice(&width.to_le_bytes());
+    packet.extend_from_slice(&height.to_le_bytes());
+    packet.extend_from_slice(jpeg);
+    Ok(packet)
+}
+
 #[tauri::command]
-pub async fn native_screen_start(window: tauri::WebviewWindow, id: u32, kind: String) -> Result<u64, String> {
+pub fn native_recording_frame(
+    window: tauri::WebviewWindow,
+    token: u64,
+    after: u64,
+) -> Result<tauri::ipc::Response, String> {
     #[cfg(any(windows, target_os = "macos"))]
-    return tauri::async_runtime::spawn_blocking(move || native::start(window.label().to_owned(), id, kind))
-        .await
-        .map_err(|e| e.to_string())?;
+    return native::recording_frame(window.label(), token, after).map(tauri::ipc::Response::new);
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (window, id, kind);
+        let _ = (window, token, after);
+        Err("Native screen capture is unavailable on this platform.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn native_screen_start(
+    window: tauri::WebviewWindow,
+    id: u32,
+    kind: String,
+    purpose: Option<CapturePurpose>,
+) -> Result<u64, String> {
+    let purpose = purpose.unwrap_or(CapturePurpose::Sharing);
+    if purpose == CapturePurpose::Recording && window.label() != "overlay" {
+        return Err("Start recording from the overlay.".into());
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    return tauri::async_runtime::spawn_blocking(move || {
+        native::start(window.label().to_owned(), id, kind, purpose)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (window, id, kind, purpose);
         Err("Native screen capture is unavailable on this platform.".into())
     }
 }
@@ -145,6 +202,7 @@ mod native {
         fn copilot_screen_start(
             id: u32,
             window: bool,
+            recording: bool,
             token: u64,
             frame: extern "C" fn(u64, *const u8, usize, u32, u32),
             error: extern "C" fn(u64, *const c_char),
@@ -163,6 +221,7 @@ mod native {
         token: u64,
         owner: String,
         last_read: Instant,
+        purpose: CapturePurpose,
     }
     struct Latest {
         token: u64,
@@ -176,7 +235,7 @@ mod native {
     static LATEST: Mutex<Option<Latest>> = Mutex::new(None);
     static NEXT: AtomicU64 = AtomicU64::new(1);
     extern "C" fn received(token: u64, data: *const u8, len: usize, width: u32, height: u32) {
-        if data.is_null() || len > 8_000_000 {
+        if data.is_null() || len > 32_000_000 {
             return;
         }
         let Ok(mut latest) = LATEST.lock() else {
@@ -267,7 +326,7 @@ mod native {
         }
         Ok(sources)
     }
-    pub fn start(owner: String, id: u32, kind: String) -> Result<u64, String> {
+    pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> Result<u64, String> {
         if kind != "window" && kind != "monitor" {
             return Err("Unknown capture source.".into());
         }
@@ -278,7 +337,16 @@ mod native {
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         *LATEST.lock().unwrap() =
             Some(Latest { token, sequence: 0, width: 0, height: 0, data: vec![], error: None });
-        let handle = unsafe { copilot_screen_start(id, kind == "window", token, received, failed) };
+        let handle = unsafe {
+            copilot_screen_start(
+                id,
+                kind == "window",
+                purpose == CapturePurpose::Recording,
+                token,
+                received,
+                failed,
+            )
+        };
         if handle.is_null() {
             let error = LATEST
                 .lock()
@@ -288,7 +356,8 @@ mod native {
                 .unwrap_or("Could not start screen capture.".into());
             return Err(error);
         }
-        *running = Some(Running { handle: handle as usize, token, owner, last_read: Instant::now() });
+        *running =
+            Some(Running { handle: handle as usize, token, owner, purpose, last_read: Instant::now() });
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(2));
@@ -311,7 +380,7 @@ mod native {
         let mut running = RUNNING.lock().unwrap();
         let running = running
             .as_mut()
-            .filter(|r| r.token == token && r.owner == owner)
+            .filter(|r| r.token == token && r.owner == owner && r.purpose == CapturePurpose::Sharing)
             .ok_or("Screen sharing has stopped.")?;
         running.last_read = Instant::now();
         let latest = LATEST.lock().unwrap();
@@ -326,11 +395,29 @@ mod native {
             error: value.error.clone(),
         }))
     }
+    pub fn recording_frame(owner: &str, token: u64, after: u64) -> Result<Vec<u8>, String> {
+        let mut active = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
+        let active = active
+            .as_mut()
+            .filter(|r| r.owner == owner && r.token == token && r.purpose == CapturePurpose::Recording)
+            .ok_or("Screen recording has stopped.")?;
+        active.last_read = Instant::now();
+        let latest = LATEST.lock().map_err(|_| "Screen frame is unavailable.")?;
+        let value = latest.as_ref().filter(|v| v.token == token).ok_or("Screen recording has stopped.")?;
+        recording_packet(
+            value.sequence,
+            value.width,
+            value.height,
+            &value.data,
+            after,
+            value.error.as_deref(),
+        )
+    }
     pub fn quality(owner: &str, token: u64, height: u32) -> Result<(), String> {
         let running = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
         let active = running
             .as_ref()
-            .filter(|v| v.token == token && v.owner == owner)
+            .filter(|v| v.token == token && v.owner == owner && v.purpose == CapturePurpose::Sharing)
             .ok_or("Screen sharing has stopped.")?;
         if unsafe { copilot_screen_quality(active.handle as *mut c_void, height) } {
             Ok(())
@@ -414,4 +501,23 @@ fn mac_snapshot(id: u32, window: bool, preview: bool) -> Result<Vec<u8>, String>
         copilot_source_snapshot(id, window, preview, &mut result as *mut _ as *mut c_void, receive);
     }
     result
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod packet_tests {
+    use super::*;
+
+    #[test]
+    fn sends_only_new_recording_frames_with_little_endian_metadata() {
+        let frame = recording_packet(0x100000042, 2560, 1440, &[0xff, 0xd8], 0, None).unwrap();
+        assert_eq!(&frame[..8], &0x100000042u64.to_le_bytes());
+        assert_eq!(&frame[8..12], &2560u32.to_le_bytes());
+        assert_eq!(&frame[12..16], &1440u32.to_le_bytes());
+        assert_eq!(&frame[16..], &[0xff, 0xd8]);
+        assert!(recording_packet(8, 2560, 1440, &[123], 8, None).unwrap().is_empty());
+        assert_eq!(
+            recording_packet(8, 2560, 1440, &[123], 8, Some("Display disconnected")).unwrap_err(),
+            "Display disconnected"
+        );
+    }
 }
