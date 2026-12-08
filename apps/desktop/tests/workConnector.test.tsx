@@ -188,8 +188,7 @@ describe("work laptop connection", () => {
     expect(vi.mocked(transport.createWorkQuestion).mock.calls.map(args => args[2]).sort()).toEqual([current.question, queued.question].sort());
     expect(vi.mocked(transport.createWorkQuestion).mock.calls.every(args => args[3] === "local/account")).toBe(true);
     expect(vi.mocked(transport.createWorkQuestion).mock.calls.map(args => args[1]).sort()).toEqual([current.id, queued.id].sort());
-    expect(screen.getAllByText("Waiting for the work laptop…")).toHaveLength(2);
-    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(transport.getWorkQuestion).toHaveBeenCalledTimes(2);
     expect(screen.getAllByText("The migration finished.")).toHaveLength(2);
     page.rerender(<WorkConnectorAsk candidates={[queued, old]} accountScope="local/account" />);
     expect(transport.createWorkQuestion).toHaveBeenCalledTimes(2);

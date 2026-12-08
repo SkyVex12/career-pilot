@@ -2,6 +2,8 @@ import { render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { AgentsWorkspace } from "../src/AgentsWorkspace";
+import agentArtwork from "../src/brand-assets/agent-icons.svg?raw";
+import catalogSnapshot from "../src-tauri/src/agent_hub/catalog.json";
 import { ipc } from "./ipc";
 
 const builtin = {
@@ -99,4 +101,62 @@ it("saves instructions and registers a locally chosen executable with separate a
     program: custom.program,
     args: ["acp", "--quiet"],
   });
+});
+
+it("uses the registry artwork offline for built-ins, catalog profiles, and every catalog row", async () => {
+  const user = userEvent.setup();
+  const entries = catalogSnapshot.map(({ id, name, version }) => ({ id, name, version, method: "manual" }));
+  ipc.handle("agent_hub_catalog", () => entries);
+  ipc.handle("agent_hub_state", () => ({
+    ...state,
+    profiles: [...state.profiles,
+      { ...builtin, id: "claude", provider: "claude", name: "Claude Code", available: false },
+      { ...custom, id: "catalog-cursor", catalog_id: "cursor", name: "Renamed Cursor" },
+    ],
+  }));
+  render(<AgentsWorkspace mcp={null} onPair={() => {}} />);
+  const sheet = new DOMParser().parseFromString(agentArtwork, "image/svg+xml");
+  function expectMark(row: Element, id: string) {
+    const use = row.querySelector(".agent-mark use");
+    expect(use?.getAttribute("href")).toMatch(new RegExp("agent-icons.*#" + id + "$"));
+    expect(sheet.getElementById(id)?.localName).toBe("symbol");
+    expect(use?.closest("svg")).toHaveAttribute("aria-hidden", "true");
+  }
+  const localList = await screen.findByRole("list");
+  const [codex, team, claude, cursor] = within(localList).getAllByRole("listitem");
+  expectMark(codex, "codex-acp");
+  expectMark(claude, "claude-acp");
+  expectMark(cursor, "cursor");
+  expect(team.querySelector(".agent-mark svg")).toBeInTheDocument();
+  expect(team.querySelector(".agent-mark use")).toBeNull();
+
+  await user.click(screen.getByRole("tab", { name: "Catalog" }));
+  const rows = await screen.findAllByRole("listitem");
+  expect(rows).toHaveLength(entries.length);
+  rows.forEach((row, i) => {
+    const id = entries[i].id;
+    expectMark(row, id === "opencode-v2" ? "opencode" : id);
+  });
+});
+
+it("keeps the provider mark when a catalog agent is added from an existing executable", async () => {
+  const user = userEvent.setup();
+  mount();
+  ipc.handle("agent_hub_catalog", () => [
+    { id: "auggie", name: "Auggie CLI", version: "0.37", method: "manual" },
+  ]);
+  ipc.handle("agent_hub_choose", () => custom.program);
+  ipc.handle("agent_hub_save", ({ name, catalogId }) => ({
+    ...state,
+    profiles: [...state.profiles, { ...custom, id: "my-auggie", name, catalog_id: catalogId }],
+  }));
+  await user.click(screen.getByRole("tab", { name: "Catalog" }));
+  await user.click(await screen.findByRole("button", { name: "Add installed agent" }));
+  const editor = within(await screen.findByRole("dialog", { name: "Add custom agent" }));
+  expect(editor.getByRole("textbox", { name: "Agent name" })).toHaveValue("Auggie CLI");
+  await user.click(editor.getByRole("button", { name: "Choose executable" }));
+  await user.click(editor.getByRole("button", { name: "Save agent" }));
+  await user.click(await screen.findByRole("tab", { name: "My agents" }));
+  const row = (await screen.findByText("Auggie CLI")).closest("li");
+  expect(row?.querySelector("use")?.getAttribute("href")).toMatch(/#auggie$/);
 });

@@ -215,9 +215,13 @@ pub(crate) fn agent_hub_save(
     name: String,
     program: PathBuf,
     args: Vec<String>,
+    catalog_id: Option<String>,
 ) -> Result<HubState, String> {
     main_window(&window)?;
     check_profile(&name, &args)?;
+    if let Some(key) = &catalog_id {
+        catalog::require_manual_entry(key)?;
+    }
     if !available(&program) {
         return Err("Choose an executable on this computer.".into());
     }
@@ -233,11 +237,24 @@ pub(crate) fn agent_hub_save(
         {
             return Err("Choose the program with the file picker on this laptop.".into());
         }
+        if let Some(key) = &catalog_id
+            && r.profiles.iter().any(|p| p.catalog_id.as_ref() == Some(key) && Some(&p.id) != id.as_ref())
+        {
+            return Err("This catalog agent already has a profile. Refresh My agents to edit it.".into());
+        }
+        let catalog_id = catalog_id.or_else(|| {
+            let previous = &r.profiles[index?];
+            if previous.launch.program == program && previous.launch.args == args {
+                previous.catalog_id.clone()
+            } else {
+                None
+            }
+        });
         let profile = Profile {
             id: id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
             name: name.trim().into(),
             launch: AgentLaunch { program, args },
-            catalog_id: None,
+            catalog_id,
         };
         if let Some(index) = index {
             r.profiles[index] = profile;

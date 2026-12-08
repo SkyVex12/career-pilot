@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from copilot_api.data_cache import DataCacheRoute, resource_revision, revision
 from copilot_api.deps import Services, SvcDep, UserDep
-from copilot_core import jobs, keys, knowledge
+from copilot_core import jobs, keys, knowledge, project_chat
 from copilot_core.auth import Principal
 from copilot_core.db import Conn
 from copilot_core.ids import uuid7
@@ -999,8 +999,7 @@ async def archive_memory(node_id: UUID, svc: SvcDep, user: UserDep) -> Response:
 # --- proposals ----------------------------------------------------------------------------
 
 
-def _proposal(row: Any, document_name: str | None) -> dict[str, Any]:
-    payload = _body(row["payload"])
+def _proposal(row: Any, document_name: str | None, payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": str(row["id"]),
         "employer_id": str(row["employer_id"]) if row["employer_id"] else None,
@@ -1008,6 +1007,9 @@ def _proposal(row: Any, document_name: str | None) -> dict[str, Any]:
         if row["company_document_id"]
         else None,
         "document_name": document_name,
+        "source": _body(row["source"]),
+        "action": row["action"],
+        "target_node_id": str(row["target_node_id"]) if row["target_node_id"] else None,
         "status": row["status"],
         "kind": payload.get("kind"),
         "title": payload.get("title"),
@@ -1017,7 +1019,9 @@ def _proposal(row: Any, document_name: str | None) -> dict[str, Any]:
     }
 
 
-PROPOSAL_COLUMNS = "id, employer_id, company_document_id, status, payload, source"
+PROPOSAL_COLUMNS = (
+    "id, employer_id, company_document_id, status, payload, source, action, target_node_id"
+)
 
 
 @router.get("/proposals")
@@ -1042,14 +1046,21 @@ async def list_proposals(
             )
             if doc is not None:
                 names[doc_id] = await company_document_name(svc, conn, user, doc)
-        out = [_proposal(r, names.get(r["company_document_id"])) for r in rows]
+        out = [
+            _proposal(
+                row,
+                names.get(row["company_document_id"]),
+                await project_chat.proposal_payload(svc.crypto, conn, row),
+            )
+            for row in rows
+        ]
     return {"proposals": out}
 
 
 async def _approve(
-    conn: Conn, user: Principal, row: Any, edit: ProposalDecision | None = None
+    svc: Services, conn: Conn, user: Principal, row: Any, edit: ProposalDecision | None = None
 ) -> UUID | None:
-    payload = _body(row["payload"])
+    payload = await project_chat.proposal_payload(svc.crypto, conn, row)
     kind = str(payload.get("kind") or "")
     if row["employer_id"] is None or kind not in WORKPLACE_KINDS:
         return None
@@ -1058,20 +1069,45 @@ async def _approve(
         payload.get("summary") or title
     )
     valid_from = payload.get("valid_from")
-    node_id = uuid7()
-    await conn.execute(
-        "insert into app.memory_nodes (id, user_id, employer_id, kind, domain, title, summary,"
-        " body, source, valid_from) values ($1, $2, $3, $4, 'workplace', $5, $6, $7, $8, $9)",
-        node_id,
-        user.user_id,
-        row["employer_id"],
-        kind,
-        title[:300],
-        summary[:1000],
-        {**dict(payload.get("body") or {}), "evidence": payload.get("evidence") or ""},
-        _body(row["source"]),
-        date.fromisoformat(valid_from) if isinstance(valid_from, str) and valid_from else None,
-    )
+    source = _body(row["source"])
+    if source.get("type") == "project_chat" and row["action"] == "update":
+        node_id = row["target_node_id"]
+        target = await conn.fetchrow(
+            "select title,body,updated_at from app.memory_nodes where id=$1 and employer_id=$2"
+            " and user_id=$3 and domain='workplace' and status='active' for update",
+            node_id,
+            row["employer_id"],
+            user.user_id,
+        )
+        if not target or target["updated_at"].isoformat() != source.get("targetRevision"):
+            raise HTTPException(
+                409, "This fact changed since the suggestion. Review its current version."
+            )
+        await edit_memory_node(
+            conn,
+            node_id,
+            target,
+            NodePatch(
+                title=title[:300],
+                summary=summary[:1000],
+                body={"reviewed_evidence": {"source": source, "evidence": payload.get("evidence")}},
+            ),
+        )
+    else:
+        node_id = uuid7()
+        await conn.execute(
+            "insert into app.memory_nodes (id, user_id, employer_id, kind, domain, title, summary,"
+            " body, source, valid_from) values ($1, $2, $3, $4, 'workplace', $5, $6, $7, $8, $9)",
+            node_id,
+            user.user_id,
+            row["employer_id"],
+            kind,
+            title[:300],
+            summary[:1000],
+            {**dict(payload.get("body") or {}), "evidence": payload.get("evidence") or ""},
+            _body(row["source"]),
+            date.fromisoformat(valid_from) if isinstance(valid_from, str) and valid_from else None,
+        )
     await conn.execute(
         "update app.memory_proposals set status = 'approved', decided_at = now(),"
         " target_node_id = $2 where id = $1",
@@ -1094,7 +1130,7 @@ async def approve_proposal(
             raise HTTPException(404, "no such proposal")
         if row["status"] != "pending":
             raise HTTPException(409, f"the proposal is already {row['status']}")
-        node_id = await _approve(conn, user, row, body)
+        node_id = await _approve(svc, conn, user, row, body)
         if node_id is None:
             raise HTTPException(422, "this proposal cannot be approved here")
         await refresh_work_memory(svc, conn, user, row["employer_id"])
@@ -1136,7 +1172,7 @@ async def bulk_proposals(body: BulkDecision, svc: SvcDep, user: UserDep) -> dict
         )
         for row in rows:
             if body.action == "approve":
-                if await _approve(conn, user, row) is None:
+                if await _approve(svc, conn, user, row) is None:
                     continue
                 employers.add(row["employer_id"])
             else:

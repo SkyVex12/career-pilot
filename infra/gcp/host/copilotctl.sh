@@ -126,7 +126,14 @@ workload() {
       # Boot also supplies forwarding rules for proxy images that predate HTTPS.
       # This copy stays writable for the maintenance admission gate.
       if [ -f /var/lib/copilot/nginx.conf ]; then
-        cp /var/lib/copilot/nginx.conf "$RUN/nginx.conf"
+        # Current images ship the complete TLS forwarding and private relay routes.
+        # Keep the boot-supplied rules for older images during a rollback.
+        docker run --rm --network none --entrypoint cat "$(image proxy)" /etc/nginx/nginx.conf > "$RUN/image-nginx.conf"
+        if grep -Fq 'location ^~ /v1/work-connectors/' "$RUN/image-nginx.conf"; then
+          cp "$RUN/image-nginx.conf" "$RUN/nginx.conf"
+        else
+          cp /var/lib/copilot/nginx.conf "$RUN/nginx.conf"
+        fi
         ARGS+=(-v "$RUN/nginx.conf:/etc/nginx/nginx.conf")
       fi
       ;;
@@ -209,6 +216,23 @@ swap() {
   sysctl -qw vm.swappiness=10 vm.overcommit_memory=1
 }
 
+# Isolated from the persistent Valkey used for sessions. Its data, working
+# directory and immutable payload handles have no disk-backed storage.
+ensure_project_delivery() {
+  local name=copilot-project-delivery
+  if ! docker inspect "$name" >/dev/null 2>&1; then
+    docker run -d --restart unless-stopped --name "$name" --network host \
+      --memory 96m --memory-swap 96m --ulimit core=0 --read-only --tmpfs /data:rw,noexec,nosuid,nodev,size=2m \
+      --health-cmd 'valkey-cli -p 6380 ping' --health-interval 5s --health-timeout 2s \
+      --log-opt max-size=1m --log-opt max-file=2 "$(image valkey)" valkey-server \
+      --bind 127.0.0.1 --port 6380 --protected-mode yes --save '' --appendonly no \
+      --slowlog-log-slower-than -1 --maxmemory 48mb --maxmemory-policy noeviction >/dev/null
+  elif [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then
+    docker start "$name" >/dev/null
+  fi
+  healthy project-delivery || die "private project delivery is unavailable"
+}
+
 boot() {
   mkdir -p "$HOME"
   mount_data
@@ -217,6 +241,7 @@ boot() {
   docker-credential-gcr configure-docker --registries="$(registry | cut -d/ -f1)" >/dev/null
   systemctl daemon-reload
   systemctl start copilot-postgres copilot-valkey copilot-elasticmq
+  ensure_project_delivery
   systemctl start copilot-backup.timer
   start_tls
   if [ -f "$MAINTENANCE" ]; then
@@ -256,6 +281,7 @@ healthy() {
 wait_data() {
   for s in "${DATA_SERVICES[@]}"; do systemctl is-active -q "copilot-$s" || systemctl start "copilot-$s"; done
   healthy postgres || die "postgres is not healthy"
+  ensure_project_delivery
 }
 
 prune_images() {

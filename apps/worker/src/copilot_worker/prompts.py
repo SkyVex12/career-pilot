@@ -381,8 +381,43 @@ KNOWLEDGE_SCHEMA: dict[str, Any] = obj(
     }
 )
 
+PROJECT_EVIDENCE_SYSTEM = f"""You propose changes to an employer's knowledge after a work meeting.
+Read the supplied sources, comparing them to the existing employer facts. Propose an addition
+only for new, specific, enduring information. Propose a correction only when a source explicitly
+supersedes a known fact. For a correction use its exact target ID, title and kind, and give the
+complete corrected summary, preserving unrelated details. Use an empty target ID for an addition.
+Use only system, decision, flow, constraint, risk, term, project or person as the kind.
+
+Each proposal must cite one or more verbatim quotes from the text of identified sources. Keep the
+distinction between what the user said or typed, what another participant said, and what a project
+agent reported. A software agent's description of project code can support a technical fact, but
+cannot establish a human decision, delivery, or commitment. A question, a hypothetical, a guess
+or unresolved conflicting reports are insufficient evidence. Preserve qualifications and dates.
+Skip existing facts that are still accurate. Return an empty list if nothing qualifies.
+
+{DATA_RULE}"""
+
+PROJECT_EVIDENCE_SCHEMA = obj(
+    {
+        "proposals": {
+            "type": "array",
+            "items": obj(
+                {
+                    "target": STR,
+                    "kind": STR,
+                    "title": STR,
+                    "summary": STR,
+                    "citations": {"type": "array", "items": obj({"ref": STR, "quote": STR})},
+                }
+            ),
+        }
+    }
+)
+
+
 # First line of each system prompt, by fixture job name (see copilot_worker.fixtures).
 JOB_PROMPTS: dict[str, str] = {
+    "project_evidence": PROJECT_EVIDENCE_SYSTEM.split("\n", 1)[0],
     "worklog": WORKLOG_SYSTEM.split("\n", 1)[0],
     "knowledge": KNOWLEDGE_SYSTEM.split("\n", 1)[0],
     # knowledge.ask runs the live prompts (copilot_core.prompts): the detector's for the

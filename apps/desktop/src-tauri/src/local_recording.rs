@@ -162,6 +162,14 @@ impl RecordingStore {
         deleting.insert(account.clone());
         Ok(DeletingRecordings { store: self, account })
     }
+    /// Keep account deletion and local history IO mutually exclusive.
+    pub(crate) fn with_history_folder<T>(&self, dir: &Path, action: impl FnOnce() -> Res<T>) -> Res<T> {
+        let deleting = self.1.lock().unwrap();
+        if deleting.iter().any(|account| dir.starts_with(account)) {
+            return Err("Local history is being deleted for this account.".into());
+        }
+        action()
+    }
     fn ensure_profile_folder(&self, dir: &Path) -> Res<()> {
         let deleting = self.1.lock().unwrap();
         if deleting.iter().any(|account| dir.starts_with(account)) {
@@ -304,7 +312,7 @@ pub(crate) fn recording_root(state: &AppState) -> Res<PathBuf> {
     state.handle.path().app_local_data_dir().map(|dir| dir.join("recordings")).map_err(|e| e.to_string())
 }
 
-fn is_real_directory(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_real_directory(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -330,6 +338,12 @@ pub(crate) fn account_key(origin: &str, me: &serde_json::Value) -> Res<String> {
 /// A marker lets previously used sign-ins reopen local recordings while offline. Every sign-in
 /// verified by /me for the same account maps to the same directory; removing it removes its markers.
 fn account_for_login(root: &Path, marker: &str) -> Res<Option<PathBuf>> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) if is_real_directory(&meta) => {}
+        Ok(_) => return Err("Invalid local recording directory.".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(e)),
+    }
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -337,8 +351,8 @@ fn account_for_login(root: &Path, marker: &str) -> Res<Option<PathBuf>> {
     };
     for entry in entries {
         let entry = entry.map_err(io_error)?;
-        if entry.file_type().map_err(io_error)?.is_dir()
-            && is_account_key(&entry.file_name().to_string_lossy())
+        if is_account_key(&entry.file_name().to_string_lossy())
+            && fs::symlink_metadata(entry.path()).is_ok_and(|meta| is_real_directory(&meta))
             && fs::symlink_metadata(entry.path().join(marker)).is_ok_and(|m| m.is_file())
         {
             return Ok(Some(entry.path()));
@@ -347,7 +361,7 @@ fn account_for_login(root: &Path, marker: &str) -> Res<Option<PathBuf>> {
     Ok(None)
 }
 
-async fn profile_scope(state: &AppState) -> Res<(PathBuf, u64, Option<String>)> {
+pub(crate) async fn profile_scope(state: &AppState) -> Res<(PathBuf, u64, Option<String>)> {
     let revision = state.startup_credits.active_revision().ok_or("Sign in to access recordings.")?;
     let (origin, profile) = {
         let settings = state.settings.lock().unwrap();
@@ -375,7 +389,24 @@ async fn profile_scope(state: &AppState) -> Res<(PathBuf, u64, Option<String>)> 
                 if deleting.contains(&dir) {
                     return Err("Recordings are being deleted for this account.".into());
                 }
-                fs::create_dir_all(&dir).map_err(io_error)?;
+                let mut dirs = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    dirs.mode(0o700);
+                }
+                dirs.recursive(true).create(&root).map_err(io_error)?;
+                if !fs::symlink_metadata(&root).is_ok_and(|meta| is_real_directory(&meta)) {
+                    return Err("Invalid local recording directory.".into());
+                }
+                match dirs.recursive(false).create(&dir) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(io_error(e)),
+                }
+                if !fs::symlink_metadata(&dir).is_ok_and(|meta| is_real_directory(&meta)) {
+                    return Err("Invalid local recording account directory.".into());
+                }
                 match File::create_new(dir.join(marker)) {
                     Ok(_) => Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),

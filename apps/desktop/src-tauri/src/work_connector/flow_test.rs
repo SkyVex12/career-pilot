@@ -69,7 +69,7 @@ async fn check_work_laptop(accepts_usage: bool) {
             let usage = json!({"input_tokens":4,"context_tokens":5});
             let (status, reply) = match stage {
                 0 => {
-                    assert_eq!(line, format!("POST {endpoint}/poll HTTP/1.1"));
+                    assert_eq!(line, format!("POST {endpoint}/poll?wait=true HTTP/1.1"));
                     assert_eq!(body, json!({"supports_model_settings":true,"supports_streaming":true}));
                     (
                         "200 OK",

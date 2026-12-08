@@ -1,3 +1,4 @@
+import type { ChatDestination } from "./ProjectChatStorage";
 import type { ProjectAIOptions, WorkConnector, WorkQuestion, WorkQuestionOptions } from "./workConnector";
 
 interface Version {
@@ -11,6 +12,7 @@ export interface ChatTurn extends Version {
   question: string;
   connector: WorkConnector;
   source: "meeting" | "user";
+  destination?: ChatDestination;
   options?: WorkQuestionOptions;
   owner: string;
   started: number;
@@ -45,7 +47,7 @@ export const pendingTurn = (t: ChatTurn) =>
 
 /** Meeting windows exchange in-memory snapshots. The relay's question UUID stays
  * stable across an uncertain POST or a handoff when the sending window closes. */
-export function createProjectChat(accountScope?: string, sessionId?: string) {
+export function createProjectChat(accountScope?: string, sessionId?: string, profile: string | null = null, record?: (turn: ChatTurn) => void) {
   const peer: string = crypto.randomUUID();
   let channel: BroadcastChannel | undefined;
   let clock = 0;
@@ -87,6 +89,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string) {
   function publish(value: Update) {
     merge(value);
     send({ kind: "update", sender: peer, value });
+    for (const turn of value.turns ?? []) if (turn.owner === peer) record?.(turn);
   }
 
   function changeTurn(key: string, update: Partial<ChatTurn>) {
@@ -105,7 +108,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string) {
 
   function connect() {
     if (!accountScope || !sessionId || typeof BroadcastChannel === "undefined") return;
-    channel = new BroadcastChannel("coruby-project-chat:" + JSON.stringify([accountScope, sessionId]));
+    channel = new BroadcastChannel("coruby-project-chat:" + JSON.stringify([accountScope, profile, sessionId]));
     channel.onmessage = ({ data }: MessageEvent<Message>) => {
       if (!data || data.sender === peer) return;
       peers.set(data.sender, Date.now());
@@ -140,7 +143,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string) {
     };
   }
 
-  function add(input: Pick<ChatTurn, "jobId" | "question" | "connector" | "source" | "options">) {
+  function add(input: Pick<ChatTurn, "jobId" | "question" | "connector" | "source" | "options" | "destination">) {
     const key = input.connector.id + "/" + input.jobId;
     if (!snapshot.turns.some(t => t.key === key)) {
       publish({ turns: [{ ...input, key, started: Date.now(), owner: peer, attempt: 0, ...stamp() }] });
@@ -164,7 +167,12 @@ export function createProjectChat(accountScope?: string, sessionId?: string) {
       const turn = snapshot.turns.find(t => t.key === key);
       if (turn?.owner !== peer || turn.jobId !== jobId) return;
       const prev = turn.response;
-      if (prev && prev.status === response.status && prev.partial_answer === response.partial_answer
+      // A terminal relay failure carries the error only. Keep text this window
+      // already received for the same attempt, including after an owner handoff.
+      if (response.status === "failed" && !response.partial_answer && prev?.partial_answer) {
+        response = { ...response, partial_answer: prev.partial_answer };
+      }
+      if (prev && prev.status === response.status && prev.revision === response.revision && prev.partial_answer === response.partial_answer
           && prev.answer === response.answer && prev.error === response.error && prev.model === response.model && prev.effort === response.effort
           && JSON.stringify(prev.usage) === JSON.stringify(response.usage)) return;
       const rateLimitsObservedAt = response.usage?.rate_limits?.length

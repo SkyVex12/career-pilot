@@ -10,6 +10,7 @@ from copilot_core.livekit import LiveKit
 
 
 class ApiSettings(DataSettings):
+    project_delivery_url: str = "redis://127.0.0.1:6380/0"
     # Dedicated credential for server-to-server account minute assignments.
     usage_admin_token: SecretStr | None = None
     session_audit_token: SecretStr | None = None

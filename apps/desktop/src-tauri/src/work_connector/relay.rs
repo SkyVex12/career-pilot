@@ -40,6 +40,8 @@ struct Poll {
     job: Option<Job>,
     #[serde(default)]
     accepts_usage: bool,
+    #[serde(default)]
+    wait_supported: bool,
 }
 #[derive(Deserialize)]
 pub(super) struct Enrollment {
@@ -91,7 +93,7 @@ where
     let mut delay = 2;
     loop {
         let response = http
-            .post(format!("{endpoint}/poll"))
+            .post(format!("{endpoint}/poll?wait=true"))
             .bearer_auth(&grant.device_token)
             .json(&json!({"supports_model_settings":!matches!(grant.provider, agent::Provider::Acp),"supports_streaming":true}))
             .send()
@@ -118,7 +120,10 @@ where
         delay = 2;
         notice(&info, None);
         let Some(job) = poll.job else {
-            sleep(Duration::from_secs(1)).await;
+            if !poll.wait_supported {
+                // Older relays return immediately. Avoid a hot idle loop while they upgrade.
+                sleep(Duration::from_secs(1)).await;
+            }
             continue;
         };
         let path = format!("{endpoint}/questions/{}", job.id);

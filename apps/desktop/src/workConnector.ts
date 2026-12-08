@@ -29,6 +29,7 @@ export interface ProjectAIOptions {
 
 export interface WorkQuestionOptions extends Partial<ProjectAIOptions> {
   parent_id?: string;
+  history?: { question: string; answer: string }[];
 }
 
 export const projectAIModelCatalog = modelCatalog;
@@ -86,6 +87,7 @@ export function supportsProjectAIFollowups(connection: WorkConnector) {
 }
 
 export interface WorkQuestion extends Partial<ProjectAIOptions> {
+  revision?: string;
   usage?: WorkUsage | null;
   id: string;
   status: "queued" | "running" | "completed" | "failed" | "expired";
@@ -117,11 +119,13 @@ export function removeWorkConnector(connectorId: string, accountScope?: string) 
 }
 
 export function createWorkQuestion(connectorId: string, id: string, question: string, accountScope?: string, options?: WorkQuestionOptions) {
-  return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions`, { id, question, ...options }, { accountScope });
+  return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions`, { id, question, ...options, delivery: "memory" }, { accountScope });
 }
 
-export function getWorkQuestion(connectorId: string, questionId: string, accountScope?: string) {
-  return request<WorkQuestion>("GET", `/work-connectors/${encodeURIComponent(connectorId)}/questions/${encodeURIComponent(questionId)}`, undefined, {
+export function getWorkQuestion(connectorId: string, questionId: string, accountScope?: string, watch?: { after?: string }) {
+  const path = `/work-connectors/${encodeURIComponent(connectorId)}/questions/${encodeURIComponent(questionId)}`;
+  const query = watch ? "?watch=true" + (watch.after ? "&after=" + encodeURIComponent(watch.after) : "") : "";
+  return request<WorkQuestion>("GET", path + query, undefined, {
     ...POLL_READ, accountScope,
   });
 }

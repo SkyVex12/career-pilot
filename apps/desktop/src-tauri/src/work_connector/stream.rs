@@ -4,6 +4,7 @@ use super::{
     usage::{self, Publisher},
 };
 use serde_json::{Value, json};
+use std::future::Future;
 use std::path::Path;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -67,8 +68,8 @@ pub(super) fn claude_command(
     settings: &AgentSettings,
 ) -> Result<tokio::process::Command, String> {
     let mut cmd = command(binary, scratch)?;
-    // Interactive meeting questions need a prompt retry result; Claude defaults to ten retries.
-    cmd.env("CLAUDE_CODE_MAX_RETRIES", "1").env_remove("CLAUDE_CODE_RETRY_WATCHDOG");
+    // Surface a failure on the first request. Retrying is an explicit action in meeting chat.
+    cmd.env("CLAUDE_CODE_MAX_RETRIES", "0").env_remove("CLAUDE_CODE_RETRY_WATCHDOG");
     cmd.args(Provider::Claude.args());
     if let Some(model) = &settings.model {
         cmd.args(["--model", model]);
@@ -82,7 +83,7 @@ pub(super) fn claude_command(
 pub(super) async fn claude(
     binary: &Path,
     scratch: &Path,
-    prompt: &str,
+    prompt: impl Future<Output = Result<String, String>>,
     settings: &AgentSettings,
     partial: &Publisher,
 ) -> Result<String, String> {
@@ -92,7 +93,7 @@ pub(super) async fn claude(
     let mut input = child.stdin.take().ok_or("Claude Code input unavailable.")?;
     let output = child.stdout.take().ok_or("Claude Code output unavailable.")?;
     let write = async move {
-        input.write_all(prompt.as_bytes()).await.map_err(|_| "Couldn't write to Claude Code.")?;
+        input.write_all(prompt.await?.as_bytes()).await.map_err(|_| "Couldn't write to Claude Code.")?;
         input.shutdown().await.map_err(|_| "Couldn't finish writing to Claude Code.".to_string())
     };
     let mut reader = BufReader::new(output);
@@ -268,7 +269,7 @@ pub(super) fn isolated_thread_config(result: &Value) -> Option<Value> {
 pub(super) async fn codex(
     binary: &Path,
     scratch: &Path,
-    prompt: &str,
+    prompt: impl Future<Output = Result<String, String>>,
     settings: &AgentSettings,
     partial: &Publisher,
 ) -> Result<String, String> {
@@ -303,12 +304,15 @@ pub(super) async fn codex(
             .ok_or_else(|| "Invalid Codex thread.".to_string())
     };
     // The setup sends no prompt or filenames. Fallback cannot duplicate a billed request.
-    let thread = match tokio::time::timeout(std::time::Duration::from_secs(8), setup).await {
-        Ok(Ok(thread)) => thread,
-        _ => {
-            let _ = child.kill().await;
-            return super::agent::codex_exec(binary, scratch, prompt, settings, partial).await;
-        }
+    let setup = async {
+        Ok::<_, String>(
+            tokio::time::timeout(std::time::Duration::from_secs(8), setup).await.ok().and_then(Result::ok),
+        )
+    };
+    let (prompt, thread) = tokio::try_join!(prompt, setup)?;
+    let Some(thread) = thread else {
+        let _ = child.kill().await;
+        return super::agent::codex_exec(binary, scratch, &prompt, settings, partial).await;
     };
     rpc(
         &mut input,
@@ -375,6 +379,13 @@ pub(super) async fn read_codex(
                         complete.push("\n\n");
                     }
                     complete.push(text);
+                }
+            }
+            Some("error") => {
+                if let Some(guidance) = provider_error::from_event(&msg)
+                    && (p["willRetry"] == false || provider_error::requires_account_action(guidance))
+                {
+                    return Err(guidance.into());
                 }
             }
             Some("turn/completed") => {

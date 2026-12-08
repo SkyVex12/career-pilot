@@ -2911,7 +2911,11 @@ class Session:
                     # Ask AI, on a guest's note: the host chose to ask it. The note's text
                     # is the typed question, as any typed question.
                     self.log_entry({"kind": "seat.ask", "note_id": str(message.note_id)})
-                self._force(message.text, respond=message.kind == "respond")
+                self._force(
+                    message.text,
+                    respond=message.kind == "respond",
+                    guest_note=message.note_id is not None,
+                )
             case models.Screenshot():
                 self._screenshot(message)
             case models.AnswerExpand():
@@ -3044,7 +3048,7 @@ class Session:
     def knows_respond(self) -> bool:
         return versions.knows_respond(self.info.client_version)
 
-    def _force(self, text: str | None, respond: bool = False) -> None:
+    def _force(self, text: str | None, respond: bool = False, *, guest_note: bool = False) -> None:
         """The hotkey, a typed question, or the Respond button (`respond`): a suggested reply
         to what was just said, for a remark that needs one but is not a question."""
         now = time.monotonic()
@@ -3060,6 +3064,7 @@ class Session:
         self.last_speech = now  # a typed question is activity: the session is in use
         if text and is_answer_command(text):
             text = None  # "answer" typed into the Ask box: the same as Enter on an empty box
+        user_typed = bool(text) and not guest_note
         if not text and (taken := self.turns.take_over()) is not None:
             self._force_taken(*taken, respond=respond)
             return
@@ -3082,6 +3087,7 @@ class Session:
             t0=now,
             detector_ms=None,
             match=self.start_match(text),
+            user_typed=user_typed,
         )
         self.emit(
             models.QuestionDetected,

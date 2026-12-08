@@ -343,7 +343,10 @@ async def test_question_force_and_rate_limit(env) -> None:
     kinds = [e["kind"] for e in log]
     assert {"feedback", "expand", "mode"} <= set(kinds)
     forced_log = [e for e in log if e["kind"] == "question" and e["forced_by_hotkey"]]
-    assert len(forced_log) == 2
+    assert {e["question_id"]: e["user_typed"] for e in forced_log} == {
+        q["question_id"]: True,
+        forced["question_id"]: False,
+    }
 
 
 VEC = [1.0] + [0.0] * 7

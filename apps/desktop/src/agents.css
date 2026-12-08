@@ -1,3 +1,7 @@
+.agents-chat-storage { margin-block-start: var(--space-4); }
+.agents-chat-storage fieldset { display: grid; gap: 8px; margin: 10px 0; padding: 0; border: 0; }
+.agents-chat-storage legend { margin-bottom: 7px; font-size: var(--text-sm); }
+.agents-chat-storage label { display: flex; align-items: center; gap: 8px; font-size: var(--text-sm); }
 .agents-workspace {
   --agent-tone: light-dark(#236552, #8ed4bb);
   display: grid;
@@ -180,10 +184,6 @@
   color: var(--text);
   font: inherit;
   background: transparent;
-}
-.catalog-mark {
-  font-size: var(--text-sm);
-  font-weight: 650;
 }
 .agents-behavior {
   max-width: 680px;

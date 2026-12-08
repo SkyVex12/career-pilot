@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
@@ -57,14 +58,14 @@ fn visible(entry: &ignore::DirEntry) -> bool {
     if entry.depth() == 0 {
         return true;
     }
-    let Ok(meta) = fs::symlink_metadata(entry.path()) else { return false };
-    if meta.file_type().is_symlink() {
+    if entry.path_is_symlink() {
         return false;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
+        // WalkBuilder retains the Windows metadata returned while enumerating the directory.
+        if !entry.metadata().is_ok_and(|meta| meta.file_attributes() & 0x400 == 0) {
             return false;
         }
     }
@@ -127,20 +128,27 @@ pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, Stri
         .collect();
     terms.sort_unstable();
     terms.dedup();
-    let mut remaining = 32 * 1024 * 1024usize;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_FILE_BYTES: usize = 128 * 1024;
+    // A meeting question gets the best evidence found within this foreground budget.
+    // Keep time for opening and ranking files even on a slow or very large tree.
+    let started = Instant::now();
+    let enumerate_until = started + Duration::from_millis(650);
+    let deadline = started + Duration::from_millis(1800);
     let entries = WalkBuilder::new(root)
         .follow_links(false)
         .max_depth(Some(24))
         .require_git(false)
         .git_global(false)
         .parents(false)
-        .sort_by_file_path(|a, b| a.cmp(b))
+        .sort_by_file_path(|a, b| {
+            b.extension().is_some().cmp(&a.extension().is_some()).then_with(|| a.cmp(b))
+        })
         .filter_entry(visible)
         .build();
-    let mut best = Vec::new();
+    let mut files = Vec::new();
     for entry in entries.filter_map(Result::ok).take(20_000) {
-        if remaining == 0 || Instant::now() >= deadline {
+        if !files.is_empty() && Instant::now() >= enumerate_until || Instant::now() >= deadline {
             break;
         }
         let path = entry.path();
@@ -148,49 +156,115 @@ pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, Stri
             continue;
         }
         let Ok(relative) = path.strip_prefix(root) else { continue };
-        let Ok(file) = directory.open(relative) else { continue };
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if file.take(remaining.min(128 * 1024) as u64).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        remaining -= bytes.len();
-        if bytes.contains(&0) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let filename = relative.to_string_lossy().replace('\\', "/");
-        let lowername = filename.to_lowercase();
-        let path_score = terms.iter().filter(|t| lowername.contains(t.as_str())).count() * 4
-            + usize::from(lowername.ends_with(".md"))
-            + usize::from(lowername == "readme.md") * 2;
-        let mut selected = None;
-        let mut lines = text.lines().enumerate().peekable();
-        while let Some(&(start, _)) = lines.peek() {
-            let mut chunk = String::new();
-            for (_, line) in lines.by_ref().take(18) {
-                chunk.extend(line.chars().take(480));
-                chunk.push('\n');
-            }
-            let chunk: String = chunk.chars().take(2000).collect();
-            let lower = chunk.to_lowercase();
-            let score = path_score + terms.iter().filter(|term| lower.contains(term.as_str())).count() * 3;
-            if !chunk.trim().is_empty() && selected.as_ref().is_none_or(|(old, _, _)| score > *old) {
-                selected = Some((score, start + 1, chunk));
-            }
-        }
-        if let Some((score, line, text)) = selected {
-            best.push((score, Excerpt { path: filename, line, text }));
-            best.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
-            best.truncate(10);
+        let name = relative.to_string_lossy().replace('\\', "/");
+        let lower = name.to_lowercase();
+        let path_score = terms.iter().filter(|term| lower.contains(term.as_str())).count() * 4
+            + usize::from(lower.ends_with(".md"))
+            + usize::from(lower == "readme.md") * 2;
+        let Ok(metadata) = entry.metadata() else { continue };
+        let bytes = metadata.len().min(MAX_FILE_BYTES as u64) as usize;
+        if bytes > 0 {
+            files.push(Candidate { relative: relative.to_owned(), name, path_score, bytes });
         }
     }
+    // Spend the bounded read budget on likely matches first, keeping ordering deterministic.
+    files.sort_unstable_by(|a, b| b.path_score.cmp(&a.path_score).then_with(|| a.name.cmp(&b.name)));
+    let mut bytes_left = MAX_BYTES;
+    files.retain_mut(|file| {
+        file.bytes = file.bytes.min(bytes_left);
+        bytes_left -= file.bytes;
+        file.bytes > 0
+    });
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(6).min(files.len());
+    let mut best = std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for _ in 0..workers {
+            threads.push(scope.spawn(|| {
+                let mut best_files = Vec::new();
+                let mut buffer = Vec::new();
+                while Instant::now() < deadline {
+                    let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    if let Some(excerpt) = best_excerpt(&directory, file, &terms, &mut buffer) {
+                        best_files.push(excerpt);
+                        keep_best(&mut best_files);
+                    }
+                }
+                best_files
+            }));
+        }
+        let mut best = Vec::new();
+        for thread in threads {
+            best.extend(thread.join().map_err(|_| "Project scan stopped.")?);
+        }
+        Ok::<_, String>(best)
+    })?;
+    keep_best(&mut best);
     if best.is_empty() {
         return Err("No readable project text was found in the shared folder.".into());
     }
     Ok(best.into_iter().map(|(_, excerpt)| excerpt).collect())
+}
+
+struct Candidate {
+    relative: PathBuf,
+    name: String,
+    path_score: usize,
+    bytes: usize,
+}
+
+fn keep_best(matches: &mut Vec<(usize, Excerpt)>) {
+    matches.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    matches.truncate(10);
+}
+
+fn best_excerpt(
+    directory: &Dir,
+    file: &Candidate,
+    terms: &[String],
+    bytes: &mut Vec<u8>,
+) -> Option<(usize, Excerpt)> {
+    // Reopen through the project directory capability even if the enumerated path changed.
+    let input = directory.open(&file.relative).ok()?;
+    if !input.metadata().ok()?.is_file() {
+        return None;
+    }
+    bytes.clear();
+    input.take(file.bytes as u64).read_to_end(bytes).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut selected = None;
+    let mut lines = text.lines().enumerate().peekable();
+    let mut chunk = String::with_capacity(2100);
+    while let Some(&(start, _)) = lines.peek() {
+        chunk.clear();
+        let mut remaining = 2000;
+        for (_, line) in lines.by_ref().take(18) {
+            if remaining == 0 {
+                continue;
+            }
+            for c in line.chars().take(480).chain(std::iter::once('\n')).take(remaining) {
+                chunk.push(c);
+                remaining -= 1;
+            }
+        }
+        if chunk.trim().is_empty() {
+            continue;
+        }
+        let lower = chunk.to_lowercase();
+        let hits = terms.iter().filter(|term| lower.contains(term.as_str())).count();
+        if selected.as_ref().is_none_or(|(old, _, _)| hits > *old) {
+            selected = Some((hits, start + 1, chunk.clone()));
+            if hits == terms.len() {
+                break;
+            }
+        }
+    }
+    selected.map(|(hits, line, text)| {
+        (file.path_score + hits * 3, Excerpt { path: file.name.clone(), line, text })
+    })
 }
 
 #[cfg(test)]
@@ -210,6 +284,22 @@ mod tests {
         assert_eq!(results[0].line, 1);
         fs::write(root.join("rollout.md"), "Canary ready").unwrap();
         assert!(retrieve(&root, "rollout").unwrap()[0].text.contains("Canary ready"));
+    }
+
+    #[test]
+    fn ranks_deep_content_matches_and_keeps_their_original_line_numbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for index in 0..22 {
+            fs::write(root.join(format!("file-{index}.txt")), "Unrelated prose").unwrap();
+        }
+        fs::create_dir(root.join("module")).unwrap();
+        fs::write(root.join("module/worker.rs"), "A prelude\n".repeat(18) + "A chargeback threshold")
+            .unwrap();
+        let top = &retrieve(&root, "chargeback threshold").unwrap()[0];
+        assert_eq!(top.path, "module/worker.rs");
+        assert_eq!(top.line, 19);
+        assert!(top.text.contains("chargeback threshold"));
     }
 
     #[cfg(windows)]

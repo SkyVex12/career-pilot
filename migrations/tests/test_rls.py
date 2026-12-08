@@ -811,6 +811,8 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
         "account_keys",
         "work_connectors",  # account and device access covered in test_work_connectors_stack
         "work_connector_questions",
+        "project_chat_groups",  # private across shared profiles in test_project_chat_history
+        "project_chat_turns",
         "account_tombstones",
         "account_minute_allocations",
         "account_minute_defaults",
@@ -1281,6 +1283,14 @@ async def test_every_reference_between_user_tables_is_same_user(db: Db) -> None:
             ("context_brief_versions", "context_requests"): (
                 ["request_id", "account_id"],
                 ["id", "account_id"],
+            ),
+            ("project_chat_groups", "sessions"): (
+                ["meeting_id", "workspace_id"],
+                ["id", "user_id"],
+            ),
+            ("project_chat_turns", "project_chat_groups"): (
+                ["workspace_id", "account_id", "session_id"],
+                ["workspace_id", "account_id", "session_id"],
             ),
             ("work_connector_questions", "work_connector_questions"): (
                 ["connector_id", "parent_id"],

@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 from httpx2 import Response
 
+from copilot_api import work_connector_wake as wake
 from copilot_api.testing import Api
 from copilot_core.db import user_tx
 
@@ -23,6 +24,148 @@ async def enroll(api, owner, label, **settings):
     connector = response.json()
     device = {"Authorization": "Bearer " + connector["device_token"]}
     return BASE + "/" + connector["id"], device
+
+
+async def test_watch_wakes_on_completion_and_recovers_after_broker_failure(api: Api, monkeypatch):
+    _, owner = api.user("question-watch")
+    _, other = api.user("question-watch-other")
+    path, device = await enroll(api, owner, "Work laptop")
+    question_id = str(uuid4())
+    url = f"{path}/questions/{question_id}"
+    queued = await api.client.post(
+        path + "/questions", headers=owner, json={"id": question_id, "question": "Why?"}
+    )
+    assert queued.status_code == 202
+    assert "revision" not in queued.json()
+    lease = (await api.client.post(path + "/poll", headers=device)).json()["job"]["lease_token"]
+    current = (await api.client.get(url, params={"watch": True}, headers=owner)).json()
+    assert current["status"] == "running"
+    params = {"watch": True, "after": current["revision"]}
+
+    async def unavailable(*args):
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wake, "cursor", unavailable)
+        fallback = await api.client.get(url, headers=owner, params=params)
+        assert fallback.status_code == 200
+        assert fallback.json()["status"] == "running"
+        assert "revision" not in fallback.json()
+
+    entered = asyncio.Event()
+    original = wake.wait
+
+    async def observed_wait(*args):
+        entered.set()
+        return await original(*args)
+
+    monkeypatch.setattr(wake, "wait", observed_wait)
+    assert (await api.client.get(url, headers=other, params=params)).status_code == 404
+    assert not entered.is_set()
+    async with asyncio.TaskGroup() as group:
+        pending = group.create_task(api.client.get(url, headers=owner, params=params))
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        failed = {"lease_token": lease, "error": "Account usage limit reached."}
+        assert (
+            await api.client.post(url + "/complete", headers=device, json=failed)
+        ).status_code == 204
+        result = await asyncio.wait_for(pending, timeout=2)
+    assert result.json()["status"] == "failed"
+    assert result.json()["revision"] != current["revision"]
+    assert result.json()["error"] == failed["error"]
+    entered.clear()
+    terminal = await api.client.get(
+        url, headers=owner, params={"watch": True, "after": result.json()["revision"]}
+    )
+    assert terminal.json() == result.json()
+    assert not entered.is_set()
+
+
+async def test_private_delivery_keeps_only_handles_in_postgres_and_works_after_parent_eviction(
+    api: Api,
+):
+    _, owner = api.user("private-delivery")
+    path, device = await enroll(api, owner, "Work", **CAPABILITIES)
+    private = api.svc.private_delivery
+    assert private is not None
+    ident = uuid4()
+    text = "Where is the exclusively local marker?"
+    url = f"{path}/questions/{ident}"
+    question = {"id": str(ident), "question": text, "delivery": "memory"}
+    posted = await api.client.post(path + "/questions", headers=owner, json=question)
+    assert posted.status_code == 202, posted.text
+    assert (
+        await api.client.post(path + "/questions", headers=owner, json=question)
+    ).json() == posted.json()
+    info = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()["job"]
+    assert info["question"] == text
+    lease = {"lease_token": info["lease_token"]}
+    assert (
+        await api.client.post(
+            url + "/progress", headers=device, json={**lease, "partial_answer": "It lives"}
+        )
+    ).status_code == 204
+    assert (await api.client.get(url, headers=owner)).json()["partial_answer"] == "It lives"
+    saved = await api.admin.fetchrow(
+        "select * from app.work_connector_questions where id=$1", ident
+    )
+    assert saved is not None
+    assert saved["question_key_version"] == saved["partial_key_version"] == 0
+    assert len(saved["question_enc"]) == len(saved["partial_enc"]) == 24
+    final = "It lives in the configuration."
+    assert (
+        await api.client.post(url + "/complete", headers=device, json={**lease, "answer": final})
+    ).status_code == 204
+    assert (await api.client.get(url, headers=owner)).json()["answer"] == final
+    saved = await api.admin.fetchrow(
+        "select * from app.work_connector_questions where id=$1", ident
+    )
+    assert saved is not None
+    assert saved["result_key_version"] == 0
+    assert len(saved["result_enc"]) == 24
+    for handle in [saved["question_enc"], saved["result_enc"]]:
+        key = "body:" + handle.hex()
+        assert 0 < await private.client.ttl(key) <= 600
+        assert await api.svc.valkey.exists(key) == 0
+        await private.client.delete(key)
+    assert (await api.client.get(url, headers=owner)).json()["status"] == "expired"
+    followup = {
+        **question,
+        "id": str(uuid4()),
+        "parent_id": str(ident),
+        "question": "Where exactly?",
+        "history": [{"question": text, "answer": final}],
+    }
+    assert (
+        await api.client.post(path + "/questions", headers=owner, json=followup)
+    ).status_code == 202
+    info = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()["job"]
+    assert info["history"] == followup["history"]
+
+
+async def test_private_delivery_refuses_a_persistent_store(api: Api, monkeypatch):
+    _, owner = api.user("private-fail-closed")
+    path, _ = await enroll(api, owner, "Work")
+    private = api.svc.private_delivery
+    assert private is not None
+
+    async def persistent_config(*args):
+        return {"save": "300 1", "appendonly": "yes", "slowlog-log-slower-than": "-1"}
+
+    monkeypatch.setattr(private.client, "config_get", persistent_config)
+    ident = uuid4()
+    response = await api.client.post(
+        path + "/questions",
+        headers=owner,
+        json={"id": str(ident), "question": "Private case", "delivery": "memory"},
+    )
+    assert response.status_code == 503
+    assert (
+        await api.admin.fetchval(
+            "select count(*) from app.work_connector_questions where id=$1", ident
+        )
+        == 0
+    )
 
 
 async def test_offline_queue_limit_and_agent_failure_recovery(api: Api):
@@ -512,3 +655,47 @@ async def test_acp_profiles_keep_local_settings_and_support_private_followups(ap
     assert (await api.client.get(listings, headers=owner)).json()["connectors"][0][
         "supports_model_settings"
     ] is False
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_idle_worker_wakes_on_committed_question_or_revoke(api: Api, monkeypatch, revoke):
+    from copilot_api import work_connector_wake as wake
+
+    _, owner = api.user("relay-wait-" + str(revoke))
+    path, device = await enroll(api, owner, "Listening laptop", **CAPABILITIES)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_wait = wake.wait
+
+    async def wait_after_write(valkey, channel, since):
+        entered.set()
+        # A write precisely between checking Postgres and starting XREAD must still wake us.
+        await release.wait()
+        return await original_wait(valkey, channel, since)
+
+    monkeypatch.setattr(wake, "wait", wait_after_write)
+    monkeypatch.setattr(api, "process_accepted_work", False)
+    poll = asyncio.create_task(
+        api.client.post(path + "/poll?wait=true", headers=device, json=CAPABILITIES)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        question = {"id": str(uuid4()), "question": "Synthetic meeting question"}
+        if revoke:
+            assert (await api.client.delete(path, headers=owner)).status_code == 204
+        else:
+            posted = await api.client.post(path + "/questions", headers=owner, json=question)
+            assert posted.status_code == 202, posted.text
+        release.set()
+        # The heartbeat is three seconds. This result has to come from the retained notification.
+        result = await asyncio.wait_for(poll, 2)
+        if revoke:
+            assert result.status_code == 401
+        else:
+            assert result.status_code == 200, result.text
+            assert result.json()["job"]["id"] == question["id"]
+            assert result.json()["wait_supported"] is True
+    finally:
+        release.set()
+        poll.cancel()
+        await asyncio.gather(poll, return_exceptions=True)

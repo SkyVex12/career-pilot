@@ -102,7 +102,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: ElasticMQ and the S3 store
-        run: docker compose up -d --wait elasticmq s3
+        run: docker compose up -d --wait elasticmq s3 project-delivery
       - uses: astral-sh/setup-uv@v7
         with:
           version: "0.12.7"
