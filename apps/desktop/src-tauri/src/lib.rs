@@ -2910,6 +2910,7 @@ pub fn run() {
             open_calendar_authorization,
             calendar_meeting::open_calendar_meeting_url,
             calendar_meeting::open_calendar_invitation_url,
+            calendar_meeting::open_application_posting,
             calendar_reminders::sync_calendar_interview_reminders,
             calendar_reminders::take_calendar_reminder_action,
             session_notifications::session_notification_quiet,

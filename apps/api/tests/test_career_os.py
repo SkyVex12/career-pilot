@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from copilot_api.testing import Api, FakeCareerOs
+from copilot_api.tracker_pages import lookup_batches
 from copilot_core.careeros import CareerOsError
 from copilot_core.teststack import MIGRATIONS
 
@@ -1129,10 +1130,10 @@ async def test_panel_pages_load_independently_and_report_exact_totals(
     assert len(set(seen)) == len(seen) == 7
     assert not any("/applications/" in call for call in fake.calls)
     fake.supports_board_pages = False
-    unavailable = await api.client.get(
-        "/v1/career-os/applications", headers=h, params={"view": "board"}
-    )
-    assert unavailable.status_code == 501
+    old_source = await board_page(api, h, view="board")
+    assert {k: v["total"] for k, v in old_source["panels"].items()} == {
+        k: v["total"] for k, v in panels.items()
+    }
     assert "items" in await board_page(api, h)
 
 
@@ -1411,3 +1412,221 @@ async def test_advertised_file_disappearing_rechecks_the_candidate_grant(
     else:
         assert response.status_code == 200, response.text
         assert response.json()["company"] == "Acme Payments"
+
+
+async def test_original_numeric_provider_finds_exact_counts_without_scanning_rows(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    client = api.svc.career_os
+    assert client is not None
+    totals = {"applied": 100_011, "interview": 73, "offer": 3, "rejected": 0}
+    received: list[int] = []
+
+    async def numeric_page(_token: str, params: dict[str, str]) -> dict[str, Any]:
+        assert params["user_id"] == "u1"
+        start, limit = int(params.get("cursor") or "0"), int(params["limit"])
+        stage = params.get("stage")
+        groups = {stage: totals[stage]} if stage else totals
+        total = sum(groups.values())
+        rows: list[dict[str, Any]] = []
+        for index in range(start, min(total, start + limit)):
+            local = index
+            for name, size in groups.items():
+                if local < size:
+                    rows.append(
+                        {
+                            "id": f"{name}_{local}",
+                            "stage": name,
+                            "company": "Sample",
+                            "role": "Engineer",
+                            "user": {"id": "u1", "name": "Alex"},
+                        }
+                    )
+                    break
+                local -= size
+        received.append(len(rows))
+        return {"items": rows, "next_cursor": str(start + limit) if start + limit < total else None}
+
+    monkeypatch.setattr(client, "search", numeric_page)
+    new_role = await api.client.post(
+        "/v1/applications",
+        headers=h,
+        json={"company": "Local", "role": "Staff", "stage": "applied", "jd_text": "Example"},
+    )
+    assert new_role.status_code == 201, new_role.text
+    first = await board_page(api, h, view="board", limit=12)
+    assert {key: lane["total"] for key, lane in first["panels"].items()} == {
+        **totals,
+        "applied": 100_012,
+    }
+    assert len(first["panels"]["applied"]["items"]) == 12
+    assert sum(received) < 120
+    assert len(received) < 40
+    before = len(received)
+    cursor = first["panels"]["applied"]["next_cursor"]
+    second = await board_page(api, h, view="board", list_id="applied", limit=12, cursor=cursor)
+    assert len(received) - before == 2
+    assert second["panels"]["applied"]["items"][0]["id"] == "applied_12"
+    totals["applied"] += 1
+    stale = await api.client.get(
+        "/v1/career-os/applications",
+        headers=h,
+        params={"view": "board", "limit": 12, "list_id": "applied", "cursor": cursor},
+    )
+    assert stale.status_code == 409
+    totals.update(applied=100_000, interview=100_000, offer=100_000, rejected=100_000)
+    before = len(received)
+    expensive = await api.client.get(
+        "/v1/career-os/applications", headers=h, params={"view": "board", "limit": 12}
+    )
+    assert expensive.status_code == 501
+    assert (
+        expensive.json()["detail"]
+        == "HubRuby count budget reached. Retry background counts in 60 seconds."
+    )
+    assert len(received) - before <= 36
+
+
+async def test_legacy_offsets_decline_ambiguous_or_custom_source_counts(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    fake.supports_board_pages = False
+    path = "/v1/career-os/applications"
+    params = {"view": "board"}
+    board_for(fake, "u1")
+    assert (await api.client.get(path, headers=h, params=params)).status_code == 501
+    fake.boards.clear()
+    client = api.svc.career_os
+    assert client is not None
+    original = client.search
+
+    async def opaque(token: str, params: dict[str, str]) -> dict[str, Any]:
+        data = await original(token, params)
+        return {**data, "next_cursor": "opaque-token"}
+
+    monkeypatch.setattr(client, "search", opaque)
+    assert (await api.client.get(path, headers=h, params=params)).status_code == 501
+    monkeypatch.setattr(client, "search", original)
+    copied = await pull(api, h)
+    await api.client.patch("/v1/applications/" + copied["id"], headers=h, json={"stage": "offer"})
+    eligible = (await api.client.get(path, headers=h, params=params)).json()
+    assert eligible["linked_local_ids"] == [copied["id"]]
+    assert eligible["panels"]["interview"]["total"] == 0
+    assert eligible["panels"]["offer"]["total"] == 1
+    assert eligible["panels"]["offer"]["items"][0]["pulled"]["application_id"] == copied["id"]
+    assert (
+        await api.client.get(path, headers=h, params={**params, "q": "Acme"})
+    ).status_code == 501
+
+
+async def test_slow_detail_keeps_verified_role_and_preserves_richer_saved_material(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    client = api.svc.career_os
+    assert client is not None
+    original = client.application
+    path = "/v1/career-os/applications/app_acme_1/open"
+    body = {"user_id": "u1", "company_hint": "Acme"}
+    first = await api.client.post(path, headers=h, json=body)
+    assert first.status_code == 200
+    role = first.json()
+    delegated = {**h, "x-copilot-profile": role["profile_id"]}
+    local = "/v1/applications/" + role["id"]
+    saved = await api.client.patch(local, headers=delegated, json={"note": "My private prep"})
+    assert saved.status_code == 200
+    remote = fake.apps["u1"]["app_acme_1"]
+    remote["job_description"]["text"] = "Fresh responsibilities"
+    remote["application"]["company"] = "Acme New"
+
+    async def timeout(_token: str, _id: str) -> dict[str, Any]:
+        raise CareerOsError(502, "detail upstream timed out")
+
+    monkeypatch.setattr(client, "application", timeout)
+    partial = await api.client.post(path, headers=delegated, json=body)
+    assert partial.status_code == 200, partial.text
+    peek = partial.json()
+    assert peek["source_detail_pending"] is True
+    assert peek["id"] == role["id"]
+    assert peek["company"] == "Acme New"
+    assert peek["note"] == "My private prep"
+    assert peek["jd_text"] == role["jd_text"]
+    assert peek["resume"]["version_id"] == role["resume"]["version_id"]
+    assert (await api.client.get(local, headers=delegated)).json()["source_detail_pending"] is True
+    monkeypatch.setattr(client, "application", original)
+    fresh = (await api.client.post(path, headers=delegated, json=body)).json()
+    assert not fresh.get("source_detail_pending")
+    assert fresh["jd_text"] == "Fresh responsibilities"
+    assert fresh["note"] == "My private prep"
+    assert fresh["resume"]["version_id"] == role["resume"]["version_id"]
+
+
+async def test_summary_open_needs_current_owner_access_and_never_lists_further_pages(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    client = api.svc.career_os
+    assert client is not None
+    fake.supports_board_pages = False
+    path = "/v1/career-os/applications/app_acme_1/open"
+    prepared = await api.client.post(
+        path, headers=h, json={"user_id": "u1", "company_hint": "Acme", "include_materials": False}
+    )
+    assert prepared.status_code == 200, prepared.text
+    assert prepared.json()["source_detail_pending"] is True
+    assert not any(call.startswith("GET /applications/") for call in fake.calls)
+    assert fake.calls.count("GET /applications") == 1
+
+    async def denied(_token: str, _id: str) -> dict[str, Any]:
+        raise CareerOsError(403, "not authorized for this candidate")
+
+    monkeypatch.setattr(client, "application", denied)
+    fake.calls.clear()
+    result = await api.client.post(path, headers=h, json={"user_id": "u1", "company_hint": "Acme"})
+    assert result.status_code == 403
+    assert "GET /applications" not in fake.calls
+
+    async def failing(_token: str, _id: str) -> dict[str, Any]:
+        raise CareerOsError(502, "document read timed out")
+
+    monkeypatch.setattr(client, "application", failing)
+    fake.admin_users["a1"] = ["u2"]
+    revoked = await api.client.post(path, headers=h, json={"user_id": "u1", "company_hint": "Acme"})
+    assert revoked.status_code == 404
+
+
+async def test_lookup_batches_share_latency_and_remain_within_encoded_url_limit(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = api.svc.career_os
+    assert client is not None
+    active = peak = 0
+    batches: list[list[str]] = []
+
+    async def lookup(
+        _token: str, ids: list[str], owner: str | None, q: str | None
+    ) -> dict[str, Any]:
+        nonlocal active, peak
+        assert (owner, q) == ("owner", "role")
+        batches.append(ids)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return {"items": []}
+
+    monkeypatch.setattr(client, "board_lookup", lookup)
+    ids = [f"job_{n}" for n in range(350)] + [f"job_{n}" + ":" * 110 for n in range(100)]
+    returned = [i async for i in lookup_batches(client, "token", ids, "owner", "role")]
+    assert [v for b, _ in returned for v in b] == ids
+    assert len(batches[0]) == 100
+    assert peak == 3
+    for batch in batches:
+        assert len(batch) <= 100
+        assert sum(len(v.replace(":", "%3A")) + len("&source_id=") for v in batch) <= 5_000

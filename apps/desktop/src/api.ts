@@ -590,6 +590,8 @@ export interface ApplicationItem {
 }
 
 export interface ApplicationDetail extends ApplicationItem {
+  /** The scoped source summary is current; its full materials still need to be fetched. */
+  source_detail_pending?: boolean;
   jd_text: string;
   /** The versions it may pair with: the base and its own tailored versions. */
   versions: { id: string; kind: "base" | "tailored"; label: string; source?: ResumeVersion["source"]; status: ResumeStatus }[];
@@ -1165,14 +1167,15 @@ export const rest = {
     call<TrackerBoardPage | CareerOsPage>("GET", `/career-os/applications${queryString({ ...query, view: "board", include_board: true })}`, undefined, { workspaceScope: scope, refresh }),
   searchCareerOs: (query: CareerOsQuery, workspaceScope: WorkspaceRequestScope, refresh = false) =>
     call<CareerOsPage>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),
-  openCareerOs: async (id: string, userId: string, workspaceScope: WorkspaceRequestScope, includeMaterials = true) => {
+  openCareerOs: async (id: string, userId: string, workspaceScope: WorkspaceRequestScope, includeMaterials = true, companyHint?: string) => {
     const path = `/career-os/applications/${encodeURIComponent(id)}/open`;
-    const open = (lightweight: boolean) => call<ApplicationDetail & { profile_id: string }>("POST", path,
-      { user_id: userId, ...(lightweight ? { include_materials: false } : {}) }, { workspaceScope }).then(applicationResumeLabels);
-    try { return await open(!includeMaterials); }
+    const hint = companyHint?.trim().slice(0, 200);
+    const open = (lightweight: boolean, company?: string) => call<ApplicationDetail & { profile_id: string }>("POST", path,
+      { user_id: userId, ...(lightweight ? { include_materials: false } : {}), ...(company ? { company_hint: company } : {}) }, { workspaceScope }).then(applicationResumeLabels);
+    try { return await open(!includeMaterials, hint); }
     catch (error) {
-      // Earlier servers rejected extra request fields during validation.
-      if (!includeMaterials && /HTTP 422\b/.test(String(error))) return open(false);
+      // Validation rejects before performing the operation on earlier servers.
+      if (/HTTP 422\b/.test(String(error)) && ((!includeMaterials && !hint) || (hint && /company_hint|extra inputs are not permitted|extra_forbidden/i.test(String(error))))) return open(false);
       throw error;
     }
   },

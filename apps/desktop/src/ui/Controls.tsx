@@ -220,9 +220,10 @@ export function MenuList({ open = true, label, id, items, button, close, align =
   return floating ? createPortal(menu, button.current?.closest(".ui-dialog") ?? document.body) : menu;
 }
 
-export function Menu({ label, trigger, items, align = "end" }: { label: string; trigger: ReactNode; items: (MenuItem | "separator")[]; align?: "start" | "end" }) {
+export function Menu({ label, trigger, items, align = "end", triggerRef }: { label: string; trigger: ReactNode; items: (MenuItem | "separator")[]; align?: "start" | "end"; triggerRef?: RefObject<HTMLButtonElement | null> }) {
   const [open, setOpen] = useState(false);
-  const button = useRef<HTMLButtonElement>(null);
+  const internalButton = useRef<HTMLButtonElement>(null);
+  const button = triggerRef ?? internalButton;
   const id = useId();
   return (
     <span className="ui-menu-wrap">

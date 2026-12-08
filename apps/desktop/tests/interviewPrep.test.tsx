@@ -112,7 +112,7 @@ describe("Interview prep workspace", () => {
     routes(); wrap();
     const application = await openApplication();
     expect(application.getByRole("heading", { name: "Backend engineer" })).toBeVisible();
-    expect(screen.getByRole("heading", { name: "Interview Tracker" })).toHaveClass("ui-visually-hidden");
+    expect(screen.getByRole("dialog", { name: "Application details" })).toBeVisible();
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
     expect(application.getByRole("heading", { name: "Resume" })).toBeInTheDocument();
     expect(application.getByText("Northwind backend.pdf")).toBeInTheDocument();
@@ -125,7 +125,7 @@ describe("Interview prep workspace", () => {
     expect(await screen.findByRole("menuitem", { name: /Delete application/ })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: /Schedule interview/ })).not.toBeInTheDocument();
     await userEvent.keyboard("{Escape}");
-    await userEvent.click(application.getByRole("button", { name: "Applications" }));
+    await userEvent.click(application.getByRole("button", { name: "Close application details" }));
     expect(within(screen.getByRole("group", { name: "Application board" })).queryByText("Northwind backend.pdf")).toBeNull();
     await userEvent.click(screen.getByRole("radio", { name: "List" }));
     expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Northwind backend.pdf")).toBeVisible();

@@ -125,11 +125,12 @@ it("prefetches before the end of the active panel and stops when the next page f
   page.rerender(<TrackerBoard {...props} feeds={feeds("final")} onApproachEnd={more} />);
   expect(more).toHaveBeenCalledTimes(3);
   page.rerender(<TrackerBoard {...props} feeds={{ applied: { ...feeds("next").applied, loading: true } }} />);
-  expect(within(lane("Applied")).getByRole("status", { name: "Loading Applied applications" })).toBeVisible();
+  expect(within(cards).getByRole("status", { name: "Loading Applied applications" })).toBeVisible();
   expect(toggle("Applied")).toHaveAccessibleDescription("6,560 applications");
   page.rerender(<TrackerBoard {...props} feeds={{ applied: { ...feeds("next").applied, total: null } }} />);
-  expect(toggle("Applied")).toHaveAccessibleDescription("Calculating total");
-  expect(within(lane("Applied")).getByText("…")).toBeVisible();
+  expect(toggle("Applied")).toHaveAccessibleDescription("Loading panel total");
+  expect(toggle("Applied").querySelector(".tracker-count")).toHaveAttribute("data-pending", "true");
+  expect(within(lane("Applied")).queryByRole("button", { name: /Scroll down|Back to top/ })).toBeNull();
 });
 
 it("keeps the bottom thumb proportional and synchronized with native scroll, keys, track paging and dragging", () => {

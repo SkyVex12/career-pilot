@@ -4,13 +4,16 @@ The connector supplies the actor's board and authorized source rows. CoRuby reco
 saved roles from the selected workspace and accessible mapped owners. No materialization occurs.
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 from collections import Counter, defaultdict
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, cast
+from urllib.parse import quote
 
 from fastapi import HTTPException
 
@@ -26,7 +29,7 @@ from copilot_api.routes.career_os import (
 )
 from copilot_api.tracker_board import TrackerBoard, stored_placement
 from copilot_core.auth import Principal
-from copilot_core.careeros import CareerOsError
+from copilot_core.careeros import CareerOsClient, CareerOsError
 
 
 def invalid() -> HTTPException:
@@ -188,6 +191,29 @@ class Changes:
         )
 
 
+async def lookup_batches(
+    client: CareerOsClient, token: str, ids: list[str], owner: str | None, q: str | None
+) -> AsyncIterator[tuple[list[str], dict[str, Any]]]:
+    """Use the integration's full 100-ID batch without exceeding common proxy URL limits."""
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    length = 0
+    for source in ids:
+        size = len(quote(source, safe="")) + len("&source_id=")
+        if current and (len(current) == 100 or length + size > 5_000):
+            chunks.append(current)
+            current, length = [], 0
+        current.append(source)
+        length += size
+    if current:
+        chunks.append(current)
+    for start in range(0, len(chunks), 3):
+        group = chunks[start : start + 3]
+        pages = await asyncio.gather(*(client.board_lookup(token, ids, owner, q) for ids in group))
+        for batch, page in zip(group, pages, strict=True):
+            yield batch, page
+
+
 async def adjustments(
     svc: Services,
     homes: Homes,
@@ -203,11 +229,8 @@ async def adjustments(
     changes = Changes()
     confirmed: set[str] = set()
     identity = {"id": board.id, "version": board.version} if board else None
-    # At most 40 IDs of up to 128 URL-safe characters keep the GET well below common proxy limits.
     ids = sorted({k[1] for k in saved})
-    for start in range(0, len(ids), 40):
-        batch = ids[start : start + 40]
-        result = await client_of(svc).board_lookup(token, batch, owner, q)
+    async for batch, result in lookup_batches(client_of(svc), token, ids, owner, q):
         if "board" not in result or result["board"] != identity:
             raise changed()
         if not isinstance(result.get("items"), list):
@@ -284,13 +307,23 @@ async def grouped(
         params["limit"] = str(limit)
         page = await client.board(token, params)
         if "panels" not in page and isinstance(page.get("items"), list):
-            raise HTTPException(501, "This HubRuby connection supports flat application pages")
+            return page
         if "board" not in page or not isinstance(page.get("panels"), dict):
             raise invalid()
         return page
 
     try:
+        from copilot_api.tracker_legacy_pages import legacy_panels
+
+        if position.revision.startswith("flat-offset:"):
+            return await legacy_panels(
+                svc, homes, selected, token, owner, q, list_id, limit, position, scope, None
+            )
         page = await fetch(list_id, position.upstream)
+        if "panels" not in page:
+            return await legacy_panels(
+                svc, homes, selected, token, owner, q, list_id, limit, position, scope, page
+            )
         board = TrackerBoard.from_provider(page["board"])
         if page["board"] is not None and board is None:
             raise invalid()
@@ -364,7 +397,11 @@ async def grouped(
                     raise changed()
                 visited.add(nxt)
                 following = await fetch(lane, nxt)
-                if following.get("board") != page["board"] or set(following["panels"]) != {lane}:
+                if (
+                    following.get("board") != page["board"]
+                    or "panels" not in following
+                    or set(following["panels"]) != {lane}
+                ):
                     raise changed()
                 raw_page = obj(following["panels"][lane])
                 if raw_page.get("total") != total:

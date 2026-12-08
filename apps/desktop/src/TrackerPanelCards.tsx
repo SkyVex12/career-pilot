@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { TrackerPanel } from "./api";
 import type { TrackerPanelFeed } from "./CareerOs";
-import { nearTrackerEnd, useTrackerScrollPaging } from "./trackerScroll";
+import { useTrackerScrollPaging } from "./trackerScroll";
 import { Icon } from "./ui/Icon";
 import { Spinner } from "./ui/Feedback";
 
@@ -10,7 +10,8 @@ interface Props {
   panel: TrackerPanel;
   folded: boolean;
   hasCards: boolean;
-  total: number | null;
+  loading: boolean;
+  query: string;
   feed?: TrackerPanelFeed;
   unavailable: boolean;
   onMore?: (id: string) => void;
@@ -19,59 +20,55 @@ interface Props {
   children: ReactNode;
 }
 
-export function TrackerPanelCards({ id, panel, folded, hasCards, total, feed, unavailable,
+export function TrackerPanelCards({ id, panel, folded, hasCards, loading, query, feed, unavailable,
   onMore, onRetry, onAdd, children }: Props) {
   const area = useRef<HTMLDivElement>(null);
-  const [edges, setEdges] = useState({ up: false, down: false });
-  const cursor = feed?.error ? null : feed?.cursor;
-  const paging = useTrackerScrollPaging(cursor, onMore);
+  const content = useRef<HTMLDivElement>(null);
+  const [moreBelow, setMoreBelow] = useState(false);
+  const paging = useTrackerScrollPaging(feed?.error ? null : feed?.cursor, onMore, query);
   function measure() {
     const el = area.current;
-    if (!el) return;
-    const up = el.scrollTop > 1, down = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
-    setEdges(old => old.up === up && old.down === down ? old : { up, down });
+    if (el) setMoreBelow(el.scrollHeight - el.scrollTop - el.clientHeight > 2);
   }
   useLayoutEffect(() => {
-    const el = area.current;
-    if (!el || folded) return;
+    if (area.current) area.current.scrollTop = 0;
+  }, [query]);
+  useLayoutEffect(() => {
+    if (!area.current || !content.current || folded) return;
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    observer.observe(area.current);
+    observer.observe(content.current);
     return () => observer.disconnect();
-  }, [folded, hasCards]);
+  }, [folded]);
 
-  const down = edges.down || !!cursor;
-  function scrollPanel() {
-    const el = area.current;
-    if (!el) return;
-    const distance = Math.max(1, Math.round(el.clientHeight * 0.85));
-    if (down && cursor && nearTrackerEnd(el, distance)) onMore?.(panel.id);
-    el.scrollTo({ top: down ? el.scrollTop + distance : 0,
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-  }
   const failed = unavailable || !!feed?.error;
+  const busy = loading && !failed;
   return <>
-    <div ref={area} className="tracker-cards" data-scroll-cues="off" id={id} hidden={folded} tabIndex={folded ? -1 : 0}
-      role="group" aria-busy={feed?.loading || undefined} aria-label={panel.title + " cards"} data-tracker-feed={panel.id}
+    <div ref={area} className="tracker-cards" data-scroll-cues="off" data-more-below={moreBelow && !busy || undefined}
+      id={id} hidden={folded} tabIndex={folded ? -1 : 0} role="group" aria-busy={busy || undefined}
+      aria-label={panel.title + " cards"} data-tracker-feed={panel.id}
       {...paging} onScroll={event => { paging.onScroll(event); measure(); }}>
-      {hasCards ? children : <p className="tracker-empty">{failed ? "Applications unavailable" :
-        total === 0 ? "No applications" : "Loading applications…"}</p>}
+      <div ref={content} className="tracker-panel-content">
+        {hasCards && children}
+        {busy && !hasCards && <div className="tracker-skeletons" aria-hidden="true">
+          {[0, 1, 2].map(index => <div key={index} className="tracker-skeleton-card"><i /><i /></div>)}
+        </div>}
+        {!busy && !failed && !hasCards && <p className="tracker-empty">{query ? "No matches in this panel" : "No applications"}</p>}
+        {failed && (!hasCards || feed?.error) && <div className="tracker-panel-issue">
+          <span>{hasCards ? "Couldn’t load more cards" : "Applications unavailable"}</span>
+          {feed?.error && onRetry && <button type="button" className="tracker-retry" aria-label={"Retry " + panel.title + " applications"}
+            onClick={() => onRetry(panel.id)}>Retry</button>}
+        </div>}
+        {busy && <div className="tracker-page-status" role="status" aria-label={"Loading " + panel.title + " applications"}>
+          <Spinner size="sm" label={null} /><span>{hasCards ? "Loading more…" : query ? "Searching…" : "Loading applications…"}</span>
+        </div>}
+      </div>
     </div>
     {!folded && <footer className="tracker-panel-footer">
       <button type="button" className="tracker-panel-add" aria-label={"Add application to " + panel.title} onClick={() => onAdd(panel)}>
         <Icon name="plus" size={13} /><span>Add application</span>
       </button>
-      {feed?.error && onRetry ?
-        <button type="button" className="tracker-scroll-cue" aria-label={"Retry " + panel.title + " applications"}
-          title={feed.error} onClick={() => onRetry(panel.id)}>Retry</button>
-        : feed?.loading ? <span className="tracker-page-status" role="status" aria-label={"Loading " + panel.title + " applications"}>
-          <Spinner size="sm" label={null} />Loading…
-        </span> : (down || edges.up) && <button type="button" className="tracker-scroll-cue" onClick={scrollPanel}
-          aria-controls={id} aria-label={down ? "Scroll down in " + panel.title : "Back to top of " + panel.title}
-          title={down ? "More applications below" : "End of panel. Back to top"}>
-          {down ? "Scroll" : "Top"}<Icon name="chevronDown" size={14} />
-        </button>}
     </footer>}
   </>;
 }

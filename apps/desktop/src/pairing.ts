@@ -78,32 +78,52 @@ export function panelForApplication(row: TrackerItem, board: TrackerLayout | nul
     ?? board.lists[0]).id;
 }
 
-/** External IDs belong to an owner. Only an authorized same-profile match can reuse a local UUID. */
-export function trackerItems(local: ApplicationItem[], remote: CareerOsItem[], here: string | null,
-  connection: CareerOsConnection | null | undefined, currentProfile: string | null): TrackerItem[] {
-  const rows = new Map<string, TrackerItem>(local.map(app => [app.id, { id: app.id, company: app.company, role: app.role,
-    stage: app.stage, local: app, resumeLabel: app.resume?.label ?? "No resume attached",
-    otherProfile: false }]));
+/** Resolve source rows with the same local identities and overrides for both display and counts. */
+export function trackerRowMapper(local: ApplicationItem[], here: string | null,
+  connection: CareerOsConnection | null | undefined, currentProfile: string | null) {
+  const localById = new Map(local.map(app => [app.id, app]));
   const localByExternal = new Map(local.filter(app => app.career_os).map(app => [app.career_os!.application_id, app]));
   const admin = connection?.account_type === "admin" || connection?.account_type === "super_admin";
-  for (const item of remote) {
+  return (item: CareerOsItem): TrackerItem => {
     const owner = item.user?.id ?? connection?.user?.id ?? "";
     const otherProfile = !!(item.profile_id ? item.profile_id !== here :
       admin && !currentProfile && owner !== connection?.user?.id);
-    const known = otherProfile ? undefined : (item.pulled && rows.get(item.pulled.application_id)?.local) || localByExternal.get(item.id);
+    const known = otherProfile ? undefined : (item.pulled && localById.get(item.pulled.application_id)) || localByExternal.get(item.id);
     const id = known?.id ?? "hubruby-" + encodeURIComponent(JSON.stringify([owner, item.id]));
     const summary = item.pulled?.tracker ?? known ?? item;
     const stage = STAGES.some(([value]) => value === summary.stage) ? summary.stage as Stage : "applied";
-    rows.set(id, { id, company: summary.company, role: summary.role, stage, local: known, remote: item, otherProfile,
+    return { id, company: summary.company, role: summary.role, stage, local: known, remote: item, otherProfile,
       ownerName: admin && !currentProfile && item.user ? item.user.name || owner : undefined,
       resumeLabel: known?.resume?.label ?? (item.resume === "tailored" ? "HubRuby tailored resume" :
-        item.resume === "base" ? "HubRuby base resume" : "No resume attached") });
+        item.resume === "base" ? "HubRuby base resume" : "No resume attached") };
+  };
+}
+
+export function localTrackerItem(app: ApplicationItem): TrackerItem {
+  return { id: app.id, company: app.company, role: app.role, stage: app.stage, local: app,
+    resumeLabel: app.resume?.label ?? "No resume attached", otherProfile: false };
+}
+
+export function trackerItems(local: ApplicationItem[], remote: CareerOsItem[], here: string | null,
+  connection: CareerOsConnection | null | undefined, currentProfile: string | null): TrackerItem[] {
+  const rows = new Map(local.map(app => [app.id, localTrackerItem(app)]));
+  const map = trackerRowMapper(local, here, connection, currentProfile);
+  for (const source of remote) {
+    const row = map(source);
+    rows.set(row.id, row);
   }
   return Array.from(rows.values());
 }
 
 /** The same word-wise company/role filter is used for the list, its panels and legacy counts. */
-export function filterApplications<T extends Pick<ApplicationItem, "company" | "role">>(list: T[], q: string): T[] {
+export function applicationMatches(q: string) {
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  return list.filter(row => words.every(word => `${row.company} ${row.role}`.toLowerCase().includes(word)));
+  return (row: Pick<ApplicationItem, "company" | "role">) => {
+    const text = (row.company + " " + row.role).toLowerCase();
+    return words.every(word => text.includes(word));
+  };
+}
+
+export function filterApplications<T extends Pick<ApplicationItem, "company" | "role">>(list: T[], q: string): T[] {
+  return list.filter(applicationMatches(q));
 }

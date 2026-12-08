@@ -148,7 +148,7 @@ async def durable_pack_states(conn: Conn, contexts: list[str]) -> dict[str, str]
 APPLICATION_SQL = """
 select a.id, a.company, a.role, a.url, a.source_site, a.stage, a.note, a.created_at,
        a.updated_at, a.resume_version_id as manual_version, a.career_os_application_id,
-       a.pulled_at, a.career_os_hash,
+       a.pulled_at, a.career_os_hash, a.career_os_baseline->>'detail_pending' as detail_pending,
        tp.board_id as tracker_board_id, tp.list_id as tracker_list_id,
        p.rv, v.kind as rv_kind, v.label as rv_label,
        v.status as rv_status, v.source as rv_source, v.application_id as rv_application_id
@@ -210,6 +210,8 @@ async def application_out(
         operation_state=states.get(f"job:{application_id}"),
     )
     if detail:
+        if row["detail_pending"]:
+            out["source_detail_pending"] = True
         out["jd_text"] = await conn.fetchval(
             "select jd_text from app.applications where id = $1", application_id
         )

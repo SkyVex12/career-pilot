@@ -15,6 +15,8 @@ interface BoardProps {
   onAdd: (panel: TrackerPanel) => void;
   feeds?: Record<string, TrackerPanelFeed>;
   unavailable?: boolean;
+  initializing?: boolean;
+  query?: string;
   onRetry?: (panelId: string) => void;
   onApproachEnd?: (panelId: string) => void;
   pending: ReadonlySet<string>;
@@ -44,7 +46,7 @@ export function TrackerBoard(props: BoardProps) {
   return <BoardContent key={id} {...props} storageKey={storageKey} />;
 }
 
-function BoardContent({ applications, board, feeds, unavailable = false, onRetry, onApproachEnd, pending, onOpen, onMove, onAdd, mockAction, storageKey }: BoardProps & { storageKey: string | null }) {
+function BoardContent({ applications, board, feeds, initializing = false, query = "", unavailable = false, onRetry, onApproachEnd, pending, onOpen, onMove, onAdd, mockAction, storageKey }: BoardProps & { storageKey: string | null }) {
   const panels = board?.lists.length ? board.lists : defaultTrackerPanels;
   const [moving, setMoving] = useState<ReadonlyMap<string, string>>(new Map());
   const columns = new Map(panels.map(panel => [panel.id, [] as TrackerItem[]]));
@@ -64,7 +66,7 @@ function BoardContent({ applications, board, feeds, unavailable = false, onRetry
     }
   }, [panels, collapsed, storageKey]);
   const pointer = useRef<{ app: TrackerItem; id: number; x: number; y: number; startX: number; startY: number;
-    offsetX: number; offsetY: number; width: number; dragging: boolean } | null>(null);
+    offsetX: number; offsetY: number; width: number; target: HTMLButtonElement; dragging: boolean } | null>(null);
   const ghost = useRef<HTMLDivElement>(null);
   const suppressClick = useRef<string | null>(null);
   const [dragCard, setDragCard] = useState<TrackerItem | null>(null);
@@ -123,7 +125,9 @@ function BoardContent({ applications, board, feeds, unavailable = false, onRetry
   }, [collapsed, panels]);
 
   function resetDrag() {
+    const drag = pointer.current;
     pointer.current = null;
+    if (drag?.target.hasPointerCapture?.(drag.id)) drag.target.releasePointerCapture(drag.id);
     cancelAnimationFrame(frame.current);
     frame.current = 0;
     setLifted(null);
@@ -194,7 +198,9 @@ function BoardContent({ applications, board, feeds, unavailable = false, onRetry
     if (drag?.id !== event.pointerId) return;
     drag.x = event.clientX; drag.y = event.clientY;
     if (!drag.dragging) {
-      if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 5) return;
+      if (!(event.buttons & 1)) { resetDrag(); return; }
+      if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 8) return;
+      drag.target.setPointerCapture(event.pointerId);
       drag.dragging = true;
       suppressClick.current = focusKey(drag.app);
       setDragCard(drag.app);
@@ -209,8 +215,8 @@ function BoardContent({ applications, board, feeds, unavailable = false, onRetry
     if (!target || !target.matches(".tracker-open, .tracker-grip")) return;
     const rect = event.currentTarget.getBoundingClientRect();
     suppressClick.current = null;
-    target.setPointerCapture(event.pointerId);
-    pointer.current = { app, id: event.pointerId, x: event.clientX, y: event.clientY,
+    if (event.pointerType === "touch" && !target.matches(".tracker-grip")) return;
+    pointer.current = { app, target, id: event.pointerId, x: event.clientX, y: event.clientY,
       startX: event.clientX, startY: event.clientY, offsetX: event.clientX - rect.left,
       offsetY: event.clientY - rect.top, width: rect.width, dragging: false };
   }
@@ -252,9 +258,9 @@ function BoardContent({ applications, board, feeds, unavailable = false, onRetry
         const action = (folded ? "Expand " : "Collapse ") + panel.title + " panel";
         const bodyId = helpId + "-panel-" + index;
         const feed = feeds?.[panel.id];
-        const total = feeds ? feed?.total ?? null : cards.length;
+        const total = feeds || initializing || unavailable ? feed?.total ?? null : cards.length;
         const failed = unavailable || !!feed?.error;
-        const countLabel = total === null ? (failed ? "Count unavailable" : "Calculating total") :
+        const countLabel = total === null ? (failed ? "Count unavailable" : "Loading panel total") :
           `${total.toLocaleString()} application${total === 1 ? "" : "s"}`;
         return <section className="tracker-lane" key={panel.id} data-tracker-panel={panel.id} data-tracker-stage={panel.on_enter_stage}
           aria-label={panel.title} data-collapsed={folded} data-drag-over={over === panel.id}
@@ -269,11 +275,12 @@ function BoardContent({ applications, board, feeds, unavailable = false, onRetry
               aria-expanded={!folded} aria-controls={bodyId} aria-description={countLabel}
               onClick={() => folded ? expand(panel.id) : setCollapsed(current => new Set(current).add(panel.id))}>
               <span className="tracker-panel-title" data-color={panel.color} title={panel.title}>{panel.title}</span>
-              <span className="tracker-count" title={countLabel}>{total === null ? (failed ? "—" : "…") : total.toLocaleString()}</span>
+              <span className="tracker-count" data-pending={total === null && !failed || undefined} title={countLabel} aria-hidden="true">{total === null ? (failed ? "—" : null) : total.toLocaleString()}</span>
               <Icon name="chevronRight" size={14} />
             </button>
           </h2>
-          <TrackerPanelCards id={bodyId} panel={panel} folded={folded} hasCards={!!cards.length} total={total}
+          <TrackerPanelCards id={bodyId} panel={panel} folded={folded} hasCards={!!cards.length} query={query}
+            loading={!!feed?.loading || (initializing && !feed)}
             feed={feed} unavailable={unavailable} onMore={onApproachEnd} onRetry={onRetry} onAdd={onAdd}>
           <ul aria-label={panel.title + " applications"}>{cards.map(app => <li className="tracker-card" key={focusKey(app)}
             data-dragging={dragCard && focusKey(dragCard) === focusKey(app) ? true : undefined}

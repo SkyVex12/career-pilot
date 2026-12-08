@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import { accessRejected, rest, type ApplicationItem, type CareerOsConnection, type CareerOsItem, type CareerOsPage, type Stage,
   type TrackerBoardPage, type TrackerLayout, type WorkspaceRequestScope } from "./api";
-import { defaultTrackerPanels, filterApplications, panelForApplication, trackerItems } from "./pairing";
+import { applicationMatches, defaultTrackerPanels, localTrackerItem, panelForApplication, trackerRowMapper, type TrackerItem } from "./pairing";
+import { legacyPageSize, legacyReadBudget, StageOffsetCount, type LegacyReadBudget } from "./legacyTrackerReads";
 import { useDataActivity } from "./usePolling";
 
 export interface TrackerPanelFeed {
@@ -10,6 +11,7 @@ export interface TrackerPanelFeed {
   complete: boolean;
   error: string | null;
   total: number | null;
+  counting?: boolean;
 }
 export interface TrackerCatalog { local: ApplicationItem[] | null | undefined; here: string | null }
 interface BoardState {
@@ -21,13 +23,14 @@ interface BoardState {
   error: string | null;
 }
 type Stream = { stage: Stage | null; cursor: string | null; started: boolean; complete: boolean;
-  busy: boolean; error: string | null; seen: Set<string> };
+  busy: boolean; error: string | null; seen: Set<string>; offsets?: StageOffsetCount };
 const stream = (stage: Stage | null): Stream => ({ stage, cursor: null, started: false, complete: false,
   busy: false, error: null, seen: new Set() });
 const PAGE = 25;
 const stages: Stage[] = ["offer", "rejected", "interview", "applied"];
 const emptyState = (): BoardState => ({ board: null, items: [], panels: {}, linkedLocalIds: new Set(), loading: true, error: null });
 const unavailable = (failure: unknown) => /\bHTTP (405|501)\b/i.test(String(failure));
+const throttled = (failure: unknown) => /\bHTTP 429\b/i.test(String(failure));
 const revoked = (failure: unknown) => accessRejected(failure) || /\bHTTP 404\b|revoked|not[ _-]?(linked|connected)|no longer accepts|HubRuby connection changed|workspace changed/i.test(String(failure));
 function advance(feed: Stream, next: string | null) {
   if (next && feed.seen.has(next)) throw new Error("HubRuby returned a repeated page.");
@@ -37,6 +40,49 @@ function advance(feed: Stream, next: string | null) {
   feed.started = true;
 }
 const boardIdentity = (layout: TrackerLayout | null | undefined) => JSON.stringify([layout?.id, layout?.version]);
+
+// Update only the source rows present in each legacy page. Re-grouping every previous page
+// after every network response made a large board progressively slower to count.
+class LegacyProjection {
+  readonly groups = new Map<string, { total: number; remote: Map<string, CareerOsItem>; unresolved: number }>();
+  readonly linked = new Set<string>();
+  private previous = new Map<string, { panel: string; unresolved: boolean }>();
+  private matches;
+  private fromSource;
+  constructor(catalog: TrackerCatalog | undefined, private layout: TrackerLayout | null, query: string,
+    connection: CareerOsConnection, scope: WorkspaceRequestScope) {
+    const local = catalog?.local ?? [];
+    this.matches = applicationMatches(query);
+    this.fromSource = trackerRowMapper(local, catalog?.here ?? scope.profile, connection, scope.profile);
+    for (const item of local) this.update(localTrackerItem(item));
+  }
+  source(item: CareerOsItem) { this.update(this.fromSource(item)); }
+  private update(row: TrackerItem) {
+    if (row.remote && row.local) this.linked.add(row.local.id);
+    const old = this.previous.get(row.id);
+    const next = this.matches(row) ? panelForApplication(row, this.layout) : null;
+    if (old) {
+      const group = this.groups.get(old.panel)!;
+      --group.total;
+      if (old.unresolved) --group.unresolved;
+      if (next !== old.panel) group.remote.delete(row.id);
+      this.previous.delete(row.id);
+    }
+    if (next === null) return;
+    const group = this.groups.get(next) ?? { total: 0, remote: new Map<string, CareerOsItem>(), unresolved: 0 };
+    const unresolved = !!row.local?.career_os && !row.remote;
+    ++group.total;
+    if (unresolved) ++group.unresolved;
+    if (row.remote) group.remote.set(row.id, row.remote);
+    this.groups.set(next, group);
+    this.previous.set(row.id, { panel: next, unresolved });
+  }
+}
+
+const cacheLifetime = 5 * 60 * 1000;
+const maxCachedSearchRows = 500;
+const maxCachedDefaultRows = 12_000;
+const maxCachedQueries = 4;
 
 /** A single account, selected profile and search. A view can pause this inventory without losing its cursors. */
 class BoardInventory {
@@ -64,15 +110,49 @@ class BoardInventory {
   private waiting = new Map<string, number>();
   private failure: string | null = null;
   private catalog: TrackerCatalog | undefined;
+  private projection: LegacyProjection | undefined;
+  private verifiedAt = 0;
+  private readonly createdAt = Date.now();
+  private sharedRows = false;
+  private unconfirmedCopies = false;
+  private knownCopies = new Map<string, { key: string; sourceId: string; originalStage: string; company: string; role: string; stage: Stage }>();
+
+  canReuse(now: number) {
+    return !this.failure && now - (this.verifiedAt || this.createdAt) < cacheLifetime &&
+      this.rows.size <= (this.query ? maxCachedSearchRows : maxCachedDefaultRows);
+  }
+  seedFrom(source: BoardInventory) {
+    if (source.query || source.mode !== "complete" || !source.canReuse(Date.now())) return;
+    this.layout = source.layout;
+    this.rows = source.rows;
+    this.sharedRows = true;
+    this.mode = "complete";
+    this.verifiedAt = source.verifiedAt;
+  }
 
   constructor(private scope: WorkspaceRequestScope, private connection: CareerOsConnection, private query: string,
-    private onInvalid: () => void) {}
+    private onInvalid: () => void, private cache: WorkspaceInventory, refresh = false) {
+    this.refreshNeeded = refresh;
+    this.layout = cache.layout;
+    this.emit();
+  }
+  private setLayout(layout: TrackerLayout | null) {
+    this.layout = layout;
+    this.cache.rememberLayout(this, layout);
+  }
   private get panelList() { return this.layout?.lists ?? defaultTrackerPanels; }
   private key(item: CareerOsItem) { return JSON.stringify([item.user?.id ?? this.connection.user?.id ?? null, item.id]); }
   private merge(items: CareerOsItem[], requestedAt: number) {
     for (const row of items) {
       const key = this.key(row);
-      if ((this.rowChanges.get(key) ?? 0) <= requestedAt) this.rows.set(key, row);
+      if ((this.rowChanges.get(key) ?? 0) <= requestedAt) {
+        this.rows.set(key, row);
+        if (row.pulled) {
+          const known = this.knownCopies.get(row.pulled.application_id);
+          if (known?.key !== key || known.originalStage !== row.stage) this.unconfirmedCopies = true;
+        }
+        this.projection?.source(row);
+      }
     }
   }
   private notify(state: BoardState) {
@@ -81,16 +161,35 @@ class BoardInventory {
   }
   private emit() {
     if (this.mode === "stages" || this.mode === "scan" || this.mode === "complete") { this.emitLegacy(); return; }
-    this.notify({ board: this.layout, items: Array.from(this.rows.values()), panels: { ...this.lanes },
+    let panels = { ...this.lanes };
+    if (this.mode === "new" && !this.failure && this.cache.knowsLayout) {
+      panels = Object.fromEntries(this.panelList.map(panel => [panel.id, {
+        total: null, cursor: null, loading: true, counting: true, complete: false, error: null,
+      }]));
+    }
+    this.notify({ board: this.layout, items: Array.from(this.rows.values()), panels,
       linkedLocalIds: this.linked, loading: this.initialBusy || (this.mode === "new" && !this.failure), error: this.failure });
   }
   updateCatalog(catalog?: TrackerCatalog) {
+    if (this.catalog?.local === catalog?.local && this.catalog?.here === catalog?.here && this.projection) return;
+    const before = this.catalog?.local, after = catalog?.local;
+    if (before && after && before !== after && (before.length !== after.length || before.some((a, i) => {
+      const b = after[i];
+      return a.id !== b.id || a.company !== b.company || a.role !== b.role || a.stage !== b.stage ||
+        a.tracker_placement?.list_id !== b.tracker_placement?.list_id || a.tracker_placement?.board_id !== b.tracker_placement?.board_id ||
+        a.career_os?.application_id !== b.career_os?.application_id;
+    }))) this.cache.discardOthers(this);
     this.catalog = catalog;
-    if (this.mode !== "new" && this.mode !== "grouped") this.emitLegacy();
+    this.projection = undefined;
+    if (this.mode !== "new" && this.mode !== "grouped") { this.emitLegacy(); this.schedule(0); }
   }
   activate() {
+    this.cache.select(this.query, this);
+    this.cache.expireLayout(Date.now());
     this.active = true;
-    if (this.mode === "new" && !this.initialBusy && !this.failure) this.schedule(this.query ? 250 : 0);
+    if (this.mode === "new" && !this.cache.knowsLayout && this.layout) { this.layout = null; this.emit(); }
+    if (this.verifiedAt && Date.now() - this.verifiedAt >= cacheLifetime) { this.restart(); return; }
+    if (this.mode === "new" && !this.initialBusy && !this.failure) this.schedule(this.query ? 150 : 0);
     else this.schedule(0);
   }
   pause() { this.active = false; clearTimeout(this.timer); this.timer = undefined; }
@@ -106,52 +205,70 @@ class BoardInventory {
   private clear() {
     ++this.epoch;
     clearTimeout(this.timer); this.timer = undefined;
-    this.rows.clear(); this.rowChanges.clear(); this.totalChanges.clear(); this.lanes = {}; this.panelCursors.clear(); this.linked = new Set();
+    this.rows = new Map(); this.sharedRows = false; this.projection = undefined; this.verifiedAt = 0; this.unconfirmedCopies = false; this.knownCopies.clear();
+    this.rowChanges.clear(); this.totalChanges.clear(); this.lanes = {}; this.panelCursors.clear(); this.linked = new Set();
     this.global = stream(null); this.stageFeeds = []; this.waiting.clear(); this.limits.clear();
     this.layout = null; this.failure = null; this.initialBusy = false; this.mode = "new";
   }
   retire() { this.pause(); this.clear(); }
+  deny(failure: unknown) {
+    this.clear(); this.failure = String(failure); this.emit();
+  }
   accessFailure = (failure: unknown) => {
     if (!revoked(failure)) return;
-    this.clear(); this.failure = String(failure); this.emit(); this.onInvalid();
+    this.cache.denyAll(this, failure);
+    this.onInvalid();
   };
   private async bootstrap(refresh = false) {
     if (this.initialBusy || !this.active) return;
+    const throttle = this.cache.budget.delayForThrottle();
+    if (throttle > 0) { this.schedule(throttle); return; }
     const epoch = this.epoch, requestedAt = this.change;
     refresh ||= this.refreshNeeded;
     this.refreshNeeded = false;
     this.initialBusy = true; this.failure = null; this.emit();
     try {
       let legacySeed: CareerOsPage | undefined;
-      try {
+      if (!this.cache.flatOnly()) try {
         const result = await rest.trackerBoard({ q: this.query, limit: PAGE }, this.scope, refresh);
         if (epoch !== this.epoch) return;
         if (result && "panels" in result && result.panels) {
-          this.layout = result.board?.lists.length ? result.board : null;
+          this.setLayout(result.board?.lists.length ? result.board : null);
           for (const panel of this.panelList) {
             if (!result.panels[panel.id]) throw new Error("HubRuby did not return the requested panels.");
             this.applyPanel(panel.id, result, requestedAt);
           }
-          this.mode = "grouped";
+          this.mode = "grouped"; this.verifiedAt = Date.now();
           return;
         }
-        if (result && "items" in result && Array.isArray(result.items)) legacySeed = result;
+        if (result && "items" in result && Array.isArray(result.items)) {
+          legacySeed = result; this.cache.flatResponse(); this.cache.budget.note();
+        }
         else throw new Error("HubRuby returned an invalid application inventory.");
       } catch (error) {
         if (epoch !== this.epoch) return;
         if (!unavailable(error)) throw error;
+        this.cache.flatResponse();
+        this.cache.budget.note();
+        if (/count budget reached/i.test(String(error))) this.cache.budget.providerBudgetUsed();
       }
       // Every supported legacy CoRuby version has a scoped global inventory. Its first page also identifies its layout.
       if (!legacySeed && !this.active) return;
-      const first = legacySeed ?? await rest.searchCareerOs({ q: this.query, limit: 50, include_board: true }, this.scope, refresh);
+      if (!legacySeed) {
+        const wait = this.cache.budget.reserve(true);
+        if (wait > 0) { this.schedule(wait); return; }
+      }
+      const first = legacySeed ?? await rest.searchCareerOs({ q: this.query, limit: legacyPageSize, include_board: true }, this.scope, refresh);
       if (epoch !== this.epoch) return;
-      this.layout = first.board?.lists.length ? first.board : null;
+      this.setLayout(first.board?.lists.length ? first.board : null);
       this.merge(first.items, requestedAt); advance(this.global, first.next_cursor ?? null);
       this.mode = this.global.complete ? "complete" : "stages";
+      this.verifiedAt = Date.now();
       if (this.mode === "stages") this.stageFeeds = stages.map(stream);
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (revoked(error)) { this.accessFailure(error); return; }
+      if (throttled(error)) { this.cache.budget.throttled(error); this.schedule(this.cache.budget.delayForThrottle()); return; }
       this.failure = String(error);
     } finally {
       if (epoch === this.epoch) { this.initialBusy = false; this.emit(); this.schedule(0); }
@@ -187,88 +304,136 @@ class BoardInventory {
       this.lanes[id] = { ...this.lanes[id], loading: false, error: String(error) };
     } finally { if (epoch === this.epoch) { feed.busy = false; this.emit(); } }
   }
-  private restart() { this.clear(); this.refreshNeeded = true; this.emit(); if (this.active) void this.bootstrap(true); }
-  refreshBoard = () => this.restart();
-  private pump() {
-    if (!this.active) return;
-    if (this.mode === "scan") {
-      if (!this.global.busy && !this.global.complete && !this.global.error) void this.legacyPage(this.global);
-      return;
-    }
-    if (this.mode !== "stages") return;
-    const feeds = this.stageFeeds;
-    const pending = feeds.filter(s => !s.busy && !s.complete && !s.error);
-    const requested = this.panelList.find(p => this.waiting.has(p.id))?.on_enter_stage;
-    pending.sort((a, b) => Number(a.started) - Number(b.started) ||
-      Number(b.stage === requested) - Number(a.stage === requested) || a.seen.size - b.seen.size);
-    for (const feed of pending.slice(0, Math.max(0, 2 - feeds.filter(s => s.busy).length))) void this.legacyPage(feed);
+  private restart() {
+    this.cache.discardOthers(this);
+    this.clear();
+    this.layout = this.cache.layout;
+    this.refreshNeeded = true; this.emit(); if (this.active) void this.bootstrap(true);
   }
-  private async legacyPage(feed: Stream) {
+  refreshBoard = () => this.restart();
+  private canCountOffsets() {
+    // The flat API can count a source stage directly only when its members are exactly this panel's.
+    return !this.layout && !this.unconfirmedCopies && !!this.catalog?.local &&
+      this.catalog.local.every(row => {
+        if (!row.career_os) return true;
+        const known = this.knownCopies.get(row.id);
+        return known?.sourceId === row.career_os.application_id && known.company === row.company &&
+          known.role === row.role && known.stage === row.stage;
+      }) && !/[%_]/.test(this.query) &&
+      (this.connection.account_type === "user" || !!this.scope.profile);
+  }
+  private offsetAdjustment(panel: string) {
+    const matches = applicationMatches(this.query);
+    let delta = 0;
+    // These source rows were observed in this scoped result before they were materialized or moved.
+    for (const copy of this.knownCopies.values()) {
+      if (copy.originalStage === panel) --delta;
+      if (copy.stage === panel && matches(copy)) ++delta;
+    }
+    return delta;
+  }
+  private pump() {
+    if (!this.active || (this.mode !== "scan" && this.mode !== "stages")) return;
+    const feeds = this.mode === "scan" ? [this.global] : this.stageFeeds;
+    const room = 2 - feeds.filter(s => s.busy).length;
+    if (room <= 0) return;
+    const requestedStages = new Set(this.panelList.filter(p => this.waiting.has(p.id)).map(p => p.on_enter_stage));
+    const demanded = (s: Stream) => this.waiting.size > 0 &&
+      (this.mode === "scan" || requestedStages.has(null) || requestedStages.has(s.stage));
+    const fast = this.canCountOffsets();
+    const pending = feeds.filter(s => !s.busy && !s.complete && !s.error &&
+      (demanded(s) || !fast || s.offsets?.result == null));
+    pending.sort((a, b) => Number(demanded(b)) - Number(demanded(a)) || Number(a.started) - Number(b.started) || a.seen.size - b.seen.size);
+    for (const feed of pending.slice(0, room)) {
+      const userRead = !feed.started || demanded(feed);
+      const delay = this.cache.budget.reserve(userRead);
+      if (delay > 0) { this.schedule(delay); continue; }
+      const probe = !userRead && fast && feed.offsets?.valid ? feed.offsets : undefined;
+      void this.legacyPage(feed, probe);
+    }
+  }
+  private async legacyPage(feed: Stream, probe?: StageOffsetCount) {
     const epoch = this.epoch, mode = this.mode, requestedAt = this.change;
+    const initial = !feed.started, cursor = probe ? String(probe.page * legacyPageSize) : feed.cursor;
     feed.busy = true;
     try {
-      const page = await rest.searchCareerOs({ q: this.query, limit: 50, stage: feed.stage ?? undefined,
-        cursor: feed.cursor, include_board: true }, this.scope, !!feed.error);
+      const page = await rest.searchCareerOs({ q: this.query, limit: legacyPageSize, stage: feed.stage ?? undefined,
+        cursor, include_board: true }, this.scope, !!feed.error);
       if (epoch !== this.epoch || this.mode !== mode) return;
       if (boardIdentity(this.layout) !== boardIdentity(page.board)) { this.restart(); return; }
       if (feed.stage && page.items.some(item => item.stage !== feed.stage)) { this.useGlobalScan(); return; }
+      this.verifiedAt = Date.now(); this.cache.rememberLayout(this, this.layout);
+      if (probe) {
+        if (page.items.some(item => item.pulled && this.knownCopies.get(item.pulled.application_id)?.key !== this.key(item))) {
+          this.unconfirmedCopies = true;
+        }
+        probe.accept(page.items.length, page.next_cursor ?? null);
+        if (probe.valid && cursor === feed.cursor) {
+          advance(feed, page.next_cursor ?? null); this.merge(page.items, requestedAt);
+          if (this.stageFeeds.every(s => s.complete)) this.mode = "complete";
+        }
+        return;
+      }
       advance(feed, page.next_cursor ?? null); this.merge(page.items, requestedAt);
-      if ((mode === "scan" && feed.complete) || (mode === "stages" && this.stageFeeds.every(s => s.complete))) this.mode = "complete";
+      if (initial && feed.stage && page.items.length === legacyPageSize && page.next_cursor === String(legacyPageSize)) {
+        feed.offsets = new StageOffsetCount();
+      }
+      if ((mode === "scan" && feed.complete) || (mode === "stages" && this.stageFeeds.every(s => s.complete))) {
+        this.mode = "complete";
+      }
     } catch (error) {
       if (epoch !== this.epoch || this.mode !== mode) return;
-      if (feed.stage && (unavailable(error) || /\bHTTP (400|422)\b/.test(String(error)))) { this.useGlobalScan(); return; }
+      if (throttled(error)) { this.cache.budget.throttled(error); return; }
       if (revoked(error)) { this.accessFailure(error); return; }
+      if (probe) { probe.valid = false; return; } // Opaque or unsupported offsets continue through actual page cursors.
+      if (feed.stage && (unavailable(error) || /\bHTTP (400|422)\b/.test(String(error)))) { this.useGlobalScan(); return; }
       feed.error = String(error);
     } finally {
       feed.busy = false;
-      if (epoch === this.epoch) {
-        this.emit();
-        this.schedule(this.stageFeeds.some(s => !s.started && !s.error) && this.mode === "stages" ? 0 : 175);
-      }
+      if (epoch === this.epoch) { this.emit(); this.schedule(0); }
     }
   }
   private useGlobalScan() { this.mode = "scan"; this.stageFeeds = []; this.schedule(0); }
   private legacyGroups() {
-    const merged = trackerItems(this.catalog?.local ?? [], Array.from(this.rows.values()), this.catalog?.here ?? this.scope.profile,
-      this.connection, this.scope.profile);
-    const groups = new Map<string, { total: number; remote: CareerOsItem[] }>();
-    for (const row of filterApplications(merged, this.query)) {
-      const id = panelForApplication(row, this.layout), group = groups.get(id) ?? { total: 0, remote: [] };
-      ++group.total; if (row.remote) group.remote.push(row.remote);
-      groups.set(id, group);
+    if (!this.projection) {
+      this.projection = new LegacyProjection(this.catalog, this.layout, this.query, this.connection, this.scope);
+      for (const row of this.rows.values()) this.projection.source(row);
     }
-    const linked = new Set(merged.flatMap(row => row.local && row.remote ? [row.local.id] : []));
-    const unverified = new Set(filterApplications(merged, this.query).filter(row => row.local?.career_os && !row.remote)
-      .map(row => panelForApplication(row, this.layout)));
-    return { groups, linked, unverified };
+    return this.projection;
   }
   private emitLegacy() {
-    const { groups, linked, unverified } = this.legacyGroups();
+    const { groups, linked } = this.legacyGroups();
     const panels: Record<string, TrackerPanelFeed> = {}, items: CareerOsItem[] = [];
     const singleProfile = this.connection.account_type === "user" || !!this.scope.profile;
     for (const panel of this.panelList) {
-      const group = groups.get(panel.id), remote = group?.remote ?? [];
+      const group = groups.get(panel.id), available = group?.remote.size ?? 0;
       const cap = this.limits.get(panel.id) ?? PAGE;
       const canonical = !this.layout && singleProfile;
       const source = this.mode === "scan" ? this.global : canonical ? this.stageFeeds.find(s => s.stage === panel.id) : undefined;
-      const counted = this.mode === "complete" || (!!source?.complete && !unverified.has(panel.id));
+      const counted = this.mode === "complete" || (!!source?.complete && !group?.unresolved);
       const error = source?.error ?? (this.mode === "stages" && !canonical ? this.stageFeeds.find(s => s.error)?.error : null) ?? null;
-      const complete = counted && remote.length <= cap;
+      const offsetTotal = !counted && this.canCountOffsets() ? source?.offsets?.result : null;
+      const total = offsetTotal != null ? offsetTotal + (group?.total ?? 0) - available + this.offsetAdjustment(panel.id)
+        : counted && this.catalog?.local ? group?.total ?? 0 : null;
+      const complete = counted && available <= cap;
       const waiting = this.waiting.get(panel.id);
-      if (waiting !== undefined && (remote.length > waiting || counted || error)) this.waiting.delete(panel.id);
-      panels[panel.id] = { total: counted && this.catalog?.local ? group?.total ?? 0 : null,
-        cursor: complete ? null : "legacy:" + cap + ":" + Math.min(cap, remote.length),
-        complete, loading: !error && (this.waiting.has(panel.id) || (!remote.length && !counted)), error };
-      items.push(...remote.slice(0, cap));
+      if (waiting !== undefined && (available > waiting || counted || error)) this.waiting.delete(panel.id);
+      panels[panel.id] = { total,
+        cursor: complete ? null : "legacy:" + cap + ":" + Math.min(cap, available),
+        complete, counting: !error && total === null, loading: !error && (this.waiting.has(panel.id) || (!available && !counted)), error };
+      if (group) {
+        let shown = 0;
+        for (const row of group.remote.values()) { if (shown++ >= cap) break; items.push(row); }
+      }
     }
-    this.notify({ board: this.layout, items, panels, linkedLocalIds: linked, loading: this.initialBusy, error: this.failure });
+    this.notify({ board: this.layout, items, panels, linkedLocalIds: new Set(linked), loading: this.initialBusy, error: this.failure });
   }
   more = (id?: string) => {
     if (!id || !this.active) return;
     if (this.mode === "grouped") { void this.loadPanel(id, false); return; }
     const lane = this.state.panels[id];
     if (!lane || lane.complete || lane.error || this.waiting.has(id)) return;
-    const count = this.legacyGroups().groups.get(id)?.remote.length ?? 0, cap = this.limits.get(id) ?? PAGE;
+    const count = this.legacyGroups().groups.get(id)?.remote.size ?? 0, cap = this.limits.get(id) ?? PAGE;
     if (count <= cap) this.waiting.set(id, count);
     this.limits.set(id, Math.max(cap, count > cap ? cap + PAGE : count + PAGE));
     this.emitLegacy(); this.pump();
@@ -281,17 +446,23 @@ class BoardInventory {
     this.emit(); this.pump();
   };
   saved = (source: CareerOsItem, local: ApplicationItem, refreshed: boolean) => {
+    this.cache.discardOthers(this);
     const key = this.key(source), row = this.rows.get(key);
     if (!row) return;
+    if (this.sharedRows) { this.rows = new Map(this.rows); this.sharedRows = false; }
+    this.knownCopies.set(local.id, { key, sourceId: row.id, originalStage: row.stage, company: local.company, role: local.role, stage: local.stage });
     this.rowChanges.set(key, ++this.change);
     this.rows.set(key, { ...row, pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? local.updated_at,
       changed: !refreshed && !!row.pulled?.changed, tracker: { company: local.company, role: local.role, stage: local.stage,
         tracker_placement: local.tracker_placement } } });
+    this.projection?.source(this.rows.get(key)!);
     if (this.mode === "grouped" && !this.linked.has(local.id)) this.linked = new Set([...this.linked, local.id]);
     this.emit();
   };
   adjustPanelCounts = (from: string | null, to: string | null) => {
-    if (from === to || this.mode !== "grouped") return;
+    if (from === to) return;
+    this.cache.discardOthers(this);
+    if (this.mode !== "grouped") return;
     for (const [id, delta] of [[from, -1], [to, 1]] as const) {
       const lane = id && this.lanes[id];
       if (id && lane && lane.total !== null) {
@@ -303,18 +474,81 @@ class BoardInventory {
   };
 }
 
+/** Lives with the signed-in Tracker workspace. No rows, searches or panel labels are persisted. */
+class WorkspaceInventory {
+  private queries = new Map<string, BoardInventory>();
+  private selected: BoardInventory | undefined;
+  private verifiedLayoutAt = 0;
+  knowsLayout = false;
+  layout: TrackerLayout | null = null;
+  readonly budget: LegacyReadBudget;
+  private flatUntil = 0;
+  constructor(private scope: WorkspaceRequestScope, private connection: CareerOsConnection, private onInvalid: () => void) {
+    this.budget = legacyReadBudget(scope.accountScope, connection.user?.id ?? null);
+  }
+  flatOnly() { return Date.now() < this.flatUntil || this.budget.avoidExpensiveBootstrap(); }
+  flatResponse() { this.flatUntil = Date.now() + 60_000; }
+  expireLayout(now: number) {
+    if (this.knowsLayout && now - this.verifiedLayoutAt >= cacheLifetime) { this.knowsLayout = false; this.layout = null; }
+  }
+  forQuery(query: string) {
+    const now = Date.now(), hadLayout = this.knowsLayout;
+    this.expireLayout(now);
+    const cached = this.queries.get(query);
+    if (cached?.canReuse(Date.now())) {
+      this.queries.delete(query); this.queries.set(query, cached);
+      return cached;
+    }
+    cached?.retire();
+    const store = new BoardInventory(this.scope, this.connection, query, this.onInvalid, this, !!cached || (hadLayout && !this.knowsLayout));
+    const base = this.queries.get("");
+    if (query && base) store.seedFrom(base);
+    this.queries.set(query, store);
+    for (const [key, entry] of this.queries) {
+      if (key !== query && (!entry.canReuse(Date.now()) || (key && this.queries.size > maxCachedQueries))) {
+        entry.retire(); this.queries.delete(key);
+      }
+    }
+    return store;
+  }
+  select(query: string, store: BoardInventory) {
+    this.selected = store;
+    this.queries.set(query, store);
+  }
+  rememberLayout(source: BoardInventory, layout: TrackerLayout | null) {
+    if (this.selected !== source) return;
+    if (this.knowsLayout && boardIdentity(this.layout) !== boardIdentity(layout)) this.discardOthers(source);
+    this.knowsLayout = true;
+    this.verifiedLayoutAt = Date.now();
+    this.layout = layout;
+  }
+  discardOthers(current: BoardInventory) {
+    for (const [key, store] of this.queries) if (store !== current) { store.retire(); this.queries.delete(key); }
+  }
+  denyAll(source: BoardInventory, failure: unknown) {
+    this.knowsLayout = false; this.layout = null;
+    for (const store of new Set([source, ...this.queries.values()])) store.deny(failure);
+  }
+  retire() {
+    for (const store of this.queries.values()) store.retire();
+    this.queries.clear(); this.knowsLayout = false; this.layout = null; this.selected = undefined;
+  }
+}
+
 export function useTrackerBoardInventory(active: boolean, connection: CareerOsConnection | null | undefined,
   scope: WorkspaceRequestScope | undefined, text: string, onInvalid: () => void, catalog?: TrackerCatalog) {
   const account = scope?.accountScope, profile = scope?.profile ?? null;
-  const source = useMemo(() => new BoardInventory({ accountScope: account ?? "", profile },
-    connection ?? { available: false, connected: false }, text.trim().slice(0, 200), onInvalid),
+  const cache = useMemo(() => new WorkspaceInventory({ accountScope: account ?? "", profile },
+    connection ?? { available: false, connected: false }, onInvalid),
     // Identity fields cover the entire selected authority, while labels do not affect its results.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [account, profile, connection?.connected, connection?.account_type, connection?.user?.id, text.trim().slice(0, 200), onInvalid]);
+    [account, profile, connection?.connected, connection?.account_type, connection?.user?.id, onInvalid]);
+  const query = text.trim().slice(0, 200);
+  const source = useMemo(() => cache.forQuery(query), [cache, query]);
   const enabled = useDataActivity(active && !!scope && !!connection?.connected);
-  useLayoutEffect(() => () => source.retire(), [source]);
+  useLayoutEffect(() => () => cache.retire(), [cache]);
   useLayoutEffect(() => { source.updateCatalog(catalog); }, [source, catalog?.local, catalog?.here]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!enabled) return;
     source.activate();
     return () => source.pause();

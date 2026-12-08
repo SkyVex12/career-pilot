@@ -1,20 +1,20 @@
 // Dialogs (Radix: focus trap, Esc, focus returned on close) and toasts (a live region).
 import * as AlertDialog from "@radix-ui/react-alert-dialog";
 import * as RadixDialog from "@radix-ui/react-dialog";
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button, cx } from "./Button";
 import { Input } from "./Field";
 import { NotificationScope, SessionNotificationsQuiet } from "./NotificationScope";
 
 /** Remembers what had focus when a dialog opened, and gives it back when it closes (the dialogs
  * open from our own buttons, not from a Radix trigger). */
-function useReturnFocus(open: boolean) {
+function useReturnFocus(open: boolean, target?: RefObject<HTMLElement | null>) {
   const opener = useRef<HTMLElement | null>(null);
   useEffect(() => {
     if (open) opener.current = document.activeElement as HTMLElement | null;
   }, [open]);
   return (e: Event) => {
-    const el = opener.current;
+    const el = target?.current ?? opener.current;
     if (el && el.isConnected) {
       e.preventDefault();
       el.focus();
@@ -88,6 +88,7 @@ export function ConfirmDialog({
   title,
   children,
   confirmLabel,
+  returnFocusRef,
   cancelLabel = "Cancel",
   danger = true,
   typed,
@@ -100,6 +101,7 @@ export function ConfirmDialog({
   title: ReactNode;
   children?: ReactNode;
   confirmLabel: string;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   cancelLabel?: string;
   danger?: boolean;
   typed?: string;
@@ -115,7 +117,7 @@ export function ConfirmDialog({
   const busy = pending !== null;
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const returnFocus = useReturnFocus(open);
+  const returnFocus = useReturnFocus(open, returnFocusRef);
   const ok = !typed || text.trim().toLowerCase() === typed.trim().toLowerCase();
   const change = (o: boolean) => {
     if (busy) return;

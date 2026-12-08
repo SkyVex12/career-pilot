@@ -63,6 +63,30 @@ it("uses every configured list in order and honors HubRuby placements independen
   expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Pair interview")).toBeVisible();
 });
 
+it("keeps the same configured panels, collapsed rails and horizontal position through search and zero results", async () => {
+  setup();
+  let finish!: (value: ReturnType<typeof grouped>) => void;
+  ipc.api("GET", sourcePath, path => params(path).get("q") === "absent"
+    ? new Promise(resolve => { finish = resolve; })
+    : grouped({ phone: lanePage([source("harbor", "Harbor", { board_list_id: "phone", stage: "interview" })]) }, teamBoard));
+  render(tree());
+  await screen.findByRole("button", { name: "Harbor Engineer" });
+  const strip = screen.getByRole("group", { name: "Application board" });
+  const lane = within(strip).getByRole("region", { name: "Phone screen" });
+  await userEvent.click(within(strip).getByRole("button", { name: "Collapse On hold panel" }));
+  strip.scrollLeft = 80;
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "absent" } });
+  expect(screen.getByRole("group", { name: "Application board" })).toBe(strip);
+  expect(within(lane).getByRole("status", { name: "Loading Phone screen applications" })).toBeVisible();
+  expect(within(lane).queryByText("Harbor")).toBeNull();
+  await waitFor(() => expect(finish).toBeDefined());
+  await act(async () => { finish(grouped({}, teamBoard)); });
+  expect(within(lane).getByText("No matches in this panel")).toBeVisible();
+  expect(within(strip).getByRole("button", { name: "Expand On hold panel" })).toHaveAttribute("aria-expanded", "false");
+  expect(within(strip).getByRole("region", { name: "Phone screen" })).toBe(lane);
+  expect(strip.scrollLeft).toBe(80);
+});
+
 it("moves a card by keyboard to another list with the same stage and then to a preserve-stage list", async () => {
   setup();
   const item = { ...prepared(), stage: "interview" as const };
@@ -375,7 +399,7 @@ it("materializes only the selected role for stage changes and patches its verifi
 it("distinguishes pending and failed account-link discovery from an empty tracker", async () => {
   setup(); const retry = vi.fn();
   const view = render(tree({ hubRubyConnection: null }));
-  expect(await screen.findByText("Checking the HubRuby connection…")).toBeVisible();
+  expect(await within(screen.getByRole("region", { name: "Applied" })).findByRole("status", { name: "Loading Applied applications" })).toBeVisible();
   expect(screen.queryByText("No applications yet")).toBeNull();
   view.rerender(tree({ hubRubyConnection: null, hubRubyLinkError: "Cannot reach the server", onRetryHubRubyLink: retry }));
   await userEvent.click(screen.getByRole("button", { name: "Retry connection" }));

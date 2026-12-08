@@ -2,6 +2,7 @@ import { Practice, type PracticeEntry } from "./Practice";
 import { openAsk } from "./Ask";
 import { useTrackerHubApplications } from "./CareerOs";
 import { ProfileContext } from "./profiles";
+import { ApplicationDrawer, PostingLink } from "./ApplicationDrawer";
 import { TrackerBoard } from "./TrackerBoard";
 import { useTrackerScrollPaging } from "./trackerScroll";
 import { MotionDisclosure } from "./ui/MotionDisclosure";
@@ -10,7 +11,7 @@ import { listen } from "@tauri-apps/api/event";
 // version (ARCHITECTURE.md, "Resume versions"); created in CoRuby or linked through HubRuby. The
 // application workspace keeps each role, resume and interview context together.
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, rest, POLL_READ, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage, type TrackerPanel } from "./api";
+import { api, rest, POLL_READ, accessRejected, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage, type TrackerPanel } from "./api";
 import { STAGES, defaultTrackerPanels, filterApplications, trackerItems, panelForApplication, type TrackerItem, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
 import { upcoming } from "./catalog";
 import { RenameResume, statusTone } from "./Resumes";
@@ -170,6 +171,13 @@ function MockInterviewButton({ running, onStart, iconLabel }: {
   </span>;
 }
 
+function missingOpenRoute(error: unknown) {
+  return /^(?:Error:\s*)?Not Found\s*\(HTTP 404\)\s*$/i.test(String(error));
+}
+function lostSourceAccess(error: unknown) {
+  return !missingOpenRoute(error) && (accessRejected(error) || /\bHTTP 404\b|revoked|no longer accepts|not[ _-]?(linked|connected)/i.test(String(error)));
+}
+
 type PanelDestination = { panel: TrackerPanel; boardId: string | null };
 
 export function Applications({
@@ -217,18 +225,25 @@ export function Applications({
   const origin = useRef<HTMLButtonElement | null>(null);
   const search = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => { if (focus) setSelected(focus.id); }, [focus]);
+  useEffect(() => {
+    if (!focus) return;
+    ++navigation.current;
+    setPreview(null);
+    setSelected(focus.id);
+  }, [focus?.id, focus?.n]);
   const [openedDetail, setOpenedDetail] = useState<ApplicationDetail | null>(null);
-  const { here } = useContext(ProfileContext);
+  const { here, profiles } = useContext(ProfileContext);
   const localData = useMemo(() => ({ local: applications, here: here ?? workspaceScope?.profile ?? null }),
     [applications, here, workspaceScope?.profile]);
-  const hub = useTrackerHubApplications(active && !practicing && !selected, hubRubyConnection, workspaceScope, q, onRetryHubRubyLink, view, localData);
-  const [preview, setPreview] = useState<{ id: string; scope: string; issue?: string } | null>(null);
+  const hub = useTrackerHubApplications(active && !practicing, hubRubyConnection, workspaceScope, q, onRetryHubRubyLink, view, localData);
+  const [preview, setPreview] = useState<{ id: string; scope: string; issue?: "unavailable" | "workspace" | "server-version" | "rate-limit" } | null>(null);
+  const detailRequests = useRef(new Map<string, ReturnType<typeof resolveRow>>());
   const lifetime = useRef(0);
   const navigation = useRef(0);
   useLayoutEffect(() => {
     stageWrites.current.clear();
     setPendingStages(previous => previous.size ? new Set() : previous);
+    setPreview(current => !active || !current ? null : current.issue ? current : { ...current, issue: "unavailable" });
     return () => { ++lifetime.current; ++navigation.current; };
   }, [active, running, workspaceScope?.accountScope, workspaceScope?.profile, hubRubyConnection?.connected, hubRubyConnection?.user?.id]);
   const visible = useMemo(() => {
@@ -237,38 +252,61 @@ export function Applications({
     return trackerItems(local, hub.items, localData.here, hubRubyConnection, workspaceScope?.profile ?? null);
   }, [applications, hub.items, hub.linkedLocalIds, localData.here, hubRubyConnection, workspaceScope?.profile]);
   const previewRow = active && preview?.scope === hub.key ? visible.find(row => row.id === preview.id) : undefined;
+  const selectedRow = selected ? visible.find(row => row.local?.id === selected) : undefined;
+  const verifiedOwner = selectedRow?.remote?.user?.id ?? profiles.find(profile => profile.id === here)?.career_os_user_id
+    ?? (hubRubyConnection?.account_type === "user" ? hubRubyConnection.user?.id : undefined);
 
-  async function resolveRow(row: TrackerItem, includeMaterials = true) {
+  async function resolveRow(row: TrackerItem, includeMaterials = true, companyHint?: string) {
     if (row.local && !row.otherProfile && (!row.remote || !includeMaterials)) return { application: row.local, foreign: null, detail: null };
     const owner = row.remote?.user?.id ?? (hubRubyConnection?.account_type === "user" ? hubRubyConnection.user?.id : undefined);
     if (!row.remote || !workspaceScope || !owner) throw new Error("The linked application's workspace is unavailable.");
     const epoch = lifetime.current;
     let detail: ApplicationDetail & { profile_id: string };
-    try { detail = await rest.openCareerOs(row.remote.id, owner, workspaceScope, includeMaterials); }
+    try { detail = await rest.openCareerOs(row.remote.id, owner, workspaceScope, includeMaterials, companyHint); }
     catch (failure) {
-      if (!row.local || row.otherProfile || epoch !== lifetime.current) throw failure;
-      hub.accessFailure(failure);
+      if (!row.local || row.otherProfile || epoch !== lifetime.current || lostSourceAccess(failure)) throw failure;
       toast({ tone: "info", text: "Using the saved CoRuby copy. HubRuby could not refresh this application." });
       return { application: row.local, foreign: null, detail: null };
     }
     const foreign = row.otherProfile || (here != null && detail.profile_id !== here) ? detail.profile_id : null;
     return { application: detail, foreign, detail };
   }
+  function readDetails(row: TrackerItem, companyHint?: string) {
+    // Closing and reopening the same card can reuse its authorized read. Separate scopes never share a request.
+    const key = JSON.stringify([lifetime.current, row.id]);
+    let pending = detailRequests.current.get(key);
+    if (!pending) {
+      const request = resolveRow(row, true, companyHint);
+      detailRequests.current.set(key, request);
+      void request.finally(() => detailRequests.current.delete(key)).catch(() => {});
+      pending = request;
+    }
+    return pending;
+  }
   function setPending(id: string, pending: boolean) {
     if (pending) stageWrites.current.add(id);
     else stageWrites.current.delete(id);
     setPendingStages(new Set(stageWrites.current));
   }
-  async function activate(row: TrackerItem, action: "detail" | "mock", button?: HTMLButtonElement) {
+  async function activate(row: TrackerItem, action: "detail" | "mock", button?: HTMLButtonElement, companyHint?: string) {
     if (!active || stageWrites.current.has(row.id) || (action === "mock" && running)) return;
-    if (row.otherProfile && running) { toast({ tone: "info", text: "Finish the current session to switch workspaces." }); return; }
     if (button) origin.current = button;
     const ticket = ++navigation.current;
-    if (action === "detail" && row.remote && !row.local) setPreview({ id: row.id, scope: hub.key });
+    if (action === "detail") {
+      if (!row.remote && row.local) {
+        setOpenedDetail(null);
+        setPreview(null);
+        setSelected(row.local.id);
+        return;
+      }
+      const cannotSwitch = row.otherProfile && (running || !onHubRubyOpen);
+      setPreview({ id: row.id, scope: hub.key, issue: cannotSwitch ? "workspace" : undefined });
+      if (cannotSwitch) return;
+    }
     const epoch = lifetime.current;
-    setPending(row.id, true);
+    if (action === "mock") setPending(row.id, true);
     try {
-      const { application, detail, foreign } = await resolveRow(row);
+      const { application, detail, foreign } = await readDetails(row, companyHint);
       if (epoch !== lifetime.current || ticket !== navigation.current) return;
       setPreview(null);
       if (foreign) {
@@ -276,20 +314,26 @@ export function Applications({
         if (!onHubRubyOpen) throw new Error("Switch to the application's workspace to open it.");
         onHubRubyOpen(foreign, { id: application.id, role: application.role, action });
       } else {
-        if (detail) includeApplication(detail);
+        if (detail) {
+          if (row.remote && (!row.remote.pulled || row.remote.pulled.changed || row.remote.pulled.application_id !== detail.id)) {
+            hub.saved(row.remote, detail, !detail.source_detail_pending);
+          }
+          includeApplication(detail);
+        }
         if (action === "mock") launchMock(application);
         else { setOpenedDetail(detail); setSelected(application.id); }
       }
     } catch (failure) {
-      if (epoch === lifetime.current && row.remote) hub.accessFailure(failure);
+      if (epoch === lifetime.current && row.remote && !missingOpenRoute(failure)) hub.accessFailure(failure);
       if (epoch !== lifetime.current || ticket !== navigation.current) return;
-      if (action === "detail" && row.remote && /HTTP 5\d\d|network|timed? ?out|could not be reached|failed to fetch/i.test(String(failure))) {
-        setPreview({ id: row.id, scope: hub.key, issue: String(failure) });
+      if (action === "detail" && row.remote && (missingOpenRoute(failure) || /HTTP (?:408|429|5\d\d)\b|network|timed? ?out|could not be reached|failed to fetch/i.test(String(failure)))) {
+        const issue = missingOpenRoute(failure) ? "server-version" : /HTTP 429\b/.test(String(failure)) ? "rate-limit" : "unavailable";
+        setPreview({ id: row.id, scope: hub.key, issue });
       } else {
         setPreview(null);
         toast({ tone: "error", text: "Could not open " + row.company + ". " + String(failure) });
       }
-    } finally { if (epoch === lifetime.current) setPending(row.id, false); }
+    } finally { if (action === "mock" && epoch === lifetime.current) setPending(row.id, false); }
   }
   async function moveToPanel(row: TrackerItem, panel: TrackerPanel) {
     if (!active || row.otherProfile || panelForApplication(row, hub.board) === panel.id || stageWrites.current.has(row.id)) return;
@@ -309,7 +353,7 @@ export function Applications({
       hub.adjustPanelCounts(panelForApplication(row, hub.board), panel.id);
       toast({ tone: "success", text: updated.role + " at " + updated.company + " moved to " + panel.title + "." });
     } catch (failure) {
-      if (epoch === lifetime.current && row.remote) hub.accessFailure(failure);
+      if (epoch === lifetime.current && row.remote && !missingOpenRoute(failure)) hub.accessFailure(failure);
       if (epoch === lifetime.current) toast({ tone: "error", text: "Could not change the stage for " + row.company + ". " + String(failure) });
     } finally { if (epoch === lifetime.current) setPending(row.id, false); }
   }
@@ -319,7 +363,12 @@ export function Applications({
     setPreview(null);
     setSelected(null);
     setOpenedDetail(null);
-    requestAnimationFrame(() => (origin.current?.isConnected ? origin.current : search.current)?.focus());
+  };
+  const restoreCardFocus = () => {
+    requestAnimationFrame(() => {
+      const target = origin.current?.isConnected && !origin.current.disabled ? origin.current : search.current;
+      if (target?.isConnected && !target.closest("[hidden], [inert]")) target.focus({ preventScroll: true });
+    });
   };
   const checkingLink = !!workspaceScope && hubRubyConnection === null && !hubRubyLinkError;
   const boardView = view === "board";
@@ -328,16 +377,17 @@ export function Applications({
   const panelTotals = panels.map(panel => hub.panels[panel.id]?.total);
   const boardTotal = linkedBoard && panelTotals.every((n): n is number => n != null)
     ? panelTotals.reduce((sum, n) => sum + n, 0) : null;
-  const initialHubLoad = hub.loading && (boardView ? !Object.keys(hub.panels).length : !hub.cursor);
+  const initialHubLoad = hub.loading && !hub.cursor;
   const shown = visible.length || (applications && !initialHubLoad && !checkingLink) ? filterApplications(visible, q) : null;
-  const pagedList = active && view === "list" && !practicing && !selected;
+  const pagedList = active && view === "list" && !practicing;
   const loadNext = hub.cursor && !hub.error ? hub.more : undefined;
   const listPaging = useTrackerScrollPaging(pagedList ? hub.cursor : null, pagedList ? loadNext : undefined,
     JSON.stringify([hub.key, pagedList]));
 
   const renderBoard = (list: TrackerItem[]) => (
-    <TrackerBoard key={JSON.stringify([hub.key, hub.board?.id])} applications={list} board={hub.board} pending={pendingStages}
-      feeds={linkedBoard ? hub.panels : undefined} unavailable={!!hub.error || !!hubRubyLinkError}
+    <TrackerBoard applications={list} board={hub.board} pending={pendingStages} query={q.trim()}
+      initializing={checkingLink || (!applications && !error) || (linkedBoard && hub.loading && !Object.keys(hub.panels).length)}
+      feeds={linkedBoard ? hub.panels : undefined} unavailable={!!hub.error || !!hubRubyLinkError || (!!error && !applications && !linkedBoard)}
       onRetry={hub.retry} onApproachEnd={hub.more}
       preferenceScope={trackerPreferenceScope} onAdd={panel => setAdding({ panel, boardId: hub.board?.id ?? null })}
       onMove={moveToPanel} onOpen={(row, button) => void activate(row, "detail", button)}
@@ -346,18 +396,18 @@ export function Applications({
 
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
-      {(practicing || selected || previewRow) && <h1 className="ui-visually-hidden">Interview Tracker</h1>}
+      {practicing && <h1 className="ui-visually-hidden">Interview Tracker</h1>}
       {practicing && <div className="prep-return"><Button variant="ghost" onClick={closePractice}>Back to applications</Button></div>}
-      {!practicing && error && !!applications?.length && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
+      {!practicing && error && (boardView || !!applications?.length) && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
       {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry}
         onReview={id => { closePractice(); onReviewMock?.(id); }} /></div>}
       <DataActivity.Provider value={active && !practicing}><div hidden={practicing}
         className={`prep-library-layout${pagedList ? " tracker-list-scroll" : ""}`}
         role={pagedList ? "region" : undefined} aria-label={pagedList ? "Application list" : undefined}
         tabIndex={pagedList ? 0 : undefined} {...(pagedList ? listPaging : {})}>
-        <section className="prep-library" hidden={Boolean(selected || previewRow)} aria-label="Applications">
+        <section className="prep-library" aria-label="Applications">
           <div className="prep-library-heading">
-            <h1>Interview Tracker {!q && shown && <span aria-hidden="true">{linkedBoard ? (boardTotal?.toLocaleString() ?? "…") : visible.length.toLocaleString() + (hub.cursor ? "+" : "")}</span>}</h1>
+            <h1>Interview Tracker {!q && (linkedBoard ? boardTotal !== null : !!shown) && <span aria-hidden="true">{linkedBoard ? boardTotal?.toLocaleString() : visible.length.toLocaleString() + (hub.cursor ? "+" : "")}</span>}</h1>
             <div className="ui-row-inline">
               <MockInterviewButton running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />
               <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding("general")}>Add application</Button>
@@ -366,23 +416,21 @@ export function Applications({
           <div className="prep-library-tools" data-tour="tracker-views">
             <div className="prep-search">
               <Icon name="search" size={16} />
-              <Input ref={search} type="search" aria-label="Search company or role" placeholder="Search company or role" value={q} onChange={(e) => setQ(e.target.value)} />
+              <Input ref={search} type="search" maxLength={200} aria-label="Search company or role" placeholder="Search company or role" value={q} onChange={(e) => setQ(e.target.value)} />
             </div>
             <SegmentedControl size="sm" label="Tracker view" value={view} onChange={setView} options={[["board", "Board"], ["list", "List"]]} />
           </div>
           {hubRubyLinkError && <Banner tone="warning" title="Could not check the HubRuby connection" action={onRetryHubRubyLink && <Button size="sm" onClick={onRetryHubRubyLink}>Retry connection</Button>}>{hubRubyLinkError}</Banner>}
-          {checkingLink && <p role="status" className="ui-field-hint">Checking the HubRuby connection…</p>}
+          {!boardView && checkingLink && <p role="status" className="ui-field-hint">Checking the HubRuby connection…</p>}
           {hub.error && <Banner tone="warning" title="Could not load HubRuby applications" action={<Button size="sm" onClick={() => hub.retry()}>Retry HubRuby</Button>}>{hub.error}</Banner>}
-          {initialHubLoad && <p role="status" className="ui-field-hint">Loading HubRuby applications…</p>}
-          <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={boardView && linkedBoard && (!q.trim() || boardTotal !== 0) ? renderBoard([]) : hub.cursor ? null : hubRubyLinkError || checkingLink || hub.error || initialHubLoad ? null : q.trim() ?
+          {!boardView && initialHubLoad && <p role="status" className="ui-field-hint">Loading HubRuby applications…</p>}
+          {boardView ? renderBoard(filterApplications(visible, q)) : <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={hub.cursor ? null : hubRubyLinkError || checkingLink || hub.error || initialHubLoad ? null : q.trim() ?
             <EmptyState icon={<Icon name="search" size={28} />} title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
-            view === "board" ? renderBoard([]) :
             <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding("general")}>Add application</Button>} />
           }>
-            {(list) => view === "board" ? renderBoard(list)
-              : <div className="prep-index">
+            {(list) => <div className="prep-index">
               <div className="prep-index-labels" aria-hidden="true"><span>Company &amp; role</span><span>Resume</span><span>Stage</span></div>
-              <ul aria-label="All applications">{list.map(a => <li key={a.id}>
+              <ul aria-label="All applications">{list.map(a => <li key={a.remote ? JSON.stringify([a.remote.user?.id, a.remote.id]) : a.id}>
                 <button type="button" className="prep-index-row" disabled={pendingStages.has(a.id)} onClick={event => void activate(a, "detail", event.currentTarget)}>
                   <span className="prep-index-identity">
                     <span className="prep-company-initials" aria-hidden="true">{a.company.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase()}</span>
@@ -394,30 +442,37 @@ export function Applications({
                 <MockInterviewButton running={running} iconLabel={`Start mock interview for ${a.role} at ${a.company}`} onStart={() => void activate(a, "mock")} />
               </li>)}</ul>
             </div>}
-          </ListState>
+          </ListState>}
         </section>
-        {previewRow && !selected && <section className="prep-record" aria-label="Application preview">
-          <div className="prep-return"><Button autoFocus variant="ghost" size="sm" onClick={backToLibrary}
-            icon={<Icon name="chevronRight" size={15} />}>Applications</Button></div>
-          <h2>{previewRow.company}</h2><p>{previewRow.role}</p>
-          <Badge>{panels.find(p => p.id === panelForApplication(previewRow, hub.board))?.title ?? stageLabel(previewRow.stage)}</Badge>
-          {previewRow.remote?.source_site && <p>{previewRow.remote.source_site}</p>}
-          {preview?.issue
-            ? <div className="prep-section">
-                <p role="status">Full application details are unavailable.</p>
-                <Button size="sm" onClick={() => void activate(previewRow, "detail")}>Retry details</Button>
-              </div>
-            : <p role="status" className="ui-field-hint">Loading application details…</p>}
-        </section>}
-        {selected && <section className="prep-record" aria-label="Application">
-          <ApplicationView key={selected} id={selected} initial={openedDetail?.id === selected ? openedDetail : null}
-            stamp={listStamp(applications?.find((a) => a.id === selected))}
-            running={running} onMockInterview={launchMock}
-            onBack={backToLibrary} onChanged={() => { hub.refreshBoard(); void reload(); }}
-            onDeleted={() => { hub.refreshBoard(); backToLibrary(); void reload(); }}
-          />
-        </section>}
-      </div></DataActivity.Provider>
+      </div>
+      <ApplicationDrawer open={active && !practicing && !!(selected || previewRow)} preview={!selected}
+        onClose={backToLibrary} restoreFocus={restoreCardFocus}>
+        {previewRow && !selected && <>
+          <RecordHeading company={previewRow.company} role={previewRow.role} stage={previewRow.stage}
+            panel={panels.find(p => p.id === panelForApplication(previewRow, hub.board))?.title}
+            source={previewRow.remote?.source_site} url={previewRow.remote?.url} owner={previewRow.ownerName}
+            updated={previewRow.remote?.updated_at} created={previewRow.remote?.created_at} />
+          <div className="drawer-recovery">
+            {preview?.issue === "workspace" ? <>
+              <p role="status">{running ? "Finish the current session to open this application in its owner’s workspace." : "This application belongs to another workspace."}</p>
+              {!running && onHubRubyOpen && <Button size="sm" onClick={() => void activate(previewRow, "detail")}>Open full application</Button>}
+            </> : preview?.issue ? <>
+              <p role="status">Full application details are unavailable.{preview.issue === "server-version" && " This server supports the card summary."}
+                {preview.issue === "rate-limit" && " HubRuby is busy. Try again in a minute."}</p>
+              <Button size="sm" onClick={() => void activate(previewRow, "detail", undefined, previewRow.company)}>Retry details</Button>
+            </> : <p role="status">Loading application details…</p>}
+          </div>
+        </>}
+        {selected && <ApplicationView key={selected} id={selected} initial={openedDetail?.id === selected ? openedDetail : null}
+          summary={applications?.find(a => a.id === selected)}
+          panel={selectedRow ? panels.find(p => p.id === panelForApplication(selectedRow, hub.board))?.title : undefined}
+          sourceOwner={verifiedOwner} here={here} workspaceScope={hubRubyConnection?.connected ? workspaceScope : undefined}
+          onAccessLost={error => { hub.accessFailure(error); backToLibrary(); void reload(); }}
+          stamp={listStamp(applications?.find(a => a.id === selected))}
+          running={running} onMockInterview={launchMock}
+          onChanged={() => { hub.refreshBoard(); void reload(); }}
+          onDeleted={() => { hub.refreshBoard(); backToLibrary(); void reload(); }} />}
+      </ApplicationDrawer></DataActivity.Provider>
       <AddApplication open={adding !== null} destination={adding && adding !== "general" ? adding : undefined}
         workspaceScope={workspaceScope} onOpenChange={open => { if (!open) setAdding(null); }}
         onAdded={app => {
@@ -588,19 +643,72 @@ export function listStamp(a: ApplicationItem | undefined): string {
   return JSON.stringify([a.updated_at, a.pack?.pack_id ?? null, a.pack?.available ?? null, a.resume?.version_id ?? null, a.resume?.label ?? null, a.resume?.status ?? null, a.career_os?.pulled_at ?? null]);
 }
 
-function ApplicationView({ id, initial, stamp, running, onMockInterview, onBack, onChanged, onDeleted }: {
-  id: string; initial: ApplicationDetail | null;
+const trackerDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+
+function LastActivity({ updated, created }: { updated?: string; created?: string }) {
+  for (const [label, value] of [["Updated", updated], ["Added", created]]) {
+    if (!value) continue;
+    const date = new Date(value);
+    if (Number.isFinite(date.getTime())) return <p className="application-last-activity"><time dateTime={value}>{label} {trackerDate.format(date)}</time></p>;
+  }
+  return null;
+}
+
+function RecordHeading({ company, role, stage, panel, owner, source, url, updated, created, children }: {
+  company: string; role: string; stage: Stage; panel?: string; owner?: string;
+  source?: string | null; url?: string | null; updated?: string; created?: string; children?: ReactNode;
+}) {
+  return <div className="app-view-title">
+    <p className="prep-record-company">{company}</p><h2>{role}</h2>
+    <div className="prep-document-status">
+      <Badge>{panel ?? stageLabel(stage)}</Badge>{children}
+      {owner && <span>Owner · {owner}</span>}
+      {source && <span>{source}</span>}
+      <PostingLink key={url} url={url} />
+    </div>
+    <LastActivity updated={updated} created={created} />
+  </div>;
+}
+
+function ApplicationView({ id, initial, summary, panel, sourceOwner, here, workspaceScope, onAccessLost,
+  stamp, running, onMockInterview, onChanged, onDeleted }: {
+  id: string; initial: ApplicationDetail | null; summary?: ApplicationItem; panel?: string;
+  sourceOwner?: string; here: string | null; workspaceScope?: WorkspaceRequestScope; onAccessLost: (error: unknown) => void;
   stamp: string;
   running: boolean;
   onMockInterview: (app: ApplicationDetail) => void;
-  onBack: () => void;
   onChanged: () => void;
   onDeleted: () => void;
 }) {
   const [app, setApp] = useState<ApplicationDetail | null>(initial);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshInFlight = useRef(false);
+  const recordScope = useRef(0);
+  useLayoutEffect(() => {
+    refreshInFlight.current = false;
+    setRefreshing(false);
+    return () => { ++recordScope.current; };
+  }, [id, workspaceScope?.accountScope, workspaceScope?.profile, sourceOwner, here]);
+  const retryMaterials = async () => {
+    if (!app?.career_os || !workspaceScope || !sourceOwner || refreshInFlight.current) return;
+    const generation = recordScope.current;
+    refreshInFlight.current = true;
+    setRefreshing(true);
+    try {
+      const fresh = await rest.openCareerOs(app.career_os.application_id, sourceOwner, workspaceScope, true, app.company);
+      if (generation !== recordScope.current) return;
+      if (fresh.id !== app.id || (here && here !== fresh.profile_id)) { onAccessLost(new Error("Application workspace changed")); return; }
+      setApp(fresh);
+    } catch (failure) {
+      if (generation === recordScope.current && lostSourceAccess(failure)) onAccessLost(failure);
+    } finally {
+      if (generation === recordScope.current) { refreshInFlight.current = false; setRefreshing(false); }
+    }
+  };
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const actionsButton = useRef<HTMLButtonElement>(null);
   const load = useCallback(async (policy?: ReadPolicy) => {
     try { setApp(await rest.application(id, policy)); setError(null); }
     catch (e) { setError(String(e)); return false; }
@@ -612,22 +720,34 @@ function ApplicationView({ id, initial, stamp, running, onMockInterview, onBack,
     if (app?.versions.some(version => status.resumes.find(item => item.id === version.id)?.status !== version.status)) return load(POLL_READ);
   }, 3000, !!app && app.versions.some((v) => v.status === "extracting"), { key: id });
   const saved = (a: ApplicationDetail | null) => { if (a) setApp(a); onChanged(); };
+  const shownPanel = summary?.stage === (app ?? summary)?.stage ? panel : undefined;
 
   return <div className="app-view prep-document">
-    <div className="prep-return"><Button autoFocus variant="ghost" size="sm" onClick={onBack} icon={<Icon name="chevronRight" size={15} />}>Applications</Button></div>
-    {error && <Banner tone="danger" title="Could not refresh the application" action={<Button size="sm" onClick={() => void load({ refresh: true })}>Retry</Button>}>{error}</Banner>}
+    {!app && summary && <RecordHeading company={summary.company} role={summary.role} stage={summary.stage} panel={shownPanel} source={summary.source_site} url={summary.url} updated={summary.updated_at} created={summary.created_at} />}
+    {error && <div className="drawer-recovery"><p role="status">Could not load the application. {error}</p>
+      <Button size="sm" onClick={() => void load({ refresh: true })}>Retry</Button></div>}
     {app ? <>
       <header className="app-view-head prep-document-head">
-        <div className="app-view-title"><p className="prep-record-company">{app.company}</p><h2>{app.role}</h2><div className="prep-document-status"><span className="prep-index-stage" data-stage={app.stage}>{stageLabel(app.stage)}</span><PackBadge pack={app.pack} /></div></div>
+        <div className="application-drawer-heading">
+          <RecordHeading company={app.company} role={app.role} stage={app.stage} panel={shownPanel} source={app.source_site} url={app.url} updated={app.updated_at} created={app.created_at}>
+            <PackBadge pack={app.pack} />
+          </RecordHeading>
+          <div className="application-drawer-tools">
+            <Button className="application-drawer-edit" size="sm" variant="ghost" icon={<Icon name="edit" size={15} />} onClick={() => setEditing(!editing)} aria-controls={`application-editor-${app.id}`} aria-expanded={editing} aria-label="Edit application">Edit</Button>
+            <Menu label="Application actions" triggerRef={actionsButton} trigger={<Icon name="menu" size={18} />} items={[
+              { label: "Delete application…", danger: true, onSelect: () => setDeleting(true) },
+            ]} />
+          </div>
+        </div>
         <div className="prep-document-actions">
           <MockInterviewButton running={running} onStart={() => onMockInterview(app)} />
           <Button size="sm" icon={<Icon name="compass" size={15} />} onClick={() => openAsk({ kind: "application", id: app.id })}>Ask about this role</Button>
-          <Button size="sm" variant="ghost" icon={<Icon name="edit" size={15} />} onClick={() => setEditing(!editing)} aria-controls={`application-editor-${app.id}`} aria-expanded={editing} aria-label="Edit application">Edit</Button>
-          <Menu label="Application actions" trigger={<Icon name="menu" size={18} />} items={[
-            { label: "Delete application…", danger: true, onSelect: () => setDeleting(true) },
-          ]} />
         </div>
       </header>
+      {app.source_detail_pending && <div className="drawer-recovery">
+        <p role="status">Showing application details from the tracker. Retry to load the job description and résumé.</p>
+        <Button size="sm" disabled={!workspaceScope || !sourceOwner} loading={refreshing} onClick={retryMaterials}>Retry materials</Button>
+      </div>}
       <MotionDisclosure open={editing} id={`application-editor-${app.id}`}>
         <DetailsEditor app={app} onCancel={() => setEditing(false)} onSaved={a => { saved(a); setEditing(false); }} />
       </MotionDisclosure>
@@ -637,7 +757,7 @@ function ApplicationView({ id, initial, stamp, running, onMockInterview, onBack,
         <JobDescription app={app} onSaved={saved} />
       </div>
     </> : !error && <div className="ui-skeleton-list" aria-busy="true"><span className="ui-visually-hidden" role="status">Loading the application…</span></div>}
-    <ConfirmDialog open={deleting} onOpenChange={setDeleting} title={`Delete ${app?.company ?? "this application"}?`} confirmLabel="Delete application" onConfirm={async () => { await rest.deleteApplication(id); onDeleted(); }}>
+    <ConfirmDialog open={deleting} onOpenChange={setDeleting} returnFocusRef={actionsButton} title={`Delete ${app?.company ?? "this application"}?`} confirmLabel="Delete application" onConfirm={async () => { await rest.deleteApplication(id); onDeleted(); }}>
       {app?.career_os ? "This deletes the CoRuby copy, its tailored resumes, and its interviews. The application will still appear in Interview Tracker while it is in HubRuby." : "Its tailored resumes and its interviews are deleted too."}
     </ConfirmDialog>
   </div>;

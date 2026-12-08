@@ -62,6 +62,7 @@ class OpenApplication(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user_id: str = Field(pattern=OWNER_ID)
     include_materials: bool = True
+    company_hint: str | None = Field(default=None, max_length=200)
 
 
 def bounded_application(raw: dict[str, Any]) -> dict[str, Any]:
@@ -595,6 +596,7 @@ async def open_application(
         selected=user,
         expected_owner=body.user_id,
         include_materials=body.include_materials,
+        company_hint=body.company_hint,
     )
 
 
@@ -625,6 +627,55 @@ def _merge_source(row: Any, incoming: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+async def verified_summary(
+    client: CareerOsClient, token: str, source: str, owner: str, hint: str | None
+) -> dict[str, Any] | None:
+    """An exact owner and source match from a fresh read; the display hint grants no authority."""
+    result = await client.board_lookup(token, [source], owner, hint)
+    rows = result.get("items")
+    if not isinstance(rows, list):
+        raise CareerOsError(502, "HubRuby returned an invalid application lookup")
+    for value in cast(list[Any], rows):
+        row = obj(value)
+        if row.get("id") != source:
+            continue  # Older providers ignore the requested ID and return one ordinary search page.
+        if obj(row.get("user")).get("id") != owner:
+            raise CareerOsError(404, "HubRuby application not found for this owner")
+        if row.get("content_hash"):
+            return {"application": row, "user": row["user"], "content_hash": row["content_hash"]}
+    return None
+
+
+async def read_application(
+    client: CareerOsClient,
+    token: str,
+    source: str,
+    owner: str | None,
+    include_materials: bool,
+    hint: str | None,
+) -> tuple[dict[str, Any], bool]:
+    if owner and not include_materials:
+        try:
+            summary = await verified_summary(client, token, source, owner, hint)
+        except CareerOsError as exc:
+            if exc.status < 500:
+                raise
+        else:
+            if summary:
+                return summary, True
+    try:
+        return await client.application(token, source), False
+    except CareerOsError as exc:
+        if exc.status < 500 or not owner or not include_materials:
+            raise
+        # Older providers may fail while reading optional document text inside the full-detail
+        # request. A separately authorized source summary still lets the role open.
+        summary = await verified_summary(client, token, source, owner, hint)
+        if summary is None:
+            raise
+        return summary, True
+
+
 async def _materialize(
     cos_id: str,
     svc: Services,
@@ -633,6 +684,7 @@ async def _materialize(
     selected: Principal | None = None,
     expected_owner: str | None = None,
     include_materials: bool = True,
+    company_hint: str | None = None,
 ) -> dict[str, Any]:
     _check_id(cos_id)
     client = client_of(svc)
@@ -654,9 +706,11 @@ async def _materialize(
                 if previous:
                     observed = previous["career_os_hash"]
                     pending = bool(obj(previous["career_os_baseline"]).get("resume_pending"))
-    # Remote detail rechecks the link's live grant even for already prepared rows.
+    # Every path rechecks the live owner's grant before using a saved row.
     try:
-        detail = await client.application(token, cos_id)
+        detail, summary_only = await read_application(
+            client, token, cos_id, expected_owner, include_materials, company_hint
+        )
         app = PulledApplication.model_validate(bounded_application(obj(detail.get("application"))))
     except ValidationError as e:
         raise HTTPException(502, "HubRuby sent an application this app cannot store") from e
@@ -673,6 +727,7 @@ async def _materialize(
     version = obj(detail.get("resume_version"))
     base = obj(detail.get("base_resume"))
     file: ResumeFile | None = None
+    include_materials = include_materials and not summary_only
     file_pending = not include_materials
     if (
         include_materials
@@ -780,6 +835,17 @@ async def _materialize(
             )
         else:
             app_id = existing["id"]
+            if summary_only:
+                # A summary cannot withdraw a richer document or note. Keep both their values
+                # and original fingerprints so a later full read can still merge local edits.
+                previous_baseline = obj(existing["baseline"])
+                for name in ("note", "jd_text", "resume_label"):
+                    if name in fields:
+                        fields[name] = existing[name]
+                    if name in previous_baseline:
+                        baseline[name] = previous_baseline[name]
+                    else:
+                        baseline.pop(name, None)
             if selected is not None:
                 fields = _merge_source(existing, fields)
                 prior = cast(dict[str, str] | None, existing["baseline"]) or {}
@@ -805,6 +871,8 @@ async def _materialize(
         baseline["resume_id"] = str(resume[0]) if resume else old_resume if file_pending else ""
         if file_pending:
             baseline["resume_pending"] = "1"
+        if summary_only:
+            baseline["detail_pending"] = "1"
         await conn.execute(
             "update app.applications set career_os_baseline=$2::jsonb where id=$1", app_id, baseline
         )

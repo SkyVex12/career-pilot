@@ -3,7 +3,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::Res;
 
-/// Parse a web link only after checking its literal authority. Both commands below pass the
+/// Parse a web link only after checking its literal authority. The commands below pass the
 /// resulting URL directly to the system browser from an explicit click in the main window.
 fn web_url(raw: &str, max_bytes: usize) -> Option<Url> {
     if raw.len() > max_bytes || raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
@@ -27,14 +27,14 @@ fn meeting_url(raw: &str) -> Option<Url> {
 
 fn open_in_browser(window: WebviewWindow, url: Option<Url>, invalid: &str) -> Res<()> {
     if window.label() != "main" {
-        return Err("Open calendar links from the main workspace.".into());
+        return Err("Open links from the main workspace.".into());
     }
     let address = url.ok_or(invalid)?;
     window
         .app_handle()
         .opener()
         .open_url(address.as_str(), None::<&str>)
-        .map_err(|_| "Couldn’t open the calendar link in your browser.".into())
+        .map_err(|_| "Couldn’t open the link in your browser.".into())
 }
 
 #[tauri::command]
@@ -45,6 +45,11 @@ pub(crate) fn open_calendar_meeting_url(window: WebviewWindow, url: String) -> R
 #[tauri::command]
 pub(crate) fn open_calendar_invitation_url(window: WebviewWindow, url: String) -> Res<()> {
     open_in_browser(window, web_url(&url, 65_536), "This invitation link needs a valid web address.")
+}
+
+#[tauri::command]
+pub(crate) fn open_application_posting(window: WebviewWindow, url: String) -> Res<()> {
+    open_in_browser(window, web_url(&url, 65_536), "This job posting needs a valid web address.")
 }
 
 #[cfg(test)]

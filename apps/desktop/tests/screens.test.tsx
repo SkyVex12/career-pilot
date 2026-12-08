@@ -73,10 +73,12 @@ describe("Applications", () => {
     expect(listStamp({ ...a, note: "only in the view's form" })).toBe(listStamp(a));
   });
 
-  it("loading: a skeleton", () => {
+  it("shows initial loading inside every board panel", () => {
     ipc.api("GET", /.*/, () => pending());
     wrap(<Applications />);
-    expect(screen.getByRole("status")).toHaveTextContent("Loading applications");
+    for (const stage of ["Applied", "Interview", "Offer", "Rejected"]) {
+      expect(screen.getByRole("status", { name: `Loading ${stage} applications` })).toHaveTextContent("Loading applications");
+    }
   });
 
   it("error: says what failed, Retry loads again", async () => {
