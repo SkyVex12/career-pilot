@@ -5,4 +5,5 @@
 # shared runners (429 "Data limit exceeded"), and Docker Hub limits anonymous pulls.
 FROM mirror.gcr.io/library/nginx:1.29-alpine
 COPY docker/proxy/nginx.conf /etc/nginx/nginx.conf
+COPY docker/proxy/coruby-project-delivery.conf /etc/nginx/coruby-project-delivery.conf
 RUN nginx -t

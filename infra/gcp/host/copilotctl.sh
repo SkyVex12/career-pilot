@@ -126,13 +126,11 @@ workload() {
       # Boot also supplies forwarding rules for proxy images that predate HTTPS.
       # This copy stays writable for the maintenance admission gate.
       if [ -f /var/lib/copilot/nginx.conf ]; then
-        # Current images ship the complete TLS forwarding and private relay routes.
-        # Keep the boot-supplied rules for older images during a rollback.
-        docker run --rm --network none --entrypoint cat "$(image proxy)" /etc/nginx/nginx.conf > "$RUN/image-nginx.conf"
-        if grep -Fq 'location ^~ /v1/work-connectors/' "$RUN/image-nginx.conf"; then
-          cp "$RUN/image-nginx.conf" "$RUN/nginx.conf"
-        else
-          cp /var/lib/copilot/nginx.conf "$RUN/nginx.conf"
+        cp /var/lib/copilot/nginx.conf "$RUN/nginx.conf"
+        # Keep the host's forwarding rules. Older images can use the same config:
+        # nginx accepts a wildcard include with no matching files.
+        if ! grep -Fq 'include /etc/nginx/coruby-project-*.conf;' "$RUN/nginx.conf"; then
+          sed -i '/^[[:space:]]*location \/ {/i\        include /etc/nginx/coruby-project-*.conf;' "$RUN/nginx.conf"
         fi
         ARGS+=(-v "$RUN/nginx.conf:/etc/nginx/nginx.conf")
       fi
@@ -241,7 +239,6 @@ boot() {
   docker-credential-gcr configure-docker --registries="$(registry | cut -d/ -f1)" >/dev/null
   systemctl daemon-reload
   systemctl start copilot-postgres copilot-valkey copilot-elasticmq
-  ensure_project_delivery
   systemctl start copilot-backup.timer
   start_tls
   if [ -f "$MAINTENANCE" ]; then
@@ -250,6 +247,7 @@ boot() {
   fi
   systemctl start copilot-scheduler.timer copilot-idle.timer
   if [ "$(tag)" != none ]; then
+    ensure_project_delivery
     systemctl start "${APP_SERVICES[@]/#/copilot-}"
   else
     log "no image tag deployed yet: the app services wait for the first deploy"
