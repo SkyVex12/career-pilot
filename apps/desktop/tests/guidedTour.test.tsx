@@ -25,12 +25,11 @@ it("spotlights the mounted control with a body portal and a labelled, anchored c
   const { props, page } = setup();
   render(<GuidedTour {...props} />);
   const dialog = screen.getByRole("dialog", { name: "Record a call" });
-  expect(dialog).toHaveAccessibleDescription(/Step 1 of 3 Save a recording on this computer. Open the recording menu. Use the left and right arrow keys/);
-  expect(dialog).toHaveAttribute("aria-modal", "true");
+  expect(dialog).toHaveAccessibleDescription(/Step 1 of 3 Save a recording on this computer. Open the recording menu. When the tour is focused, use the left and right arrow keys/);
+  expect(dialog).not.toHaveAttribute("aria-modal", "true");
   const layer = dialog.parentElement!;
   expect(layer.parentElement).toBe(document.body);
   expect(page.container).not.toContainElement(dialog);
-  expect(layer.querySelectorAll(".guided-tour-shade")).toHaveLength(4);
   expect(layer.querySelector(".guided-tour-ring")).toBeInTheDocument();
   expect(layer.dataset.side).toBe("right");
   expect(layer.style.getPropertyValue("--tour-left")).toBe("25px");
@@ -53,7 +52,7 @@ it("keeps the card inside a narrow viewport and flips a placement when that side
   expect(layer.style.getPropertyValue("--tour-card-y")).toBe("106px");
 });
 
-it("clips the ring to a scroll container, hides an offscreen target and follows it back on scroll", async () => {
+it("clips the ring to a scroll container and keeps the guide available when the user scrolls past its target", async () => {
   const { props, bounds, opener } = setup();
   const scroller = screen.getByTestId("scroll");
   scroller.style.overflowY = "auto";
@@ -64,76 +63,83 @@ it("clips the ring to a scroll container, hides an offscreen target and follows 
   expect(screen.getByRole("dialog").parentElement!.style.getPropertyValue("--tour-height")).toBe("30px");
   bounds.mockReturnValue(new DOMRect(30, 160, 150, 100));
   fireEvent.scroll(scroller);
-  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  await waitFor(() => expect(screen.getByRole("dialog").parentElement!).toHaveAttribute("data-offscreen"));
   expect(opener).toHaveFocus();
   bounds.mockReturnValue(new DOMRect(30, 35, 150, 40));
   fireEvent.scroll(scroller);
   await waitFor(() => expect(screen.getByRole("dialog").parentElement!.style.getPropertyValue("--tour-height")).toBe("50px"));
   tour.rerender(<GuidedTour {...props} anchor={null} />);
-  expect(document.querySelector(".guided-tour")).toBeNull();
+  expect(screen.getByRole("dialog").parentElement!).toHaveAttribute("data-ready");
 });
 
-it("routes keyboard navigation once, wraps focus inside the card, and restores the opener on exit", async () => {
-  const { props, opener, page } = setup();
+it("keeps workspace controls interactive and handles navigation keys only inside the guide", async () => {
+  const { props, opener, page, anchor } = setup();
   const shortcut = vi.fn();
-  const inert = document.createElement("div");
-  inert.setAttribute("inert", "");
-  document.body.append(inert);
   window.addEventListener("keydown", shortcut);
   const user = userEvent.setup();
   try {
     const tour = render(<GuidedTour {...props} />);
     const dialog = screen.getByRole("dialog");
-    expect(dialog).toHaveFocus();
-    expect(page.container).toHaveAttribute("inert");
-    opener.focus();
-    expect(dialog).toHaveFocus();
-    await user.tab({ shift: true });
-    expect(screen.getByRole("button", { name: "Next" })).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole("button", { name: "Skip tour" })).toHaveFocus();
-    fireEvent.keyDown(dialog, { key: "ArrowLeft" });
+    expect(opener).toHaveFocus();
+    expect(page.container).not.toHaveAttribute("inert");
+    await user.click(anchor);
+    expect(anchor).toHaveFocus();
+    fireEvent.keyDown(anchor, { key: "ArrowRight" });
+    fireEvent.keyDown(anchor, { key: "Escape" });
+    expect(shortcut).toHaveBeenCalledTimes(2);
+    expect(props.onSkip).not.toHaveBeenCalled();
+    expect(props.onNext).not.toHaveBeenCalled();
+    dialog.focus();
     fireEvent.keyDown(dialog, { key: "ArrowRight" });
     fireEvent.keyDown(dialog, { key: "ArrowRight", repeat: true });
-    expect(props.onNext).toHaveBeenCalledTimes(1);
-    expect(props.onBack).not.toHaveBeenCalled();
+    expect(props.onNext).toHaveBeenCalledOnce();
     tour.rerender(<GuidedTour {...props} current={3} />);
     fireEvent.keyDown(dialog, { key: "ArrowLeft" });
     fireEvent.keyDown(dialog, { key: "Escape" });
-    await user.click(screen.getByRole("button", { name: "Finish" }));
     expect(props.onBack).toHaveBeenCalledOnce();
     expect(props.onSkip).toHaveBeenCalledOnce();
-    expect(props.onNext).toHaveBeenCalledTimes(2);
-    expect(shortcut).not.toHaveBeenCalled();
-    const inserted = document.createElement("aside");
-    try {
-      await act(async () => { document.body.append(inserted); });
-      expect(inserted).toHaveAttribute("inert");
-      tour.unmount();
-      expect(opener).toHaveFocus();
-      expect(page.container).not.toHaveAttribute("inert");
-      expect(inserted).not.toHaveAttribute("inert");
-      expect(inert).toHaveAttribute("inert");
-      fireEvent.keyDown(opener, { key: "ArrowRight" });
-      expect(shortcut).toHaveBeenCalledOnce();
-    } finally { inserted.remove(); }
-  } finally {
-    window.removeEventListener("keydown", shortcut);
-    inert.remove();
-  }
+    expect(shortcut).toHaveBeenCalledTimes(2);
+    await user.click(screen.getByRole("button", { name: "Finish" }));
+    await user.tab();
+    expect(dialog).not.toContainElement(document.activeElement as HTMLElement);
+  } finally { window.removeEventListener("keydown", shortcut); }
 });
 
-it("restores the original launcher after changing the anchor and route content between steps", async () => {
+it("retains the same card and ring while an asynchronous page changes its target without moving user focus", () => {
   const { props, opener } = setup();
   const tour = render(<GuidedTour {...props} />);
-  const nextPage = render(<button>Interview Tracker</button>);
-  const nextAnchor = nextPage.getByText("Interview Tracker");
+  const first = screen.getByRole("dialog");
+  const layer = first.parentElement!, ring = layer.querySelector(".guided-tour-ring");
+  const nextPage = render(<button>Tracker</button>);
+  const nextAnchor = nextPage.getByText("Tracker");
   vi.spyOn(nextAnchor, "getBoundingClientRect").mockReturnValue(new DOMRect(20, 250, 140, 32));
   tour.rerender(<GuidedTour {...props} anchor={null} current={2} />);
+  expect(screen.getByRole("dialog")).toBe(first);
+  expect(layer).toHaveAttribute("data-ready");
   tour.rerender(<GuidedTour {...props} anchor={nextAnchor} current={2} title="See interview stages" />);
-  expect(screen.getByRole("dialog", { name: "See interview stages" })).toHaveFocus();
-  tour.unmount();
-  await waitFor(() => expect(opener).toHaveFocus());
+  expect(screen.getByRole("dialog", { name: "See interview stages" })).toBe(first);
+  expect(layer.querySelector(".guided-tour-ring")).toBe(ring);
+  expect(layer.style.getPropertyValue("--tour-top")).toBe("245px");
+  expect(opener).toHaveFocus();
+});
+
+it("minimizes to give page controls room, expands on request and yields to an actual dialog", async () => {
+  const { props, anchor } = setup();
+  const user = userEvent.setup();
+  const tour = render(<GuidedTour {...props} focusOnStart />);
+  expect(screen.getByRole("dialog")).toHaveFocus();
+  await user.click(screen.getByRole("button", { name: "Minimize tour" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const restore = screen.getByRole("button", { name: "Expand tour" });
+  await user.click(anchor);
+  expect(anchor).toHaveFocus();
+  await user.click(restore);
+  await waitFor(() => expect(screen.getByRole("dialog")).toHaveFocus());
+  tour.rerender(<GuidedTour {...props} paused />);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  anchor.focus();
+  tour.rerender(<GuidedTour {...props} />);
+  expect(anchor).toHaveFocus();
 });
 
 it("keeps the highlighted choices exposed at the compact desktop minimum", () => {
@@ -147,9 +153,25 @@ it("keeps the highlighted choices exposed at the compact desktop minimum", () =>
   expect(value("card-y")).toBeGreaterThanOrEqual(value("top") + value("height"));
   expect(value("card-y") + value("card-height")).toBeLessThanOrEqual(240);
   expect(value("card-width")).toBe(388);
-  expect(screen.queryByText(/Use the left and right arrow keys/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/use the left and right arrow keys/i)).not.toBeInTheDocument();
 });
 
+it("keeps compact controls above a workspace notification and narrows an oversized group to its visible action", () => {
+  vi.stubGlobal("innerWidth", 400);
+  vi.stubGlobal("innerHeight", 240);
+  const { props, anchor } = setup();
+  const group = screen.getByTestId("scroll");
+  vi.spyOn(group, "getBoundingClientRect").mockReturnValue(new DOMRect(16, 16, 368, 208));
+  vi.mocked(anchor.getBoundingClientRect).mockReturnValue(new DOMRect(20, 14, 68, 30));
+  const notice = render(<div className="ui-floating-notice">Calendar reminders unavailable</div>).getByText("Calendar reminders unavailable");
+  vi.spyOn(notice, "getBoundingClientRect").mockReturnValue(new DOMRect(16, 138, 368, 86));
+  render(<GuidedTour {...props} anchor={group} placement="bottom" />);
+  const layer = screen.getByRole("dialog").parentElement!;
+  const value = (name: string) => parseFloat(layer.style.getPropertyValue("--tour-" + name));
+  expect(value("width")).toBe(78);
+  expect(value("card-y")).toBeGreaterThan(value("top") + value("height"));
+  expect(value("card-y") + value("card-height")).toBeLessThanOrEqual(138);
+});
 
 it("reveals an already tracked target when asynchronous page content displaces it", async () => {
   const { props, anchor, bounds } = setup();

@@ -15,7 +15,7 @@ import { productionCommand } from "./production";
 // window.__harness.play() streams a new question's answers into a running call (call=stream).
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { ApplicationDetail, AudioPreference, Numbered, ServerState, SettingsView, UiEvent, UpdateState } from "../../../apps/desktop/src/api";
+import type { ApplicationDetail, TrackerLayout, TrackerPanel, AudioPreference, Numbered, ServerState, SettingsView, UiEvent, UpdateState } from "../../../apps/desktop/src/api";
 import type { ServerMessage } from "../../../packages/protocol/src/generated";
 import * as fx from "./fixtures";
 
@@ -68,8 +68,23 @@ function hubRubyApplications() {
     const local = savedApplications(item.profile_id ?? "me").find(row => row.career_os?.application_id === item.id);
     if (!local?.career_os) return item;
     return { ...item, pulled: { application_id: local.id, pulled_at: local.career_os.pulled_at, changed: false,
-      tracker: { company: local.company, role: local.role, stage: local.stage } } };
+      tracker: { company: local.company, role: local.role, stage: local.stage, tracker_placement: local.tracker_placement } } };
   });
+}
+
+function fixtureTrackerBoard(): TrackerLayout {
+  const list = (id: string, title: string, color: string, stage: TrackerPanel["on_enter_stage"], isDefault = false) => ({
+    id, title, color, on_enter_stage: stage, default_for_stages: isDefault && stage ? [stage] : [], locked: id === "applied",
+  });
+  const custom = q.get("board") === "custom";
+  const lists = [
+    list("applied", "Applied", "indigo", "applied", true),
+    list("interview", custom ? "Phone screen" : "Interview", "amber", "interview", true),
+    ...(custom ? [list("technical", "Technical interview", "teal", "interview"), list("review", "Hiring review", "violet", null),
+      list("references", "References", "cyan", null)] : []),
+    list("offer", "Offer", "emerald", "offer", true), list("rejected", "Rejected", "slate", "rejected", true),
+  ];
+  return { id: "demo-board", version: 1, lists: lists.map((panel, position) => ({ ...panel, position })) };
 }
 
 function hubRubyPage(path: string) {
@@ -81,7 +96,12 @@ function hubRubyPage(path: string) {
     && (item.company + " " + item.role).toLowerCase().includes(query));
   const start = params.has("cursor") ? matches.findIndex(item => item.id === params.get("cursor")) + 1 : 0;
   const items = matches.slice(start, start + Number(params.get("limit") ?? 25));
-  return { items, next_cursor: start + items.length < matches.length ? items[items.length - 1]?.id ?? null : null };
+  const next_cursor = start + items.length < matches.length ? items[items.length - 1]?.id ?? null : null;
+  if (params.get("include_board") !== "true") return { items, next_cursor };
+  const board = fixtureTrackerBoard();
+  return { board, next_cursor, items: items.map(item => ({ ...item,
+    board_list_id: q.get("board") === "custom" && item.id === "co-2" ? "technical" : item.stage,
+  })) };
 }
 
 // The overlay's view prefs live in localStorage; set them before the app reads them.
@@ -367,6 +387,14 @@ function rest(method: string, path: string, body?: unknown): unknown {
     const app = item.pulled ? applicationDetail(item.profile_id, item.pulled.application_id) : fx.openCareerOsItem(item);
     saveApplication(item.profile_id, app);
     return { ...app, profile_id: item.profile_id };
+  }
+  if (method === "POST" && p === "/applications") {
+    const fields = body as Pick<ApplicationDetail, "company" | "role" | "url" | "source_site" | "stage" | "note" | "jd_text" | "tracker_placement">;
+    const now = new Date().toISOString();
+    const app: ApplicationDetail = { ...fields, id: crypto.randomUUID(), created_at: now, updated_at: now,
+      career_os: null, pack: null, resume: null, versions: [] };
+    saveApplication(profile, app);
+    return app;
   }
   const localId = m(/^\/applications\/([^/]+)$/)?.[1];
   if (method === "PATCH" && localId) {

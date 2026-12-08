@@ -136,7 +136,7 @@ describe("Interview prep workspace", () => {
     wrap();
     const application = await screen.findByRole("button", { name: "Northwind Backend engineer" });
     expect(screen.getByRole("radio", { name: "Board" })).toBeChecked();
-    expect(within(screen.getByRole("region", { name: "Applied" })).getByText("From HubRuby")).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "Applied" })).queryByText("From HubRuby")).toBeNull();
     expect(screen.getByRole("region", { name: "Offer" })).not.toContainElement(application);
     expect(screen.queryByRole("combobox", { name: /Stage for/ })).toBeNull();
     const applied = screen.getByRole("region", { name: "Applied" });
@@ -158,7 +158,7 @@ describe("Interview prep workspace", () => {
     const failure = () => { throw new Error("Save failed"); };
     ipc.api("PATCH", /^\/applications\/a1$/, failure);
     const card = await screen.findByRole("button", { name: "Northwind Backend engineer" });
-    dragTrackerCard(card, screen.getByRole("region", { name: "Interviewing" }));
+    dragTrackerCard(card, screen.getByRole("region", { name: "Interview" }));
     expect(await screen.findByText(/Could not change the stage/)).toBeVisible();
     expect(within(screen.getByRole("region", { name: "Applied" })).getByRole("button", { name: "Northwind Backend engineer" })).toBeEnabled();
   });

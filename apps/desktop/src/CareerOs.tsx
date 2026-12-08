@@ -1,6 +1,6 @@
 // Settings and setup share this account-level HubRuby connection.
 import { useEffect, useRef, useState } from "react";
-import { rest, accessRejected, type CareerOsConnection, type ApplicationItem, type CareerOsItem, type WorkspaceRequestScope } from "./api";
+import { rest, accessRejected, type CareerOsConnection, type ApplicationItem, type CareerOsItem, type TrackerLayout, type WorkspaceRequestScope } from "./api";
 import { useDataActivity } from "./usePolling";
 import { when } from "./shared";
 import { Badge, Banner, Button, ConfirmDialog, Field, Input, Spinner, useToast } from "./ui";
@@ -144,6 +144,8 @@ function sourceAccessLost(error: unknown) {
 
 interface HubPage {
   key: string;
+  scopeKey: string;
+  board: TrackerLayout | null;
   items: CareerOsItem[];
   cursor: string | null;
   loading: boolean;
@@ -155,7 +157,8 @@ export function useTrackerHubApplications(active: boolean, connection: CareerOsC
   const enabled = useDataActivity(active && !!connection?.connected && !!scope);
   const text = query.trim().slice(0, 200);
   const accountScope = scope?.accountScope, profile = scope?.profile ?? null;
-  const key = JSON.stringify([accountScope, profile, connection?.user?.id, text]);
+  const scopeKey = JSON.stringify([accountScope, profile, connection?.user?.id]);
+  const key = JSON.stringify([scopeKey, text]);
   const [page, setPage] = useState<HubPage | null>(null);
   const refreshConnection = useRef(onConnectionInvalid);
   refreshConnection.current = onConnectionInvalid;
@@ -172,46 +175,56 @@ export function useTrackerHubApplications(active: boolean, connection: CareerOsC
       refreshConnection.current?.();
     };
     let items: CareerOsItem[] = [], cursor: string | null = null;
+    let board: TrackerLayout | null = null;
     const seen = new Set<string>();
-    const load = async (refresh = false) => {
+    const load = async (refresh = false): Promise<void> => {
       if (!live || busy) return;
       busy = true;
       const ticket = ++sequence;
       setPage(previous => previous?.key === key ? { ...previous, loading: true, error: null }
-        : { key, items, cursor, loading: true, error: null });
+        : { key, scopeKey, board: previous?.scopeKey === scopeKey ? previous.board : null, items, cursor, loading: true, error: null });
       try {
-        const batch = await rest.searchCareerOs({ q: text, limit: 50, cursor }, { accountScope, profile }, refresh);
+        const batch = await rest.searchCareerOs({ q: text, limit: 50, cursor, include_board: true }, { accountScope, profile }, refresh);
         if (!live || ticket !== sequence) return;
+        const nextBoard = batch.board?.lists.length ? batch.board : null;
+        if (cursor && (board?.id !== nextBoard?.id || board?.version !== nextBoard?.version)) {
+          items = []; cursor = null; seen.clear(); busy = false;
+          return load(true);
+        }
+        board = nextBoard;
         if (batch.next_cursor && (batch.next_cursor === cursor || seen.has(batch.next_cursor))) throw new Error("HubRuby returned a repeated page.");
         if (cursor) seen.add(cursor);
         items = [...items, ...batch.items];
         cursor = batch.next_cursor ?? null;
-        setPage({ key, items, cursor, loading: false, error: null });
+        setPage({ key, scopeKey, board, items, cursor, loading: false, error: null });
       } catch (failure) {
         if (!live || ticket !== sequence) return;
-        if (sourceAccessLost(failure)) { items = []; cursor = null; seen.clear(); checkConnection(failure); }
-        setPage({ key, items, cursor, loading: false, error: String(failure) });
+        const revoked = sourceAccessLost(failure);
+        if (revoked) { items = []; cursor = null; board = null; seen.clear(); checkConnection(failure); }
+        setPage(previous => ({ key, scopeKey, board: !revoked && previous?.scopeKey === scopeKey ? previous.board : board,
+          items, cursor, loading: false, error: String(failure) }));
       } finally { if (ticket === sequence) busy = false; }
     };
     lostAccess.current = failure => {
       if (!sourceAccessLost(failure)) return;
       checkConnection(failure);
-      ++sequence; busy = false; items = []; cursor = null; seen.clear();
-      setPage({ key, items, cursor, error: String(failure), loading: true });
+      ++sequence; busy = false; items = []; cursor = null; board = null; seen.clear();
+      setPage({ key, scopeKey, board, items, cursor, error: String(failure), loading: true });
       void load(true);
     };
     updateItem.current = (source, local, refreshed) => {
       items = items.map(row => row.id === source.id && row.user?.id === source.user?.id ? { ...row,
         pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? local.updated_at, changed: !refreshed && !!row.pulled?.changed,
-          tracker: { company: local.company, role: local.role, stage: local.stage } } } : row);
+          tracker: { company: local.company, role: local.role, stage: local.stage, tracker_placement: local.tracker_placement } } } : row);
       setPage(previous => previous?.key === key ? { ...previous, items } : previous);
     };
     fetchPage.current = load;
     const timer = text ? setTimeout(() => void load(), 250) : (void load(), undefined);
     return () => { live = false; clearTimeout(timer); fetchPage.current = () => {}; updateItem.current = () => {}; lostAccess.current = () => {}; };
-  }, [enabled, accountScope, profile, key, text, connection?.connected]);
+  }, [enabled, accountScope, profile, key, scopeKey, text, connection?.connected]);
   const current = connection?.connected && page?.key === key ? page : null;
-  return { items: current?.items ?? [], cursor: current?.cursor, error: current?.error,
+  return { items: current?.items ?? [], board: connection?.connected && page?.scopeKey === scopeKey ? page.board : null,
+    cursor: current?.cursor, error: current?.error,
     loading: enabled && (current?.loading ?? true), more: () => fetchPage.current(), retry: () => fetchPage.current(true),
     accessFailure: (error: unknown) => lostAccess.current(error),
     saved: (source: CareerOsItem, local: ApplicationItem, refreshed: boolean) => updateItem.current(source, local, refreshed) };

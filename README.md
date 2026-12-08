@@ -330,13 +330,16 @@ Markdown or text file.
    dev token from `.env`, your microphone, and the output device the call plays on. If you
    have no headphones, keep echo cancellation on. Save. History is empty after `down -v`: the
    database is new.
-5. **Add the base resume** under Resumes (upload or paste). Expect Reading, then Ready with
+5. **Add the base resume** in Session under General interview (upload or paste). Expect Reading, then Ready with
    its digest's facts within about 1 to 2 minutes (Opus, or the OpenAI extract model, reads
    the resume; the worker logs `resume.extract`, then `digest.rebuild`).
 6. **Open Tracker.** Linked HubRuby applications appear alongside roles you add in CoRuby.
+   The board shows the linked layout’s lists in order, including empty ones. Each panel has
+   its own card list and **Add application** button. Collapse a panel from its header, or use
+   the bottom scrollbar and **Go to panel** to reach another one.
    Open a role to load its job description and résumé, or choose **Add application** to enter your own.
    Its interview pack uses the paired résumé. Check the application for the pack’s status.
-7. **Schedule the interview** under Applications: the application, the round you will play
+7. **Schedule the interview** from the application in Tracker. Choose the round you will play
    (technical or system design works best), and a start time about 15 minutes out. Expect
    "Pack ready" in the Interviews list within about a minute.
 8. **Join the call** with your teammate, on the output device you picked. Under Session: mode

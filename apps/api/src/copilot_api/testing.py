@@ -92,6 +92,8 @@ class FakeCareerOs:
         self.tokens: dict[str, str] = {}  # token -> Career-OS account (user or admin)
         self.revoked: set[str] = set()
         self.down = False
+        self.boards: dict[str, dict[str, Any] | None] = {}
+        self.board_lists: dict[tuple[str, str], str] = {}
         self.calls: list[str] = []
         mine = copy.deepcopy(detail)
         mine["user"] = {"id": "u1", "name": "Alex Doe"}
@@ -270,6 +272,9 @@ class FakeCareerOs:
                 if wanted not in scope:
                     return httpx2.Response(404, json={"detail": "User not found"})
                 apps = dict(self.apps.get(wanted, {}))
+            include_board = (
+                request.url.params.get("include_board") == "true" and account in self.boards
+            )
             q = (request.url.params.get("q") or "").lower()
             items: list[dict[str, Any]] = []
             for d in apps.values():
@@ -286,6 +291,8 @@ class FakeCareerOs:
                         "base" if d["base_resume"] else "none"),
                     "content_hash": self.hash_of(d),
                 })  # fmt: skip
+                if include_board:
+                    items[-1]["board_list_id"] = self.board_lists.get((account, a["id"]))
             items.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
             start = int(request.url.params.get("cursor") or 0)
             end = start + int(request.url.params.get("limit") or 25)
@@ -294,6 +301,7 @@ class FakeCareerOs:
                 json={
                     "items": items[start:end],
                     "next_cursor": str(end) if end < len(items) else None,
+                    **({"board": self.boards[account]} if include_board else {}),
                 },
             )
         parts = path.strip("/").split("/")

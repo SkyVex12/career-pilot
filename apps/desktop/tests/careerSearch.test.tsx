@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { Applications } from "../src/Applications";
-import type { ApplicationItem, CareerOsConnection, CareerOsItem } from "../src/api";
+import type { ApplicationItem, CareerOsConnection, CareerOsItem, TrackerLayout } from "../src/api";
 import { ProfileContext } from "../src/profiles";
 import { ToastProvider } from "../src/ui";
 import { app, detail } from "./fixtures";
@@ -28,6 +28,98 @@ const tree = (props: React.ComponentProps<typeof Applications> = {}) =>
 const prepared = () => ({ ...detail(app("local-7", "Harbor", "Engineer")), profile_id: "me",
   career_os: { application_id: "external", content_hash: null, pulled_at: "" } });
 
+const teamBoard = {
+  id: "team-board", version: 3, lists: [
+    { id: "ap", title: "Applied", color: "indigo", position: 0, locked: true, on_enter_stage: "applied", default_for_stages: ["applied"] },
+    { id: "phone", title: "Phone screen", color: "amber", position: 1, locked: false, on_enter_stage: "interview", default_for_stages: ["interview"] },
+    { id: "pair", title: "Pair interview", color: "teal", position: 2, locked: false, on_enter_stage: "interview", default_for_stages: [] },
+    { id: "hold", title: "On hold", color: "slate", position: 3, locked: false, on_enter_stage: null, default_for_stages: [] },
+    { id: "off", title: "Offers", color: "emerald", position: 4, locked: false, on_enter_stage: "offer", default_for_stages: ["offer"] },
+    { id: "rej", title: "Closed", color: "rose", position: 5, locked: false, on_enter_stage: "rejected", default_for_stages: ["rejected"] },
+  ],
+} satisfies TrackerLayout;
+
+it("uses every configured list in order and honors HubRuby placements independently of stage", async () => {
+  setup([app("native", "Native", "Analyst")]);
+  ipc.api("GET", sourcePath, path => {
+    expect(path).toContain("include_board=true");
+    return { board: teamBoard, items: [source("external", "Harbor", { stage: "interview", board_list_id: "pair" })], next_cursor: null };
+  });
+  render(tree());
+  const lane = await screen.findByRole("region", { name: "Pair interview" });
+  const board = screen.getByRole("group", { name: "Application board" });
+  expect(within(board).getAllByRole("region").map(el => el.getAttribute("aria-label"))).toEqual(teamBoard.lists.map(panel => panel.title));
+  expect(within(lane).getByRole("button", { name: "Harbor Engineer" })).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "On hold" })).getByText("No applications")).toBeVisible();
+  expect(within(board).queryByText(/From HubRuby/i)).toBeNull();
+  await userEvent.click(screen.getByRole("radio", { name: "List" }));
+  expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Pair interview")).toBeVisible();
+});
+
+it("moves a card by keyboard to another list with the same stage and then to a preserve-stage list", async () => {
+  setup();
+  const item = { ...prepared(), stage: "interview" as const };
+  ipc.api("GET", sourcePath, () => ({ board: teamBoard, items: [source("external", "Harbor", { stage: "interview", board_list_id: "phone" })], next_cursor: null }));
+  ipc.api("POST", openPath, () => item);
+  ipc.api("PATCH", /^\/applications\/local-7$/, (_path, body) => ({ ...item, ...body as Partial<ApplicationItem> }));
+  render(tree());
+  const phone = await screen.findByRole("region", { name: "Phone screen" });
+  within(phone).getByRole("button", { name: "Drag Harbor between panels" }).focus();
+  await userEvent.keyboard(" {ArrowRight} ");
+  const pair = screen.getByRole("region", { name: "Pair interview" });
+  expect(await within(pair).findByRole("button", { name: "Harbor Engineer" })).toBeVisible();
+  await waitFor(() => expect(within(pair).getByRole("button", { name: "Drag Harbor between panels" })).toHaveFocus());
+  await userEvent.keyboard(" {ArrowRight} ");
+  expect(await within(screen.getByRole("region", { name: "On hold" })).findByRole("button", { name: "Harbor Engineer" })).toBeVisible();
+  expect(ipc.apiCalls("PATCH").map(call => call.body)).toEqual([
+    { stage: "interview", tracker_placement: { board_id: teamBoard.id, list_id: "pair" } },
+    { tracker_placement: { board_id: teamBoard.id, list_id: "hold" } },
+  ]);
+});
+
+it.each([
+  { panel: "Pair interview", id: "pair", stage: "interview" },
+  { panel: "On hold", id: "hold", stage: "applied" },
+])("creates a local role in $panel through its footer in one scoped request", async ({ panel, id, stage }) => {
+  const local: ApplicationItem[] = [];
+  setup(local);
+  ipc.api("GET", sourcePath, () => ({ board: teamBoard, items: [], next_cursor: null }));
+  ipc.api("POST", /^\/applications$/, (_path, body) => {
+    const result = { ...detail(app("new", "Aster", "Designer")), ...body as Partial<ApplicationItem> };
+    local.push(result);
+    return result;
+  });
+  render(tree());
+  const lane = await screen.findByRole("region", { name: panel });
+  await userEvent.click(within(lane).getByRole("button", { name: "Add application to " + panel }));
+  const form = within(screen.getByRole("dialog", { name: "Add application to " + panel }));
+  await userEvent.type(form.getByLabelText("Company"), "Aster");
+  await userEvent.type(form.getByLabelText("Role"), "Designer");
+  await userEvent.type(form.getByLabelText("Job description"), "Design dashboards.");
+  await userEvent.click(form.getByRole("button", { name: "Add application" }));
+  expect(await within(lane).findByRole("button", { name: "Aster Designer" })).toBeVisible();
+  expect(ipc.apiCalls("POST")).toHaveLength(1);
+  expect(ipc.apiCalls("POST")[0].body).toMatchObject({ stage, tracker_placement: { board_id: teamBoard.id, list_id: id } });
+  expect(ipc.calls.find(call => call.args.method === "POST")?.args.workspaceScope).toEqual(scope);
+  expect(ipc.apiCalls("PATCH")).toEqual([]);
+});
+
+it("restarts a paginated search if the board changes between pages", async () => {
+  setup();
+  let pages = 0;
+  ipc.api("GET", sourcePath, () => {
+    pages++;
+    if (pages === 1) return { board: teamBoard, items: [source("one", "Old")], next_cursor: "next" };
+    return { board: { ...teamBoard, version: 4 }, items: [source("two", pages === 2 ? "Discarded" : "Current")], next_cursor: null };
+  });
+  render(tree());
+  await userEvent.click(await screen.findByRole("button", { name: "Load more applications" }));
+  expect(await screen.findByRole("button", { name: "Current Engineer" })).toBeVisible();
+  expect(screen.queryByText("Old")).toBeNull();
+  expect(screen.queryByText("Discarded")).toBeNull();
+  expect(pages).toBe(3);
+});
+
 it("lists linked and native roles directly, paginates metadata and never prepares documents while browsing", async () => {
   setup([app("native", "Native", "Analyst")]);
   ipc.api("GET", sourcePath, path => path.includes("cursor=")
@@ -45,7 +137,7 @@ it("lists linked and native roles directly, paginates metadata and never prepare
   expect(await screen.findByRole("button", { name: "Beacon Engineer" })).toBeVisible();
   expect(screen.getAllByRole("button", { name: "Harbor Engineer" })).toHaveLength(1);
   expect(ipc.apiCalls("GET").filter(c => c.path.startsWith("/career-os/")).map(c => c.path)).toEqual([
-    "/career-os/applications?limit=50", "/career-os/applications?limit=50&cursor=page%202"]);
+    "/career-os/applications?limit=50&include_board=true", "/career-os/applications?limit=50&cursor=page%202&include_board=true"]);
   expect(ipc.apiCalls("POST")).toHaveLength(0);
 });
 
@@ -90,7 +182,7 @@ it("opens a managed role in its verified owner's workspace for detail or mock wi
   expect(await screen.findByText("Jordan")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Open to edit stage" })).toBeNull();
   const card = screen.getByRole("button", { name: "Harbor Engineer" });
-  expect(card).toHaveAccessibleDescription("HubRuby · Jordan");
+  expect(card).toHaveAccessibleDescription("Owner: Jordan");
   expect(card.closest("li")?.querySelector(".tracker-grip")).toBeNull();
   await userEvent.click(card);
   await waitFor(() => expect(handoff).toHaveBeenCalledWith("their-profile", { id: "local-7", role: "Engineer", action: "detail" }));

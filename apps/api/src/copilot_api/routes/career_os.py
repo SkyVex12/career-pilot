@@ -32,6 +32,7 @@ from copilot_api.careeros_signin import CareerOsSignIn
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.links import ACCOUNT_TYPES
 from copilot_api.routes.applications import application_out, enqueue_packs
+from copilot_api.tracker_board import BoardList, TrackerBoard, TrackerPlacement, stored_placement
 from copilot_core import careeros, profiles, resumes
 from copilot_core.auth import CAREER_OS, Principal
 from copilot_core.careeros import CareerOsClient, CareerOsError, ResumeFile, principal_kind
@@ -384,6 +385,7 @@ async def search(
     stage: Literal["applied", "interview", "offer", "rejected"] | None = None,
     cursor: str | None = Query(default=None, max_length=200),
     limit: int = Query(default=25, ge=1, le=50),
+    include_board: bool = False,
 ) -> dict[str, Any]:
     """The Career-OS applications the link reads (company, role, stage, whose), each marked
     with whether it was pulled here and whether it changed in Career-OS since. Switched to a
@@ -397,10 +399,14 @@ async def search(
     params = {k: v for k, v in (("user_id", user_id), ("q", q), ("stage", stage),
                                 ("cursor", cursor)) if v}  # fmt: skip
     params["limit"] = str(limit)
+    if include_board:
+        params["include_board"] = "true"
     try:
         found = await client.search(token, params)
     except CareerOsError as e:
         raise await remote_failed(svc, account, e, token) from e
+    board = TrackerBoard.from_provider(found.get("board")) if include_board else None
+    list_ids: set[str] = {entry.id for entry in board.lists} if board else set()
     raws = [obj(e) for e in cast(list[object], found.get("items") or [])]
     if any(
         not obj(r.get("user")).get("id") or (user_id and obj(r.get("user")).get("id") != user_id)
@@ -416,8 +422,11 @@ async def search(
     for home in wanted.values():
         async with svc.tx(home) as conn:
             for r in await conn.fetch(
-                "select id, career_os_application_id, career_os_hash, pulled_at, updated_at,"
-                " career_os_baseline as baseline, company, role, stage from app.applications"
+                "select a.id, career_os_application_id, career_os_hash, pulled_at, updated_at,"
+                " career_os_baseline as baseline, career_os_stage_override, company, role, stage,"
+                " p.board_id as tracker_board_id, p.list_id as tracker_list_id"
+                " from app.applications a"
+                " left join app.tracker_placements p on p.application_id=a.id"
                 " where career_os_application_id = any($1::text[])",
                 page_ids,
             ):
@@ -431,18 +440,62 @@ async def search(
         home = homes.of(obj(raw.get("user")).get("id"))
         item["profile_id"] = None if home is None else str(home.user_id)
         here = None if home is None else pulled.get((home.user_id, str(raw.get("id"))))
-        item["pulled"] = (
-            None
-            if here is None
-            else {
+        if include_board:
+            source_list = raw.get("board_list_id")
+            item["board_list_id"] = (
+                source_list if isinstance(source_list, str) and source_list in list_ids else None
+            )
+        item["pulled"] = None
+        if here is not None:
+            tracker = _merge_source(here, {k: item[k] for k in ("company", "role", "stage")})
+            if include_board:
+                placement = stored_placement(here)
+                valid = (
+                    placement
+                    and board
+                    and placement["board_id"] == board.id
+                    and placement["list_id"] in list_ids
+                )
+                tracker["tracker_placement"] = placement if valid else None
+            item["pulled"] = {
                 "application_id": str(here["id"]),
                 "pulled_at": here["pulled_at"].isoformat(),
                 "changed": here["career_os_hash"] != raw.get("content_hash"),
-                "tracker": _merge_source(here, {k: item[k] for k in ("company", "role", "stage")}),
+                "tracker": tracker,
             }
-        )
         items.append(item)
-    return {"items": items, "next_cursor": found.get("next_cursor")}
+    result = {"items": items, "next_cursor": found.get("next_cursor")}
+    if include_board:
+        result["board"] = board.model_dump() if board else None
+    return result
+
+
+async def authorize_tracker_destination(
+    svc: Services, account: Principal, user: Principal, placement: TrackerPlacement
+) -> tuple[BoardList, dict[str, Any]]:
+    """Validate the linked actor's current board and the selected workspace's live grant."""
+    client = client_of(svc)
+    async with svc.tx(account) as conn:
+        token = await token_of(svc, conn, account.user_id)
+        link = await conn.fetchrow(
+            "select hub_link_id,token_enc from app.integrations where provider=$1", PROVIDER
+        )
+    homes = await Homes.load(svc, account, user)
+    owner = homes.scoped_owner(user, None)
+    params = {"include_board": "true", "limit": "1"}
+    if owner:
+        params["user_id"] = owner
+    try:
+        result = await client.search(token, params)
+    except CareerOsError as e:
+        raise await remote_failed(svc, account, e, token) from e
+    await _require_same_link(svc, account, token)
+    board = TrackerBoard.from_provider(result.get("board"))
+    if board and board.id == placement.board_id and link:
+        for entry in board.lists:
+            if entry.id == placement.list_id:
+                return entry, dict(link)
+    raise HTTPException(409, "That HubRuby board or list changed. Refresh the tracker.")
 
 
 @router.get("/career-os/applications/{cos_id}/status")
@@ -511,11 +564,15 @@ def _merge_source(row: Any, incoming: dict[str, Any]) -> dict[str, Any]:
     # Old clients recorded the import time and the last local edit, but no per-field
     # baseline. An untouched legacy copy can safely follow upstream in full.
     if baseline is None and row["updated_at"] <= row["pulled_at"]:
-        return incoming
-    return {
-        k: v if baseline and baseline.get(k) == _fingerprint(row[k]) else row[k]
-        for k, v in incoming.items()
-    }
+        merged = incoming
+    else:
+        merged = {
+            k: v if baseline and baseline.get(k) == _fingerprint(row[k]) else row[k]
+            for k, v in incoming.items()
+        }
+    if row["career_os_stage_override"] and "stage" in incoming:
+        return {**merged, "stage": row["stage"]}
+    return merged
 
 
 async def _materialize(
@@ -594,7 +651,8 @@ async def _materialize(
         )
         existing = await conn.fetchrow(
             "select id, career_os_hash, career_os_baseline as baseline, updated_at, pulled_at,"
-            " company, role, url, source_site, stage, note, jd_text from app.applications"
+            " career_os_stage_override, company, role, url, source_site, stage, note, jd_text"
+            " from app.applications"
             " where career_os_application_id=$1 for update",
             cos_id,
         )
@@ -638,11 +696,12 @@ async def _materialize(
                 prior = cast(dict[str, str] | None, existing["baseline"]) or {}
             await conn.execute(
                 "update app.applications set company=$2,role=$3,url=$4,source_site=$5,stage=$6,"
-                " note=$7,jd_text=$8,career_os_hash=$9,pulled_at=now(),updated_at=now()"
-                " where id=$1",
+                " note=$7,jd_text=$8,career_os_hash=$9,pulled_at=now(),updated_at=now(),"
+                " career_os_stage_override=career_os_stage_override and $10 where id=$1",
                 app_id,
                 *fields.values(),
                 content_hash,
+                selected is not None,
             )
         resume = await _sync_application_resume(
             svc, conn, uid, app_id, version, base, file, source_label, prior

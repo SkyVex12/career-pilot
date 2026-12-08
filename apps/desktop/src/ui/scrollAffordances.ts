@@ -34,7 +34,7 @@ export function installScrollAffordances() {
   };
   const resize = new ResizeObserver(schedule);
   const add = (element: Element) => {
-    if (!(element instanceof HTMLElement) || element === host || host.contains(element) || tracked.has(element) || element.matches("input, select")) return;
+    if (!(element instanceof HTMLElement) || element === host || host.contains(element) || tracked.has(element) || element.matches('input, select, [data-scroll-cues="off"]')) return;
     const style = getComputedStyle(element);
     if (!scrollable(style.overflowX) && !scrollable(style.overflowY) && element !== document.scrollingElement) return;
     tracked.set(element, { cues: new Map(), addedTabStop: false });

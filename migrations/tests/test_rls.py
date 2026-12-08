@@ -59,6 +59,7 @@ PRIVATE_API_TABLES = {
     "calendar_appointments",
     "calendar_appointment_setups",
     "companion_attachments",
+    "tracker_placements",
 }
 NO_RLS_TABLES = {"job_runs", "career_os_people"}
 
@@ -171,6 +172,13 @@ ROWS: dict[str, Callable[[World, int], dict[str, Any]]] = {
         "company": "Acme",
         "role": "Engineer",
         "jd_text": "Build things",
+    },
+    "tracker_placements": lambda w, n: {
+        "application_id": w.job_id,
+        "workspace_id": w.user_id,
+        "account_id": w.user_id,
+        "board_id": "board",
+        "list_id": f"panel-{n}",
     },
     "interviews": lambda w, n: {
         "id": _id(w, n, w.interview_id),
@@ -461,6 +469,8 @@ VIEWS = ["commitments", "jobs"]
 
 
 def tenant_column(table: str) -> str:
+    if table == "tracker_placements":
+        return "workspace_id"
     return (
         "id"
         if table == "users"
@@ -568,7 +578,7 @@ class Rollback(Exception):
 
 
 async def as_user(
-    db: Db, role: str, user: World, sql: str, *args: Any
+    db: Db, role: str, user: World, sql: str, *args: Any, actor: uuid.UUID | None = None
 ) -> tuple[str | None, list[asyncpg.Record], str | None]:
     """Run one statement as `role` for `user` in a transaction that is always rolled back.
 
@@ -580,8 +590,9 @@ async def as_user(
         async with db.conn.transaction():
             await db.conn.execute(f"set local role {role}")
             await db.conn.execute(
-                "select set_config('app.user_id', $1, true),set_config('app.account_id', $1, true)",
+                "select set_config('app.user_id', $1, true),set_config('app.account_id', $2, true)",
                 str(user.user_id),
+                str(actor or user.user_id),
             )
             if sql.lstrip().lower().startswith("select"):
                 rows = await db.conn.fetch(sql, *args)
@@ -623,6 +634,69 @@ async def test_cannot_insert_for_another_user(db: Db, role: str, table: str) -> 
         db, role, db.a, f"insert into app.{table} ({cols}) values ({params})", *row.values()
     )
     assert err == INSUFFICIENT_PRIVILEGE, f"{role} inserted a row for user B into {table}"
+
+
+async def test_tracker_placement_belongs_to_the_actor_within_the_selected_workspace(db: Db) -> None:
+    a, b = db.a, db.b
+    transaction = db.conn.transaction()
+    await transaction.start()
+    try:
+        await db.conn.execute(
+            "insert into app.workspace_memberships(workspace_id,account_id,role)"
+            " values ($1,$2,'editor')",
+            a.user_id,
+            b.user_id,
+        )
+        row = ROWS["tracker_placements"](a, 0) | {"account_id": b.user_id, "list_id": "other"}
+        await insert(db.conn, "tracker_placements", row)
+        for actor, panel in ((a.user_id, "panel-0"), (b.user_id, "other")):
+            _, rows, err = await as_user(
+                db, "app_api", a, "select list_id from app.tracker_placements", actor=actor
+            )
+            assert err is None
+            assert [r["list_id"] for r in rows] == [panel]
+        _, _, err = await as_user(
+            db,
+            "app_api",
+            a,
+            "update app.tracker_placements set account_id=$1",
+            GUEST_ID,
+            actor=b.user_id,
+        )
+        assert err == INSUFFICIENT_PRIVILEGE
+        _, rows, err = await as_user(
+            db, "app_api", b, "select list_id from app.tracker_placements", actor=a.user_id
+        )
+        assert err is None
+        assert not rows
+        await db.conn.execute(
+            "update app.workspace_memberships set role='viewer'"
+            " where workspace_id=$1 and account_id=$2",
+            a.user_id,
+            b.user_id,
+        )
+        status, _, err = await as_user(
+            db, "app_api", a, "delete from app.tracker_placements", actor=b.user_id
+        )
+        assert err is None
+        assert status == "DELETE 0"
+        _, _, err = await as_user(
+            db, "app_api", a, "update app.tracker_placements set list_id='new'", actor=b.user_id
+        )
+        assert err == INSUFFICIENT_PRIVILEGE
+        await db.conn.execute(
+            "update app.workspace_memberships set status='revoked'"
+            " where workspace_id=$1 and account_id=$2",
+            a.user_id,
+            b.user_id,
+        )
+        _, rows, err = await as_user(
+            db, "app_api", a, "select list_id from app.tracker_placements", actor=b.user_id
+        )
+        assert err is None
+        assert not rows
+    finally:
+        await transaction.rollback()
 
 
 async def test_gateway_document_access_is_limited_to_interview_metadata(db: Db) -> None:
@@ -712,6 +786,8 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
                            or (p.polname='payer_reads' and c.relname in
                                ('account_minute_allocations','minute_allocation_changes'))
                            or (c.relname='account_minute_defaults' and p.polname='minute_admin')
+                           or (c.relname='tracker_placements' and p.polname='own_placement'
+                               and p.polroles=array['app_api'::regrole::oid] and p.polcmd='*')
                            or (c.relname='session_answer_feedback'
                                and p.polname='feedback_operations'
                                and p.polroles=array['app_owner'::regrole::oid])
@@ -927,6 +1003,7 @@ REFERENCES = [
     ("calendar_event_materials", "connection_id", "calendar_connections"),
     ("calendar_appointment_setups", "appointment_id", "calendar_appointments"),
     ("interviews", "job_id", "applications"),
+    ("tracker_placements", "application_id", "applications"),
     ("memory_edges", "src", "memory_nodes"),
     ("memory_edges", "dst", "memory_nodes"),
     ("memory_proposals", "target_node_id", "memory_nodes"),
@@ -995,6 +1072,9 @@ async def test_cannot_insert_reference_to_another_users_row(
 ) -> None:
     own = ROWS[child](db.a, 3) | {column: parent_id(db.a, parent)}
     sql = insert_sql(child, own)
+    if child == "tracker_placements":
+        # The fixture already places this application on this actor's board.
+        sql += " on conflict(application_id,account_id) do update set list_id=excluded.list_id"
     if child == "calendar_appointment_setups":
         # The seeded appointment already has its one allowed setup in this profile.
         sql += (

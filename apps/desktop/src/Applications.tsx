@@ -9,8 +9,8 @@ import { listen } from "@tauri-apps/api/event";
 // version (ARCHITECTURE.md, "Resume versions"); created in CoRuby or linked through HubRuby. The
 // application workspace keeps each role, resume and interview context together.
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, rest, POLL_READ, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage } from "./api";
-import { STAGES, trackerItems, type TrackerItem, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
+import { api, rest, POLL_READ, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage, type TrackerPanel } from "./api";
+import { STAGES, trackerItems, panelForApplication, type TrackerItem, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
 import { upcoming } from "./catalog";
 import { RenameResume, statusTone } from "./Resumes";
 import "./prep.css";
@@ -173,11 +173,13 @@ function MockInterviewButton({ running, onStart, iconLabel }: {
   </span>;
 }
 
+type PanelDestination = { panel: TrackerPanel; boardId: string | null };
+
 export function Applications({
   active = true,
   practiceEntry,
   onReviewMock,
-  hubRubyConnection, hubRubyLinkError, onRetryHubRubyLink, workspaceScope, onHubRubyOpen,
+  hubRubyConnection, hubRubyLinkError, onRetryHubRubyLink, workspaceScope, onHubRubyOpen, trackerPreferenceScope,
   running = false,
   focus,
 }: {
@@ -186,6 +188,7 @@ export function Applications({
   hubRubyLinkError?: string | null;
   onRetryHubRubyLink?: () => void;
   workspaceScope?: WorkspaceRequestScope;
+  trackerPreferenceScope?: string;
   onHubRubyOpen?: (profileId: string, entry: { id: string; role: string; action: "detail" | "mock" }) => void;
   practiceEntry?: PracticeEntry | null;
   onReviewMock?: (id: string) => void;
@@ -212,7 +215,7 @@ export function Applications({
   const [pendingStages, setPendingStages] = useState<ReadonlySet<string>>(new Set());
   const toast = useToast();
   const [selected, setSelected] = useState<string | null>(focus?.id ?? null);
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState<PanelDestination | "general" | null>(null);
   const [q, setQ] = useState("");
   const origin = useRef<HTMLButtonElement | null>(null);
   const search = useRef<HTMLInputElement | null>(null);
@@ -276,19 +279,22 @@ export function Applications({
       if (epoch === lifetime.current && ticket === navigation.current) toast({ tone: "error", text: "Could not open " + row.company + ". " + String(failure) });
     } finally { if (epoch === lifetime.current) setPending(row.id, false); }
   }
-  async function moveStage(row: TrackerItem, stage: Stage) {
-    if (!active || row.otherProfile || row.stage === stage || stageWrites.current.has(row.id)) return;
+  async function moveToPanel(row: TrackerItem, panel: TrackerPanel) {
+    if (!active || row.otherProfile || panelForApplication(row, hub.board) === panel.id || stageWrites.current.has(row.id)) return;
     const epoch = lifetime.current;
     setPending(row.id, true);
     try {
       const { application, foreign, detail } = await resolveRow(row);
       if (epoch !== lifetime.current) return;
       if (foreign) throw new Error("Open the application in its owner's workspace to change the stage.");
-      const updated = await rest.updateApplication(application.id, { stage }, workspaceScope);
+      const updated = await rest.updateApplication(application.id, {
+        ...(panel.on_enter_stage ? { stage: panel.on_enter_stage } : {}),
+        ...(hub.board ? { tracker_placement: { board_id: hub.board.id, list_id: panel.id } } : {}),
+      }, workspaceScope);
       if (epoch !== lifetime.current) return;
       includeApplication(updated);
       if (row.remote) hub.saved(row.remote, updated, !!detail);
-      toast({ tone: "success", text: updated.role + " at " + updated.company + " moved to " + stageLabel(updated.stage) + "." });
+      toast({ tone: "success", text: updated.role + " at " + updated.company + " moved to " + panel.title + "." });
     } catch (failure) {
       if (epoch === lifetime.current && row.remote) hub.accessFailure(failure);
       if (epoch === lifetime.current) toast({ tone: "error", text: "Could not change the stage for " + row.company + ". " + String(failure) });
@@ -303,6 +309,14 @@ export function Applications({
   const checkingLink = !!workspaceScope && hubRubyConnection === null && !hubRubyLinkError;
   const shown = visible.length || (applications && !hub.loading && !checkingLink) ? filterApplications(visible, q) : null;
 
+  const renderBoard = (list: TrackerItem[]) => (
+    <TrackerBoard key={hub.board?.id ?? "default"} applications={list} board={hub.board} hasMore={!!hub.cursor} pending={pendingStages}
+      loadMore={hub.cursor && !hub.error ? hub.more : undefined} loadingMore={hub.loading}
+      preferenceScope={trackerPreferenceScope} onAdd={panel => setAdding({ panel, boardId: hub.board?.id ?? null })}
+      onMove={(app, panel) => void moveToPanel(app, panel)} onOpen={(row, button) => void activate(row, "detail", button)}
+      mockAction={app => <MockInterviewButton running={running} iconLabel={`Start mock interview for ${app.role} at ${app.company}`} onStart={() => void activate(app, "mock")} />} />
+  );
+
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
       {(practicing || selected) && <h1 className="ui-visually-hidden">Interview Tracker</h1>}
@@ -316,7 +330,7 @@ export function Applications({
             <h1>Interview Tracker {!q && shown && <span aria-hidden="true">{visible.length}{hub.cursor ? "+" : ""}</span>}</h1>
             <div className="ui-row-inline">
               <MockInterviewButton running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />
-              <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding(true)}>Add application</Button>
+              <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding("general")}>Add application</Button>
             </div>
           </div>
           <div className="prep-library-tools" data-tour="tracker-views">
@@ -332,27 +346,26 @@ export function Applications({
           {hub.loading && <p role="status" className="ui-field-hint">Loading HubRuby applications…</p>}
           <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={hubRubyLinkError || checkingLink || hub.error || hub.loading ? null : q.trim() ?
             <EmptyState icon={<Icon name="search" size={28} />} title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
-            <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding(true)}>Add application</Button>} />
+            view === "board" ? renderBoard([]) :
+            <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding("general")}>Add application</Button>} />
           }>
-            {(list) => view === "board" ? <TrackerBoard applications={list} pending={pendingStages} onMove={(app, stage) => void moveStage(app, stage)}
-              onOpen={(row, button) => void activate(row, "detail", button)}
-              mockAction={app => <MockInterviewButton running={running} iconLabel={`Start mock interview for ${app.role} at ${app.company}`} onStart={() => void activate(app, "mock")} />} />
+            {(list) => view === "board" ? renderBoard(list)
               : <div className="prep-index">
               <div className="prep-index-labels" aria-hidden="true"><span>Company &amp; role</span><span>Resume</span><span>Stage</span></div>
               <ul aria-label="All applications">{list.map(a => <li key={a.id}>
                 <button type="button" className="prep-index-row" disabled={pendingStages.has(a.id)} onClick={event => void activate(a, "detail", event.currentTarget)}>
                   <span className="prep-index-identity">
                     <span className="prep-company-initials" aria-hidden="true">{a.company.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase()}</span>
-                    <span><strong>{a.company}</strong><small>{a.role}</small>{a.sourceLabel && <small>{a.sourceLabel}</small>}</span>
+                    <span><strong>{a.company}</strong><small>{a.role}</small>{a.ownerName && <small>{a.ownerName}</small>}</span>
                   </span>
                   <span className="prep-index-resume"><Icon name="document" size={15} /><span>{a.resumeLabel}</span></span>
-                  <span className="prep-index-stage" data-stage={a.stage}>{stageLabel(a.stage)}</span>
+                  <span className="prep-index-stage" data-stage={a.stage}>{hub.board?.lists.find(panel => panel.id === panelForApplication(a, hub.board))?.title ?? stageLabel(a.stage)}</span>
                 </button>
                 <MockInterviewButton running={running} iconLabel={`Start mock interview for ${a.role} at ${a.company}`} onStart={() => void activate(a, "mock")} />
               </li>)}</ul>
             </div>}
           </ListState>
-          {hub.cursor && !hub.error && <Button size="sm" disabled={hub.loading} onClick={hub.more}>Load more applications</Button>}
+          {view === "list" && hub.cursor && !hub.error && <Button size="sm" disabled={hub.loading} onClick={hub.more}>Load more applications</Button>}
         </section>
         {selected && <section className="prep-record" aria-label="Application">
           <ApplicationView key={selected} id={selected} initial={openedDetail?.id === selected ? openedDetail : null}
@@ -363,7 +376,13 @@ export function Applications({
           />
         </section>}
       </div></DataActivity.Provider>
-      <AddApplication open={adding} onOpenChange={setAdding} onAdded={(app) => { void reload(); setSelected(app.id); }} />
+      <AddApplication open={adding !== null} destination={adding && adding !== "general" ? adding : undefined}
+        workspaceScope={workspaceScope} onOpenChange={open => { if (!open) setAdding(null); }}
+        onAdded={app => {
+          includeApplication(app);
+          void reload();
+          if (adding === "general") setSelected(app.id);
+        }} />
     </div>
   );
 }
@@ -393,7 +412,8 @@ function useChecks(fields: ApplicationFields) {
   return { errors, touch, shown, all, reset: () => setTouched(new Set()), ok: Object.keys(errors).length === 0 };
 }
 
-export function AddApplication({ open, inline = false, onOpenChange, onAdded, onBusyChange }: {
+export function AddApplication({ open, inline = false, destination, workspaceScope, onOpenChange, onAdded, onBusyChange }: {
+  destination?: PanelDestination; workspaceScope?: WorkspaceRequestScope;
   open: boolean; inline?: boolean; onOpenChange: (open: boolean) => void;
   onAdded: (app: ApplicationDetail) => void; onBusyChange?: (busy: boolean) => void;
 }) {
@@ -410,13 +430,13 @@ export function AddApplication({ open, inline = false, onOpenChange, onAdded, on
   const set = <K extends keyof ApplicationFields>(k: K, v: ApplicationFields[K]) => setFields((f) => ({ ...f, [k]: v }));
   useLayoutEffect(() => {
     if (open) {
-      setFields(EMPTY);
+      setFields({ ...EMPTY, stage: destination?.panel.on_enter_stage ?? EMPTY.stage });
       checks.reset();
       setError(null);
       setFileNote(null);
     }
     return () => { ++fileRead.current; };
-  }, [open]);
+  }, [open, destination]);
 
   const submit = async () => {
     if (submitting.current) return;
@@ -437,7 +457,8 @@ export function AddApplication({ open, inline = false, onOpenChange, onAdded, on
         note: fields.note || null,
         resume_text: null,
         resume_label: null,
-      });
+        ...(destination?.boardId ? { tracker_placement: { board_id: destination.boardId, list_id: destination.panel.id } } : {}),
+      }, workspaceScope);
       toast({ tone: "success", text: `Added ${app.company}.` });
       onOpenChange(false);
       onAdded(app);
@@ -509,7 +530,7 @@ export function AddApplication({ open, inline = false, onOpenChange, onAdded, on
         {inline ? <div className="rd-inline-application-actions">{actions}</div> : <button type="submit" hidden />}
       </form>
   );
-  return inline ? form : <Dialog open={open} onOpenChange={onOpenChange} title="Add application" size="md" footer={actions}>
+  return inline ? form : <Dialog open={open} onOpenChange={onOpenChange} title={destination ? "Add application to " + destination.panel.title : "Add application"} size="md" footer={actions}>
     {form}
   </Dialog>;
 }

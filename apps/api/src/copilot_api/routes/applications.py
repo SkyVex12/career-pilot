@@ -17,7 +17,8 @@ import asyncpg
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from copilot_api.deps import Services, SvcDep, UserDep
+from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
+from copilot_api.tracker_board import Stage, TrackerPlacement, stored_placement
 from copilot_core import jobs, keys, pack_operations, resumes
 from copilot_core.db import Conn
 from copilot_core.ids import uuid7
@@ -26,7 +27,6 @@ from copilot_core.valkey_client import text
 
 router = APIRouter()
 
-Stage = Literal["applied", "interview", "offer", "rejected"]  # Career-OS's stages
 MAX_JD = 50_000
 MAX_RESUME_TEXT = 100_000
 
@@ -38,6 +38,7 @@ class ApplicationIn(BaseModel):
     url: str | None = Field(default=None, max_length=2000)
     source_site: str | None = Field(default=None, max_length=200)
     stage: Stage = "applied"
+    tracker_placement: TrackerPlacement | None = None
     note: str | None = Field(default=None, max_length=10_000)
     jd_text: str = Field(min_length=1, max_length=MAX_JD)
     # A tailored resume pasted with the application (an upload goes through POST /documents
@@ -53,6 +54,7 @@ class ApplicationPatch(BaseModel):
     url: str | None = Field(default=None, max_length=2000)
     source_site: str | None = Field(default=None, max_length=200)
     stage: Stage | None = None
+    tracker_placement: TrackerPlacement | None = None
     note: str | None = Field(default=None, max_length=10_000)
     jd_text: str | None = Field(default=None, min_length=1, max_length=MAX_JD)
     # A version id (the base or one of this application's), or "auto".
@@ -146,9 +148,12 @@ async def durable_pack_states(conn: Conn, contexts: list[str]) -> dict[str, str]
 APPLICATION_SQL = """
 select a.id, a.company, a.role, a.url, a.source_site, a.stage, a.note, a.created_at,
        a.updated_at, a.resume_version_id as manual_version, a.career_os_application_id,
-       a.pulled_at, a.career_os_hash, p.rv, v.kind as rv_kind, v.label as rv_label,
+       a.pulled_at, a.career_os_hash,
+       tp.board_id as tracker_board_id, tp.list_id as tracker_list_id,
+       p.rv, v.kind as rv_kind, v.label as rv_label,
        v.status as rv_status, v.source as rv_source, v.application_id as rv_application_id
 from app.applications a
+left join app.tracker_placements tp on tp.application_id=a.id
 cross join lateral (select app.paired_resume(a.id) as rv) p
 left join app.resume_versions v on v.id = p.rv
 """
@@ -184,6 +189,7 @@ def _application(row: Any) -> dict[str, Any]:
         "updated_at": row["updated_at"].isoformat(),
         "resume": resume,
         "career_os": origin,
+        "tracker_placement": stored_placement(row),
     }
 
 
@@ -260,18 +266,64 @@ async def list_applications(svc: SvcDep, user: UserDep) -> dict[str, Any]:
     return {"applications": out}
 
 
+async def lock_tracker_link(conn: Conn, link: dict[str, Any]) -> None:
+    if not await conn.fetchval(
+        "select 1 from app.integrations where provider='career_os' and status='active'"
+        " and hub_link_id is not distinct from $1 and token_enc is not distinct from $2"
+        " for share",
+        link["hub_link_id"],
+        link["token_enc"],
+    ):
+        raise HTTPException(409, "The HubRuby connection changed. Try again.")
+
+
+async def save_tracker_placement(
+    conn: Conn, application_id: UUID, workspace: UUID, actor: UUID, placement: TrackerPlacement
+) -> None:
+    await conn.execute(
+        "insert into app.tracker_placements"
+        " (application_id,workspace_id,account_id,board_id,list_id)"
+        " values ($1,$2,$3,$4,$5) on conflict(application_id,account_id) do update"
+        " set board_id=excluded.board_id, list_id=excluded.list_id",
+        application_id,
+        workspace,
+        actor,
+        placement.board_id,
+        placement.list_id,
+    )
+
+
 @router.post("/applications", status_code=201)
-async def create_application(body: ApplicationIn, svc: SvcDep, user: UserDep) -> dict[str, Any]:
+async def create_application(
+    body: ApplicationIn, svc: SvcDep, account: AccountDep, user: UserDep
+) -> dict[str, Any]:
     uid = user.user_id
     app_id = uuid7()
     extract: tuple[UUID, str] | None = None
+    stage = body.stage
+    placement = body.tracker_placement
+    link = None
+    if placement is not None:
+        from copilot_api.routes.career_os import authorize_tracker_destination
+
+        target, link = await authorize_tracker_destination(svc, account, user, placement)
+        if target.on_enter_stage is not None:
+            if "stage" in body.model_fields_set and stage != target.on_enter_stage:
+                raise HTTPException(422, "The stage does not match the selected HubRuby list.")
+            stage = target.on_enter_stage
     async with svc.tx(user) as conn:
+        if link is not None:
+            await lock_tracker_link(conn, link)
+            if not await conn.fetchval("select app.has_workspace_write($1)", uid):
+                raise HTTPException(403, "You need write access to add an application here.")
         await conn.execute(
             "insert into app.applications (id, user_id, company, role, url, source_site, stage,"
             " note, jd_text) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-            app_id, uid, body.company, body.role, body.url, body.source_site, body.stage,
+            app_id, uid, body.company, body.role, body.url, body.source_site, stage,
             body.note, body.jd_text,
         )  # fmt: skip
+        if placement is not None:
+            await save_tracker_placement(conn, app_id, uid, account.user_id, placement)
         if body.resume_text:
             extract = await seal_tailored(svc, conn, uid, app_id, body.resume_text,
                                           body.resume_label)  # fmt: skip
@@ -357,19 +409,50 @@ async def get_application(application_id: UUID, svc: SvcDep, user: UserDep) -> d
 
 @router.patch("/applications/{application_id}")
 async def update_application(
-    application_id: UUID, body: ApplicationPatch, svc: SvcDep, user: UserDep
+    application_id: UUID, body: ApplicationPatch, svc: SvcDep, account: AccountDep, user: UserDep
 ) -> dict[str, Any]:
     uid = user.user_id
     changes = body.model_dump(exclude_unset=True)
+    placement = body.tracker_placement
+    link = None
+    if placement is not None:
+        # Only explicit moves need the linked actor's live board. Ordinary edits stay local.
+        from copilot_api.routes.career_os import authorize_tracker_destination
+
+        async with svc.tx(user) as conn:
+            if not await conn.fetchval(
+                "select app.has_workspace_write(user_id) from app.applications where id=$1",
+                application_id,
+            ):
+                raise HTTPException(404, "no such application")
+        target, link = await authorize_tracker_destination(svc, account, user, placement)
+        if "stage" in changes and changes["stage"] != target.on_enter_stage:
+            raise HTTPException(422, "The stage does not match the selected HubRuby list.")
+        if target.on_enter_stage is None:
+            changes.pop("stage", None)
+        else:
+            changes["stage"] = target.on_enter_stage
     async with svc.tx(user) as conn:
+        if link is not None:
+            await lock_tracker_link(conn, link)
         row = await conn.fetchrow(
-            "select jd_text, resume_version_id from app.applications where id = $1 for update",
+            "select jd_text, resume_version_id, stage, career_os_application_id"
+            " from app.applications where id = $1 for update",
             application_id,
         )
         if row is None:
             raise HTTPException(404, "no such application")
         editable = ("company", "role", "url", "source_site", "stage", "note", "jd_text")
         fields = {k: v for k, v in changes.items() if k in editable}
+        stage_changed = "stage" in fields and fields["stage"] != row["stage"]
+        if row["career_os_application_id"] and "stage" in fields and (stage_changed or placement):
+            fields["career_os_stage_override"] = True
+        if placement is not None:
+            await save_tracker_placement(conn, application_id, uid, account.user_id, placement)
+        elif "tracker_placement" in changes or stage_changed:
+            await conn.execute(
+                "delete from app.tracker_placements where application_id=$1", application_id
+            )
         repack = "jd_text" in fields and fields["jd_text"] != row["jd_text"]
         if "resume_version_id" in changes:
             chosen = (

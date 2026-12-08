@@ -1,5 +1,5 @@
 // What the applications screens decide, apart from rendering (tested in tests/pairing.test.ts).
-import type { ApplicationDetail, ApplicationItem, CareerOsConnection, CareerOsItem, ResumeStatus, Stage } from "./api";
+import type { ApplicationDetail, ApplicationItem, CareerOsConnection, CareerOsItem, ResumeStatus, Stage, TrackerLayout, TrackerPanel } from "./api";
 
 export const STAGES: [Stage, string][] = [
   ["applied", "Applied"],
@@ -52,11 +52,30 @@ export interface TrackerItem {
   role: string;
   stage: Stage;
   resumeLabel: string;
-  sourceLabel: string | null;
   ownerName?: string;
   local?: ApplicationItem;
   remote?: CareerOsItem;
   otherProfile: boolean;
+}
+
+export const defaultTrackerPanels: TrackerPanel[] = STAGES.map(([stage, label], position) => ({
+  id: stage, title: stage === "interview" ? "Interview" : label,
+  color: ({ applied: "indigo", interview: "amber", offer: "emerald", rejected: "slate" })[stage],
+  position, locked: stage === "applied", on_enter_stage: stage, default_for_stages: [stage],
+}));
+
+export function panelForApplication(row: TrackerItem, board: TrackerLayout | null): string {
+  if (!board?.lists.length) return row.stage;
+  const remotePlacement = row.remote?.pulled?.tracker?.tracker_placement;
+  const saved = remotePlacement === undefined ? row.local?.tracker_placement : remotePlacement;
+  if (saved?.board_id === board.id && board.lists.some(list => list.id === saved.list_id)) return saved.list_id;
+  const source = row.remote;
+  if (source?.board_list_id && row.stage === source.stage && board.lists.some(list => list.id === source.board_list_id)) {
+    return source.board_list_id;
+  }
+  return (board.lists.find(list => list.default_for_stages.includes(row.stage))
+    ?? board.lists.find(list => list.on_enter_stage === row.stage)
+    ?? board.lists[0]).id;
 }
 
 /** External IDs belong to an owner. Only an authorized same-profile match can reuse a local UUID. */
@@ -64,7 +83,7 @@ export function trackerItems(local: ApplicationItem[], remote: CareerOsItem[], h
   connection: CareerOsConnection | null | undefined, currentProfile: string | null): TrackerItem[] {
   const rows = new Map<string, TrackerItem>(local.map(app => [app.id, { id: app.id, company: app.company, role: app.role,
     stage: app.stage, local: app, resumeLabel: app.resume?.label ?? "No resume attached",
-    sourceLabel: app.career_os ? "From HubRuby" : null, otherProfile: false }]));
+    otherProfile: false }]));
   const localByExternal = new Map(local.filter(app => app.career_os).map(app => [app.career_os!.application_id, app]));
   const admin = connection?.account_type === "admin" || connection?.account_type === "super_admin";
   for (const item of remote) {
@@ -77,7 +96,6 @@ export function trackerItems(local: ApplicationItem[], remote: CareerOsItem[], h
     const stage = STAGES.some(([value]) => value === summary.stage) ? summary.stage as Stage : "applied";
     rows.set(id, { id, company: summary.company, role: summary.role, stage, local: known, remote: item, otherProfile,
       ownerName: admin && !currentProfile && item.user ? item.user.name || owner : undefined,
-      sourceLabel: admin && !currentProfile && item.user ? "HubRuby · " + (item.user.name || owner) : "From HubRuby",
       resumeLabel: known?.resume?.label ?? (item.resume === "tailored" ? "HubRuby tailored resume" :
         item.resume === "base" ? "HubRuby base resume" : "No resume attached") });
   }

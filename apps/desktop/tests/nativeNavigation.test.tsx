@@ -49,7 +49,7 @@ function measureTourControls() {
     if (this.closest("[hidden]")) return real.call(this);
     const closed = this.closest("details:not([open])");
     if (closed && this.closest("summary")?.parentElement !== closed) return real.call(this);
-    if (this.matches(".guided-tour-card")) return new DOMRect(0, 0, 320, 180);
+    if (this.matches('[role="dialog"]')) return new DOMRect(0, 0, 320, 180);
     if (this.matches(".ss-essentials, .ss-launcher, .desktop-workspace, .workspace-card-body")) return new DOMRect(0, 0, 640, 480);
     if (this.matches("[data-tour], [data-tour-replay]")) return new DOMRect(40, 85, 145, 32);
     return real.call(this);
@@ -116,6 +116,50 @@ it("skips and replays the guided tour through the real pages, then restores focu
   expect(ipc.apiCalls().filter(call => call.method !== "GET")).toEqual([]);
   expect(ipc.calls.filter(call => ["start_session", "open_session", "recording_begin"].includes(call.cmd))).toEqual([]);
 }, 20_000);
+
+it("follows ordinary workspace navigation, yields to a real dialog, and keeps keyboard editing inside the page", async () => {
+  measureTourControls();
+  const user = userEvent.setup();
+  await setup([], () => settingsView({ account_scope: "19", signed_in_as: "casey@example.org" }), () => "tour-browser");
+  await tourStep("Welcome to CoRuby");
+  const sessionType = screen.getByRole("radio", { name: "Work" });
+  await user.click(sessionType);
+  await tourStep("Choose the session type");
+  expect(sessionType).toBeChecked();
+  expect(sessionType).toHaveFocus();
+  const start = screen.getByRole("button", { name: "Start session" });
+  await act(() => start.focus());
+  await tourStep("Review and start");
+  expect(start).toHaveFocus();
+  const materials = document.querySelector<HTMLElement>('[data-tour="session-context"] [role=combobox]')!;
+  await act(() => materials.focus());
+  await tourStep("Choose your materials");
+  expect(materials).toHaveFocus();
+  expect(ipc.calls.filter(call => call.cmd === "start_session")).toEqual([]);
+  const jump = screen.queryByLabelText(/^Workspace navigation, current page:/);
+  if (jump) await user.click(jump);
+  const tracker = within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Tracker" });
+  await user.click(tracker);
+  const card = await tourStep("Track each application");
+  expect(jump ?? tracker).toHaveFocus();
+  const search = screen.getByRole("searchbox", { name: "Search company or role" });
+  await user.type(search, "Cedr");
+  await user.keyboard("{ArrowLeft}a");
+  expect(search).toHaveValue("Cedar");
+  expect(search).toHaveFocus();
+  await user.click(within(screen.getByRole("radiogroup", { name: "Tracker view" })).getByRole("radio", { name: "List" }));
+  expect(screen.getByRole("radio", { name: "List" })).toBeChecked();
+  await user.click(card.getByRole("button", { name: "Minimize tour" }));
+  await user.click(screen.getAllByRole("button", { name: "Add application" })[0]);
+  expect(await screen.findByRole("dialog", { name: "Add application" })).toBeVisible();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Expand tour" })).toBeNull());
+  await user.keyboard("{Escape}");
+  await user.click(await screen.findByRole("button", { name: "Expand tour" }));
+  const resumed = await tourStep("Track each application");
+  await user.click(resumed.getByRole("button", { name: "Skip tour" }));
+  expect(document.querySelector(".desktop-workspace")).toHaveAttribute("data-page", "applications");
+  expect(localStorage.getItem(tourReceipt("tour-browser"))).toBe("skipped");
+});
 
 it("honors a saved tour skip across login revisions and offers it to another account with the same revision", async () => {
   measureTourControls();

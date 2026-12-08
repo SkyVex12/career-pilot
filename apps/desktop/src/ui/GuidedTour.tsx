@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "./Button";
 import { Icon } from "./Icon";
@@ -9,6 +9,8 @@ type Placement = "top" | "right" | "bottom" | "left";
 type Bounds = { left: number; top: number; right: number; bottom: number };
 export interface GuidedTourProps {
   anchor: HTMLElement | null;
+  paused?: boolean;
+  focusOnStart?: boolean;
   section: string;
   title: string;
   body: string;
@@ -65,7 +67,7 @@ function placeCard(spot: Bounds, view: Bounds, width: number, height: number, pr
   // If no side can fit the full card, its body can scroll above the actions.
   const side = fit ?? (room.bottom >= room.top ? "bottom" : "top");
   const viewportHeight = Math.max(1, view.bottom - view.top - 2 * margin);
-  const maxHeight = fit ? viewportHeight : Math.min(viewportHeight, Math.max(short ? 88 : 138, room[side]));
+  const maxHeight = fit ? viewportHeight : Math.min(viewportHeight, Math.max(short ? 60 : 138, room[side]));
   const actualHeight = Math.min(height, maxHeight);
   const centerX = (spot.left + spot.right) / 2;
   const centerY = (spot.top + spot.bottom) / 2;
@@ -79,24 +81,49 @@ function placeCard(spot: Bounds, view: Bounds, width: number, height: number, pr
   return { left, top, maxHeight, side, arrow, separated };
 }
 
-export function GuidedTour({ anchor, section, title, body, hint, current, total, placement = "bottom", onBack, onNext, onSkip }: GuidedTourProps) {
+/** Notices can sit above the guide, especially in a 400 × 240 workspace. */
+function placeAroundNotices(spot: Bounds, view: Bounds, width: number, height: number, preferred: Placement, notices: DOMRect[]) {
+  const place = (available: Bounds) => placeCard(spot, available, width, height, preferred);
+  const initial = place(view);
+  const overlapping = notices.filter(n => initial.left < n.right && initial.left + width > n.left &&
+    initial.top < n.bottom && initial.top + Math.min(height, initial.maxHeight) > n.top);
+  if (!overlapping.length) return initial;
+  const options = [
+    { ...view, bottom: Math.min(view.bottom, ...overlapping.map(n => n.top)) },
+    { ...view, right: Math.min(view.right, ...overlapping.map(n => n.left)) },
+    { ...view, left: Math.max(view.left, ...overlapping.map(n => n.right)) },
+    { ...view, top: Math.max(view.top, ...overlapping.map(n => n.bottom)) },
+  ].filter(room => room.right - room.left >= width && room.bottom - room.top >= 66).map(place);
+  return options.find(option => option.separated) ?? options[0] ?? initial;
+}
+
+export function GuidedTour({ anchor, paused = false, focusOnStart = false, section, title, body, hint, current, total, placement = "bottom", onBack, onNext, onSkip }: GuidedTourProps) {
   const id = useId();
   const layer = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
   const copy = useRef<HTMLDivElement>(null);
-  const origin = useRef<HTMLElement | null>(null);
-  const callbacks = useRef({ current, onBack, onNext, onSkip, anchor });
-  const [placed, setPlaced] = useState<HTMLElement | null>(null);
-  const ready = !!anchor && placed === anchor;
-  useLayoutEffect(() => { callbacks.current = { current, onBack, onNext, onSkip, anchor }; });
+  const restore = useRef<HTMLButtonElement>(null);
+  const [placed, setPlaced] = useState(false);
+  const [minimized, setMinimized] = useState(false);
+  const focusedInitially = useRef(false);
+  const ready = placed && !paused;
+
+  function syncCopyCue() {
+    const host = layer.current, text = copy.current;
+    if (!host || !text) return;
+    const overflow = text.scrollHeight - text.clientHeight;
+    text.tabIndex = overflow > 1 ? 0 : -1;
+    host.toggleAttribute("data-copy-more", overflow - text.scrollTop > 1);
+    host.style.setProperty("--tour-copy-cue-y", text.offsetTop + text.clientHeight - 15 + "px");
+  }
 
   useLayoutEffect(() => {
     const host = layer.current;
     const panel = card.current;
-    if (!anchor || !host || !panel) { setPlaced(null); return; }
+    if (!anchor || !host || !panel || paused || minimized) return;
     const win = anchor.ownerDocument.defaultView!;
     let frame = 0, revealAttempts = 0;
-    let tracked = false, layoutChanged = false;
+    let tracked = false, layoutChanged = false, manualScroll = false;
     const measure = () => {
       frame = 0;
       const visual = win.visualViewport;
@@ -104,20 +131,64 @@ export function GuidedTour({ anchor, section, title, body, hint, current, total,
       const width = visual?.width ?? (win.document.documentElement.clientWidth || win.innerWidth);
       const height = visual?.height ?? (win.document.documentElement.clientHeight || win.innerHeight);
       const view = { left, top, right: left + width, bottom: top + height };
+      if (!anchor.isConnected) return;
+      // Leave the title bar, compact page menu and sidebar available throughout the tour.
+      const content = anchor.closest(".desktop-workspace")?.querySelector(".workspace-card-body")?.getBoundingClientRect();
+      const cardView = content?.width && content.height
+        ? { ...view, left: Math.max(view.left, content.left), top: Math.max(view.top, content.top) } : view;
       let spot = visibleSpot(anchor, view);
       // A loading page can replace content above the target and reset a nested scroll position.
-      if (!spot && tracked && layoutChanged && revealAttempts < 3 && anchor.isConnected && anchor.getClientRects().length) {
+      if (!spot && tracked && !manualScroll && layoutChanged && revealAttempts < 3 && anchor.isConnected && anchor.getClientRects().length) {
         ++revealAttempts;
         anchor.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
         spot = visibleSpot(anchor, view);
       }
       layoutChanged = false;
       if (spot) tracked = true;
-      if (!spot) { setPlaced(null); return; }
-      host.style.setProperty("--tour-card-width", Math.max(1, Math.min(height <= 320 ? 388 : 352, width - 2 * viewportMargin(height))) + "px");
-      const box = panel.getBoundingClientRect();
-      const clipped = copy.current ? Math.max(0, copy.current.scrollHeight - copy.current.clientHeight) : 0;
-      const place = placeCard(spot, view, box.width, box.height + clipped, placement);
+      const fullWidth = Math.max(1, Math.min(height <= 320 ? 388 : 352, cardView.right - cardView.left - 2 * viewportMargin(height)));
+      const setWidth = (width: number) => {
+        host.toggleAttribute("data-slim", width < fullWidth);
+        host.style.setProperty("--tour-card-width", width + "px");
+        const bounds = panel.getBoundingClientRect();
+        const clipped = copy.current ? Math.max(0, copy.current.scrollHeight - copy.current.clientHeight) : 0;
+        return { width: bounds.width, height: bounds.height, fullHeight: bounds.height + clipped };
+      };
+      let box = setWidth(fullWidth);
+      host.toggleAttribute("data-offscreen", !spot);
+      if (!spot) {
+        // Keep the controls available when the user scrolls past the highlight.
+        const margin = viewportMargin(height);
+        host.style.setProperty("--tour-card-x", Math.max(cardView.left + margin, cardView.right - box.width - margin) + "px");
+        host.style.setProperty("--tour-card-y", Math.max(cardView.top + margin, cardView.bottom - box.height - margin) + "px");
+        host.style.setProperty("--tour-card-height", Math.max(1, cardView.bottom - cardView.top - 2 * margin) + "px");
+        host.removeAttribute("data-arrow");
+        syncCopyCue();
+        setPlaced(true);
+        return;
+      }
+      const notices = Array.from(win.document.querySelectorAll(".ui-floating-notice"), el => el.getBoundingClientRect())
+        .filter(rect => rect.width > 0 && rect.height > 0);
+      const position = (bounds: Bounds) => placeAroundNotices(bounds, cardView, box.width, box.fullHeight, placement, notices);
+      let place = position(spot);
+      // A group may fill the entire compact viewport. Highlight one of its actual controls so it remains usable.
+      if (!place.separated && height <= 320) {
+        const controls = Array.from(anchor.querySelectorAll<HTMLElement>('button, input:not([type=hidden]), [role="tab"], [role="combobox"]'));
+        const active = win.document.activeElement;
+        if (active instanceof HTMLElement && controls.includes(active)) controls.unshift(active);
+        const choices = controls.map(control => visibleSpot(control, view)).filter((bounds): bounds is Bounds => bounds !== null);
+        const choose = (options: Bounds[]) => {
+          for (const bounds of options) {
+            const candidate = position(bounds);
+            if (candidate.separated) { spot = bounds; place = candidate; return true; }
+          }
+          return false;
+        };
+        if (!choose(choices) && fullWidth > 274) {
+          // A short card beside a tab can leave both the tab and a bottom notice accessible.
+          box = setWidth(248);
+          if (!choose([spot, ...choices])) box = setWidth(fullWidth);
+        }
+      }
       const radius = Math.min(16, (parseFloat(getComputedStyle(anchor).borderTopLeftRadius) || 4) + padding);
       const values = {
         "--tour-left": spot.left, "--tour-top": spot.top, "--tour-width": spot.right - spot.left,
@@ -127,25 +198,51 @@ export function GuidedTour({ anchor, section, title, body, hint, current, total,
       for (const [key, value] of Object.entries(values)) host.style.setProperty(key, value + "px");
       host.dataset.side = place.side;
       host.toggleAttribute("data-arrow", place.separated);
-      setPlaced(anchor);
+      syncCopyCue();
+      setPlaced(true);
     };
     const schedule = () => { if (!frame) frame = win.requestAnimationFrame(measure); };
     const layout = () => { layoutChanged = true; schedule(); };
+    const afterMotion = (event: Event) => {
+      if (event.target instanceof Element && !host.contains(event.target)) layout();
+    };
+    const onUserScroll = (event: Event) => {
+      if (event instanceof win.KeyboardEvent && !["PageUp", "PageDown", "Home", "End", "ArrowDown", "ArrowUp", " "].includes(event.key)) return;
+      if (event.target instanceof Node && !host.contains(event.target)) manualScroll = true;
+    };
+    for (const name of ["wheel", "touchmove", "keydown"]) win.addEventListener(name, onUserScroll, { capture: true, passive: true });
     measure();
+    schedule();
+    // A fixed notice can move when :has() resolves for the new page without changing its size.
+    const shifts = typeof PerformanceObserver !== "undefined" && PerformanceObserver.supportedEntryTypes?.includes("layout-shift")
+      ? new PerformanceObserver(list => {
+        if (list.getEntries().some(entry => (entry as PerformanceEntry & { sources?: { node?: Node }[] }).sources?.some(source =>
+          source.node instanceof Element && !host.contains(source.node)))) layout();
+      }) : null;
+    shifts?.observe({ type: "layout-shift" });
+    win.addEventListener("transitionend", afterMotion, true);
+    win.addEventListener("animationend", afterMotion, true);
     const resize = new ResizeObserver(layout);
     const mutations = new MutationObserver(records => {
       if (records.some(record => !host.contains(record.target))) layout();
     });
-    mutations.observe(anchor.closest(".desktop-workspace") ?? anchor.ownerDocument.body, {
-      childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden", "open"],
+    mutations.observe(anchor.ownerDocument.body, {
+      childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden", "open", "data-page", "data-mini", "data-state"],
     });
     resize.observe(panel);
+    for (const outlet of win.document.querySelectorAll(".ui-toast-viewport")) resize.observe(outlet);
+    win.addEventListener("focusin", schedule);
     for (let parent: HTMLElement | null = anchor; parent; parent = parent.parentElement) resize.observe(parent);
     win.addEventListener("scroll", schedule, true);
     win.addEventListener("resize", layout);
     win.visualViewport?.addEventListener("scroll", schedule);
     win.visualViewport?.addEventListener("resize", layout);
     return () => {
+      for (const name of ["wheel", "touchmove", "keydown"]) win.removeEventListener(name, onUserScroll, true);
+      shifts?.disconnect();
+      win.removeEventListener("transitionend", afterMotion, true);
+      win.removeEventListener("animationend", afterMotion, true);
+      win.removeEventListener("focusin", schedule);
       mutations.disconnect();
       resize.disconnect();
       win.cancelAnimationFrame(frame);
@@ -154,110 +251,41 @@ export function GuidedTour({ anchor, section, title, body, hint, current, total,
       win.visualViewport?.removeEventListener("scroll", schedule);
       win.visualViewport?.removeEventListener("resize", layout);
     };
-  }, [anchor, placement, current, section, title, body, hint, total]);
+  }, [anchor, paused, minimized, placement, current, section, title, body, hint, total]);
 
   useLayoutEffect(() => {
-    const host = layer.current;
     const panel = card.current;
-    if (!ready || !host || !panel) return;
-    const doc = panel.ownerDocument;
-    const win = doc.defaultView!;
-    const focused = doc.activeElement;
-    if (focused instanceof HTMLElement && focused !== doc.body && !host.contains(focused)) origin.current = focused;
-    const masked = new Set<HTMLElement>();
-    const maskBackground = () => {
-      for (const element of Array.from(doc.body.children)) {
-        if (element !== host && element instanceof HTMLElement && !element.hasAttribute("inert")) {
-          element.setAttribute("inert", "");
-          masked.add(element);
-        }
-      }
-    };
-    panel.focus({ preventScroll: true });
-    maskBackground();
-    const observer = new MutationObserver(maskBackground);
-    observer.observe(doc.body, { childList: true });
-    let active = true;
-    const returnToCard = () => {
-      if (active && host.hasAttribute("data-ready") && !host.contains(doc.activeElement)) panel.focus({ preventScroll: true });
-    };
-    const afterBlur = () => queueMicrotask(returnToCard);
-    const keepFocus = (event: FocusEvent) => {
-      if (event.target instanceof Node && !host.contains(event.target)) panel.focus({ preventScroll: true });
-    };
-    const handleKey = (event: KeyboardEvent) => {
-      event.stopImmediatePropagation();
-      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
-      const actions = callbacks.current;
-      if (event.key === "Tab") {
-        const buttons = Array.from(panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
-        const first = buttons[0], last = buttons[buttons.length - 1];
-        if (event.shiftKey && (doc.activeElement === first || doc.activeElement === panel)) {
-          event.preventDefault(); last?.focus();
-        } else if (!event.shiftKey && doc.activeElement === last) {
-          event.preventDefault(); first?.focus();
-        }
-      } else if (["Escape", "ArrowLeft", "ArrowRight"].includes(event.key)) {
-        event.preventDefault();
-        if (event.repeat) return;
-        if (event.key === "Escape") actions.onSkip();
-        else if (event.key === "ArrowRight") actions.onNext();
-        else if (actions.current > 1) actions.onBack();
-      }
-    };
-    doc.addEventListener("focusout", afterBlur, true);
-    win.addEventListener("focus", afterBlur);
-    doc.addEventListener("focusin", keepFocus, true);
-    win.addEventListener("keydown", handleKey, true);
-    return () => {
-      active = false;
-      observer.disconnect();
-      doc.removeEventListener("focusout", afterBlur, true);
-      win.removeEventListener("focus", afterBlur);
-      doc.removeEventListener("focusin", keepFocus, true);
-      win.removeEventListener("keydown", handleKey, true);
-      for (const element of masked) element.removeAttribute("inert");
-      const fallback = callbacks.current.anchor;
-      const focusable = "button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), [tabindex]";
-      const target = origin.current?.isConnected && origin.current !== doc.body ? origin.current :
-        fallback?.matches(focusable) ? fallback : fallback?.querySelector<HTMLElement>(focusable);
-      if (target?.isConnected) {
-        target.focus({ preventScroll: true });
-        // React can restore its previous selection after a hidden portal's layout cleanup.
-        queueMicrotask(() => {
-          if (doc.activeElement === panel && !host.hasAttribute("data-ready") && target.isConnected) {
-            target.focus({ preventScroll: true });
-          }
-        });
-      }
-    };
-  }, [ready]);
-  useLayoutEffect(() => {
-    const panel = card.current;
-    if (!ready || !panel) return;
-    const doc = panel.ownerDocument;
-    const win = doc.defaultView!;
-    panel.focus({ preventScroll: true });
-    // Native focus restoration and page navigation can settle after React commits.
-    let frame = 0;
-    const focusWhenVisible = () => {
-      if (win.getComputedStyle(panel).visibility !== "visible") {
-        frame = win.requestAnimationFrame(focusWhenVisible);
-      } else if (!panel.contains(doc.activeElement)) panel.focus({ preventScroll: true });
-    };
-    frame = win.requestAnimationFrame(focusWhenVisible);
-    return () => win.cancelAnimationFrame(frame);
-  }, [ready, current]);
-  if (!anchor) return null;
+    if (!ready || !panel || focusedInitially.current) return;
+    focusedInitially.current = true;
+    // Replay was requested explicitly. On first run, keep focus on any workspace control already in use.
+    if (focusOnStart || panel.ownerDocument.activeElement === panel.ownerDocument.body) panel.focus({ preventScroll: true });
+  }, [ready, focusOnStart]);
+
+  useLayoutEffect(() => { if (copy.current) copy.current.scrollTop = 0; }, [current]);
+
+  function keyDown(event: KeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!["Escape", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    if (event.key === "Escape") onSkip();
+    else if (event.key === "ArrowRight") onNext();
+    else if (current > 1) onBack();
+  }
+
+  function toggleMinimized() {
+    setMinimized(!minimized);
+    requestAnimationFrame(() => (minimized ? card.current : restore.current)?.focus({ preventScroll: true }));
+  }
   const last = current >= total;
   return createPortal(
-    <div ref={layer} className="guided-tour" data-ready={ready || undefined} aria-hidden={!ready || undefined}>
-      <div className="guided-tour-shade is-top" aria-hidden="true" />
-      <div className="guided-tour-shade is-left" aria-hidden="true" />
-      <div className="guided-tour-shade is-right" aria-hidden="true" />
-      <div className="guided-tour-shade is-bottom" aria-hidden="true" />
+    <div ref={layer} className="guided-tour" data-ready={ready || undefined} data-minimized={minimized || undefined}
+      aria-hidden={!ready || undefined} inert={!ready || undefined}>
       <div className="guided-tour-ring" aria-hidden="true" />
-      <div ref={card} role="dialog" aria-modal="true" aria-labelledby={id + "-title"}
+      {minimized && <button ref={restore} type="button" className="guided-tour-restore" onClick={toggleMinimized}
+        onKeyDown={keyDown} aria-label="Expand tour" title="Expand tour"><RubyMark />Tour <span>{current} / {total}</span><Icon name="chevronUp" size={14} /></button>}
+      <div ref={card} role="dialog" aria-labelledby={id + "-title"} hidden={minimized} onKeyDown={keyDown}
         aria-describedby={[id + "-position", id + "-body", hint && id + "-hint", current === 1 && id + "-keys"].filter(Boolean).join(" ")}
         tabIndex={-1} className="guided-tour-card">
         <div className="guided-tour-panel">
@@ -266,17 +294,19 @@ export function GuidedTour({ anchor, section, title, body, hint, current, total,
           <header className="guided-tour-header">
             <span className="guided-tour-section"><RubyMark />{section}</span>
             <span id={id + "-position"} className="guided-tour-count"><span className="ui-visually-hidden">Step </span>{current} of {total}</span>
+            <button type="button" className="guided-tour-collapse" aria-label="Minimize tour" title="Minimize tour" onClick={toggleMinimized}><Icon name="minus" size={15} /></button>
           </header>
-          <div ref={copy} className="guided-tour-copy">
-            <h2 id={id + "-title"}>{title}</h2>
+          <div ref={copy} className="guided-tour-copy" data-scroll-cues="off" onScroll={syncCopyCue}>
+            <h2 id={id + "-title"} aria-live="polite" aria-atomic="true">{title}</h2>
             <p id={id + "-body"}>{body}</p>
             {hint && <p id={id + "-hint"} className="guided-tour-hint"><Icon name="mouse" size={15} />{hint}</p>}
             {current === 1 && <p id={id + "-keys"} className="guided-tour-keys">
-              <span className="ui-visually-hidden">Use the left and right arrow keys to change steps, or press Escape to exit.</span>
+              <span className="ui-visually-hidden">When the tour is focused, use the left and right arrow keys to change steps, or press Escape to exit.</span>
               <span aria-hidden="true"><kbd>←</kbd><kbd>→</kbd> Move between steps</span>
               <span aria-hidden="true"><kbd>Esc</kbd> Exit</span>
             </p>}
           </div>
+          <span aria-hidden="true" className="guided-tour-copy-cue"><Icon name="chevronDown" size={13} /></span>
           <footer className="guided-tour-actions">
             <Button variant="ghost" size="sm" className="guided-tour-skip" onClick={onSkip}>Skip tour</Button>
             {current > 1 && <Button variant="ghost" size="sm" onClick={onBack}>Back</Button>}
@@ -286,6 +316,6 @@ export function GuidedTour({ anchor, section, title, body, hint, current, total,
           </footer>
         </div>
       </div>
-    </div>, anchor.ownerDocument.body,
+    </div>, document.body,
   );
 }

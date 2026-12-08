@@ -1,8 +1,9 @@
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from copilot_core.migrate import load_migrations
+from copilot_core.migrate import Migration, _renumber_tracker_preview, load_migrations
 
 REPO_MIGRATIONS = Path(__file__).resolve().parents[3] / "migrations"
 
@@ -11,6 +12,43 @@ def test_repo_migrations_load_in_order() -> None:
     migrations = load_migrations(REPO_MIGRATIONS)
     assert migrations[0].name == "0001_initial"
     assert [m.version for m in migrations] == sorted(m.version for m in migrations)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_only", [True, False])
+async def test_renumbered_preview_does_not_reapply_its_sql(status_only: bool) -> None:
+    migrations = load_migrations(REPO_MIGRATIONS)
+    baseline = next(item for item in migrations if item.name == "0063_hubruby_application_baseline")
+    placement = next(item for item in migrations if item.name == "0064_tracker_placements")
+    applied = {
+        "0062": {"name": "0062_hubruby_application_baseline", "checksum": baseline.checksum},
+        "0063": {"name": "0063_tracker_placements", "checksum": placement.checksum},
+    }
+    conn = MagicMock()
+    conn.executemany = AsyncMock()
+    await _renumber_tracker_preview(conn, migrations, applied, status_only=status_only)
+    assert {version: row["name"] for version, row in applied.items()} == {
+        "0063": baseline.name,
+        "0064": placement.name,
+    }
+    if status_only:
+        conn.executemany.assert_not_awaited()
+    else:
+        assert conn.executemany.await_args.args[1] == [
+            ("0064", placement.name, "0063"),
+            ("0063", baseline.name, "0062"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_preview_checksum_mismatch_preserves_migration_history() -> None:
+    baseline = Migration("0063", "0063_hubruby_application_baseline", "select 1")
+    conn = MagicMock()
+    conn.executemany = AsyncMock()
+    applied = {"0062": {"name": "0062_hubruby_application_baseline", "checksum": "different"}}
+    with pytest.raises(SystemExit, match="Cannot safely renumber"):
+        await _renumber_tracker_preview(conn, [baseline], applied, status_only=False)
+    conn.executemany.assert_not_awaited()
 
 
 def test_checksum_ignores_line_endings(tmp_path: Path) -> None:

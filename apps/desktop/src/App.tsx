@@ -368,8 +368,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     profiles.switchTo(id).catch((err) => setProfileError(String(err)));
   };
   const locked = link.locked;
-  const tourEnabled = sessionReady && !session.running && !locked && !view?.account_changing && !profiles.state.switching
-    && !editor && !reminderStart && !pendingCalendarStart.current && !(tab === "start" && preset?.calendarContext);
+  const tourEnabled = sessionReady && !session.running && !locked && !view?.account_changing && !profiles.state.switching;
+  const tourPaused = !!(editor || reminderStart || pendingCalendarStart.current || (tab === "start" && preset?.calendarContext));
   // A screen that needs the account: before sign-in, or while the Career-OS link is missing,
   // it says what to do first and points at the Call screen's setup.
   const gate = (body: ReactNode) => {
@@ -495,6 +495,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
                 workspaceScope={calendarWorkspace}
                 hubRubyConnection={link.conn}
                 hubRubyLinkError={link.conn ? null : link.error}
+                trackerPreferenceScope={tourScope ? JSON.stringify([tourScope, profiles.state.current, link.conn?.user?.id ?? null]) : undefined}
                 onRetryHubRubyLink={reloadLink}
                 onHubRubyOpen={(profileId, entry) => {
                   if (owner !== contextKey.current || session.running || profiles.state.switching || tabRef.current !== "applications") return;
@@ -559,7 +560,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           <div className="shell-content">
             <Suspense fallback={<SkeletonList rows={3} />}>
               <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked ? "account" : undefined} profileScope={contextKey.current}
-                onReplayTour={tourScope && tourEnabled ? () => tourRef.current?.replay() : undefined} />
+                onReplayTour={tourScope && tourEnabled && !tourPaused ? () => tourRef.current?.replay() : undefined} />
             </Suspense>
           </div>
         )}
@@ -572,7 +573,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         )}
         </GuestInvitationProvider>
       </Shell>
-      {tourScope && <WorkspaceTour key={tourScope} ref={tourRef} scope={tourScope} enabled={tourEnabled}
+      {tourScope && <WorkspaceTour key={tourScope} ref={tourRef} scope={tourScope} enabled={tourEnabled} paused={tourPaused}
         tab={tab} navigate={setTab} hasUsage={view?.account_scope != null} showDebug={showDebug} />}
     </ToastProvider>
   );

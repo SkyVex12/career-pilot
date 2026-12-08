@@ -93,10 +93,12 @@ describe("Applications", () => {
     expect(await screen.findByRole("button", { name: /^Northwind/ })).toBeInTheDocument();
   });
 
-  it("empty: says what to do, with Add application", async () => {
+  it("shows all empty panels and an Add application action", async () => {
     appRoutes([], []);
     wrap(<Applications />);
-    expect(await screen.findByRole("heading", { name: "No applications yet" })).toBeInTheDocument();
+    const board = await screen.findByRole("group", { name: "Application board" });
+    expect(within(board).getAllByRole("region").map(lane => lane.getAttribute("aria-label"))).toEqual(["Applied", "Interview", "Offer", "Rejected"]);
+    expect(screen.getByRole("button", { name: "Add application" })).toBeVisible();
   });
 
   it("lists every stage, filters by words, and opens the selected application", async () => {

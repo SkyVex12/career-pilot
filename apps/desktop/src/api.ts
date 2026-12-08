@@ -542,6 +542,27 @@ export interface UploadTarget {
 
 export type Stage = "applied" | "interview" | "offer" | "rejected";
 
+export interface TrackerPlacement {
+  board_id: string;
+  list_id: string;
+}
+
+export interface TrackerPanel {
+  id: string;
+  title: string;
+  color: string;
+  position: number;
+  locked: boolean;
+  on_enter_stage: Stage | null;
+  default_for_stages: Stage[];
+}
+
+export interface TrackerLayout {
+  id: string;
+  version: number;
+  lists: TrackerPanel[];
+}
+
 export interface PairedResume {
   version_id: string;
   kind: "base" | "tailored";
@@ -554,6 +575,7 @@ export interface PairedResume {
 
 export interface ApplicationItem {
   id: string;
+  tracker_placement?: TrackerPlacement | null;
   company: string;
   role: string;
   url: string | null;
@@ -635,6 +657,7 @@ export interface CareerOsUser {
 
 export interface CareerOsItem {
   id: string;
+  board_list_id?: string | null;
   company: string;
   role: string;
   stage: string;
@@ -646,10 +669,11 @@ export interface CareerOsItem {
   user: CareerOsUser | null;
   profile_id: string | null;
   resume: "tailored" | "base" | "none";
-  pulled: { application_id: string; pulled_at: string; changed: boolean; tracker?: { company: string; role: string; stage: Stage } } | null;
+  pulled: { application_id: string; pulled_at: string; changed: boolean; tracker?: { company: string; role: string; stage: Stage; tracker_placement?: TrackerPlacement | null } } | null;
 }
 
 export interface CareerOsQuery {
+  include_board?: boolean;
   cursor?: string | null;
   limit?: number;
   q?: string;
@@ -1099,9 +1123,10 @@ export const rest = {
     documents: { id: string; status: string }[];
   }>("GET", "/applications/status", undefined, POLL_READ),
   application: (id: string, policy?: ReadPolicy) => call<ApplicationDetail>("GET", `/applications/${id}`, undefined, policy).then(applicationResumeLabels),
-  createApplication: (fields: ApplicationFields & { resume_text?: string | null; resume_label?: string | null }) =>
-    call<ApplicationDetail>("POST", "/applications", fields).then(applicationResumeLabels),
-  updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string }, workspaceScope?: WorkspaceRequestScope) =>
+  createApplication: (fields: ApplicationFields & { resume_text?: string | null; resume_label?: string | null; tracker_placement?: TrackerPlacement },
+    workspaceScope?: WorkspaceRequestScope) =>
+    call<ApplicationDetail>("POST", "/applications", fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
+  updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string; tracker_placement?: TrackerPlacement | null }, workspaceScope?: WorkspaceRequestScope) =>
     call<ApplicationDetail>("PATCH", `/applications/${id}`, fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
   deleteApplication: (id: string) => call<null>("DELETE", `/applications/${id}`),
   resumes: async (policy?: ReadPolicy) => {
@@ -1119,7 +1144,7 @@ export const rest = {
   careerOsUsers: () => call<{ items: CareerOsUser[] }>("GET", "/career-os/users"),
   profiles: () => call<{ items: Profile[]; career_os: "user" | "admin" | "super_admin" | null }>("GET", "/profiles"),
   searchCareerOs: (query: CareerOsQuery, workspaceScope: WorkspaceRequestScope, refresh = false) =>
-    call<{ items: CareerOsItem[]; next_cursor: string | null }>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),
+    call<{ items: CareerOsItem[]; next_cursor: string | null; board?: TrackerLayout | null }>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),
   openCareerOs: (id: string, userId: string, workspaceScope: WorkspaceRequestScope) =>
     call<ApplicationDetail & { profile_id: string }>("POST", `/career-os/applications/${encodeURIComponent(id)}/open`,
       { user_id: userId }, { workspaceScope }).then(applicationResumeLabels),

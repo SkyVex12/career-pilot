@@ -3,6 +3,7 @@ and pull on demand, pull again after a change, disconnect on both sides. Career-
 answering with the contract fixture's shapes (copilot_api.testing.FakeCareerOs)."""
 
 import asyncio
+import copy
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -746,3 +747,344 @@ async def test_simultaneous_tracker_opens_share_one_local_application_and_one_se
         "select job_type from app.operations where user_id=$1 order by job_type", uid
     )
     assert [row["job_type"] for row in jobs] == ["pack.build", "resume.extract"]
+
+
+def board_for(fake: FakeCareerOs, actor: str) -> dict[str, Any]:
+    board = copy.deepcopy(fake.contract["search_board"]["response"]["board"])
+    board["id"] = "board_" + actor
+    fake.boards[actor] = board
+    return board
+
+
+async def board_page(api: Api, headers: dict[str, str], **params: Any) -> dict[str, Any]:
+    response = await api.client.get(
+        "/v1/career-os/applications", headers=headers, params={"include_board": "true", **params}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def test_tracker_board_exposes_ordered_empty_lists_and_safe_live_placement(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    # Old deployments omit the optional board; previous CoRuby clients see the original shape.
+    legacy = (await api.client.get("/v1/career-os/applications", headers=h)).json()
+    assert "board" not in legacy
+    assert "board_list_id" not in legacy["items"][0]
+    old_provider = await board_page(api, h)
+    assert old_provider["board"] is None
+    assert old_provider["items"][0]["board_list_id"] is None
+    board = board_for(fake, "u1")
+    board["lists"].reverse()
+    fake.board_lists["u1", "app_acme_1"] = "list_screen"
+    ordered = sorted(board["lists"], key=lambda entry: entry["position"])
+    page = await board_page(api, h)
+    assert page["board"] == {**board, "lists": ordered}
+    assert page["items"][0]["board_list_id"] == "list_screen"
+    empty = await board_page(api, h, q="unrelated role")
+    assert empty["board"] == page["board"]
+    assert empty["items"] == []
+    fake.board_lists["u1", "app_acme_1"] = "list_from_another_board"
+    assert (await board_page(api, h))["items"][0]["board_list_id"] is None
+    assert not any("/applications/" in call for call in fake.calls)
+    assert api.jobs.sent == []
+
+
+async def test_local_placement_survives_open_preserves_stage_and_falls_back_when_list_deleted(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    board = board_for(fake, "u1")
+    board["lists"].append(
+        {
+            **board["lists"][2],
+            "id": "list_onsite",
+            "title": "On-site interview",
+            "locked": False,
+            "position": 6,
+            "default_for_stages": [],
+        }
+    )
+    remote = fake.apps["u1"]["app_acme_1"]["application"]
+    fake.board_lists["u1", remote["id"]] = "list_screen"
+    open_route = "/v1/career-os/applications/app_acme_1/open"
+    opened = await api.client.post(open_route, headers=h, json={"user_id": "u1"})
+    assert opened.status_code == 200, opened.text
+    local = "/v1/applications/" + opened.json()["id"]
+    assert opened.json()["tracker_placement"] is None
+
+    # A prepared, untouched role follows the source's actual panel even between same-stage lists.
+    fake.board_lists["u1", remote["id"]] = "list_interview"
+    source = (await board_page(api, h))["items"][0]
+    assert source["board_list_id"] == "list_interview"
+    assert source["pulled"]["tracker"]["tracker_placement"] is None
+    marker = {"board_id": board["id"], "list_id": "list_onsite"}
+    edits = await api.client.patch(local, headers=h, json={"tracker_placement": marker})
+    assert edits.status_code == 200, edits.text
+    assert (edits.json()["tracker_placement"], edits.json()["stage"]) == (marker, "interview")
+    assert remote["stage"] == "interview"
+    remote["stage"] = "offer"
+    fake.board_lists["u1", remote["id"]] = "list_offer"
+    projected = (await board_page(api, h))["items"][0]
+    assert projected["board_list_id"] == "list_offer"
+    assert projected["pulled"]["tracker"]["tracker_placement"] == marker
+    assert projected["pulled"]["tracker"]["stage"] == "interview"
+    reopened = (await api.client.post(open_route, headers=h, json={"user_id": "u1"})).json()
+    assert (reopened["stage"], reopened["tracker_placement"]) == ("interview", marker)
+    keep = {"board_id": board["id"], "list_id": "list_screen"}
+    kept = (await api.client.patch(local, headers=h, json={"tracker_placement": keep})).json()
+    assert (kept["stage"], kept["tracker_placement"]) == ("interview", keep)
+    bad = await api.client.patch(
+        local, headers=h, json={"stage": "offer", "tracker_placement": keep}
+    )
+    assert bad.status_code == 422
+    assert remote["stage"] == "offer"
+    assert fake.board_lists["u1", remote["id"]] == "list_offer"
+
+    board["lists"] = [entry for entry in board["lists"] if entry["id"] != "list_screen"]
+    stale = await api.client.patch(local, headers=h, json={"tracker_placement": keep})
+    assert stale.status_code == 409
+    fallback = (await board_page(api, h))["items"][0]
+    assert fallback["board_list_id"] == "list_offer"
+    assert fallback["pulled"]["tracker"]["tracker_placement"] is None
+    fake.down = True
+    assert (await api.client.get(local, headers=h)).json()["tracker_placement"] == keep
+    manual = await api.client.patch(local, headers=h, json={"stage": "rejected"})
+    assert manual.status_code == 200
+    assert manual.json()["tracker_placement"] is None
+    assert manual.json()["stage"] == "rejected"
+    assert all(call.startswith("GET ") or call == "POST /link" for call in fake.calls)
+
+
+async def test_board_moves_are_scoped_to_the_actor_workspace_and_live_owner_grant(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, admin = api.user()
+    await connect(api, fake, admin, "a1")
+    admin_board = board_for(fake, "a1")
+    member_board = board_for(fake, "u2")
+    app = await pull(api, admin, "app_other_1")
+    delegated = {**admin, "x-copilot-profile": app["profile_id"]}
+    _, member = api.user()
+    await connect(api, fake, member, "u2")
+    assert (await api.client.get("/v1/profiles", headers=member)).status_code == 200
+    path = "/v1/applications/" + app["id"]
+    admin_marker = {"board_id": admin_board["id"], "list_id": "list_screen"}
+    member_marker = {"board_id": member_board["id"], "list_id": "list_screen"}
+
+    assert (await board_page(api, delegated))["board"]["id"] == admin_board["id"]
+    assert (await board_page(api, member))["board"]["id"] == member_board["id"]
+    wrong_workspace = await api.client.patch(
+        path, headers=admin, json={"tracker_placement": admin_marker}
+    )
+    assert wrong_workspace.status_code == 404
+    wrong_board = await api.client.patch(
+        path, headers=member, json={"tracker_placement": admin_marker}
+    )
+    assert wrong_board.status_code == 409
+    allowed = await api.client.patch(
+        path, headers=delegated, json={"tracker_placement": admin_marker}
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert (await api.client.get(path, headers=member)).json()["tracker_placement"] is None
+    personal = await api.client.patch(
+        path, headers=member, json={"tracker_placement": member_marker}
+    )
+    assert personal.status_code == 200, personal.text
+    assert (await api.client.get(path, headers=delegated)).json()[
+        "tracker_placement"
+    ] == admin_marker
+    for header, expected in (
+        (admin, admin_marker),
+        (delegated, admin_marker),
+        (member, member_marker),
+    ):
+        page = await board_page(api, header)
+        row = next(item for item in page["items"] if item["id"] == "app_other_1")
+        assert row["pulled"]["tracker"]["tracker_placement"] == expected
+
+    fake.admin_users["a1"] = ["u1"]
+    denied = await api.client.patch(
+        path, headers=delegated, json={"tracker_placement": admin_marker}
+    )
+    assert denied.status_code == 404
+    reset = await api.client.patch(path, headers=member, json={"tracker_placement": None})
+    assert reset.status_code == 200
+    assert reset.json()["tracker_placement"] is None
+    assert (await api.client.get(path, headers=delegated)).json()[
+        "tracker_placement"
+    ] == admin_marker
+
+
+async def test_create_directly_in_authorized_panel_sets_stage_and_preserves_unmapped_stage(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    board = board_for(fake, "u1")
+    base = {"company": "Local", "role": "Engineer", "jd_text": "Local description"}
+    for panel, supplied, expected in (
+        ("list_offer", {}, "offer"),
+        ("list_offer", {"stage": "offer"}, "offer"),
+        ("list_screen", {}, "applied"),
+        ("list_screen", {"stage": "rejected"}, "rejected"),
+    ):
+        placement = {"board_id": board["id"], "list_id": panel}
+        result = await api.client.post(
+            "/v1/applications",
+            headers=headers,
+            json={**base, **supplied, "tracker_placement": placement},
+        )
+        assert result.status_code == 201, result.text
+        row = result.json()
+        assert (row["tracker_placement"], row["stage"], row["career_os"]) == (
+            placement,
+            expected,
+            None,
+        )
+        saved = (await api.client.get("/v1/applications/" + row["id"], headers=headers)).json()
+        assert (saved["tracker_placement"], saved["stage"]) == (placement, expected)
+    assert all(call == "POST /link" or call.startswith("GET ") for call in fake.calls)
+
+
+async def test_create_in_delegated_panel_checks_local_write_access_and_current_upstream_owner(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    actor, admin = api.user()
+    await connect(api, fake, admin, "a1")
+    board = board_for(fake, "a1")
+    imported = await pull(api, admin, "app_other_1")
+    workspace = uuid.UUID(imported["profile_id"])
+    delegated = {**admin, "x-copilot-profile": str(workspace)}
+    member_id, member = api.user()
+    await connect(api, fake, member, "u2")
+    assert (await api.client.get("/v1/profiles", headers=member)).status_code == 200
+    placement = {"board_id": board["id"], "list_id": "list_screen"}
+    body = {
+        "company": "Local",
+        "role": "Engineer",
+        "jd_text": "Example",
+        "tracker_placement": placement,
+    }
+    saved = await api.client.post("/v1/applications", headers=delegated, json=body)
+    assert saved.status_code == 201, saved.text
+    assert saved.json()["tracker_placement"] == placement
+    path = "/v1/applications/" + saved.json()["id"]
+    assert (await api.client.get(path, headers=member)).json()["tracker_placement"] is None
+
+    # Keep the workspace owned while changing the linked admin to a viewer.
+    await api.admin.execute(
+        "update app.workspace_memberships set role='owner' where workspace_id=$1 and account_id=$2",
+        workspace,
+        member_id,
+    )
+    await api.admin.execute(
+        "update app.workspace_memberships set role='viewer'"
+        " where workspace_id=$1 and account_id=$2",
+        workspace,
+        actor,
+    )
+    denied = await api.client.post("/v1/applications", headers=delegated, json=body)
+    assert denied.status_code == 403, denied.text
+    await api.admin.execute(
+        "update app.workspace_memberships set role='editor'"
+        " where workspace_id=$1 and account_id=$2",
+        workspace,
+        actor,
+    )
+    fake.admin_users["a1"] = ["u1"]
+    revoked = await api.client.post("/v1/applications", headers=delegated, json=body)
+    assert revoked.status_code == 404, revoked.text
+    assert (
+        await api.admin.fetchval(
+            "select count(*) from app.applications where user_id=$1 and company='Local'", workspace
+        )
+        == 1
+    )
+
+
+async def test_create_rejects_stale_or_revoked_panel_before_creating_application_or_jobs(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from copilot_api.routes import career_os
+
+    uid, headers = api.user()
+    await connect(api, fake, headers)
+    board = board_for(fake, "u1")
+    placement = {"board_id": board["id"], "list_id": "list_offer"}
+    base = {
+        "company": "Local",
+        "role": "Engineer",
+        "jd_text": "Local description",
+        "resume_text": "Synthetic resume",
+        "tracker_placement": placement,
+    }
+    for changes, status in (
+        ({"stage": "rejected"}, 422),
+        ({"tracker_placement": {**placement, "list_id": "archived-panel"}}, 409),
+        ({"tracker_placement": {**placement, "board_id": "another-board"}}, 409),
+    ):
+        result = await api.client.post(
+            "/v1/applications", headers=headers, json={**base, **changes}
+        )
+        assert result.status_code == status, result.text
+
+    # A concurrent disconnect may occur between the provider read and the local write.
+    authorize = career_os.authorize_tracker_destination
+
+    async def disconnect_after_validation(*args: Any, **kwargs: Any) -> Any:
+        result = await authorize(*args, **kwargs)
+        await api.admin.execute(
+            "delete from app.integrations where user_id=$1 and provider='career_os'", uid
+        )
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(career_os, "authorize_tracker_destination", disconnect_after_validation)
+        result = await api.client.post("/v1/applications", headers=headers, json=base)
+        assert result.status_code == 409, result.text
+    await connect(api, fake, headers)
+    fake.revoked.update(fake.tokens)
+    rejected = await api.client.post("/v1/applications", headers=headers, json=base)
+    assert rejected.status_code == 409, rejected.text
+    assert not (await api.client.get("/v1/applications", headers=headers)).json()["applications"]
+    assert not await api.admin.fetchval(
+        "select count(*) from app.tracker_placements where account_id=$1", uid
+    )
+    assert not await api.admin.fetchval(
+        "select count(*) from app.resume_versions where user_id=$1", uid
+    )
+    assert not await api.admin.fetchval("select count(*) from app.operations where user_id=$1", uid)
+    assert api.jobs.sent == []
+
+
+async def test_local_only_roles_follow_local_moves_and_need_no_link_for_stage_edits(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    board = board_for(fake, "u1")
+    created = await api.client.post(
+        "/v1/applications",
+        headers=h,
+        json={"company": "Local", "role": "Engineer", "jd_text": "My local role"},
+    )
+    assert created.status_code == 201
+    path = "/v1/applications/" + created.json()["id"]
+    marker = {"board_id": board["id"], "list_id": "list_offer"}
+    moved = await api.client.patch(
+        path, headers=h, json={"tracker_placement": marker, "stage": "offer"}
+    )
+    assert moved.status_code == 200
+    assert moved.json()["career_os"] is None
+    assert (moved.json()["tracker_placement"], moved.json()["stage"]) == (marker, "offer")
+    fake.revoked.update(fake.tokens)
+    denied = await api.client.patch(path, headers=h, json={"tracker_placement": marker})
+    assert denied.status_code == 409
+    manual = await api.client.patch(path, headers=h, json={"stage": "interview"})
+    assert manual.status_code == 200
+    assert manual.json()["tracker_placement"] is None
+    assert manual.json()["stage"] == "interview"
