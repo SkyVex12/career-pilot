@@ -60,6 +60,7 @@ PRIVATE_API_TABLES = {
     "calendar_appointment_setups",
     "companion_attachments",
     "tracker_placements",
+    "application_setup_selections",
 }
 NO_RLS_TABLES = {"job_runs", "career_os_people"}
 
@@ -172,6 +173,11 @@ ROWS: dict[str, Callable[[World, int], dict[str, Any]]] = {
         "company": "Acme",
         "role": "Engineer",
         "jd_text": "Build things",
+    },
+    "application_setup_selections": lambda w, n: {
+        "application_id": w.job_id,
+        "workspace_id": w.user_id,
+        "account_id": w.user_id,
     },
     "tracker_placements": lambda w, n: {
         "application_id": w.job_id,
@@ -469,7 +475,7 @@ VIEWS = ["commitments", "jobs"]
 
 
 def tenant_column(table: str) -> str:
-    if table == "tracker_placements":
+    if table in {"tracker_placements", "application_setup_selections"}:
         return "workspace_id"
     return (
         "id"
@@ -498,7 +504,9 @@ def can_read(role: str, table: str) -> bool:
     return role != "app_gateway" or table in GATEWAY_TABLES
 
 
-def can_write(role: str, table: str | None = None) -> bool:
+def can_write(role: str, table: str | None = None, *, insert: bool = False) -> bool:
+    if table == "application_setup_selections":
+        return insert and role == "app_api"
     if table == "session_answer_feedback":
         return False
     if role == "app_worker":
@@ -786,6 +794,9 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
                            or (p.polname='payer_reads' and c.relname in
                                ('account_minute_allocations','minute_allocation_changes'))
                            or (c.relname='account_minute_defaults' and p.polname='minute_admin')
+                           or (c.relname='application_setup_selections'
+                               and p.polname='own_setup_selection'
+                               and p.polroles=array['app_api'::regrole::oid] and p.polcmd='*')
                            or (c.relname='tracker_placements' and p.polname='own_placement'
                                and p.polroles=array['app_api'::regrole::oid] and p.polcmd='*')
                            or (c.relname='session_answer_feedback'
@@ -1008,6 +1019,7 @@ REFERENCES = [
     ("calendar_appointment_setups", "appointment_id", "calendar_appointments"),
     ("interviews", "job_id", "applications"),
     ("tracker_placements", "application_id", "applications"),
+    ("application_setup_selections", "application_id", "applications"),
     ("memory_edges", "src", "memory_nodes"),
     ("memory_edges", "dst", "memory_nodes"),
     ("memory_proposals", "target_node_id", "memory_nodes"),
@@ -1076,6 +1088,8 @@ async def test_cannot_insert_reference_to_another_users_row(
 ) -> None:
     own = ROWS[child](db.a, 3) | {column: parent_id(db.a, parent)}
     sql = insert_sql(child, own)
+    if child == "application_setup_selections":
+        sql += " on conflict do nothing"
     if child == "tracker_placements":
         # The fixture already places this application on this actor's board.
         sql += " on conflict(application_id,account_id) do update set list_id=excluded.list_id"
@@ -1086,7 +1100,7 @@ async def test_cannot_insert_reference_to_another_users_row(
             " do update set context_enc=excluded.context_enc"
         )
     _, _, err = await as_user(db, role, db.a, sql, *own.values())
-    if not can_write(role, child):
+    if not can_write(role, child, insert=True):
         assert err == INSUFFICIENT_PRIVILEGE
         return
     assert err is None, f"control insert into {child} failed ({err}); the test row is broken"
@@ -1603,3 +1617,74 @@ async def test_private_context_scope_is_bound_to_profile(db: Db, column: str, pa
                 parent_id(db.b, parent),
                 db.a.context_id,
             )
+
+
+async def test_private_setup_selection_survives_only_its_actor_and_application(db: Db) -> None:
+    a, b = db.a, db.b
+    tx = db.conn.transaction()
+    await tx.start()
+    try:
+        # A second login can select a shared role, without gaining the creator's selections.
+        await db.conn.execute(
+            "insert into app.workspace_memberships(workspace_id,account_id,role)"
+            " values($1,$2,'viewer')",
+            a.user_id,
+            GUEST_ID,
+        )
+        candidate = ROWS["application_setup_selections"](a, 0) | {"account_id": GUEST_ID}
+        _, _, err = await as_user(
+            db,
+            "app_api",
+            a,
+            insert_sql("application_setup_selections", candidate),
+            *candidate.values(),
+            actor=GUEST_ID,
+        )
+        assert err is None
+        await insert(db.conn, "application_setup_selections", candidate)
+        query = "select application_id,account_id from app.application_setup_selections"
+        for actor in (a.user_id, GUEST_ID):
+            _, rows, err = await as_user(db, "app_api", a, query, actor=actor)
+            assert err is None
+            assert [(r["application_id"], r["account_id"]) for r in rows] == [(a.job_id, actor)]
+        # Another actor cannot insert a selection on behalf of this guest.
+        _, _, err = await as_user(
+            db,
+            "app_api",
+            a,
+            insert_sql("application_setup_selections", candidate),
+            *candidate.values(),
+        )
+        assert err == INSUFFICIENT_PRIVILEGE
+        await db.conn.execute(
+            "delete from app.workspace_memberships where workspace_id=$1 and account_id=$2",
+            a.user_id,
+            GUEST_ID,
+        )
+        _, rows, err = await as_user(db, "app_api", a, query, actor=GUEST_ID)
+        assert err is None
+        assert not rows
+        await db.conn.execute("delete from app.accounts where id=$1", GUEST_ID)
+        assert not await db.conn.fetchval(
+            "select exists(select from app.application_setup_selections where account_id=$1)",
+            GUEST_ID,
+        )
+        assert await db.conn.fetchval(
+            "select exists(select from app.application_setup_selections"
+            " where application_id=$1 and account_id=$2)",
+            a.job_id,
+            a.user_id,
+        )
+        await db.conn.execute("delete from app.applications where id=$1", a.job_id)
+        assert not await db.conn.fetchval(
+            "select exists(select from app.application_setup_selections where application_id=$1)",
+            a.job_id,
+        )
+        assert await db.conn.fetchval(
+            "select exists(select from app.application_setup_selections"
+            " where application_id=$1 and account_id=$2)",
+            b.job_id,
+            b.user_id,
+        )
+    finally:
+        await tx.rollback()
