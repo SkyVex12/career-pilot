@@ -158,6 +158,10 @@ jobs:
           dir="$RUNNER_TEMP/coruby-claude-smoke"
           npm install --prefix "$dir" --no-save --ignore-scripts --no-audit --no-fund "$pkg@2.1.220"
           python3 apps/desktop/scripts/claude-connector-smoke.py "$dir/node_modules/$pkg/claude"
+      - name: Verify an installed Mac preview updates and relaunches
+        working-directory: apps/desktop
+        timeout-minutes: 25
+        run: python3 scripts/macos-updater-smoke.py
       - name: Configure bundle and updater
         working-directory: apps/desktop
         env:
@@ -207,6 +211,7 @@ jobs:
           fi
           pnpm tauri build --target universal-apple-darwin --features release --config src-tauri/tauri.release.conf.json
       - name: Verify the Universal app inside the DMG
+        id: verify-dmg
         working-directory: apps/desktop
         env:
           SIGNED_RELEASE: ${{ inputs.version != '' }}
@@ -247,10 +252,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/workspace-reopen"
           ditto "../../target/universal-apple-darwin/release/bundle/macos/$bundle" "$installed"
           swift scripts/macos-reopen.swift "$installed"
-      - name: Verify an installed Mac preview updates and relaunches
-        working-directory: apps/desktop
-        timeout-minutes: 25
-        run: python3 scripts/macos-updater-smoke.py
+      - name: Save the verified installer for diagnosing a failed lifecycle check
+        if: failure() && steps.verify-dmg.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-lifecycle-diagnostic
+          path: dist-preview/*.dmg
+          retention-days: 3
+          if-no-files-found: error
       - name: Stage signed Mac update
         if: inputs.version != '' || inputs.preview_version != ''
         working-directory: apps/desktop
