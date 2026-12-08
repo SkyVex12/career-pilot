@@ -164,6 +164,22 @@ jobs:
       version: ${{ needs.plan.outputs.version }}
     secrets: inherit
 
+  macos-preview:
+    name: Universal Mac preview
+    # Preview builds use an ad-hoc signature. Windows can publish independently.
+    needs: [plan, publish]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && needs.plan.outputs.release == 'true' &&
+      vars.MACOS_RELEASE_ENABLED != 'true'
+    uses: ./.github/workflows/desktop-macos.yml
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      preview_version: ${{ needs.plan.outputs.version }}
+
   publish:
     name: publish to the releases bucket
     needs: [plan, build, macos]

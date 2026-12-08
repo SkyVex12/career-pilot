@@ -78,6 +78,25 @@ def repo(tmp_path: Path) -> Repo:
     return r
 
 
+def test_mac_download_alias_only_advances_and_uses_gcs_generation(repo: Repo) -> None:
+    first = repo.git("rev-parse", "HEAD").strip()
+    second = repo.commit("update desktop", {"apps/desktop/src/App.tsx": "v2"})
+    git = dr.Git(repo.path)
+    latest = {
+        "generation": "1846432000123456",
+        "metadata": {"source-sha": second, "preview-version": "1.0.0"},
+    }
+    assert dr.preview_generation(git, {"generation": "0"}, first, "0.0.0-ci") == "0"
+    assert dr.preview_generation(git, {"generation": "578"}, second, "1.0.0") == "578"
+    assert dr.preview_generation(git, latest, first, "9.0.0") == "skip"
+    assert dr.preview_generation(git, latest, second, "0.0.0-ci") == "skip"
+    assert dr.preview_generation(git, latest, second, "1.0.0") == latest["generation"]
+    assert dr.preview_generation(git, latest, second, "1.0.1") == latest["generation"]
+    third = repo.commit("update desktop again", {"apps/desktop/src/App.tsx": "v3"})
+    assert dr.preview_generation(git, latest, third, "0.0.0-ci") == "skip"
+    assert dr.preview_generation(git, latest, third, "1.0.2") == latest["generation"]
+
+
 def test_a_merge_that_changes_the_app_releases_the_next_patch(repo: Repo) -> None:
     sha = repo.merge_pr(
         "Overlay: scroll the whole conversation", {"apps/desktop/src/App.tsx": "v2"}

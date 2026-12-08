@@ -90,7 +90,10 @@ export function inspectMachO(data) {
   return slices;
 }
 
-export function verifyApp(app, info) {
+export function verifyApp(app, info, expectedVersion) {
+  if (expectedVersion && info.CFBundleShortVersionString !== expectedVersion) {
+    fail(`The Mac app version ${info.CFBundleShortVersionString} differs from the planned version ${expectedVersion}`);
+  }
   if (versionNumber(info.LSMinimumSystemVersion) !== versionNumber(MINIMUM)) fail(`Info.plist must require macOS ${MINIMUM}`);
   const executable = info.CFBundleExecutable;
   if (typeof executable !== "string" || !executable || basename(executable) !== executable || /[\\/]/.test(executable)) fail("Invalid app executable name");
@@ -118,7 +121,7 @@ export function verifyApp(app, info) {
   };
   visit(root);
   if (!images.some(image => image.path === `Contents/MacOS/${executable}`)) fail("The app executable is not a Universal Mach-O image");
-  return { minimumSystemVersion: MINIMUM, architectures: ARCHES, executable, images };
+  return { version: info.CFBundleShortVersionString, minimumSystemVersion: MINIMUM, architectures: ARCHES, executable, images };
 }
 
 export function makeReceipt(dmg, sourceSha, app) {
@@ -150,7 +153,7 @@ function main(args) {
   if (command === "verify") {
     const plist = spawnSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", join(options.app, "Contents/Info.plist")], { encoding: "utf8" });
     if (plist.status !== 0) fail(plist.stderr || "Could not read the app Info.plist");
-    const app = verifyApp(options.app, JSON.parse(plist.stdout));
+    const app = verifyApp(options.app, JSON.parse(plist.stdout), options.version);
     const receipt = makeReceipt(options.dmg, options.sha, app);
     mkdirSync(dirname(resolve(options.out)), { recursive: true });
     writeFileSync(options.out, JSON.stringify(receipt, null, 2) + "\n");
@@ -158,11 +161,12 @@ function main(args) {
   } else if (command === "preview") {
     const receipt = JSON.parse(readFileSync(join(options.artifacts, "verification.json"), "utf8"));
     const dmg = validateReceipt(receipt, options.artifacts, options.sha);
+    if (options.version && receipt.app.version !== options.version) fail("The Mac artifact differs from the planned version");
     const dmgs = readdirSync(options.artifacts).filter(name => name.endsWith(".dmg"));
     if (dmgs.length !== 1 || dmgs[0] !== receipt.dmg) fail("Expected exactly the verified Universal DMG");
     mkdirSync(options.out, { recursive: true });
     for (const name of ["universal", ...ARCHES]) copyFileSync(dmg, join(options.out, `Copilot-${name}.dmg`));
-  } else fail("usage: macos-bundle.mjs verify --app APP --dmg DMG --sha SHA --out RECEIPT | preview --artifacts DIR --sha SHA --out DIR");
+  } else fail("usage: macos-bundle.mjs verify --app APP --dmg DMG --sha SHA --version VERSION --out RECEIPT | preview --artifacts DIR --sha SHA [--version VERSION] --out DIR");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

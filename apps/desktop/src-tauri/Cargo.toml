@@ -43,7 +43,7 @@ tauri-plugin-updater = { version = "2", optional = true }
 tokio = { version = "1", features = ["sync", "time", "process", "io-util", "macros", "rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["serde", "v7"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
 # Coding mode's shots (shots.rs): shrink and encode them as lossless WebP. Pure Rust.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 base64 = "0.22"
@@ -51,7 +51,6 @@ base64 = "0.22"
 # The main window's microphone permission for guest seats' voice (voice.rs): the versions
 # Tauri's own WebView2 (wry) uses.
 [target.'cfg(windows)'.dependencies]
-uuid = { version = "1", features = ["v4"] }
 webview2-com = "0.39"
 windows-core = "0.62"
 # Native capture exclusion, window move/resize handling, monitor identity, and remote input.

@@ -1,4 +1,4 @@
-# Native Mac validation and DMGs run manually or for signed releases to conserve Actions minutes.
+# Build the Universal app for each published desktop version and for requested previews.
 name: desktop-macos
 on:
   workflow_dispatch:
@@ -18,8 +18,13 @@ on:
         type: string
         required: true
       version:
+        description: Desktop version to sign with Developer ID and notarize
         type: string
-        required: true
+        default: ""
+      preview_version:
+        description: Published desktop version to build as an ad-hoc signed preview
+        type: string
+        default: ""
 permissions:
   contents: read
 defaults:
@@ -43,7 +48,7 @@ jobs:
       # Smaller native dependency caches and faster test links; installer optimization is unchanged.
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      VERSION: ${{ inputs.version || '0.0.0-ci' }}
+      VERSION: ${{ inputs.version || inputs.preview_version || '0.0.0-ci' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -120,6 +125,8 @@ jobs:
           pnpm tauri build --target universal-apple-darwin --features release --config src-tauri/tauri.release.conf.json
       - name: Verify the Universal app inside the DMG
         working-directory: apps/desktop
+        env:
+          SIGNED_RELEASE: ${{ inputs.version != '' }}
         run: |
           shopt -s nullglob
           dmgs=(../../target/universal-apple-darwin/release/bundle/dmg/*.dmg)
@@ -128,8 +135,13 @@ jobs:
           mkdir -p "$mount" ../../dist-preview
           hdiutil attach "${dmgs[0]}" -nobrowse -readonly -mountpoint "$mount"
           trap 'hdiutil detach "$mount" -quiet' EXIT
-          codesign --verify --deep --strict "$mount/Copilot Desktop.app"
-          node scripts/macos-bundle.mjs verify --app "$mount/Copilot Desktop.app" \
+          app="$mount/Copilot Desktop.app"
+          codesign --verify --deep --strict "$app"
+          if [ "$SIGNED_RELEASE" = true ]; then
+            codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
+            xcrun stapler validate "$app"
+          fi
+          node scripts/macos-bundle.mjs verify --app "$app" --version "$VERSION" \
             --dmg "${dmgs[0]}" --sha "$(git rev-parse HEAD)" --out ../../dist-preview/verification.json
           cp "${dmgs[0]}" ../../dist-preview/
           hdiutil detach "$mount" -quiet
@@ -164,7 +176,7 @@ jobs:
             echo
             echo "[Download the DMG artifact]($ARTIFACT_URL), unzip it, and open the DMG."
             echo
-            echo "Built from commit $GITHUB_SHA. Requires macOS 13 or newer."
+            echo "Built version $VERSION from commit $(git rev-parse HEAD). Requires macOS 13 or newer."
             echo "This is an ad-hoc signed test build, not a notarized public release."
             echo "Stealth is experimental: test the received screen share from another meeting participant."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -172,13 +184,14 @@ jobs:
   publish-preview:
     name: publish Mac preview downloads
     needs: build
-    # Only main may publish; a manually built branch artifact is reusable after its exact commit reaches main.
-    # The GCP identity provider also restricts the repository and main ref.
+    # A release consumes its own build. Main may also promote a verified manual build.
     if: >-
-      !cancelled() && inputs.mobile_ios != true && github.event_name == 'workflow_dispatch' && inputs.version == '' &&
-      github.ref == 'refs/heads/main' && github.event.repository.fork == false &&
-      (needs.build.result == 'success' ||
-       (inputs.source_run_id != '' && needs.build.result == 'skipped'))
+      !cancelled() && inputs.mobile_ios != true && inputs.version == '' &&
+      github.event.repository.fork == false &&
+      ((inputs.preview_version != '' && needs.build.result == 'success' &&
+        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/desktop-v'))) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        (needs.build.result == 'success' || (inputs.source_run_id != '' && needs.build.result == 'skipped'))))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -189,20 +202,20 @@ jobs:
       group: desktop-macos-preview-publish
       cancel-in-progress: false
     env:
-      SHA: ${{ github.sha }}
+      SHA: ${{ inputs.sha || github.sha }}
       SOURCE_RUN_ID: ${{ inputs.source_run_id || github.run_id }}
+      RELEASE_PREVIEW: ${{ inputs.preview_version || '' }}
       BUCKET: ${{ vars.GCP_RELEASES_BUCKET }}
       RELEASE_ACCOUNT: ${{ vars.GCP_RELEASE_SERVICE_ACCOUNT }}
       IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify main source and publication settings
         run: |
-          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Preview publication requires main"; exit 1; }
           git merge-base --is-ancestor "$SHA" origin/main ||
             { echo "::error::Preview source is not on main"; exit 1; }
           for key in BUCKET RELEASE_ACCOUNT IDENTITY_PROVIDER; do
@@ -214,6 +227,14 @@ jobs:
         with:
           github-token: ${{ github.token }}
           script: |
+            // The reusable release job consumes the successful build in this same run.
+            // Separately dispatched source_run_id promotions require the checks below.
+            if (process.env.RELEASE_PREVIEW) {
+              core.setOutput('run_id', String(context.runId));
+              core.setOutput('sha', process.env.SHA);
+              core.setOutput('attempt', String(process.env.GITHUB_RUN_ATTEMPT));
+              return;
+            }
             const rawRunId = process.env.SOURCE_RUN_ID;
             if (!/^[1-9][0-9]*$/.test(rawRunId) || !Number.isSafeInteger(Number(rawRunId))) {
               throw new Error('source_run_id must be a positive numeric Actions run ID');
@@ -269,8 +290,10 @@ jobs:
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
+          version=()
+          if [ -n "$RELEASE_PREVIEW" ]; then version=(--version "$RELEASE_PREVIEW"); fi
           node apps/desktop/scripts/macos-bundle.mjs preview \
-            --artifacts dist-preview --sha "$SOURCE_SHA" --out publish-preview
+            --artifacts dist-preview --sha "$SOURCE_SHA" --out publish-preview "${version[@]}"
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -288,9 +311,17 @@ jobs:
             gcloud storage cp --cache-control="public, max-age=31536000, immutable" \
               "$dmg" "$base/$source/$(basename "$dmg")"
           done
-          for dmg in publish-preview/Copilot-*.dmg; do
-            name=$(basename "$dmg")
-            gcloud storage cp --cache-control="no-cache, max-age=0" "$dmg" "$base/$name"
+          for arch in aarch64 x86_64 universal; do
+            name="Copilot-$arch.dmg"
+            version="${RELEASE_PREVIEW:-0.0.0-ci}"
+            generation=$(python3 scripts/desktop_release.py preview-generation \
+              --bucket "$BUCKET" --alias "$name" --sha "$SOURCE_SHA" --version "$version")
+            if [ "$generation" = skip ]; then
+              echo "- A newer $name is already published. [Download this build](https://storage.googleapis.com/$BUCKET/desktop/previews/$source/$name)." >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            gcloud storage cp --if-generation-match="$generation" --cache-control="no-cache, max-age=0" \
+              --custom-metadata="source-sha=$SOURCE_SHA,preview-version=$version" "publish-preview/$name" "$base/$name"
             {
               echo "- [Download $name](https://storage.googleapis.com/$BUCKET/desktop/previews/$name)"
               echo "  ([this build](https://storage.googleapis.com/$BUCKET/desktop/previews/$source/$name))"

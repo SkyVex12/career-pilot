@@ -2,7 +2,7 @@
 
 Product identity and preserved installation/protocol names: [branding](docs/branding.md).
 
-macOS: see [building, permissions, and releases](docs/macos.md) (Universal app for Apple Silicon and Intel, macOS 13+).
+[Download CoRuby for Mac](https://coruby.xruby.tech/download/mac) for Apple Silicon and Intel on macOS 13 or later. [Installation and permissions](docs/macos.md)
 
 Desktop career copilot: listens to live interviews and meetings, detects questions aimed at
 the user, and shows answers grounded in their career memory. The design is in
@@ -716,8 +716,7 @@ stops with a note and the app updates at once, in either mode.
 tests. To uninstall: Settings → Apps → Copilot Desktop → Uninstall; the sign-in stays in the Windows
 Credential Manager (`com.copilot.desktop` entries) until you sign out.
 
-**Mac preview downloads:** see [Mac installation and direct GCP links](docs/macos.md#ci-and-public-releases).
-The Universal DMG targets macOS 13 Ventura and newer on Apple Silicon and Intel; previews may trigger Gatekeeper.
+**Installing on a Mac.** Download the Universal DMG, open it, and drag **Copilot Desktop** into **Applications**. The download serves the Apple-notarized release when available. Current previews are ad-hoc signed and macOS may show a Gatekeeper warning. [Download for Mac](https://coruby.xruby.tech/download/mac) · [Mac installation and permissions](docs/macos.md)
 
 ## Releasing the desktop app
 
