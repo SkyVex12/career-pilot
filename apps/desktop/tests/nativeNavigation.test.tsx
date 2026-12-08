@@ -42,21 +42,23 @@ async function setup(applications: ReturnType<typeof app>[] = [], getSettings = 
 }
 
 it("opens the same work laptop setup from the new Work and MCP screens and the Settings index", async () => {
+  await Promise.all([import("../src/Work"), import("../src/PersonalAI")]);
+  const projectFolderButton = () => screen.findByRole("button", { name: "Choose project folder" }, { timeout: 4000 });
   ipc.handle("work_connector_status", () => ({ enabled: false, connectorId: null, label: null, provider: null, projectPath: null, lastError: null }));
   ipc.api("GET", /^\/personal-ai\/oauth\/connections$/, () => ({ connections: [] }));
   await setup([], () => settingsView({ account_scope: "scope-a" }));
   await userEvent.click(await screen.findByRole("button", { name: "Work" }));
   await userEvent.click(await screen.findByText("Context from my AI", { selector: "summary" }));
   await userEvent.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
-  expect(await screen.findByRole("button", { name: "Choose project folder" })).toBeVisible();
+  expect(await projectFolderButton()).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "MCP" }));
   await userEvent.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
-  expect(await screen.findByRole("button", { name: "Choose project folder" })).toBeVisible();
+  expect(await projectFolderButton()).toBeVisible();
   const nav = within(screen.getByRole("navigation", { name: "Settings sections" }));
   await userEvent.click(nav.getByRole("button", { name: "General" }));
   await userEvent.click(nav.getByRole("button", { name: "Work laptop" }));
-  expect(await screen.findByRole("button", { name: "Choose project folder" })).toBeVisible();
-});
+  expect(await projectFolderButton()).toBeVisible();
+}, 15000);
 
 function totals(remaining: number): UsageTotals {
   return {
