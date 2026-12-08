@@ -44,7 +44,7 @@ func checkWorkspace(origin: URL, output: URL) async throws -> Bool {
         WorkspaceCase(width: 640, height: 560, account: "signed-out", stages: ["onboarding"]),
         WorkspaceCase(width: 720, height: 560, account: "signed-out", stages: ["onboarding"]),
         WorkspaceCase(width: 800, height: 700, account: "signed-out", stages: ["onboarding"]),
-        WorkspaceCase(width: 800, height: 700, account: "signed-in", stages: ["tour", "session"]),
+        WorkspaceCase(width: 800, height: 700, account: "signed-in", stages: ["tour", "session", "audio"]),
         WorkspaceCase(width: 1100, height: 800, account: "signed-in", stages: ["tour", "session", "agents", "history", "settings", "account"]),
         WorkspaceCase(width: 640, height: 400, account: "signed-in", stages: ["overlay"]),
     ]

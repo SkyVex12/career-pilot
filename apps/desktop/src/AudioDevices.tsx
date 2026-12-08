@@ -97,9 +97,10 @@ export function DevicePickers({ settings, onSaved, running = false, layout = "st
     if (layout === "overlay") return <div className="ov-audio-device">
       <span title={label}><Icon name={deviceIcon} size={16} /></span>{select}
     </div>;
+    const heading = <span className="ui-field-label rd-device-label"><Icon name={deviceIcon} size={15} /><span>{label}</span></span>;
     return <div className="ui-field">
-      <span className="ui-field-label rd-device-label"><Icon name={deviceIcon} size={15} />{label}</span>
-      {running ? select : <DeviceTest part={part} micDevice={mic} outputDevice={output} disabled={saving} stableLayout>{select}</DeviceTest>}
+      {running ? <>{heading}{select}</> : <DeviceTest part={part} micDevice={mic} outputDevice={output}
+        disabled={saving} label={heading} stableLayout>{select}</DeviceTest>}
       {part === "call" && layout === "stack" && <p className="ui-field-hint">{isMac() ? "Assistant audio and test tone. Transcription captures system audio from all apps." : "The speakers or headset the session plays on; captured in loopback."}</p>}
     </div>;
   };

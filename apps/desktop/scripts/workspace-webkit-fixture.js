@@ -45,6 +45,7 @@
         case "coding_shots": return [];
         case "get_settings": return settingsView;
         case "list_devices": return { inputs: [], outputs: [] };
+        case "audio_check": throw new Error("The fixture audio device is unavailable.");
         case "update_status": return { state: "none" };
         case "api_call": return responses[args.path.split("?")[0]] ?? { items: [], next_cursor: null };
         default: return null;
@@ -87,6 +88,14 @@
         (await waitFor(".guided-tour-skip")).click();
         await waitFor(".ss-launcher .ss-footer");
       }
+      if (stage === "audio") {
+        document.documentElement.style.setProperty("--app-text-scale", "2");
+        for (let i = 1; i <= 2; i++) {
+          const field = ".ss-launcher .ss-audio .devices-inline > .ui-field:nth-child(" + i + ")";
+          (await waitFor(field + " .device-row .ui-btn")).click();
+          await waitFor(field + " .device-status.is-bad");
+        }
+      }
       if (["agents", "history", "settings"].includes(stage)) {
         (await waitFor('[data-destination="' + stage + '"]')).click();
         const selector = { agents: ".agents-workspace [role=tablist]", history: '[data-tour="history-filters"]', settings: "[data-tour-replay]" }[stage];
@@ -125,6 +134,20 @@
         check(close(scroll.left, actions.left) && close(scroll.right, actions.right), "Session actions are offset from the form");
         check(close(scroll.bottom, actions.top) && close(actions.bottom, version.top), "Session actions are not docked below the form");
         if (bounds.account) check(close(bounds.account.top, actions.top), "Account and session action rows are misaligned");
+      }
+      if (stage === "audio") {
+        for (let i = 1; i <= 2; i++) {
+          const field = ".ss-launcher .ss-audio .devices-inline > .ui-field:nth-child(" + i + ")";
+          const label = visible(field + " .rd-device-label");
+          const text = document.createRange();
+          text.selectNodeContents(label);
+          const labelBounds = bounds["audioLabel" + i] = rect(text);
+          const status = get("audioResult" + i, field + " .device-status");
+          const test = get("audioTest" + i, field + " .device-row .ui-btn");
+          const picker = get("audioPicker" + i, field + " .ui-select");
+          check(labelBounds.right + 2 <= status.left && status.bottom <= Math.min(test.top, picker.top),
+            label.textContent + " overlaps the audio test result or controls at 200% text size");
+        }
       }
       if (stage === "tour") {
         const target = get("tourTarget", "[data-tour=workspace-navigation]");
