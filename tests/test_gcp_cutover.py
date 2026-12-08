@@ -30,6 +30,26 @@ def metadata(script: bytes) -> str:
     )
 
 
+@pytest.mark.parametrize("value", ["short", "valid-length-but-internal whitespace"])
+def test_session_audit_secret_rejects_unusable_values(monkeypatch, value):
+    put = Mock()
+    monkeypatch.setattr(stage.getpass, "getpass", lambda _: value)
+    monkeypatch.setattr(stage, "put_secret", put)
+    with pytest.raises(SystemExit, match="at least 32 characters without whitespace"):
+        stage.secrets_set("session-audit-token")
+    put.assert_not_called()
+
+
+def test_session_audit_secret_is_written_without_echo(monkeypatch, capsys):
+    value = "fixture-session-audit-token-for-staff"
+    put = Mock()
+    monkeypatch.setattr(stage.getpass, "getpass", lambda _: value)
+    monkeypatch.setattr(stage, "put_secret", put)
+    stage.secrets_set("session-audit-token")
+    put.assert_called_once_with("session-audit-token", value)
+    assert value not in capsys.readouterr().out
+
+
 def test_prepare_changes_only_embedded_boot_helper():
     before = metadata(b"old script")
     updated = stage.boot_metadata(b"new script", before)

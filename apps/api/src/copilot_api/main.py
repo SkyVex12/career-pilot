@@ -43,6 +43,7 @@ from copilot_api.routes import (
     profiles,
     resumes,
     seats,
+    session_audit,
     session_feedback,
     sessions,
     sync,
@@ -240,6 +241,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     app.include_router(xruby_preparation.router)
     app.include_router(personal_ai.mcp_router, prefix="/v1")
     app.include_router(admin_minutes.router, prefix="/v1")
+    app.include_router(session_audit.router, prefix="/v1")
     app.include_router(admin_model_routes.router, prefix="/v1")
     app.include_router(session_feedback.router, prefix="/v1")
 
