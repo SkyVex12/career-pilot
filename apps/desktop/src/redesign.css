@@ -100,7 +100,8 @@
 
     & > .rd-sidebar {
       grid-area:navigation; display:grid; grid-template-rows:subgrid; grid-template-columns:minmax(0,1fr);
-      min-width:0; min-height:0; overflow:hidden; border-right:1px solid var(--border); background:var(--rd-rail);
+      /* Older WebKit drops inherited subgrid tracks when the subgrid is a scroll container. */
+      min-width:0; min-height:0; overflow:clip; border-right:1px solid var(--border); background:var(--rd-rail);
     }
     & > .rd-sidebar > .shell-side { grid-row:notices / actions; padding:var(--sidebar-top) var(--sidebar-gutter) 4px; }
     & > .rd-sidebar > .rd-account {
@@ -293,6 +294,8 @@
     & .shell-content:not([hidden]) > .session-window, & :is(.ss-launcher,.ss-calendar):not([hidden]),
     & .ss-calendar > :is(.rd-appointment-page,.rd-calendar-setup) {
       display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:subgrid; min-height:0; row-gap:0;
+      /* The inner form owns scrolling so WebKit can share the shell's action row. */
+      overflow:clip;
     }
     & > .workspace-card-body > .workspace-notices { grid-row:notices / setup; }
     & > .workspace-card-body > .shell-content:not([hidden]),

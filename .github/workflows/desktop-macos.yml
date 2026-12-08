@@ -67,6 +67,25 @@ jobs:
           # Only main builds update the shared dependency cache.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
+      - name: Check desktop layout in the system WKWebView
+        id: workspace-layout
+        working-directory: apps/desktop
+        timeout-minutes: 7
+        run: |
+          pnpm build
+          python3 -m http.server 18751 --bind 127.0.0.1 --directory dist >"$RUNNER_TEMP/workspace-layout-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:18751/ -o /dev/null
+          swift scripts/workspace-webkit.swift http://127.0.0.1:18751/ "$RUNNER_TEMP/workspace-layout"
+      - name: Save macOS layout measurements and screenshots
+        if: always() && steps.workspace-layout.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-layout-macos
+          path: ${{ runner.temp }}/workspace-layout
+          if-no-files-found: warn
+          retention-days: 14
       - name: Frontend and packaging tests
         run: pnpm --filter @copilot/desktop test
       - name: Check native bridge syntax and macOS 13 availability

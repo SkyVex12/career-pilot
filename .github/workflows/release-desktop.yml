@@ -134,6 +134,20 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
         run: pnpm tauri build --features release --config src-tauri/tauri.release.conf.json
+      - name: Check workspace geometry in WebKit 16.4
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/workspace-webkit/browsers
+          PLAYWRIGHT_DOWNLOAD_HOST: https://cdn.playwright.dev
+        run: |
+          $tool = Join-Path $env:RUNNER_TEMP 'workspace-webkit'
+          npm install --prefix $tool --no-save --no-audit --no-fund --ignore-scripts playwright-core@1.28.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:PLAYWRIGHT_MODULE = Join-Path $tool 'node_modules/playwright-core'
+          node (Join-Path $env:PLAYWRIGHT_MODULE 'cli.js') install webkit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/workspace-webkit-legacy.mjs
       - name: Release files and the update manifest
         working-directory: apps/desktop
         env:
