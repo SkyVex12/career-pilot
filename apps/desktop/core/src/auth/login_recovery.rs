@@ -19,7 +19,8 @@ impl Location {
             Self::Legacy => Some(field.to_owned()),
             Self::Generation(id) => {
                 let suffix = if login == field { "credential" } else { "user" };
-                Some(format!("login-v2-{id}-{suffix}"))
+                let scope = sha256_hex(login.as_bytes());
+                Some(format!("login-v2-{scope}-{id}-{suffix}"))
             }
             Self::SignedOut => None,
         }
@@ -243,6 +244,76 @@ mod tests {
 
     fn read(store: &RecoverableLoginStore) -> Option<String> {
         store.login_value("refresh", "refresh").unwrap()
+    }
+
+    #[test]
+    fn copying_a_selector_cannot_read_or_remove_another_stage_or_providers_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RecoverableLoginStore::new(Arc::new(MemorySecretStore::default()), dir.path().into());
+        let login = "email-refresh:production";
+        let user = "email-user:production";
+        fs::write(store.path(login), "signed-out").unwrap();
+        store.save_login(login, Some(user), "production credential", "Account name").unwrap();
+
+        for (other_login, other_user) in [
+            ("email-refresh:staging", "email-user:staging"),
+            ("career-os-refresh:production", "career-os-user:production"),
+        ] {
+            fs::copy(store.path(login), store.path(other_login)).unwrap();
+            assert_eq!(store.login_value(other_login, other_login).unwrap(), None);
+            assert_eq!(store.login_value(other_login, other_user).unwrap(), None);
+            assert!(store.rotate_login(other_login, "production credential", "replacement").is_err());
+            assert_eq!(store.retire_login(other_login, Some(other_user), true), (None, Ok(())));
+            assert_eq!(store.login_value(login, login).unwrap().as_deref(), Some("production credential"));
+            assert_eq!(store.login_value(login, user).unwrap().as_deref(), Some("Account name"));
+        }
+    }
+
+    #[test]
+    fn a_failed_selector_write_removes_both_staged_keychain_items() {
+        struct Store {
+            items: MemorySecretStore,
+            staged: Mutex<Vec<String>>,
+            selector: PathBuf,
+        }
+        impl SecretStore for Store {
+            fn get(&self, key: &str) -> Result<Option<String>, AuthError> {
+                if key == "refresh" {
+                    return Err(AuthError::InteractionRequired);
+                }
+                self.items.get(key)
+            }
+            fn set(&self, key: &str, value: &str) -> Result<(), AuthError> {
+                self.items.set(key, value)?;
+                self.staged.lock().unwrap().push(key.into());
+                if key.ends_with("-credential") {
+                    // Force rename to fail between staging the last item and selecting it.
+                    fs::create_dir(&self.selector).unwrap();
+                }
+                Ok(())
+            }
+            fn delete(&self, key: &str) -> Result<(), AuthError> {
+                self.items.delete(key)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let native = Arc::new(Store {
+            items: MemorySecretStore::default(),
+            staged: Mutex::default(),
+            selector: dir.path().join(sha256_hex(b"refresh")),
+        });
+        let store = RecoverableLoginStore::new(native.clone(), dir.path().into());
+        assert!(matches!(
+            store.save_login("refresh", Some("user"), "new credential", "User"),
+            Err(AuthError::Store(_))
+        ));
+        let staged = native.staged.lock().unwrap();
+        assert_eq!(staged.len(), 2);
+        assert!(staged.iter().all(|key| native.items.get(key).unwrap().is_none()));
+        assert!(store.login_value("refresh", "refresh").is_err());
+        assert!(!store.login_is_session_only("refresh"));
+        // The only entry on disk is the obstruction created by the fixture.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

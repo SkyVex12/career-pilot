@@ -351,6 +351,20 @@ impl AppState {
         self.career_os().filter(|p| p.signed_in_as().is_some())
     }
 
+    /// Only user-initiated recovery releases a parked noninteractive credential lookup.
+    fn retry_saved_login(&self) {
+        self.dev_tokens.retry_login_lookup();
+        if let Some(p) = self.email.lock().unwrap().as_ref() {
+            p.retry_login_lookup();
+        }
+        if let Some(p) = self.career_os.lock().unwrap().as_ref() {
+            p.retry_login_lookup();
+        }
+        if let Some(p) = self.oauth.lock().unwrap().as_ref() {
+            p.retry_login_lookup();
+        }
+    }
+
     /// Who is signed in to the stage, and how: at most one of email, Career-OS, or the browser.
     fn signed_in(&self) -> Option<(String, &'static str, Arc<dyn TokenProvider>)> {
         if let Some(p) = self.email()
@@ -647,6 +661,7 @@ struct SettingsView {
     signed_in_as: Option<String>,
     /// How they signed in: "email", "career_os", or "browser" (Google or Cognito).
     signed_in_with: Option<&'static str>,
+    session_only_login: bool,
     account_scope: Option<String>,
     account_changing: bool,
     last_known_credits: Option<startup_credits::Balance>,
@@ -680,7 +695,7 @@ fn settings_view(app: &AppHandle, state: &AppState, scope: Option<u64>) -> Setti
         settings.profile = None;
         settings.last_session_id = None;
     }
-    let dev_token_set = scope.is_some() && state.dev_tokens.is_set();
+    let dev_token_set = scope.is_some() && release::config().is_none() && state.dev_tokens.is_set();
     let (signed_in_as, signed_in_with, provider) = match scope.and_then(|_| state.signed_in()) {
         Some((who, how, provider)) => (Some(who), Some(how), Some(provider)),
         None => (None, None, None),
@@ -691,6 +706,10 @@ fn settings_view(app: &AppHandle, state: &AppState, scope: Option<u64>) -> Setti
         Environment::Cloud => signed_in_as.is_some(),
     };
     let (gateway, api) = settings.active_urls();
+    let session_only_login = match settings.environment {
+        Environment::Cloud => provider.as_ref().is_some_and(|p| p.session_only()),
+        Environment::Local => dev_token_set && state.dev_tokens.session_only(),
+    };
     let login = match settings.environment {
         Environment::Cloud => provider.and_then(|p| p.stored_login_id()),
         Environment::Local if dev_token_set => state.dev_tokens.stored_login_id(),
@@ -708,6 +727,7 @@ fn settings_view(app: &AppHandle, state: &AppState, scope: Option<u64>) -> Setti
         dev_token_set,
         signed_in_as,
         signed_in_with,
+        session_only_login,
         account_scope: scope.map(|id| id.to_string()),
         account_changing: scope.is_none(),
         last_known_credits,
@@ -917,6 +937,46 @@ async fn list_devices() -> Devices {
     .unwrap_or(Devices { inputs: vec![], outputs: vec![] })
 }
 
+#[derive(Serialize)]
+struct AudioPermissions {
+    microphone: &'static str,
+    system_audio: &'static str,
+}
+
+#[tauri::command]
+async fn get_audio_permissions() -> Option<AudioPermissions> {
+    #[cfg(target_os = "macos")]
+    {
+        let (microphone, system_audio) = capture::audio_permissions();
+        Some(AudioPermissions { microphone, system_audio })
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AudioPrivacyPane {
+    Microphone,
+    SystemAudio,
+}
+
+#[tauri::command]
+fn open_audio_privacy_settings(app: AppHandle, kind: AudioPrivacyPane) -> Res<()> {
+    if !cfg!(target_os = "macos") {
+        return Err("Audio privacy settings are available on macOS.".into());
+    }
+    let url = match kind {
+        AudioPrivacyPane::Microphone => {
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
+        }
+        AudioPrivacyPane::SystemAudio => {
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+        }
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|e| format!("Could not open System Settings: {e}"))
+}
+
 #[tauri::command]
 fn open_xruby_website(app: AppHandle) -> Res<()> {
     app.opener().open_url("https://xruby.tech/", None::<&str>).map_err(|error| error.to_string())
@@ -1007,7 +1067,7 @@ async fn api_call(
             && profile.flatten().is_none()
             && let Ok(me) = &result
         {
-            work_connector::observed_account(&state, revision, me);
+            work_connector::observed_account(&state, revision, me).await;
         }
         if profile_write {
             let _ = app.emit("copilot://data-changed", &path);
@@ -2793,6 +2853,11 @@ pub fn run() {
             // Production retains its com.copilot.desktop Keychain service. Independently
             // identified app bundles must never read or create each other's credentials.
             let secrets: Arc<dyn SecretStore> = Arc::new(OsSecretStore::new(&app.config().identifier));
+            #[cfg(target_os = "macos")]
+            let secrets: Arc<dyn SecretStore> = Arc::new(copilot_client::auth::RecoverableLoginStore::new(
+                secrets,
+                dir.join("login-recovery"),
+            ));
             // Versions before live transcription recorded the user's audio for an upload after
             // the call; the gateway no longer takes those, so what is left goes, with its key.
             let leftover = app.path().app_local_data_dir()?.join("me-audio");
@@ -3007,6 +3072,8 @@ pub fn run() {
             audio_preferences::set_audio_preference,
             stealth::capture_exclusion_status,
             list_devices,
+            get_audio_permissions,
+            open_audio_privacy_settings,
             audio_check,
             api_call,
             wake_server,

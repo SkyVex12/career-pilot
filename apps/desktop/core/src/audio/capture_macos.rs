@@ -56,6 +56,9 @@ mod native {
     use std::thread::JoinHandle;
 
     unsafe extern "C" {
+        fn copilot_audio_microphone_authorization() -> i32;
+        fn copilot_audio_system_preflight() -> bool;
+        fn copilot_audio_request_microphone(failure: *mut *mut c_char) -> bool;
         fn copilot_audio_devices(output: bool) -> *mut c_char;
         fn copilot_audio_free(value: *mut c_char);
         fn copilot_audio_start(
@@ -94,6 +97,18 @@ mod native {
         Some(text)
     }
 
+    fn request_microphone() -> Result<(), CaptureError> {
+        let mut failure = std::ptr::null_mut();
+        // SAFETY: a failed consent request returns an owned error string, released here.
+        if unsafe { copilot_audio_request_microphone(&mut failure) } {
+            Ok(())
+        } else {
+            let message =
+                unsafe { take_string(failure) }.unwrap_or_else(|| "Could not access the microphone.".into());
+            Err(CaptureError::Device(message))
+        }
+    }
+
     fn devices(output: bool) -> Vec<DeviceInfo> {
         // SAFETY: the returned string is owned and released exactly once.
         let Some(json) = (unsafe { take_string(copilot_audio_devices(output)) }) else {
@@ -103,6 +118,21 @@ mod native {
             tracing::warn!("could not read Mac audio devices: {error}");
             Vec::new()
         })
+    }
+
+    /// AVAuthorizationStatus for the microphone and a conservative ScreenCaptureKit preflight.
+    /// A negative screen preflight can still allow an audio-only session.
+    pub fn audio_permissions() -> (&'static str, &'static str) {
+        // SAFETY: both bridge functions return scalar status and never request access.
+        let microphone = match unsafe { copilot_audio_microphone_authorization() } {
+            0 => "not_determined",
+            1 => "restricted",
+            2 => "denied",
+            3 => "granted",
+            _ => "unknown",
+        };
+        let system_audio = if unsafe { copilot_audio_system_preflight() } { "granted" } else { "unknown" };
+        (microphone, system_audio)
     }
 
     pub fn input_devices() -> Vec<DeviceInfo> {
@@ -290,6 +320,11 @@ mod native {
                 .name("copilot-capture".into())
                 .spawn(move || {
                     let capture = (|| {
+                        // Some configurations hide the input list while mic access is off.
+                        // Resolve consent on this explicit capture action before enumerating devices.
+                        if microphone {
+                            request_microphone()?;
+                        }
                         // Output still identifies playback/tone routing. SCK captures the
                         // system mix rather than a single physical output's loopback.
                         if system_audio {

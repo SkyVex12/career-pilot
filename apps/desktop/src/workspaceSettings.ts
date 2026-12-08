@@ -5,6 +5,7 @@ export function createWorkspaceSettings() {
   let snapshot: { view: SettingsView | null; failed: boolean } = { view: null, failed: false };
   let request = 0;
   let resumePending = false;
+  let reading = false;
   let listening: ReturnType<typeof onSettingsChanged> | undefined;
   const subscribers = new Set<() => void>();
 
@@ -14,14 +15,15 @@ export function createWorkspaceSettings() {
   };
   const refresh = () => {
     const ticket = ++request;
+    reading = true;
     void api.getSettings().then(
       view => { if (ticket === request) publish(view?.account_changing ? null : view); },
       () => { if (ticket === request) publish(snapshot.view, true); },
-    );
+    ).finally(() => { if (ticket === request) reading = false; });
   };
 
   const resume = () => {
-    if (document.visibilityState === "hidden" || resumePending) return;
+    if (document.visibilityState === "hidden" || resumePending || reading) return;
     resumePending = true;
     queueMicrotask(() => { resumePending = false; if (listening) refresh(); });
   };
@@ -49,6 +51,7 @@ export function createWorkspaceSettings() {
     },
     stop() {
       ++request;
+      reading = false;
       window.removeEventListener("focus", resume);
       document.removeEventListener("visibilitychange", resume);
       void listening?.then(unlisten => unlisten(), () => {});
