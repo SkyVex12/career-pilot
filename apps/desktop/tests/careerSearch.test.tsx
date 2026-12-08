@@ -17,6 +17,13 @@ function source(id: string, company: string, extra: Partial<CareerOsItem> = {}):
   return { id, company, role: "Engineer", stage: "applied", url: null, source_site: null, created_at: "", updated_at: "",
     profile_id: "me", user: link.user!, resume: "tailored", pulled: null, ...extra };
 }
+const params = (path: string) => new URL(path, "https://fixture.invalid").searchParams;
+const lanePage = (items: CareerOsItem[], total = items.length, next_cursor: string | null = null) => ({ items, total, next_cursor });
+function grouped(pages: Record<string, ReturnType<typeof lanePage>>, layout: TrackerLayout | null = null) {
+  const ids = layout?.lists.map(list => list.id) ?? ["applied", "interview", "offer", "rejected"];
+  return { board: layout, linked_local_ids: [], panels: Object.fromEntries(ids.map(id => [id, pages[id] ?? lanePage([])])) };
+}
+
 function setup(items: ApplicationItem[] = []) {
   ipc.api("GET", /^\/applications$/, () => ({ applications: items }));
   ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
@@ -104,13 +111,13 @@ it.each([
   expect(ipc.apiCalls("PATCH")).toEqual([]);
 });
 
-it("restarts a paginated search if the board changes between pages", async () => {
+it("restarts the grouped inventory when the board changes between panel pages", async () => {
   setup();
-  let pages = 0;
-  ipc.api("GET", sourcePath, () => {
-    pages++;
-    if (pages === 1) return { board: teamBoard, items: [source("one", "Old")], next_cursor: "next" };
-    return { board: { ...teamBoard, version: 4 }, items: [source("two", pages === 2 ? "Discarded" : "Current")], next_cursor: null };
+  let calls = 0;
+  ipc.api("GET", sourcePath, url => {
+    ++calls;
+    if (calls === 1) return grouped({ ap: lanePage([source("one", "Old")], 3, "next") }, teamBoard);
+    return grouped({ ap: lanePage([source("two", params(url).has("cursor") ? "Discarded" : "Current")]) }, { ...teamBoard, version: 4 });
   });
   render(tree());
   await screen.findByRole("button", { name: "Old Engineer" });
@@ -118,57 +125,62 @@ it("restarts a paginated search if the board changes between pages", async () =>
   expect(await screen.findByRole("button", { name: "Current Engineer" })).toBeVisible();
   expect(screen.queryByText("Old")).toBeNull();
   expect(screen.queryByText("Discarded")).toBeNull();
-  expect(pages).toBe(3);
+  expect(calls).toBe(3);
 });
 
-it("lists linked and native roles directly, paginates metadata and never prepares documents while browsing", async () => {
+it("lists linked and native roles directly and keeps independent Board and List cursors without preparing documents", async () => {
   setup([app("native", "Native", "Analyst")]);
-  ipc.api("GET", sourcePath, path => path.includes("cursor=")
-    ? { items: [source("b", "Beacon"), source("a", "Harbor")], next_cursor: null }
-    : { items: [source("a", "Harbor")], next_cursor: "page 2" });
+  const first = source("a", "Harbor"), next = source("b", "Beacon");
+  ipc.api("GET", sourcePath, url => {
+    const q = params(url);
+    if (q.get("view") === "board") return grouped({ applied: q.has("cursor")
+      ? lanePage([next, first], 3) : lanePage([first], 3, "board page 2") });
+    return { items: [first], next_cursor: "list page 2" };
+  });
   render(tree());
   expect(await screen.findByRole("button", { name: "Harbor Engineer" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Native Analyst" })).toBeVisible();
   expect(screen.queryByRole("button", { name: /pull|import/i })).toBeNull();
   expect(within(screen.getByRole("group", { name: "Application board" })).queryByText(/resume/i)).toBeNull();
   await userEvent.click(screen.getByRole("radio", { name: "List" }));
-  expect(screen.getByText("HubRuby tailored resume")).toBeVisible();
+  expect(await screen.findByText("HubRuby tailored resume")).toBeVisible();
   await userEvent.click(screen.getByRole("radio", { name: "Board" }));
   fireEvent.wheel(screen.getByRole("group", { name: "Applied cards" }), { deltaY: 60 });
   expect(await screen.findByRole("button", { name: "Beacon Engineer" })).toBeVisible();
   expect(screen.getAllByRole("button", { name: "Harbor Engineer" })).toHaveLength(1);
-  expect(ipc.apiCalls("GET").filter(c => c.path.startsWith("/career-os/")).map(c => c.path)).toEqual([
-    "/career-os/applications?limit=50&include_board=true", "/career-os/applications?limit=50&cursor=page%202&include_board=true"]);
+  const reads = ipc.apiCalls("GET").filter(c => c.path.startsWith("/career-os/applications")).map(c => params(c.path));
+  expect(reads.map(q => [q.get("view"), q.get("list_id"), q.get("cursor")])).toEqual([
+    ["board", null, null], [null, null, null], ["board", "applied", "board page 2"],
+  ]);
   expect(ipc.apiCalls("POST")).toHaveLength(0);
 });
 
-
-it("follows the panel being read through sparse pages until its buffer fills", async () => {
+it("shows all exact counts and rare initial roles for a 6,603-application selected workspace before any panel scrolls", async () => {
   setup();
-  const calls: string[] = [];
-  ipc.api("GET", sourcePath, path => {
-    const cursor = new URL(path, "https://fixture.invalid").searchParams.get("cursor") ?? "first";
-    calls.push(cursor);
-    const batch = (id: string, panel: string, next_cursor: string) => ({
-      board: teamBoard, items: [source(id, id, { board_list_id: panel })], next_cursor,
-    });
-    if (cursor === "first") return batch("North", "ap", "unrelated");
-    if (cursor === "unrelated") return batch("Oak", "ap", "match");
-    if (cursor === "match") return batch("Late match", "pair", "unneeded");
-    throw new Error("Untouched panels should not drain the feed.");
+  const selected = { ...scope, profile: "selected-profile" };
+  const calls: URLSearchParams[] = [];
+  ipc.api("GET", sourcePath, url => {
+    const q = params(url); calls.push(q);
+    if (q.has("list_id")) return grouped({ pair: lanePage([source("later", "Later", { board_list_id: "pair" })], 20) }, teamBoard);
+    const items = (id: string, title: string) => [source(id, title, { board_list_id: id })];
+    return grouped({ ap: lanePage(items("ap", "North"), 6500, "applied cursor"), phone: lanePage(items("phone", "Phone"), 70, "phone cursor"),
+      pair: lanePage(items("pair", "Rare pair"), 20, "pair cursor"), hold: lanePage(items("hold", "Holding"), 5, "hold cursor"),
+      off: lanePage(items("off", "Rare offer"), 6, "offer cursor"), rej: lanePage(items("rej", "Closed"), 2, "rejected cursor") }, teamBoard);
   });
-  render(tree());
-  await screen.findByRole("button", { name: "North Engineer" });
+  render(tree({ workspaceScope: selected }));
+  expect(await screen.findByRole("button", { name: "Rare offer Engineer" })).toBeVisible();
+  expect(within(screen.getByRole("heading", { name: "Applied" })).getByText("6,500")).toBeVisible();
+  expect(within(screen.getByRole("heading", { name: "On hold" })).getByText("5")).toBeVisible();
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toContain("6,603");
+  expect(calls).toHaveLength(1);
   const panel = screen.getByRole("group", { name: "Pair interview cards" });
-  Object.defineProperties(panel, {
-    clientHeight: { configurable: true, value: 240 },
-    scrollHeight: { configurable: true, get: () => panel.querySelector("li") ? 1200 : 80 },
-  });
-  expect(calls).toEqual(["first"]);
+  expect(within(panel).getByRole("button", { name: "Rare pair Engineer" })).toBeVisible();
   fireEvent.wheel(panel, { deltaY: 60 });
-  expect(await within(panel).findByRole("button", { name: "Late match Engineer" })).toBeVisible();
-  expect(calls).toEqual(["first", "unrelated", "match"]);
-  expect(screen.queryByRole("button", { name: /Load more applications/i })).toBeNull();
+  expect(await within(panel).findByRole("button", { name: "Later Engineer" })).toBeVisible();
+  expect(calls.map(q => q.get("list_id"))).toEqual([null, "pair"]);
+  expect(calls[1].get("cursor")).toBe("pair cursor");
+  expect(ipc.calls.filter(c => String(c.args.path).startsWith("/career-os/applications")).every(c =>
+    JSON.stringify(c.args.workspaceScope) === JSON.stringify(selected))).toBe(true);
 });
 
 it("prefetches near the end of List and deduplicates gestures without moving existing rows", async () => {
@@ -176,6 +188,7 @@ it("prefetches near the end of List and deduplicates gestures without moving exi
   let finish!: (value: { items: CareerOsItem[]; next_cursor: string | null }) => void;
   const calls: string[] = [];
   ipc.api("GET", sourcePath, path => {
+    if (params(path).get("view") === "board") return grouped({ applied: lanePage([source("one", "North")]) });
     calls.push(path);
     if (!path.includes("cursor=")) return { items: [source("one", "North")], next_cursor: "page2" };
     return new Promise(resolve => { finish = resolve; });
@@ -184,6 +197,7 @@ it("prefetches near the end of List and deduplicates gestures without moving exi
   await screen.findByRole("button", { name: "North Engineer" });
   await userEvent.click(screen.getByRole("radio", { name: "List" }));
   const list = screen.getByRole("region", { name: "Application list" });
+  await within(list).findByText("North");
   Object.defineProperties(list, { scrollHeight: { configurable: true, value: 1500 }, clientHeight: { configurable: true, value: 300 } });
   fireEvent.keyDown(screen.getByRole("searchbox"), { key: "End" });
   fireEvent.wheel(list, { deltaY: 50 });
@@ -208,6 +222,7 @@ it("drops old results and scroll demand when the List search changes", async () 
   let finish!: (value: { items: CareerOsItem[]; next_cursor: string | null }) => void;
   const calls: string[] = [];
   ipc.api("GET", sourcePath, path => {
+    if (params(path).get("view") === "board") return grouped({ applied: lanePage([source("one", "Initial")]) });
     calls.push(path);
     if (path.includes("q=new")) return { items: [source("new", "New employer")], next_cursor: "new-next" };
     if (path.includes("cursor=")) return new Promise(resolve => { finish = resolve; });
@@ -217,6 +232,7 @@ it("drops old results and scroll demand when the List search changes", async () 
   await screen.findByRole("button", { name: "Initial Engineer" });
   await userEvent.click(screen.getByRole("radio", { name: "List" }));
   const list = screen.getByRole("region", { name: "Application list" });
+  await within(list).findByText("Initial");
   fireEvent.wheel(list, { deltaY: 80 });
   await waitFor(() => expect(finish).toBeTypeOf("function"));
   const search = screen.getByRole("searchbox");
@@ -233,15 +249,15 @@ it("preserves loaded cards and retries a failed next cursor on request", async (
   setup();
   let attempts = 0;
   ipc.api("GET", sourcePath, path => {
-    if (!path.includes("cursor=")) return { items: [source("one", "North")], next_cursor: "p2" };
+    if (!path.includes("cursor=")) return grouped({ applied: lanePage([source("one", "North")], 2, "p2") });
     if (++attempts === 1) throw new Error("Temporary failure");
-    return { items: [source("next", "South")], next_cursor: null };
+    return grouped({ applied: lanePage([source("next", "South")], 2) });
   });
   render(tree());
   await screen.findByRole("button", { name: "North Engineer" });
   const panel = screen.getByRole("group", { name: "Applied cards" });
   fireEvent.keyDown(panel, { key: "End" });
-  const retry = await screen.findByRole("button", { name: "Retry HubRuby" });
+  const retry = await screen.findByRole("button", { name: "Retry Applied applications" });
   expect(within(panel).getByText("North")).toBeVisible();
   fireEvent.wheel(panel, { deltaY: 80 });
   expect(attempts).toBe(1);
@@ -352,7 +368,7 @@ it("materializes only the selected role for stage changes and patches its verifi
   const card = await screen.findByRole("button", { name: "Harbor Engineer" });
   dragTrackerCard(card, screen.getByRole("region", { name: "Offer" }));
   expect(await within(screen.getByRole("region", { name: "Offer" })).findByRole("button", { name: "Harbor Engineer" })).toBeVisible();
-  expect(ipc.apiCalls("POST")).toHaveLength(1);
+  expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path: "/career-os/applications/external/open", body: { user_id: "self", include_materials: false } }]);
   expect(ipc.apiCalls("PATCH")).toEqual([{ method: "PATCH", path: "/applications/local-7", body: { stage: "offer" } }]);
   expect(ipc.calls.find(c => c.args.method === "PATCH")?.args.workspaceScope).toEqual(scope);
 });

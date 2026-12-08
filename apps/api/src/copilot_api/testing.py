@@ -94,6 +94,7 @@ class FakeCareerOs:
         self.down = False
         self.boards: dict[str, dict[str, Any] | None] = {}
         self.board_lists: dict[tuple[str, str], str] = {}
+        self.supports_board_pages = True
         self.calls: list[str] = []
         mine = copy.deepcopy(detail)
         mine["user"] = {"id": "u1", "name": "Alex Doe"}
@@ -275,11 +276,14 @@ class FakeCareerOs:
             include_board = (
                 request.url.params.get("include_board") == "true" and account in self.boards
             )
+            mode = request.url.params.get("board_view") if self.supports_board_pages else None
+            board = self.boards.get(account)
             q = (request.url.params.get("q") or "").lower()
             items: list[dict[str, Any]] = []
             for d in apps.values():
                 a = d["application"]
-                if q and q not in (a["company"] + " " + a["role"]).lower():
+                match = not q or q in (a["company"] + " " + a["role"]).lower()
+                if mode != "lookup" and not match:
                     continue
                 if request.url.params.get("stage") and request.url.params["stage"] != a["stage"]:
                     continue
@@ -291,10 +295,49 @@ class FakeCareerOs:
                         "base" if d["base_resume"] else "none"),
                     "content_hash": self.hash_of(d),
                 })  # fmt: skip
-                if include_board:
+                if mode:
+                    list_id = self.board_lists.get((account, a["id"])) if board else a["stage"]
+                    if list_id is None:
+                        items.pop()
+                        continue
+                    items[-1]["board_list_id"] = list_id
+                    if mode == "lookup":
+                        items[-1]["matches_query"] = match
+                elif include_board:
                     items[-1]["board_list_id"] = self.board_lists.get((account, a["id"]))
             items.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
+            if mode == "lookup":
+                wanted_ids = request.url.params.get_list("source_id")
+                return httpx2.Response(
+                    200,
+                    json={
+                        "board": {"id": board["id"], "version": board["version"]}
+                        if board
+                        else None,
+                        "items": [i for i in items if i["id"] in wanted_ids],
+                    },
+                )
             start = int(request.url.params.get("cursor") or 0)
+            if mode == "panels":
+                group: dict[str, Any] = {}
+                lanes = (
+                    [i["id"] for i in board["lists"]]
+                    if board
+                    else ["applied", "interview", "offer", "rejected"]
+                )
+                selected = request.url.params.get("list_id")
+                if selected is not None and selected not in lanes:
+                    return httpx2.Response(409, json={"detail": "Board changed"})
+                end = start + int(request.url.params.get("limit") or 12)
+                for lane in [selected] if selected else lanes:
+                    entries = [i for i in items if i["board_list_id"] == lane]
+                    group[lane] = {
+                        "items": entries[start:end],
+                        "total": len(entries),
+                        "next_cursor": str(end) if end < len(entries) else None,
+                    }
+                return httpx2.Response(200, json={"board": board, "panels": group})
+
             end = start + int(request.url.params.get("limit") or 25)
             return httpx2.Response(
                 200,

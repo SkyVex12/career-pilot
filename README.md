@@ -335,9 +335,10 @@ Markdown or text file.
    the resume; the worker logs `resume.extract`, then `digest.rebuild`).
 6. **Open Tracker.** Linked HubRuby applications appear alongside roles you add in CoRuby.
    The board shows the linked layout’s lists in order, including empty ones. Each panel has
-   its own card list and **Add application** button. Collapse a panel from its header, or use
-   the bottom scrollbar to reach another one. Scrolling through a panel brings in more cards
-   before you reach the end.
+   its full application count, its own card list, and an **Add application** button. Use **Scroll**
+   in a panel or scroll its cards directly. The footer shows **Loading…** while another page is
+   on its way. Drag a card to another panel to update its CoRuby status, or click it to open the
+   application. Collapse panels from their headers and use the bottom scrollbar to reach others.
    Open a role to load its job description and résumé, or choose **Add application** to enter your own.
    Its interview pack uses the paired résumé. Check the application for the pack’s status.
 7. **Schedule the interview** from the application in Tracker. Choose the round you will play

@@ -49,7 +49,7 @@ function saveApplication(profile: string, app: ApplicationDetail) {
 
 function localApplications(profile: string) {
   const saved = savedApplications(profile);
-  const baseline = !empty && profile === "me" ? fx.applications(long) : [];
+  const baseline = !empty && data !== "skewed" && profile === "me" ? fx.applications(long) : [];
   return [...baseline.filter(row => !saved.some(entry => entry.id === row.id)), ...saved];
 }
 
@@ -64,8 +64,20 @@ function hubRubyApplications() {
   if (q.get("hubruby") === "offline") throw "HubRuby could not be reached (HTTP 502)";
   if (empty || q.get("hubruby") === "empty") return [];
   const profile = individualHubLink ? "me" : currentProfile();
-  return fx.careerOsItems(long).filter(item => !profile || item.profile_id === profile).map(item => {
-    const local = savedApplications(item.profile_id ?? "me").find(row => row.career_os?.application_id === item.id);
+  const base = fx.careerOsItems(long);
+  const candidates = data === "skewed" ? [
+    ...(["applied", "interview", "offer", "rejected"] as const).flatMap((stage, index) =>
+      Array.from({ length: [6560, 1, 2, 40][index] }, (_, i) => ({ ...base[0],
+        id: stage + "-" + i, stage, company: stage + " company " + (i + 1), role: "Engineer", pulled: null,
+        profile_id: "p2", user: { id: "u2", name: "Jordan Lee" } }))),
+    { ...base[0], id: "other-profile", company: "Another profile", pulled: null },
+  ] : base;
+  const savedByProfile = new Map<string, Map<string, ApplicationDetail>>();
+  return candidates.filter(item => !profile || item.profile_id === profile).map(item => {
+    const owner = item.profile_id ?? "me";
+    if (!savedByProfile.has(owner))
+      savedByProfile.set(owner, new Map(savedApplications(owner).map(row => [row.career_os?.application_id ?? "", row])));
+    const local = savedByProfile.get(owner)?.get(item.id);
     if (!local?.career_os) return item;
     return { ...item, pulled: { application_id: local.id, pulled_at: local.career_os.pulled_at, changed: false,
       tracker: { company: local.company, role: local.role, stage: local.stage, tracker_placement: local.tracker_placement } } };
@@ -94,6 +106,28 @@ function hubRubyPage(path: string) {
     (!params.get("user_id") || item.user?.id === params.get("user_id"))
     && (!params.get("stage") || item.stage === params.get("stage"))
     && (item.company + " " + item.role).toLowerCase().includes(query));
+  if (params.get("view") === "board" && q.get("trackerApi") !== "legacy") {
+    const board = fixtureTrackerBoard();
+    const limit = Number(params.get("limit") ?? 25);
+    const native = localApplications(currentProfile() ?? "me");
+    const linked = new Set(matches.map(item => item.pulled?.application_id).filter(Boolean));
+    const listOf = (stage: string, placement?: {board_id: string; list_id: string} | null) =>
+      placement?.board_id === board.id ? placement.list_id : stage;
+    const decorated = matches.map(item => ({ ...item,
+      board_list_id: q.get("board") === "custom" && item.id === "co-2" ? "technical" : item.stage }));
+    const panels = Object.fromEntries(board.lists.filter(panel => !params.has("list_id") || params.get("list_id") === panel.id).map(panel => {
+      const rows = decorated.filter(item => {
+        const tracker = item.pulled?.tracker;
+        return (tracker ? listOf(tracker.stage === item.stage ? item.board_list_id : tracker.stage, tracker.tracker_placement) : item.board_list_id) === panel.id;
+      });
+      const localCount = native.filter(item => !linked.has(item.id) && (item.company + " " + item.role).toLowerCase().includes(query)
+        && listOf(item.stage, item.tracker_placement) === panel.id).length;
+      const start = params.has("cursor") ? rows.findIndex(item => item.id === params.get("cursor")) + 1 : 0;
+      const items = rows.slice(start, start + limit);
+      return [panel.id, { items, total: rows.length + localCount, next_cursor: start + items.length < rows.length ? items.at(-1)?.id : null }];
+    }));
+    return { board, panels, linked_local_ids: native.filter(item => linked.has(item.id)).map(item => item.id) };
+  }
   const start = params.has("cursor") ? matches.findIndex(item => item.id === params.get("cursor")) + 1 : 0;
   const items = matches.slice(start, start + Number(params.get("limit") ?? 25));
   const next_cursor = start + items.length < matches.length ? items[items.length - 1]?.id ?? null : null;

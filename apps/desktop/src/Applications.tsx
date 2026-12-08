@@ -11,7 +11,7 @@ import { listen } from "@tauri-apps/api/event";
 // application workspace keeps each role, resume and interview context together.
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, rest, POLL_READ, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage, type TrackerPanel } from "./api";
-import { STAGES, trackerItems, panelForApplication, type TrackerItem, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
+import { STAGES, defaultTrackerPanels, filterApplications, trackerItems, panelForApplication, type TrackerItem, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
 import { upcoming } from "./catalog";
 import { RenameResume, statusTone } from "./Resumes";
 import "./prep.css";
@@ -147,11 +147,7 @@ function useOwnedCatalog(active: boolean): Catalog {
   return { applications, interviews, error, reload, includeApplication };
 }
 
-/** Search every application by company or role, regardless of stage. */
-export function filterApplications<T extends Pick<ApplicationItem, "company" | "role">>(list: T[], q: string): T[] {
-  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  return list.filter((a) => words.every((w) => `${a.company} ${a.role}`.toLowerCase().includes(w)));
-}
+export { filterApplications } from "./pairing";
 
 const mockInterviewNotice = "Microphone audio is discarded after transcription. Your transcript and feedback stay in Session history until you delete the interview.";
 
@@ -224,7 +220,10 @@ export function Applications({
   useEffect(() => { if (focus) setSelected(focus.id); }, [focus]);
   const [openedDetail, setOpenedDetail] = useState<ApplicationDetail | null>(null);
   const { here } = useContext(ProfileContext);
-  const hub = useTrackerHubApplications(active && !practicing && !selected, hubRubyConnection, workspaceScope, q, onRetryHubRubyLink);
+  const localData = useMemo(() => ({ local: applications, here: here ?? workspaceScope?.profile ?? null }),
+    [applications, here, workspaceScope?.profile]);
+  const hub = useTrackerHubApplications(active && !practicing && !selected, hubRubyConnection, workspaceScope, q, onRetryHubRubyLink, view, localData);
+  const [preview, setPreview] = useState<{ id: string; scope: string; issue?: string } | null>(null);
   const lifetime = useRef(0);
   const navigation = useRef(0);
   useLayoutEffect(() => {
@@ -232,16 +231,20 @@ export function Applications({
     setPendingStages(previous => previous.size ? new Set() : previous);
     return () => { ++lifetime.current; ++navigation.current; };
   }, [active, running, workspaceScope?.accountScope, workspaceScope?.profile, hubRubyConnection?.connected, hubRubyConnection?.user?.id]);
-  const visible = useMemo(() => trackerItems(applications ?? [], hub.items, here ?? workspaceScope?.profile ?? null,
-    hubRubyConnection, workspaceScope?.profile ?? null), [applications, hub.items, here, hubRubyConnection, workspaceScope?.profile]);
+  const visible = useMemo(() => {
+    const displayed = new Set(hub.items.map(item => item.pulled?.application_id));
+    const local = (applications ?? []).filter(a => !hub.linkedLocalIds.has(a.id) || displayed.has(a.id));
+    return trackerItems(local, hub.items, localData.here, hubRubyConnection, workspaceScope?.profile ?? null);
+  }, [applications, hub.items, hub.linkedLocalIds, localData.here, hubRubyConnection, workspaceScope?.profile]);
+  const previewRow = active && preview?.scope === hub.key ? visible.find(row => row.id === preview.id) : undefined;
 
-  async function resolveRow(row: TrackerItem) {
-    if (row.local && !row.otherProfile && !row.remote?.pulled?.changed) return { application: row.local, foreign: null, detail: null };
+  async function resolveRow(row: TrackerItem, includeMaterials = true) {
+    if (row.local && !row.otherProfile && (!row.remote || !includeMaterials)) return { application: row.local, foreign: null, detail: null };
     const owner = row.remote?.user?.id ?? (hubRubyConnection?.account_type === "user" ? hubRubyConnection.user?.id : undefined);
     if (!row.remote || !workspaceScope || !owner) throw new Error("The linked application's workspace is unavailable.");
     const epoch = lifetime.current;
     let detail: ApplicationDetail & { profile_id: string };
-    try { detail = await rest.openCareerOs(row.remote.id, owner, workspaceScope); }
+    try { detail = await rest.openCareerOs(row.remote.id, owner, workspaceScope, includeMaterials); }
     catch (failure) {
       if (!row.local || row.otherProfile || epoch !== lifetime.current) throw failure;
       hub.accessFailure(failure);
@@ -261,11 +264,13 @@ export function Applications({
     if (row.otherProfile && running) { toast({ tone: "info", text: "Finish the current session to switch workspaces." }); return; }
     if (button) origin.current = button;
     const ticket = ++navigation.current;
+    if (action === "detail" && row.remote && !row.local) setPreview({ id: row.id, scope: hub.key });
     const epoch = lifetime.current;
     setPending(row.id, true);
     try {
       const { application, detail, foreign } = await resolveRow(row);
       if (epoch !== lifetime.current || ticket !== navigation.current) return;
+      setPreview(null);
       if (foreign) {
         if (running) throw new Error("Finish the current session to switch workspaces.");
         if (!onHubRubyOpen) throw new Error("Switch to the application's workspace to open it.");
@@ -277,7 +282,13 @@ export function Applications({
       }
     } catch (failure) {
       if (epoch === lifetime.current && row.remote) hub.accessFailure(failure);
-      if (epoch === lifetime.current && ticket === navigation.current) toast({ tone: "error", text: "Could not open " + row.company + ". " + String(failure) });
+      if (epoch !== lifetime.current || ticket !== navigation.current) return;
+      if (action === "detail" && row.remote && /HTTP 5\d\d|network|timed? ?out|could not be reached|failed to fetch/i.test(String(failure))) {
+        setPreview({ id: row.id, scope: hub.key, issue: String(failure) });
+      } else {
+        setPreview(null);
+        toast({ tone: "error", text: "Could not open " + row.company + ". " + String(failure) });
+      }
     } finally { if (epoch === lifetime.current) setPending(row.id, false); }
   }
   async function moveToPanel(row: TrackerItem, panel: TrackerPanel) {
@@ -285,7 +296,7 @@ export function Applications({
     const epoch = lifetime.current;
     setPending(row.id, true);
     try {
-      const { application, foreign, detail } = await resolveRow(row);
+      const { application, foreign } = await resolveRow(row, false);
       if (epoch !== lifetime.current) return;
       if (foreign) throw new Error("Open the application in its owner's workspace to change the stage.");
       const updated = await rest.updateApplication(application.id, {
@@ -294,7 +305,8 @@ export function Applications({
       }, workspaceScope);
       if (epoch !== lifetime.current) return;
       includeApplication(updated);
-      if (row.remote) hub.saved(row.remote, updated, !!detail);
+      if (row.remote) hub.saved(row.remote, updated, false);
+      hub.adjustPanelCounts(panelForApplication(row, hub.board), panel.id);
       toast({ tone: "success", text: updated.role + " at " + updated.company + " moved to " + panel.title + "." });
     } catch (failure) {
       if (epoch === lifetime.current && row.remote) hub.accessFailure(failure);
@@ -303,12 +315,20 @@ export function Applications({
   }
 
   const backToLibrary = () => {
+    ++navigation.current;
+    setPreview(null);
     setSelected(null);
     setOpenedDetail(null);
     requestAnimationFrame(() => (origin.current?.isConnected ? origin.current : search.current)?.focus());
   };
   const checkingLink = !!workspaceScope && hubRubyConnection === null && !hubRubyLinkError;
-  const initialHubLoad = hub.loading && !hub.cursor;
+  const boardView = view === "board";
+  const linkedBoard = boardView && (!!hubRubyConnection?.connected || checkingLink || !!hubRubyLinkError);
+  const panels = hub.board?.lists.length ? hub.board.lists : defaultTrackerPanels;
+  const panelTotals = panels.map(panel => hub.panels[panel.id]?.total);
+  const boardTotal = linkedBoard && panelTotals.every((n): n is number => n != null)
+    ? panelTotals.reduce((sum, n) => sum + n, 0) : null;
+  const initialHubLoad = hub.loading && (boardView ? !Object.keys(hub.panels).length : !hub.cursor);
   const shown = visible.length || (applications && !initialHubLoad && !checkingLink) ? filterApplications(visible, q) : null;
   const pagedList = active && view === "list" && !practicing && !selected;
   const loadNext = hub.cursor && !hub.error ? hub.more : undefined;
@@ -316,16 +336,17 @@ export function Applications({
     JSON.stringify([hub.key, pagedList]));
 
   const renderBoard = (list: TrackerItem[]) => (
-    <TrackerBoard key={JSON.stringify([hub.key, hub.board?.id])} applications={list} board={hub.board} hasMore={!!hub.cursor} pending={pendingStages}
-      pageCursor={hub.cursor} onApproachEnd={loadNext}
+    <TrackerBoard key={JSON.stringify([hub.key, hub.board?.id])} applications={list} board={hub.board} pending={pendingStages}
+      feeds={linkedBoard ? hub.panels : undefined} unavailable={!!hub.error || !!hubRubyLinkError}
+      onRetry={hub.retry} onApproachEnd={hub.more}
       preferenceScope={trackerPreferenceScope} onAdd={panel => setAdding({ panel, boardId: hub.board?.id ?? null })}
-      onMove={(app, panel) => void moveToPanel(app, panel)} onOpen={(row, button) => void activate(row, "detail", button)}
+      onMove={moveToPanel} onOpen={(row, button) => void activate(row, "detail", button)}
       mockAction={app => <MockInterviewButton running={running} iconLabel={`Start mock interview for ${app.role} at ${app.company}`} onStart={() => void activate(app, "mock")} />} />
   );
 
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
-      {(practicing || selected) && <h1 className="ui-visually-hidden">Interview Tracker</h1>}
+      {(practicing || selected || previewRow) && <h1 className="ui-visually-hidden">Interview Tracker</h1>}
       {practicing && <div className="prep-return"><Button variant="ghost" onClick={closePractice}>Back to applications</Button></div>}
       {!practicing && error && !!applications?.length && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
       {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry}
@@ -334,9 +355,9 @@ export function Applications({
         className={`prep-library-layout${pagedList ? " tracker-list-scroll" : ""}`}
         role={pagedList ? "region" : undefined} aria-label={pagedList ? "Application list" : undefined}
         tabIndex={pagedList ? 0 : undefined} {...(pagedList ? listPaging : {})}>
-        <section className="prep-library" hidden={Boolean(selected)} aria-label="Applications">
+        <section className="prep-library" hidden={Boolean(selected || previewRow)} aria-label="Applications">
           <div className="prep-library-heading">
-            <h1>Interview Tracker {!q && shown && <span aria-hidden="true">{visible.length}{hub.cursor ? "+" : ""}</span>}</h1>
+            <h1>Interview Tracker {!q && shown && <span aria-hidden="true">{linkedBoard ? (boardTotal?.toLocaleString() ?? "…") : visible.length.toLocaleString() + (hub.cursor ? "+" : "")}</span>}</h1>
             <div className="ui-row-inline">
               <MockInterviewButton running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />
               <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding("general")}>Add application</Button>
@@ -351,9 +372,9 @@ export function Applications({
           </div>
           {hubRubyLinkError && <Banner tone="warning" title="Could not check the HubRuby connection" action={onRetryHubRubyLink && <Button size="sm" onClick={onRetryHubRubyLink}>Retry connection</Button>}>{hubRubyLinkError}</Banner>}
           {checkingLink && <p role="status" className="ui-field-hint">Checking the HubRuby connection…</p>}
-          {hub.error && <Banner tone="warning" title="Could not load HubRuby applications" action={<Button size="sm" onClick={hub.retry}>Retry HubRuby</Button>}>{hub.error}</Banner>}
+          {hub.error && <Banner tone="warning" title="Could not load HubRuby applications" action={<Button size="sm" onClick={() => hub.retry()}>Retry HubRuby</Button>}>{hub.error}</Banner>}
           {initialHubLoad && <p role="status" className="ui-field-hint">Loading HubRuby applications…</p>}
-          <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={hub.cursor ? (view === "board" ? renderBoard([]) : null) : hubRubyLinkError || checkingLink || hub.error || initialHubLoad ? null : q.trim() ?
+          <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={boardView && linkedBoard && (!q.trim() || boardTotal !== 0) ? renderBoard([]) : hub.cursor ? null : hubRubyLinkError || checkingLink || hub.error || initialHubLoad ? null : q.trim() ?
             <EmptyState icon={<Icon name="search" size={28} />} title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
             view === "board" ? renderBoard([]) :
             <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding("general")}>Add application</Button>} />
@@ -375,12 +396,25 @@ export function Applications({
             </div>}
           </ListState>
         </section>
+        {previewRow && !selected && <section className="prep-record" aria-label="Application preview">
+          <div className="prep-return"><Button autoFocus variant="ghost" size="sm" onClick={backToLibrary}
+            icon={<Icon name="chevronRight" size={15} />}>Applications</Button></div>
+          <h2>{previewRow.company}</h2><p>{previewRow.role}</p>
+          <Badge>{panels.find(p => p.id === panelForApplication(previewRow, hub.board))?.title ?? stageLabel(previewRow.stage)}</Badge>
+          {previewRow.remote?.source_site && <p>{previewRow.remote.source_site}</p>}
+          {preview?.issue
+            ? <div className="prep-section">
+                <p role="status">Full application details are unavailable.</p>
+                <Button size="sm" onClick={() => void activate(previewRow, "detail")}>Retry details</Button>
+              </div>
+            : <p role="status" className="ui-field-hint">Loading application details…</p>}
+        </section>}
         {selected && <section className="prep-record" aria-label="Application">
           <ApplicationView key={selected} id={selected} initial={openedDetail?.id === selected ? openedDetail : null}
             stamp={listStamp(applications?.find((a) => a.id === selected))}
             running={running} onMockInterview={launchMock}
-            onBack={backToLibrary} onChanged={reload}
-            onDeleted={() => { backToLibrary(); void reload(); }}
+            onBack={backToLibrary} onChanged={() => { hub.refreshBoard(); void reload(); }}
+            onDeleted={() => { hub.refreshBoard(); backToLibrary(); void reload(); }}
           />
         </section>}
       </div></DataActivity.Provider>
@@ -388,6 +422,10 @@ export function Applications({
         workspaceScope={workspaceScope} onOpenChange={open => { if (!open) setAdding(null); }}
         onAdded={app => {
           includeApplication(app);
+          if (!q.trim() || filterApplications([app], q).length) {
+            const created = trackerItems([app], [], localData.here, hubRubyConnection, workspaceScope?.profile ?? null)[0];
+            hub.adjustPanelCounts(null, panelForApplication(created, hub.board));
+          }
           void reload();
           if (adding === "general") setSelected(app.id);
         }} />

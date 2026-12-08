@@ -672,6 +672,24 @@ export interface CareerOsItem {
   pulled: { application_id: string; pulled_at: string; changed: boolean; tracker?: { company: string; role: string; stage: Stage; tracker_placement?: TrackerPlacement | null } } | null;
 }
 
+export interface CareerOsPage {
+  items: CareerOsItem[];
+  next_cursor: string | null;
+  board?: TrackerLayout | null;
+}
+
+export interface TrackerSourcePanel {
+  items: CareerOsItem[];
+  total: number;
+  next_cursor: string | null;
+}
+
+export interface TrackerBoardPage {
+  board: TrackerLayout | null;
+  panels: Record<string, TrackerSourcePanel>;
+  linked_local_ids?: string[];
+}
+
 export interface CareerOsQuery {
   include_board?: boolean;
   cursor?: string | null;
@@ -1143,11 +1161,21 @@ export const rest = {
   disconnectCareerOs: () => call<null>("DELETE", "/career-os/connection"),
   careerOsUsers: () => call<{ items: CareerOsUser[] }>("GET", "/career-os/users"),
   profiles: () => call<{ items: Profile[]; career_os: "user" | "admin" | "super_admin" | null }>("GET", "/profiles"),
+  trackerBoard: (query: { q?: string; list_id?: string; cursor?: string | null; limit: number }, scope: WorkspaceRequestScope, refresh = false) =>
+    call<TrackerBoardPage | CareerOsPage>("GET", `/career-os/applications${queryString({ ...query, view: "board", include_board: true })}`, undefined, { workspaceScope: scope, refresh }),
   searchCareerOs: (query: CareerOsQuery, workspaceScope: WorkspaceRequestScope, refresh = false) =>
-    call<{ items: CareerOsItem[]; next_cursor: string | null; board?: TrackerLayout | null }>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),
-  openCareerOs: (id: string, userId: string, workspaceScope: WorkspaceRequestScope) =>
-    call<ApplicationDetail & { profile_id: string }>("POST", `/career-os/applications/${encodeURIComponent(id)}/open`,
-      { user_id: userId }, { workspaceScope }).then(applicationResumeLabels),
+    call<CareerOsPage>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),
+  openCareerOs: async (id: string, userId: string, workspaceScope: WorkspaceRequestScope, includeMaterials = true) => {
+    const path = `/career-os/applications/${encodeURIComponent(id)}/open`;
+    const open = (lightweight: boolean) => call<ApplicationDetail & { profile_id: string }>("POST", path,
+      { user_id: userId, ...(lightweight ? { include_materials: false } : {}) }, { workspaceScope }).then(applicationResumeLabels);
+    try { return await open(!includeMaterials); }
+    catch (error) {
+      // Earlier servers rejected extra request fields during validation.
+      if (!includeMaterials && /HTTP 422\b/.test(String(error))) return open(false);
+      throw error;
+    }
+  },
   scheduleInterview: (jobId: string, round: Round, startsAt: string) =>
     call<InterviewItem>("POST", "/interviews", { job_id: jobId, round, starts_at: startsAt }),
   sessions: (before?: string | null, policy?: ReadPolicy, cursor?: string | null, options: HistoryOptions = {}) =>

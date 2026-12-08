@@ -1,6 +1,7 @@
 // Settings and setup share this account-level HubRuby connection.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { rest, accessRejected, type CareerOsConnection, type ApplicationItem, type CareerOsItem, type TrackerLayout, type WorkspaceRequestScope } from "./api";
+import { useTrackerBoardInventory, type TrackerCatalog } from "./trackerBoardInventory";
 import { useDataActivity } from "./usePolling";
 import { when } from "./shared";
 import { Badge, Banner, Button, ConfirmDialog, Field, Input, Spinner, useToast } from "./ui";
@@ -152,7 +153,7 @@ interface HubPage {
   error: string | null;
 }
 
-export function useTrackerHubApplications(active: boolean, connection: CareerOsConnection | null | undefined,
+function useTrackerList(active: boolean, connection: CareerOsConnection | null | undefined,
   scope: WorkspaceRequestScope | undefined, query: string, onConnectionInvalid?: () => void) {
   const enabled = useDataActivity(active && !!connection?.connected && !!scope);
   const text = query.trim().slice(0, 200);
@@ -241,4 +242,34 @@ export function useTrackerHubApplications(active: boolean, connection: CareerOsC
     key, loading: enabled && (current?.loading ?? true), more, retry,
     accessFailure: (error: unknown) => lostAccess.current(error),
     saved: (source: CareerOsItem, local: ApplicationItem, refreshed: boolean) => updateItem.current(source, local, refreshed) };
+}
+
+const noLinkedRows: ReadonlySet<string> = new Set();
+
+export { type TrackerPanelFeed } from "./trackerBoardInventory";
+
+export function useTrackerHubApplications(active: boolean, connection: CareerOsConnection | null | undefined,
+  scope: WorkspaceRequestScope | undefined, query: string, onConnectionInvalid?: () => void,
+  view: "board" | "list" = "board", catalog?: TrackerCatalog) {
+  const invalid = useRef(onConnectionInvalid);
+  invalid.current = onConnectionInvalid;
+  const recheck = useCallback(() => invalid.current?.(), []);
+  const board = useTrackerBoardInventory(active && view === "board", connection, scope, query, recheck, catalog);
+  const list = useTrackerList(active && view === "list", connection, scope, query, onConnectionInvalid);
+  const readingBoard = view === "board";
+  return { key: list.key, items: readingBoard ? board.items : list.items, board: readingBoard ? board.board : list.board,
+    panels: board.panels, cursor: readingBoard ? null : list.cursor, loading: readingBoard ? board.loading : list.loading,
+    error: readingBoard ? board.error : list.error, linkedLocalIds: readingBoard ? board.linkedLocalIds : noLinkedRows,
+    more: (panelId?: string) => { if (readingBoard) board.more(panelId); else list.more(); },
+    retry: (panelId?: string) => { if (readingBoard) board.retry(panelId); else list.retry(); },
+    adjustPanelCounts: board.adjustPanelCounts, refreshBoard: board.refreshBoard,
+    accessFailure: (err: unknown) => {
+      // A single application can be removed or reassigned while the account link is still valid.
+      if (/\bHTTP 404\b/i.test(String(err))) board.refreshBoard();
+      else board.accessFailure(err);
+      list.accessFailure(err);
+    },
+    saved: (source: CareerOsItem, local: ApplicationItem, refreshed: boolean) => {
+      board.saved(source, local, refreshed); list.saved(source, local, refreshed);
+    } };
 }

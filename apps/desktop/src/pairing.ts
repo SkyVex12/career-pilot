@@ -101,3 +101,9 @@ export function trackerItems(local: ApplicationItem[], remote: CareerOsItem[], h
   }
   return Array.from(rows.values());
 }
+
+/** The same word-wise company/role filter is used for the list, its panels and legacy counts. */
+export function filterApplications<T extends Pick<ApplicationItem, "company" | "role">>(list: T[], q: string): T[] {
+  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return list.filter(row => words.every(word => `${row.company} ${row.role}`.toLowerCase().includes(word)));
+}

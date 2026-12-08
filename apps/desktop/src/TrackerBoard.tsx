@@ -3,7 +3,9 @@ import type { TrackerLayout, TrackerPanel } from "./api";
 import { defaultTrackerPanels, panelForApplication, type TrackerItem } from "./pairing";
 import { Icon } from "./ui/Icon";
 import { TrackerScrollbar } from "./TrackerScrollbar";
-import { useTrackerScrollPaging } from "./trackerScroll";
+import { createPortal } from "react-dom";
+import type { TrackerPanelFeed } from "./CareerOs";
+import { TrackerPanelCards } from "./TrackerPanelCards";
 import "./tracker.css";
 
 interface BoardProps {
@@ -11,12 +13,13 @@ interface BoardProps {
   board: TrackerLayout | null;
   preferenceScope?: string;
   onAdd: (panel: TrackerPanel) => void;
-  hasMore: boolean;
-  pageCursor?: string | null;
+  feeds?: Record<string, TrackerPanelFeed>;
+  unavailable?: boolean;
+  onRetry?: (panelId: string) => void;
   onApproachEnd?: (panelId: string) => void;
   pending: ReadonlySet<string>;
   onOpen: (app: TrackerItem, button: HTMLButtonElement) => void;
-  onMove: (app: TrackerItem, panel: TrackerPanel) => void;
+  onMove: (app: TrackerItem, panel: TrackerPanel) => void | Promise<void>;
   mockAction: (app: TrackerItem) => ReactNode;
 }
 
@@ -41,12 +44,12 @@ export function TrackerBoard(props: BoardProps) {
   return <BoardContent key={id} {...props} storageKey={storageKey} />;
 }
 
-function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd, pending, onOpen, onMove, onAdd, mockAction, storageKey }: BoardProps & { storageKey: string | null }) {
+function BoardContent({ applications, board, feeds, unavailable = false, onRetry, onApproachEnd, pending, onOpen, onMove, onAdd, mockAction, storageKey }: BoardProps & { storageKey: string | null }) {
   const panels = board?.lists.length ? board.lists : defaultTrackerPanels;
+  const [moving, setMoving] = useState<ReadonlyMap<string, string>>(new Map());
   const columns = new Map(panels.map(panel => [panel.id, [] as TrackerItem[]]));
-  for (const row of applications) columns.get(panelForApplication(row, board))?.push(row);
+  for (const row of applications) columns.get(moving.get(focusKey(row)) ?? panelForApplication(row, board))?.push(row);
   const strip = useRef<HTMLDivElement>(null);
-  const paging = useTrackerScrollPaging(pageCursor, onApproachEnd);
   const helpId = useId();
   const [collapsed, setCollapsed] = useState(() => readCollapsed(storageKey, panels));
   const revealOnResize = useRef<string | null>(null);
@@ -60,7 +63,11 @@ function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd,
       } catch { /* Keep the current window's choices in memory. */ }
     }
   }, [panels, collapsed, storageKey]);
-  const pointer = useRef<{ app: TrackerItem; id: number; x: number; y: number } | null>(null);
+  const pointer = useRef<{ app: TrackerItem; id: number; x: number; y: number; startX: number; startY: number;
+    offsetX: number; offsetY: number; width: number; dragging: boolean } | null>(null);
+  const ghost = useRef<HTMLDivElement>(null);
+  const suppressClick = useRef<string | null>(null);
+  const [dragCard, setDragCard] = useState<TrackerItem | null>(null);
   const frame = useRef(0);
   const [over, setOver] = useState<string | null>(null);
   const [lifted, setLifted] = useState<string | null>(null);
@@ -121,6 +128,7 @@ function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd,
     frame.current = 0;
     setLifted(null);
     setOver(null);
+    setDragCard(null);
   }
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
 
@@ -131,7 +139,8 @@ function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd,
 
   function panWhileDragging() {
     const area = strip.current, drag = pointer.current;
-    if (!area || !drag) return;
+    if (!area || !drag?.dragging) return;
+    if (ghost.current) ghost.current.style.transform = `translate3d(${drag.x - drag.offsetX}px, ${drag.y - drag.offsetY}px, 0)`;
     const rect = area.getBoundingClientRect();
     const edge = 34;
     const inside = drag.y >= rect.top && drag.y <= rect.bottom && drag.x >= rect.left && drag.x <= rect.right;
@@ -145,8 +154,13 @@ function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd,
 
   function drop(app: TrackerItem, target: string | null) {
     const panel = panels.find(entry => entry.id === target);
-    if (panel && panel.id !== panelForApplication(app, board)) onMove(app, panel);
     resetDrag();
+    if (!panel || panel.id === panelForApplication(app, board)) return;
+    const key = focusKey(app);
+    setMoving(previous => new Map(previous).set(key, panel.id));
+    void Promise.resolve(onMove(app, panel)).finally(() => {
+      setMoving(previous => { const next = new Map(previous); next.delete(key); return next; });
+    });
   }
   function keyboardDrag(event: KeyboardEvent<HTMLButtonElement>, app: TrackerItem, panel: TrackerPanel) {
     if (pending.has(app.id)) return;
@@ -179,15 +193,39 @@ function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd,
     const drag = pointer.current;
     if (drag?.id !== event.pointerId) return;
     drag.x = event.clientX; drag.y = event.clientY;
+    if (!drag.dragging) {
+      if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 5) return;
+      drag.dragging = true;
+      suppressClick.current = focusKey(drag.app);
+      setDragCard(drag.app);
+      frame.current = requestAnimationFrame(panWhileDragging);
+    }
     setOver(panelAt(drag.x, drag.y));
   }
 
+  function startPointer(event: PointerEvent<HTMLLIElement>, app: TrackerItem) {
+    if (event.button !== 0 || !event.isPrimary || pending.has(app.id) || app.otherProfile) return;
+    const target = (event.target as Element).closest<HTMLButtonElement>("button");
+    if (!target || !target.matches(".tracker-open, .tracker-grip")) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    suppressClick.current = null;
+    target.setPointerCapture(event.pointerId);
+    pointer.current = { app, id: event.pointerId, x: event.clientX, y: event.clientY,
+      startX: event.clientX, startY: event.clientY, offsetX: event.clientX - rect.left,
+      offsetY: event.clientY - rect.top, width: rect.width, dragging: false };
+  }
+
   return <div className="tracker-panels">
+    {dragCard && pointer.current && createPortal(<div ref={ghost} className="tracker-drag-preview" aria-hidden="true"
+      style={{ width: pointer.current.width, transform: `translate3d(${pointer.current.x - pointer.current.offsetX}px, ${pointer.current.y - pointer.current.offsetY}px, 0)` }}>
+      <strong>{dragCard.company}</strong><span>{dragCard.role}</span>
+    </div>, document.body)}
     <span className="ui-visually-hidden" id={helpId}>Press Space to pick up. Use the arrow keys to choose a panel and Space to drop. Escape cancels.</span>
     <span className="ui-visually-hidden" role="status">{message}</span>
     <div ref={strip} id={helpId + "-strip"} className="tracker-board" data-scroll-cues="off" role="group" aria-label="Application board" tabIndex={overflow ? 0 : -1}
       style={{ "--tracker-visible-panels": Math.min(2.85, panels.length) } as CSSProperties}
       onKeyDown={event => {
+        if (event.key === "Escape" && pointer.current) { resetDrag(); return; }
         if (event.target !== event.currentTarget) return;
         if (event.key === "Home" || event.key === "End" || event.key === "ArrowLeft" || event.key === "ArrowRight") {
           event.preventDefault();
@@ -201,14 +239,23 @@ function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd,
         }
       }}
       onPointerMove={pointerMove}
-      onPointerUp={event => { if (pointer.current?.id === event.pointerId) drop(pointer.current.app, panelAt(event.clientX, event.clientY)); }}
+      onPointerUp={event => {
+        const drag = pointer.current;
+        if (drag?.id !== event.pointerId) return;
+        if (drag.dragging) drop(drag.app, panelAt(event.clientX, event.clientY));
+        else resetDrag();
+      }}
       onLostPointerCapture={() => { if (pointer.current) resetDrag(); }} onPointerCancel={resetDrag}>
       {panels.map((panel, index) => {
         const cards = columns.get(panel.id)!;
         const folded = collapsed.has(panel.id);
         const action = (folded ? "Expand " : "Collapse ") + panel.title + " panel";
         const bodyId = helpId + "-panel-" + index;
-        const countLabel = `${cards.length} application${cards.length === 1 ? "" : "s"}${hasMore ? " loaded" : ""}`;
+        const feed = feeds?.[panel.id];
+        const total = feeds ? feed?.total ?? null : cards.length;
+        const failed = unavailable || !!feed?.error;
+        const countLabel = total === null ? (failed ? "Count unavailable" : "Calculating total") :
+          `${total.toLocaleString()} application${total === 1 ? "" : "s"}`;
         return <section className="tracker-lane" key={panel.id} data-tracker-panel={panel.id} data-tracker-stage={panel.on_enter_stage}
           aria-label={panel.title} data-collapsed={folded} data-drag-over={over === panel.id}
           onTransitionEnd={event => {
@@ -222,16 +269,21 @@ function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd,
               aria-expanded={!folded} aria-controls={bodyId} aria-description={countLabel}
               onClick={() => folded ? expand(panel.id) : setCollapsed(current => new Set(current).add(panel.id))}>
               <span className="tracker-panel-title" data-color={panel.color} title={panel.title}>{panel.title}</span>
-              <span className="tracker-count" title={countLabel}>{cards.length}</span>
+              <span className="tracker-count" title={countLabel}>{total === null ? (failed ? "—" : "…") : total.toLocaleString()}</span>
               <Icon name="chevronRight" size={14} />
             </button>
           </h2>
-          <div className="tracker-cards" data-scroll-cues="off" id={bodyId} hidden={folded} tabIndex={folded ? -1 : 0}
-            role="group" aria-label={panel.title + " cards"} data-tracker-feed={panel.id} {...paging}>
-          {cards.length ? <ul aria-label={panel.title + " applications"}>{cards.map(app => <li className="tracker-card" key={app.id}>
+          <TrackerPanelCards id={bodyId} panel={panel} folded={folded} hasCards={!!cards.length} total={total}
+            feed={feed} unavailable={unavailable} onMore={onApproachEnd} onRetry={onRetry} onAdd={onAdd}>
+          <ul aria-label={panel.title + " applications"}>{cards.map(app => <li className="tracker-card" key={focusKey(app)}
+            data-dragging={dragCard && focusKey(dragCard) === focusKey(app) ? true : undefined}
+            data-settling={moving.has(focusKey(app)) || undefined} onPointerDown={event => startPointer(event, app)}>
             <button type="button" className="tracker-open" disabled={pending.has(app.id)}
               aria-label={app.company + " " + app.role} aria-description={app.ownerName ? "Owner: " + app.ownerName : undefined}
-              title={[app.company, app.role, app.ownerName].filter(Boolean).join(" · ")} onClick={event => onOpen(app, event.currentTarget)}>
+              title={[app.company, app.role, app.ownerName].filter(Boolean).join(" · ")} onClick={event => {
+                if (event.detail && suppressClick.current === focusKey(app)) { suppressClick.current = null; return; }
+                onOpen(app, event.currentTarget);
+              }}>
               <strong>{app.company}</strong><span className="tracker-subline"><span className="tracker-role">{app.role}</span>
                 {app.ownerName && <small className="tracker-owner">{app.ownerName}</small>}
               </span>
@@ -239,22 +291,11 @@ function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd,
             <div className="tracker-card-tools">
               {!app.otherProfile && <button type="button" className="tracker-grip" data-card={focusKey(app)} disabled={pending.has(app.id)}
                 aria-label={"Drag " + app.company + " between panels"} aria-describedby={helpId} title="Drag between panels"
-                onKeyDown={event => keyboardDrag(event, app, panel)} onBlur={() => { if (lifted === app.id) resetDrag(); }}
-                onPointerDown={event => {
-                  if (event.button !== 0 || !event.isPrimary || pending.has(app.id)) return;
-                  event.currentTarget.setPointerCapture(event.pointerId);
-                  pointer.current = { app, id: event.pointerId, x: event.clientX, y: event.clientY };
-                  setOver(panel.id); frame.current = requestAnimationFrame(panWhileDragging);
-                }} />}
+                onKeyDown={event => keyboardDrag(event, app, panel)} onBlur={() => { if (lifted === app.id) resetDrag(); }} />}
               {mockAction(app)}
             </div>
-          </li>)}</ul> : <p className="tracker-empty">{hasMore ? "No cards loaded" : "No applications"}</p>}
-          </div>
-          {!folded && <footer className="tracker-panel-footer">
-            <button type="button" aria-label={"Add application to " + panel.title} onClick={() => onAdd(panel)}>
-              <Icon name="plus" size={13} />Add application
-            </button>
-          </footer>}
+          </li>)}</ul>
+          </TrackerPanelCards>
         </section>;
       })}
     </div>

@@ -9,7 +9,7 @@ import { dragTrackerCard } from "./dragTrackerCard";
 
 type Props = ComponentProps<typeof TrackerBoard>;
 const role: TrackerItem = { id: "m1", company: "Mallow", role: "Researcher", stage: "applied", resumeLabel: "", otherProfile: false };
-const props: Props = { applications: [role], board: null, hasMore: false, pending: new Set(),
+const props: Props = { applications: [role], board: null, pending: new Set(),
   preferenceScope: "account-a/member", onOpen: vi.fn(), onMove: vi.fn(), onAdd: vi.fn(), mockAction: () => null };
 const lane = (title: string) => screen.getByRole("region", { name: title });
 const toggle = (title: string, folded = false) => screen.getByRole("button", { name: (folded ? "Expand " : "Collapse ") + title + " panel" });
@@ -81,7 +81,7 @@ it("keeps panel controls usable without preference storage or an extra board too
   const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw Error("unavailable"); });
   const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw Error("unavailable"); });
   try {
-    render(<TrackerBoard {...props} hasMore />);
+    render(<TrackerBoard {...props} />);
     toggle("Applied").focus();
     await userEvent.keyboard("{Enter}");
     expect(toggle("Applied", true)).toHaveFocus();
@@ -96,7 +96,10 @@ it("keeps panel controls usable without preference storage or an extra board too
 
 it("prefetches before the end of the active panel and stops when the next page fills its buffer", () => {
   const more = vi.fn();
-  const page = render(<TrackerBoard {...props} hasMore pageCursor="next" onApproachEnd={more} />);
+  const feeds = (cursor: string) => Object.fromEntries(["applied", "offer"].map(id => [id,
+    { cursor, total: 6560, loading: false, complete: false, error: null }]));
+  const page = render(<TrackerBoard {...props} feeds={feeds("next")} onApproachEnd={more} />);
+  expect(toggle("Applied")).toHaveAccessibleDescription("6,560 applications");
   const cards = within(lane("Applied")).getByRole("group", { name: "Applied cards" });
   Object.defineProperties(cards, {
     clientHeight: { configurable: true, value: 300 },
@@ -109,18 +112,24 @@ it("prefetches before the end of the active panel and stops when the next page f
   cards.scrollTop = 1080;
   fireEvent.scroll(cards);
   expect(more.mock.calls).toEqual([["applied"]]);
-  // No cards from this panel arrived on the next shared page.
-  page.rerender(<TrackerBoard {...props} hasMore pageCursor="later" onApproachEnd={more} />);
+  // The next panel page still leaves the reading position inside its prefetch buffer.
+  page.rerender(<TrackerBoard {...props} feeds={feeds("later")} onApproachEnd={more} />);
   expect(more.mock.calls).toEqual([["applied"], ["applied"]]);
   Object.defineProperty(cards, "scrollHeight", { configurable: true, value: 3000 });
-  page.rerender(<TrackerBoard {...props} hasMore pageCursor="last" onApproachEnd={more} />);
+  page.rerender(<TrackerBoard {...props} feeds={feeds("last")} onApproachEnd={more} />);
   expect(more).toHaveBeenCalledTimes(2);
   const empty = within(lane("Offer")).getByRole("group", { name: "Offer cards" });
   fireEvent.wheel(empty, { deltaY: 60 });
   expect(more).toHaveBeenLastCalledWith("offer");
   fireEvent.click(toggle("Offer"));
-  page.rerender(<TrackerBoard {...props} hasMore pageCursor="final" onApproachEnd={more} />);
+  page.rerender(<TrackerBoard {...props} feeds={feeds("final")} onApproachEnd={more} />);
   expect(more).toHaveBeenCalledTimes(3);
+  page.rerender(<TrackerBoard {...props} feeds={{ applied: { ...feeds("next").applied, loading: true } }} />);
+  expect(within(lane("Applied")).getByRole("status", { name: "Loading Applied applications" })).toBeVisible();
+  expect(toggle("Applied")).toHaveAccessibleDescription("6,560 applications");
+  page.rerender(<TrackerBoard {...props} feeds={{ applied: { ...feeds("next").applied, total: null } }} />);
+  expect(toggle("Applied")).toHaveAccessibleDescription("Calculating total");
+  expect(within(lane("Applied")).getByText("…")).toBeVisible();
 });
 
 it("keeps the bottom thumb proportional and synchronized with native scroll, keys, track paging and dragging", () => {
