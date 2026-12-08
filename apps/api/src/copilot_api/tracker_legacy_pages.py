@@ -1,11 +1,15 @@
 """Count canonical lanes on older HubRuby links that expose numeric-offset application pages."""
 
 import asyncio
+import hashlib
+import hmac
+import json
 from collections import Counter
 from collections.abc import Callable
 from typing import Any, cast
 
 from fastapi import HTTPException
+from valkey.exceptions import ValkeyError
 
 from copilot_api.deps import Services
 from copilot_api.routes.career_os import (
@@ -29,6 +33,51 @@ WINDOW = 50
 # The original scoped connector allows 60 requests per link per minute. Leave room for role
 # opens and other reads even when several unusually large stages need more sparse probes.
 MAX_READS = 36
+HINT_SLOTS = 256
+HINT_SECONDS = 180
+
+
+def hint_identity(
+    token: str,
+    homes: Homes,
+    selected: Principal,
+    owner: str | None,
+    query: str | None,
+    provider: str,
+) -> tuple[str, str]:
+    # Include the live link, not just its user ID: reconnecting invalidates all prior hints.
+    scope = json.dumps([str(homes.account.user_id), str(selected.user_id), owner, query, provider])
+    identity = hmac.new(token.encode(), scope.encode(), hashlib.sha256).hexdigest()
+    # Fixed slots bound memory even across arbitrary searches. A collision is just a cache miss.
+    return f"tracker:legacy-counts:{int(identity[:8], 16) % HINT_SLOTS}", identity
+
+
+async def previous_counts(svc: Services, key: str, identity: str) -> dict[str, int]:
+    try:
+        async with asyncio.timeout(0.15):
+            raw = await svc.valkey.get(key)
+        if raw:
+            entry = obj(json.loads(raw))
+            values = obj(entry.get("counts"))
+            if (
+                entry.get("scope") == identity
+                and set(values) == set(STAGES)
+                and all(type(n) is int and 0 <= n <= MAX_OFFSET + 1 for n in values.values())
+            ):
+                return values
+    except (OSError, ValueError, TypeError, ValkeyError):
+        pass
+    return {}
+
+
+async def remember_counts(svc: Services, key: str, identity: str, counts: dict[str, int]) -> None:
+    try:
+        async with asyncio.timeout(0.15):
+            await svc.valkey.set(
+                key, json.dumps({"scope": identity, "counts": counts}), ex=HINT_SECONDS
+            )
+    except (OSError, ValkeyError):
+        pass
 
 
 async def legacy_panels(
@@ -132,7 +181,11 @@ async def legacy_panels(
             data = await client.search(token, params)
         return verified(data, stage, offset, size)
 
-    async def count(stage: str | None, seed: tuple[list[dict[str, Any]], bool]) -> int:
+    hint: dict[str, int] = {}
+    checked_counts: dict[str, int] | None = None
+    hint_key, identity = hint_identity(token, homes, selected, owner, q, client.base_url)
+
+    async def count(stage: str, seed: tuple[list[dict[str, Any]], bool]) -> int:
         rows, more = seed
         if not more:
             return len(rows)
@@ -140,24 +193,30 @@ async def legacy_panels(
         # inside a normal page. This transfers bounded metadata even for thousands of cards.
         low = len(rows) + 1  # The cursor proves that at least one further row existed.
         high = min(low + WINDOW - 1, MAX_OFFSET)
-        while True:
-            one, another = await read(stage, high, 1)
-            if not one:
-                break
-            if not another:
-                return high + 1
-            if high == MAX_OFFSET:
-                raise flat_only()
-            low, high = high + 2, min(MAX_OFFSET, 2 * high)
-        while high - low > WINDOW:
-            middle = (high + low) // 2
-            one, another = await read(stage, middle, 1)
-            if not one:
-                high = middle
-            elif not another:
-                return middle + 1
+        bounded = False
+        while not bounded or high - low > WINDOW:
+            if not bounded:
+                offsets = sorted({high, min(4 * high, MAX_OFFSET)})
+            elif high - low > 900:
+                width = high - low
+                offsets = [low + width // 3, low + (2 * width) // 3]
             else:
-                low = middle + 2
+                offsets = [(high + low) // 2]
+            probes = await asyncio.gather(*(read(stage, off, 1) for off in offsets))
+            for index, (off, (one, another)) in enumerate(zip(offsets, probes, strict=True)):
+                if not another and any(rows for rows, _ in probes[index + 1 :]):
+                    raise changed()
+                if not one:
+                    high, bounded = off, True
+                    break
+                if not another:
+                    return off + 1
+                low = off + 2
+            else:
+                if not bounded:
+                    if offsets[-1] == MAX_OFFSET:
+                        raise flat_only()
+                    high = min(4 * offsets[-1], MAX_OFFSET)
         if high < low:
             raise changed()
         if high == low:
@@ -168,8 +227,33 @@ async def legacy_panels(
         return low + len(tail)
 
     async def lane_seed(stage: str) -> tuple[str, list[dict[str, Any]], int]:
-        seed = await read(stage, 0, limit)
+        expected = hint.get(stage, 0)
+        if expected > limit:
+            seed, terminal = await asyncio.gather(
+                read(stage, 0, limit), read(stage, expected - 1, WINDOW)
+            )
+            end, more = terminal
+            if not seed[1]:
+                if end:
+                    raise changed()
+                return stage, seed[0], len(seed[0])
+            if end and not more:
+                return stage, seed[0], expected - 1 + len(end)
+            if not end:
+                # A small deletion can also be verified in one additional terminal window.
+                start = max(len(seed[0]), expected - WINDOW)
+                end, more = await read(stage, start, WINDOW)
+                if end and not more:
+                    return stage, seed[0], start + len(end)
+        else:
+            seed = await read(stage, 0, limit)
         return stage, seed[0], await count(stage, seed)
+
+    async def exact_global_sum(total: int) -> bool:
+        if total <= 0 or total - 1 > MAX_OFFSET:
+            return False
+        terminal, more = await read(None, total - 1, 2)
+        return len(terminal) == 1 and not more
 
     def response(stage: str, rows: list[dict[str, Any]], total: int, offset: int) -> dict[str, Any]:
         cursor = None
@@ -231,19 +315,25 @@ async def legacy_panels(
                 rows = [r for r in global_seed[0] if r["stage"] == stage]
                 roots[stage] = (rows, len(rows))
         else:
-            stage_pages = await asyncio.gather(*(lane_seed(stage) for stage in STAGES))
+            hint = await previous_counts(svc, hint_key, identity)
+            stages = asyncio.gather(*(lane_seed(stage) for stage in STAGES))
+            guessed_total = sum(hint.values())
+            # The old connector permits nullable stages. Check the global boundary too,
+            # alongside the independent stage reads when we already know where to look.
+            if hint:
+                stage_pages, exact = await asyncio.gather(stages, exact_global_sum(guessed_total))
+            else:
+                stage_pages, exact = await stages, False
             total = sum(n for _, _, n in stage_pages)
-            if not total:
-                raise flat_only()
-            # Validate the sum with one global terminal-offset read. Original SQL allowed
-            # null stages, so summing the four filtered feeds alone would not prove completeness.
-            terminal, more = await read(None, total - 1, 2)
-            if len(terminal) != 1 or more:
+            if not (total == guessed_total and exact) and not await exact_global_sum(total):
                 raise flat_only()
             roots = {stage: (rows, n) for stage, rows, n in stage_pages}
+            checked_counts = {stage: n for stage, _, n in stage_pages}
         await homes.include({str(r["user"]["id"]) for rows, _count in roots.values() for r in rows})
         for stage in [lane] if lane else STAGES:
             rows, total = roots[stage]
             panels[stage] = response(stage, rows, total, 0)
     await require_same_link(svc, homes.account, token)
+    if checked_counts is not None:
+        await remember_counts(svc, hint_key, identity, checked_counts)
     return {"board": None, "panels": panels, "linked_local_ids": []}

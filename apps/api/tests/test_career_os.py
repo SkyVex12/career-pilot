@@ -1630,3 +1630,80 @@ async def test_lookup_batches_share_latency_and_remain_within_encoded_url_limit(
     for batch in batches:
         assert len(batch) <= 100
         assert sum(len(v.replace(":", "%3A")) + len("&source_id=") for v in batch) <= 5_000
+
+
+async def test_legacy_count_hints_revalidate_each_stage_and_are_scoped_to_live_authority(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, first = api.user()
+    await connect(api, fake, first)
+    _, other = api.user()
+    await connect(api, fake, other, "u2")
+    client = api.svc.career_os
+    assert client is not None
+    totals = {"applied": 6596, "interview": 4, "offer": 2, "rejected": 1}
+    reads: list[tuple[str | None, int]] = []
+    active = peak = 0
+    granted = True
+
+    async def provider(token: str, params: dict[str, str]) -> dict[str, Any]:
+        nonlocal active, peak
+        actual_owner = fake.tokens[token]
+        assert params["user_id"] == actual_owner
+        if not granted:
+            raise CareerOsError(401, "link revoked")
+        active += 1
+        peak = max(active, peak)
+        await asyncio.sleep(0)
+        active -= 1
+        stage = params.get("stage")
+        offset, size = int(params.get("cursor") or 0), int(params["limit"])
+        reads.append((stage, offset))
+        lanes = {stage: totals[stage]} if stage else totals
+        total = sum(lanes.values())
+        entries: list[dict[str, Any]] = []
+        for i in range(offset, min(offset + size, total)):
+            left = i
+            for lane, n in lanes.items():
+                if left < n:
+                    entries.append(
+                        {
+                            "id": f"{lane}_{left}",
+                            "company": "Sample",
+                            "role": "Engineer",
+                            "stage": lane,
+                            "user": {"id": actual_owner, "name": "Sample"},
+                        }
+                    )
+                    break
+                left -= n
+        return {
+            "items": entries,
+            "next_cursor": str(offset + size) if offset + size < total else None,
+        }
+
+    monkeypatch.setattr(client, "search", provider)
+
+    async def load(headers: dict[str, str], **extra: Any) -> int:
+        reads.clear()
+        reply = await board_page(api, headers, view="board", limit=12, **extra)
+        assert {stage: p["total"] for stage, p in reply["panels"].items()} == totals
+        return len(reads)
+
+    cold = await load(first)
+    assert 10 < cold <= 25
+    assert 2 <= peak <= 3
+    assert await load(first) == 7
+    assert ("applied", 6595) in reads
+    totals["applied"] -= 2
+    totals["interview"] += 2
+    assert await load(first) == 8  # Both changed lanes are verified despite unchanged global total.
+    assert await load(first) == 7
+    assert await load(first, q="other-term") > 10
+    assert await load(other) > 10
+    granted = False
+    refused = await api.client.get(
+        "/v1/career-os/applications", headers=first, params={"view": "board", "limit": 12}
+    )
+    assert refused.status_code == 409
+    assert "panels" not in refused.json()
