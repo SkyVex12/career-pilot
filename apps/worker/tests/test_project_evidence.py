@@ -297,6 +297,54 @@ async def test_shared_workspace_only_reviews_eligible_owners_evidence(stack, mon
 
 
 @pytest.mark.stack
+async def test_missing_end_preference_leaves_meeting_ineligible_for_knowledge(stack) -> None:
+    uid, eid = await stack.new_user(), uuid4()
+    await stack.admin.execute(
+        "insert into app.employers(id,user_id,name,title) values ($1,$2,'Co','Engineer')",
+        eid,
+        uid,
+    )
+    log = GatewayLog(stack, uid, mode="meeting", employer_id=eid)
+    await log.start()
+    upto = await log.segment("We switched the report format.", 1000, "me")
+    await stack.run(log.flush_job(upto))
+    await stack.ctx.valkey.hset(keys.sess_state(log.sid), mapping={"summarize": "0"})
+    await log.end(15)
+    await stack.ctx.valkey.delete(keys.sess_state(log.sid))
+
+    await stack.run(log.ended_job())
+    row = await stack.admin.fetchrow(
+        "select ended_at,project_evidence_allowed,project_evidence_processed"
+        " from app.sessions where id=$1",
+        log.sid,
+    )
+    assert row is not None
+    assert row["ended_at"] is not None
+    assert row["project_evidence_allowed"] is None
+    assert row["project_evidence_processed"] == -1
+    queued = {m["type"] for m in stack.jobs.sent if m["payload"].get("session_id") == str(log.sid)}
+    assert "session.postcall" in queued
+    assert "session.project_evidence" not in queued
+    assert (
+        await stack.admin.fetchval(
+            "select count(*) from app.transcript_segments where session_id=$1",
+            log.sid,
+        )
+        == 1
+    )
+    # A redelivery after a cache restoration still cannot opt the finalized meeting in.
+    await stack.ctx.valkey.hset(keys.sess_state(log.sid), mapping={"user_id": str(uid)})
+    await stack.run(log.ended_job())
+    assert (
+        await stack.admin.fetchval(
+            "select project_evidence_allowed from app.sessions where id=$1",
+            log.sid,
+        )
+        is None
+    )
+
+
+@pytest.mark.stack
 async def test_durable_skip_and_changed_archive_during_model_call(stack, monkeypatch) -> None:
     _, _, skipped, _ = await meeting(stack, skip=True)
     assert not any(

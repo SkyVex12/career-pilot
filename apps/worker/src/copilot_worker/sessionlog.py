@@ -638,14 +638,17 @@ async def session_ended(job: Job, ctx: Ctx) -> None:
             " else greatest(0, ceil(extract(epoch from"
             " (coalesce(ended_at, $2) - started_at))))::int end"
             ", project_evidence_allowed = case when $4 then false"
-            " when project_evidence_allowed is null and ended_at is not null then null"
-            " else coalesce(project_evidence_allowed, true) end"
+            " when ended_at is null and $5 then coalesce(project_evidence_allowed, true)"
+            " else project_evidence_allowed end"
             " where id = $1 returning mode,employer_id,private_context_account_id,"
             " created_by_account_id,project_evidence_allowed",
             sid,
             ended_at,
             measured_microseconds // 1_000_000,
             result.state.get("summarize") == "0",
+            # The end preference lives in this hash. An expired or recreated partial hash
+            # cannot establish that a previously unfinalized meeting permitted extraction.
+            result.state.get("user_id") == str(uid),
         )
         assert row is not None
         if row["project_evidence_allowed"] is False:
