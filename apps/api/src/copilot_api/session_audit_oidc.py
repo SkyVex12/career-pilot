@@ -100,7 +100,9 @@ async def is_admin_workload(token: str) -> bool:
         unverified = jwt.decode(token, options={"verify_signature": False})
         if any(unverified.get(k) != v for k, v in IDENTITY.items()):
             return False
-        if not all(type(unverified.get(k)) is int for k in ("iat", "nbf", "exp")):
+        if not all(type(unverified.get(k)) is int for k in ("iat", "exp")):
+            return False
+        if "nbf" in unverified and type(unverified["nbf"]) is not int:
             return False
         key = await SIGNING_KEYS.key(kid)
         claims = jwt.decode(
@@ -110,7 +112,7 @@ async def is_admin_workload(token: str) -> bool:
             issuer=ISSUER,
             subject=SUBJECT,
             audience=AUDIENCE,
-            options={"require": [*IDENTITY, "iat", "nbf", "exp"], "strict_aud": True},
+            options={"require": [*IDENTITY, "iat", "exp"], "strict_aud": True},
         )
         return all(claims.get(k) == v for k, v in IDENTITY.items())
     except (jwt.PyJWTError, AuthError, ValueError, TypeError, OverflowError, RecursionError):

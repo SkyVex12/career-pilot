@@ -45,6 +45,7 @@ def signing(monkeypatch):
 async def test_signed_identity_rejects_other_callers_and_expired_tokens(signing):
     sign, fetch = signing
     assert await oidc.is_admin_workload(sign())
+    assert await oidc.is_admin_workload(sign({"nbf": None}))
     now = int(time.time())
     for claims in (
         {"iss": "https://oidc.vercel.com"},
@@ -57,7 +58,7 @@ async def test_signed_identity_rejects_other_callers_and_expired_tokens(signing)
         {"iat": now - 120, "nbf": now - 120, "exp": now - 60},
         {"iat": now + 600},
         {"nbf": now + 600},
-        {"nbf": None},
+        {"nbf": "invalid"},
         {"iat": None},
         {"exp": None},
     ):
