@@ -61,7 +61,7 @@ export function TrackerPanelCards({ id, panel, folded, hasCards, loading, query,
             onClick={() => onRetry(panel.id)}>Retry</button>}
         </div>}
         {busy && <div className="tracker-page-status" role="status" aria-label={"Loading " + panel.title + " applications"}>
-          <Spinner size="sm" label={null} /><span>{hasCards ? "Loading more…" : query ? "Searching…" : "Loading applications…"}</span>
+          <Spinner size="sm" label={null} /><span>{query && (!hasCards || feed?.counting) ? "Searching…" : hasCards ? "Loading more…" : "Loading applications…"}</span>
         </div>}
       </div>
     </div>

@@ -1557,9 +1557,12 @@ async def test_legacy_offsets_decline_ambiguous_or_custom_source_counts(
     assert eligible["panels"]["interview"]["total"] == 0
     assert eligible["panels"]["offer"]["total"] == 1
     assert eligible["panels"]["offer"]["items"][0]["pulled"]["application_id"] == copied["id"]
+    narrowed = await api.client.get(path, headers=h, params={**params, "q": "Acme"})
+    assert narrowed.status_code == 200, narrowed.text
+    assert narrowed.json()["panels"]["offer"]["total"] == 1
     assert (
-        await api.client.get(path, headers=h, params={**params, "q": "Acme"})
-    ).status_code == 501
+        narrowed.json()["panels"]["offer"]["items"][0]["pulled"]["application_id"] == copied["id"]
+    )
 
 
 async def test_slow_detail_keeps_verified_role_and_preserves_richer_saved_material(
@@ -1906,3 +1909,58 @@ async def test_automatic_local_tailored_resume_wins_over_pending_remote_file(
     assert selected.status_code == 200, selected.text
     assert selected.json()["resume"]["label"] == "My edited copy"
     assert not any(c.endswith("/resume-file") for c in fake.calls)
+
+
+async def test_sparse_legacy_search_for_a_managed_owner_reconciles_matches_without_scanning(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, admin = api.user()
+    await connect(api, fake, admin, "a1")
+    fake.supports_board_pages = False
+    source = fake.apps["u2"]["app_other_1"]
+    source["application"]["company"] = "Turn Signal"
+    fake.apps["u1"]["app_acme_1"]["application"]["company"] = "Turn Private"
+    opened = await api.client.post(
+        "/v1/career-os/applications/app_other_1/open",
+        headers=admin,
+        json={"user_id": "u2", "company_hint": "Turn Signal"},
+    )
+    assert opened.status_code == 200, opened.text
+    role = opened.json()
+    selected = {**admin, "x-copilot-profile": role["profile_id"]}
+    local = "/v1/applications/" + role["id"]
+    assert (
+        await api.client.patch(local, headers=selected, json={"stage": "offer"})
+    ).status_code == 200
+
+    async def search(query):
+        fake.calls.clear()
+        return await api.client.get(
+            "/v1/career-os/applications",
+            headers=selected,
+            params={
+                "view": "board",
+                "include_board": "true",
+                "q": query,
+                "limit": 12,
+            },
+        )
+
+    for query, total in [("turn", 1), ("no-match", 0)]:
+        result = await search(query)
+        assert result.status_code == 200, result.text
+        assert fake.calls.count("GET /applications") == 1
+        panels = result.json()["panels"]
+        assert sum(p["total"] for p in panels.values()) == total
+        assert [row["user"]["id"] for p in panels.values() for row in p["items"]] == ["u2"] * total
+        assert panels["offer"]["total"] == total
+    assert (
+        await api.client.patch(local, headers=selected, json={"company": "Local Name"})
+    ).status_code == 200
+    renamed = await search("turn")
+    assert renamed.status_code == 200
+    assert sum(p["total"] for p in renamed.json()["panels"].values()) == 0
+    # An absent remote row could be a renamed match or a withdrawn role. Defer
+    # to full compatibility reconciliation instead of assuming a membership.
+    assert (await search("Local")).status_code == 501
