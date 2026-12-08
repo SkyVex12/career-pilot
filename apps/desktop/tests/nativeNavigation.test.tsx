@@ -51,7 +51,7 @@ it("opens the same work laptop setup from the new Work and MCP screens and the S
   await userEvent.click(await screen.findByText("Context from my AI", { selector: "summary" }));
   await userEvent.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
   expect(await projectFolderButton()).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "MCP" }));
+  await userEvent.click(screen.getByRole("button", { name: "Agents" }));
   await userEvent.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
   expect(await projectFolderButton()).toBeVisible();
   const nav = within(screen.getByRole("navigation", { name: "Settings sections" }));

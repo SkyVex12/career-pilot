@@ -29,6 +29,8 @@ mod session_feedback;
 mod session_notifications;
 #[cfg(windows)]
 use session_notifications::notifications_blocked as session_notifications_blocked;
+mod agent_hub;
+mod agent_mcp;
 mod settings;
 mod shots;
 mod shutdown;
@@ -2782,8 +2784,20 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             work_connector::work_connector_status,
+            agent_hub::agent_hub_state,
+            agent_hub::agent_hub_choose,
+            agent_hub::agent_hub_save,
+            agent_hub::agent_hub_remove,
+            agent_hub::agent_hub_default,
+            agent_hub::agent_hub_behavior,
+            agent_hub::catalog::agent_hub_catalog,
+            agent_hub::catalog::agent_hub_install,
+            agent_hub::catalog::agent_hub_open_guide,
+            agent_mcp::agent_mcp_list,
+            agent_mcp::agent_mcp_save,
             work_connector::work_connector_choose_project,
             work_connector::work_connector_enable,
+            work_connector::work_connector_update_settings,
             work_connector::work_connector_disable,
             open_xruby_website,
             open_calendar_authorization,

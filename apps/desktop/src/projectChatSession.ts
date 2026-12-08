@@ -1,0 +1,190 @@
+import type { ProjectAIOptions, WorkConnector, WorkQuestion, WorkQuestionOptions } from "./workConnector";
+
+interface Version {
+  revision: number;
+  writer: string;
+}
+
+export interface ChatTurn extends Version {
+  key: string;
+  jobId: string;
+  question: string;
+  connector: WorkConnector;
+  source: "meeting" | "user";
+  options?: WorkQuestionOptions;
+  owner: string;
+  started: number;
+  attempt: number;
+  response?: WorkQuestion;
+  rateLimitsObservedAt?: number;
+  error?: string;
+}
+
+interface Preferences extends Version {
+  project: string;
+  automatic: boolean;
+  automaticOwner: string;
+  options: ProjectAIOptions | null;
+}
+
+interface Snapshot {
+  preferences: Preferences;
+  turns: ChatTurn[];
+}
+
+type Update = Partial<Snapshot>;
+type Message =
+  | { kind: "hello" | "present" | "leaving"; sender: string }
+  | { kind: "update"; sender: string; value: Update; recipient?: string };
+
+const newer = (a: Version, b: Version) =>
+  a.revision > b.revision || (a.revision === b.revision && a.writer > b.writer);
+
+export const pendingTurn = (t: ChatTurn) =>
+  !t.error && (!t.response || t.response.status === "queued" || t.response.status === "running");
+
+/** Meeting windows exchange in-memory snapshots. The relay's question UUID stays
+ * stable across an uncertain POST or a handoff when the sending window closes. */
+export function createProjectChat(accountScope?: string, sessionId?: string) {
+  const peer: string = crypto.randomUUID();
+  let channel: BroadcastChannel | undefined;
+  let clock = 0;
+  let snapshot: Snapshot = {
+    preferences: { project: "", automatic: false, automaticOwner: "", options: null, revision: 0, writer: "" },
+    turns: [],
+  };
+  const listeners = new Set<() => void>();
+  const peers = new Map<string, number>();
+  const stamp = () => ({ revision: ++clock, writer: peer });
+  const send = (message: Message) => channel?.postMessage(message);
+
+  function merge(value: Update) {
+    let { preferences, turns } = snapshot;
+    if (value.preferences && newer(value.preferences, preferences)) {
+      preferences = value.preferences;
+      if (preferences.automaticOwner && preferences.automaticOwner !== peer && !peers.has(preferences.automaticOwner)) peers.set(preferences.automaticOwner, Date.now());
+      clock = Math.max(clock, preferences.revision);
+    }
+    if (value.turns?.length) {
+      const merged = new Map(turns.map(t => [t.key, t]));
+      let changed = false;
+      for (const turn of value.turns) {
+        const old = merged.get(turn.key);
+        if (old && !newer(turn, old)) continue;
+        clock = Math.max(clock, turn.revision);
+        merged.set(turn.key, turn);
+        if (turn.owner !== peer && !peers.has(turn.owner)) peers.set(turn.owner, Date.now());
+        changed = true;
+      }
+      if (changed) turns = [...merged.values()].sort((a, b) => a.started - b.started || a.key.localeCompare(b.key));
+    }
+    if (preferences !== snapshot.preferences || turns !== snapshot.turns) {
+      snapshot = { preferences, turns };
+      for (const notify of listeners) notify();
+    }
+  }
+
+  function publish(value: Update) {
+    merge(value);
+    send({ kind: "update", sender: peer, value });
+  }
+
+  function changeTurn(key: string, update: Partial<ChatTurn>) {
+    const old = snapshot.turns.find(t => t.key === key);
+    if (old) publish({ turns: [{ ...old, ...update, ...stamp() }] });
+  }
+
+  function takeOver(departed: string) {
+    if (snapshot.preferences.automatic && snapshot.preferences.automaticOwner === departed) {
+      publish({ preferences: { ...snapshot.preferences, automaticOwner: peer, ...stamp() } });
+    }
+    for (const turn of snapshot.turns) {
+      if (turn.owner === departed && pendingTurn(turn)) changeTurn(turn.key, { owner: peer });
+    }
+  }
+
+  function connect() {
+    if (!accountScope || !sessionId || typeof BroadcastChannel === "undefined") return;
+    channel = new BroadcastChannel("coruby-project-chat:" + JSON.stringify([accountScope, sessionId]));
+    channel.onmessage = ({ data }: MessageEvent<Message>) => {
+      if (!data || data.sender === peer) return;
+      peers.set(data.sender, Date.now());
+      if (data.kind === "hello") {
+        send({ kind: "update", sender: peer, recipient: data.sender, value: snapshot });
+      } else if (data.kind === "leaving") {
+        peers.delete(data.sender);
+        takeOver(data.sender);
+      } else if (data.kind === "update" && (!data.recipient || data.recipient === peer)) {
+        merge(data.value);
+      }
+    };
+    send({ kind: "hello", sender: peer });
+    const heartbeat = setInterval(() => {
+      if (!snapshot.preferences.automatic && !snapshot.turns.some(pendingTurn)) return;
+      send({ kind: "present", sender: peer });
+      for (const [id, lastSeen] of peers) {
+        if (Date.now() - lastSeen > 12_000) {
+          peers.delete(id);
+          takeOver(id);
+        }
+      }
+    }, 4_000);
+    const leave = () => send({ kind: "leaving", sender: peer });
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      clearInterval(heartbeat);
+      leave();
+      channel?.close();
+      channel = undefined;
+    };
+  }
+
+  function add(input: Pick<ChatTurn, "jobId" | "question" | "connector" | "source" | "options">) {
+    const key = input.connector.id + "/" + input.jobId;
+    if (!snapshot.turns.some(t => t.key === key)) {
+      publish({ turns: [{ ...input, key, started: Date.now(), owner: peer, attempt: 0, ...stamp() }] });
+    }
+    return key;
+  }
+
+  return {
+    peer, connect, add,
+    getSnapshot: () => snapshot,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => { listeners.delete(notify); };
+    },
+    setPreferences(changes: Partial<Pick<Preferences, "project" | "options" | "automatic">>) {
+      const previous = snapshot.preferences;
+      const automaticOwner = changes.automatic === undefined ? previous.automaticOwner : changes.automatic ? peer : "";
+      publish({ preferences: { ...previous, ...changes, automaticOwner, ...stamp() } });
+    },
+    received(key: string, jobId: string, response: WorkQuestion) {
+      const turn = snapshot.turns.find(t => t.key === key);
+      if (turn?.owner !== peer || turn.jobId !== jobId) return;
+      const prev = turn.response;
+      if (prev && prev.status === response.status && prev.partial_answer === response.partial_answer
+          && prev.answer === response.answer && prev.error === response.error && prev.model === response.model && prev.effort === response.effort
+          && JSON.stringify(prev.usage) === JSON.stringify(response.usage)) return;
+      const rateLimitsObservedAt = response.usage?.rate_limits?.length
+        && JSON.stringify(prev?.usage?.rate_limits) !== JSON.stringify(response.usage.rate_limits)
+        ? Date.now() : turn.rateLimitsObservedAt;
+      changeTurn(key, { response, rateLimitsObservedAt, error: undefined });
+    },
+    failed(key: string, jobId: string, error: string) {
+      const turn = snapshot.turns.find(t => t.key === key);
+      if (turn?.owner === peer && turn.jobId === jobId) changeTurn(key, { error });
+    },
+    retry(turn: ChatTurn) {
+      const terminal = turn.response?.status === "expired" || turn.response?.status === "failed";
+      changeTurn(turn.key, {
+        jobId: terminal ? crypto.randomUUID() : turn.jobId,
+        response: terminal ? undefined : turn.response, error: undefined,
+        attempt: turn.attempt + 1, owner: peer,
+      });
+    },
+  };
+}
+
+export type ProjectChatStore = ReturnType<typeof createProjectChat>;

@@ -1262,3 +1262,46 @@ html[data-window="overlay"] #root {
 .ov-screenshot-tray .ov-shot-x { opacity:0;transition:opacity .12s; }
 .ov-screenshot-tray .ov-shot:hover .ov-shot-x, .ov-screenshot-tray .ov-shot:focus-within .ov-shot-x { opacity:1; }
 @media (hover:none) { .ov-screenshot-tray .ov-shot-x { opacity:1; } }
+
+.ov .ov-project-toggle, .ov .project-card-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--ov-line);
+  border-radius: 6px;
+  color: var(--ov-text-2);
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  font-size: calc(12px * var(--ov-scale));
+  white-space: nowrap;
+}
+.ov .ov-project-toggle:hover, .ov .ov-project-toggle[aria-expanded="true"],
+.ov .project-card-action:hover, .ov .project-card-action:focus-visible {
+  color: var(--ov-text);
+  background: var(--ov-raise);
+}
+.ov .ov-question-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.ov .ov-question-heading .question { flex: 1 1 11rem; min-width: 0; }
+.ov .ov-question-heading .project-card-action { margin-block: 1px 6px; }
+.ov-conversation-workarea { position: relative; }
+.ov-conversation-workarea.has-project-chat {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(300px, 36%, 430px);
+}
+.ov-project-dock { min-width: 0; min-height: 0; overflow: hidden; }
+.ov-project-dock[hidden] { display: none; }
+.ov-project-dock > .project-chat-panel { height: 100%; }
+@container overlay (max-width: 779px) {
+  .ov-conversation-workarea.has-project-chat { display: flex; }
+  .ov-project-dock {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 3;
+    width: min(100%, 370px);
+    box-shadow: -9px 0 22px rgb(0 0 0 / 22%);
+  }
+}

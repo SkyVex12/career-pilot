@@ -1,0 +1,19 @@
+{
+  "models": {
+    "codex": [
+      {"id": "gpt-6.2-sol", "label": "GPT-6.2 Sol"},
+      {"id": "gpt-6.2-astra", "label": "GPT-6.2 Astra"},
+      {"id": "gpt-6.1-terra", "label": "GPT-6.1 Terra"}
+    ],
+    "claude": [
+      {"id": "sonnet", "label": "Claude Sonnet"},
+      {"id": "opus", "label": "Claude Opus"},
+      {"id": "haiku", "label": "Claude Haiku"}
+    ]
+  },
+  "efforts": [
+    {"id": "low", "label": "Low"},
+    {"id": "medium", "label": "Medium"},
+    {"id": "high", "label": "High"}
+  ]
+}

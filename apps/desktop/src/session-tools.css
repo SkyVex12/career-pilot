@@ -470,3 +470,61 @@ html[data-window="overlay"] .ov.is-compact .card.is-now {
   border-inline-start-width: 2px;
 }
 .live-audio-disclosure { grid-column: 1 / -1; }
+
+/* The workspace keeps its meeting controls visible alongside the project conversation. */
+.live-project-workarea {
+  container: live-project / inline-size;
+  display: grid;
+  align-items: start;
+  min-width: 0;
+}
+.live-project-workarea.has-project-chat {
+  grid-template-columns: minmax(0, 1fr) clamp(300px, 36%, 430px);
+  gap: var(--space-4);
+}
+.live-project-dock {
+  position: sticky;
+  top: var(--space-3);
+  min-width: 0;
+  height: clamp(330px, calc(100dvh - 8rem), 860px);
+}
+.live-project-dock[hidden] { display: none; }
+.live-project-dock > .project-chat-panel { height: 100%; }
+.project-card-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  align-self: start;
+  justify-self: start;
+  min-height: 28px;
+  width: max-content;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.project-card-action:hover, .project-card-action:focus-visible {
+  color: var(--text);
+  border-color: var(--action);
+}
+.live-overview .project-card-action { margin-block: 3px 8px; }
+@container live-project (max-width: 790px) {
+  .live-project-workarea.has-project-chat > .live-session-layout { grid-column: 1 / -1; grid-row: 1; }
+  .live-project-dock {
+    position: sticky;
+    grid-row: 1;
+    grid-column: 1 / -1;
+    z-index: 3;
+    justify-self: end;
+    width: min(100%, 390px);
+    max-height: calc(100dvh - 6rem);
+    box-shadow: -8px 8px 28px rgb(0 0 0 / 22%);
+  }
+}

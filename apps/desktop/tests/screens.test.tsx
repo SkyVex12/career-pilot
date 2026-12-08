@@ -920,7 +920,7 @@ describe("Call", () => {
     }));
     const session: SessionView = { ...initial, running: true, sessionId: "s1", connection: { state: "live", session_id: "s1", resumed: false } };
     wrap(<CallScreen {...callProps({ session })} />);
-    await userEvent.click(await screen.findByText("Project AI", { selector: "summary" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Project AI" }));
     const panel = within(await screen.findByRole("region", { name: "Ask your work laptop" }));
     await userEvent.selectOptions(await panel.findByLabelText("Work laptop and project"), "laptop");
     await userEvent.type(panel.getByLabelText("Project question"), "Where are orders stored?");
