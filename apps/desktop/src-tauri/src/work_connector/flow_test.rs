@@ -313,3 +313,43 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
     assert!(promoted.device_token.is_empty());
     assert_eq!(promoted.id, offline.id);
 }
+
+#[tokio::test]
+#[ignore = "run via scripts/claude-connector-smoke.py with the pinned CLI and a loopback provider"]
+async fn claude_cli_streams_project_answer() {
+    use super::agent::{AgentQuestion, AgentSettings, answer};
+    let signal = std::env::var_os("CORUBY_TEST_PARTIAL_ACK").expect("use the loopback smoke script");
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("rollout.md"), "The canary runs in the synthetic rollout module.").unwrap();
+    let (publisher, mut progress) = tokio::sync::watch::channel(super::usage::Progress::default());
+    let request = AgentQuestion {
+        question: "Which module runs the canary?".into(),
+        history: Vec::new(),
+        settings: AgentSettings { model: Some("sonnet".into()), effort: Some("low".into()) },
+    };
+    let query = answer(
+        Provider::Claude,
+        project.path().canonicalize().unwrap(),
+        request,
+        publisher,
+        None,
+        String::new(),
+    );
+    tokio::pin!(query);
+    let final_answer = loop {
+        tokio::select! {
+            biased;
+            result = &mut query => break result.unwrap(),
+            update = progress.changed() => {
+                update.unwrap();
+                if progress.borrow_and_update().text == "From the " {
+                    fs::write(&signal, []).unwrap();
+                }
+            }
+        }
+    };
+    assert_eq!(final_answer, "From the fixture.");
+    let usage = json!(progress.borrow().usage);
+    assert_eq!(usage["input_tokens"], 10);
+    assert_eq!(usage["output_tokens"], 3);
+}

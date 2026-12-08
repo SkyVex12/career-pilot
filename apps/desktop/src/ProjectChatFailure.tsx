@@ -70,7 +70,9 @@ export function chatFailure(turn: ChatTurn): ChatFailure | undefined {
     title: "Work laptop timed out", detail: "Open CoRuby on the work laptop, then retry.", icon: "monitor" };
   if (response?.status !== "failed") return;
   const message = response.error?.trim() ?? "";
-  const first = message.split(". ", 1)[0].replace(/\.$/, "");
+  // Older work laptops sent the apostrophes in several fixed messages with Windows-1252 encoding.
+  const first = message.split(". ", 1)[0].replace(/\.$/, "")
+    .replace(/\u00c3\u00a2\u00e2\u201a\u00ac\u00e2\u201e\u00a2|\u00e2\u20ac\u2122/g, "\u2019");
   switch (first) {
     case "The work laptop’s AI account has reached its usage limit":
       return { summary: provider + " reached its usage limit.", title: "Usage limit reached",

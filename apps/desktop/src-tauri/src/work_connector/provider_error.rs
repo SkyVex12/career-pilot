@@ -25,25 +25,25 @@ impl Cause {
                 "The AI provider does not support the region it sees for the work laptop. If you use a VPN, check that its location matches your supported work location, then retry."
             }
             Self::Billing => {
-                "The AI provider reported a billing or spending limit. Check credits and spending limits for the work laptopÃ¢â‚¬â„¢s AI account before retrying."
+                "The AI provider reported a billing or spending limit. Check credits and spending limits for the work laptop’s AI account before retrying."
             }
             Self::Quota => {
-                "The work laptopÃ¢â‚¬â„¢s AI account has reached its usage limit. Check Usage for a reset time, or review the accountÃ¢â‚¬â„¢s limits before retrying."
+                "The work laptop’s AI account has reached its usage limit. Check Usage for a reset time, or review the account’s limits before retrying."
             }
             Self::Context => {
-                "This request exceeded the modelÃ¢â‚¬â„¢s context limit. Start a new question with a shorter prompt, or select a model with a larger context window."
+                "This request exceeded the model’s context limit. Start a new question with a shorter prompt, or select a model with a larger context window."
             }
             Self::Model => {
                 "The selected model or reasoning effort is unavailable for this AI account. Choose a supported model or the CLI default and send a new question."
             }
             Self::Rate => {
-                "The AI provider temporarily limited requests from the work laptop. Wait for the providerÃ¢â‚¬â„¢s retry window, then try again."
+                "The AI provider temporarily limited requests from the work laptop. Wait for the provider’s retry window, then try again."
             }
             Self::Auth => {
-                "The work laptopÃ¢â‚¬â„¢s AI sign-in was rejected. Open the selected AI on that laptop, sign in again, then retry."
+                "The work laptop’s AI sign-in was rejected. Open the selected AI on that laptop, sign in again, then retry."
             }
             Self::Permission => {
-                "The AI provider denied access. Check the work laptop accountÃ¢â‚¬â„¢s model permissions and your organizationÃ¢â‚¬â„¢s access settings, then retry."
+                "The AI provider denied access. Check the work laptop account’s model permissions and your organization’s access settings, then retry."
             }
             Self::Unavailable => "The AI provider is temporarily unavailable. Wait a moment and retry.",
             Self::CliVersion => {

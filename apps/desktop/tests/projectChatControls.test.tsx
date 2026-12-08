@@ -189,6 +189,8 @@ it("keeps a partial answer and lets the user revise a failed question without cl
 });
 
 it.each([
+  ["The work laptop\u00c3\u00a2\u00e2\u201a\u00ac\u00e2\u201e\u00a2s AI account has reached its usage limit.", "Usage limit reached"],
+  ["The work laptop\u00e2\u20ac\u2122s AI sign-in was rejected.", "Sign-in required"],
   ["The AI provider reported a billing or spending limit.", "Billing needs attention"],
   ["The work laptop’s AI sign-in was rejected.", "Sign-in required"],
   ["The AI provider denied access.", "Access denied"],

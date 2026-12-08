@@ -99,8 +99,26 @@ jobs:
               apps/desktop/src-tauri/native/screen.m \
               apps/desktop/src-tauri/native/capture_mask.m
           done
+      - name: Check Core Audio device data and independent input and output access
+        run: |
+          xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 apps/desktop/core/native/audio-checks.m \
+            -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio \
+            -framework CoreMedia -framework CoreGraphics -framework ScreenCaptureKit -o "$RUNNER_TEMP/audio-checks"
+          "$RUNNER_TEMP/audio-checks"
       - name: Native Rust tests (also compiles the Apple bridges)
         run: cargo test -p copilot-client -p copilot-desktop --lib --locked
+      - name: Verify Project AI with Claude Code 2.1.220
+        timeout-minutes: 5
+        run: |
+          case "$(uname -m)" in
+            arm64) arch=arm64 ;;
+            x86_64) arch=x64 ;;
+            *) exit 1 ;;
+          esac
+          pkg="@anthropic-ai/claude-code-darwin-$arch"
+          dir="$RUNNER_TEMP/coruby-claude-smoke"
+          npm install --prefix "$dir" --no-save --ignore-scripts --no-audit --no-fund "$pkg@2.1.220"
+          python3 apps/desktop/scripts/claude-connector-smoke.py "$dir/node_modules/$pkg/claude"
       - name: Configure bundle and updater
         working-directory: apps/desktop
         env:
@@ -165,6 +183,15 @@ jobs:
           cp "${dmgs[0]}" ../../dist-preview/
           hdiutil detach "$mount" -quiet
           trap - EXIT
+      - name: Reopen the background app through macOS Launch Services
+        working-directory: apps/desktop
+        timeout-minutes: 4
+        run: |
+          bundle="Copilot Desktop.app"
+          installed="$RUNNER_TEMP/workspace-reopen/$bundle"
+          mkdir -p "$RUNNER_TEMP/workspace-reopen"
+          ditto "../../target/universal-apple-darwin/release/bundle/macos/$bundle" "$installed"
+          swift scripts/macos-reopen.swift "$installed"
       - name: Package release files
         if: inputs.version != ''
         working-directory: apps/desktop

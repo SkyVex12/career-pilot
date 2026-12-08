@@ -857,6 +857,9 @@ fn run_audio_check(
     play: bool,
 ) -> Res<check::AudioCheck> {
     let (tx, rx) = std::sync::mpsc::sync_channel(512);
+    #[cfg(target_os = "macos")]
+    let mut source = DeviceSource::for_check(mic, output.clone(), !speak.is_zero(), play);
+    #[cfg(not(target_os = "macos"))]
     let mut source = DeviceSource::new(mic, output.clone());
     source.start(tx).map_err(|e| e.to_string())?;
     let mut result = check::Check::new();
@@ -2672,7 +2675,7 @@ pub fn run() {
     let builder = builder.plugin(native_helpers::init());
     #[cfg(feature = "release")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
-    builder
+    let app = builder
         .register_asynchronous_uri_scheme_protocol("recording", recording_playback::handle)
         // Closing the main window quits the app. Otherwise the hidden overlay window kept the
         // process alive with no window to show, and a second launch had nothing to bring forward.
@@ -3075,8 +3078,20 @@ pub fn run() {
             check_updates,
             note_activity,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    #[cfg(target_os = "macos")]
+    app.run(|handle, event| {
+        // Finder and the Dock reopen the running process without launching a second executable.
+        // A suggestion window can be visible while the workspace is hidden.
+        if matches!(event, tauri::RunEvent::Reopen { .. })
+            && let Err(error) = background::open(handle)
+        {
+            tracing::warn!("Could not reopen CoRuby: {error}");
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    app.run(|_, _| {});
 }
 
 // --- Guest seats' voice (voice.rs; the audio itself is src/voice.ts) ---------------------------
