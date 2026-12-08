@@ -8,6 +8,10 @@ const paths = {
   upload: <path d="M12 15V3m-4.5 4.5L12 3l4.5 4.5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />,
   paperclip: <path d="m8.5 13.5 7-7a2.1 2.1 0 0 1 3 3l-9.2 9.2a4 4 0 0 1-5.7-5.7l9.2-9.2a5.6 5.6 0 0 1 7.9 7.9L12 20.4" />,
   user: <><circle cx="12" cy="8" r="3.6" /><path d="M4.5 20v-1a6 6 0 0 1 6-6h3a6 6 0 0 1 6 6v1" /></>,
+  bot: <>
+    <rect x="4" y="7" width="16" height="13" rx="4" />
+    <path d="M12 3v4M2 12v3m20-3v3M9 12v1m6-1v1m-5 3h4" />
+  </>,
   keyboard: <><rect x="2.5" y="5.5" width="19" height="13" rx="2.5" /><path d="M6.5 9.5h.4m3 0h.4m3 0h.4m3 0h.4M6.5 13h.4m3 0h.4m3 0h.4m3 0h.4M9 15.5h6" /></>,
   sliders: <><path d="M3 7h3m5 0h10M3 17h10m5 0h3" /><circle cx="8.5" cy="7" r="2.5" /><circle cx="15.5" cy="17" r="2.5" /></>,
   activity: <path d="M2.5 12h4l3-7 4 14 3-7h5" />,

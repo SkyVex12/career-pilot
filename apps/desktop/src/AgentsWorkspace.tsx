@@ -161,7 +161,7 @@ export function AgentsWorkspace({
           {hub.profiles.map((profile) => (
             <li key={profile.id}>
               <span className={"agent-mark agent-" + profile.provider}>
-                <Icon name={profile.provider === "acp" ? "layers" : "code"} size={18} />
+                <Icon name="bot" size={18} />
               </span>
               <div className="agent-row-text">
                 <div>
@@ -345,7 +345,7 @@ export function AgentsWorkspace({
     <section className="agents-workspace" aria-label="Agent settings">
       <header className="agents-header">
         <span className="agents-title-mark">
-          <Icon name="layers" size={22} />
+          <Icon name="bot" size={22} />
         </span>
         <div>
           <h1>Agents</h1>
@@ -368,7 +368,7 @@ export function AgentsWorkspace({
         }}
         label="Agent settings sections"
         items={[
-          { value: "agents", label: tabLabel("monitor", "My agents"), content: local },
+          { value: "agents", label: tabLabel("bot", "My agents"), content: local },
           { value: "catalog", label: tabLabel("layers", "Catalog"), content: catalogPage },
           { value: "behavior", label: tabLabel("sliders", "Behavior"), content: behaviorPage },
           {
