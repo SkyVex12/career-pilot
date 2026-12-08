@@ -1,0 +1,110 @@
+.ov-work-laptop {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 48vh;
+  overflow: auto;
+  padding-inline: var(--space-4);
+  border-block-start: 1px solid var(--ov-line);
+  background: rgb(var(--ov-panel) / max(0.86, var(--ov-alpha)));
+  color: var(--ov-text);
+}
+.ov-work-laptop > summary {
+  padding-block: var(--space-2);
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.ov-work-laptop[open] {
+  padding-bottom: var(--space-3);
+}
+
+.live-work-laptop {
+  min-width: 0;
+  padding: 0 var(--live-space);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.live-work-laptop > summary {
+  padding-block: var(--space-3);
+  font-weight: 600;
+  cursor: pointer;
+}
+.live-work-laptop[open] { padding-bottom: var(--space-3); }
+
+.work-connector-ask,
+.work-connector-settings,
+.work-connector-ask form,
+.work-connector-settings form,
+.work-connector-result {
+  display: grid;
+  min-width: 0;
+  gap: 0.7rem;
+}
+
+.work-connector-ask p,
+.work-connector-settings p {
+  margin: 0;
+}
+
+.work-connector-heading,
+.work-connector-folder {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.work-connector-heading {
+  justify-content: space-between;
+}
+
+.work-connector-ask label,
+.work-connector-settings label {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.work-connector-ask select,
+.work-connector-ask textarea,
+.work-connector-settings select,
+.work-connector-settings input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  font: inherit;
+}
+
+.work-connector-ask textarea {
+  resize: vertical;
+}
+
+.work-connector-ask button,
+.work-connector-settings button {
+  justify-self: start;
+}
+
+.work-connector-ask .work-connector-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.work-connector-result {
+  gap: 0.25rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border);
+}
+
+.work-connector-result small {
+  opacity: 0.76;
+}
+
+.work-connector-answer {
+  white-space: pre-wrap;
+}
+
+.work-connector-path,
+.work-connector-result {
+  overflow-wrap: anywhere;
+}

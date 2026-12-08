@@ -66,8 +66,9 @@ function CompanyIllustration() {
   </svg>;
 }
 
-export function Work({ active = true, askEntry, onOpenMcp }: {
+export function Work({ active = true, askEntry, onOpenMcp, onOpenWorkLaptop }: {
   active?: boolean; askEntry?: AskEntry | null;
+  onOpenWorkLaptop?: () => void;
   onOpenMcp?: (context: SessionMcpContext, trigger: HTMLButtonElement) => void;
 }) {
   const [asking, setAsking] = useState(false);
@@ -203,13 +204,13 @@ export function Work({ active = true, askEntry, onOpenMcp }: {
               <DataActivity.Provider value={active && !asking && tab === "facts"}><FactsTab key={employer.id} employer={employer} /></DataActivity.Provider>
             </RadixTabs.Content>
             <RadixTabs.Content forceMount value="personal" className="ui-tabpanel" hidden={tab !== "personal"}>
-              <PersonalAI companyName={employer.name} companyId={employer.id} onOpenMcp={onOpenMcp} />
+              <PersonalAI companyName={employer.name} companyId={employer.id} onOpenMcp={onOpenMcp} onOpenWorkLaptop={onOpenWorkLaptop} />
             </RadixTabs.Content>
           </RadixTabs.Root>
         )
       )}
       {employers && !employer && <details className="work-personal-context feature-disclosure">
-        <summary><Icon name="plug" size={17} />Context from my AI<Icon name="chevronDown" size={15} /></summary><PersonalAI onOpenMcp={onOpenMcp} />
+        <summary><Icon name="plug" size={17} />Context from my AI<Icon name="chevronDown" size={15} /></summary><PersonalAI onOpenMcp={onOpenMcp} onOpenWorkLaptop={onOpenWorkLaptop} />
       </details>}
       </div>
       <EmployerForm

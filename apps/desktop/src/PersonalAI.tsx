@@ -57,14 +57,14 @@ function useAIConnections(enabled: boolean) {
   return { connections, setup, connectionsState, loadConnections, disconnect };
 }
 
-type CompanyAIProps = { companyName?: string; companyId?: string; onOpenMcp?: (context: SessionMcpContext, trigger: HTMLButtonElement) => void };
+type CompanyAIProps = { companyName?: string; companyId?: string; onOpenWorkLaptop?: () => void; onOpenMcp?: (context: SessionMcpContext, trigger: HTMLButtonElement) => void };
 
-export function PersonalAI({ companyName, companyId, sessionContext, onOpenMcp }: CompanyAIProps & { sessionContext?: SessionMcpContext } = {}) {
+export function PersonalAI({ companyName, companyId, sessionContext, onOpenMcp, onOpenWorkLaptop }: CompanyAIProps & { sessionContext?: SessionMcpContext } = {}) {
   if (sessionContext) return <BriefWorkspace sessionContext={sessionContext} />;
-  return <WorkAiHome key={companyId ?? "profile"} companyName={companyName} companyId={companyId} onOpenMcp={onOpenMcp} />;
+  return <WorkAiHome key={companyId ?? "profile"} companyName={companyName} companyId={companyId} onOpenMcp={onOpenMcp} onOpenWorkLaptop={onOpenWorkLaptop} />;
 }
 
-function WorkAiHome({ companyName, companyId, onOpenMcp }: CompanyAIProps) {
+function WorkAiHome({ companyName, companyId, onOpenMcp, onOpenWorkLaptop }: CompanyAIProps) {
   const [panel, setPanel] = useState<"sync" | "briefs" | null>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
   const { setup, connectionsState, loadConnections } = useAIConnections(panel === "sync");
@@ -82,6 +82,9 @@ function WorkAiHome({ companyName, companyId, onOpenMcp }: CompanyAIProps) {
   };
   return <div className="work-ai-home">
     <div className="work-ai-actions" role="group" aria-label="AI tools">
+      {onOpenWorkLaptop && <button type="button" className="work-ai-action" onClick={onOpenWorkLaptop}>
+        <span className="work-ai-mark work-ai-connect"><Icon name="monitor" size={22} /></span><strong>Connect a work laptop</strong><Icon name="chevronRight" size={15} />
+      </button>}
       {onOpenMcp && <button type="button" className="work-ai-action" onClick={e => onOpenMcp(context, e.currentTarget)}>
         <span className="work-ai-mark work-ai-connect"><McpPlugIcon size={22} /></span><strong>Connect MCP</strong><Icon name="chevronRight" size={15} />
       </button>}
@@ -204,7 +207,7 @@ ${JSON.stringify({ request_id:r.id, request_revision:r.request_revision, scope:r
   </section>;
 }
 type McpPage = { kind: "clients" | "brief" };
-type McpWorkspaceProps = { context?: SessionMcpContext; onBackToWork?: () => void };
+type McpWorkspaceProps = { context?: SessionMcpContext; onBackToWork?: () => void; onOpenWorkLaptop?: () => void };
 const profileContext: SessionMcpContext = { kind: "profile", work: false };
 
 const mcpProviders = [
@@ -268,7 +271,7 @@ function McpClientDisclosure({ id, endpoint, registered, grants, state, expanded
   </div>;
 }
 
-export function McpWorkspace({ context = profileContext, onBackToWork }: McpWorkspaceProps = {}) {
+export function McpWorkspace({ context = profileContext, onBackToWork, onOpenWorkLaptop }: McpWorkspaceProps = {}) {
   const { setup, connections, connectionsState, loadConnections, disconnect } = useAIConnections(true);
   const [page, setPage] = useState<McpPage>({ kind: "clients" });
   const [openClient, setOpenClient] = useState<string | null>(null);
@@ -347,6 +350,13 @@ export function McpWorkspace({ context = profileContext, onBackToWork }: McpWork
               <p>{setup ? "Your administrator can enable OAuth and register an AI client. You can still prepare a brief using copy and paste." : "Update your CoRuby server to connect an AI client. You can still prepare a brief using copy and paste."}</p>
               {endpoint && <div className="mcp-client-list">{clientRow("")}</div>}
             </div>}
+        {onOpenWorkLaptop && <section className="mcp-private-briefs" aria-label="Project AI">
+          <h2>Project AI</h2>
+          <button type="button" className="mcp-brief-entry" onClick={onOpenWorkLaptop}>
+            <span className="mcp-brief-icon"><Icon name="monitor" size={18}/></span>
+            <span className="mcp-row-text"><strong>Connect a work laptop</strong></span><Icon name="chevronRight" size={15}/>
+          </button>
+        </section>}
         <section className="mcp-private-briefs" aria-label="Private briefs">
           <h2>Private briefs</h2>
           <div className="mcp-brief-actions">

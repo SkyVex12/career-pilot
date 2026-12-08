@@ -4,9 +4,9 @@
 
 Install the CoRuby desktop app on both laptops and sign in to the same account on the same CoRuby deployment. The work laptop also needs a working local Codex or Claude Code installation. The meeting laptop only needs CoRuby.
 
-1. On the work laptop, open **Settings → Work laptop**. Select the project folder, choose Codex or Claude Code, give the connection a recognizable name, and enable it.
+1. On the work laptop, open **Settings → Work laptop**. You can also open these settings from **Work → AI context** or from the **Project AI** section in **MCP**. Select the project folder, choose Codex or Claude Code, give the connection a recognizable name, and enable it.
 2. Keep CoRuby running on the work laptop. It connects out to the CoRuby API, so the laptops can use different networks.
-3. In the meeting overlay on the second laptop, open **Project AI**, select the work connection, and ask a project question. You can also enable automatic forwarding of newly detected meeting questions for that session. Answers appear in the same panel.
+3. On the second laptop, open **Project AI** in the live Call screen or the meeting overlay, select the work connection, and ask a project question. You can also enable automatic forwarding of newly detected meeting questions for that session. Answers appear in the same panel.
 4. Turn off the connector on the work laptop to withdraw project access. You can also revoke a lost or offline laptop from **Settings → Work laptop → Manage connected projects** on another signed-in computer. That same screen lets you test a project question before starting a meeting.
 
 For each question, the work laptop selects up to ten excerpts from project text and supplies their relative paths and line numbers to the local agent. The selected provider processes those excerpts. To include a decision that lives only in an earlier AI conversation, save it in a project note. The relay carries questions and answers between the laptops. If the work laptop sleeps or loses connectivity, queued questions wait up to five minutes for it to reconnect.
