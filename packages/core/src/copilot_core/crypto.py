@@ -47,6 +47,7 @@ CLOUD_KMS_URL = "https://cloudkms.googleapis.com/v1"
 ACCOUNT_PRIVATE_TABLES = frozenset(
     {
         "integrations",
+        "work_connectors",
         "overlay_notes",
         "ask_messages",
         "practice_sessions",
