@@ -30,7 +30,7 @@ it("keeps Add at the end of every open panel and exposes a compact rail with a l
   expect(within(applied).queryByRole("button", { name: /Add application/ })).toBeNull();
   page.rerender(<TrackerBoard {...props} applications={[role, { ...role, id: "m2" }]} onAdd={add} />);
   expect(within(applied).getByText("2")).toBeVisible();
-  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Go to panel" }), "applied");
+  await userEvent.click(toggle("Applied", true));
   expect(toggle("Applied")).toHaveFocus();
   expect(within(applied).getAllByRole("button", { name: "Mallow Researcher" })).toHaveLength(2);
 });
@@ -77,24 +77,50 @@ it("accepts pointer drops on a rail without opening it, and expands and refocuse
   expect(within(lane("Offer")).getByRole("button", { name: "Drag Mallow between panels" })).toHaveFocus();
 });
 
-it("keeps controls usable when local preferences are unavailable and keeps pagination above the board", async () => {
+it("keeps panel controls usable without preference storage or an extra board toolbar", async () => {
   const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw Error("unavailable"); });
   const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw Error("unavailable"); });
-  const more = vi.fn();
   try {
-    const page = render(<TrackerBoard {...props} loadMore={more} hasMore />);
+    render(<TrackerBoard {...props} hasMore />);
     toggle("Applied").focus();
     await userEvent.keyboard("{Enter}");
     expect(toggle("Applied", true)).toHaveFocus();
     await userEvent.keyboard(" ");
     expect(toggle("Applied")).toHaveFocus();
-    const button = screen.getByRole("button", { name: "Load more applications" });
-    expect(button.parentElement?.compareDocumentPosition(screen.getByRole("group", { name: "Application board" }))! & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    fireEvent.click(button);
-    expect(more).toHaveBeenCalledOnce();
-    page.rerender(<TrackerBoard {...props} loadMore={more} loadingMore hasMore />);
-    expect(button).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Load more applications" })).toBeNull();
+    expect(screen.queryByRole("combobox")).toBeNull();
+    const board = screen.getByRole("group", { name: "Application board" });
+    expect(board.nextElementSibling).toBe(screen.getByRole("scrollbar"));
   } finally { get.mockRestore(); set.mockRestore(); }
+});
+
+it("prefetches before the end of the active panel and stops when the next page fills its buffer", () => {
+  const more = vi.fn();
+  const page = render(<TrackerBoard {...props} hasMore pageCursor="next" onApproachEnd={more} />);
+  const cards = within(lane("Applied")).getByRole("group", { name: "Applied cards" });
+  Object.defineProperties(cards, {
+    clientHeight: { configurable: true, value: 300 },
+    scrollHeight: { configurable: true, value: 1800 },
+  });
+  expect(more).not.toHaveBeenCalled();
+  cards.scrollTop = 900;
+  fireEvent.scroll(cards);
+  expect(more).not.toHaveBeenCalled();
+  cards.scrollTop = 1080;
+  fireEvent.scroll(cards);
+  expect(more.mock.calls).toEqual([["applied"]]);
+  // No cards from this panel arrived on the next shared page.
+  page.rerender(<TrackerBoard {...props} hasMore pageCursor="later" onApproachEnd={more} />);
+  expect(more.mock.calls).toEqual([["applied"], ["applied"]]);
+  Object.defineProperty(cards, "scrollHeight", { configurable: true, value: 3000 });
+  page.rerender(<TrackerBoard {...props} hasMore pageCursor="last" onApproachEnd={more} />);
+  expect(more).toHaveBeenCalledTimes(2);
+  const empty = within(lane("Offer")).getByRole("group", { name: "Offer cards" });
+  fireEvent.wheel(empty, { deltaY: 60 });
+  expect(more).toHaveBeenLastCalledWith("offer");
+  fireEvent.click(toggle("Offer"));
+  page.rerender(<TrackerBoard {...props} hasMore pageCursor="final" onApproachEnd={more} />);
+  expect(more).toHaveBeenCalledTimes(3);
 });
 
 it("keeps the bottom thumb proportional and synchronized with native scroll, keys, track paging and dragging", () => {
@@ -110,7 +136,7 @@ it("keeps the bottom thumb proportional and synchronized with native scroll, key
   fireEvent.scroll(area);
   expect(thumb.style.width).toBe("100px");
   expect(track).toHaveAttribute("aria-disabled", "false");
-  expect(screen.getByRole("combobox", { name: "Go to panel" })).toBeVisible();
+  expect(screen.queryByRole("combobox")).toBeNull();
 
   function pointer(type: string, x: number) {
     const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x });

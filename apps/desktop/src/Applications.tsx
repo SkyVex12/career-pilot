@@ -3,6 +3,7 @@ import { openAsk } from "./Ask";
 import { useTrackerHubApplications } from "./CareerOs";
 import { ProfileContext } from "./profiles";
 import { TrackerBoard } from "./TrackerBoard";
+import { useTrackerScrollPaging } from "./trackerScroll";
 import { MotionDisclosure } from "./ui/MotionDisclosure";
 import { listen } from "@tauri-apps/api/event";
 // Applications: what the user applied to (company, role, stage, JD), each paired with a resume
@@ -307,11 +308,16 @@ export function Applications({
     requestAnimationFrame(() => (origin.current?.isConnected ? origin.current : search.current)?.focus());
   };
   const checkingLink = !!workspaceScope && hubRubyConnection === null && !hubRubyLinkError;
-  const shown = visible.length || (applications && !hub.loading && !checkingLink) ? filterApplications(visible, q) : null;
+  const initialHubLoad = hub.loading && !hub.cursor;
+  const shown = visible.length || (applications && !initialHubLoad && !checkingLink) ? filterApplications(visible, q) : null;
+  const pagedList = active && view === "list" && !practicing && !selected;
+  const loadNext = hub.cursor && !hub.error ? hub.more : undefined;
+  const listPaging = useTrackerScrollPaging(pagedList ? hub.cursor : null, pagedList ? loadNext : undefined,
+    JSON.stringify([hub.key, pagedList]));
 
   const renderBoard = (list: TrackerItem[]) => (
-    <TrackerBoard key={hub.board?.id ?? "default"} applications={list} board={hub.board} hasMore={!!hub.cursor} pending={pendingStages}
-      loadMore={hub.cursor && !hub.error ? hub.more : undefined} loadingMore={hub.loading}
+    <TrackerBoard key={JSON.stringify([hub.key, hub.board?.id])} applications={list} board={hub.board} hasMore={!!hub.cursor} pending={pendingStages}
+      pageCursor={hub.cursor} onApproachEnd={loadNext}
       preferenceScope={trackerPreferenceScope} onAdd={panel => setAdding({ panel, boardId: hub.board?.id ?? null })}
       onMove={(app, panel) => void moveToPanel(app, panel)} onOpen={(row, button) => void activate(row, "detail", button)}
       mockAction={app => <MockInterviewButton running={running} iconLabel={`Start mock interview for ${app.role} at ${app.company}`} onStart={() => void activate(app, "mock")} />} />
@@ -324,7 +330,10 @@ export function Applications({
       {!practicing && error && !!applications?.length && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
       {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry}
         onReview={id => { closePractice(); onReviewMock?.(id); }} /></div>}
-      <DataActivity.Provider value={active && !practicing}><div hidden={practicing} className="prep-library-layout">
+      <DataActivity.Provider value={active && !practicing}><div hidden={practicing}
+        className={`prep-library-layout${pagedList ? " tracker-list-scroll" : ""}`}
+        role={pagedList ? "region" : undefined} aria-label={pagedList ? "Application list" : undefined}
+        tabIndex={pagedList ? 0 : undefined} {...(pagedList ? listPaging : {})}>
         <section className="prep-library" hidden={Boolean(selected)} aria-label="Applications">
           <div className="prep-library-heading">
             <h1>Interview Tracker {!q && shown && <span aria-hidden="true">{visible.length}{hub.cursor ? "+" : ""}</span>}</h1>
@@ -343,8 +352,8 @@ export function Applications({
           {hubRubyLinkError && <Banner tone="warning" title="Could not check the HubRuby connection" action={onRetryHubRubyLink && <Button size="sm" onClick={onRetryHubRubyLink}>Retry connection</Button>}>{hubRubyLinkError}</Banner>}
           {checkingLink && <p role="status" className="ui-field-hint">Checking the HubRuby connection…</p>}
           {hub.error && <Banner tone="warning" title="Could not load HubRuby applications" action={<Button size="sm" onClick={hub.retry}>Retry HubRuby</Button>}>{hub.error}</Banner>}
-          {hub.loading && <p role="status" className="ui-field-hint">Loading HubRuby applications…</p>}
-          <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={hubRubyLinkError || checkingLink || hub.error || hub.loading ? null : q.trim() ?
+          {initialHubLoad && <p role="status" className="ui-field-hint">Loading HubRuby applications…</p>}
+          <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={hub.cursor ? (view === "board" ? renderBoard([]) : null) : hubRubyLinkError || checkingLink || hub.error || initialHubLoad ? null : q.trim() ?
             <EmptyState icon={<Icon name="search" size={28} />} title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
             view === "board" ? renderBoard([]) :
             <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding("general")}>Add application</Button>} />
@@ -365,7 +374,6 @@ export function Applications({
               </li>)}</ul>
             </div>}
           </ListState>
-          {view === "list" && hub.cursor && !hub.error && <Button size="sm" disabled={hub.loading} onClick={hub.more}>Load more applications</Button>}
         </section>
         {selected && <section className="prep-record" aria-label="Application">
           <ApplicationView key={selected} id={selected} initial={openedDetail?.id === selected ? openedDetail : null}

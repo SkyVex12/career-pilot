@@ -3,6 +3,7 @@ import type { TrackerLayout, TrackerPanel } from "./api";
 import { defaultTrackerPanels, panelForApplication, type TrackerItem } from "./pairing";
 import { Icon } from "./ui/Icon";
 import { TrackerScrollbar } from "./TrackerScrollbar";
+import { useTrackerScrollPaging } from "./trackerScroll";
 import "./tracker.css";
 
 interface BoardProps {
@@ -11,8 +12,8 @@ interface BoardProps {
   preferenceScope?: string;
   onAdd: (panel: TrackerPanel) => void;
   hasMore: boolean;
-  loadMore?: () => void;
-  loadingMore?: boolean;
+  pageCursor?: string | null;
+  onApproachEnd?: (panelId: string) => void;
   pending: ReadonlySet<string>;
   onOpen: (app: TrackerItem, button: HTMLButtonElement) => void;
   onMove: (app: TrackerItem, panel: TrackerPanel) => void;
@@ -40,11 +41,12 @@ export function TrackerBoard(props: BoardProps) {
   return <BoardContent key={id} {...props} storageKey={storageKey} />;
 }
 
-function BoardContent({ applications, board, hasMore, loadMore, loadingMore, pending, onOpen, onMove, onAdd, mockAction, storageKey }: BoardProps & { storageKey: string | null }) {
+function BoardContent({ applications, board, hasMore, pageCursor, onApproachEnd, pending, onOpen, onMove, onAdd, mockAction, storageKey }: BoardProps & { storageKey: string | null }) {
   const panels = board?.lists.length ? board.lists : defaultTrackerPanels;
   const columns = new Map(panels.map(panel => [panel.id, [] as TrackerItem[]]));
   for (const row of applications) columns.get(panelForApplication(row, board))?.push(row);
   const strip = useRef<HTMLDivElement>(null);
+  const paging = useTrackerScrollPaging(pageCursor, onApproachEnd);
   const helpId = useId();
   const [collapsed, setCollapsed] = useState(() => readCollapsed(storageKey, panels));
   const revealOnResize = useRef<string | null>(null);
@@ -104,15 +106,6 @@ function BoardContent({ applications, board, hasMore, loadMore, loadingMore, pen
       next.delete(id);
       return next;
     });
-  }
-
-  function jumpTo(index: number) {
-    const area = strip.current;
-    if (!area || index < 0) return;
-    const id = panels[index].id;
-    if (collapsed.has(id)) expand(id);
-    reveal(index);
-    area.children[index].querySelector<HTMLButtonElement>(".tracker-panel-toggle")?.focus({ preventScroll: true });
   }
 
   useLayoutEffect(() => {
@@ -190,14 +183,6 @@ function BoardContent({ applications, board, hasMore, loadMore, loadingMore, pen
   }
 
   return <div className="tracker-panels">
-    {(loadMore || overflow || collapsed.size > 0) && <div className="tracker-panel-tools">
-      {loadMore && <button type="button" className="tracker-load" disabled={loadingMore} onClick={loadMore}>Load more applications</button>}
-      {(overflow || collapsed.size > 0) && <label className="tracker-jump">Go to panel
-      <select aria-label="Go to panel" value="" onChange={event => jumpTo(panels.findIndex(panel => panel.id === event.target.value))}>
-        <option value="" disabled>{panels.length} panels</option>
-        {panels.map(panel => <option key={panel.id} value={panel.id}>{panel.title}</option>)}
-      </select>
-    </label>}</div>}
     <span className="ui-visually-hidden" id={helpId}>Press Space to pick up. Use the arrow keys to choose a panel and Space to drop. Escape cancels.</span>
     <span className="ui-visually-hidden" role="status">{message}</span>
     <div ref={strip} id={helpId + "-strip"} className="tracker-board" data-scroll-cues="off" role="group" aria-label="Application board" tabIndex={overflow ? 0 : -1}
@@ -242,7 +227,7 @@ function BoardContent({ applications, board, hasMore, loadMore, loadingMore, pen
             </button>
           </h2>
           <div className="tracker-cards" data-scroll-cues="off" id={bodyId} hidden={folded} tabIndex={folded ? -1 : 0}
-            role="group" aria-label={panel.title + " cards"}>
+            role="group" aria-label={panel.title + " cards"} data-tracker-feed={panel.id} {...paging}>
           {cards.length ? <ul aria-label={panel.title + " applications"}>{cards.map(app => <li className="tracker-card" key={app.id}>
             <button type="button" className="tracker-open" disabled={pending.has(app.id)}
               aria-label={app.company + " " + app.role} aria-description={app.ownerName ? "Owner: " + app.ownerName : undefined}

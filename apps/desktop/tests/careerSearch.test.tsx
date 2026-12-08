@@ -113,7 +113,8 @@ it("restarts a paginated search if the board changes between pages", async () =>
     return { board: { ...teamBoard, version: 4 }, items: [source("two", pages === 2 ? "Discarded" : "Current")], next_cursor: null };
   });
   render(tree());
-  await userEvent.click(await screen.findByRole("button", { name: "Load more applications" }));
+  await screen.findByRole("button", { name: "Old Engineer" });
+  fireEvent.wheel(screen.getByRole("group", { name: "Applied cards" }), { deltaY: 60 });
   expect(await screen.findByRole("button", { name: "Current Engineer" })).toBeVisible();
   expect(screen.queryByText("Old")).toBeNull();
   expect(screen.queryByText("Discarded")).toBeNull();
@@ -133,7 +134,7 @@ it("lists linked and native roles directly, paginates metadata and never prepare
   await userEvent.click(screen.getByRole("radio", { name: "List" }));
   expect(screen.getByText("HubRuby tailored resume")).toBeVisible();
   await userEvent.click(screen.getByRole("radio", { name: "Board" }));
-  await userEvent.click(screen.getByRole("button", { name: "Load more applications" }));
+  fireEvent.wheel(screen.getByRole("group", { name: "Applied cards" }), { deltaY: 60 });
   expect(await screen.findByRole("button", { name: "Beacon Engineer" })).toBeVisible();
   expect(screen.getAllByRole("button", { name: "Harbor Engineer" })).toHaveLength(1);
   expect(ipc.apiCalls("GET").filter(c => c.path.startsWith("/career-os/")).map(c => c.path)).toEqual([
@@ -141,6 +142,113 @@ it("lists linked and native roles directly, paginates metadata and never prepare
   expect(ipc.apiCalls("POST")).toHaveLength(0);
 });
 
+
+it("follows the panel being read through sparse pages until its buffer fills", async () => {
+  setup();
+  const calls: string[] = [];
+  ipc.api("GET", sourcePath, path => {
+    const cursor = new URL(path, "https://fixture.invalid").searchParams.get("cursor") ?? "first";
+    calls.push(cursor);
+    const batch = (id: string, panel: string, next_cursor: string) => ({
+      board: teamBoard, items: [source(id, id, { board_list_id: panel })], next_cursor,
+    });
+    if (cursor === "first") return batch("North", "ap", "unrelated");
+    if (cursor === "unrelated") return batch("Oak", "ap", "match");
+    if (cursor === "match") return batch("Late match", "pair", "unneeded");
+    throw new Error("Untouched panels should not drain the feed.");
+  });
+  render(tree());
+  await screen.findByRole("button", { name: "North Engineer" });
+  const panel = screen.getByRole("group", { name: "Pair interview cards" });
+  Object.defineProperties(panel, {
+    clientHeight: { configurable: true, value: 240 },
+    scrollHeight: { configurable: true, get: () => panel.querySelector("li") ? 1200 : 80 },
+  });
+  expect(calls).toEqual(["first"]);
+  fireEvent.wheel(panel, { deltaY: 60 });
+  expect(await within(panel).findByRole("button", { name: "Late match Engineer" })).toBeVisible();
+  expect(calls).toEqual(["first", "unrelated", "match"]);
+  expect(screen.queryByRole("button", { name: /Load more applications/i })).toBeNull();
+});
+
+it("prefetches near the end of List and deduplicates gestures without moving existing rows", async () => {
+  setup();
+  let finish!: (value: { items: CareerOsItem[]; next_cursor: string | null }) => void;
+  const calls: string[] = [];
+  ipc.api("GET", sourcePath, path => {
+    calls.push(path);
+    if (!path.includes("cursor=")) return { items: [source("one", "North")], next_cursor: "page2" };
+    return new Promise(resolve => { finish = resolve; });
+  });
+  render(tree());
+  await screen.findByRole("button", { name: "North Engineer" });
+  await userEvent.click(screen.getByRole("radio", { name: "List" }));
+  const list = screen.getByRole("region", { name: "Application list" });
+  Object.defineProperties(list, { scrollHeight: { configurable: true, value: 1500 }, clientHeight: { configurable: true, value: 300 } });
+  fireEvent.keyDown(screen.getByRole("searchbox"), { key: "End" });
+  fireEvent.wheel(list, { deltaY: 50 });
+  expect(calls).toHaveLength(1);
+  list.scrollTop = 800;
+  fireEvent.scroll(list);
+  fireEvent.wheel(list, { deltaY: 50 });
+  fireEvent.keyDown(list, { key: "PageDown" });
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  expect(calls).toHaveLength(2);
+  expect(within(list).getByText("North")).toBeVisible();
+  expect(screen.queryByText("Loading HubRuby applications…")).toBeNull();
+  await act(async () => finish({ items: [source("one", "North"), source("two", "West")], next_cursor: null }));
+  expect(within(list).getAllByText("North")).toHaveLength(1);
+  expect(within(list).getByText("West")).toBeVisible();
+  fireEvent.keyDown(list, { key: "End" });
+  expect(calls).toHaveLength(2);
+});
+
+it("drops old results and scroll demand when the List search changes", async () => {
+  setup();
+  let finish!: (value: { items: CareerOsItem[]; next_cursor: string | null }) => void;
+  const calls: string[] = [];
+  ipc.api("GET", sourcePath, path => {
+    calls.push(path);
+    if (path.includes("q=new")) return { items: [source("new", "New employer")], next_cursor: "new-next" };
+    if (path.includes("cursor=")) return new Promise(resolve => { finish = resolve; });
+    return { items: [source("one", "Initial")], next_cursor: "old-next" };
+  });
+  render(tree());
+  await screen.findByRole("button", { name: "Initial Engineer" });
+  await userEvent.click(screen.getByRole("radio", { name: "List" }));
+  const list = screen.getByRole("region", { name: "Application list" });
+  fireEvent.wheel(list, { deltaY: 80 });
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  const search = screen.getByRole("searchbox");
+  search.focus();
+  fireEvent.change(search, { target: { value: "new" } });
+  expect(await within(list).findByText("New employer")).toBeVisible();
+  await act(async () => finish({ items: [source("old", "Stale employer")], next_cursor: "another-old" }));
+  expect(screen.queryByText("Stale employer")).toBeNull();
+  expect(search).toHaveFocus();
+  expect(calls).toHaveLength(3);
+});
+
+it("preserves loaded cards and retries a failed next cursor on request", async () => {
+  setup();
+  let attempts = 0;
+  ipc.api("GET", sourcePath, path => {
+    if (!path.includes("cursor=")) return { items: [source("one", "North")], next_cursor: "p2" };
+    if (++attempts === 1) throw new Error("Temporary failure");
+    return { items: [source("next", "South")], next_cursor: null };
+  });
+  render(tree());
+  await screen.findByRole("button", { name: "North Engineer" });
+  const panel = screen.getByRole("group", { name: "Applied cards" });
+  fireEvent.keyDown(panel, { key: "End" });
+  const retry = await screen.findByRole("button", { name: "Retry HubRuby" });
+  expect(within(panel).getByText("North")).toBeVisible();
+  fireEvent.wheel(panel, { deltaY: 80 });
+  expect(attempts).toBe(1);
+  await userEvent.click(retry);
+  expect(await within(panel).findByRole("button", { name: "South Engineer" })).toBeVisible();
+  expect(attempts).toBe(2);
+});
 
 it("opens only the chosen linked role under its scope and shows the returned materials", async () => {
   setup();
