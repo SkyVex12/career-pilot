@@ -60,6 +60,7 @@ mod native {
         fn copilot_audio_free(value: *mut c_char);
         fn copilot_audio_start(
             microphone_uid: *const c_char,
+            system_audio: bool,
             context: *mut c_void,
             samples: unsafe extern "C" fn(*mut c_void, bool, *const f32, usize, u32, u16),
             error: unsafe extern "C" fn(*mut c_void, *const c_char),
@@ -195,11 +196,12 @@ mod native {
     }
     impl NativeCapture {
         fn start(
-            microphone: &DeviceInfo,
+            microphone: Option<&DeviceInfo>,
+            system_audio: bool,
             tx: SyncSender<Packet>,
             errors: Arc<Mutex<Option<String>>>,
         ) -> Result<Self, CaptureError> {
-            let uid = uid(microphone)?;
+            let uid = microphone.map(uid).transpose()?;
             let mut callbacks = Box::new(Callbacks {
                 microphone: Mutex::new(Frames::new(tx.clone(), true)),
                 system: Mutex::new(Frames::new(tx, false)),
@@ -210,7 +212,8 @@ mod native {
             // callbacks. A failed start also drains callbacks before returning NULL.
             let handle = unsafe {
                 copilot_audio_start(
-                    uid.as_ptr(),
+                    uid.as_ref().map_or(std::ptr::null(), |uid| uid.as_ptr()),
+                    system_audio,
                     (&mut *callbacks as *mut Callbacks).cast(),
                     on_samples,
                     on_error,
@@ -237,12 +240,32 @@ mod native {
         mic_id: Option<String>,
         output_id: Option<String>,
         changed_output: Option<bool>,
+        microphone: bool,
+        system_audio: bool,
         handle: Option<(JoinHandle<()>, SyncSender<()>)>,
         pub errors: Arc<Mutex<Option<String>>>,
     }
     impl DeviceSource {
         pub fn new(mic_id: Option<String>, output_id: Option<String>) -> Self {
-            Self { mic_id, output_id, changed_output: None, handle: None, errors: Arc::new(Mutex::new(None)) }
+            Self::for_check(mic_id, output_id, true, true)
+        }
+
+        /// Each Test button opens only its own devices and macOS permission prompt.
+        pub fn for_check(
+            mic_id: Option<String>,
+            output_id: Option<String>,
+            microphone: bool,
+            system_audio: bool,
+        ) -> Self {
+            Self {
+                mic_id,
+                output_id,
+                changed_output: None,
+                microphone,
+                system_audio,
+                handle: None,
+                errors: Arc::new(Mutex::new(None)),
+            }
         }
 
         /// The endpoint the user just chose must still be available at handoff.
@@ -257,6 +280,7 @@ mod native {
             self.stop();
             let (mic, output, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
             let changed_output = self.changed_output;
+            let (microphone, system_audio) = (self.microphone, self.system_audio);
             if let Ok(mut slot) = errors.lock() {
                 *slot = None;
             }
@@ -268,12 +292,15 @@ mod native {
                     let capture = (|| {
                         // Output still identifies playback/tone routing. SCK captures the
                         // system mix rather than a single physical output's loopback.
-                        find(output.as_deref(), true, changed_output == Some(true))?;
-                        NativeCapture::start(
-                            &find(mic.as_deref(), false, changed_output == Some(false))?,
-                            tx,
-                            errors,
-                        )
+                        if system_audio {
+                            find(output.as_deref(), true, changed_output == Some(true))?;
+                        }
+                        let mic = if microphone {
+                            Some(find(mic.as_deref(), false, changed_output == Some(false))?)
+                        } else {
+                            None
+                        };
+                        NativeCapture::start(mic.as_ref(), system_audio, tx, errors)
                     })();
                     match capture {
                         Ok(capture) => {

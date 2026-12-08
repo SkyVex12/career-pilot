@@ -292,10 +292,19 @@ pub(super) async fn answer(
 #[cfg(any(test, target_os = "macos"))]
 fn macos_cli_path(binary: &Path, inherited: &std::ffi::OsStr) -> Result<std::ffi::OsString, String> {
     // npm's wrapper uses /usr/bin/env node; Finder does not inherit the shell's Homebrew PATH.
+    // A link in ~/.local/bin can point into a version manager's global npm install.
+    // That install's bin directory contains the node needed by its own launcher.
+    let installed = binary.canonicalize().ok();
+    let npm_bin = installed.as_deref().and_then(|path| {
+        let modules = path.ancestors().find(|p| p.ends_with("lib/node_modules"))?;
+        let bin = modules.parent()?.parent()?.join("bin");
+        bin.join("node").is_file().then_some(bin)
+    });
     let bins = binary
         .parent()
         .map(Path::to_path_buf)
         .into_iter()
+        .chain(npm_bin)
         .chain(std::env::split_paths(inherited).filter(|dir| dir.is_absolute()))
         .chain([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
     std::env::join_paths(bins).map_err(|_| "Invalid CLI search path on this laptop.".into())
@@ -461,6 +470,27 @@ mod tests {
             result = diagnostic.failure(quota.into()) => assert_eq!(result, quota),
             () = std::future::ready(()) => panic!("a known provider error was delayed by stderr"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finder_can_run_an_npm_launcher_linked_from_a_version_manager() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let visible = home.path().join(".local/bin");
+        let prefix = home.path().join(".nvm/versions/node/example");
+        let package = prefix.join("lib/node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&visible).unwrap();
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::write(prefix.join("bin/node"), "").unwrap();
+        std::fs::write(package.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+        let binary = visible.join("claude");
+        symlink(package.join("cli.js"), &binary).unwrap();
+        let path = macos_cli_path(&binary, std::ffi::OsStr::new("/usr/bin")).unwrap();
+        let dirs = std::env::split_paths(&path).collect::<Vec<_>>();
+        assert_eq!(dirs[0], visible);
+        assert_eq!(dirs[1], prefix.canonicalize().unwrap().join("bin"));
     }
 
     #[test]

@@ -14,6 +14,8 @@ enum Cause {
     Permission,
     Unavailable,
     Network,
+    CliVersion,
+    NodeRuntime,
 }
 
 impl Cause {
@@ -23,27 +25,33 @@ impl Cause {
                 "The AI provider does not support the region it sees for the work laptop. If you use a VPN, check that its location matches your supported work location, then retry."
             }
             Self::Billing => {
-                "The AI provider reported a billing or spending limit. Check credits and spending limits for the work laptopÃ¢â‚¬â„¢s AI account before retrying."
+                "The AI provider reported a billing or spending limit. Check credits and spending limits for the work laptop’s AI account before retrying."
             }
             Self::Quota => {
-                "The work laptopÃ¢â‚¬â„¢s AI account has reached its usage limit. Check Usage for a reset time, or review the accountÃ¢â‚¬â„¢s limits before retrying."
+                "The work laptop’s AI account has reached its usage limit. Check Usage for a reset time, or review the account’s limits before retrying."
             }
             Self::Context => {
-                "This request exceeded the modelÃ¢â‚¬â„¢s context limit. Start a new question with a shorter prompt, or select a model with a larger context window."
+                "This request exceeded the model’s context limit. Start a new question with a shorter prompt, or select a model with a larger context window."
             }
             Self::Model => {
                 "The selected model or reasoning effort is unavailable for this AI account. Choose a supported model or the CLI default and send a new question."
             }
             Self::Rate => {
-                "The AI provider temporarily limited requests from the work laptop. Wait for the providerÃ¢â‚¬â„¢s retry window, then try again."
+                "The AI provider temporarily limited requests from the work laptop. Wait for the provider’s retry window, then try again."
             }
             Self::Auth => {
-                "The work laptopÃ¢â‚¬â„¢s AI sign-in was rejected. Open the selected AI on that laptop, sign in again, then retry."
+                "The work laptop’s AI sign-in was rejected. Open the selected AI on that laptop, sign in again, then retry."
             }
             Self::Permission => {
-                "The AI provider denied access. Check the work laptop accountÃ¢â‚¬â„¢s model permissions and your organizationÃ¢â‚¬â„¢s access settings, then retry."
+                "The AI provider denied access. Check the work laptop account’s model permissions and your organization’s access settings, then retry."
             }
             Self::Unavailable => "The AI provider is temporarily unavailable. Wait a moment and retry.",
+            Self::CliVersion => {
+                "The installed agent CLI does not recognize a required option. Update the CLI on the work laptop, then retry."
+            }
+            Self::NodeRuntime => {
+                "The installed agent CLI could not find Node.js. Repair its installation or install its native CLI on the work laptop, then reopen CoRuby."
+            }
             Self::Network => {
                 "The work laptop could not reach the AI provider. Check its network or proxy connection, then retry."
             }
@@ -127,6 +135,7 @@ fn classify(text: &str) -> Option<Cause> {
                 "modelnotfound",
                 "model_not_found",
                 "unsupported_model",
+                "model not found",
                 "unsupported reasoning effort",
                 "unsupported effort",
                 "does not support effort",
@@ -151,6 +160,7 @@ fn classify(text: &str) -> Option<Cause> {
                 "authentication_error",
                 "authentication_failed",
                 "invalid_api_key",
+                "cloud_credential_error",
                 "invalid api key",
                 "not logged in",
                 "unauthorized",
@@ -163,6 +173,7 @@ fn classify(text: &str) -> Option<Cause> {
             Cause::Permission,
             &[
                 "permission_error",
+                "oauth_org_not_allowed",
                 "permission_denied",
                 "permission denied",
                 "access denied",
@@ -177,6 +188,7 @@ fn classify(text: &str) -> Option<Cause> {
                 "serveroverloaded",
                 "overloaded_error",
                 "server_is_overloaded",
+                "server_error",
                 "service unavailable",
                 "internalservererror",
                 "service_unavailable_error",
@@ -261,7 +273,10 @@ pub(super) fn from_event(event: &Value) -> Option<&'static str> {
     } else {
         None
     };
-    direct.into_iter().chain(terminal).chain(flagged).min().map(Cause::guidance)
+    // The CLI can exit after a rejected subscription window, before it writes a result frame.
+    let rejected = (event["type"] == "rate_limit_event" && event["rate_limit_info"]["status"] == "rejected")
+        .then_some(Cause::Quota);
+    direct.into_iter().chain(terminal).chain(flagged).chain(rejected).min().map(Cause::guidance)
 }
 
 /// A reconnect cannot fix these explicit provider rejections. Generic 403/429 responses
@@ -273,9 +288,22 @@ pub(super) fn requires_account_action(guidance: &str) -> bool {
 /// A structured provider error already has its definitive, safe user-facing explanation.
 pub(super) fn is_guidance(text: &str) -> bool {
     use Cause::*;
-    [Region, Billing, Quota, Context, Model, Rate, Auth, Permission, Unavailable, Network]
-        .into_iter()
-        .any(|cause| cause.guidance() == text)
+    [
+        Region,
+        Billing,
+        Quota,
+        Context,
+        Model,
+        Rate,
+        Auth,
+        Permission,
+        Unavailable,
+        Network,
+        CliVersion,
+        NodeRuntime,
+    ]
+    .into_iter()
+    .any(|cause| cause.guidance() == text)
 }
 
 pub(super) fn from_diagnostic(text: &str) -> Option<&'static str> {
@@ -286,6 +314,21 @@ pub(super) fn from_diagnostic(text: &str) -> Option<&'static str> {
             return serde_json::from_str::<Value>(value).ok().and_then(|event| from_event(&event));
         }
         let lower = value.to_ascii_lowercase();
+        // An npm launcher can be found even when Finder does not have Node.js on its PATH.
+        if matches!(
+            lower.as_str(),
+            "env: node: no such file or directory"
+                | "/usr/bin/env: 'node': no such file or directory"
+                | "/usr/bin/env: ‘node’: no such file or directory"
+        ) {
+            return Some(Cause::NodeRuntime.guidance());
+        }
+        if lower.starts_with("not logged in") && lower.contains("/login") {
+            return Some(Cause::Auth.guidance());
+        }
+        if lower.starts_with("error: unknown option ") || lower.starts_with("error: unexpected argument ") {
+            return Some(Cause::CliVersion.guidance());
+        }
         let diagnostic = lower.starts_with("error")
             || lower.starts_with("api error")
             || lower.starts_with("http ")
@@ -308,6 +351,17 @@ mod tests {
         let denied = json!({"method":"turn/completed","params":{"turn":{"error":{"message":"Forbidden","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}}}}}});
         assert_eq!(from_event(&region), Some(Cause::Region.guidance()));
         assert_eq!(from_event(&denied), Some(Cause::Permission.guidance()));
+    }
+
+    #[test]
+    fn classifies_cli_launch_diagnostics_without_forwarding_unknown_arguments_or_paths() {
+        let options = "error: unknown option '--private-value'";
+        assert_eq!(from_diagnostic(options), Some(Cause::CliVersion.guidance()));
+        assert_eq!(
+            from_diagnostic("env: node: No such file or directory"),
+            Some(Cause::NodeRuntime.guidance())
+        );
+        assert_eq!(from_diagnostic("input: env: node: No such file or directory"), None);
     }
 
     #[test]

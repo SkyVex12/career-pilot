@@ -189,6 +189,8 @@ it("keeps a partial answer and lets the user revise a failed question without cl
 });
 
 it.each([
+  ["The work laptop\u00c3\u00a2\u00e2\u201a\u00ac\u00e2\u201e\u00a2s AI account has reached its usage limit.", "Usage limit reached"],
+  ["The work laptop\u00e2\u20ac\u2122s AI sign-in was rejected.", "Sign-in required"],
   ["The AI provider reported a billing or spending limit.", "Billing needs attention"],
   ["The work laptop’s AI sign-in was rejected.", "Sign-in required"],
   ["The AI provider denied access.", "Access denied"],
@@ -197,6 +199,28 @@ it.each([
 ])("keeps the provider's failure reason specific for %s", (error, title) => {
   const failure = chatFailure({ ...turn, response: { ...done, status: "failed", error } });
   expect(failure?.title).toBe(title);
+});
+
+it.each([
+  ["Claude Code exited before starting its response.", "Claude Code stopped"],
+  ["Claude Code closed the stream before finishing its answer.", "Claude Code stopped"],
+  ["The installed agent CLI does not recognize a required option.", "Agent update needed"],
+  ["The installed agent CLI could not find Node.js.", "Node.js unavailable"],
+])("directs recovery to the computer which ran Claude for %s", (error, title) => {
+  for (const local of [true, false]) {
+    const connector: WorkConnector = { ...laptop, agent: "claude", label: "Studio Mac", local };
+    const failure = chatFailure({ ...turn, connector, response: { ...done, status: "failed", error } });
+    expect(failure?.title).toBe(title);
+    expect(failure?.detail).toContain(local ? "this computer" : "Studio Mac");
+  }
+});
+
+it("shows the exit code of an interrupted remote Claude process", () => {
+  const connector: WorkConnector = { ...laptop, agent: "claude", label: "Studio Mac" };
+  const error = "Claude Code exited before starting its response. Exit code 1.";
+  const failure = chatFailure({ ...turn, connector, response: { ...done, status: "failed", error } });
+  expect(failure?.detail).toContain("Exit code 1.");
+  expect(failure?.detail).toContain("Studio Mac");
 });
 
 it("keeps a generic diagnostic as text and leaves retry available despite unrelated quota telemetry", async () => {

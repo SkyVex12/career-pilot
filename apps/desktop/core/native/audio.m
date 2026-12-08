@@ -60,6 +60,10 @@ static AudioDeviceID DeviceWithUID(NSString *uid, bool output) {
     }
     return kAudioObjectUnknown;
 }
+static NSDictionary *DeviceRow(NSString *uid, NSString *name, AudioDeviceID device, AudioDeviceID defaultDevice) {
+    // C comparisons box as NSNumber integers. The Rust device contract requires a JSON boolean.
+    return @{ @"id": [@"coreaudio:" stringByAppendingString:uid], @"name": name, @"is_default": device == defaultDevice ? @YES : @NO };
+}
 char *copilot_audio_devices(bool output) {
     @autoreleasepool {
         AudioDeviceID defaultDevice = DefaultDevice(output);
@@ -69,7 +73,7 @@ char *copilot_audio_devices(bool output) {
             NSString *uid = DeviceString(device, kAudioDevicePropertyDeviceUID);
             if (!uid) continue;
             NSString *name = DeviceString(device, kAudioObjectPropertyName) ?: uid;
-            [rows addObject:@{ @"id": [@"coreaudio:" stringByAppendingString:uid], @"name": name, @"is_default": @(device == defaultDevice) }];
+            [rows addObject:DeviceRow(uid, name, device, defaultDevice)];
         }
         NSData *json = [NSJSONSerialization dataWithJSONObject:rows options:0 error:nil];
         return strdup(json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String : "[]");
@@ -225,7 +229,7 @@ static BOOL MicrophonePermission(char **failure) {
         }
         if (allowed) return YES;
     }
-    Failure(failure, @"Allow Microphone access for Career Pilot in System Settings > Privacy & Security, then try again.");
+    Failure(failure, @"Allow Microphone access for CoRuby in System Settings > Privacy & Security, then try again.");
     return NO;
 }
 static AudioStreamBasicDescription PCM(double rate) {
@@ -241,98 +245,115 @@ static AudioStreamBasicDescription PCM(double rate) {
     return format;
 }
 
-void *copilot_audio_start(const char *microphoneUID, void *context, SamplesFn samples, ErrorFn error, char **failure) {
+static BOOL PrepareMicrophone(CopilotAudio *owner, const char *microphoneUID, AudioDeviceID *selected, char **failure) {
+    if (!MicrophonePermission(failure)) return NO;
+    NSString *uid = [NSString stringWithUTF8String:microphoneUID];
+    AudioDeviceID device = DeviceWithUID(uid, false);
+    if (device == kAudioObjectUnknown) { Failure(failure, @"The selected microphone is no longer connected. Choose an available microphone."); return NO; }
+    AudioObjectPropertyAddress rateProperty = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    Float64 rate = 48000;
+    UInt32 rateSize = sizeof(rate);
+    AudioObjectGetPropertyData(device, &rateProperty, 0, NULL, &rateSize, &rate);
+    if (!isfinite(rate) || rate < 8000 || rate > 192000) { Failure(failure, @"The microphone sample rate is not supported."); return NO; }
+    AudioStreamBasicDescription format = PCM(rate);
+    AudioQueueRef microphone = NULL;
+    OSStatus status = AudioQueueNewInputWithDispatchQueue(&microphone, &format, 0, owner.queue,
+        ^(AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *time, UInt32 packets, const AudioStreamPacketDescription *descriptions) {
+            if (!owner.active) return;
+            if (buffer->mAudioDataByteSize % sizeof(float) == 0) {
+                owner.samples(owner.context, true, buffer->mAudioData, buffer->mAudioDataByteSize / sizeof(float), (uint32_t)rate, 1);
+            }
+            if (owner.active) {
+                OSStatus enqueue = AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+                if (enqueue != noErr) [owner fail:Status(@"Microphone capture stopped", enqueue)];
+            }
+        });
+    owner.microphone = microphone;
+    if (status == noErr) {
+        CFStringRef nativeUID = (__bridge CFStringRef)uid;
+        status = AudioQueueSetProperty(microphone, kAudioQueueProperty_CurrentDevice, &nativeUID, sizeof(nativeUID));
+    }
+    for (int i = 0; status == noErr && i < 3; i++) {
+        AudioQueueBufferRef buffer = NULL;
+        // Twenty milliseconds per callback. AudioQueue converts the device to mono.
+        status = AudioQueueAllocateBuffer(microphone, (UInt32)(rate / 50) * sizeof(float), &buffer);
+        if (status == noErr) status = AudioQueueEnqueueBuffer(microphone, buffer, 0, NULL);
+    }
+    if (status != noErr) { Failure(failure, Status(@"Could not open the selected microphone", status)); return NO; }
+    *selected = device;
+    return YES;
+}
+
+static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block SCShareableContent *content = nil;
+    __block NSError *problem = nil;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *value, NSError *err) {
+        content = value; problem = err; dispatch_semaphore_signal(ready);
+    }];
+    if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait)) != 0) {
+        Failure(failure, @"System audio permission is still pending. Allow Screen Recording, then start the call again."); return NO;
+    }
+    SCDisplay *display = content.displays.firstObject;
+    for (SCDisplay *candidate in content.displays) if (candidate.displayID == CGMainDisplayID()) { display = candidate; break; }
+    if (!display) {
+        Failure(failure, problem ? [@"System audio needs Screen Recording permission: " stringByAppendingString:problem.localizedDescription] : @"No display is available for system audio capture.");
+        return NO;
+    }
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.capturesAudio = YES;
+    config.excludesCurrentProcessAudio = NO; // Preserve guest voice and audio-check tone capture.
+    config.sampleRate = 48000;
+    config.channelCount = 2;
+    // Only an audio output is registered; no screen frames leave this stream.
+    config.width = 2; config.height = 2;
+    config.minimumFrameInterval = CMTimeMake(1, 1);
+    config.showsCursor = NO;
+    owner.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:owner];
+    if (![owner.stream addStreamOutput:owner type:SCStreamOutputTypeAudio sampleHandlerQueue:owner.queue error:&problem]) {
+        Failure(failure, problem.localizedDescription); return NO;
+    }
+    SCStream *stream = owner.stream;
+    [stream startCaptureWithCompletionHandler:^(NSError *err) {
+        problem = err;
+        if (!owner.active && !err) [stream stopCaptureWithCompletionHandler:^(NSError *ignored) {}];
+        dispatch_semaphore_signal(ready);
+    }];
+    long startResult = dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait));
+    if (startResult != 0) {
+        // The completion may still write problem. Read it only after its signal.
+        Failure(failure, @"System audio capture timed out. Check Screen Recording permission and try again.");
+        return NO;
+    }
+    if (problem) {
+        Failure(failure, [@"Could not capture system audio: " stringByAppendingString:problem.localizedDescription]);
+        return NO;
+    }
+    return YES;
+}
+
+void *copilot_audio_start(const char *microphoneUID, bool systemAudio, void *context, SamplesFn samples, ErrorFn error, char **failure) {
     @autoreleasepool {
-        if (!microphoneUID || !context || !samples || !error) { Failure(failure, @"Invalid audio capture request."); return NULL; }
-        if (!MicrophonePermission(failure)) return NULL;
-        NSString *uid = [NSString stringWithUTF8String:microphoneUID];
-        AudioDeviceID device = DeviceWithUID(uid, false);
-        if (device == kAudioObjectUnknown) { Failure(failure, @"The selected microphone is no longer connected. Choose an available microphone."); return NULL; }
+        if ((!microphoneUID && !systemAudio) || !context || !samples || !error) {
+            Failure(failure, @"Invalid audio capture request."); return NULL;
+        }
         CopilotAudio *owner = [CopilotAudio new];
         owner.context = context; owner.samples = samples; owner.error = error;
         owner.queue = dispatch_queue_create("com.copilot.audio.capture", DISPATCH_QUEUE_SERIAL);
         owner.interleaved = [NSMutableData data];
         owner.active = YES;
-        AudioObjectPropertyAddress rateProperty = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-        Float64 rate = 48000;
-        UInt32 rateSize = sizeof(rate);
-        AudioObjectGetPropertyData(device, &rateProperty, 0, NULL, &rateSize, &rate);
-        if (!isfinite(rate) || rate < 8000 || rate > 192000) { Failure(failure, @"The microphone sample rate is not supported."); Stop(owner); return NULL; }
-        AudioStreamBasicDescription format = PCM(rate);
-        AudioQueueRef microphone = NULL;
-        OSStatus status = AudioQueueNewInputWithDispatchQueue(&microphone, &format, 0, owner.queue,
-            ^(AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *time, UInt32 packets, const AudioStreamPacketDescription *descriptions) {
-                if (!owner.active) return;
-                if (buffer->mAudioDataByteSize % sizeof(float) == 0) {
-                    owner.samples(owner.context, true, buffer->mAudioData, buffer->mAudioDataByteSize / sizeof(float), (uint32_t)rate, 1);
-                }
-                if (owner.active) {
-                    OSStatus enqueue = AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
-                    if (enqueue != noErr) [owner fail:Status(@"Microphone capture stopped", enqueue)];
-                }
-            });
-        owner.microphone = microphone;
-        if (status == noErr) {
-            CFStringRef nativeUID = (__bridge CFStringRef)uid;
-            status = AudioQueueSetProperty(microphone, kAudioQueueProperty_CurrentDevice, &nativeUID, sizeof(nativeUID));
-        }
-        for (int i = 0; status == noErr && i < 3; i++) {
-            AudioQueueBufferRef buffer = NULL;
-            // Twenty milliseconds per callback. AudioQueue converts the device to mono.
-            status = AudioQueueAllocateBuffer(microphone, (UInt32)(rate / 50) * sizeof(float), &buffer);
-            if (status == noErr) status = AudioQueueEnqueueBuffer(microphone, buffer, 0, NULL);
-        }
-        if (status != noErr) { Failure(failure, Status(@"Could not open the selected microphone", status)); Stop(owner); return NULL; }
-
-        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
-        __block SCShareableContent *content = nil;
-        __block NSError *problem = nil;
-        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *value, NSError *err) {
-            content = value; problem = err; dispatch_semaphore_signal(ready);
-        }];
-        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait)) != 0) {
-            Failure(failure, @"System audio permission is still pending. Allow Screen Recording, then start the call again."); Stop(owner); return NULL;
-        }
-        SCDisplay *display = content.displays.firstObject;
-        for (SCDisplay *candidate in content.displays) if (candidate.displayID == CGMainDisplayID()) { display = candidate; break; }
-        if (!display) {
-            Failure(failure, problem ? [@"System audio needs Screen Recording permission: " stringByAppendingString:problem.localizedDescription] : @"No display is available for system audio capture.");
+        AudioDeviceID device = kAudioObjectUnknown;
+        if ((microphoneUID && !PrepareMicrophone(owner, microphoneUID, &device, failure))
+            || (systemAudio && !StartSystemAudio(owner, failure))) {
             Stop(owner); return NULL;
         }
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
-        SCStreamConfiguration *config = [SCStreamConfiguration new];
-        config.capturesAudio = YES;
-        config.excludesCurrentProcessAudio = NO; // Preserve guest voice and audio-check tone capture.
-        config.sampleRate = 48000;
-        config.channelCount = 2;
-        // Only an audio output is registered; no screen frames leave this stream.
-        config.width = 2; config.height = 2;
-        config.minimumFrameInterval = CMTimeMake(1, 1);
-        config.showsCursor = NO;
-        owner.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:owner];
-        if (![owner.stream addStreamOutput:owner type:SCStreamOutputTypeAudio sampleHandlerQueue:owner.queue error:&problem]) {
-            Failure(failure, problem.localizedDescription); Stop(owner); return NULL;
-        }
-        SCStream *stream = owner.stream;
-        [stream startCaptureWithCompletionHandler:^(NSError *err) {
-            problem = err;
-            if (!owner.active && !err) [stream stopCaptureWithCompletionHandler:^(NSError *ignored) {}];
-            dispatch_semaphore_signal(ready);
-        }];
-        long startResult = dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait));
-        if (startResult != 0) {
-            // The completion may still write problem. Read it only after its signal.
-            Failure(failure, @"System audio capture timed out. Check Screen Recording permission and try again.");
-            Stop(owner); return NULL;
-        }
-        if (problem) {
-            Failure(failure, [@"Could not capture system audio: " stringByAppendingString:problem.localizedDescription]);
-            Stop(owner); return NULL;
-        }
-        status = AudioQueueStart(microphone, NULL);
-        if (status != noErr) { Failure(failure, Status(@"Could not start the microphone", status)); Stop(owner); return NULL; }
-        if (!MonitorMicrophone(owner, device)) {
-            Failure(failure, @"Could not monitor the microphone. Start the call again."); Stop(owner); return NULL;
+        if (owner.microphone) {
+            OSStatus status = AudioQueueStart(owner.microphone, NULL);
+            if (status != noErr) { Failure(failure, Status(@"Could not start the microphone", status)); Stop(owner); return NULL; }
+            if (!MonitorMicrophone(owner, device)) {
+                Failure(failure, @"Could not monitor the microphone. Start the call again."); Stop(owner); return NULL;
+            }
         }
         return (__bridge_retained void *)owner;
     }

@@ -249,18 +249,24 @@ def preview_generation(git: Git, current: dict, source: str, version: str) -> st
     return generation
 
 
-def live_preview(bucket: str, name: str) -> dict:
-    if name not in ("Copilot-universal.dmg", "Copilot-aarch64.dmg", "Copilot-x86_64.dmg"):
-        raise ValueError("Invalid Mac preview alias")
-    key = urllib.parse.quote("desktop/previews/" + name, safe="")
+def storage_object(bucket: str, key: str, generation: str | None = None) -> dict:
+    """Read public GCS metadata, or JSON bytes pinned to an observed object generation."""
     url = (
-        f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket, safe='')}/o/{key}"
+        "https://storage.googleapis.com/storage/v1/b/"
+        + urllib.parse.quote(bucket, safe="")
+        + "/o/"
+        + urllib.parse.quote(key, safe="")
     )
+    query = {"fields": "generation,metadata,md5Hash"}
+    if generation is not None:
+        if not generation.isdecimal():
+            raise ValueError("Invalid published GCS object generation")
+        query = {"alt": "media", "generation": generation}
     try:
-        with urllib.request.urlopen(url + "?fields=generation,metadata", timeout=20) as response:
-            return json.load(response)
+        with urllib.request.urlopen(url + "?" + urllib.parse.urlencode(query), timeout=20) as res:
+            return json.load(res)
     except urllib.error.HTTPError as error:
-        if error.code == 404:
+        if error.code == 404 and generation is None:
             return {"generation": "0"}
         raise
 
@@ -301,17 +307,18 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("b")
     a = sub.add_parser("preview-generation")
     a.add_argument("--bucket", required=True)
-    a.add_argument("--alias", required=True)
+    a.add_argument(
+        "--alias",
+        choices=("Copilot-universal.dmg", "Copilot-aarch64.dmg", "Copilot-x86_64.dmg"),
+        required=True,
+    )
     a.add_argument("--sha", required=True)
     a.add_argument("--version", required=True)
     args = parser.parse_args(argv)
 
     if args.command == "preview-generation":
-        print(
-            preview_generation(
-                Git(ROOT), live_preview(args.bucket, args.alias), args.sha, args.version
-            )
-        )
+        info = storage_object(args.bucket, "desktop/previews/" + args.alias)
+        print(preview_generation(Git(ROOT), info, args.sha, args.version))
         return 0
     if args.command == "newer":
         return 0 if newer(args.a, args.b) else 1

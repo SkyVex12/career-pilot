@@ -716,7 +716,7 @@ stops with a note and the app updates at once, in either mode.
 tests. To uninstall: Settings → Apps → Copilot Desktop → Uninstall; the sign-in stays in the Windows
 Credential Manager (`com.copilot.desktop` entries) until you sign out.
 
-**Installing on a Mac.** Download the Universal DMG, open it, and drag **Copilot Desktop** into **Applications**. The download serves the Apple-notarized release when available. Current previews are ad-hoc signed and macOS may show a Gatekeeper warning. [Download for Mac](https://coruby.xruby.tech/download/mac) · [Mac installation and permissions](docs/macos.md)
+**Installing on a Mac.** Download the Universal DMG, open it, and drag **Copilot Desktop** into **Applications**. The download serves the Apple-notarized release when available. Current previews are ad-hoc signed and macOS may show a Gatekeeper warning. To enable automatic updates, open **Settings**, then under **Updates** set **Install updates** to **By themselves**. [Download for Mac](https://coruby.xruby.tech/download/mac) · [Mac installation and permissions](docs/macos.md)
 
 ## Releasing the desktop app
 
@@ -751,14 +751,13 @@ git tag desktop-v0.2.0 origin/main && git push origin desktop-v0.2.0
 gh run watch $(gh run list --workflow release-desktop -L 1 --json databaseId -q '.[0].databaseId')
 ```
 
-Either way the Windows runner builds the installer with that version
-(`pnpm tauri build --features release`), signs it for the updater, and publishes to the public
-bucket `copilot-stage0-releases-career-pilot-512115`: `desktop/<version>/` (the installer and
-its signature, kept), `desktop/Copilot-setup.exe` (the download link) and, last,
-`desktop/latest.json`, the update manifest. It refuses to replace a `latest.json` that names a
-newer version. Installed apps find it at their next check (at start, then every four hours) and
-install it when no call is running ("Installing the desktop app"). Versions must go up (semver);
-a commit not on `main` builds but does not publish.
+The Windows and Mac runners build the same version and sign their update packages. The publisher
+uploads versioned packages and signatures under `desktop/<version>/` in
+`copilot-stage0-releases-career-pilot-512115`, then updates the download links and publishes
+`desktop/latest.json`. That manifest points Apple Silicon and Intel Macs to one Universal app
+archive. Publication checks the current version before advancing the feed. Installed apps check
+at startup and every four hours, and use the installation preference in Settings after a meeting
+ends. Only commits on `main` can be published.
 
 ### The minimum app version
 

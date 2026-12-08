@@ -15,7 +15,7 @@ use Command on Mac.
 
 Open the Universal DMG, drag **Copilot Desktop** into **Applications**, and launch it from there. The same download works on Apple Silicon and Intel. [Download CoRuby for Mac](https://coruby.xruby.tech/download/mac)
 
-The download endpoint selects the Apple Developer ID release when available. Until Apple signing and notarization are configured, it serves the ad-hoc signed preview. macOS may show a Gatekeeper warning for that build. To update a preview, download the current DMG and replace the app in Applications.
+The download endpoint selects the Apple Developer ID release when available. Until Apple signing and notarization are configured, it serves the ad-hoc signed preview. macOS may show a Gatekeeper warning for that build. To update an installed copy, open **Settings**, find **Updates**, and click **Check now**. With **Ask me first** selected, click **Update and restart** when the download finishes. For automatic installation, set **Install updates** to **By themselves**. CoRuby waits for your meeting to end before restarting. Older public previews displaying `0.0.0-ci` use the same update feed.
 
 ## Build on a Mac
 
@@ -40,8 +40,8 @@ MACOSX_DEPLOYMENT_TARGET=13.0 APPLE_SIGNING_IDENTITY=- pnpm tauri build \
 The DMG appears in `target/universal-apple-darwin/release/bundle/dmg/` at the repository root.
 Open it and drag Copilot Desktop into Applications, then launch from Applications. Preview
 bundles are ad-hoc signed, not notarized releases. If Gatekeeper rejects a downloaded
-preview, use a local build; do not disable system security. Previews embed the backend
-settings but do not produce signed updater archives.
+preview, use a local build. The manual build embeds the release backend and updater
+settings. Numbered releases also produce an update archive signed with CoRuby's updater key.
 
 Tauri automatically merges `src-tauri/tauri.macos.conf.json` on Mac. The bundle, Rust build,
 and Objective-C bridges all target macOS 13.0. Our bridges treat unguarded newer API use as
@@ -152,21 +152,22 @@ The public endpoint supports GET and HEAD. It redirects to the Universal DMG in 
 The preview also has a direct download alias in the release bucket. [Universal preview DMG](https://storage.googleapis.com/copilot-stage0-releases-career-pilot-512115/desktop/previews/Copilot-universal.dmg)
 
 The older `Copilot-aarch64.dmg` and `Copilot-x86_64.dmg` preview links remain aliases of the
-same Universal app. Immutable build paths retain the source commit and run ID. Preview
-publication never replaces the signed release links or `desktop/latest.json`.
+same Universal app. Immutable DMG paths retain the source commit and run ID. Manual preview
+builds publish the download aliases separately from the numbered release feed.
 
-Signed releases remain gated by `MACOS_RELEASE_ENABLED=true` and these repository secrets:
+Apple Developer ID releases use `MACOS_RELEASE_ENABLED=true` and these repository secrets:
 
 - `APPLE_CERTIFICATE`: base64 Developer ID Application certificate (`.p12`).
 - `APPLE_CERTIFICATE_PASSWORD` and `APPLE_SIGNING_IDENTITY`.
 - `APPLE_ID`, `APPLE_PASSWORD` (app-specific password), and `APPLE_TEAM_ID` for notarization.
-- `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` for updater signatures.
 
-The release workflow builds the same version as Windows, publishes `Copilot-universal.dmg`
-and compatibility download aliases, and maps both updater keys (`darwin-aarch64` and
-`darwin-x86_64`) to the same signed Universal `.app.tar.gz`. The manifest is published last.
-Keep the Mac release flag enabled once signed Mac releases are public so future manifests
-retain Mac entries. Apple signing/notarization and updater signing are separate requirements.
+Every numbered Mac release, including previews, uses `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` to sign its update archive. The release workflow
+builds the same version for Mac and Windows and uploads the installers and update assets
+before publishing the shared `desktop/latest.json`. Both `darwin-aarch64` and `darwin-x86_64`
+point to the same Universal `.app.tar.gz`. An installed copy verifies the archive and its
+signed version before installing it. Apple Developer ID signing and notarization govern
+the Gatekeeper checks for the app itself.
 
 References: [Tauri Mac bundles](https://v2.tauri.app/distribute/macos-application-bundle/),
 [Apple signing/notarization](https://v2.tauri.app/distribute/sign/macos/),

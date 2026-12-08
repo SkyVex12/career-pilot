@@ -1,7 +1,7 @@
 // Platform-specific desktop release bundles and the shared updater manifest.
 // config --version X [--platform windows-x86_64|darwin-aarch64|darwin-x86_64|darwin-universal]
 //   [--preview] [--out FILE]: write the Tauri release overlay (default: Windows).
-// manifest --version X [--platform ...] [--bundle-dir DIR] [--out DIR]: stage the
+// manifest --version X [--platform ...] [--bundle-dir DIR] [--out DIR] [--preview]: stage the
 //   installer, signed update archive, and one platform's latest.json.
 // merge --version X --out FILE MANIFEST...: combine platforms after all builds succeed.
 // See docs/macos.md for Apple signing and Universal Mac distribution.
@@ -70,7 +70,9 @@ function writeConfig(a) {
     version: v,
     bundle: {
       targets: mac ? ["app", "dmg"] : ["nsis"],
-      createUpdaterArtifacts: !a.preview,
+      // Unnumbered local/CI previews have no update to publish. Numbered Mac previews
+      // use the same updater key and version binding as a Developer ID build.
+      createUpdaterArtifacts: !a.preview || (mac && v !== "0.0.0-ci"),
       windows: {
         nsis: { installMode: "currentUser" },
         ...(process.env.WINDOWS_SIGN_COMMAND ? { signCommand: process.env.WINDOWS_SIGN_COMMAND } : {}),
@@ -101,17 +103,22 @@ function writeManifest(a) {
   const mac = target.startsWith("darwin-");
   const arch = target.slice("darwin-".length);
   const bundle = a["bundle-dir"] ? resolve(a["bundle-dir"]) : join(repo, "target", "release", "bundle", mac ? "macos" : "nsis");
-  const name = mac ? `Copilot-Desktop_${v}_${arch}.app.tar.gz` : installerName(v);
+  if (a.preview && (target !== "darwin-universal" || v === "0.0.0-ci")) fail("preview updater manifests require a numbered Universal Mac build");
+  const archiveArch = a.preview ? "universal-preview" : arch;
+  const name = mac ? `Copilot-Desktop_${v}_${archiveArch}.app.tar.gz` : installerName(v);
   const installer = join(bundle, mac ? "Copilot Desktop.app.tar.gz" : builtName(v));
   if (!existsSync(installer)) fail(`${installer} not found: build first`);
   if (!existsSync(`${installer}.sig`)) fail(`${installer}.sig not found: TAURI_SIGNING_PRIVATE_KEY was not set for the build`);
+  const signature = readFileSync(`${installer}.sig`, "utf8").trim();
+  if (!signature) fail(`${installer}.sig is empty`);
   const out = resolve(a.out ?? "dist-release");
   mkdirSync(join(out, v), { recursive: true });
   // <base>/<version>/Copilot-Desktop_<version>_x64-setup.exe(.sig), kept; <base>/Copilot-setup.exe,
   // the newest, for the download link; <base>/latest.json, written last.
   copyFileSync(installer, join(out, v, name));
   copyFileSync(`${installer}.sig`, join(out, v, `${name}.sig`));
-  if (mac) {
+  // The preview job stages the verified DMG and its receipt separately.
+  if (mac && !a.preview) {
     const dmgArch = arch === "x86_64" ? "x64" : arch;
     const dmg = join(dirname(bundle), "dmg", `Copilot Desktop_${v}_${dmgArch}.dmg`);
     if (!existsSync(dmg)) fail(`${dmg} not found: build the dmg bundle first`);
@@ -119,12 +126,12 @@ function writeManifest(a) {
     for (const alias of arch === "universal" ? ["universal", "aarch64", "x86_64"] : [arch]) {
       copyFileSync(dmg, join(out, `Copilot-${alias}.dmg`));
     }
-  } else {
+  } else if (!mac) {
     copyFileSync(installer, join(out, "Copilot-setup.exe"));
   }
   // Tauri updaters look up the running CPU, even when the archive is Universal.
   const targets = arch === "universal" ? ["darwin-aarch64", "darwin-x86_64"] : [target];
-  const entry = { signature: readFileSync(`${installer}.sig`, "utf8").trim(), url: `${baseUrl(cfg)}/${v}/${name}` };
+  const entry = { signature, url: `${baseUrl(cfg)}/${v}/${name}` };
   const manifest = {
     version: v,
     // --notes, or COPILOT_RELEASE_NOTES (release-desktop.yml: the merged pull requests' titles).

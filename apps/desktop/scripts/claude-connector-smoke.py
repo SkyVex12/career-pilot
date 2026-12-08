@@ -1,0 +1,195 @@
+"""Run CoRuby's native connector against the pinned Claude CLI and a loopback Messages endpoint."""
+
+import argparse
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+TEST = "work_connector::flow_test::claude_cli_streams_project_answer"
+
+
+def desktop_test_binary():
+    build = subprocess.run(
+        [
+            "cargo",
+            "test",
+            "-p",
+            "copilot-desktop",
+            "--lib",
+            "--locked",
+            "--no-run",
+            "--message-format=json",
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    for line in build.stdout.splitlines():
+        artifact = json.loads(line)
+        if (
+            artifact.get("reason") == "compiler-artifact"
+            and artifact["target"]["name"] == "copilot_desktop_lib"
+        ) and (executable := artifact.get("executable")):
+            return Path(executable)
+    raise RuntimeError("Cargo did not produce the desktop test executable.")
+
+
+@contextmanager
+def isolated_home():
+    temp = tempfile.TemporaryDirectory(prefix="coruby-claude-smoke-")
+    try:
+        yield temp.name
+    finally:
+        # A Windows native helper can briefly retain the scratch directory after the CLI exits.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                temp.cleanup()
+                break
+            except PermissionError:
+                if os.name != "nt" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
+
+def run_smoke(binary, test_binary):
+    with isolated_home() as directory:
+        home = Path(directory)
+        ack = home / "first-delta"
+        completed = threading.Event()
+
+        class Messages(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert self.path.split("?")[0] == "/v1/messages"
+                assert self.headers["x-api-key"] == "synthetic-key"
+                assert request["stream"]
+                assert not request.get("tools")
+                assert request["model"].startswith("claude-sonnet-")
+                assert request["output_config"]["effort"] == "low"
+                prompt = json.dumps(request["messages"])
+                assert "Which module runs the canary?" in prompt
+                assert "The canary runs in the synthetic rollout module." in prompt
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                def event(kind, **fields):
+                    payload = json.dumps({"type": kind, **fields})
+                    self.wfile.write(f"event: {kind}\ndata: {payload}\n\n".encode())
+                    self.wfile.flush()
+
+                event(
+                    "message_start",
+                    message={
+                        "id": "msg_synthetic",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": request["model"],
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 10, "output_tokens": 0},
+                    },
+                )
+                event("content_block_start", index=0, content_block={"type": "text", "text": ""})
+                event(
+                    "content_block_delta",
+                    index=0,
+                    delta={"type": "text_delta", "text": "From the "},
+                )
+                # CoRuby must publish the first delta before the provider sends its final event.
+                deadline = time.monotonic() + 10
+                while not ack.exists() and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                if not ack.exists():
+                    raise AssertionError("The connector did not publish the first partial answer.")
+                event(
+                    "content_block_delta", index=0, delta={"type": "text_delta", "text": "fixture."}
+                )
+                event("content_block_stop", index=0)
+                event(
+                    "message_delta",
+                    delta={"stop_reason": "end_turn", "stop_sequence": None},
+                    usage={"output_tokens": 3},
+                )
+                event("message_stop")
+                completed.set()
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Messages) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            env = {
+                k: os.environ[k]
+                for k in ("PATH", "SystemRoot", "WINDIR", "COMSPEC", "PROCESSOR_ARCHITECTURE")
+                if k in os.environ
+            }
+            env.update(
+                {
+                    "PATH": str(binary.parent) + os.pathsep + env["PATH"],
+                    "HOME": directory,
+                    "USERPROFILE": directory,
+                    "TMPDIR": directory,
+                    "TEMP": directory,
+                    "TMP": directory,
+                    "APPDATA": str(home / "roaming"),
+                    "LOCALAPPDATA": str(home / "local"),
+                    "CLAUDE_CONFIG_DIR": str(home / "claude"),
+                    "ANTHROPIC_API_KEY": "synthetic-key",
+                    "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "DISABLE_TELEMETRY": "1",
+                    "OTEL_SDK_DISABLED": "true",
+                    "CORUBY_TEST_PARTIAL_ACK": str(ack),
+                }
+            )
+            # The Windows CLI requires Git Bash even when all tools are disabled.
+            if (
+                os.name == "nt"
+                and (bash := Path(os.environ["PROGRAMFILES"]) / "Git/bin/bash.exe").is_file()
+            ):
+                env["CLAUDE_CODE_GIT_BASH_PATH"] = str(bash)
+            try:
+                version = subprocess.check_output(
+                    [binary, "--version"], cwd=directory, env=env, timeout=15, text=True
+                )
+                if version.split()[0] != "2.1.220":
+                    raise RuntimeError(f"Unexpected Claude Code version: {version.strip()}")
+                if Path(binary).name not in ("claude", "claude.exe"):
+                    raise ValueError(
+                        "Pass the native claude or claude.exe binary to exercise discovery."
+                    )
+                subprocess.run(
+                    [test_binary, "--ignored", "--exact", TEST, "--nocapture"],
+                    cwd=directory,
+                    env=env,
+                    timeout=45,
+                    check=True,
+                )
+                if not completed.is_set():
+                    raise RuntimeError(
+                        "The native test did not complete the expected loopback request."
+                    )
+            finally:
+                server.shutdown()
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("claude_binary", type=Path)
+    cli.add_argument(
+        "--test-binary", type=Path, help="Use an already-built copilot_desktop_lib test executable."
+    )
+    args = cli.parse_args()
+    run_smoke(
+        args.claude_binary.resolve(strict=True),
+        (args.test_binary or desktop_test_binary()).resolve(strict=True),
+    )

@@ -98,6 +98,9 @@ pub(crate) fn open(app: &AppHandle) -> Result<(), String> {
     if crate::shutdown::busy(app) {
         return Ok(());
     }
+    // AppKit can hide the entire application independently of its individual windows.
+    #[cfg(target_os = "macos")]
+    app.show().map_err(|error| error.to_string())?;
     let live = app
         .try_state::<crate::AppState>()
         .is_some_and(|state| state.engine.lock().unwrap().is_some() || state.seat.lock().unwrap().is_some());

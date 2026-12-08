@@ -113,6 +113,50 @@ async fn terminal_only_and_failed_claude_results_do_not_fabricate_progress() {
     assert!(!meeting.has_changed().unwrap());
 }
 
+#[tokio::test]
+async fn claude_preserves_a_reported_failure_when_it_exits_without_a_result() {
+    let (updates, meeting) = watch::channel(super::usage::Progress::default());
+    let failures = [
+        (
+            json!({"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"private detail"}]}}),
+            "sign-in",
+        ),
+        (
+            json!({"type":"stream_event","event":{"type":"error","error":{"type":"permission_error","message":"region is restricted"}}}),
+            "region",
+        ),
+        (
+            json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}}),
+            "usage limit",
+        ),
+    ];
+    for (failure, cause) in failures {
+        let bytes = lines(&[failure]);
+        let error = read_claude(&mut &bytes[..], &updates).await.unwrap_err();
+        assert!(error.contains(cause), "{error}");
+        assert!(!error.contains("private detail"));
+        assert!(meeting.borrow().text.is_empty());
+    }
+    let empty = read_claude(&mut &b""[..], &updates).await.unwrap_err();
+    assert_eq!(empty, "Claude Code exited before starting its response.");
+    let partial = json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Unfinished"}}});
+    assert!(
+        read_claude(&mut &lines(&[partial])[..], &updates).await.unwrap_err().contains("before finishing")
+    );
+    assert_eq!(meeting.borrow().text, "Unfinished");
+}
+
+#[tokio::test]
+async fn allowed_quota_warnings_and_transient_errors_do_not_override_a_completed_answer() {
+    let (updates, _) = watch::channel(super::usage::Progress::default());
+    let transcript = lines(&[
+        json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}),
+        json!({"type":"assistant","error":"rate_limit","message":{"content":[]}}),
+        json!({"type":"result","subtype":"success","is_error":false,"result":"Recovered."}),
+    ]);
+    assert_eq!(read_claude(&mut &transcript[..], &updates).await.unwrap(), "Recovered.");
+}
+
 #[test]
 fn filters_configured_mcp_servers_and_requires_isolation_of_user_execution_settings() {
     let layers = |config: Value| json!({"config": {"mcp_servers":{"fixture":{"command":"example"}}}, "layers":[{"name":{"type":"user"}, "config":config}]});

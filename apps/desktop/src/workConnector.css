@@ -61,6 +61,7 @@
 .project-chat .project-chat-auto { display: inline-flex; align-items: center; gap: 6px; width: fit-content; color: var(--chat-muted); font-size: var(--text-xs); cursor: pointer; }
 .project-chat-auto input { width: 14px; height: 14px; margin: 0; accent-color: var(--chat-ink); }
 .project-chat-hint, .project-chat-phase { color: var(--chat-muted); font-size: var(--text-xs); }
+.project-chat-route { overflow-wrap: anywhere; }
 .project-chat-feed { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: thin; padding: 16px 14px 18px; }
 .project-chat-empty { min-height: 124px; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 9px; color: var(--chat-muted); }
 .project-chat-empty h3 { margin: 0; font: 650 var(--text-md)/1.35 var(--font); color: var(--chat-fg); }

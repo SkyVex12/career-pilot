@@ -3,6 +3,10 @@ name: desktop-macos
 on:
   workflow_dispatch:
     inputs:
+      verify_public_update:
+        description: Verify only that the archived 0.0.0-ci Mac app updates from the production feed (main only)
+        type: boolean
+        default: false
       mobile_ios:
         description: Validate only the unsigned mobile iOS simulator app (no desktop packaging or publication)
         type: boolean
@@ -25,21 +29,56 @@ on:
         description: Published desktop version to build as an ad-hoc signed preview
         type: string
         default: ""
+    secrets:
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_SIGNING_IDENTITY:
+        required: false
+      APPLE_ID:
+        required: false
+      APPLE_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
 permissions:
   contents: read
 defaults:
   run:
     shell: bash
 jobs:
+  public-update:
+    name: update the archived Mac app from production
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.verify_public_update &&
+      github.ref == 'refs/heads/main' && github.event.repository.fork == false
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - name: Check dispatch options
+        if: inputs.mobile_ios || inputs.source_run_id != ''
+        run: |
+          echo "::error::Run the public update check as the only selected mode."
+          exit 1
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify the published automatic update
+        run: python3 apps/desktop/scripts/macos-updater-smoke.py --public-preview
   mobile-ios:
-    if: github.event_name == 'workflow_dispatch' && inputs.mobile_ios == true
+    if: github.event_name == 'workflow_dispatch' && inputs.mobile_ios == true && inputs.verify_public_update != true
     uses: ./.github/workflows/mobile.yml
     with:
       ios_simulator: true
       native_apk: false
   build:
     name: macOS (Universal)
-    if: inputs.source_run_id == '' && inputs.mobile_ios != true
+    if: inputs.source_run_id == '' && inputs.mobile_ios != true && inputs.verify_public_update != true
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -67,6 +106,25 @@ jobs:
           # Only main builds update the shared dependency cache.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
+      - name: Check desktop layout in the system WKWebView
+        id: workspace-layout
+        working-directory: apps/desktop
+        timeout-minutes: 7
+        run: |
+          pnpm build
+          python3 -m http.server 18751 --bind 127.0.0.1 --directory dist >"$RUNNER_TEMP/workspace-layout-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:18751/ -o /dev/null
+          swift scripts/workspace-webkit.swift http://127.0.0.1:18751/ "$RUNNER_TEMP/workspace-layout"
+      - name: Save macOS layout measurements and screenshots
+        if: always() && steps.workspace-layout.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-layout-macos
+          path: ${{ runner.temp }}/workspace-layout
+          if-no-files-found: warn
+          retention-days: 14
       - name: Frontend and packaging tests
         run: pnpm --filter @copilot/desktop test
       - name: Check native bridge syntax and macOS 13 availability
@@ -80,8 +138,26 @@ jobs:
               apps/desktop/src-tauri/native/screen.m \
               apps/desktop/src-tauri/native/capture_mask.m
           done
+      - name: Check Core Audio device data and independent input and output access
+        run: |
+          xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 apps/desktop/core/native/audio-checks.m \
+            -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio \
+            -framework CoreMedia -framework CoreGraphics -framework ScreenCaptureKit -o "$RUNNER_TEMP/audio-checks"
+          "$RUNNER_TEMP/audio-checks"
       - name: Native Rust tests (also compiles the Apple bridges)
         run: cargo test -p copilot-client -p copilot-desktop --lib --locked
+      - name: Verify Project AI with Claude Code 2.1.220
+        timeout-minutes: 5
+        run: |
+          case "$(uname -m)" in
+            arm64) arch=arm64 ;;
+            x86_64) arch=x64 ;;
+            *) exit 1 ;;
+          esac
+          pkg="@anthropic-ai/claude-code-darwin-$arch"
+          dir="$RUNNER_TEMP/coruby-claude-smoke"
+          npm install --prefix "$dir" --no-save --ignore-scripts --no-audit --no-fund "$pkg@2.1.220"
+          python3 apps/desktop/scripts/claude-connector-smoke.py "$dir/node_modules/$pkg/claude"
       - name: Configure bundle and updater
         working-directory: apps/desktop
         env:
@@ -98,11 +174,15 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
-          for key in CERT IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID UPDATER_KEY; do
+          for key in CERT IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
             [ -n "${!key}" ] || { echo "::error::Missing Mac release credential: $key"; exit 1; }
           done
+      - name: Check updater signing key for numbered builds
+        if: inputs.version != '' || inputs.preview_version != ''
+        env:
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: test -n "$UPDATER_KEY" || { echo "::error::Missing TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
       - name: Build app and DMG
         working-directory: apps/desktop
         env:
@@ -113,13 +193,16 @@ jobs:
           APPLE_ID: ${{ inputs.version != '' && secrets.APPLE_ID || '' }}
           APPLE_PASSWORD: ${{ inputs.version != '' && secrets.APPLE_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ inputs.version != '' && secrets.APPLE_TEAM_ID || '' }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.version != '' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.version != '' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          SIGN_UPDATER: ${{ inputs.version != '' || inputs.preview_version != '' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ (inputs.version != '' || inputs.preview_version != '') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (inputs.version != '' || inputs.preview_version != '') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
           if [ "$RELEASE" != true ]; then
             # Tauri treats present-but-empty credentials as signing/notarization requests.
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          if [ "$SIGN_UPDATER" != true ]; then
             unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
           fi
           pnpm tauri build --target universal-apple-darwin --features release --config src-tauri/tauri.release.conf.json
@@ -127,6 +210,7 @@ jobs:
         working-directory: apps/desktop
         env:
           SIGNED_RELEASE: ${{ inputs.version != '' }}
+          SIGNED_UPDATER: ${{ inputs.version != '' || inputs.preview_version != '' }}
         run: |
           shopt -s nullglob
           dmgs=(../../target/universal-apple-darwin/release/bundle/dmg/*.dmg)
@@ -143,15 +227,41 @@ jobs:
           fi
           node scripts/macos-bundle.mjs verify --app "$app" --version "$VERSION" \
             --dmg "${dmgs[0]}" --sha "$(git rev-parse HEAD)" --out ../../dist-preview/verification.json
+          if [ "$SIGNED_UPDATER" = true ]; then
+            archive="../../target/universal-apple-darwin/release/bundle/macos/Copilot Desktop.app.tar.gz"
+            test -s "$archive.sig"
+            unpacked=$(mktemp -d "$RUNNER_TEMP/updater-app.XXXXXX")
+            tar -xzf "$archive" -C "$unpacked"
+            codesign --verify --deep --strict "$unpacked/Copilot Desktop.app"
+            diff -qr "$app/Contents" "$unpacked/Copilot Desktop.app/Contents"
+          fi
           cp "${dmgs[0]}" ../../dist-preview/
           hdiutil detach "$mount" -quiet
           trap - EXIT
-      - name: Package release files
-        if: inputs.version != ''
+      - name: Reopen the background app through macOS Launch Services
         working-directory: apps/desktop
+        timeout-minutes: 4
         run: |
-          node scripts/release.mjs manifest --version "$VERSION" --platform darwin-universal --bundle-dir ../../target/universal-apple-darwin/release/bundle/macos --out ../../dist-release
-          mv ../../dist-release/latest.json ../../dist-release/manifest-darwin-universal.json
+          bundle="Copilot Desktop.app"
+          installed="$RUNNER_TEMP/workspace-reopen/$bundle"
+          mkdir -p "$RUNNER_TEMP/workspace-reopen"
+          ditto "../../target/universal-apple-darwin/release/bundle/macos/$bundle" "$installed"
+          swift scripts/macos-reopen.swift "$installed"
+      - name: Verify an installed Mac preview updates and relaunches
+        working-directory: apps/desktop
+        timeout-minutes: 25
+        run: python3 scripts/macos-updater-smoke.py
+      - name: Stage signed Mac update
+        if: inputs.version != '' || inputs.preview_version != ''
+        working-directory: apps/desktop
+        env:
+          PREVIEW: ${{ inputs.preview_version != '' }}
+        run: |
+          out=../../dist-release
+          mode=()
+          if [ "$PREVIEW" = true ]; then out=../../dist-preview; mode=(--preview); fi
+          node scripts/release.mjs manifest --version "$VERSION" --platform darwin-universal --bundle-dir ../../target/universal-apple-darwin/release/bundle/macos --out "$out" "${mode[@]}"
+          mv "$out/latest.json" "$out/manifest-darwin-universal.json"
       - uses: actions/upload-artifact@v4
         if: inputs.version != ''
         with:
@@ -184,14 +294,13 @@ jobs:
   publish-preview:
     name: publish Mac preview downloads
     needs: build
-    # A release consumes its own build. Main may also promote a verified manual build.
+    # Numbered releases publish the Mac and Windows artifacts together in release-desktop.
     if: >-
-      !cancelled() && inputs.mobile_ios != true && inputs.version == '' &&
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.mobile_ios != true &&
+      inputs.verify_public_update != true &&
+      inputs.version == '' && inputs.preview_version == '' && github.ref == 'refs/heads/main' &&
       github.event.repository.fork == false &&
-      ((inputs.preview_version != '' && needs.build.result == 'success' &&
-        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/desktop-v'))) ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-        (needs.build.result == 'success' || (inputs.source_run_id != '' && needs.build.result == 'skipped'))))
+      (needs.build.result == 'success' || (inputs.source_run_id != '' && needs.build.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -204,7 +313,6 @@ jobs:
     env:
       SHA: ${{ inputs.sha || github.sha }}
       SOURCE_RUN_ID: ${{ inputs.source_run_id || github.run_id }}
-      RELEASE_PREVIEW: ${{ inputs.preview_version || '' }}
       BUCKET: ${{ vars.GCP_RELEASES_BUCKET }}
       RELEASE_ACCOUNT: ${{ vars.GCP_RELEASE_SERVICE_ACCOUNT }}
       IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -227,14 +335,6 @@ jobs:
         with:
           github-token: ${{ github.token }}
           script: |
-            // The reusable release job consumes the successful build in this same run.
-            // Separately dispatched source_run_id promotions require the checks below.
-            if (process.env.RELEASE_PREVIEW) {
-              core.setOutput('run_id', String(context.runId));
-              core.setOutput('sha', process.env.SHA);
-              core.setOutput('attempt', String(process.env.GITHUB_RUN_ATTEMPT));
-              return;
-            }
             const rawRunId = process.env.SOURCE_RUN_ID;
             if (!/^[1-9][0-9]*$/.test(rawRunId) || !Number.isSafeInteger(Number(rawRunId))) {
               throw new Error('source_run_id must be a positive numeric Actions run ID');
@@ -290,10 +390,8 @@ jobs:
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
-          version=()
-          if [ -n "$RELEASE_PREVIEW" ]; then version=(--version "$RELEASE_PREVIEW"); fi
           node apps/desktop/scripts/macos-bundle.mjs preview \
-            --artifacts dist-preview --sha "$SOURCE_SHA" --out publish-preview "${version[@]}"
+            --artifacts dist-preview --sha "$SOURCE_SHA" --version 0.0.0-ci --out publish-preview
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -305,30 +403,10 @@ jobs:
           SOURCE_RUN_ID: ${{ steps.source.outputs.run_id }}
           SOURCE_ATTEMPT: ${{ steps.source.outputs.attempt }}
         run: |
-          base="gs://$BUCKET/desktop/previews"
-          source="$SOURCE_SHA/$SOURCE_RUN_ID-$SOURCE_ATTEMPT"
-          for dmg in publish-preview/Copilot-*.dmg; do
-            gcloud storage cp --cache-control="public, max-age=31536000, immutable" \
-              "$dmg" "$base/$source/$(basename "$dmg")"
-          done
-          for arch in aarch64 x86_64 universal; do
-            name="Copilot-$arch.dmg"
-            version="${RELEASE_PREVIEW:-0.0.0-ci}"
-            generation=$(python3 scripts/desktop_release.py preview-generation \
-              --bucket "$BUCKET" --alias "$name" --sha "$SOURCE_SHA" --version "$version")
-            if [ "$generation" = skip ]; then
-              echo "- A newer $name is already published. [Download this build](https://storage.googleapis.com/$BUCKET/desktop/previews/$source/$name)." >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
-            gcloud storage cp --if-generation-match="$generation" --cache-control="no-cache, max-age=0" \
-              --custom-metadata="source-sha=$SOURCE_SHA,preview-version=$version" "publish-preview/$name" "$base/$name"
-            {
-              echo "- [Download $name](https://storage.googleapis.com/$BUCKET/desktop/previews/$name)"
-              echo "  ([this build](https://storage.googleapis.com/$BUCKET/desktop/previews/$source/$name))"
-            } >> "$GITHUB_STEP_SUMMARY"
-          done
+          python3 scripts/publish_desktop.py preview --directory publish-preview --bucket "$BUCKET" \
+            --sha "$SOURCE_SHA" --version 0.0.0-ci --run "$SOURCE_RUN_ID-$SOURCE_ATTEMPT"
           {
-            echo
-            echo "Universal macOS 13+ preview from commit $SOURCE_SHA (Apple Silicon and Intel); ad-hoc signed, not notarized."
-            echo "The signed updater manifest and release download links are unchanged."
+            echo "### Verified Universal Mac preview"
+            echo "Built from commit $SOURCE_SHA for Apple Silicon and Intel on macOS 13 or newer."
+            echo "[Download this build](https://storage.googleapis.com/$BUCKET/desktop/previews/$SOURCE_SHA/$SOURCE_RUN_ID-$SOURCE_ATTEMPT/Copilot-universal.dmg)"
           } >> "$GITHUB_STEP_SUMMARY"
