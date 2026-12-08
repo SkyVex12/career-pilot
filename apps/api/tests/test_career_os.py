@@ -1797,6 +1797,7 @@ async def test_legacy_preview_stays_passive_until_direct_mock_start(
         mock = await api.client.post("/v1/practice/sessions", headers=h, json=body)
         assert mock.status_code == 202, mock.text
     hydrated = (await api.client.get(local, headers=h)).json()
+    assert hydrated["session_setup_eligible"] is False
     assert hydrated["jd_text"] == fake.apps["u1"]["app_acme_1"]["job_description"]["text"]
     assert hydrated["resume"]["status"] == "extracting"
     assert sum(c.endswith("/resume-file") for c in fake.calls) == 1
@@ -1964,3 +1965,100 @@ async def test_sparse_legacy_search_for_a_managed_owner_reconciles_matches_witho
     # An absent remote row could be a renamed match or a withdrawn role. Defer
     # to full compatibility reconciliation instead of assuming a membership.
     assert (await search("Local")).status_code == 501
+
+
+async def test_preview_dates_and_real_selection(api: Api, fake: FakeCareerOs) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    remote = fake.apps["u1"]["app_acme_1"]["application"]
+    remote.update(created_at="2020-02-03T10:00:00Z", updated_at="2021-03-04T12:00:00Z")
+    url = "/v1/career-os/applications/app_acme_1/open"
+
+    async def browse(**options: Any) -> dict[str, Any]:
+        response = await api.client.post(url, headers=h, json={"user_id": "u1", **options})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    role = await browse(preview_only=True)
+    assert role["session_setup_eligible"] is False
+    assert (role["created_at"], role["updated_at"]) == (
+        "2020-02-03T10:00:00+00:00",
+        "2021-03-04T12:00:00+00:00",
+    )
+    assert (await browse())["updated_at"] == role["updated_at"]
+    assert (await browse())["career_os"]["pulled_at"] == (await browse())["career_os"]["pulled_at"]
+    remote.update(role="Updated upstream", updated_at=None)
+    refreshed = await browse()
+    assert refreshed["role"] == "Updated upstream"
+    assert refreshed["updated_at"] == role["created_at"]
+    native = "/v1/applications/" + role["id"]
+    edited = (
+        await api.client.patch(native, headers=h, json={"stage": "offer", "note": "Saved locally"})
+    ).json()
+    assert edited["updated_at"] > role["updated_at"]
+    assert (
+        await api.client.patch(native, headers=h, json={"stage": "offer", "note": "Saved locally"})
+    ).json()["updated_at"] == edited["updated_at"]
+    assert (await browse())["updated_at"] == edited["updated_at"]
+    assert (await browse())["stage"] == "offer"
+    assert (await browse())["session_setup_eligible"] is False
+    listed = (await api.client.get("/v1/career-os/applications", headers=h)).json()["items"][0]
+    assert listed["updated_at"] == edited["updated_at"]
+    for warm in ({}, {"preparation_context": "mock"}):
+        response = await api.client.patch(
+            native, headers=h, json={"prepare_for_session": True, **warm}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["session_setup_eligible"] is False
+    assert (
+        await api.client.patch(
+            native, headers=h, json={"prepare_for_session": True, "preparation_context": "real"}
+        )
+    ).json()["session_setup_eligible"] is True
+    assert (await browse())["updated_at"] == edited["updated_at"]
+    assert (await browse())["session_setup_eligible"] is True
+
+
+async def test_repair_keeps_historic_explicit_import(api: Api, fake: FakeCareerOs) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    url = "/v1/career-os/applications/app_acme_1/open"
+    initial = (await api.client.post(url, headers=h, json={"user_id": "u1"})).json()
+    key = uuid.UUID(initial["id"])
+    await api.admin.execute(
+        "update app.applications set requires_setup_selection=false,career_os_baseline=null,"
+        "source_clock_verified=false,pulled_at=now(),updated_at=now(),created_at=now() where id=$1",
+        key,
+    )
+    for _ in range(2):
+        result = await api.client.post(url, headers=h, json={"user_id": "u1"})
+        assert result.status_code == 200, result.text
+        assert result.json()["session_setup_eligible"] is True
+        assert result.json()["created_at"] == initial["created_at"]
+    fake.apps["u1"]["app_acme_1"]["application"]["role"] = "Edited upstream"
+    assert (await api.client.post(url, headers=h, json={"user_id": "u1"})).json()[
+        "session_setup_eligible"
+    ] is True
+
+
+@pytest.mark.parametrize("updated", [None, "2020-03-04T12:00:00Z"])
+async def test_unknown_source_creation_never_displays_import_time(
+    api: Api, fake: FakeCareerOs, updated: str | None
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    fake.apps["u1"]["app_acme_1"]["application"].update(created_at=None, updated_at=updated)
+    response = await api.client.post(
+        "/v1/career-os/applications/app_acme_1/open", headers=headers, json={"user_id": "u1"}
+    )
+    assert response.status_code == 200, response.text
+    role = response.json()
+    assert role["created_at"] is None
+    assert role["updated_at"] == ("2020-03-04T12:00:00+00:00" if updated else None)
+    roles = (await api.client.get("/v1/applications", headers=headers)).json()["applications"]
+    assert [(a["created_at"], a["updated_at"]) for a in roles] == [(None, role["updated_at"])]
+    changed = await api.client.patch(
+        "/v1/applications/" + role["id"], headers=headers, json={"note": "Deliberate edit"}
+    )
+    assert changed.json()["created_at"] is None
+    assert changed.json()["updated_at"]

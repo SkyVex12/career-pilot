@@ -28,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from copilot_api import links
+from copilot_api.application_setup import select_for_real_setup
 from copilot_api.careeros_signin import CareerOsSignIn
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.links import ACCOUNT_TYPES
@@ -456,6 +457,7 @@ async def search(
         async with svc.tx(home) as conn:
             for r in await conn.fetch(
                 "select a.id, career_os_application_id, career_os_hash, pulled_at, updated_at,"
+                " tracker_edited_at,"
                 " career_os_baseline as baseline, career_os_stage_override, company, role, stage,"
                 " p.board_id as tracker_board_id, p.list_id as tracker_list_id"
                 " from app.applications a"
@@ -486,6 +488,7 @@ def summary_out(
     item: dict[str, Any] = {k: raw.get(k) for k in (
         "id", "company", "role", "stage", "source_site", "url", "created_at", "updated_at",
         "resume")}  # fmt: skip
+    item["updated_at"] = item["updated_at"] or item["created_at"]
     item["user"] = user_out(obj(raw.get("user"))) if raw.get("user") else None
     item["profile_id"] = None if home is None else str(home.user_id)
     if include_board:
@@ -495,6 +498,10 @@ def summary_out(
         )
     item["pulled"] = None
     if here is not None:
+        local_edit = here["tracker_edited_at"]
+        upstream_date = source_time(item["updated_at"]) or source_time(item["created_at"])
+        if local_edit and (not upstream_date or local_edit > upstream_date):
+            item["updated_at"] = local_edit.isoformat()
         tracker = _merge_source(here, {k: item[k] for k in ("company", "role", "stage")})
         if include_board:
             placement = stored_placement(here)
@@ -507,7 +514,7 @@ def summary_out(
             tracker["tracker_placement"] = placement if valid else None
         item["pulled"] = {
             "application_id": str(here["id"]),
-            "pulled_at": here["pulled_at"].isoformat(),
+            "pulled_at": here["pulled_at"].isoformat() if here["pulled_at"] else None,
             "changed": here["career_os_hash"] != raw.get("content_hash")
             or bool(obj(here["baseline"]).get("resume_pending")),
             "tracker": tracker,
@@ -570,7 +577,7 @@ async def status(cos_id: str, svc: SvcDep, account: AccountDep, user: UserDep) -
         raise await remote_failed(svc, account, e, token) from e
     return {
         "changed": detail.get("content_hash") != row["career_os_hash"],
-        "pulled_at": row["pulled_at"].isoformat(),
+        "pulled_at": row["pulled_at"].isoformat() if row["pulled_at"] else None,
         "updated_at": obj(detail.get("application")).get("updated_at"),
     }
 
@@ -622,7 +629,7 @@ def _merge_source(row: Any, incoming: dict[str, Any]) -> dict[str, Any]:
     baseline = row["baseline"]
     # Old clients recorded the import time and the last local edit, but no per-field
     # baseline. An untouched legacy copy can safely follow upstream in full.
-    if baseline is None and row["updated_at"] <= row["pulled_at"]:
+    if baseline is None and row["pulled_at"] and row["updated_at"] <= row["pulled_at"]:
         merged = incoming
     else:
         merged = {
@@ -699,6 +706,16 @@ async def read_application(
         return summary, True
 
 
+def source_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
 async def materialize_application(
     cos_id: str,
     svc: Services,
@@ -746,6 +763,9 @@ async def materialize_application(
         raise HTTPException(502, "HubRuby sent an application this app cannot store") from e
     except CareerOsError as e:
         raise await remote_failed(svc, account, e, token) from e
+    upstream = obj(detail.get("application"))
+    source_created = source_time(upstream.get("created_at"))
+    source_updated = source_time(upstream.get("updated_at")) or source_created
     owner = obj(detail.get("user"))
     if app.id != cos_id or not owner.get("id"):
         raise HTTPException(502, "HubRuby returned an unexpected application or owner")
@@ -844,12 +864,43 @@ async def materialize_application(
             "select pg_advisory_xact_lock(hashtextextended($1,0))", f"hubruby-applications:{uid}"
         )
         existing = await conn.fetchrow(
-            "select id, career_os_hash, career_os_baseline as baseline, updated_at, pulled_at,"
+            "select id,career_os_hash,career_os_baseline as baseline,created_at,updated_at,"
+            "pulled_at,"
+            " tracker_edited_at,source_clock_verified,source_creation_known,"
+            " requires_setup_selection,"
             " career_os_stage_override, company, role, url, source_site, stage, note, jd_text"
             " from app.applications"
             " where career_os_application_id=$1 for update",
             cos_id,
         )
+        # Separate provenance from the import clock. Older imports used the instant of
+        # browsing for both business dates. An edit after that import is still provable.
+        local_edit = None
+        if existing is not None:
+            local_edit = existing["tracker_edited_at"]
+            if (
+                local_edit is None
+                and not existing["source_clock_verified"]
+                and existing["pulled_at"]
+                and existing["updated_at"] > existing["pulled_at"]
+            ):
+                # A source can itself publish future dates. Only infer an old local edit
+                # while the record has never been assigned its source's business clock.
+                local_edit = existing["updated_at"]
+        record_updated = (
+            max(source_updated, local_edit)
+            if source_updated and local_edit
+            else source_updated or local_edit
+        )
+        clock_known = source_updated is not None
+        if (
+            existing is not None
+            and not existing["requires_setup_selection"]
+            and (
+                existing["baseline"] is None or obj(existing["baseline"]).get("legacy_setup_import")
+            )
+        ):
+            baseline["legacy_setup_import"] = "1"
         if expected_local_id is not None and (
             existing is None or existing["id"] != expected_local_id
         ):
@@ -874,6 +925,34 @@ async def materialize_application(
                 )
             )
         ):
+            # Correct historical preview timestamps on the first authoritative unchanged
+            # read. A stale concurrent snapshot must never overwrite newer source metadata.
+            if (
+                existing["career_os_hash"] == content_hash
+                and (source_created or source_updated)
+                and (
+                    not existing["source_clock_verified"]
+                    or (
+                        source_created
+                        and (
+                            not existing["source_creation_known"]
+                            or source_created != existing["created_at"]
+                        )
+                    )
+                    or (record_updated and record_updated != existing["updated_at"])
+                )
+            ):
+                await conn.execute(
+                    "update app.applications set created_at=coalesce($2,created_at),"
+                    " updated_at=coalesce($3,updated_at),tracker_edited_at=$4,"
+                    " source_clock_verified=true,"
+                    " source_creation_known=source_creation_known or $2 is not null"
+                    " where id=$1",
+                    existing["id"],
+                    source_created,
+                    record_updated,
+                    local_edit,
+                )
             # A newer concurrent open wins. Repeated opens do not enqueue work, fetch
             # another résumé file, or replace a field the person edited in CoRuby.
             if (
@@ -896,13 +975,18 @@ async def materialize_application(
             app_id = uuid7()
             await conn.execute(
                 "insert into app.applications (id,user_id,company,role,url,source_site,stage,note,"
-                " jd_text,career_os_application_id,career_os_hash,pulled_at)"
-                " values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,now())",
+                " jd_text,career_os_application_id,career_os_hash,pulled_at,created_at,"
+                "updated_at,source_clock_verified,source_creation_known)"
+                " values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,now(),coalesce($12,now()),"
+                "coalesce($13,$12,now()),$14,$12 is not null)",
                 app_id,
                 uid,
                 *fields.values(),
                 cos_id,
                 content_hash,
+                source_created,
+                record_updated,
+                clock_known,
             )
         else:
             app_id = existing["id"]
@@ -926,12 +1010,20 @@ async def materialize_application(
                 prior = cast(dict[str, str] | None, existing["baseline"]) or {}
             await conn.execute(
                 "update app.applications set company=$2,role=$3,url=$4,source_site=$5,stage=$6,"
-                " note=$7,jd_text=$8,career_os_hash=$9,pulled_at=now(),updated_at=now(),"
+                " note=$7,jd_text=$8,career_os_hash=$9,pulled_at=now(),"
+                " created_at=coalesce($11,created_at),"
+                " updated_at=coalesce($12,updated_at),tracker_edited_at=$13,"
+                " source_clock_verified=source_clock_verified or $14,"
+                " source_creation_known=source_creation_known or $11 is not null,"
                 " career_os_stage_override=career_os_stage_override and $10 where id=$1",
                 app_id,
                 *fields.values(),
                 content_hash,
                 selected is not None,
+                source_created,
+                record_updated,
+                local_edit,
+                clock_known,
             )
         # Retain the last usable document/pairing when only an optional attachment fails.
         old_resume = obj(existing["baseline"]).get("resume_id", "") if existing else ""
@@ -964,6 +1056,7 @@ async def materialize_application(
             "update app.applications set career_os_baseline=$2::jsonb where id=$1", app_id, baseline
         )
         if selected is None and include_materials:  # Explicit legacy pull requested preparation.
+            await select_for_real_setup(conn, uid, account.user_id, app_id)
             await enqueue_packs(svc, conn, uid, app_id)
         if selected is None and resume and resume[1]:
             await svc.extract_resume(conn, uid, resume[0], resume[1])

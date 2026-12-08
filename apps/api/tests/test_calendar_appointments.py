@@ -1,6 +1,7 @@
 """CoRuby appointments work without a provider grant and follow the owner's login."""
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -224,3 +225,129 @@ async def test_all_day_appointment_keeps_local_dates_and_invalid_setups_are_atom
     assert event["all_day"]
     assert UUID(event["instance_id"])
     assert (await ok(api, home, "GET", ROOT + "/events"))["items"][0]["start"] == body["start"]
+
+
+async def test_saved_calendar_recovers_without_a_call_only_for_its_actor(api: Api) -> None:
+    owner, home = api.user()
+    peer, other = api.user()
+    for header in (home, other):
+        await ok(api, header, "GET", "/v1/me")
+    person = str(uuid4())
+    profile = await profiles.ensure(api.svc.pool, Principal(owner, "", None), person, "Shared")
+    await profiles.ensure(api.svc.pool, Principal(peer, "", None), person, "Shared")
+    working = {**home, "X-Copilot-Profile": str(profile)}
+    colleague = {**other, "X-Copilot-Profile": str(profile)}
+    role = (
+        await api.client.post(
+            "/v1/applications",
+            headers=working,
+            json={"company": "Cedar", "role": "Designer", "jd_text": "Design accessible software."},
+        )
+    ).json()
+    key = role["id"]
+    slot = uuid4()
+
+    async def eligible(header) -> bool:
+        rows = (await ok(api, header, "GET", "/v1/applications"))["applications"]
+        return next(item["session_setup_eligible"] for item in rows if item["id"] == key)
+
+    assert not await eligible(working)
+    await ok(
+        api,
+        working,
+        "PUT",
+        f"{ROOT}/appointments/{slot}",
+        json={**schedule(), "call_context": {"mode": "interview", "application_id": key}},
+    )
+    assert await eligible(working)
+    assert not await eligible(colleague)
+    await api.admin.execute(
+        "delete from app.application_setup_selections where application_id=$1", key
+    )
+    await api.admin.execute(
+        "update app.calendar_appointment_setups set setup_recovery_after='-infinity' where"
+        " appointment_id=$1",
+        slot,
+    )
+    assert not await eligible(colleague)
+    assert await eligible(working)
+    assert await api.admin.fetchval(
+        "select setup_recovery_after='infinity' from app.calendar_appointment_setups where"
+        " appointment_id=$1",
+        slot,
+    )
+    assert not await eligible(colleague)
+    # A damaged old private receipt must never block the ordinary workspace catalog.
+    await api.admin.execute(
+        "update app.calendar_appointment_setups set context_enc='invalid',"
+        "setup_recovery_after='-infinity' where appointment_id=$1",
+        slot,
+    )
+    assert await eligible(working)
+    assert await api.admin.fetchval(
+        "select setup_recovery_after>now() and setup_recovery_after<'infinity' from"
+        " app.calendar_appointment_setups where appointment_id=$1",
+        slot,
+    )
+
+
+async def test_historic_provider_occurrence_and_series_recover_their_setup(api: Api) -> None:
+    owner, home = api.user()
+    await ok(api, home, "GET", "/v1/me")
+    provider = uuid4()
+    await api.admin.execute(
+        "insert into app.calendar_connections(id,user_id,profile_id,provider)"
+        " values($1,$2,$2,'google')",
+        provider,
+        owner,
+    )
+    selected = []
+    for kind in ("occurrence", "series"):
+        response = await api.client.post(
+            "/v1/applications",
+            headers=home,
+            json={"company": "Cedar", "role": kind, "jd_text": "Synthetic role"},
+        )
+        assert response.status_code == 201, response.text
+        role = response.json()
+        assert not role["session_setup_eligible"]
+        selected.append(role["id"])
+        identity = uuid4()
+        target = {"mode": "interview", "application_id": role["id"]}
+        # Earlier occurrences stored the application_id at the top level.
+        payload = {"application_id": role["id"]} if kind == "occurrence" else target
+        async with api.svc.tx(Principal(owner, "", None)) as conn:
+            aad = (
+                "calendar_meeting_context"
+                if kind == "occurrence"
+                else "calendar_meeting_context:series"
+            )
+            sealed, version = await api.svc.crypto.encrypt(
+                conn, owner, aad, str(identity), json.dumps(payload)
+            )
+            if kind == "occurrence":
+                await conn.execute(
+                    "insert into app.calendar_meeting_context"
+                    "(id,user_id,profile_id,connection_id,calendar_id,instance_id,"
+                    "context_enc,key_version,setup_recovery_after)"
+                    " values($1,$2,$2,$3,'calendar','event',$4,$5,'-infinity')",
+                    identity,
+                    owner,
+                    provider,
+                    sealed,
+                    version,
+                )
+            else:
+                await conn.execute(
+                    "insert into app.calendar_series_setup"
+                    "(id,account_id,profile_id,connection_id,calendar_id,series_id,"
+                    "context_enc,key_version,setup_recovery_after)"
+                    " values($1,$2,$2,$3,'calendar','series',$4,$5,'-infinity')",
+                    identity,
+                    owner,
+                    provider,
+                    sealed,
+                    version,
+                )
+    roles = (await ok(api, home, "GET", "/v1/applications"))["applications"]
+    assert sorted(a["id"] for a in roles if a["session_setup_eligible"]) == sorted(selected)
