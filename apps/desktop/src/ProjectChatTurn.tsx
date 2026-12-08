@@ -1,0 +1,96 @@
+import { useEffect, useRef, useState } from "react";
+import { CodeAnswer } from "./CodeAnswer";
+import { COPIED_MS, copyText } from "./follow";
+import type { ChatTurn, ProjectChatStore } from "./projectChatSession";
+import { IconButton } from "./ui";
+import { Icon } from "./ui/Icon";
+import { createWorkQuestion, getWorkQuestion } from "./workConnector";
+
+/** One window submits and reads a turn. Other windows render its shared progress. */
+export function ProjectChatDelivery({ store, turn, accountScope }: {
+  store: ProjectChatStore; turn: ChatTurn; accountScope?: string;
+}) {
+  // The component is keyed by job and retry. Progress must not restart its POST.
+  const initial = useRef(turn).current;
+  useEffect(() => {
+    let active = true;
+    let accepted = Boolean(initial.response);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function run() {
+      try {
+        const result = accepted
+          ? await getWorkQuestion(initial.connector.id, initial.jobId, accountScope)
+          : await createWorkQuestion(initial.connector.id, initial.jobId, initial.question, accountScope, initial.options);
+        if (!active) return;
+        accepted = true;
+        store.received(initial.key, initial.jobId, result);
+        if (result.status === "running" || result.status === "queued") {
+          timer = setTimeout(() => void run(), initial.connector.supports_streaming ? 400 : 1500);
+        }
+      } catch (cause) {
+        if (active) store.failed(initial.key, initial.jobId, cause instanceof Error ? cause.message : String(cause));
+      }
+    }
+    void run();
+    return () => { active = false; clearTimeout(timer); };
+  }, [initial, accountScope, store]);
+  return null;
+}
+
+// File references name paths on the paired machine. Keep them readable without
+// creating an external URL or a local filesystem link from agent-generated text.
+function fileReferences(answer: string) {
+  return [...new Set(answer.match(/(?:[\w@.+-]+\/)*[\w@+-]+(?:\.[\w-]+)+(?:#L|:)\d+(?:-(?:L)?\d+)?\b/g) ?? [])];
+}
+
+export function ProjectChatTurn({ turn, onReply, onRetry, activeReply }: {
+  turn: ChatTurn; onReply: () => void; onRetry: () => void; activeReply: boolean;
+}) {
+  const [copyState, setCopyState] = useState<"" | "copied" | "failed">("");
+  useEffect(() => {
+    if (!copyState) return;
+    const timer = setTimeout(() => setCopyState(""), COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [copyState]);
+  const response = turn.response;
+  const status = response?.status;
+  const complete = status === "completed";
+  const failed = Boolean(turn.error) || status === "failed" || status === "expired";
+  const answer = complete ? response?.answer : response?.partial_answer;
+  const source = turn.source === "meeting" ? "Meeting question" : "You";
+  const label = turn.connector.agent === "claude" ? "Claude Code" : "Codex";
+  const references = complete && answer ? fileReferences(answer) : [];
+  const meta = [response?.model ?? turn.options?.model, response?.effort ?? turn.options?.effort].filter(Boolean).join(" · ");
+  const phase = turn.error || response?.error || (status === "expired" ? "The question expired before the work laptop answered."
+    : status === "failed" ? "The work laptop could not answer this question."
+    : status === "queued" ? "Waiting for the work laptop…" : status === "running"
+      ? answer ? "Answering…" : "Checking the project…" : complete ? "Answer ready" : "Sending…");
+  return (
+    <article className="project-chat-turn" data-project-turn={turn.key}>
+      <div className="project-chat-question">
+        <span className="project-chat-byline"><Icon name={turn.source === "meeting" ? "mic" : "user"} size={13} />{source}</span>
+        <p>{turn.question}</p>
+      </div>
+      <section className="project-chat-answer" aria-label={label + " answer"}>
+        <div className="project-chat-byline">
+          <span className="project-chat-ai-mark"><Icon name="code" size={14} /></span>
+          <strong>{label}</strong>
+          {meta && <small>{meta}</small>}
+          {complete && answer && <IconButton label={copyState === "copied" ? "Copied answer" : "Copy answer"}
+            size="sm" icon={<Icon name={copyState === "copied" ? "check" : "copy"} size={14} />}
+            onClick={() => { void copyText(answer).then(ok => setCopyState(ok ? "copied" : "failed")); }} />}
+        </div>
+        {answer && <div className="project-chat-body" aria-live="off"><CodeAnswer text={answer} streaming={!complete && !failed} /></div>}
+        <div className={complete ? "project-chat-sr" : failed ? "project-chat-error" : "project-chat-phase"} role="status">{phase}</div>
+        {copyState === "failed" && <small role="status">Couldn’t copy. Select the answer to copy it.</small>}
+        {references.length > 0 && <details className="project-chat-sources">
+          <summary><Icon name="files" size={13} />{references.length === 1 ? "1 source reference" : references.length + " source references"}</summary>
+          <ul>{references.map(ref => <li key={ref}><code>{ref}</code></li>)}</ul>
+        </details>}
+        {failed && <button className="project-chat-text-btn" type="button" onClick={onRetry}><Icon name="refresh" size={13} />Retry</button>}
+        {complete && turn.connector.supports_model_settings && <button className="project-chat-text-btn" type="button"
+          aria-pressed={activeReply} onClick={onReply}><Icon name="restore" size={13} />Follow up</button>}
+      </section>
+    </article>
+  );
+}

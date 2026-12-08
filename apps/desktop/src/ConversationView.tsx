@@ -7,6 +7,8 @@ import { CodeAnswer } from "./CodeAnswer";
 import { shotTitle } from "./CodingBar";
 import { api } from "./api";
 import { Follower } from "./follow";
+import { Icon } from "./ui/Icon";
+import { canAskProject } from "./useProjectSidebar";
 import { PaneDivider } from "./PaneDivider";
 import { useSentShots } from "./sentShots";
 import { conversation, isScreenQuestion, type ConversationItem, type PassView, type QuestionView, type SessionView } from "./session";
@@ -43,6 +45,7 @@ export function ConversationView({
   textScale,
   live,
   onExpand,
+  onAskProject,
   ratings,
   emptyAnswers,
   emptyTranscript,
@@ -62,6 +65,7 @@ export function ConversationView({
   textScale: number;
   live: boolean;
   onExpand?: (id: string) => void;
+  onAskProject?: (q: QuestionView, trigger: HTMLButtonElement) => void;
   ratings?: Record<string, "up" | "down" | null>;
   emptyAnswers: string;
   emptyTranscript: string;
@@ -75,7 +79,7 @@ export function ConversationView({
   const scale = { "--ov-scale": textScale } as CSSProperties;
   const nowId = live ? (questions[questions.length - 1]?.id ?? null) : null;
   const card = (q: QuestionView) => (
-    <QuestionCard key={q.id} q={q} now={q.id === nowId} compact={compact} onExpand={onExpand} past={ratings !== undefined} readOnly={readOnly} />
+    <QuestionCard key={q.id} q={q} now={q.id === nowId} compact={compact} onExpand={onExpand} onAskProject={onAskProject} past={ratings !== undefined} readOnly={readOnly} />
   );
   const answersList = (list: QuestionView[]) =>
     list.length === 0 ? (
@@ -304,6 +308,7 @@ const QuestionCard = memo(function QuestionCard({
   now,
   compact,
   onExpand,
+  onAskProject,
   past,
   readOnly = false,
 }: {
@@ -314,6 +319,7 @@ const QuestionCard = memo(function QuestionCard({
   now: boolean;
   compact: boolean;
   onExpand?: (id: string) => void;
+  onAskProject?: (q: QuestionView, trigger: HTMLButtonElement) => void;
   /** A past call (History): nothing can be asked any more. */
   past: boolean;
 }) {
@@ -345,10 +351,17 @@ const QuestionCard = memo(function QuestionCard({
 
   return (
     <article className={cx("card", now ? "is-now" : "is-earlier", q.speculative && "is-speculative")} data-q={q.id} aria-label={`${now ? "Now: " : ""}${q.text}`}>
-      <p className="question">
-        {q.text}
-        {q.speculative && <span className="ui-visually-hidden"> (still listening)</span>}
-      </p>
+      <div className="ov-question-heading">
+        <p className="question">
+          {q.text}
+          {q.speculative && <span className="ui-visually-hidden"> (still listening)</span>}
+        </p>
+        {!readOnly && !past && onAskProject && canAskProject(q) && (
+          <button type="button" className="project-card-action" onClick={event => onAskProject(q, event.currentTarget)}>
+            <Icon name="code" size={14} />Ask Project AI
+          </button>
+        )}
+      </div>
       {screen && <ShotStrip questionId={q.id} />}
       {q.screen && <ScreenTasks reading={q.screen} />}
 

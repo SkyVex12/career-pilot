@@ -4,7 +4,8 @@ import { WorkConnectorAsk } from "../src/WorkConnectorAsk";
 import { WorkConnectorSettings } from "../src/WorkConnectorSettings";
 import * as transport from "../src/workConnector";
 
-vi.mock("../src/workConnector", () => ({
+vi.mock("../src/workConnector", async importOriginal => ({
+  ...await importOriginal<typeof import("../src/workConnector")>(),
   listWorkConnectors: vi.fn(),
   removeWorkConnector: vi.fn(),
   createWorkQuestion: vi.fn(),
@@ -12,6 +13,7 @@ vi.mock("../src/workConnector", () => ({
   getWorkConnectorStatus: vi.fn(),
   chooseWorkProject: vi.fn(),
   enableWorkConnector: vi.fn(),
+  updateWorkConnectorSettings: vi.fn(),
   disableWorkConnector: vi.fn(),
 }));
 
@@ -68,15 +70,41 @@ describe("work laptop connection", () => {
     vi.mocked(transport.enableWorkConnector).mockResolvedValue(connected);
     vi.mocked(transport.disableWorkConnector).mockResolvedValue(disconnected);
     render(<WorkConnectorSettings />);
+    expect(await screen.findByRole("combobox", { name: "Model" })).toHaveTextContent(/Sol/i);
+    expect(screen.getByRole("combobox", { name: "Reasoning effort" })).toHaveTextContent("Low");
     fireEvent.change(await screen.findByLabelText("Local AI"), { target: { value: "claude" } });
+    expect(screen.getByRole("combobox", { name: "Model" })).toHaveTextContent(/Sonnet/i);
+    expect(screen.getByRole("combobox", { name: "Reasoning effort" })).toHaveAccessibleDescription(/Older models may require CLI effort default/);
+    fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
+    fireEvent.click(screen.getByRole("option", { name: /Haiku/i }));
     fireEvent.click(screen.getByRole("button", { name: "Choose project folder" }));
     await screen.findByText("/work/orders");
     fireEvent.click(screen.getByRole("button", { name: "Connect this project" }));
     await screen.findByRole("button", { name: "Disconnect this project" });
-    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ projectPath: "/work/orders", provider: "claude", label: "Work laptop" });
+    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ projectPath: "/work/orders", provider: "claude", label: "Work laptop", model: "haiku", effort: "low" });
     fireEvent.click(screen.getByRole("button", { name: "Disconnect this project" }));
     await screen.findByRole("button", { name: "Connect this project" });
     expect(transport.disableWorkConnector).toHaveBeenCalledOnce();
+  });
+
+  it("saves an existing connection's model defaults without disconnecting, retaining edits on a failed save", async () => {
+    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
+    const save = vi.mocked(transport.updateWorkConnectorSettings)
+      .mockRejectedValueOnce(new Error("Work laptop is offline"))
+      .mockResolvedValueOnce({ ...connected, model: null, effort: "medium" });
+    render(<WorkConnectorSettings />);
+    expect(await screen.findByRole("combobox", { name: "Model" })).toHaveTextContent("CLI model default");
+    expect(screen.getByRole("button", { name: "Save defaults" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("combobox", { name: "Reasoning effort" }));
+    fireEvent.click(screen.getByRole("option", { name: "Medium" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save defaults" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Work laptop is offline");
+    expect(screen.getByRole("combobox", { name: "Reasoning effort" })).toHaveTextContent("Medium");
+    fireEvent.click(screen.getByRole("button", { name: "Save defaults" }));
+    expect(await screen.findByText("Defaults saved.")).toBeVisible();
+    expect(save).toHaveBeenCalledWith({ model: null, effort: "medium" });
+    expect(screen.getByRole("button", { name: "Save defaults" })).toBeDisabled();
+    expect(transport.disableWorkConnector).not.toHaveBeenCalled();
   });
 
   it("retries with the same question ID after an uncertain submission", async () => {

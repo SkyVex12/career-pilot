@@ -2784,6 +2784,7 @@ pub fn run() {
             work_connector::work_connector_status,
             work_connector::work_connector_choose_project,
             work_connector::work_connector_enable,
+            work_connector::work_connector_update_settings,
             work_connector::work_connector_disable,
             open_xruby_website,
             open_calendar_authorization,

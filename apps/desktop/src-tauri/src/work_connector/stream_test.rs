@@ -1,0 +1,147 @@
+use super::agent::{AgentSettings, Provider};
+use super::stream::{isolated_thread_config, read_claude, read_codex};
+use serde_json::{Value, json};
+use tokio::io::{AsyncWriteExt, BufReader, duplex, sink};
+use tokio::sync::watch;
+
+fn lines(values: &[Value]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for value in values {
+        serde_json::to_writer(&mut bytes, value).unwrap();
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+/// The producer waits for the native observer before sending the terminal event. A final-only
+/// parser (or a leaked thinking delta) cannot satisfy this handshake.
+#[tokio::test]
+async fn claude_publishes_answer_text_while_the_session_is_open() {
+    let delta = |kind: &str, text: &str| json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":kind,"text":text}}});
+    let (mut provider, socket) = duplex(2048);
+    let (updates, mut meeting) = watch::channel(String::new());
+    let producer = async {
+        provider
+            .write_all(&lines(&[delta("thinking_delta", "private reasoning"), delta("text_delta", "Early")]))
+            .await
+            .unwrap();
+        meeting.changed().await.unwrap();
+        assert_eq!(*meeting.borrow_and_update(), "Early");
+        provider
+            .write_all(&lines(&[
+                delta("text_delta", " text."),
+                json!({"type":"result","is_error":false,"subtype":"success","result":"Early text."}),
+            ]))
+            .await
+            .unwrap();
+    };
+    let mut reader = BufReader::new(socket);
+    let (_, answer) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(producer, read_claude(&mut reader, &updates))
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.unwrap(), "Early text.");
+}
+
+fn codex_event(method: &str, params: Value) -> Value {
+    let mut event = json!({"method":method, "params":params});
+    event["params"]["threadId"] = json!("thread-1");
+    event
+}
+
+#[tokio::test]
+async fn codex_publishes_answer_deltas_before_completion_and_skips_commentary() {
+    let item = |method: &str, id: &str, phase: &str| {
+        codex_event(method, json!({"item":{"type":"agentMessage","phase":phase,"id":id}}))
+    };
+    let delta =
+        |id: &str, text: &str| codex_event("item/agentMessage/delta", json!({"itemId":id,"delta":text}));
+    let (mut provider, socket) = duplex(4096);
+    let (updates, mut meeting) = watch::channel(String::new());
+    let producer = async {
+        provider
+            .write_all(&lines(&[
+                item("item/started", "c", "commentary"),
+                delta("c", "Private commentary."),
+                item("item/started", "a", "final_answer"),
+                delta("a", "Early"),
+            ]))
+            .await
+            .unwrap();
+        meeting.changed().await.unwrap();
+        assert_eq!(*meeting.borrow_and_update(), "Early");
+        provider.write_all(&lines(&[delta("a", " text."), codex_event("item/completed", json!({"item":{"type":"agentMessage","phase":"final_answer","id":"a","text":"Authoritative final."}})), codex_event("turn/completed",json!({"turn":{"status":"completed"}}))])).await.unwrap();
+    };
+    let mut reader = BufReader::new(socket);
+    let mut replies = sink();
+    let (_, answer) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(producer, read_codex(&mut reader, &mut replies, "thread-1", &updates))
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.unwrap(), "Authoritative final.");
+}
+
+#[tokio::test]
+async fn successive_codex_answer_items_extend_the_same_server_snapshot() {
+    let (updates, meeting) = watch::channel(String::new());
+    let mut events = Vec::new();
+    for (id, text) in [("one", "First."), ("two", "Second.")] {
+        let item = json!({"item":{"type":"agentMessage","id":id,"text":text}});
+        events.push(codex_event("item/started", item.clone()));
+        events.push(codex_event("item/agentMessage/delta", json!({"itemId":id,"delta":text})));
+        events.push(codex_event("item/completed", item));
+    }
+    events.push(codex_event("turn/completed", json!({"turn":{"status":"completed"}})));
+    let bytes = lines(&events);
+    let answer = read_codex(&mut &bytes[..], &mut sink(), "thread-1", &updates).await.unwrap();
+    assert_eq!(answer, "First.\n\nSecond.");
+    assert_eq!(*meeting.borrow(), answer);
+}
+
+#[tokio::test]
+async fn terminal_only_and_failed_claude_results_do_not_fabricate_progress() {
+    let (updates, meeting) = watch::channel(String::new());
+    let completed = lines(&[json!({"type":"result", "subtype":"success", "result":"Completed text."})]);
+    assert_eq!(read_claude(&mut &completed[..], &updates).await.unwrap(), "Completed text.");
+    assert!(!meeting.has_changed().unwrap());
+    let failed = lines(&[
+        json!({"type":"result","is_error":true,"subtype":"error_during_execution","result":"diagnostic"}),
+    ]);
+    assert!(read_claude(&mut &failed[..], &updates).await.is_err());
+    assert!(!meeting.has_changed().unwrap());
+}
+
+#[test]
+fn filters_configured_mcp_servers_and_requires_isolation_of_user_execution_settings() {
+    let layers = |config: Value| json!({"config": {"mcp_servers":{"fixture":{"command":"example"}}}, "layers":[{"name":{"type":"user"}, "config":config}]});
+    assert_eq!(
+        isolated_thread_config(&layers(json!({"mcp_servers":{"fixture":{}}}))).unwrap(),
+        json!({"mcp_servers.fixture.enabled":false})
+    );
+    assert!(isolated_thread_config(&layers(json!({"notify":["example"]}))).is_none());
+    assert!(isolated_thread_config(&layers(json!({"features":{"experimental_unknown":true}}))).is_none());
+}
+
+#[test]
+fn ordinary_desktop_preferences_stream_when_plugins_and_external_commands_are_disabled() {
+    let local = json!({"model":"example","model_reasoning_effort":"medium","service_tier":"default",
+        "desktop":{"theme":"light"},"windows":{"sandbox":"unelevated"},
+        "notify":["external-command"],"apps":{},"plugins":{"sample@fixture":{"enabled":true}},
+        "marketplaces":{"fixture":{"source_type":"git"}},"features":{"hooks":true}});
+    let mut result = json!({"config":{"notify":[],"features":{"plugins":false,"remote_plugin":false,"apps":false,"hooks":false}},
+        "layers":[{"name":{"type":"user"},"config":local}]});
+    assert_eq!(isolated_thread_config(&result), Some(json!({})));
+    result["config"]["notify"] = json!(["external-command"]);
+    assert!(isolated_thread_config(&result).is_none());
+}
+
+#[test]
+fn shared_model_catalog_checks_the_requested_provider_and_effort() {
+    let settings = AgentSettings { model: Some("sonnet".into()), effort: Some("low".into()) };
+    assert!(settings.validate(Provider::Claude).is_ok());
+    assert!(settings.validate(Provider::Codex).is_err());
+    assert!(AgentSettings { model: None, effort: Some("other".into()) }.validate(Provider::Claude).is_err());
+    assert!(AgentSettings::default().validate(Provider::Codex).is_ok());
+}

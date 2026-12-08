@@ -3,9 +3,12 @@ mod context;
 #[cfg(test)]
 mod flow_test;
 mod relay;
+mod stream;
+#[cfg(test)]
+mod stream_test;
 
 use crate::AppState;
-use agent::Provider;
+use agent::{AgentSettings, Provider};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
@@ -23,6 +26,8 @@ struct Grant {
     id: Uuid,
     label: String,
     provider: Provider,
+    #[serde(flatten, default)]
+    settings: AgentSettings,
     project_path: PathBuf,
     api_base: String,
     owner_namespace: String,
@@ -57,6 +62,8 @@ pub(crate) struct ConnectorStatus {
     connector_id: Option<Uuid>,
     label: Option<String>,
     provider: Option<Provider>,
+    #[serde(flatten)]
+    settings: AgentSettings,
     project_path: Option<PathBuf>,
     last_error: Option<String>,
 }
@@ -120,6 +127,7 @@ impl Controller {
             connector_id: g.map(|g| g.id),
             label: g.map(|g| g.label.clone()),
             provider: g.map(|g| g.provider),
+            settings: g.map(|g| g.settings.clone()).unwrap_or_default(),
             project_path: g.map(|g| g.project_path.clone()),
             last_error: self.notice.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
@@ -201,6 +209,7 @@ pub(crate) async fn work_connector_choose_project(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn work_connector_enable(
     window: WebviewWindow,
     app: AppHandle,
@@ -209,6 +218,8 @@ pub(crate) async fn work_connector_enable(
     project_path: String,
     provider: String,
     label: String,
+    model: Option<String>,
+    effort: Option<String>,
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
     let label = label.trim();
@@ -220,6 +231,8 @@ pub(crate) async fn work_connector_enable(
         "claude" => Provider::Claude,
         _ => return Err("Choose Codex or Claude Code.".into()),
     };
+    let settings = AgentSettings { model, effort };
+    settings.validate(provider)?;
     agent::executable(provider)?;
     let mut c = state.controller.lock().await;
     c.load(&account, state.login_changes.subscribe()).await?;
@@ -243,20 +256,35 @@ pub(crate) async fn work_connector_enable(
     let api = account.api(&app, true).await?.with_profile(None);
     let api_base = relay::api_base(api.base_url())?;
     let http = relay::client(&account.client)?;
-    let response = api
-        .call(
-            "POST",
-            "/work-connectors",
-            Some(&json!({"label":label,"project_label":project_label,"agent":provider})),
-        )
-        .await
-        .map_err(|e| crate::api_error(&app, e))?;
+    let enrollment = json!({
+        "label":label,"project_label":project_label,"agent":provider,
+        "supports_model_settings":true,"supports_streaming":true,
+        "model":settings.model,"effort":settings.effort
+    });
+    let response = match api.call("POST", "/work-connectors", Some(&enrollment)).await {
+        Ok(value) => value,
+        Err(error) if error.status() == Some(422) && settings == AgentSettings::default() => {
+            // A 0.4.2 relay rejects unknown fields before inserting. Preserve pairing with CLI defaults.
+            api.call(
+                "POST",
+                "/work-connectors",
+                Some(&json!({"label":label,"project_label":project_label,"agent":provider})),
+            )
+            .await
+            .map_err(|e| crate::api_error(&app, e))?
+        }
+        Err(error) if error.status() == Some(422) => {
+            return Err("Update the CoRuby server to save model and effort choices.".into());
+        }
+        Err(error) => return Err(crate::api_error(&app, error)),
+    };
     let enrolled: relay::Enrollment =
         serde_json::from_value(response).map_err(|_| "Invalid pairing response.")?;
     let grant = Grant {
         id: enrolled.id,
         label: label.into(),
         provider,
+        settings,
         project_path: root,
         api_base,
         owner_namespace,
@@ -274,6 +302,47 @@ pub(crate) async fn work_connector_enable(
     }
     c.selected = None;
     c.start(grant, http, login);
+    Ok(c.status())
+}
+
+#[tauri::command]
+pub(crate) async fn work_connector_update_settings(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, WorkConnector>,
+    account: State<'_, AppState>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<ConnectorStatus, String> {
+    local_window(&window)?;
+    let mut c = state.controller.lock().await;
+    c.load(&account, state.login_changes.subscribe()).await?;
+    let revision = account.startup_credits.active_revision().ok_or("Your sign-in is changing.")?;
+    let g = c.grant.as_mut().ok_or("Connect a project first.")?;
+    let settings = AgentSettings { model, effort };
+    settings.validate(g.provider)?;
+    let api = account.api(&app, true).await?.with_profile(None);
+    if relay::api_base(api.base_url())? != g.api_base || owner_namespace(&account).await? != g.owner_namespace
+    {
+        return Err("The signed-in account changed. Reopen the project settings.".into());
+    }
+    api.call("PATCH", &format!("/work-connectors/{}", g.id), Some(&json!(settings)))
+        .await
+        .map_err(|e| crate::api_error(&app, e))?;
+    if Some(revision) != account.startup_credits.active_revision() {
+        return Err("Your sign-in changed while the settings were being saved.".into());
+    }
+    let mut updated = g.clone();
+    updated.settings = settings;
+    let saved = serde_json::to_string(&updated).map_err(|_| "Couldn't save the pairing.")?;
+    account.secrets.set(GRANT_KEY, &saved).map_err(
+        |_| "Server preferences were saved. Unlock your credential store and retry to save them locally.",
+    )?;
+    if Some(revision) != account.startup_credits.active_revision() {
+        let _ = account.secrets.delete(GRANT_KEY);
+        return Err("Your sign-in changed while the settings were being saved.".into());
+    }
+    *g = updated;
     Ok(c.status())
 }
 

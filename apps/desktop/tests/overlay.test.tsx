@@ -55,7 +55,7 @@ describe("the overlay's answers", () => {
       id: (body as { id: string }).id, status: "completed", answer: "See release.md.", error: null,
     }));
     start([live(), detected("old", "An earlier question")]);
-    const opener = await screen.findByText("Project AI", { selector: "summary" });
+    const opener = await screen.findByRole("button", { name: "Project AI" });
     expect(ipc.apiCalls().filter(call => call.path === "/work-connectors")).toEqual([]);
     await user.click(opener);
     await screen.findByRole("option", { name: /Office/ });
@@ -68,6 +68,7 @@ describe("the overlay's answers", () => {
       question_type: "other", confidence: 0.8, speculative: true,
     })));
     expect(projectPosts()).toEqual([]);
+    expect(screen.queryByRole("article", { name: /Possible question/ })?.querySelector(".project-card-action")).toBeFalsy();
     await act(() => emit("copilot://event", detected("new", "What blocks the rollout?", "other")));
     await waitFor(() => expect(projectPosts()).toHaveLength(1));
     expect(projectPosts()[0].body).toMatchObject({ id: "new", question: "What blocks the rollout?" });
@@ -75,6 +76,46 @@ describe("the overlay's answers", () => {
     await user.click(opener);
     expect(await screen.findByText("See release.md.")).toBeVisible();
     expect(projectPosts()).toHaveLength(1);
+  });
+
+  it("asks from a specific question card and shows its streamed project answer before completion", async () => {
+    const user = userEvent.setup();
+    const laptop = { id: "project", label: "Office", project_label: "Rollout", agent: "codex",
+      online: true, supports_streaming: true, supports_model_settings: true };
+    ipc.handle("get_settings", () => ({ ready: true, account_scope: "42" }));
+    ipc.api("GET", /^\/work-connectors$/, () => ({ connectors: [laptop] }));
+    const first = "Our rollout uses two stages.";
+    const final = first + " The second stage waits for healthy metrics.";
+    let finished = false;
+    ipc.api("POST", /^\/work-connectors\/project\/questions$/, (_path, body) => ({
+      id: (body as { id: string }).id, status: "running", partial_answer: first,
+    }));
+    ipc.api("GET", /^\/work-connectors\/project\/questions\/q1$/, () => finished
+      ? { id: "q1", status: "completed", answer: final }
+      : { id: "q1", status: "running", partial_answer: first });
+    start(twoQuestions());
+    const older = await screen.findByRole("article", { name: "Tell me about an outage." });
+    const ask = within(older).getByRole("button", { name: "Ask Project AI" });
+    await user.click(ask);
+    const panel = await screen.findByRole("complementary", { name: "Project AI" });
+    await within(panel).findByRole("option", { name: /Office/ });
+    await user.selectOptions(within(panel).getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
+    const reply = await within(panel).findByRole("region", { name: "Codex answer" });
+    await waitFor(() => expect(reply).toHaveTextContent(first));
+    expect(within(reply).getByRole("status")).toHaveTextContent("Answering");
+    expect(older).not.toHaveTextContent(first);
+    expect(ipc.apiCalls("POST").filter(call => call.path.endsWith("/questions")).map(call => call.body))
+      .toEqual([expect.objectContaining({ id: "q1", question: "Tell me about an outage." })]);
+    finished = true;
+    await waitFor(() => expect(reply).toHaveTextContent(final), { timeout: 2500 });
+    const close = within(panel).getByRole("button", { name: "Close Project AI" });
+    close.focus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("complementary", { name: "Project AI" })).toBeNull();
+    expect(ask).toHaveFocus();
+    await user.click(ask);
+    expect(await screen.findByRole("region", { name: "Codex answer" })).toHaveTextContent(final);
+    expect(ipc.apiCalls("POST").filter(call => call.path.endsWith("/questions"))).toHaveLength(1);
   });
 
   it("keeps invitations off the live overlay and leaves its explicit end-session confirmation usable", async () => {
@@ -291,6 +332,9 @@ describe("the overlay's frame", () => {
     n = 0;
     start([srv({ type: "seat.ready", session_id: "s1", seat_id: "guest-1", host_name: "Alex", mode: "interview", title: "Acme onsite", capabilities: ["view", "note"], host_connected: true, sharing: true })]);
     const hide = await screen.findByRole("button", { name: "Hide overlay" });
+    await act(() => emit("copilot://event", detected("guest-question", "What changed in the project?")));
+    expect(screen.queryByRole("button", { name: /Project AI/i })).not.toBeInTheDocument();
+    expect(ipc.apiCalls().filter(call => call.path.startsWith("/work-connectors"))).toEqual([]);
     expect(screen.queryByRole("button", { name: "End session" })).not.toBeInTheDocument();
     await userEvent.click(hide);
     expect(ipc.calls.some((c) => c.cmd === "plugin:window|hide")).toBe(true);

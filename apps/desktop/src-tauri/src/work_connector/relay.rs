@@ -4,7 +4,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 pub(super) type Notice = Arc<Mutex<Option<String>>>;
@@ -28,7 +29,8 @@ pub(super) fn client(version: &str) -> Result<Client, String> {
 struct Job {
     id: Uuid,
     lease_token: String,
-    question: String,
+    #[serde(flatten)]
+    request: agent::AgentQuestion,
 }
 #[derive(Deserialize)]
 struct Poll {
@@ -61,7 +63,7 @@ pub(super) async fn work(http: Client, grant: Grant, info: Notice) {
 
 pub(super) async fn work_with<F, Fut>(http: Client, grant: Grant, info: Notice, answer_question: F)
 where
-    F: Fn(agent::Provider, std::path::PathBuf, String) -> Fut,
+    F: Fn(agent::Provider, std::path::PathBuf, agent::AgentQuestion, watch::Sender<String>) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     let endpoint = format!("{}/work-connectors/{}", grant.api_base, grant.id);
@@ -70,7 +72,7 @@ where
         let response = http
             .post(format!("{endpoint}/poll"))
             .bearer_auth(&grant.device_token)
-            .json(&json!({}))
+            .json(&json!({"supports_model_settings":true,"supports_streaming":true}))
             .send()
             .await;
         let poll = match response {
@@ -95,18 +97,29 @@ where
         delay = 2;
         notice(&info, None);
         let Some(job) = poll.job else {
-            sleep(Duration::from_secs(3)).await;
+            sleep(Duration::from_secs(1)).await;
             continue;
         };
-        let result = if job.question.trim().is_empty() || job.question.chars().count() > 4_000 {
+        let path = format!("{endpoint}/questions/{}", job.id);
+        let result = if job.request.question.trim().is_empty() || job.request.question.chars().count() > 4_000
+        {
             Err("The question is empty or too long.".into())
         } else {
-            timeout(
-                Duration::from_secs(110),
-                answer_question(grant.provider, grant.project_path.clone(), job.question),
-            )
-            .await
-            .unwrap_or_else(|_| Err("The local agent timed out. Try a narrower question.".into()))
+            let (publish, changes) = watch::channel(String::new());
+            let answer = answer_question(grant.provider, grant.project_path.clone(), job.request, publish);
+            let progress = send_progress(&http, &path, &grant.device_token, &job.lease_token, changes);
+            tokio::select! {
+                biased;
+                response = timeout(Duration::from_secs(110), answer) =>
+                    response.unwrap_or_else(|_| Err("The local agent timed out. Try a narrower question.".into())),
+                terminal = progress => {
+                    if terminal == StatusCode::UNAUTHORIZED || terminal == StatusCode::FORBIDDEN {
+                        notice(&info,Some("Access was revoked. Disconnect this laptop to pair again."));
+                        return;
+                    }
+                    continue;
+                }
+            }
         };
         let payload = match result {
             Ok(answer) => json!({"lease_token":job.lease_token,"answer":answer}),
@@ -115,7 +128,7 @@ where
                 json!({"lease_token":job.lease_token,"error":error})
             }
         };
-        let url = format!("{endpoint}/questions/{}/complete", job.id);
+        let url = format!("{path}/complete");
         for retry in 0..4 {
             if retry > 0 {
                 sleep(Duration::from_secs(retry * 2)).await;
@@ -135,6 +148,42 @@ where
             }
         }
     }
+}
+
+/// Coalesce deltas while a network request is in flight. The CLI keeps reading independently.
+async fn send_progress(
+    http: &Client,
+    path: &str,
+    token: &str,
+    lease: &str,
+    mut changes: watch::Receiver<String>,
+) -> StatusCode {
+    let url = format!("{path}/progress");
+    let mut next = Instant::now();
+    while changes.changed().await.is_ok() {
+        sleep_until(next).await;
+        let snapshot = changes.borrow_and_update().clone();
+        if !snapshot.trim().is_empty() {
+            let response = http
+                .post(&url)
+                .bearer_auth(token)
+                .json(&json!({"lease_token":lease,"partial_answer":snapshot}))
+                .send()
+                .await;
+            if let Ok(response) = response {
+                match response.status() {
+                    StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                        return response.status();
+                    }
+                    // A legacy relay lacks this endpoint but still accepts the final answer.
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => break,
+                    _ => {}
+                }
+            }
+        }
+        next = Instant::now() + Duration::from_millis(200);
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]

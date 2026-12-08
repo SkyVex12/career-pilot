@@ -43,27 +43,36 @@ async fn work_laptop_polls_reads_the_selected_project_and_returns_a_leased_answe
         id,
         label: "work".into(),
         provider: Provider::Codex,
+        settings: Default::default(),
         project_path: root.clone(),
         api_base: url,
         owner_namespace: "test-owner".into(),
         device_token: "device-only".into(),
     };
+    let partial_received = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = partial_received.clone();
     let server = async move {
         let endpoint = format!("/v1/work-connectors/{id}");
-        for step in 0..3 {
+        for step in 0..4 {
             let (mut connection, _) = socket.accept().await.unwrap();
             let (line, auth, body) = request(&mut connection).await;
             assert_eq!(auth, "Bearer device-only");
             let (status, reply) = match step {
                 0 => {
                     assert_eq!(line, format!("POST {endpoint}/poll HTTP/1.1"));
-                    assert_eq!(body, json!({}));
+                    assert_eq!(body, json!({"supports_model_settings":true,"supports_streaming":true}));
                     (
                         "200 OK",
-                        json!({"job":{"id":question_id,"lease_token":"lease-1","question":"What blocks rollout?"}}),
+                        json!({"job":{"id":question_id,"lease_token":"lease-1","question":"What blocks rollout?","model":"gpt-6.2-sol","effort":"low","history":[{"question":"Earlier?","answer":"An earlier reply."}]}}),
                     )
                 }
                 1 => {
+                    assert_eq!(line, format!("POST {endpoint}/questions/{question_id}/progress HTTP/1.1"));
+                    assert_eq!(body, json!({"lease_token":"lease-1","partial_answer":"A canary"}));
+                    signal.notify_one();
+                    ("204 No Content", Value::Null)
+                }
+                2 => {
                     assert_eq!(line, format!("POST {endpoint}/questions/{question_id}/complete HTTP/1.1"));
                     assert_eq!(
                         body,
@@ -85,15 +94,24 @@ async fn work_laptop_polls_reads_the_selected_project_and_returns_a_leased_answe
         relay::client("desktop-test").unwrap(),
         grant,
         Default::default(),
-        |_, folder, question| async move {
-            assert_eq!(question, "What blocks rollout?");
-            let found = serde_json::to_value(context::retrieve(&folder, &question)?).unwrap();
-            Ok(format!(
-                "{} ({}:{})",
-                found[0]["text"].as_str().unwrap().trim(),
-                found[0]["path"].as_str().unwrap(),
-                found[0]["line"]
-            ))
+        |_, folder, task, publish| {
+            let partial_received = partial_received.clone();
+            async move {
+                assert_eq!(task.settings.model.as_deref(), Some("gpt-6.2-sol"));
+                assert_eq!(task.settings.effort.as_deref(), Some("low"));
+                assert_eq!(task.history[0].answer, "An earlier reply.");
+                let question = task.question;
+                assert_eq!(question, "What blocks rollout?");
+                publish.send_replace("A canary".into());
+                partial_received.notified().await;
+                let found = serde_json::to_value(context::retrieve(&folder, &question)?).unwrap();
+                Ok(format!(
+                    "{} ({}:{})",
+                    found[0]["text"].as_str().unwrap().trim(),
+                    found[0]["path"].as_str().unwrap(),
+                    found[0]["line"]
+                ))
+            }
         },
     );
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -112,6 +130,7 @@ async fn changing_account_stops_work_and_erases_the_saved_grant() {
         id: Uuid::now_v7(),
         label: "former work device".into(),
         provider: Provider::Codex,
+        settings: Default::default(),
         project_path: "project".into(),
         api_base: "https://test.example/v1".into(),
         owner_namespace: "prior-user".into(),
@@ -145,6 +164,7 @@ async fn retiring_login_cancels_the_running_project_worker() {
         id: Uuid::now_v7(),
         label: "Example".into(),
         provider: Provider::Codex,
+        settings: Default::default(),
         project_path: root.path().into(),
         api_base: "http://127.0.0.1:9/v1".into(),
         owner_namespace: "owner".into(),

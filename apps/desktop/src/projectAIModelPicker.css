@@ -1,0 +1,21 @@
+.project-ai-model-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  align-items: start;
+  gap: var(--space-3);
+}
+
+.project-ai-model-picker .ui-field + .ui-field { margin-top: 0; }
+
+.project-ai-model-picker-compact {
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.project-ai-model-picker-compact .ui-input {
+  min-height: 1.85rem;
+  height: auto;
+  font-size: var(--text-xs);
+}
+
+.project-ai-model-picker-compact .ui-field-hint { display: none; }
