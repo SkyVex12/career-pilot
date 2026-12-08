@@ -34,6 +34,7 @@ export { textKeyStep, useViewPrefs, type ViewPrefs } from "./viewPreferences";
 import { Banner, Button, ConfirmDialog, IconButton, Kbd, MenuList, cx } from "./ui";
 import { RubyMark } from "./ui/RubyMark";
 import { LiveCallLanguage } from "./LiveCallLanguage";
+import { WorkLaptopPanel } from "./WorkLaptopPanel";
 import { OverlayNotes } from "./OverlayNotes";
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { OverlayAudio } from "./OverlayAudio";
@@ -362,6 +363,7 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
       ) : (
         <>
           <NotesLane s={s} dispatch={dispatch} />
+          {s.running && s.sessionId && <WorkLaptopPanel key={s.sessionId} questions={s.questions} overlay />}
           <AskBox key={composer.generation} disabled={!s.running} connected={s.connection?.state === "live" && !s.socketClosed} sessionId={activeSessionId} />
         </>
       )}

@@ -87,6 +87,14 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   // Sharing the screen runs in the window where the host clicked (screen.ts).
   useEffect(() => (inTauri ? startScreenHost() : undefined), []);
   const [tab, setTab] = useState<Tab>("start");
+  const [settingsDestination, setSettingsDestination] = useState<"work-laptop">();
+  useEffect(() => {
+    if (tab !== "settings") setSettingsDestination(undefined);
+  }, [tab]);
+  const openWorkLaptop = () => {
+    setSettingsDestination("work-laptop");
+    setTab("settings");
+  };
   const beforeCredits = useRef<Tab>("start");
   const contextKey = useRef("");
   const sessionMcpDraft = useRef<{ owner: string; context: SessionMcpContext } | null>(null);
@@ -519,10 +527,10 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             ),
             true,
           )}
-          {page("work", gate(<Work active={tab === "work"} askEntry={askEntry?.owner === contextKey.current ? askEntry : null} onOpenMcp={openWorkMcp} />), true)}
+          {page("work", gate(<Work active={tab === "work"} askEntry={askEntry?.owner === contextKey.current ? askEntry : null} onOpenMcp={openWorkMcp} onOpenWorkLaptop={openWorkLaptop} />), true)}
           {tab === "mcp" && page("mcp", gate(<McpWorkspace
             context={workMcp?.context ?? (sessionMcpDraft.current?.owner === owner ? sessionMcpDraft.current.context : undefined)}
-            onBackToWork={workMcp ? returnToWork : undefined} />), true)}
+            onBackToWork={workMcp ? returnToWork : undefined} onOpenWorkLaptop={openWorkLaptop} />), true)}
           {page(
             "history",
             locked ? (
@@ -559,7 +567,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         {tab === "settings" && view && (
           <div className="shell-content">
             <Suspense fallback={<SkeletonList rows={3} />}>
-              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked ? "account" : undefined} profileScope={contextKey.current}
+              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked ? "account" : settingsDestination} profileScope={contextKey.current}
                 onReplayTour={tourScope && tourEnabled && !tourPaused ? () => tourRef.current?.replay() : undefined} />
             </Suspense>
           </div>
