@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { Applications } from "../src/Applications";
 import type { ApplicationDetail, ApplicationItem, CareerOsItem, TrackerBoardPage } from "../src/api";
-import { ProfileContext } from "../src/profiles";
+import { ProfileContext, type ProfileState } from "../src/profiles";
 import { ToastProvider } from "../src/ui";
 import { app, detail } from "./fixtures";
 import { ipc } from "./ipc";
@@ -46,7 +46,7 @@ function request<T = typeof record>() {
 
 function tracker(open: () => Promise<typeof record>, options: {
   recheck?: () => void; quiet?: boolean; board?: () => TrackerBoardPage; local?: ApplicationItem[];
-  props?: Partial<React.ComponentProps<typeof Applications>>;
+  props?: Partial<React.ComponentProps<typeof Applications>>; profile?: ProfileState;
 } = {}) {
   const { recheck, quiet = false, board = () => inventory, local = [native] } = options;
   ipc.api("GET", /^\/applications$/, () => ({ applications: local }));
@@ -54,7 +54,7 @@ function tracker(open: () => Promise<typeof record>, options: {
   ipc.api("GET", /^\/resumes$/, () => ({ base: null, versions: [] }));
   ipc.api("GET", /^\/career-os\/applications$/, board);
   ipc.api("POST", openPath, open);
-  return render(<ToastProvider quiet={quiet}><ProfileContext.Provider value={{ here: "me", current: null, profiles: [] }}>
+  return render(<ToastProvider quiet={quiet}><ProfileContext.Provider value={options.profile ?? { here: "me", current: null, profiles: [] }}>
     <Applications running={quiet} workspaceScope={scope} hubRubyConnection={{ available: true, connected: true, user: owner, account_type: "user" }}
       onRetryHubRubyLink={recheck} {...options.props} />
   </ProfileContext.Provider></ToastProvider>);
@@ -312,4 +312,123 @@ it("retries an older server that explicitly rejects the company hint without sen
   await userEvent.click(preview.getByRole("button", { name: "Retry details" }));
   expect(await within(screen.getByRole("dialog")).findByText(record.jd_text)).toBeVisible();
   expect(ipc.apiCalls("POST").map(call => call.body)).toEqual([{ user_id: owner.id }, { user_id: owner.id, company_hint: listing.company }, { user_id: owner.id }]);
+});
+
+const missingOnReleasedServer = () => Promise.reject(new Error("Not Found (HTTP 404)"));
+const prepared = { ...listing, pulled: { application_id: record.id, pulled_at: "", changed: true } };
+const managedHome = { id: "managed-home", name: "Morgan", career_os_user_id: owner.id, me: false };
+const admin = { available: true, connected: true, user: { id: "admin", name: "Admin" }, account_type: "admin" as const };
+function boardWith(row: CareerOsItem) {
+  return { ...inventory, panels: { ...inventory.panels, onsite: { ...inventory.panels.onsite, items: [row] } } };
+}
+function savedReads() {
+  return ipc.calls.filter(call => call.cmd === "api_call" && call.args.path === "/applications/saved-57");
+}
+async function clickListedCard() {
+  const panel = await screen.findByRole("region", { name: "On-site round" });
+  await userEvent.click(await within(panel).findByRole("button", { name: "Alder Systems Engineer" }));
+  return within(screen.getByRole("dialog", { name: "Application details" }));
+}
+
+it.each([false, true])("reads the actual saved JD, notes and résumé from the selected owner's workspace when /open is missing (delegated: %s)", async delegated => {
+  const home = delegated ? managedHome.id : "me";
+  const workspace = { ...scope, profile: delegated ? home : null };
+  const saved = { ...record, note: "Discuss observability design.", resume: { ...record.resume!, kind: "tailored" as const, label: "Morgan's CV" } };
+  ipc.api("GET", /^\/applications\/saved-57$/, () => saved);
+  tracker(missingOnReleasedServer, { board: () => boardWith({ ...prepared, profile_id: home }),
+    profile: { here: home, current: workspace.profile, profiles: delegated ? [managedHome] : [] },
+    props: { workspaceScope: workspace, ...(delegated ? { hubRubyConnection: admin } : {}) } });
+  const sheet = await clickListedCard();
+  expect(await sheet.findByText(saved.jd_text)).toBeVisible();
+  expect(sheet.getByText(saved.note)).toBeVisible();
+  expect(sheet.getByText("Morgan's CV")).toBeVisible();
+  expect(sheet.getByText("Showing the saved CoRuby application.")).toBeVisible();
+  expect(sheet.getByRole("button", { name: "Edit application" })).toBeEnabled();
+  expect(savedReads()).toHaveLength(1);
+  expect(savedReads()[0].args).toMatchObject({ method: "GET", workspaceScope: workspace });
+  expect(ipc.apiCalls().filter(call => !["GET", "HEAD"].includes(call.method)).map(call => call.path))
+    .toEqual(["/career-os/applications/external-57/open"]);
+});
+
+it("hands a saved managed application to its verified owner and verifies the source ID after the switch", async () => {
+  const handoff = vi.fn();
+  const card = { ...prepared, profile_id: managedHome.id };
+  const before = tracker(missingOnReleasedServer, { board: () => boardWith(card), props: { onHubRubyOpen: handoff, hubRubyConnection: admin },
+    profile: { here: "me", current: null, profiles: [managedHome] } });
+  const panel = await screen.findByRole("region", { name: "On-site round" });
+  await userEvent.click(await within(panel).findByRole("button", { name: "Alder Systems Engineer" }));
+  await waitFor(() => expect(handoff).toHaveBeenCalledWith(managedHome.id, { id: record.id, role: listing.role, action: "detail", sourceId: listing.id }));
+  expect(savedReads()).toHaveLength(0);
+  before.unmount();
+
+  const workspace = { ...scope, profile: managedHome.id };
+  ipc.api("GET", /^\/applications\/saved-57$/, () => record);
+  tracker(missingOnReleasedServer, { profile: { here: managedHome.id, current: managedHome.id, profiles: [managedHome] },
+    props: { focus: { id: record.id, n: 1, sourceId: listing.id }, workspaceScope: workspace, hubRubyConnection: admin } });
+  const full = within(await screen.findByRole("dialog", { name: "Application details" }));
+  expect(await full.findByText(record.jd_text)).toBeVisible();
+  expect(savedReads().every(call => call.args.method === "GET" && (call.args.workspaceScope as typeof workspace).profile === managedHome.id)).toBe(true);
+  expect(ipc.apiCalls("POST")).toHaveLength(1);
+});
+
+it("does not render another source's saved record when a scoped handoff's saved identifier is stale", async () => {
+  const unrelated = { ...record, company: "Private unrelated company", jd_text: "Private unrelated description.",
+    career_os: { ...record.career_os, application_id: "different-source" } };
+  ipc.api("GET", /^\/applications\/saved-57$/, () => unrelated);
+  tracker(missingOnReleasedServer, { local: [unrelated],
+    props: { focus: { id: record.id, n: 1, sourceId: listing.id }, workspaceScope: { ...scope, profile: managedHome.id }, hubRubyConnection: admin },
+    profile: { here: managedHome.id, current: managedHome.id, profiles: [managedHome] } });
+  const sheet = within(screen.getByRole("dialog"));
+  expect(await sheet.findByText(/no longer matches this HubRuby card/)).toBeVisible();
+  expect(sheet.queryByText(unrelated.company)).toBeNull();
+  expect(sheet.queryByText(unrelated.jd_text)).toBeNull();
+  expect(sheet.queryByRole("button", { name: "Edit application" })).toBeNull();
+  expect(ipc.apiCalls("POST")).toHaveLength(0);
+});
+
+it.each(["Application missing from this workspace (HTTP 404)", "Access denied (HTTP 403)"])(
+  "does not read the saved UUID after a source authority failure: %s", async failure => {
+    const pending = request();
+    tracker(() => pending.promise, { board: () => boardWith(prepared) });
+    await openCard();
+    await act(async () => pending.reject(new Error(failure)));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(savedReads()).toHaveLength(0);
+    expect(ipc.apiCalls("POST")).toHaveLength(1);
+  });
+
+it.each([
+  { authorize: "https://hub.example.test/oauth?client_id=private&state=discarded#other", valid: true },
+  { authorize: "http://hub.example.test/oauth", valid: false },
+  { authorize: "https://login:password@hub.example.test/oauth", valid: false },
+])("builds the authenticated read-only source link from the configured HTTPS origin (valid: $valid)", async ({ authorize, valid }) => {
+  ipc.api("GET", /^\/auth\/config$/, () => ({ career_os: { authorize_url: authorize } }));
+  tracker(missingOnReleasedServer, { board: () => boardWith({ ...listing, resume: "tailored" }) });
+  const sheet = await clickListedCard();
+  expect(await sheet.findByText(/requires a server update/i)).toBeVisible();
+  expect(sheet.getByText("Tailored résumé on file in HubRuby")).toBeVisible();
+  await waitFor(() => expect(ipc.calls).toContainEqual(expect.objectContaining({ cmd: "api_call",
+    args: expect.objectContaining({ method: "GET", path: "/auth/config", workspaceScope: scope }) })));
+  if (valid) {
+    const link = await sheet.findByRole("link", { name: "View details in HubRuby" });
+    const expected = "https://hub.example.test/applications?application_id=external-57&detail_readonly=1";
+    expect(link).toHaveAttribute("href", expected);
+    await userEvent.click(link);
+    expect(ipc.calls).toContainEqual({ cmd: "open_application_posting", args: { url: expected } });
+  } else {
+    expect(sheet.queryByRole("link", { name: "View details in HubRuby" })).toBeNull();
+  }
+  expect(sheet.getByRole("link", { name: "Job posting" })).toHaveAttribute("href", listing.url);
+  expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/career-os/applications/external-57/open"]);
+});
+
+it("keeps the authorized source visible when the saved CoRuby copy has been deleted", async () => {
+  ipc.api("GET", /^\/applications\/saved-57$/, () => { throw new Error("Application not found (HTTP 404)"); });
+  tracker(missingOnReleasedServer, { board: () => boardWith(prepared) });
+  const sheet = await clickListedCard();
+  expect(await sheet.findByText(/requires a server update/i)).toBeVisible();
+  expect(sheet.getByRole("heading", { name: listing.role })).toBeVisible();
+  expect(sheet.queryByRole("button", { name: "Edit application" })).toBeNull();
+  expect(savedReads()).toHaveLength(1);
+  expect(ipc.apiCalls("POST")).toHaveLength(1);
 });

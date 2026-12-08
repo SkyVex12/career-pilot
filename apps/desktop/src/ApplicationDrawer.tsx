@@ -6,15 +6,36 @@ import { NotificationScope } from "./ui/NotificationScope";
 import { Icon } from "./ui/Icon";
 import "./application-drawer.css";
 
-export function ApplicationDrawer({ open, preview, onClose, restoreFocus, children }: {
-  open: boolean; preview: boolean; onClose: () => void; restoreFocus: () => void; children: ReactNode;
+export function ApplicationDrawer({ open, preview, beginClose, restoreFocus, children }: {
+  open: boolean; preview: boolean; beginClose: () => () => void; restoreFocus: () => void; children: ReactNode;
 }) {
   const lastControl = useRef<HTMLElement | null>(null);
-  return <Dialog.Root open={open} onOpenChange={value => { if (!value) onClose(); }}>
+  const sheet = useRef<HTMLDivElement>(null);
+  const scrim = useRef<HTMLDivElement>(null);
+  const finishClose = useRef<(() => void) | null>(null);
+  const [closing, setClosing] = useState(false);
+
+  function dismiss() {
+    if (finishClose.current || !open) return;
+    // Escape can reverse the slide before the entrance has finished.
+    if (sheet.current) sheet.current.style.setProperty("--drawer-exit-from", getComputedStyle(sheet.current).transform || "none");
+    if (scrim.current) scrim.current.style.setProperty("--drawer-exit-opacity", getComputedStyle(scrim.current).opacity || "1");
+    finishClose.current = beginClose();
+    setClosing(true);
+  }
+
+  return <Dialog.Root open={open && !closing} onOpenChange={value => { if (!value) dismiss(); }}>
     <Dialog.Portal>
-      <Dialog.Overlay className="application-drawer-scrim" />
-      <Dialog.Content className="ui-dialog application-drawer" aria-describedby={undefined}
-        onCloseAutoFocus={event => { event.preventDefault(); lastControl.current = null; restoreFocus(); }}
+      <Dialog.Overlay ref={scrim} className="application-drawer-scrim" />
+      <Dialog.Content ref={sheet} className="ui-dialog application-drawer" aria-describedby={undefined}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          lastControl.current = null;
+          finishClose.current?.();
+          finishClose.current = null;
+          setClosing(false);
+          restoreFocus();
+        }}
         onFocusCapture={event => {
           const target = event.target, sheet = event.currentTarget;
           if (!(target instanceof HTMLElement) || target.closest(".ui-dialog") !== sheet) return;
@@ -32,7 +53,7 @@ export function ApplicationDrawer({ open, preview, onClose, restoreFocus, childr
           if (target?.closest('[role="menu"], [role="listbox"]') || sheet?.querySelector('[role="combobox"][aria-expanded="true"]')) event.preventDefault();
         }}>
         <NotificationScope>
-          <section className="application-drawer-content" aria-label={preview ? "Application preview" : "Application"}>
+          <section className="application-drawer-content" inert={closing || undefined} aria-label={preview ? "Application preview" : "Application"}>
             <header className="application-drawer-toolbar">
               <span className="application-drawer-title"><Icon name="briefcase" size={17} /><Dialog.Title>Application details</Dialog.Title></span>
               <Dialog.Close className="ui-icon-btn ui-icon-btn-sm ui-icon-btn-ghost" aria-label="Close application details">
@@ -47,7 +68,7 @@ export function ApplicationDrawer({ open, preview, onClose, restoreFocus, childr
   </Dialog.Root>;
 }
 
-export function PostingLink({ url }: { url?: string | null }) {
+export function PostingLink({ url, label = "Job posting" }: { url?: string | null; label?: string }) {
   const [error, setError] = useState<string | null>(null);
   let posting: URL;
   try { posting = new URL(url ?? ""); } catch { return null; }
@@ -58,6 +79,6 @@ export function PostingLink({ url }: { url?: string | null }) {
       event.preventDefault();
       setError(null);
       void invoke("open_application_posting", { url: posting.href }).catch(reason => setError(String(reason)));
-    }}>Job posting <Icon name="externalLink" size={13} /></a>
-    {error && <span role="alert">Could not open the job posting. {error}</span>}</>;
+    }}>{label} <Icon name="externalLink" size={13} /></a>
+    {error && <span role="alert">Could not open {label.toLowerCase()}. {error}</span>}</>;
 }

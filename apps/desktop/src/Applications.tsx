@@ -174,8 +174,34 @@ function MockInterviewButton({ running, onStart, iconLabel }: {
 function missingOpenRoute(error: unknown) {
   return /^(?:Error:\s*)?Not Found\s*\(HTTP 404\)\s*$/i.test(String(error));
 }
+function recoverableSourceDetail(error: unknown) {
+  return missingOpenRoute(error) || /HTTP (?:408|429|5\d\d)\b|network|timed? ?out|could not be reached|failed to fetch/i.test(String(error));
+}
 function lostSourceAccess(error: unknown) {
   return !missingOpenRoute(error) && (accessRejected(error) || /\bHTTP 404\b|revoked|no longer accepts|not[ _-]?(linked|connected)/i.test(String(error)));
+}
+
+type OpenedTrackerRow = {
+  application: Pick<ApplicationItem, "id" | "role">;
+  foreign: string | null;
+  detail: ApplicationDetail | null;
+  savedSourceId?: string;
+};
+export interface LinkedTrackerSelection {
+  id: string; role: string; action: "detail" | "mock"; sourceId?: string;
+}
+
+function HubRubySourceLink({ id, scope }: { id: string; scope: WorkspaceRequestScope }) {
+  const [source, setSource] = useState<{ key: string; url: string } | null>(null);
+  const key = JSON.stringify([id, scope.accountScope, scope.profile]);
+  useEffect(() => {
+    let active = true;
+    void rest.hubRubyApplicationUrl(id, scope).then(url => {
+      if (active && url) setSource({ key, url });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [key]);
+  return source?.key === key ? <PostingLink url={source.url} label="View details in HubRuby" /> : null;
 }
 
 type PanelDestination = { panel: TrackerPanel; boardId: string | null };
@@ -194,12 +220,12 @@ export function Applications({
   onRetryHubRubyLink?: () => void;
   workspaceScope?: WorkspaceRequestScope;
   trackerPreferenceScope?: string;
-  onHubRubyOpen?: (profileId: string, entry: { id: string; role: string; action: "detail" | "mock" }) => void;
+  onHubRubyOpen?: (profileId: string, entry: LinkedTrackerSelection) => void;
   practiceEntry?: PracticeEntry | null;
   onReviewMock?: (id: string) => void;
   running?: boolean;
   /** An application to show, selected from call setup. */
-  focus?: { id: string; n: number } | null;
+  focus?: { id: string; n: number; sourceId?: string } | null;
 }) {
   const [practice, setPractice] = useState<{ visible: boolean; entry: PracticeEntry | null } | null>(null);
   const entrySequence = useRef(0);
@@ -229,12 +255,15 @@ export function Applications({
     if (!focus) return;
     ++navigation.current;
     setPreview(null);
+    setOpenedDetail(null);
+    setSavedSourceId(focus.sourceId ?? null);
     setSelected(focus.id);
   }, [focus?.id, focus?.n]);
   const [openedDetail, setOpenedDetail] = useState<ApplicationDetail | null>(null);
+  const [savedSourceId, setSavedSourceId] = useState<string | null>(focus?.sourceId ?? null);
   const { here, profiles } = useContext(ProfileContext);
-  const localData = useMemo(() => ({ local: applications, here: here ?? workspaceScope?.profile ?? null }),
-    [applications, here, workspaceScope?.profile]);
+  const localData = useMemo(() => ({ local: applications, here: here ?? workspaceScope?.profile ?? null, hintScope: trackerPreferenceScope }),
+    [applications, here, workspaceScope?.profile, trackerPreferenceScope]);
   const hub = useTrackerHubApplications(active && !practicing, hubRubyConnection, workspaceScope, q, onRetryHubRubyLink, view, localData);
   const [preview, setPreview] = useState<{ id: string; scope: string; issue?: "unavailable" | "workspace" | "server-version" | "rate-limit" } | null>(null);
   const detailRequests = useRef(new Map<string, ReturnType<typeof resolveRow>>());
@@ -256,7 +285,28 @@ export function Applications({
   const verifiedOwner = selectedRow?.remote?.user?.id ?? profiles.find(profile => profile.id === here)?.career_os_user_id
     ?? (hubRubyConnection?.account_type === "user" ? hubRubyConnection.user?.id : undefined);
 
-  async function resolveRow(row: TrackerItem, includeMaterials = true, companyHint?: string) {
+  /** The source search binds a saved local UUID to a particular owner's home. */
+  async function readSavedRow(row: TrackerItem, scope: WorkspaceRequestScope, allowHandoff: boolean): Promise<OpenedTrackerRow | null> {
+    const source = row.remote;
+    const localId = source?.pulled?.application_id ?? (row.local?.career_os?.application_id === source?.id ? row.local?.id : null);
+    if (!source?.user?.id || !source.profile_id || !localId) return null;
+    if (source.profile_id !== (scope.profile ?? here)) {
+      const home = profiles.find(p => p.id === source.profile_id && p.career_os_user_id === source.user?.id);
+      if (!allowHandoff || !row.otherProfile || scope.profile !== null || !home || home.me) return null;
+      return { application: { id: localId, role: row.role }, foreign: home.id, detail: null, savedSourceId: source.id };
+    }
+    if (row.otherProfile) return null;
+    try {
+      const detail = await rest.savedHubRubyApplication(localId, source.id, scope);
+      return { application: detail, foreign: null, detail, savedSourceId: source.id };
+    } catch (failure) {
+      // A deleted or relinked local copy does not revoke the authorized source card.
+      if (String(failure).includes("(HTTP 404)")) return null;
+      throw failure;
+    }
+  }
+
+  async function resolveRow(row: TrackerItem, includeMaterials = true, companyHint?: string, allowHandoff = false): Promise<OpenedTrackerRow> {
     if (row.local && !row.otherProfile && (!row.remote || !includeMaterials)) return { application: row.local, foreign: null, detail: null };
     const owner = row.remote?.user?.id ?? (hubRubyConnection?.account_type === "user" ? hubRubyConnection.user?.id : undefined);
     if (!row.remote || !workspaceScope || !owner) throw new Error("The linked application's workspace is unavailable.");
@@ -264,19 +314,20 @@ export function Applications({
     let detail: ApplicationDetail & { profile_id: string };
     try { detail = await rest.openCareerOs(row.remote.id, owner, workspaceScope, includeMaterials, companyHint); }
     catch (failure) {
-      if (!row.local || row.otherProfile || epoch !== lifetime.current || lostSourceAccess(failure)) throw failure;
-      toast({ tone: "info", text: "Using the saved CoRuby copy. HubRuby could not refresh this application." });
-      return { application: row.local, foreign: null, detail: null };
+      if (epoch !== lifetime.current || !recoverableSourceDetail(failure) || lostSourceAccess(failure)) throw failure;
+      const saved = await readSavedRow(row, workspaceScope, allowHandoff);
+      if (saved) return saved;
+      throw failure;
     }
     const foreign = row.otherProfile || (here != null && detail.profile_id !== here) ? detail.profile_id : null;
     return { application: detail, foreign, detail };
   }
-  function readDetails(row: TrackerItem, companyHint?: string) {
+  function readDetails(row: TrackerItem, allowHandoff: boolean, companyHint?: string) {
     // Closing and reopening the same card can reuse its authorized read. Separate scopes never share a request.
-    const key = JSON.stringify([lifetime.current, row.id]);
+    const key = JSON.stringify([lifetime.current, row.id, allowHandoff]);
     let pending = detailRequests.current.get(key);
     if (!pending) {
-      const request = resolveRow(row, true, companyHint);
+      const request = resolveRow(row, true, companyHint, allowHandoff);
       detailRequests.current.set(key, request);
       void request.finally(() => detailRequests.current.delete(key)).catch(() => {});
       pending = request;
@@ -295,6 +346,7 @@ export function Applications({
     if (action === "detail") {
       if (!row.remote && row.local) {
         setOpenedDetail(null);
+        setSavedSourceId(null);
         setPreview(null);
         setSelected(row.local.id);
         return;
@@ -306,27 +358,27 @@ export function Applications({
     const epoch = lifetime.current;
     if (action === "mock") setPending(row.id, true);
     try {
-      const { application, detail, foreign } = await readDetails(row, companyHint);
+      const { application, detail, foreign, savedSourceId } = await readDetails(row, action === "detail", companyHint);
       if (epoch !== lifetime.current || ticket !== navigation.current) return;
       setPreview(null);
       if (foreign) {
         if (running) throw new Error("Finish the current session to switch workspaces.");
         if (!onHubRubyOpen) throw new Error("Switch to the application's workspace to open it.");
-        onHubRubyOpen(foreign, { id: application.id, role: application.role, action });
+        onHubRubyOpen(foreign, { id: application.id, role: application.role, action, ...(savedSourceId ? { sourceId: savedSourceId } : {}) });
       } else {
         if (detail) {
-          if (row.remote && (!row.remote.pulled || row.remote.pulled.changed || row.remote.pulled.application_id !== detail.id)) {
+          if (!savedSourceId && row.remote && (!row.remote.pulled || row.remote.pulled.changed || row.remote.pulled.application_id !== detail.id)) {
             hub.saved(row.remote, detail, !detail.source_detail_pending);
           }
           includeApplication(detail);
         }
         if (action === "mock") launchMock(application);
-        else { setOpenedDetail(detail); setSelected(application.id); }
+        else { setOpenedDetail(detail); setSavedSourceId(savedSourceId ?? null); setSelected(application.id); }
       }
     } catch (failure) {
       if (epoch === lifetime.current && row.remote && !missingOpenRoute(failure)) hub.accessFailure(failure);
       if (epoch !== lifetime.current || ticket !== navigation.current) return;
-      if (action === "detail" && row.remote && (missingOpenRoute(failure) || /HTTP (?:408|429|5\d\d)\b|network|timed? ?out|could not be reached|failed to fetch/i.test(String(failure)))) {
+      if (action === "detail" && row.remote && recoverableSourceDetail(failure)) {
         const issue = missingOpenRoute(failure) ? "server-version" : /HTTP 429\b/.test(String(failure)) ? "rate-limit" : "unavailable";
         setPreview({ id: row.id, scope: hub.key, issue });
       } else {
@@ -363,11 +415,12 @@ export function Applications({
     setPreview(null);
     setSelected(null);
     setOpenedDetail(null);
+    setSavedSourceId(null);
   };
   const restoreCardFocus = () => {
     requestAnimationFrame(() => {
       const target = origin.current?.isConnected && !origin.current.disabled ? origin.current : search.current;
-      if (target?.isConnected && !target.closest("[hidden], [inert]")) target.focus({ preventScroll: true });
+      if (target?.isConnected && !target.closest('[hidden], [inert], [aria-hidden="true"]')) target.focus({ preventScroll: true });
     });
   };
   const checkingLink = !!workspaceScope && hubRubyConnection === null && !hubRubyLinkError;
@@ -446,25 +499,33 @@ export function Applications({
         </section>
       </div>
       <ApplicationDrawer open={active && !practicing && !!(selected || previewRow)} preview={!selected}
-        onClose={backToLibrary} restoreFocus={restoreCardFocus}>
+        beginClose={() => {
+          const closingIntent = ++navigation.current;
+          return () => { if (navigation.current === closingIntent) backToLibrary(); };
+        }} restoreFocus={restoreCardFocus}>
         {previewRow && !selected && <>
           <RecordHeading company={previewRow.company} role={previewRow.role} stage={previewRow.stage}
             panel={panels.find(p => p.id === panelForApplication(previewRow, hub.board))?.title}
             source={previewRow.remote?.source_site} url={previewRow.remote?.url} owner={previewRow.ownerName}
             updated={previewRow.remote?.updated_at} created={previewRow.remote?.created_at} />
+          {previewRow.remote && previewRow.remote.resume !== "none" && <p className="ui-field-hint">
+            {previewRow.remote.resume === "tailored" ? "Tailored résumé on file in HubRuby" : "Base résumé on file in HubRuby"}
+          </p>}
           <div className="drawer-recovery">
             {preview?.issue === "workspace" ? <>
               <p role="status">{running ? "Finish the current session to open this application in its owner’s workspace." : "This application belongs to another workspace."}</p>
               {!running && onHubRubyOpen && <Button size="sm" onClick={() => void activate(previewRow, "detail")}>Open full application</Button>}
             </> : preview?.issue ? <>
-              <p role="status">Full application details are unavailable.{preview.issue === "server-version" && " This server supports the card summary."}
+              <p role="status">Full application details are unavailable.{preview.issue === "server-version" && " Loading this HubRuby record in CoRuby requires a server update."}
                 {preview.issue === "rate-limit" && " HubRuby is busy. Try again in a minute."}</p>
               <Button size="sm" onClick={() => void activate(previewRow, "detail", undefined, previewRow.company)}>Retry details</Button>
+              {previewRow.remote && workspaceScope && <HubRubySourceLink id={previewRow.remote.id} scope={workspaceScope} />}
             </> : <p role="status">Loading application details…</p>}
           </div>
         </>}
-        {selected && <ApplicationView key={selected} id={selected} initial={openedDetail?.id === selected ? openedDetail : null}
-          summary={applications?.find(a => a.id === selected)}
+        {selected && <ApplicationView key={JSON.stringify([selected, savedSourceId, savedSourceId && hubRubyConnection?.connected])}
+          id={selected} initial={openedDetail?.id === selected && (!savedSourceId || hubRubyConnection?.connected) ? openedDetail : null}
+          expectedSourceId={savedSourceId ?? undefined} summary={applications?.find(a => a.id === selected)}
           panel={selectedRow ? panels.find(p => p.id === panelForApplication(selectedRow, hub.board))?.title : undefined}
           sourceOwner={verifiedOwner} here={here} workspaceScope={hubRubyConnection?.connected ? workspaceScope : undefined}
           onAccessLost={error => { hub.accessFailure(error); backToLibrary(); void reload(); }}
@@ -482,7 +543,7 @@ export function Applications({
             hub.adjustPanelCounts(null, panelForApplication(created, hub.board));
           }
           void reload();
-          if (adding === "general") setSelected(app.id);
+          if (adding === "general") { setSavedSourceId(null); setSelected(app.id); }
         }} />
     </div>
   );
@@ -670,10 +731,10 @@ function RecordHeading({ company, role, stage, panel, owner, source, url, update
   </div>;
 }
 
-function ApplicationView({ id, initial, summary, panel, sourceOwner, here, workspaceScope, onAccessLost,
+function ApplicationView({ id, initial, summary, panel, expectedSourceId, sourceOwner, here, workspaceScope, onAccessLost,
   stamp, running, onMockInterview, onChanged, onDeleted }: {
   id: string; initial: ApplicationDetail | null; summary?: ApplicationItem; panel?: string;
-  sourceOwner?: string; here: string | null; workspaceScope?: WorkspaceRequestScope; onAccessLost: (error: unknown) => void;
+  expectedSourceId?: string; sourceOwner?: string; here: string | null; workspaceScope?: WorkspaceRequestScope; onAccessLost: (error: unknown) => void;
   stamp: string;
   running: boolean;
   onMockInterview: (app: ApplicationDetail) => void;
@@ -710,9 +771,21 @@ function ApplicationView({ id, initial, summary, panel, sourceOwner, here, works
   const [deleting, setDeleting] = useState(false);
   const actionsButton = useRef<HTMLButtonElement>(null);
   const load = useCallback(async (policy?: ReadPolicy) => {
-    try { setApp(await rest.application(id, policy)); setError(null); }
-    catch (e) { setError(String(e)); return false; }
-  }, [id]);
+    const generation = recordScope.current;
+    try {
+      if (expectedSourceId && !workspaceScope) throw new Error("The linked workspace is unavailable.");
+      const detail = expectedSourceId && workspaceScope
+        ? await rest.savedHubRubyApplication(id, expectedSourceId, workspaceScope)
+        : await rest.application(id, policy);
+      if (generation === recordScope.current) { setApp(detail); setError(null); }
+    } catch (failure) {
+      if (generation === recordScope.current) {
+        if (expectedSourceId && (!workspaceScope || lostSourceAccess(failure))) setApp(null);
+        setError(String(failure));
+      }
+      return false;
+    }
+  }, [id, expectedSourceId, workspaceScope?.accountScope, workspaceScope?.profile]);
   const loadedStamp = useRef<string | null>(initial ? stamp : null);
   useEffect(() => { if (loadedStamp.current !== stamp) { loadedStamp.current = stamp; void load(); } }, [load, stamp]);
   usePolling(async () => {
@@ -723,7 +796,7 @@ function ApplicationView({ id, initial, summary, panel, sourceOwner, here, works
   const shownPanel = summary?.stage === (app ?? summary)?.stage ? panel : undefined;
 
   return <div className="app-view prep-document">
-    {!app && summary && <RecordHeading company={summary.company} role={summary.role} stage={summary.stage} panel={shownPanel} source={summary.source_site} url={summary.url} updated={summary.updated_at} created={summary.created_at} />}
+    {!app && summary && !expectedSourceId && <RecordHeading company={summary.company} role={summary.role} stage={summary.stage} panel={shownPanel} source={summary.source_site} url={summary.url} updated={summary.updated_at} created={summary.created_at} />}
     {error && <div className="drawer-recovery"><p role="status">Could not load the application. {error}</p>
       <Button size="sm" onClick={() => void load({ refresh: true })}>Retry</Button></div>}
     {app ? <>
@@ -744,9 +817,14 @@ function ApplicationView({ id, initial, summary, panel, sourceOwner, here, works
           <Button size="sm" icon={<Icon name="compass" size={15} />} onClick={() => openAsk({ kind: "application", id: app.id })}>Ask about this role</Button>
         </div>
       </header>
+      {expectedSourceId && !app.source_detail_pending && workspaceScope && <div className="drawer-recovery">
+        <p role="status">Showing the saved CoRuby application.</p>
+        <HubRubySourceLink id={expectedSourceId} scope={workspaceScope} />
+      </div>}
       {app.source_detail_pending && <div className="drawer-recovery">
         <p role="status">Showing application details from the tracker. Retry to load the job description and résumé.</p>
         <Button size="sm" disabled={!workspaceScope || !sourceOwner} loading={refreshing} onClick={retryMaterials}>Retry materials</Button>
+        {app.career_os && workspaceScope && <HubRubySourceLink id={app.career_os.application_id} scope={workspaceScope} />}
       </div>}
       <MotionDisclosure open={editing} id={`application-editor-${app.id}`}>
         <DetailsEditor app={app} onCancel={() => setEditing(false)} onSaved={a => { saved(a); setEditing(false); }} />

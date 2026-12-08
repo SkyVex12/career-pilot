@@ -1142,7 +1142,26 @@ export const rest = {
     resumes: { id: string; status: ResumeStatus }[];
     documents: { id: string; status: string }[];
   }>("GET", "/applications/status", undefined, POLL_READ),
-  application: (id: string, policy?: ReadPolicy) => call<ApplicationDetail>("GET", `/applications/${id}`, undefined, policy).then(applicationResumeLabels),
+  application: (id: string, policy?: ReadPolicy & { workspaceScope?: WorkspaceRequestScope }) =>
+    call<ApplicationDetail>("GET", `/applications/${encodeURIComponent(id)}`, undefined, policy).then(applicationResumeLabels),
+  savedHubRubyApplication: async (localId: string, sourceId: string, workspaceScope: WorkspaceRequestScope) => {
+    const app = await rest.application(localId, { workspaceScope });
+    if (app.id !== localId || app.career_os?.application_id !== sourceId) {
+      throw new Error("The saved application no longer matches this HubRuby card (HTTP 404).");
+    }
+    return app;
+  },
+  hubRubyApplicationUrl: async (sourceId: string, workspaceScope: WorkspaceRequestScope) => {
+    const config = await call<{ career_os?: { authorize_url?: string } }>("GET", "/auth/config", undefined, { workspaceScope });
+    try {
+      const auth = new URL(config.career_os?.authorize_url ?? "");
+      if (auth.protocol !== "https:" || auth.username || auth.password) return null;
+      const dest = new URL("/applications", auth.origin);
+      dest.searchParams.set("application_id", sourceId);
+      dest.searchParams.set("detail_readonly", "1");
+      return dest.href;
+    } catch { return null; }
+  },
   createApplication: (fields: ApplicationFields & { resume_text?: string | null; resume_label?: string | null; tracker_placement?: TrackerPlacement },
     workspaceScope?: WorkspaceRequestScope) =>
     call<ApplicationDetail>("POST", "/applications", fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),

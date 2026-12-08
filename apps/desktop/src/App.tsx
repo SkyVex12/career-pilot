@@ -10,7 +10,7 @@ import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useS
 import { accessRejected, api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type UpdateState } from "./api";
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { QuitNotification, ServerNotification, UpdateNotification } from "./AppNotifications";
-import { Applications, CatalogProvider } from "./Applications";
+import { Applications, CatalogProvider, type LinkedTrackerSelection } from "./Applications";
 import { SessionResumeEditor } from "./Resumes";
 import { DataActivity, useDataActivity, usePolling } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
@@ -144,9 +144,9 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   }, []);
   const [resumeEditorOwner, setResumeEditorOwner] = useState<string | null>(null);
   const [resumeRevision, setResumeRevision] = useState(0);
-  const [focusApp, setFocusApp] = useState<{ id: string; n: number } | null>(null);
+  const [focusApp, setFocusApp] = useState<{ id: string; n: number; sourceId?: string } | null>(null);
   const [linkedSelection, setLinkedSelection] = useState<{
-    account: string; profileId: string; entry: { id: string; role: string; action: "detail" | "mock" };
+    account: string; profileId: string; entry: LinkedTrackerSelection;
   } | null>(null);
   // The current environment can make calls: the dev token is set (local) or signed in (cloud).
   const tokenSet = view?.ready ?? false;
@@ -201,7 +201,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     if (entry.action === "mock") {
       setPracticeEntry({ owner, n: Date.now(), launch: true, application_id: entry.id, topic: `Interview for ${entry.role}` });
     } else {
-      setFocusApp({ id: entry.id, n: Date.now() });
+      setFocusApp({ id: entry.id, n: Date.now(), sourceId: entry.sourceId });
     }
   }, [linkedSelection, account, owner, tab, tokenSet, session.running, profiles.state.here, profiles.state.switching]);
 
