@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { legacyReadBudget } from "../src/legacyTrackerReads";
 import { StrictMode } from "react";
 import { defaultTrackerPanels } from "../src/pairing";
@@ -368,11 +369,10 @@ it("counts 6,603 canonical source roles using numeric offsets, then pages the ca
   const counted = reads.length;
   await tick(120_000);
   expect(reads).toHaveLength(counted);
-  for (let i = 0; i < 6; ++i) act(() => hook.result.current.more("applied"));
-  await tick(150);
+  for (let i = 0; i < 6; ++i) { act(() => hook.result.current.more("applied")); await tick(10); }
   expect(hook.result.current.items.map(r => r.id)).toEqual(Array.from({ length: 175 }, (_, i) => "Role " + i));
   expect(hook.result.current.panels.applied.total).toBe(6604);
-  expect(reads.slice(counted).map(q => q.get("cursor"))).toEqual(["150"]);
+  expect(reads.slice(counted).map(q => q.get("cursor"))).toEqual(["50", "100", "150"]);
   const source = hook.result.current.items[0];
   const copy = { ...app("prepared", source.company, source.role), career_os: { application_id: source.id, pulled_at: "" } } as typeof local[number];
   act(() => hook.result.current.saved(source, copy, true));
@@ -384,7 +384,7 @@ it("counts 6,603 canonical source roles using numeric offsets, then pages the ca
   expect(hook.result.current.panels.applied.total).toBe(6603);
   expect(hook.result.current.panels.offer.total).toBe(1);
   await tick(1000);
-  expect(reads).toHaveLength(counted + 1);
+  expect(reads).toHaveLength(counted + 3);
   const unknown = { ...moved, id: "unverified", career_os: { ...moved.career_os!, application_id: "unknown" } };
   hook.rerender({ localRows: [...local, moved, unknown] });
   expect(hook.result.current.panels.applied.total).toBeNull();
@@ -447,4 +447,74 @@ it("seeds visible lanes after an exhausted proxy budget and defers optional read
   expect(reads.some(link => lookup(link).get("cursor") === "next")).toBe(false);
   await tick(1000);
   expect(hook.result.current.panels.applied.total).toBe(3);
+});
+
+it("reauthorizes deep prepared membership and a stored count after restart, including changed source inventory and denied grants", async () => {
+  vi.stubGlobal("crypto", webcrypto);
+  const realNow = Date.now.bind(Date);
+  let addTime = 0;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + addTime);
+  const copy = { ...app("local-copy", "Northwind Lab", "Analyst"), stage: "offer", career_os: {
+    application_id: "deep-source", pulled_at: "", content_hash: null,
+  } } as typeof local[number];
+  const data = { local: [copy], here: "me", hintScope: "environment/account/profile/hint-scope" };
+  const reads: URLSearchParams[] = [];
+  let n = 6603, forbidden = false, revalidating = false;
+  let allow!: () => void;
+  const gate = new Promise<void>(resolve => { allow = resolve; });
+  try {
+    ipc.api("GET", path, async url => {
+      const q = lookup(url); reads.push(q);
+      if (forbidden) throw "Grant removed (HTTP 403)";
+      const text = q.get("q"), stage = q.get("stage"), start = Number(q.get("cursor") || 0), size = Number(q.get("limit"));
+      const deep = { ...row("deep-source"), company: "Northwind Lab", role: "Analyst", pulled: {
+        application_id: copy.id, changed: false, pulled_at: "", tracker: { company: copy.company, role: copy.role, stage: copy.stage } } };
+      if (text) return { items: text === copy.company ? [deep] : [], next_cursor: null };
+      if (stage && stage !== "applied") return { items: [], next_cursor: null };
+      if (revalidating && start > 6000) await gate;
+      const items = Array.from({ length: Math.min(size, Math.max(0, n - start)) }, (_, i) =>
+        start + i === 6111 ? deep : row("Private " + (start + i)));
+      return { items, next_cursor: start + size < n ? String(start + size) : null };
+    });
+    const mount = () => renderHook(() => useTrackerBoardInventory(true, connection, scope, "", noChange, data));
+    const cold = mount();
+    await waitFor(() => expect(cold.result.current.panels.applied?.total).toBe(6602), { timeout: 4000 });
+    expect(cold.result.current.panels.offer.total).toBe(1);
+    expect(cold.result.current.items.some(r => r.id === "deep-source")).toBe(true);
+    expect(reads.filter(q => q.get("q") === copy.company)).toHaveLength(1);
+    const stored = localStorage.getItem("coruby.trackerOffsetHints.v1")!;
+    expect(stored).toContain("6603");
+    expect(stored).not.toMatch(/Northwind|Private|deep-source|hint-scope|local-copy/);
+    cold.unmount();
+    const before = reads.length;
+    addTime += 61_000; n += 2; revalidating = true;
+    const warm = mount();
+    await waitFor(() => expect(reads.slice(before).some(q => q.get("cursor") === "6599")).toBe(true));
+    expect(warm.result.current.panels.applied.total).toBeNull();
+    await act(async () => { allow(); });
+    await waitFor(() => expect(warm.result.current.panels.applied.total).toBe(6604));
+    expect(warm.result.current.panels.offer.total).toBe(1);
+    expect(reads.length - before).toBeLessThanOrEqual(10);
+    warm.unmount();
+    forbidden = true; addTime += 61_000;
+    const denied = mount();
+    await waitFor(() => expect(denied.result.current.error).toContain("403"));
+    expect(denied.result.current.items).toEqual([]);
+    expect(denied.result.current.panels.applied).toBeUndefined();
+  } finally { clock.mockRestore(); vi.unstubAllGlobals(); }
+});
+
+it("uses a complete authorized inventory if stage totals do not account for globally visible applications", async () => {
+  vi.useFakeTimers();
+  const raw = Array.from({ length: 91 }, (_, i) => row("Data " + i));
+  raw[85] = { ...raw[85], stage: "unknown" };
+  ipc.api("GET", path, url => {
+    const q = lookup(url), start = Number(q.get("cursor") || 0), size = Number(q.get("limit"));
+    const subset = q.has("stage") ? raw.filter(r => r.stage === q.get("stage")) : raw;
+    return { items: subset.slice(start, start + size), next_cursor: start + size < subset.length ? String(start + size) : null };
+  });
+  const emptyCatalog = { here: "me", local: [] };
+  const hook = renderHook(() => useTrackerBoardInventory(true, connection, scope, "", noChange, emptyCatalog));
+  await tick(60_050);
+  expect(hook.result.current.panels.applied.total).toBe(91);
 });

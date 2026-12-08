@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import { accessRejected, rest, type ApplicationItem, type CareerOsConnection, type CareerOsItem, type CareerOsPage, type Stage,
   type TrackerBoardPage, type TrackerLayout, type WorkspaceRequestScope } from "./api";
 import { applicationMatches, defaultTrackerPanels, localTrackerItem, panelForApplication, trackerRowMapper, type TrackerItem } from "./pairing";
-import { legacyPageSize, legacyReadBudget, StageOffsetCount, type LegacyReadBudget } from "./legacyTrackerReads";
+import { legacyPageSize, legacyReadBudget, StageOffsetCount, countHintKey, readCountHints, saveCountHints, type OffsetProbe, type LegacyReadBudget } from "./legacyTrackerReads";
 import { useDataActivity } from "./usePolling";
 
 export interface TrackerPanelFeed {
@@ -13,7 +13,7 @@ export interface TrackerPanelFeed {
   total: number | null;
   counting?: boolean;
 }
-export interface TrackerCatalog { local: ApplicationItem[] | null | undefined; here: string | null }
+export interface TrackerCatalog { local: ApplicationItem[] | null | undefined; here: string | null; hintScope?: string }
 interface BoardState {
   board: TrackerLayout | null;
   items: CareerOsItem[];
@@ -23,9 +23,9 @@ interface BoardState {
   error: string | null;
 }
 type Stream = { stage: Stage | null; cursor: string | null; started: boolean; complete: boolean;
-  busy: boolean; error: string | null; seen: Set<string>; offsets?: StageOffsetCount };
+  busy: boolean; error: string | null; seen: Set<string>; read: number; offsets?: StageOffsetCount };
 const stream = (stage: Stage | null): Stream => ({ stage, cursor: null, started: false, complete: false,
-  busy: false, error: null, seen: new Set() });
+  busy: false, error: null, seen: new Set(), read: 0 });
 const PAGE = 25;
 const stages: Stage[] = ["offer", "rejected", "interview", "applied"];
 const emptyState = (): BoardState => ({ board: null, items: [], panels: {}, linkedLocalIds: new Set(), loading: true, error: null });
@@ -114,8 +114,17 @@ class BoardInventory {
   private verifiedAt = 0;
   private readonly createdAt = Date.now();
   private sharedRows = false;
-  private unconfirmedCopies = false;
-  private knownCopies = new Map<string, { key: string; sourceId: string; originalStage: string; company: string; role: string; stage: Stage }>();
+  private unconfirmedCopies = new Set<string>();
+  private inFlight = 0;
+  private checkingTotal = false;
+  private checkedTotal: number | null = null;
+  private checkedCopies = new Set<string>();
+  private copyFlights = 0;
+  private checkedHint = false;
+  private globalHintConfirmed: number | null = null;
+  private hintKey: string | null = null;
+  private hints: Record<string, number> = {};
+  private knownCopies = new Map<string, { key: string; sourceId: string; originalStage: string; company: string; role: string; stage: Stage; localSignature: string }>();
 
   canReuse(now: number) {
     return !this.failure && now - (this.verifiedAt || this.createdAt) < cacheLifetime &&
@@ -147,10 +156,7 @@ class BoardInventory {
       const key = this.key(row);
       if ((this.rowChanges.get(key) ?? 0) <= requestedAt) {
         this.rows.set(key, row);
-        if (row.pulled) {
-          const known = this.knownCopies.get(row.pulled.application_id);
-          if (known?.key !== key || known.originalStage !== row.stage) this.unconfirmedCopies = true;
-        }
+        if (row.pulled) this.confirmCopy(row);
         this.projection?.source(row);
       }
     }
@@ -180,6 +186,7 @@ class BoardInventory {
         a.career_os?.application_id !== b.career_os?.application_id;
     }))) this.cache.discardOthers(this);
     this.catalog = catalog;
+    if (this.unconfirmedCopies.size && after) for (const row of this.rows.values()) if (row.pulled) this.confirmCopy(row);
     this.projection = undefined;
     if (this.mode !== "new" && this.mode !== "grouped") { this.emitLegacy(); this.schedule(0); }
   }
@@ -205,7 +212,8 @@ class BoardInventory {
   private clear() {
     ++this.epoch;
     clearTimeout(this.timer); this.timer = undefined;
-    this.rows = new Map(); this.sharedRows = false; this.projection = undefined; this.verifiedAt = 0; this.unconfirmedCopies = false; this.knownCopies.clear();
+    this.rows = new Map(); this.sharedRows = false; this.projection = undefined; this.verifiedAt = 0; this.unconfirmedCopies.clear(); this.knownCopies.clear();
+    this.inFlight = 0; this.checkingTotal = false; this.checkedTotal = null; this.checkedCopies.clear(); this.copyFlights = 0; this.checkedHint = false; this.globalHintConfirmed = null; this.hintKey = null; this.hints = {};
     this.rowChanges.clear(); this.totalChanges.clear(); this.lanes = {}; this.panelCursors.clear(); this.linked = new Set();
     this.global = stream(null); this.stageFeeds = []; this.waiting.clear(); this.limits.clear();
     this.layout = null; this.failure = null; this.initialBusy = false; this.mode = "new";
@@ -262,6 +270,11 @@ class BoardInventory {
       if (epoch !== this.epoch) return;
       this.setLayout(first.board?.lists.length ? first.board : null);
       this.merge(first.items, requestedAt); advance(this.global, first.next_cursor ?? null);
+      if (!this.query && this.catalog?.hintScope && this.numericWorkspace()) {
+        this.hintKey = await countHintKey(JSON.stringify([this.catalog.hintScope, this.scope.profile, this.connection.account_type, this.connection.user?.id]));
+        if (epoch !== this.epoch) return;
+        this.hints = readCountHints(this.hintKey);
+      }
       this.mode = this.global.complete ? "complete" : "stages";
       this.verifiedAt = Date.now();
       if (this.mode === "stages") this.stageFeeds = stages.map(stream);
@@ -311,16 +324,105 @@ class BoardInventory {
     this.refreshNeeded = true; this.emit(); if (this.active) void this.bootstrap(true);
   }
   refreshBoard = () => this.restart();
+  private numericWorkspace() {
+    return !this.layout && !/[%_]/.test(this.query) && (this.connection.account_type === "user" || !!this.scope.profile);
+  }
+  private confirmCopy(row: CareerOsItem) {
+    if (!row.pulled) return false;
+    const key = this.key(row), local = this.catalog?.local?.find(item => item.id === row.pulled!.application_id);
+    const owner = this.connection.account_type === "user"
+      ? row.user?.id === this.connection.user?.id : !!row.profile_id && row.profile_id === this.scope.profile;
+    if (!owner || !local || local.career_os?.application_id !== row.id) { this.unconfirmedCopies.add(key); return false; }
+    const effective = row.pulled.tracker ?? local;
+    this.unconfirmedCopies.delete(key);
+    this.knownCopies.set(local.id, { key, sourceId: row.id, originalStage: row.stage,
+      company: effective.company, role: effective.role, stage: effective.stage, localSignature: JSON.stringify([local.company, local.role, local.stage]) });
+    return true;
+  }
   private canCountOffsets() {
-    // The flat API can count a source stage directly only when its members are exactly this panel's.
-    return !this.layout && !this.unconfirmedCopies && !!this.catalog?.local &&
+    return this.numericWorkspace() && !this.unconfirmedCopies.size && !!this.catalog?.local &&
       this.catalog.local.every(row => {
         if (!row.career_os) return true;
         const known = this.knownCopies.get(row.id);
-        return known?.sourceId === row.career_os.application_id && known.company === row.company &&
-          known.role === row.role && known.stage === row.stage;
-      }) && !/[%_]/.test(this.query) &&
-      (this.connection.account_type === "user" || !!this.scope.profile);
+        return known?.sourceId === row.career_os.application_id && known.localSignature === JSON.stringify([row.company, row.role, row.stage]);
+      });
+  }
+  private copyLookups() {
+    if (this.query || !this.numericWorkspace()) return [];
+    const missing = (this.catalog?.local ?? []).filter(row => row.career_os && !this.knownCopies.has(row.id));
+    if (!missing.length || missing.length > 8 || this.checkedCopies.size >= 8) return [];
+    // The released search returns original stage and the authorized local UUID. A renamed role may need its other field.
+    const terms = new Set<string>();
+    for (const row of missing) {
+      const term = [row.company, row.role].map(s => s.trim()).find(s => s && s.length <= 200 && !this.checkedCopies.has(s));
+      if (term) terms.add(term);
+    }
+    return [...terms];
+  }
+  private async findCopies(term: string) {
+    const epoch = this.epoch, requestedAt = this.change;
+    this.checkedCopies.add(term); ++this.inFlight; ++this.copyFlights;
+    try {
+      const page = await rest.searchCareerOs({ q: term, limit: legacyPageSize, include_board: true }, this.scope);
+      if (epoch !== this.epoch || this.mode !== "stages") return;
+      if (boardIdentity(page.board) !== boardIdentity(this.layout)) { this.restart(); return; }
+      for (const row of page.items) if (row.pulled && (this.rowChanges.get(this.key(row)) ?? 0) <= requestedAt && this.confirmCopy(row)) {
+        this.merge([row], requestedAt);
+      }
+    } catch (error) {
+      if (epoch !== this.epoch) return;
+      if (throttled(error)) { this.cache.budget.throttled(error); this.checkedCopies.delete(term); }
+      else if (revoked(error)) this.accessFailure(error);
+    } finally {
+      if (epoch === this.epoch) { --this.inFlight; --this.copyFlights; this.emit(); this.schedule(0); }
+    }
+  }
+  private verifyPriorTotal() {
+    const sum = Object.values(this.hints).reduce((a, b) => a + b, 0);
+    if (this.checkedHint || !sum || sum > 1_000_000 || this.inFlight >= 4) return;
+    const delay = this.cache.budget.reserve(false);
+    if (delay > 0) return;
+    const epoch = this.epoch;
+    this.checkedHint = true; ++this.inFlight;
+    void rest.searchCareerOs({ q: "", limit: 1, cursor: String(sum - 1), include_board: true }, this.scope).then(page => {
+      if (this.epoch === epoch && this.mode === "stages" && boardIdentity(page.board) === boardIdentity(this.layout) &&
+          page.items.length === 1 && page.next_cursor === null) this.globalHintConfirmed = sum;
+    }).catch(error => {
+      if (this.epoch !== epoch) return;
+      if (revoked(error)) this.accessFailure(error);
+      else if (throttled(error)) this.cache.budget.throttled(error);
+    }).finally(() => { if (epoch === this.epoch) { --this.inFlight; this.schedule(0); } });
+  }
+  private verifyTotal() {
+    if (this.checkingTotal || !this.canCountOffsets() || !this.stageFeeds.some(s => s.offsets?.valid && s.offsets.result != null)) return;
+    const counts: Record<string, number> = {};
+    for (const stage of this.stageFeeds) {
+      const n = stage.complete ? stage.read : stage.offsets?.valid ? stage.offsets.result : null;
+      if (n == null || !stage.stage) return;
+      counts[stage.stage] = n;
+    }
+    const sum = Object.values(counts).reduce((a, b) => a + b, 0);
+    if (this.checkedTotal === sum) return;
+    if (this.globalHintConfirmed === sum) {
+      this.checkedTotal = sum; saveCountHints(this.hintKey, counts); this.emit(); return;
+    }
+    if (!sum || sum > 1_000_000) { this.useGlobalScan(); return; }
+    const delay = this.cache.budget.reserve(true);
+    if (delay > 0) { this.schedule(delay); return; }
+    const epoch = this.epoch;
+    this.checkingTotal = true; ++this.inFlight;
+    void rest.searchCareerOs({ q: this.query, limit: 1, cursor: String(sum - 1), include_board: true }, this.scope).then(page => {
+      if (epoch !== this.epoch || this.mode !== "stages") return;
+      if (boardIdentity(page.board) !== boardIdentity(this.layout)) { this.restart(); return; }
+      if (page.items.length !== 1 || page.next_cursor !== null) { this.useGlobalScan(true); return; }
+      this.checkedTotal = sum;
+      if (!this.query) saveCountHints(this.hintKey, counts);
+    }).catch(error => {
+      if (epoch !== this.epoch) return;
+      if (throttled(error)) this.cache.budget.throttled(error);
+      else if (revoked(error)) this.accessFailure(error);
+      else this.useGlobalScan();
+    }).finally(() => { if (epoch === this.epoch) { this.checkingTotal = false; --this.inFlight; this.emit(); this.schedule(0); } });
   }
   private offsetAdjustment(panel: string) {
     const matches = applicationMatches(this.query);
@@ -335,46 +437,63 @@ class BoardInventory {
   private pump() {
     if (!this.active || (this.mode !== "scan" && this.mode !== "stages")) return;
     const feeds = this.mode === "scan" ? [this.global] : this.stageFeeds;
-    const room = 2 - feeds.filter(s => s.busy).length;
+    let room = 4 - this.inFlight;
     if (room <= 0) return;
     const requestedStages = new Set(this.panelList.filter(p => this.waiting.has(p.id)).map(p => p.on_enter_stage));
     const demanded = (s: Stream) => this.waiting.size > 0 &&
       (this.mode === "scan" || requestedStages.has(null) || requestedStages.has(s.stage));
-    const fast = this.canCountOffsets();
+    const fast = this.canCountOffsets(), checks = this.mode === "stages" ? this.copyLookups() : [];
+    if (checks.length && !this.copyFlights && this.stageFeeds.every(s => s.started || s.busy)) {
+      for (const term of checks.slice(0, Math.min(2, room))) {
+        const wait = this.cache.budget.reserve(false);
+        if (wait > 0) { this.schedule(wait); break; }
+        void this.findCopies(term); --room;
+      }
+    }
     const pending = feeds.filter(s => !s.busy && !s.complete && !s.error &&
-      (demanded(s) || !fast || s.offsets?.result == null));
+      (demanded(s) || !s.started || ((!this.copyFlights && (!checks.length || !this.inFlight)) && (!fast || s.offsets?.result == null))));
     pending.sort((a, b) => Number(demanded(b)) - Number(demanded(a)) || Number(a.started) - Number(b.started) || a.seen.size - b.seen.size);
-    for (const feed of pending.slice(0, room)) {
-      const userRead = !feed.started || demanded(feed);
-      const delay = this.cache.budget.reserve(userRead);
-      if (delay > 0) { this.schedule(delay); continue; }
-      const probe = !userRead && fast && feed.offsets?.valid ? feed.offsets : undefined;
-      void this.legacyPage(feed, probe);
+    for (const [index, feed] of pending.entries()) {
+      if (!room) break;
+      const share = Math.max(1, Math.ceil(room / (pending.length - index)));
+      const visible = !feed.started || demanded(feed);
+      const plan: (OffsetProbe | undefined)[] = !visible && fast && feed.offsets?.valid
+        ? feed.offsets.plan(share, this.hints[feed.stage!]) : [undefined];
+      const reads: (OffsetProbe | undefined)[] = [];
+      for (const sample of plan) {
+        const wait = this.cache.budget.reserve(visible);
+        if (wait > 0) { this.schedule(wait); break; }
+        reads.push(sample);
+      }
+      if (!reads.length) continue;
+      const epoch = this.epoch;
+      room -= reads.length; this.inFlight += reads.length; feed.busy = true;
+      void Promise.all(reads.map(sample => this.legacyPage(feed, sample))).finally(() => {
+        if (epoch !== this.epoch) return;
+        this.inFlight -= reads.length; feed.busy = false; this.emit(); this.schedule(0);
+      });
+    }
+    if (this.mode === "stages") {
+      if (this.inFlight > 0) this.verifyPriorTotal();
+      else this.verifyTotal();
     }
   }
-  private async legacyPage(feed: Stream, probe?: StageOffsetCount) {
+  private async legacyPage(feed: Stream, probe?: OffsetProbe) {
     const epoch = this.epoch, mode = this.mode, requestedAt = this.change;
-    const initial = !feed.started, cursor = probe ? String(probe.page * legacyPageSize) : feed.cursor;
-    feed.busy = true;
+    const initial = !feed.started, cursor = probe ? String(probe.offset) : feed.cursor;
     try {
-      const page = await rest.searchCareerOs({ q: this.query, limit: legacyPageSize, stage: feed.stage ?? undefined,
+      const page = await rest.searchCareerOs({ q: this.query, limit: probe?.size ?? legacyPageSize, stage: feed.stage ?? undefined,
         cursor, include_board: true }, this.scope, !!feed.error);
       if (epoch !== this.epoch || this.mode !== mode) return;
       if (boardIdentity(this.layout) !== boardIdentity(page.board)) { this.restart(); return; }
       if (feed.stage && page.items.some(item => item.stage !== feed.stage)) { this.useGlobalScan(); return; }
       this.verifiedAt = Date.now(); this.cache.rememberLayout(this, this.layout);
       if (probe) {
-        if (page.items.some(item => item.pulled && this.knownCopies.get(item.pulled.application_id)?.key !== this.key(item))) {
-          this.unconfirmedCopies = true;
-        }
-        probe.accept(page.items.length, page.next_cursor ?? null);
-        if (probe.valid && cursor === feed.cursor) {
-          advance(feed, page.next_cursor ?? null); this.merge(page.items, requestedAt);
-          if (this.stageFeeds.every(s => s.complete)) this.mode = "complete";
-        }
+        for (const row of page.items) if (row.pulled && this.confirmCopy(row)) this.merge([row], requestedAt);
+        feed.offsets?.accept(probe, page.items.length, page.next_cursor ?? null);
         return;
       }
-      advance(feed, page.next_cursor ?? null); this.merge(page.items, requestedAt);
+      advance(feed, page.next_cursor ?? null); feed.read += page.items.length; this.merge(page.items, requestedAt);
       if (initial && feed.stage && page.items.length === legacyPageSize && page.next_cursor === String(legacyPageSize)) {
         feed.offsets = new StageOffsetCount();
       }
@@ -385,15 +504,18 @@ class BoardInventory {
       if (epoch !== this.epoch || this.mode !== mode) return;
       if (throttled(error)) { this.cache.budget.throttled(error); return; }
       if (revoked(error)) { this.accessFailure(error); return; }
-      if (probe) { probe.valid = false; return; } // Opaque or unsupported offsets continue through actual page cursors.
+      if (probe && feed.offsets) { feed.offsets.valid = false; feed.offsets.result = null; return; } // Opaque or unsupported offsets continue through actual page cursors.
       if (feed.stage && (unavailable(error) || /\bHTTP (400|422)\b/.test(String(error)))) { this.useGlobalScan(); return; }
       feed.error = String(error);
-    } finally {
-      feed.busy = false;
-      if (epoch === this.epoch) { this.emit(); this.schedule(0); }
     }
   }
-  private useGlobalScan() { this.mode = "scan"; this.stageFeeds = []; this.schedule(0); }
+  private useGlobalScan(fresh = false) {
+    if (fresh) {
+      this.rows = new Map(); this.projection = undefined; this.global = stream(null);
+      this.knownCopies.clear(); this.unconfirmedCopies.clear();
+    }
+    this.mode = "scan"; this.stageFeeds = []; this.schedule(0);
+  }
   private legacyGroups() {
     if (!this.projection) {
       this.projection = new LegacyProjection(this.catalog, this.layout, this.query, this.connection, this.scope);
@@ -412,7 +534,7 @@ class BoardInventory {
       const source = this.mode === "scan" ? this.global : canonical ? this.stageFeeds.find(s => s.stage === panel.id) : undefined;
       const counted = this.mode === "complete" || (!!source?.complete && !group?.unresolved);
       const error = source?.error ?? (this.mode === "stages" && !canonical ? this.stageFeeds.find(s => s.error)?.error : null) ?? null;
-      const offsetTotal = !counted && this.canCountOffsets() ? source?.offsets?.result : null;
+      const offsetTotal = !counted && this.checkedTotal !== null && this.canCountOffsets() ? source?.offsets?.result : null;
       const total = offsetTotal != null ? offsetTotal + (group?.total ?? 0) - available + this.offsetAdjustment(panel.id)
         : counted && this.catalog?.local ? group?.total ?? 0 : null;
       const complete = counted && available <= cap;
@@ -450,7 +572,8 @@ class BoardInventory {
     const key = this.key(source), row = this.rows.get(key);
     if (!row) return;
     if (this.sharedRows) { this.rows = new Map(this.rows); this.sharedRows = false; }
-    this.knownCopies.set(local.id, { key, sourceId: row.id, originalStage: row.stage, company: local.company, role: local.role, stage: local.stage });
+    this.unconfirmedCopies.delete(key);
+    this.knownCopies.set(local.id, { key, sourceId: row.id, originalStage: row.stage, company: local.company, role: local.role, stage: local.stage, localSignature: JSON.stringify([local.company, local.role, local.stage]) });
     this.rowChanges.set(key, ++this.change);
     this.rows.set(key, { ...row, pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? local.updated_at,
       changed: !refreshed && !!row.pulled?.changed, tracker: { company: local.company, role: local.role, stage: local.stage,
@@ -547,7 +670,7 @@ export function useTrackerBoardInventory(active: boolean, connection: CareerOsCo
   const source = useMemo(() => cache.forQuery(query), [cache, query]);
   const enabled = useDataActivity(active && !!scope && !!connection?.connected);
   useLayoutEffect(() => () => cache.retire(), [cache]);
-  useLayoutEffect(() => { source.updateCatalog(catalog); }, [source, catalog?.local, catalog?.here]); // eslint-disable-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => { source.updateCatalog(catalog); }, [source, catalog?.local, catalog?.here, catalog?.hintScope]); // eslint-disable-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
     if (!enabled) return;
     source.activate();
