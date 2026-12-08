@@ -80,6 +80,9 @@ pub(super) fn claude_command(
     Ok(cmd)
 }
 
+const CLAUDE_NO_RESPONSE: &str = "Claude Code exited before starting its response.";
+const CLAUDE_INTERRUPTED: &str = "Claude Code closed the stream before finishing its answer.";
+
 pub(super) async fn claude(
     binary: &Path,
     scratch: &Path,
@@ -99,7 +102,21 @@ pub(super) async fn claude(
     let mut reader = BufReader::new(output);
     let (_, text) = match tokio::try_join!(write, read_claude(&mut reader, partial)) {
         Ok(result) => result,
-        Err(error) => return Err(diagnostic.failure(error).await),
+        Err(error) => {
+            let error = diagnostic.failure(error).await;
+            if matches!(error.as_str(), CLAUDE_NO_RESPONSE | CLAUDE_INTERRUPTED)
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                if let Some(code) = status.code().filter(|code| *code != 0) {
+                    return Err(format!("{error} Exit code {code}."));
+                }
+                #[cfg(unix)]
+                if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+                    return Err(format!("{error} Process signal {signal}."));
+                }
+            }
+            return Err(error);
+        }
     };
     if !child.wait().await.map_err(|_| "Couldn't wait for Claude Code.")?.success() {
         return Err(diagnostic.failure("Claude Code couldn't answer. Check the selected model, sign-in and usage limit on the work laptop.".into()).await);
@@ -114,14 +131,26 @@ pub(super) async fn read_claude(
     let mut draft = Draft::default();
     let mut last_message = None;
     let mut model = None;
-    let mut provider_failure = None;
-    while let Some(msg) = event(reader).await? {
-        usage::claude_event(partial, &msg, &mut model);
-        if msg["type"] == "assistant" && !msg["error"].is_null() {
-            provider_failure = provider_error::from_event(&msg).or(provider_failure);
+    let mut provider_failure: Option<&str> = None;
+    let mut saw_event = false;
+    while let Some(msg) =
+        event(reader).await.map_err(|error| provider_failure.map_or(error, str::to_owned))?
+    {
+        saw_event = true;
+        if !msg["parent_tool_use_id"].is_null() {
             continue;
         }
+        usage::claude_event(partial, &msg, &mut model);
         match msg["type"].as_str() {
+            Some("assistant") if !msg["error"].is_null() => {
+                provider_failure = provider_error::from_event(&msg).or(provider_failure);
+            }
+            Some("rate_limit_event" | "error") => {
+                provider_failure = provider_error::from_event(&msg).or(provider_failure);
+            }
+            Some("stream_event") if msg["event"]["type"] == "error" => {
+                provider_failure = provider_error::from_event(&msg["event"]).or(provider_failure);
+            }
             Some("stream_event")
                 if msg.pointer("/event/type").and_then(Value::as_str) == Some("content_block_delta")
                     && msg.pointer("/event/delta/type").and_then(Value::as_str) == Some("text_delta") =>
@@ -156,7 +185,8 @@ pub(super) async fn read_claude(
             _ => {}
         }
     }
-    Err("Claude Code closed the stream before finishing its answer.".into())
+    // A partial answer or a clean pipe close cannot confirm a completed turn.
+    Err(provider_failure.unwrap_or(if saw_event { CLAUDE_INTERRUPTED } else { CLAUDE_NO_RESPONSE }).into())
 }
 
 pub(super) async fn rpc(input: &mut (impl AsyncWrite + Unpin), msg: Value) -> Result<(), String> {

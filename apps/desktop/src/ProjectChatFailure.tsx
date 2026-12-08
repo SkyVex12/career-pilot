@@ -60,6 +60,7 @@ function relayFailure(message: string): ChatFailure {
 export function chatFailure(turn: ChatTurn): ChatFailure | undefined {
   const provider = projectAIAgentLabel(turn.connector);
   const device = turn.connector.local ? "this computer" : "the work laptop";
+  const host = turn.connector.local ? device : turn.connector.label.trim() || device;
   if (turn.error) return relayFailure(turn.error);
   const response = turn.response;
   if (response?.status === "expired" && turn.connector.local) return {
@@ -102,6 +103,18 @@ export function chatFailure(turn: ChatTurn): ChatFailure | undefined {
     case "The work laptop could not reach the AI provider":
       return { summary: (turn.connector.local ? "This computer" : "The work laptop") + " could not reach " + provider + ".", title: "Network connection interrupted",
         detail: "Check " + device + "’s network or proxy, then retry.", icon: "globe" };
+    case "The installed agent CLI does not recognize a required option":
+      return { summary: provider + " on " + host + " rejected a launch option.", title: "Agent update needed",
+        detail: "Update " + provider + " on " + host + ", then retry.", icon: "monitor" };
+    case "The installed agent CLI could not find Node.js":
+      return { summary: provider + " could not start on " + host + ".", title: "Node.js unavailable",
+        detail: "Install the native CLI or repair its Node.js installation on " + host + ", then reopen CoRuby there.", icon: "monitor" };
+    case "Claude Code exited before starting its response":
+    case "Claude Code closed the stream before finishing its answer": {
+      const exit = message.match(/\. ((?:Exit code -?\d+|Process signal \d+)\.)$/)?.[1];
+      return { summary: "Claude Code on " + host + " stopped before sending a final answer.", title: "Claude Code stopped",
+        detail: (exit ? exit + " " : "") + "Open Claude Code on " + host + " and try a short prompt there. Once it answers, retry here.", icon: "activity" };
+    }
     case "The registered agent returned an invalid ACP message":
     case "The registered agent returned an invalid session":
       return { summary: provider + " returned an invalid protocol response.", title: "Agent setup needs attention",

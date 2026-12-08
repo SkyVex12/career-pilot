@@ -17,6 +17,8 @@ import {
 } from "./workConnector";
 import "./workConnector.css";
 
+const localSetupOption = "setup:local-project";
+
 export interface WorkQuestionCandidate {
   id: string;
   question: string;
@@ -211,7 +213,13 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     composer.current?.focus();
   }
 
+  function openLocalSetup() {
+    setSetupError("");
+    void api.openMainSettings("local-project").catch(error => setSetupError(String(error)));
+  }
+
   function pickProject(id: string) {
+    setSetupError("");
     for (const q of candidates ?? []) seenCandidates.current.add(q.id);
     setConfirmedRemote(localReadFailed && !readingLocal && id !== localId ? id : null);
     store.setPreferences({ project: id, projectLocal: connectors.some(item => item.id === id && !!item.local), options: null, automatic: false });
@@ -305,6 +313,7 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
 
   const waitingForTarget = requestedQuestion && !selected && handledRequest.current !== requestedQuestion.requestKey;
   const suggestedQuestions = [...(candidates ?? [])].slice(-2).reverse();
+  const allowLocalSetup = !manageConnections && !!accountScope && !readingLocal && !connectedHere;
   return (
     <section className="work-connector-ask project-chat" aria-label="Project AI conversation">
       {turns.filter(turn => turn.owner === store.peer && pendingTurn(turn)).map(turn =>
@@ -312,11 +321,18 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
       <div className="project-chat-connections">
         <div className="project-chat-connection-row">
           <Icon name="monitor" size={16} />
-          {connectors.length > 0 ? <select className="project-chat-select" aria-label="Work laptop and project" value={selected ? selectedId : ""} onChange={e => pickProject(e.target.value)}>
+          {connectors.length > 0 ? <select className="project-chat-select" aria-label="Work laptop and project" value={selected ? selectedId : ""}
+            onChange={event => {
+              if (event.target.value === localSetupOption) openLocalSetup();
+              else pickProject(event.target.value);
+            }}>
             <option value="">Select a project</option>
             {connectors.map(item => <option key={item.id} value={item.id}>
               {item.id === localId ? ["This computer", item.project_label, projectAIAgentLabel(item)].join(" · ") : choiceText(item)}{(labels.get(choiceText(item).toLocaleLowerCase()) ?? 0) > 1 ? " · " + item.id.slice(-8) : ""}{item.local ? "" : listError ? " (status unknown)" : item.online ? "" : " (offline)"}
             </option>)}
+            {selected && allowLocalSetup && <optgroup label="This computer">
+              <option value={localSetupOption}>Set up a project on this computer…</option>
+            </optgroup>}
           </select> : <strong>{loading ? "Finding projects…" : "Projects"}</strong>}
           <IconButton size="sm" label="Refresh work laptops" icon={<Icon name="refresh" size={14} />} onClick={() => setRefresh(n => n + 1)} />
         </div>
@@ -325,13 +341,13 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
           {connectedHere ? "Couldn’t refresh other computers." : listError}</p>}
         {localReadFailed && <p className="project-chat-hint" role="status">Couldn’t check this computer’s project access. Refresh projects or select a shared project to use it.</p>}
         {missingLocal && !localReadFailed && !readingLocal && <p className="project-chat-hint" role="status">Your local project is unavailable. Choose its folder again or select a shared connection.</p>}
-        {selected?.local && <p className="project-chat-hint">Questions run on this computer.</p>}
-        {!manageConnections && accountScope && !readingLocal && !connectedHere && <div>
-          <Button size="sm" onClick={() => { setSetupError(""); void api.openMainSettings("local-project").catch(error => setSetupError(String(error))); }}>
-            Choose a project on this computer
-          </Button>
-          {setupError && <p role="alert" className="project-chat-error">{setupError}</p>}
+        {selected && <p className="project-chat-hint project-chat-route">
+          {selected.local ? "Questions run on this computer." : `Questions go to ${projectAIAgentLabel(selected)} on ${selected.label}.`}
+        </p>}
+        {!selected && allowLocalSetup && <div>
+          <Button size="sm" onClick={openLocalSetup}>Choose a project on this computer</Button>
         </div>}
+        {setupError && <p role="alert" className="project-chat-error">{setupError}</p>}
         <p className="project-chat-hint">New questions · {storage.destination === "server" ? "Server History and knowledge" : "Device History"}</p>
         {storage.error && <p role="status" className="project-chat-hint">{storage.error} <button className="project-chat-text-btn" onClick={storage.reload}>Refresh</button></p>}
         {saveFailed && <div role="status" className="project-chat-hint">Couldn’t save this chat to {saveFailed === "server" ? "server" : "device"} History.{" "}

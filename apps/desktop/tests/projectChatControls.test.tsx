@@ -199,6 +199,28 @@ it.each([
   expect(failure?.title).toBe(title);
 });
 
+it.each([
+  ["Claude Code exited before starting its response.", "Claude Code stopped"],
+  ["Claude Code closed the stream before finishing its answer.", "Claude Code stopped"],
+  ["The installed agent CLI does not recognize a required option.", "Agent update needed"],
+  ["The installed agent CLI could not find Node.js.", "Node.js unavailable"],
+])("directs recovery to the computer which ran Claude for %s", (error, title) => {
+  for (const local of [true, false]) {
+    const connector: WorkConnector = { ...laptop, agent: "claude", label: "Studio Mac", local };
+    const failure = chatFailure({ ...turn, connector, response: { ...done, status: "failed", error } });
+    expect(failure?.title).toBe(title);
+    expect(failure?.detail).toContain(local ? "this computer" : "Studio Mac");
+  }
+});
+
+it("shows the exit code of an interrupted remote Claude process", () => {
+  const connector: WorkConnector = { ...laptop, agent: "claude", label: "Studio Mac" };
+  const error = "Claude Code exited before starting its response. Exit code 1.";
+  const failure = chatFailure({ ...turn, connector, response: { ...done, status: "failed", error } });
+  expect(failure?.detail).toContain("Exit code 1.");
+  expect(failure?.detail).toContain("Studio Mac");
+});
+
 it("keeps a generic diagnostic as text and leaves retry available despite unrelated quota telemetry", async () => {
   vi.mocked(transport.createWorkQuestion).mockResolvedValue({ ...done, status: "failed", answer: null,
     error: "Model setup failed. Check sign-in and usage limits. <b>Details</b>",

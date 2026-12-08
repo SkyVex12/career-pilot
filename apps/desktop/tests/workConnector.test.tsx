@@ -102,6 +102,48 @@ describe("work laptop connection", () => {
     expect(screen.queryByText(/hasn’t heard from/)).toBeNull();
   });
 
+  it("keeps the selected remote host and draft while opening local setup, then switches only when requested", async () => {
+    const mac = { ...connector, id: "remote-mac", label: "Asset Panda laptop", project_label: "pioneer", agent: "claude" as const };
+    const local = { ...connector, id: "windows-project", project_label: "Local workspace", local: true };
+    let localGrant: transport.WorkConnector | null = null;
+    vi.mocked(transport.listWorkConnectors).mockResolvedValue([mac]);
+    vi.mocked(transport.getLocalWorkProject).mockImplementation(async () => localGrant);
+    const remoteSend = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "From the Mac", error: null }));
+    const localSend = vi.mocked(transport.createLocalWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "From this computer", error: null }));
+    render(<WorkConnectorAsk accountScope="19" />);
+    const picker = await screen.findByRole("combobox", { name: "Work laptop and project" });
+    fireEvent.change(picker, { target: { value: mac.id } });
+    expect(await screen.findByText("Questions go to Claude Code on Asset Panda laptop.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Choose a project on this computer" })).toBeNull();
+
+    const composer = screen.getByRole("textbox", { name: "Project question" });
+    fireEvent.change(composer, { target: { value: "Inspect the remote project" } });
+    const setup = screen.getByRole("option", { name: "Set up a project on this computer…" });
+    fireEvent.change(picker, { target: { value: setup.getAttribute("value") } });
+    await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "open_main_settings", args: { destination: "local-project" } }));
+    expect(picker).toHaveValue(mac.id);
+    expect(composer).toHaveValue("Inspect the remote project");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(await screen.findByText("From the Mac")).toBeVisible();
+    expect(remoteSend).toHaveBeenCalledWith(mac.id, expect.any(String), "Inspect the remote project", "19", undefined);
+    expect(localSend).not.toHaveBeenCalled();
+
+    localGrant = local;
+    await act(async () => { await emit("work-connector-paired", { accountScope: "19", connectorId: local.id }); });
+    const switchToLocal = await screen.findByRole("button", { name: "Use this computer · Local workspace" });
+    expect(picker).toHaveValue(mac.id);
+    fireEvent.click(switchToLocal);
+    expect(picker).toHaveValue(local.id);
+    expect(screen.getByText("Questions run on this computer.")).toBeVisible();
+    expect(screen.queryByText("From the Mac")).toBeNull();
+    const localComposer = screen.getByRole("textbox", { name: "Project question" });
+    fireEvent.change(localComposer, { target: { value: "Inspect my local project" } });
+    fireEvent.keyDown(localComposer, { key: "Enter" });
+    expect(await screen.findByText("From this computer")).toBeVisible();
+    expect(localSend).toHaveBeenCalledWith(local.id, expect.any(String), "Inspect my local project", "19", undefined);
+    expect(remoteSend).toHaveBeenCalledOnce();
+  });
+
   it("opens local-only setup even when the remote list is unreachable and approves the chosen folder without relay sharing", async () => {
     vi.mocked(transport.listWorkConnectors).mockRejectedValue(Error("Network offline"));
     const ask = render(<WorkConnectorAsk accountScope="19" />);
