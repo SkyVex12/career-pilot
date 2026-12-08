@@ -37,6 +37,7 @@ mod stealth;
 mod voice;
 mod window_drag;
 mod window_visibility;
+mod work_connector;
 mod workspace_window;
 
 use std::path::PathBuf;
@@ -370,6 +371,7 @@ impl AppState {
     /// even when deleting a local credential or revoking a sign-in returns an error.
     fn begin_login_change(&self) -> LoginChange<'_> {
         let revision = self.startup_credits.begin_change(self.secrets.as_ref());
+        work_connector::login_changing(self);
         calendar_reminders::clear(&self.handle);
         #[cfg(windows)]
         session_feedback::clear(&self.handle);
@@ -2634,6 +2636,7 @@ pub fn run() {
                 let _ = std::fs::remove_dir_all(&leftover);
                 let _ = secrets.delete(OLD_RECORDING_KEY);
             }
+            app.manage(work_connector::WorkConnector::default());
             app.manage(workspace_window::WorkspaceWindowState::default());
             let data_cache = DataCache::new(app.path().app_cache_dir()?.join("data-v1"), secrets.as_ref());
             app.manage(AppState {
@@ -2669,6 +2672,7 @@ pub fn run() {
             let _ = (updated, journal);
             app.manage(shutdown::QuitState::default());
             app.manage(session_notifications::QuietState::default());
+            work_connector::restore(app.handle().clone());
             background::setup(app.handle())?;
             calendar_reminders::setup(app.handle());
             #[cfg(windows)]
@@ -2777,6 +2781,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            work_connector::work_connector_status,
+            work_connector::work_connector_choose_project,
+            work_connector::work_connector_enable,
+            work_connector::work_connector_disable,
             open_xruby_website,
             open_calendar_authorization,
             calendar_meeting::open_calendar_meeting_url,

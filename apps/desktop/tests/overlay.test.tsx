@@ -45,6 +45,38 @@ const twoQuestions = () => {
 };
 
 describe("the overlay's answers", () => {
+  it("sends newly confirmed questions to the selected work laptop while its panel is collapsed", async () => {
+    n = 0;
+    const user = userEvent.setup();
+    const laptop = { id: "laptop", label: "Office", project_label: "Rollout", agent: "codex", online: true };
+    ipc.handle("get_settings", () => ({ ready: true, account_scope: "41" }));
+    ipc.api("GET", /^\/work-connectors$/, () => ({ connectors: [laptop] }));
+    ipc.api("POST", /^\/work-connectors\/laptop\/questions$/, (_path, body) => ({
+      id: (body as { id: string }).id, status: "completed", answer: "See release.md.", error: null,
+    }));
+    start([live(), detected("old", "An earlier question")]);
+    const opener = await screen.findByText("Project AI", { selector: "summary" });
+    expect(ipc.apiCalls().filter(call => call.path === "/work-connectors")).toEqual([]);
+    await user.click(opener);
+    await screen.findByRole("option", { name: /Office/ });
+    await user.selectOptions(screen.getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
+    await user.click(screen.getByRole("checkbox", { name: /send new meeting questions/i }));
+    await user.click(opener);
+    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path.endsWith("/laptop/questions"));
+    await act(() => emit("copilot://event", srv({
+      type: "question.detected", question_id: "new", text: "Possible question",
+      question_type: "other", confidence: 0.8, speculative: true,
+    })));
+    expect(projectPosts()).toEqual([]);
+    await act(() => emit("copilot://event", detected("new", "What blocks the rollout?", "other")));
+    await waitFor(() => expect(projectPosts()).toHaveLength(1));
+    expect(projectPosts()[0].body).toMatchObject({ id: "new", question: "What blocks the rollout?" });
+    await act(() => emit("copilot://event", delta("new", "fast", "Ordinary live suggestion")));
+    await user.click(opener);
+    expect(await screen.findByText("See release.md.")).toBeVisible();
+    expect(projectPosts()).toHaveLength(1);
+  });
+
   it("keeps invitations off the live overlay and leaves its explicit end-session confirmation usable", async () => {
     const main = new BroadcastChannel(ASSIST_INVITATION_CHANNEL);
     const requests = [{ seatId: "incoming", hostName: "Jordan" }];

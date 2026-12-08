@@ -909,6 +909,26 @@ describe("Call", () => {
     expect(ipc.calls.find((c) => c.cmd === "set_coding_prefs")).toBeUndefined();
   });
 
+  it("asks a connected project from the live session workspace without opening the overlay", async () => {
+    callRoutes();
+    ipc.handle("get_settings", () => settingsView({ account_scope: "scope-a" }));
+    ipc.api("GET", /^\/work-connectors$/, () => ({ connectors: [
+      { id: "laptop", label: "Office", project_label: "Orders", agent: "codex", online: true },
+    ] }));
+    ipc.api("POST", /^\/work-connectors\/laptop\/questions$/, (_path, body) => ({
+      id: (body as { id: string }).id, status: "completed", answer: "Orders uses the ledger.", error: null,
+    }));
+    const session: SessionView = { ...initial, running: true, sessionId: "s1", connection: { state: "live", session_id: "s1", resumed: false } };
+    wrap(<CallScreen {...callProps({ session })} />);
+    await userEvent.click(await screen.findByText("Project AI", { selector: "summary" }));
+    const panel = within(await screen.findByRole("region", { name: "Ask your work laptop" }));
+    await userEvent.selectOptions(await panel.findByLabelText("Work laptop and project"), "laptop");
+    await userEvent.type(panel.getByLabelText("Project question"), "Where are orders stored?");
+    await userEvent.click(panel.getByRole("button", { name: "Ask work laptop" }));
+    expect(await panel.findByText("Orders uses the ledger.")).toBeVisible();
+    expect(ipc.calls.some(call => call.cmd === "show_overlay")).toBe(false);
+  });
+
   it("keeps the session type fixed once the session is live", async () => {
     callRoutes();
     const live: SessionView = { ...initial, running: true, sessionId: "s1", connection: { state: "live", session_id: "s1", resumed: false } };

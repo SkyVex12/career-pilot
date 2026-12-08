@@ -3,6 +3,7 @@
 // when it is valid; free-text fields (a development build's URLs and token) keep a Save button.
 import { useEffect, useState, type ComponentProps } from "react";
 import { BackgroundSettings } from "./BackgroundSettings";
+import { WorkConnectorSettings } from "./WorkConnectorSettings";
 import { CalendarSettings } from "./CalendarSettings";
 import { isMac } from "./platform";
 import { api, rest, type Settings, type SettingsView, type UpdateState } from "./api";
@@ -26,11 +27,12 @@ function Switch(props: ComponentProps<typeof BaseSwitch>) {
   return <BaseSwitch {...props} hintMode="tooltip" />;
 }
 
-type Section = "general" | "account" | "calendar" | "audio" | "background" | "overlay" | "advanced";
+type Section = "general" | "account" | "calendar" | "audio" | "background" | "overlay" | "work-laptop" | "advanced";
 const SECTIONS: [Section, string][] = [
   ["general", "General"],
   ["account", "Account"],
   ["calendar", "Calendar"],
+  ["work-laptop", "Work laptop"],
   ["audio", "Audio"],
   ["background", "Background"],
   ["overlay", "Shortcuts"],
@@ -39,7 +41,7 @@ const SECTIONS: [Section, string][] = [
 
 const sectionIcons = {
   general: "sliders", account: "user", calendar: "calendar", audio: "headphones",
-  background: "activity", overlay: "keyboard", advanced: "code",
+  background: "activity", overlay: "keyboard", "work-laptop": "monitor", advanced: "code",
 } as const satisfies Record<string, IconName>;
 
 function SectionIcon({ section }: { section: Section }) {
@@ -130,6 +132,11 @@ export function SettingsScreen({
             : <Card title="Session materials"><p className="ui-field-hint">{view.ready
               ? "Calendar settings are unavailable for this connection."
               : "Sign in to manage calendar settings."}</p></Card>)}
+          {section === "work-laptop" && (
+            <Card title="Work laptop">
+              <WorkConnectorSettings key={view.account_scope ?? accountOf(view)} accountReady={view.ready && view.account_scope != null} accountScope={view.account_scope ?? undefined} />
+            </Card>
+          )}
           {section === "background" && <BackgroundSettings />}
           {section === "account" && <Account view={view} onSaved={onSaved} />}
           {section === "audio" && (

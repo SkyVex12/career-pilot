@@ -49,6 +49,7 @@ from copilot_api.routes import (
     sync,
     usage_history,
     wallet,
+    work_connectors,
     xruby_browser,
     xruby_oauth,
     xruby_reads,
@@ -277,6 +278,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         sync,
     ):
         app.include_router(module.router, prefix="/v1", dependencies=[Depends(require_link)])
+    app.include_router(work_connectors.router, prefix="/v1")
     return app
 
 

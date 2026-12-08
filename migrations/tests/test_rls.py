@@ -733,6 +733,8 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
     dedicated = {
         "accounts",
         "account_keys",
+        "work_connectors",  # account and device access covered in test_work_connectors_stack
+        "work_connector_questions",
         "account_tombstones",
         "account_minute_allocations",
         "account_minute_defaults",
@@ -1198,6 +1200,10 @@ async def test_every_reference_between_user_tables_is_same_user(db: Db) -> None:
             ("context_requests", "applications"): (["job_id", "profile_id"], ["id", "user_id"]),
             ("context_brief_versions", "context_requests"): (
                 ["request_id", "account_id"],
+                ["id", "account_id"],
+            ),
+            ("work_connector_questions", "work_connectors"): (
+                ["connector_id", "account_id"],
                 ["id", "account_id"],
             ),
             ("context_requests", "context_brief_versions"): (

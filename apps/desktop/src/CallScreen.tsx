@@ -18,6 +18,7 @@ import { CalendarSetupLayout } from "./CalendarSetupLayout";
 import type { SessionMcpContext } from "./PersonalAI";
 import { InterviewDocuments } from "./InterviewDocuments";
 import { CallTypePicker } from "./CallTypePicker";
+import { WorkLaptopPanel } from "./WorkLaptopPanel";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
 import { useInterviewMinutesExhausted } from "./Wallet";
@@ -813,6 +814,7 @@ function Live({
           <div className="live-audio-devices">{settings && <DevicePickers settings={settings} onSaved={onSettingsSaved} running showEcho />}</div>
         </MotionDisclosure>
       </Card>
+      {session.sessionId && <WorkLaptopPanel key={session.sessionId} questions={session.questions} />}
       <section className="live-preferences" data-live-preferences aria-label="Session preferences">
         <div className="live-preference-row live-preferences-format">
           <span className="live-preference-label"><Icon name="textFormat" size={18} />Format</span>
