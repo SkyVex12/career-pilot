@@ -245,7 +245,7 @@ export function Shell({
       [
         { tab: "applications", label: "Applications", icon: "briefcase" },
         { tab: "work", label: "Work", icon: "work", badge: pending ? <span className="shell-count">{pending}</span> : undefined },
-        { tab: "agents", label: "Agents", icon: "layers" },
+        { tab: "agents", label: "Agents", icon: "bot" },
       ],
     ],
     ["History and account", [
