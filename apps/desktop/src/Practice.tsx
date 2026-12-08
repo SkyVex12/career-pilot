@@ -45,7 +45,7 @@ export function Practice({ active, running, entry, workspaceScope, onReview }: {
   const invalidate = () => { generation.current++; commandRevision.current++; acting.current = false; setError(null); setBusy(false); setDeleting(false); };
   const pending = useRef<{ payload: string; id: string } | null>(null);
   const setupVisible = useDataActivity(active && !running && !current && !startingDirect);
-  usePrepareSessionApplication(setupVisible ? application : null, workspaceScope);
+  usePrepareSessionApplication(setupVisible ? application : null, workspaceScope, "mock");
   const inRoom = !!current && current.id === room && current.status !== "finished" && active && !running;
   const activeQuestion = current?.questions.find(q => q.id === current.current_question_id);
   const audio = useMockInterviewAudio(inRoom && current.status === "answering" && activeQuestion ? {

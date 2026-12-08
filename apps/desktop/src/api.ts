@@ -575,6 +575,7 @@ export interface PairedResume {
 
 export interface ApplicationItem {
   id: string;
+  session_setup_eligible?: boolean;
   tracker_placement?: TrackerPlacement | null;
   company: string;
   role: string;
@@ -1165,13 +1166,16 @@ export const rest = {
       return dest.href;
     } catch { return null; }
   },
-  createApplication: (fields: ApplicationFields & { resume_text?: string | null; resume_label?: string | null; tracker_placement?: TrackerPlacement },
+  createApplication: (fields: ApplicationFields & { prepare_for_session?: true; resume_text?: string | null; resume_label?: string | null; tracker_placement?: TrackerPlacement },
     workspaceScope?: WorkspaceRequestScope) =>
     call<ApplicationDetail>("POST", "/applications", fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
   updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string; tracker_placement?: TrackerPlacement | null }, workspaceScope?: WorkspaceRequestScope) =>
     call<ApplicationDetail>("PATCH", `/applications/${id}`, fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
-  prepareSessionApplication: (id: string, workspaceScope?: WorkspaceRequestScope) =>
-    call<ApplicationDetail>("PATCH", `/applications/${encodeURIComponent(id)}`, { prepare_for_session: true }, workspaceScope ? { workspaceScope } : undefined),
+  prepareSessionApplication: (id: string, workspaceScope?: WorkspaceRequestScope, context: "real" | "mock" = "real") =>
+    call<ApplicationDetail>("PATCH", `/applications/${encodeURIComponent(id)}`, {
+      prepare_for_session: true,
+      ...(context === "mock" && { preparation_context: "mock" }),
+    }, workspaceScope ? { workspaceScope } : undefined),
   deleteApplication: (id: string) => call<null>("DELETE", `/applications/${id}`),
   resumes: async (policy?: ReadPolicy) => {
     const { base, versions } = await call<{ base: ResumeVersion | null; versions: ResumeVersion[] }>("GET", "/resumes", undefined, policy);

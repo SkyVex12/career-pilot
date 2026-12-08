@@ -186,13 +186,36 @@ it("honors a saved tour skip across login revisions and offers it to another acc
   expect(document.querySelector(".desktop-workspace")?.closest("[inert]")).toBeNull();
 });
 
-it("opens a managed HubRuby card in its owner’s profile after the native switch finishes", async () => {
+it("opens real interview setup from Tracker and keeps the chosen role separate from other viewed cards", async () => {
+  const saved = { ...app("saved-pine", "Pine", "Analyst"), session_setup_eligible: false };
+  const other = { ...app("viewed-ash", "Ash", "Designer"), session_setup_eligible: false };
+  await setup([saved, other], () => settingsView({ account_scope: "12" }));
+  ipc.api("PATCH", /^\/applications\/saved-pine$/, (_path, body) => {
+    expect(body).toEqual({ prepare_for_session: true });
+    saved.session_setup_eligible = true;
+    return detail(saved);
+  });
+  const navigation = within(screen.getByRole("navigation", { name: "Main" }));
+  const user = userEvent.setup();
+  await user.click(navigation.getByRole("button", { name: "Tracker" }));
+  await user.click(await screen.findByRole("button", { name: /^Start interview.*Pine/i }));
+  const picker = await screen.findByRole("combobox", { name: "Application" });
+  await waitFor(() => expect(picker).toHaveValue("Pine · Analyst"));
+  await user.click(picker);
+  expect(screen.getByRole("option", { name: /Pine.*Analyst/ })).toBeVisible();
+  expect(screen.queryByRole("option", { name: /Ash/ })).toBeNull();
+  expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(0);
+  expect(ipc.apiCalls("PATCH")).toHaveLength(1);
+});
+
+it.each(["detail", "interview"] as const)("opens a managed HubRuby %s in its owner’s profile after the native switch finishes", async action => {
   const user = userEvent.setup();
   const managed = { id: "jordan-profile", name: "Jordan Lee", me: false, career_os_user_id: "jordan" };
   const saved = app("local-cedar", "Cedar Systems", "Lead Engineer");
   let profile: string | null = null;
   let finishSwitch: (() => void) | undefined;
   const readScopes: Array<string | null> = [];
+  let selected = false;
   await setup([], () => settingsView({ account_scope: "13", settings: { ...settingsView().settings, profile } }),
     () => "alex-account", [managed]);
   ipc.api("GET", /^\/career-os\/applications$/, () => ({ items: [{
@@ -201,7 +224,8 @@ it("opens a managed HubRuby card in its owner’s profile after the native switc
     user: { id: "jordan", name: managed.name }, profile_id: managed.id,
   }], next_cursor: null }));
   ipc.api("POST", /^\/career-os\/applications\/hub-cedar\/open$/, (_path, body) => {
-    expect(body).toEqual({ user_id: "jordan", preview_only: true, company_hint: saved.company });
+    expect(body).toMatchObject({ user_id: "jordan" });
+    if (action === "detail") expect(body).toMatchObject({ preview_only: true, company_hint: saved.company });
     return { ...detail(saved), profile_id: managed.id };
   });
   ipc.handle("set_profile", args => new Promise<void>(resolve => {
@@ -212,12 +236,29 @@ it("opens a managed HubRuby card in its owner’s profile after the native switc
     return detail(saved);
   });
   await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Tracker" }));
-  await user.click(await screen.findByRole("button", { name: /Cedar Systems.*Lead Engineer/i }));
+  ipc.api("PATCH", /^\/applications\/local-cedar$/, (_path, body) => {
+    expect(profile).toBe(managed.id);
+    expect(body).toEqual({ prepare_for_session: true });
+    selected = true;
+    return { ...detail(saved), session_setup_eligible: true };
+  });
+  ipc.api("GET", /^\/applications$/, () => ({ applications: selected ? [{ ...saved, session_setup_eligible: true }] : [] }));
+  await user.click(await screen.findByRole("button", { name: action === "detail" ? /^Cedar Systems.*Lead Engineer$/i : /^Start interview.*Cedar Systems/i }));
   await waitFor(() => expect(finishSwitch).toBeDefined());
+  expect(selected).toBe(false);
   expect(readScopes).toEqual([]);
   await act(async () => { finishSwitch!(); });
-  expect(await screen.findByRole("heading", { name: saved.role })).toBeVisible();
-  expect(readScopes.length).toBeGreaterThan(0);
+  if (action === "detail") {
+    expect(await screen.findByRole("heading", { name: saved.role })).toBeVisible();
+    expect(readScopes.length).toBeGreaterThan(0);
+    expect(selected).toBe(false);
+  } else {
+    const picker = await screen.findByRole("combobox", { name: "Application" });
+    await waitFor(() => expect(picker).toHaveValue("Cedar Systems · Lead Engineer"));
+    expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(0);
+    expect(ipc.apiCalls("PATCH")).toHaveLength(1);
+    expect(ipc.calls.find(call => call.args.method === "PATCH")?.args.workspaceScope).toEqual({ accountScope: "13", profile: managed.id });
+  }
   expect(readScopes.every(id => id === managed.id)).toBe(true);
   expect(ipc.apiCalls("POST").filter(call => call.path.includes("/career-os/")).map(call => call.path))
     .toEqual(["/career-os/applications/hub-cedar/open"]);
@@ -496,7 +537,11 @@ it("adds an application directly from Call and selects it for starting", async (
   let applications = [app("a1", "Northwind", "Backend")];
   await setup(applications);
   ipc.api("GET", /^\/applications$/, () => ({ applications }));
-  ipc.api("POST", /^\/applications$/, () => { applications = [...applications, created]; return created; });
+  ipc.api("POST", /^\/applications$/, (_path, body) => {
+    expect(body).toMatchObject({ prepare_for_session: true });
+    applications = [...applications, created];
+    return created;
+  });
   ipc.api("GET", /^\/applications\/a3$/, () => created);
   const application = await screen.findByRole("combobox", { name: "Application" });
   await userEvent.click(application);

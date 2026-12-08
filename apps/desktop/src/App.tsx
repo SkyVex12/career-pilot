@@ -154,7 +154,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   }, []);
   const [resumeEditorOwner, setResumeEditorOwner] = useState<string | null>(null);
   const [resumeRevision, setResumeRevision] = useState(0);
-  const [focusApp, setFocusApp] = useState<{ id: string; n: number; sourceId?: string } | null>(null);
+  const [focusApp, setFocusApp] = useState<{ id: string; n: number; sourceId?: string; action?: "interview" } | null>(null);
   const [linkedSelection, setLinkedSelection] = useState<{
     account: string; profileId: string; entry: LinkedTrackerSelection;
   } | null>(null);
@@ -211,7 +211,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     if (entry.action === "mock") {
       setPracticeEntry({ owner, n: Date.now(), launch: true, application_id: entry.id, topic: `Interview for ${entry.role}` });
     } else {
-      setFocusApp({ id: entry.id, n: Date.now(), sourceId: entry.sourceId });
+      setFocusApp({ id: entry.id, n: Date.now(), sourceId: entry.sourceId, ...(entry.action === "interview" && { action: "interview" as const }) });
     }
   }, [linkedSelection, account, owner, tab, tokenSet, session.running, profiles.state.here, profiles.state.switching]);
 
@@ -509,6 +509,15 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
                 hubRubyLinkError={link.conn ? null : link.error}
                 trackerPreferenceScope={tourScope ? JSON.stringify([tourScope, profiles.state.current, link.conn?.user?.id ?? null]) : undefined}
                 onRetryHubRubyLink={reloadLink}
+                onStartInterview={application => {
+                  if (owner !== contextKey.current || session.running || profiles.state.switching || tabRef.current !== "applications") return;
+                  pendingCalendarStart.current = null;
+                  setFocusApp(null);
+                  setPracticeEntry(null);
+                  setCalendarEditor(null);
+                  setPreset({ mode: "interview", target: `job:${application.id}`, preparedApplication: application, n: Date.now() });
+                  setTab("start");
+                }}
                 onHubRubyOpen={(profileId, entry) => {
                   if (owner !== contextKey.current || session.running || profiles.state.switching || tabRef.current !== "applications") return;
                   const selection = { account, profileId, entry };

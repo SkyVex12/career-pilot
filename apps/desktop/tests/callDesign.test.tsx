@@ -46,6 +46,22 @@ async function chooseGuest(email: string) {
 
 describe("the Call setup design", () => {
 
+  it("offers only applications deliberately set up for real interviews", async () => {
+    routes();
+    const browsed = { ...app("viewed", "Birch", "Designer"), session_setup_eligible: false };
+    const configured = { ...role, session_setup_eligible: true };
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [browsed, configured] }));
+    ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
+    render(tree());
+    const picker = await screen.findByRole("combobox", { name: "Application" });
+    await waitFor(() => expect(picker).toHaveValue("Northwind · Backend"));
+    await userEvent.click(picker);
+    expect(screen.getByRole("option", { name: /Northwind.*Backend/ })).toBeVisible();
+    expect(screen.queryByRole("option", { name: /Birch/ })).toBeNull();
+    expect(screen.getByRole("option", { name: /General interview/ })).toBeVisible();
+    expect(ipc.apiCalls("PATCH")).toEqual([]);
+  });
+
   it("prepares only the deliberately selected application and keeps preparation errors quiet", async () => {
     routes();
     const workspace = { accountScope: "account-one", profile: "delegate" };

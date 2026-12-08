@@ -26,7 +26,7 @@ import { useInterviewMinutesExhausted } from "./Wallet";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
-import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type WorkspaceRequestScope } from "./api";
+import { api, rest, POLL_READ, type ApplicationDetail, type ApplicationItem, type CareerOsConnection, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type WorkspaceRequestScope } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
@@ -107,7 +107,7 @@ function write(key: string, value: string) {
 const atWorkMode = (mode: Mode) => mode === "standup" || mode === "meeting";
 const NEW_APPLICATION = "new-application";
 
-export type CallPreset = { target: string; n: number; meetingTitle?: string; mode?: Mode; calendarContext?: CalendarCallContext; calendarEdit?: CalendarEditTarget };
+export type CallPreset = { target: string; n: number; preparedApplication?: ApplicationItem; meetingTitle?: string; mode?: Mode; calendarContext?: CalendarCallContext; calendarEdit?: CalendarEditTarget };
 
 export interface CallProps {
   session: SessionView;
@@ -376,21 +376,32 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   }, [work.employers]); // eslint-disable-line react-hooks/exhaustive-deps
   const pack = usePackFor(!editor && atWork && !running && active ? employerId : "", setupMode);
   const interviews = upcoming(catalog.interviews ?? []);
+  const calendarContext = initialContext ?? preset?.calendarContext;
+  const calendarJob = calendarContext?.mode === "interview" ? calendarContext.application_id : null;
+  const setupApplications = useMemo(() => catalog.applications?.filter(app =>
+    (app.session_setup_eligible ?? !app.career_os) || app.id === calendarJob
+  ) ?? null, [catalog.applications, calendarJob]);
   useEffect(() => {
-    if (!target || !catalog.applications || !catalog.interviews) return;
-    if (target.startsWith("job:") && !catalog.applications.some(app => `job:${app.id}` === target)) setTarget("");
+    if (!target || !setupApplications || !catalog.interviews) return;
+    if (target.startsWith("job:") && !setupApplications.some(app => `job:${app.id}` === target)) setTarget("");
     if (target.startsWith("interview:") && !catalog.interviews.some(item => `interview:${item.id}` === target)) setTarget("");
-  }, [catalog.applications, catalog.interviews]); // Validate only when the catalog refreshes, not before a new preset has loaded.
+  }, [setupApplications, catalog.interviews]); // Validate only when the catalog refreshes, not before a new preset has loaded.
   useEffect(() => {
-    if (targetInitialized.current || !catalog.applications || !catalog.interviews) return;
+    if (targetInitialized.current || !setupApplications || !catalog.interviews) return;
     targetInitialized.current = true;
     if (target) return;
-    if (interviews.length) setTarget(`job:${interviews[0].job_id}`);
-    else if (catalog.applications?.length) setTarget(`job:${catalog.applications[0].id}`);
-  }, [catalog.applications, catalog.interviews]); // eslint-disable-line react-hooks/exhaustive-deps
+    const scheduled = interviews.find(interview => setupApplications.some(app => app.id === interview.job_id));
+    const next = scheduled?.job_id ?? setupApplications[0]?.id;
+    if (next) setTarget(`job:${next}`);
+  }, [setupApplications, catalog.interviews]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!preset || preset.calendarEdit || appliedPreset.current === preset) return;
     appliedPreset.current = preset;
+    if (preset.preparedApplication && !setupApplications?.some(app => app.id === preset.preparedApplication?.id)) {
+      catalog.includeApplication(preset.preparedApplication);
+    }
+    setAddingApplication(false);
+    setMessage(null);
     setInterviewRole("");
     setInterviewCompany("");
     setMode(preset.mode ?? "interview"); setMeetingTitle(preset.meetingTitle ?? null); chooseTarget(preset.target);
@@ -402,9 +413,9 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     }
   }, [preset]);
   const interview = target.startsWith("interview:") ? catalog.interviews?.find(i => `interview:${i.id}` === target) : undefined;
-  const application = target.startsWith("job:") ? catalog.applications?.find(a => `job:${a.id}` === target) : interview ? catalog.applications?.find(a => a.id === interview.job_id) : undefined;
+  const application = target.startsWith("job:") ? setupApplications?.find(a => `job:${a.id}` === target) : interview ? setupApplications?.find(a => a.id === interview.job_id) : undefined;
   const prepareSessionApplication = usePrepareSessionApplication(dataActive && tokenSet && !running && !atWork && !addingApplication && target === chosenTarget
-    ? application?.id : null, calendarWorkspace);
+    ? application?.id : null, calendarWorkspace, "real", preset?.preparedApplication);
   const documentScope = JSON.stringify([scope, application?.id ?? null]);
   const [interviewSelection, setInterviewSelection] = useState({ scope: documentScope, ids: NO_DOCUMENT_IDS });
   const interviewDocumentIds = interviewSelection.scope === documentScope ? interviewSelection.ids : NO_DOCUMENT_IDS;
@@ -576,7 +587,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
               }}>
               <option value={NEW_APPLICATION}>New application…</option>
               <option value="">General interview · Base resume</option>
-              {catalog.applications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}
+              {setupApplications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}
             </Select>
             {!addingApplication && <div className="call-application-resume" id={fieldId("application-resume")}>
               <Icon name="resume" size={13} /><span>{resumeSummary}</span>
@@ -589,7 +600,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           </div>
         </div>
         <MotionDisclosure open={addingApplication}>
-          <AddApplication open={addingApplication} inline onBusyChange={setSavingApplication}
+          <AddApplication open={addingApplication} inline forSessionSetup onBusyChange={setSavingApplication}
             onOpenChange={open => {
               setAddingApplication(open);
               if (!open) requestAnimationFrame(() => document.getElementById(fieldId("application"))?.focus());
