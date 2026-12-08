@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "recording-fullscreen",
+  "description": "Let the session recording player enter and restore fullscreen in the main window.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-set-fullscreen"
+  ]
+}

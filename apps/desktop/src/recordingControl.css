@@ -1,11 +1,23 @@
-.ov-recording-stop {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  flex: none; min-height: 30px; padding: 3px 7px; border: 1px solid var(--ov-line);
-  border-radius: 6px; font: inherit; font-variant-numeric: tabular-nums; font-size: 12px;
-  background: var(--surface-2); color: var(--text); cursor: pointer;
+.ov-recording-controls { display: inline-flex; align-self: center; align-items: center; flex: none; }
+.ov-recording-controls .ov-recording-primary {
+  width: auto; min-width: 30px; height: 32px; padding: 0 5px;
+  border-top-right-radius: 0; border-bottom-right-radius: 0;
 }
-.ov-recording-stop-mark { height: 10px; width: 10px; background: var(--danger); border-radius: 2px; }
-.ov-recording-stop:disabled { cursor: wait; }
+.ov-recording-controls .ov-recording-arrow {
+  position: relative; width: 24px; height: 32px;
+  border-top-left-radius: 0; border-bottom-left-radius: 0;
+}
+.ov-recording-arrow::before {
+  content: ""; position: absolute; inset-inline-start: 0; top: 8px; bottom: 8px;
+  width: 1px; background: var(--ov-line);
+}
+.ov-recording-arrow[aria-expanded="true"] { background: var(--surface-2); color: var(--text); }
+.ov-recording-time { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; font-size: 12px; }
+.ov-recording-stop-mark { flex: none; height: 9px; width: 9px; background: var(--danger); border-radius: 2px; }
+.ov-rec-notice {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; order: 1;
+  flex-basis: 100%; margin: 0; color: var(--danger); font-size: 12px; overflow-wrap: anywhere;
+}
 .ov-menu.ov-recording-menu {
   top: auto; right: auto; width: 272px; min-width: 0; box-sizing: border-box;
   display: block; padding: 5px; overscroll-behavior: contain;
@@ -16,7 +28,7 @@
   font: inherit; text-align: start; border: 0; background: transparent;
   border-radius: 4px; cursor: pointer;
 }
-.ov-rec-action > span, .ov-rec-row > span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-rec-action > span:not(.ov-recording-stop-mark), .ov-rec-row > span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ov-rec-action svg, .ov-rec-row svg { flex: none; color: var(--text-2); }
 .ov-rec-action:is(:hover, :focus-visible), .ov-rec-row:is(:hover, :focus-within) { background: var(--surface-2); }
 .ov-rec-action:focus-visible, .ov-rec-row:has(input:focus-visible) { outline: 1px solid var(--accent); outline-offset: -1px; }
@@ -32,6 +44,7 @@
   appearance: none; width: 7px; height: 7px; min-width: 7px; margin: 0 3px; padding: 0;
   border: 0; box-shadow: none; border-radius: 50%; background: transparent;
 }
+.ov-rec-sources:disabled .ov-rec-row { cursor: default; }
 .ov-rec-row input[type=radio]:checked { background: var(--accent); }
 .ov-recording-menu[data-windows="true"] :is(.ov-rec-start, .ov-rec-sources, .ov-rec-footer) { display: none; }
 .ov-rec-windows .capture-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }

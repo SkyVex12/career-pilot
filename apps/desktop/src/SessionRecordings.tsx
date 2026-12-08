@@ -1,32 +1,12 @@
 import { useEffect, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { inTauri } from "./api";
 import { clock } from "./postcall";
-import { deleteLocalRecording, listLocalRecordings, openLocalRecording, revealLocalRecording, type LocalRecording } from "./localRecording";
+import { deleteLocalRecording, listLocalRecordings, revealLocalRecording, type LocalRecording } from "./localRecording";
 import { Banner, Button, ConfirmDialog, EmptyState, SkeletonList } from "./ui";
 import { Icon } from "./ui/Icon";
+import { RecordingPlayer } from "./RecordingPlayer";
 import "./sessionRecordings.css";
-
-function RecordingPlayer({ clip, onExternalError }: { clip: LocalRecording; onExternalError: (error: string) => void }) {
-  const [failed, setFailed] = useState(false);
-  const [resolution, setResolution] = useState("");
-  const src = convertFileSrc(clip.session_id, "recording") + "/" + encodeURIComponent(clip.id);
-  if (failed) {
-    return <div className="sd-record-player-error"><Banner tone="warning" action={
-      <Button size="sm" onClick={() => void openLocalRecording(clip.session_id, clip.id).catch(e => onExternalError(String(e)))}>Open in system player</Button>
-    }>This recording couldn’t play here.</Banner></div>;
-  }
-  const media = { src, controls: true, autoPlay: true, preload: "metadata", "aria-label": "Session recording", onError: () => setFailed(true) };
-  return <figure className="sd-record-player">
-    {clip.mode === "screen"
-      ? <video {...media} playsInline onLoadedMetadata={({ currentTarget }) => {
-        if (currentTarget.videoWidth && currentTarget.videoHeight) setResolution(`${currentTarget.videoWidth} × ${currentTarget.videoHeight}`);
-      }} />
-      : <audio {...media} />}
-    {resolution && <figcaption>{resolution}</figcaption>}
-  </figure>;
-}
 
 export function SessionRecordings({ sessionId }: { sessionId: string }) {
   const [clips, setClips] = useState<LocalRecording[] | null>(null);
@@ -55,7 +35,7 @@ export function SessionRecordings({ sessionId }: { sessionId: string }) {
     {error && <Banner tone="danger" action={<Button size="sm" onClick={() => setRound(n => n + 1)}>Retry</Button>}>{error}</Banner>}
     {!clips && !error && <SkeletonList rows={2} label="Loading recordings" />}
     {clips?.length === 0 && <EmptyState icon={<Icon name="monitor" size={26} />} title="No recordings on this device">
-      Choose Record session in the overlay to save your screen, microphone and call audio here.
+      Click the camera in the overlay to record your screen, microphone and call audio. Click it again to stop.
     </EmptyState>}
     {clips && clips.length > 0 && <>
       <h2>On this device</h2>

@@ -79,7 +79,7 @@ fn recording_packet(
     sequence: u64,
     width: u32,
     height: u32,
-    jpeg: &[u8],
+    pixels: &[u8],
     after: u64,
     error: Option<&str>,
 ) -> Result<Vec<u8>, String> {
@@ -89,11 +89,11 @@ fn recording_packet(
     if sequence <= after {
         return Ok(Vec::new());
     }
-    let mut packet = Vec::with_capacity(16 + jpeg.len());
+    let mut packet = Vec::with_capacity(16 + pixels.len());
     packet.extend_from_slice(&sequence.to_le_bytes());
     packet.extend_from_slice(&width.to_le_bytes());
     packet.extend_from_slice(&height.to_le_bytes());
-    packet.extend_from_slice(jpeg);
+    packet.extend_from_slice(pixels);
     Ok(packet)
 }
 

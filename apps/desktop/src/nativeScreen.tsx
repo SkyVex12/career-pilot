@@ -229,7 +229,9 @@ async function decodeRecordingFrame(reply: ArrayBuffer | number[]) {
   if (!width || !height || Math.max(width, height) > 3840 || Math.min(width, height) > 2160) {
     throw new Error("The recording source returned invalid frame dimensions.");
   }
-  const blob = new Blob([new Uint8Array(packet, 16)], { type: "image/jpeg" });
+  const bytes = new Uint8Array(packet, 16);
+  const lossless = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+  const blob = new Blob([bytes], { type: lossless ? "image/png" : "image/jpeg" });
   if (typeof createImageBitmap === "function") {
     const image = await createImageBitmap(blob);
     return { sequence, width, height, image, release: () => image.close() };

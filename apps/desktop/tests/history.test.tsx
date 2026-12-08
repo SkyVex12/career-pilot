@@ -703,6 +703,7 @@ describe("A call's detail", () => {
 
   it("plays a device recording before the transcript or summary is available", async () => {
     mockConvertFileSrc("windows");
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
     ipc.api("GET", /^\/sessions\/s1$/, () => pending());
     const clip = { id: "clip-1", session_id: "s1", mode: "screen", started_at_ms: Date.now(), duration_ms: 65000, size_bytes: 45000 };
     ipc.handle("recording_list", () => [clip]);
@@ -731,6 +732,7 @@ describe("A call's detail", () => {
 
   it("switches the inline player between an older audio clip and a screen recording", async () => {
     mockConvertFileSrc("windows");
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
     ipc.api("GET", /^\/sessions\/s1$/, () => ready());
     const base = { session_id: "s1", started_at_ms: Date.now(), duration_ms: 65000, size_bytes: 45000 };
     ipc.handle("recording_list", () => [{ ...base, id: "audio", mode: "audio" }, { ...base, id: "video", mode: "screen" }]);
