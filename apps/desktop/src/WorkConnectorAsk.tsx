@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { atBottom } from "./follow";
-import { ProjectAIModelPicker } from "./ProjectAIModelPicker";
+import { ProjectChatComposer, entryQuestion, evidenceQuestion, summaryQuestion } from "./ProjectChatComposer";
+import { ProjectChatUsage, reportedLimits } from "./ProjectChatUsage";
 import { ProjectChatDelivery, ProjectChatTurn } from "./ProjectChatTurn";
 import { createProjectChat, pendingTurn, type ChatTurn } from "./projectChatSession";
 import { Button, ConfirmDialog, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import {
-  listWorkConnectors, projectAIOptions, removeWorkConnector, supportsProjectAIOptions,
+  listWorkConnectors, projectAIAgentLabel, projectAIOptions, removeWorkConnector, supportsProjectAIOptions, supportsProjectAIFollowups,
   type WorkConnector, type WorkQuestionOptions,
 } from "./workConnector";
 import "./workConnector.css";
@@ -41,7 +42,7 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
   const [refresh, setRefresh] = useState(0);
   const [notice, setNotice] = useState("");
   const [removeTarget, setRemoveTarget] = useState<WorkConnector | null>(null);
-  const [draft, setDraft] = useState({ project: "", text: "" });
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [replyFocus, setReplyFocus] = useState<{ project: string; key: string | null } | null>(null);
   const removed = useRef(new Set<string>());
   const seenCandidates = useRef(new Set<string>());
@@ -83,8 +84,20 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
   const visibleTurns = turns.filter(turn => turn.connector.id === selectedId);
   const latest = visibleTurns[visibleTurns.length - 1];
   const focused = replyFocus?.project === selectedId ? visibleTurns.find(t => t.key === replyFocus.key) : latest;
-  const reply = focused?.response?.status === "completed" && selected && supportsProjectAIOptions(selected) ? focused : null;
-  const text = draft.project === selectedId ? draft.text : "";
+  const reply = focused?.response?.status === "completed" && selected && supportsProjectAIFollowups(selected) ? focused : null;
+  const text = drafts[selectedId] ?? "";
+  const settings = selected ? preferences.options ?? projectAIOptions(selected) : null;
+  // Context belongs to a particular request. Changing the selected model must
+  // not present another model's context window as the current one.
+  const candidate = focused ?? latest;
+  const requestedModel = candidate?.options?.model === undefined ? candidate?.connector.model : candidate.options.model;
+  const usageTurn = candidate && selected && candidate.connector.agent === selected.agent
+    && (requestedModel ?? null) === settings?.model ? candidate : undefined;
+  const limits = reportedLimits(selected, visibleTurns);
+  function editDraft(value: string) {
+    if (!text && value) setReplyFocus({ project: selectedId, key: reply?.key ?? null });
+    setDrafts(prev => ({ ...prev, [selectedId]: value }));
+  }
 
   function pickProject(id: string) {
     for (const q of candidates ?? []) seenCandidates.current.add(q.id);
@@ -105,11 +118,9 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
     setNotice("");
     const pref = store.getSnapshot().preferences;
     let options: WorkQuestionOptions | undefined;
-    if (supportsProjectAIOptions(target)) {
-      if (target.id === pref.project && pref.options) options = { ...pref.options };
-      if (parent?.connector.id === target.id && parent.response?.status === "completed") {
-        options = { ...options, parent_id: parent.jobId };
-      }
+    if (supportsProjectAIOptions(target) && target.id === pref.project && pref.options) options = { ...pref.options };
+    if (supportsProjectAIFollowups(target) && parent?.connector.id === target.id && parent.response?.status === "completed") {
+      options = { ...options, parent_id: parent.jobId };
     }
     return store.add({ jobId: questionId ?? crypto.randomUUID(), connector: target, source, question, options });
   }, [store]);
@@ -150,12 +161,14 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
     } else if (followsLatest.current) list.scrollTop = list.scrollHeight;
   }, [turns, selectedId, replyFocus]);
 
-  function sendDraft(question = text, parent = reply) {
+  function sendDraft(question = text, parent = reply, keepDraft = false) {
     if (!selected) return;
     const key = submit(selected, question, "user", undefined, parent);
     if (!key) return;
-    setDraft({ project: selected.id, text: "" });
-    setReplyFocus({ project: selected.id, key });
+    if (!keepDraft) {
+      setDrafts(prev => ({ ...prev, [selected.id]: "" }));
+      setReplyFocus({ project: selected.id, key });
+    }
     followsLatest.current = true;
     setAwayFromLatest(false);
     composer.current?.focus();
@@ -182,7 +195,7 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
           {connectors.length > 0 ? <select className="project-chat-select" aria-label="Work laptop and project" value={selectedId} onChange={e => pickProject(e.target.value)}>
             <option value="">Select a project</option>
             {connectors.map(item => <option key={item.id} value={item.id}>
-              {item.label} · {item.project_label} · {item.agent === "claude" ? "Claude Code" : "Codex"}{item.online ? "" : " (offline)"}
+              {item.label} · {item.project_label} · {projectAIAgentLabel(item)}{item.online ? "" : " (offline)"}
             </option>)}
           </select> : <strong>{loading ? "Finding work laptops…" : "Work laptops"}</strong>}
           <IconButton size="sm" label="Refresh work laptops" icon={<Icon name="refresh" size={14} />} onClick={() => setRefresh(n => n + 1)} />
@@ -208,47 +221,22 @@ function WorkConnectorQuestions({ candidates, accountScope, manageConnections = 
           {selected && (suggestedQuestions.length > 0
             ? <div className="project-chat-prompts">{suggestedQuestions.map(q =>
               <button key={q.id} type="button" onClick={() => submit(selected, q.question, "meeting", q.id)}><Icon name="mic" size={13} />{q.question}</button>)}</div>
-            : <button type="button" className="project-chat-starter" onClick={() => sendDraft("Where is the main entry point for this project?", null)}>
+            : <button type="button" className="project-chat-starter" onClick={() => sendDraft(entryQuestion, null)}>
               Find the project entry point <Icon name="arrow" size={13} /></button>)}
         </div>}
         {visibleTurns.map(turn => <ProjectChatTurn key={turn.key} turn={turn} activeReply={reply?.key === turn.key}
+          limits={limits.windows} onEvidence={() => sendDraft(evidenceQuestion, turn, Boolean(text))} onSummary={() => sendDraft(summaryQuestion, turn, Boolean(text))}
           onRetry={() => store.retry(turn)} onReply={() => { setReplyFocus({ project: selectedId, key: turn.key }); composer.current?.focus(); }} />)}
       </div>
       {awayFromLatest && visibleTurns.length > 0 && <button type="button" className="project-chat-latest" onClick={() => {
         if (feed.current) feed.current.scrollTop = feed.current.scrollHeight;
         followsLatest.current = true; setAwayFromLatest(false);
       }}>Jump to latest <Icon name="chevronDown" size={13} /></button>}
-      {connectors.length > 0 && <form className="project-chat-compose" onSubmit={e => { e.preventDefault(); sendDraft(); }}>
-        {notice && <p role="status">{notice}</p>}
-        {reply && <div className="project-chat-reply">
-          <div className="project-chat-reply-target"><Icon name="restore" size={13} /><span title={reply.question}>Replying to {reply.question}</span>
-            <IconButton size="sm" label="Start a new question" icon={<Icon name="close" size={12} />} onClick={() => setReplyFocus({ project: selectedId, key: null })} />
-          </div>
-          {!text && <div className="project-chat-prompts">
-            <button type="button" onClick={() => sendDraft("Show me the source evidence for that answer.")}>Show evidence</button>
-            <button type="button" onClick={() => sendDraft("Give me a one-sentence version I can use in the meeting.")}>Summarize for the meeting</button>
-          </div>}
-        </div>}
-        <div className="project-chat-input">
-          <textarea ref={composer} aria-label="Project question" value={text} disabled={!selected} maxLength={4000} rows={2}
-            placeholder={selected ? reply ? "Ask a follow-up…" : "Ask about this project…" : "Choose a project to ask a question"}
-            onChange={event => {
-              if (!text) setReplyFocus({ project: selectedId, key: reply?.key ?? null });
-              setDraft({ project: selectedId, text: event.target.value });
-            }}
-            onKeyDown={event => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-                event.preventDefault(); event.stopPropagation(); sendDraft();
-              }
-            }} />
-          <div className="project-chat-compose-bar">
-            {selected && supportsProjectAIOptions(selected) && <ProjectAIModelPicker compact provider={selected.agent}
-              value={preferences.options ?? projectAIOptions(selected)} onChange={options => store.setPreferences({ options })} />}
-            {selected && preferences.options && <IconButton label="Use project defaults" size="sm" icon={<Icon name="restore" size={13} />} onClick={() => store.setPreferences({ options: null })} />}
-            <button type="submit" aria-label="Ask work laptop" title="Send question (Enter)" className="project-chat-send" disabled={!selected || !text.trim()}><Icon name="arrow" size={16} /></button>
-          </div>
-        </div>
-      </form>}
+      {connectors.length > 0 && <ProjectChatComposer key={selectedId} connector={selected} options={preferences.options}
+        onOptionsChange={options => store.setPreferences({ options })} editor={composer} text={text} onTextChange={editDraft}
+        replyTo={reply?.question} onNewQuestion={() => setReplyFocus({ project: selectedId, key: null })}
+        onSend={(question, asReply, keepDraft) => sendDraft(question, asReply ? reply : null, keepDraft)} notice={notice}
+        usage={<ProjectChatUsage connector={selected} turn={usageTurn} limits={limits} />} />}
       {manageConnections && removeTarget && <ConfirmDialog open onOpenChange={open => { if (!open) setRemoveTarget(null); }}
         title={`Remove ${removeTarget.label} from this account?`} confirmLabel="Remove work laptop" onConfirm={() => revoke(removeTarget)}>
         The laptop will lose access to questions for {removeTarget.project_label}. This removes its queued questions and answers.

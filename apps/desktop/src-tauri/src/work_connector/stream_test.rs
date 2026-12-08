@@ -19,14 +19,14 @@ fn lines(values: &[Value]) -> Vec<u8> {
 async fn claude_publishes_answer_text_while_the_session_is_open() {
     let delta = |kind: &str, text: &str| json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":kind,"text":text}}});
     let (mut provider, socket) = duplex(2048);
-    let (updates, mut meeting) = watch::channel(String::new());
+    let (updates, mut meeting) = watch::channel(super::usage::Progress::default());
     let producer = async {
         provider
             .write_all(&lines(&[delta("thinking_delta", "private reasoning"), delta("text_delta", "Early")]))
             .await
             .unwrap();
         meeting.changed().await.unwrap();
-        assert_eq!(*meeting.borrow_and_update(), "Early");
+        assert_eq!(meeting.borrow_and_update().text, "Early");
         provider
             .write_all(&lines(&[
                 delta("text_delta", " text."),
@@ -58,7 +58,7 @@ async fn codex_publishes_answer_deltas_before_completion_and_skips_commentary() 
     let delta =
         |id: &str, text: &str| codex_event("item/agentMessage/delta", json!({"itemId":id,"delta":text}));
     let (mut provider, socket) = duplex(4096);
-    let (updates, mut meeting) = watch::channel(String::new());
+    let (updates, mut meeting) = watch::channel(super::usage::Progress::default());
     let producer = async {
         provider
             .write_all(&lines(&[
@@ -70,7 +70,7 @@ async fn codex_publishes_answer_deltas_before_completion_and_skips_commentary() 
             .await
             .unwrap();
         meeting.changed().await.unwrap();
-        assert_eq!(*meeting.borrow_and_update(), "Early");
+        assert_eq!(meeting.borrow_and_update().text, "Early");
         provider.write_all(&lines(&[delta("a", " text."), codex_event("item/completed", json!({"item":{"type":"agentMessage","phase":"final_answer","id":"a","text":"Authoritative final."}})), codex_event("turn/completed",json!({"turn":{"status":"completed"}}))])).await.unwrap();
     };
     let mut reader = BufReader::new(socket);
@@ -85,7 +85,7 @@ async fn codex_publishes_answer_deltas_before_completion_and_skips_commentary() 
 
 #[tokio::test]
 async fn successive_codex_answer_items_extend_the_same_server_snapshot() {
-    let (updates, meeting) = watch::channel(String::new());
+    let (updates, meeting) = watch::channel(super::usage::Progress::default());
     let mut events = Vec::new();
     for (id, text) in [("one", "First."), ("two", "Second.")] {
         let item = json!({"item":{"type":"agentMessage","id":id,"text":text}});
@@ -97,12 +97,12 @@ async fn successive_codex_answer_items_extend_the_same_server_snapshot() {
     let bytes = lines(&events);
     let answer = read_codex(&mut &bytes[..], &mut sink(), "thread-1", &updates).await.unwrap();
     assert_eq!(answer, "First.\n\nSecond.");
-    assert_eq!(*meeting.borrow(), answer);
+    assert_eq!(meeting.borrow().text, answer);
 }
 
 #[tokio::test]
 async fn terminal_only_and_failed_claude_results_do_not_fabricate_progress() {
-    let (updates, meeting) = watch::channel(String::new());
+    let (updates, meeting) = watch::channel(super::usage::Progress::default());
     let completed = lines(&[json!({"type":"result", "subtype":"success", "result":"Completed text."})]);
     assert_eq!(read_claude(&mut &completed[..], &updates).await.unwrap(), "Completed text.");
     assert!(!meeting.has_changed().unwrap());
@@ -135,6 +135,23 @@ fn ordinary_desktop_preferences_stream_when_plugins_and_external_commands_are_di
     assert_eq!(isolated_thread_config(&result), Some(json!({})));
     result["config"]["notify"] = json!(["external-command"]);
     assert!(isolated_thread_config(&result).is_none());
+}
+
+#[test]
+fn claude_meeting_launch_limits_retries_and_passes_selected_model_and_effort() {
+    let scratch = tempfile::tempdir().unwrap();
+    let settings = AgentSettings { model: Some("sonnet".into()), effort: Some("low".into()) };
+    let cmd =
+        super::stream::claude_command(&scratch.path().join("claude"), scratch.path(), &settings).unwrap();
+    let command = cmd.as_std();
+    let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+    use std::ffi::OsStr;
+    assert_eq!(env.get(OsStr::new("CLAUDE_CODE_MAX_RETRIES")), Some(&Some(OsStr::new("1"))));
+    assert_eq!(env.get(OsStr::new("CLAUDE_CODE_RETRY_WATCHDOG")), Some(&None));
+    let args: Vec<_> = command.get_args().map(|s| s.to_string_lossy()).collect();
+    assert!(args.windows(2).any(|pair| pair == ["--model", "sonnet"]));
+    assert!(args.windows(2).any(|pair| pair == ["--effort", "low"]));
+    assert!(args.windows(2).any(|pair| pair == ["--tools", ""]));
 }
 
 #[test]

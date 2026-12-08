@@ -16,6 +16,7 @@ export interface ChatTurn extends Version {
   started: number;
   attempt: number;
   response?: WorkQuestion;
+  rateLimitsObservedAt?: number;
   error?: string;
 }
 
@@ -164,8 +165,12 @@ export function createProjectChat(accountScope?: string, sessionId?: string) {
       if (turn?.owner !== peer || turn.jobId !== jobId) return;
       const prev = turn.response;
       if (prev && prev.status === response.status && prev.partial_answer === response.partial_answer
-          && prev.answer === response.answer && prev.error === response.error) return;
-      changeTurn(key, { response, error: undefined });
+          && prev.answer === response.answer && prev.error === response.error && prev.model === response.model && prev.effort === response.effort
+          && JSON.stringify(prev.usage) === JSON.stringify(response.usage)) return;
+      const rateLimitsObservedAt = response.usage?.rate_limits?.length
+        && JSON.stringify(prev?.usage?.rate_limits) !== JSON.stringify(response.usage.rate_limits)
+        ? Date.now() : turn.rateLimitsObservedAt;
+      changeTurn(key, { response, rateLimitsObservedAt, error: undefined });
     },
     failed(key: string, jobId: string, error: string) {
       const turn = snapshot.turns.find(t => t.key === key);

@@ -9,18 +9,27 @@ import {
   disableWorkConnector,
   enableWorkConnector,
   getWorkConnectorStatus,
+  getWorkAgentHub,
+  projectAIAgentLabel,
   projectAIOptions,
   recommendedProjectAIOptions,
   updateWorkConnectorSettings,
   type ProjectAIOptions,
   type LocalWorkConnector,
-  type WorkAgent,
+  type WorkAgentHub,
+  type WorkAgentProfile,
 } from "./workConnector";
+
+const builtinAgents: WorkAgentProfile[] = [
+  { id: "codex", provider: "codex", name: "Codex", available: true },
+  { id: "claude", provider: "claude", name: "Claude Code", available: true },
+];
 
 export function WorkConnectorSettings({ accountReady = true, accountScope }: { accountReady?: boolean; accountScope?: string }) {
   const [status, setStatus] = useState<LocalWorkConnector | null>(null);
   const [projectPath, setProjectPath] = useState("");
-  const [provider, setProvider] = useState<WorkAgent>("codex");
+  const [hub, setHub] = useState<WorkAgentHub | null>();
+  const [pickedProfileId, setPickedProfileId] = useState<string | null>(null);
   const [label, setLabel] = useState("Work laptop");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<"choosing" | "connecting" | "saving" | "disconnecting" | null>(null);
@@ -30,10 +39,26 @@ export function WorkConnectorSettings({ accountReady = true, accountScope }: { a
   const [openedRemoteCheck, setOpenedRemoteCheck] = useState(false);
   const [clearing, setClearing] = useState(false);
   const revision = useRef(0);
-  const activeProvider = (status?.enabled && status.provider) || provider;
+  const profiles = hub?.profiles.length ? hub.profiles : builtinAgents;
+  const profile = profiles.find(item => item.id === pickedProfileId)
+    ?? profiles.find(item => item.id === hub?.default_id)
+    ?? profiles.find(item => item.available) ?? profiles[0];
+  const activeProvider = (status?.enabled && status.provider) || profile.provider;
+  const pairedAgentLabel = status?.agentLabel || profiles.find(item => item.id === status?.agentProfileId)?.name;
+  const agentLabel = projectAIAgentLabel({ agent: activeProvider, agent_label: status?.enabled ? pairedAgentLabel : profile.name });
   const defaults = status?.enabled ? projectAIOptions(status) : recommendedProjectAIOptions(activeProvider);
   const options = editedOptions ?? defaults;
   const changed = options.model !== defaults.model || options.effort !== defaults.effort;
+
+  useEffect(() => {
+    let active = true;
+    // Earlier desktop shells can pair both built-ins before they gain the Agents settings page.
+    getWorkAgentHub().then(
+      result => { if (active) setHub(result?.profiles ? result : null); },
+      () => { if (active) setHub(null); },
+    );
+    return () => { active = false; };
+  }, [refresh]);
 
   useEffect(() => {
     let active = true;
@@ -76,7 +101,8 @@ export function WorkConnectorSettings({ accountReady = true, accountScope }: { a
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!status || busy || !accountReady || (status.enabled && !changed)) return;
+    if (!status || busy || !accountReady) return;
+    if (status.enabled ? activeProvider === "acp" || !changed : hub === undefined || !profile.available) return;
     revision.current++;
     setBusy(status.enabled ? "saving" : "connecting");
     setJustSaved(false);
@@ -84,7 +110,10 @@ export function WorkConnectorSettings({ accountReady = true, accountScope }: { a
     try {
       const next = status.enabled
         ? await updateWorkConnectorSettings(options)
-        : await enableWorkConnector({ projectPath, provider, label: label.trim(), ...options });
+        : await enableWorkConnector({
+            projectPath, provider: profile.provider, label: label.trim(), ...options,
+            ...(profile.provider === "acp" ? { agentProfileId: profile.id } : {}),
+          });
       setStatus(next);
       setEditedOptions(null);
       setJustSaved(status.enabled);
@@ -112,7 +141,9 @@ export function WorkConnectorSettings({ accountReady = true, accountScope }: { a
     }
   }
 
-  const modelPicker = <ProjectAIModelPicker provider={activeProvider} value={options} disabled={Boolean(busy)}
+  const modelPicker = activeProvider === "acp"
+    ? <p className="ui-field-hint">{agentLabel} uses the model and reasoning settings in its agent configuration.</p>
+    : <ProjectAIModelPicker provider={activeProvider} value={options} disabled={Boolean(busy)}
     onChange={next => { setEditedOptions(next); setJustSaved(false); }} />;
 
   return (
@@ -130,14 +161,14 @@ export function WorkConnectorSettings({ accountReady = true, accountScope }: { a
         <form onSubmit={save}>
           {status.enabled ? (
             <>
-              <p><strong>{status.label}</strong> · {status.provider === "claude" ? "Claude Code" : "Codex"}</p>
+              <p><strong>{status.label}</strong> · {agentLabel}</p>
               <p className="work-connector-path">{status.projectPath}</p>
               {!status.lastError && <p role="status">Ready for project questions while CoRuby is running.</p>}
               {modelPicker}
               <div className="ui-row-inline">
-                <Button type="submit" size="sm" variant="primary" disabled={Boolean(busy) || !accountReady || !changed}>
+                {activeProvider !== "acp" && <Button type="submit" size="sm" variant="primary" disabled={Boolean(busy) || !accountReady || !changed}>
                   {busy === "saving" ? "Saving…" : "Save defaults"}
-                </Button>
+                </Button>}
                 <Button size="sm" variant="danger-ghost" disabled={Boolean(busy)} onClick={() => void disconnect()}>
                   {busy === "disconnecting" ? "Disconnecting…" : "Disconnect this project"}
                 </Button>
@@ -153,23 +184,24 @@ export function WorkConnectorSettings({ accountReady = true, accountScope }: { a
               </label>
               <label>
                 Local AI
-                <select className="ui-input" value={provider} disabled={Boolean(busy)} onChange={event => {
-                  setProvider(event.target.value as WorkAgent);
+                <select className="ui-input" value={profile.id} disabled={Boolean(busy) || hub === undefined} onChange={event => {
+                  setPickedProfileId(event.target.value);
                   setEditedOptions(null);
                 }}>
-                  <option value="codex">Codex</option>
-                  <option value="claude">Claude Code</option>
+                  {profiles.map(item => <option key={item.id} value={item.id} disabled={!item.available}>
+                    {item.name}{item.available ? "" : " (unavailable)"}
+                  </option>)}
                 </select>
               </label>
               {modelPicker}
-              <p className="ui-field-hint">Low effort favors faster replies in meetings. You can change either setting during a call.</p>
+              {activeProvider !== "acp" && <p className="ui-field-hint">Low effort favors faster replies in meetings. You can change either setting during a call.</p>}
               <div className="work-connector-folder">
                 <Button size="sm" disabled={Boolean(busy)} onClick={() => void chooseProject()}>Choose project folder</Button>
                 {projectPath && <span className="work-connector-path">{projectPath}</span>}
               </div>
               <p>Install and sign in to the selected AI on this laptop. It will use the project folder to answer questions. Keep CoRuby open and this laptop awake during the meeting.</p>
               {!accountReady && <p role="status">Sign in under Settings → Account to connect this laptop.</p>}
-              <Button type="submit" size="sm" variant="primary" disabled={Boolean(busy) || !accountReady || !projectPath || !label.trim()}>{busy === "connecting" ? "Connecting…" : "Connect this project"}</Button>
+              <Button type="submit" size="sm" variant="primary" disabled={Boolean(busy) || !accountReady || !projectPath || !label.trim() || hub === undefined || !profile.available}>{busy === "connecting" ? "Connecting…" : "Connect this project"}</Button>
             </>
           )}
         </form>

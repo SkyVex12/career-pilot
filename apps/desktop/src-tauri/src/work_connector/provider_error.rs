@@ -1,0 +1,334 @@
+//! Local provider failures may contain credentials or project text. Only fixed guidance leaves this laptop.
+use serde_json::Value;
+
+// A specific cause takes precedence over a generic HTTP status from the same error.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Cause {
+    Region,
+    Billing,
+    Quota,
+    Context,
+    Model,
+    Rate,
+    Auth,
+    Permission,
+    Unavailable,
+    Network,
+}
+
+impl Cause {
+    fn guidance(self) -> &'static str {
+        match self {
+            Self::Region => {
+                "The AI provider does not support the region it sees for the work laptop. If you use a VPN, check that its location matches your supported work location, then retry."
+            }
+            Self::Billing => {
+                "The AI provider reported a billing or spending limit. Check credits and spending limits for the work laptop’s AI account before retrying."
+            }
+            Self::Quota => {
+                "The work laptop’s AI account has reached its usage limit. Check Usage for a reset time, or review the account’s limits before retrying."
+            }
+            Self::Context => {
+                "This request exceeded the model’s context limit. Start a new question with a shorter prompt, or select a model with a larger context window."
+            }
+            Self::Model => {
+                "The selected model or reasoning effort is unavailable for this AI account. Choose a supported model or the CLI default and send a new question."
+            }
+            Self::Rate => {
+                "The AI provider temporarily limited requests from the work laptop. Wait for the provider’s retry window, then try again."
+            }
+            Self::Auth => {
+                "The work laptop’s AI sign-in was rejected. Open the selected AI on that laptop, sign in again, then retry."
+            }
+            Self::Permission => {
+                "The AI provider denied access. Check the work laptop account’s model permissions and your organization’s access settings, then retry."
+            }
+            Self::Unavailable => "The AI provider is temporarily unavailable. Wait a moment and retry.",
+            Self::Network => {
+                "The work laptop could not reach the AI provider. Check its network or proxy connection, then retry."
+            }
+        }
+    }
+}
+
+fn status(code: u64) -> Option<Cause> {
+    match code {
+        401 => Some(Cause::Auth),
+        402 => Some(Cause::Billing),
+        403 => Some(Cause::Permission),
+        429 => Some(Cause::Rate),
+        500 | 502..=504 | 529 => Some(Cause::Unavailable),
+        _ => None,
+    }
+}
+
+fn classify(text: &str) -> Option<Cause> {
+    let lower = text.to_ascii_lowercase();
+    let patterns: &[(Cause, &[&str])] = &[
+        (
+            Cause::Region,
+            &[
+                "unsupported_country_region_territory",
+                "region_not_supported",
+                "unsupported_region",
+                "country, region, or territory not supported",
+                "region is not supported",
+                "region is restricted",
+                "not available in your region",
+                "not supported in your country",
+                "unsupported country or region",
+                "not available in your country",
+                "not supported in your region",
+                "not available in your location",
+            ],
+        ),
+        (
+            Cause::Billing,
+            &[
+                "credit_balance_exhausted",
+                "spend_limit_exceeded",
+                "enforced_spend_limit_reached",
+                "billing_error",
+                "credit balance is too low",
+                "insufficient credits",
+                "spending limit reached",
+            ],
+        ),
+        (
+            Cause::Quota,
+            &[
+                "insufficient_quota",
+                "usagelimitexceeded",
+                "usage_limit_exceeded",
+                "sessionbudgetexceeded",
+                "usage limit reached",
+                "usage limit exceeded",
+                "reached your usage limit",
+                "hit your usage limit",
+                "hit your limit",
+                "reached your api usage limit",
+                "exceeded your current quota",
+                "quota exceeded",
+            ],
+        ),
+        (
+            Cause::Context,
+            &[
+                "contextwindowexceeded",
+                "context_length_exceeded",
+                "context_window_exceeded",
+                "maximum context length",
+                "prompt is too long",
+            ],
+        ),
+        (
+            Cause::Model,
+            &[
+                "modelnotfound",
+                "model_not_found",
+                "unsupported_model",
+                "unsupported reasoning effort",
+                "unsupported effort",
+                "does not support effort",
+                "does not support reasoning effort",
+            ],
+        ),
+        (
+            Cause::Rate,
+            &[
+                "ratelimitexceeded",
+                "rate_limit",
+                "rate limit",
+                "too many requests",
+                "slow_down",
+                "http 429",
+                "status code 429",
+            ],
+        ),
+        (
+            Cause::Auth,
+            &[
+                "authentication_error",
+                "authentication_failed",
+                "invalid_api_key",
+                "invalid api key",
+                "not logged in",
+                "unauthorized",
+                "401 authentication",
+                "status code 401",
+                "http 401",
+            ],
+        ),
+        (
+            Cause::Permission,
+            &[
+                "permission_error",
+                "permission_denied",
+                "permission denied",
+                "access denied",
+                "forbidden",
+                "http 403",
+                "status code 403",
+            ],
+        ),
+        (
+            Cause::Unavailable,
+            &[
+                "serveroverloaded",
+                "overloaded_error",
+                "server_is_overloaded",
+                "service unavailable",
+                "internalservererror",
+                "service_unavailable_error",
+            ],
+        ),
+        (
+            Cause::Network,
+            &[
+                "connection refused",
+                "connection timed out",
+                "could not resolve host",
+                "dns error",
+                "failed to connect to",
+            ],
+        ),
+    ];
+    patterns.iter().find(|(_, terms)| terms.iter().any(|s| lower.contains(s))).map(|(cause, _)| *cause)
+}
+
+fn error_payload(node: &Value, depth: usize) -> Option<Cause> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(text) = node.as_str() {
+        return classify(text);
+    }
+    if let Some(items) = node.as_array() {
+        return items.iter().take(12).filter_map(|v| error_payload(v, depth + 1)).min();
+    }
+    let fields = node.as_object()?;
+    // Descend only into error fields. RPC data, provider headers and request bodies can hold private data.
+    let named = [
+        "code",
+        "type",
+        "error_code",
+        "error",
+        "errors",
+        "details",
+        "message",
+        "additionalDetails",
+        "codexErrorInfo",
+        "httpConnectionFailed",
+        "responseStreamConnectionFailed",
+        "responseStreamDisconnected",
+        "responseTooManyFailedAttempts",
+    ];
+    let detailed =
+        named.iter().filter_map(|key| fields.get(*key)).filter_map(|v| error_payload(v, depth + 1)).min();
+    let http = ["httpStatusCode", "status_code", "status"]
+        .iter()
+        .filter_map(|key| fields.get(*key))
+        .filter_map(Value::as_u64)
+        .find_map(status);
+    detailed.into_iter().chain(http).min()
+}
+
+pub(super) fn from_event(event: &Value) -> Option<&'static str> {
+    let errors = [event.pointer("/params/turn/error"), event.pointer("/params/error"), event.get("error")];
+    let direct = errors.into_iter().flatten().filter_map(|v| error_payload(v, 0)).min();
+    let terminal =
+        if event["is_error"] == true || event["subtype"].as_str().is_some_and(|s| s.starts_with("error_")) {
+            [event.get("errors"), event.get("result")]
+                .into_iter()
+                .flatten()
+                .filter_map(|v| error_payload(v, 0))
+                .min()
+        } else {
+            None
+        };
+    // Claude can flag an assistant API-error message before emitting a generic terminal result.
+    let flagged = if event["type"] == "assistant" && event["error"].is_string() {
+        event
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(8)
+            .filter(|v| v["type"] == "text")
+            .filter_map(|v| v["text"].as_str())
+            .filter_map(classify)
+            .min()
+    } else {
+        None
+    };
+    direct.into_iter().chain(terminal).chain(flagged).min().map(Cause::guidance)
+}
+
+pub(super) fn from_diagnostic(text: &str) -> Option<&'static str> {
+    // Legacy CLIs may echo the prompt. Restrict classification to diagnostic lines.
+    text.lines().rev().take(80).find_map(|line| {
+        let value = line.trim();
+        if value.starts_with('{') {
+            return serde_json::from_str::<Value>(value).ok().and_then(|event| from_event(&event));
+        }
+        let lower = value.to_ascii_lowercase();
+        let diagnostic = lower.starts_with("error")
+            || lower.starts_with("api error")
+            || lower.starts_with("http ")
+            || lower.starts_with("failed")
+            || lower.contains(" error ")
+            || lower.starts_with("unexpected status ")
+            || lower.as_bytes().first().is_some_and(u8::is_ascii_digit) && lower.contains(" forbidden");
+        if diagnostic { classify(value).map(Cause::guidance) } else { None }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn region_guidance_requires_an_explicit_location_failure() {
+        let region = json!({"error":{"type":"permission_error","message":"Request forbidden","details":{"error_code":"region_not_supported"}}});
+        let denied = json!({"method":"turn/completed","params":{"turn":{"error":{"message":"Forbidden","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}}}}}});
+        assert_eq!(from_event(&region), Some(Cause::Region.guidance()));
+        assert_eq!(from_event(&denied), Some(Cause::Permission.guidance()));
+    }
+
+    #[test]
+    fn distinguishes_rate_limits_and_billing_on_the_same_http_status() {
+        for (error, expected) in [
+            (
+                json!({"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}),
+                Cause::Billing,
+            ),
+            (
+                json!({"type":"insufficient_quota","code":"credit_balance_exhausted","status":429}),
+                Cause::Billing,
+            ),
+            (json!({"codexErrorInfo":"usageLimitExceeded","message":"429 Too Many Requests"}), Cause::Quota),
+            (json!({"codexErrorInfo":"rateLimitExceeded"}), Cause::Rate),
+            (json!({"type":"authentication_error"}), Cause::Auth),
+            (json!({"codexErrorInfo":"contextWindowExceeded"}), Cause::Context),
+            (json!({"codexErrorInfo":"modelNotFound"}), Cause::Model),
+        ] {
+            assert_eq!(from_event(&json!({"params":{"turn":{"error":error}}})), Some(expected.guidance()));
+        }
+    }
+
+    #[test]
+    fn classifies_only_failure_text_and_does_not_echo_diagnostics() {
+        let terminal = json!({"type":"result","is_error":true,"errors":["API Error: 403 Country, region, or territory not supported [private diagnostic value]"]});
+        assert_eq!(from_event(&terminal), Some(Cause::Region.guidance()));
+        let flagged = json!({"type":"assistant","error":"invalid_request","message":{"content":[{"type":"text","text":"API Error: 403 This API is not available in your region."}]}});
+        assert_eq!(from_event(&flagged), Some(Cause::Region.guidance()));
+        let answer = json!({"type":"result","is_error":false,"result":"The page says usage limit exceeded."});
+        assert_eq!(from_event(&answer), None);
+        assert_eq!(from_diagnostic("Prompt: discuss rate limits\nRuntime stopped"), None);
+        assert_eq!(
+            from_diagnostic("unrelated\nERROR: unexpected status 403 Forbidden"),
+            Some(Cause::Permission.guidance())
+        );
+    }
+}

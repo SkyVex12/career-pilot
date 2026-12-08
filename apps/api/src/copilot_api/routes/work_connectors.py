@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from copilot_api.deps import AccountDep, Services, SvcDep, require_link
 from copilot_core.auth import bearer_token
@@ -20,7 +20,7 @@ from copilot_core.db import Conn, user_tx
 
 router = APIRouter(prefix="/work-connectors", tags=["Work connectors"])
 Bearer = Annotated[str | None, Header(alias="Authorization")]
-Agent = Literal["codex", "claude"]
+Agent = Literal["codex", "claude", "acp"]
 _CATALOG = json.loads(
     files("copilot_core").joinpath("work_connector_models.json").read_text(encoding="utf-8")
 )
@@ -46,6 +46,14 @@ class Enrollment(Settings, Capabilities):
     label: str = Field(min_length=1, max_length=120)
     project_label: str = Field(min_length=1, max_length=120)
     agent: Agent
+    agent_label: str | None = Field(default=None, min_length=1, max_length=80)
+
+    @field_validator("agent_label")
+    @classmethod
+    def printable_agent_label(cls, label: str | None) -> str | None:
+        if label is not None and not label.isprintable():
+            raise ValueError("use a single-line display name for the local agent")
+        return label
 
 
 class Question(Settings):
@@ -54,13 +62,55 @@ class Question(Settings):
     parent_id: UUID | None = None
 
 
+TokenCount = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
+PositiveCount = Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
+
+
+class ProviderObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def has_measurement(self):
+        if not self.model_dump(exclude_none=True):
+            raise ValueError("include at least one provider-reported measurement")
+        return self
+
+
+class RateLimit(ProviderObservation):
+    window_minutes: PositiveCount | None = None
+    used_percent: float | None = Field(default=None, strict=True, ge=0, le=100, allow_inf_nan=False)
+    resets_at: int | None = Field(default=None, strict=True, ge=0, le=253402300799)
+    status: Literal["allowed", "warning", "limited"] | None = None
+
+
+class Usage(ProviderObservation):
+    input_tokens: TokenCount | None = None
+    cached_input_tokens: TokenCount | None = None
+    output_tokens: TokenCount | None = None
+    reasoning_output_tokens: TokenCount | None = None
+    context_tokens: TokenCount | None = None
+    context_window: PositiveCount | None = None
+    rate_limits: list[RateLimit] | None = Field(default=None, max_length=32)
+
+
 class Progress(BaseModel):
     model_config = ConfigDict(extra="forbid")
     lease_token: UUID
-    partial_answer: str = Field(min_length=1, max_length=16000)
+    partial_answer: str | None = Field(default=None, min_length=1, max_length=16000)
+    usage: Usage | None = None
+
+    @model_validator(mode="after")
+    def has_update(self) -> "Progress":
+        if self.partial_answer is None and self.usage is None:
+            raise ValueError("include partial answer text or a provider usage update")
+        return self
 
 
 def validate_options(agent: str, model: str | None, effort: str | None, supported: bool) -> None:
+    if agent == "acp":
+        if model is not None or effort is not None:
+            raise HTTPException(422, "This agent uses its own model and reasoning settings.")
+        return
     if (model or effort) and not supported:
         raise HTTPException(409, "Update CoRuby on the work laptop to choose a model or effort.")
     if model is not None and model not in MODELS[agent]:
@@ -71,6 +121,7 @@ def validate_options(agent: str, model: str | None, effort: str | None, supporte
 
 class Completion(Input):
     lease_token: UUID
+    usage: Usage | None = None
     answer: str | None = Field(default=None, min_length=1, max_length=16000)
     error: str | None = Field(default=None, min_length=1, max_length=1000)
 
@@ -88,7 +139,7 @@ def token_hash(token: str) -> bytes:
 @asynccontextmanager
 async def device_tx(
     svc: Services, connector_id: UUID, authorization: str | None
-) -> AsyncGenerator[tuple[Conn, UUID]]:
+) -> AsyncGenerator[tuple[Conn, UUID, str]]:
     token = bearer_token(authorization) or ""
     parts = token.split(".")
     unauthorized = HTTPException(
@@ -103,18 +154,18 @@ async def device_tx(
     # The account hint only chooses the RLS scope. The random per-enrollment secret
     # authenticates the device, and locking this row serializes claim, completion and revoke.
     async with user_tx(svc.pool, account_id, actor_account_id=account_id) as conn:
-        active = await conn.fetchval(
+        agent = await conn.fetchval(
             """update app.work_connectors set last_seen_at=now()
                where id=$1 and account_id=$2 and device_token_hash=$3
                  and exists(select 1 from app.accounts where id=$2 and status='active')
-               returning id""",
+               returning agent""",
             connector_id,
             account_id,
             token_hash(token),
         )
-        if active is None:
+        if agent is None:
             raise unauthorized
-        yield conn, account_id
+        yield conn, account_id, agent
 
 
 async def seal(
@@ -156,6 +207,7 @@ async def question_view(
         "status": status,
         "model": row["model"],
         "effort": row["effort"],
+        **({"usage": row["usage"]} if row["usage"] is not None and status != "expired" else {}),
         "partial_answer": partial,
         "answer": result if status == "completed" else None,
         "error": result if status == "failed" else None,
@@ -166,10 +218,13 @@ async def question_view(
 async def enroll(
     body: Enrollment, account: AccountDep, svc: SvcDep, response: Response
 ) -> dict[str, Any]:
-    validate_options(body.agent, body.model, body.effort, body.supports_model_settings)
+    supports_settings = body.supports_model_settings and body.agent != "acp"
+    validate_options(body.agent, body.model, body.effort, supports_settings)
     connector_id = uuid4()
     token = f"wkc1.{account.user_id}.{secrets.token_urlsafe(32)}"
     description = {"label": body.label, "project_label": body.project_label}
+    if body.agent == "acp" and body.agent_label:
+        description["agent_label"] = body.agent_label
     async with svc.tx(account) as conn:
         encrypted, version = await seal(
             svc, conn, account.user_id, str(connector_id), json.dumps(description)
@@ -187,7 +242,7 @@ async def enroll(
             token_hash(token),
             body.model,
             body.effort,
-            body.supports_model_settings,
+            supports_settings,
             body.supports_streaming,
         )
     response.headers["Cache-Control"] = "no-store"
@@ -197,26 +252,33 @@ async def enroll(
         "agent": body.agent,
         "model": body.model,
         "effort": body.effort,
-        "supports_model_settings": body.supports_model_settings,
+        "supports_model_settings": supports_settings,
         "supports_streaming": body.supports_streaming,
+        "rate_limits": None,
+        "rate_limits_observed_at": None,
         "online": False,
         "device_token": token,
     }
 
 
 @router.get("")
-async def list_connectors(account: AccountDep, svc: SvcDep, response: Response) -> dict[str, Any]:
+async def list_connectors(
+    account: AccountDep, svc: SvcDep, response: Response, include_acp: bool = False
+) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     async with svc.tx(account) as conn:
         rows = await conn.fetch(
             """select c.id, c.description_enc, c.key_version, c.agent, c.model, c.effort,
                    c.supports_model_settings, c.supports_streaming,
+                   c.rate_limits, c.rate_limits_observed_at,
                    (coalesce(c.last_seen_at > now() - interval '45 seconds', false)
                     or exists(select 1 from app.work_connector_questions q
                               where q.connector_id=c.id and q.status='running'
                                 and least(q.lease_until,q.expires_at)>now())) as online
-               from app.work_connectors c where c.account_id=$1 order by c.created_at,c.id""",
+               from app.work_connectors c where c.account_id=$1 and ($2 or c.agent<>'acp')
+               order by c.created_at,c.id""",
             account.user_id,
+            include_acp,
         )
         connectors: list[dict[str, Any]] = []
         for row in rows:
@@ -237,6 +299,8 @@ async def list_connectors(account: AccountDep, svc: SvcDep, response: Response) 
                     "effort": row["effort"],
                     "supports_model_settings": row["supports_model_settings"],
                     "supports_streaming": row["supports_streaming"],
+                    "rate_limits": row["rate_limits"],
+                    "rate_limits_observed_at": row["rate_limits_observed_at"],
                     "online": row["online"],
                 }
             )
@@ -245,8 +309,8 @@ async def list_connectors(account: AccountDep, svc: SvcDep, response: Response) 
 
 async def locked_connector(conn: Conn, connector_id: UUID, uid: UUID) -> asyncpg.Record:
     connector = await conn.fetchrow(
-        """select agent, model, effort, supports_model_settings from app.work_connectors
-           where id=$1 and account_id=$2 for update""",
+        """select agent, model, effort, supports_model_settings, supports_streaming
+           from app.work_connectors where id=$1 and account_id=$2 for update""",
         connector_id,
         uid,
     )
@@ -334,7 +398,10 @@ async def enqueue(
         )
         model, effort = selected_options(body, connector)
         if body.parent_id is not None:
-            if not connector["supports_model_settings"]:
+            supports_history = connector["supports_model_settings"] or (
+                connector["agent"] == "acp" and connector["supports_streaming"]
+            )
+            if not supports_history:
                 raise HTTPException(
                     409, "Update CoRuby on the work laptop to continue a conversation."
                 )
@@ -429,24 +496,29 @@ async def poll(
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     caps = body or Capabilities()
-    async with device_tx(svc, connector_id, authorization) as (conn, uid):
+    protocol = {"accepts_usage": True} if caps.supports_streaming else {}
+    async with device_tx(svc, connector_id, authorization) as (conn, uid, agent):
+        supports_settings = caps.supports_model_settings and agent != "acp"
+        supports_history = supports_settings or (agent == "acp" and caps.supports_streaming)
         await conn.execute(
             """update app.work_connectors set supports_model_settings=$2,supports_streaming=$3
                where id=$1 and (supports_model_settings,supports_streaming)
                  is distinct from ($2,$3)""",
             connector_id,
-            caps.supports_model_settings,
+            supports_settings,
             caps.supports_streaming,
         )
+        if agent == "acp" and not caps.supports_streaming:
+            return {"job": None, **protocol}
         lease = uuid4()
         row = await conn.fetchrow(
             """update app.work_connector_questions set status='running', lease_token=$2,
-                     partial_enc=null, partial_key_version=null,
+                     partial_enc=null, partial_key_version=null, usage=null,
                      lease_until=least(expires_at, now() + interval '180 seconds')
                where connector_id=$1 and id=(
                    select id from app.work_connector_questions where connector_id=$1
                       and expires_at>now()
-                      and ($3 or (model is null and effort is null and parent_id is null))
+                      and ($3 or (model is null and effort is null)) and ($4 or parent_id is null)
                       and (status='queued' or (status='running' and lease_until<=now()))
                       and not exists(select 1 from app.work_connector_questions
                           where connector_id=$1 and status='running'
@@ -455,31 +527,56 @@ async def poll(
                returning id,question_enc,question_key_version,model,effort,parent_id""",
             connector_id,
             lease,
-            caps.supports_model_settings,
+            supports_settings,
+            supports_history,
         )
         if row is None:
-            return {"job": None}
+            return {"job": None, **protocol}
         record_key = f"{connector_id}:{row['id']}:question"
         text = await unseal(
             svc, conn, uid, record_key, row["question_enc"], row["question_key_version"]
         )
         job = {"id": row["id"], "question": text, "lease_token": lease}
-        if caps.supports_model_settings:
+        if supports_history:
             job.update(
                 model=row["model"],
                 effort=row["effort"],
                 history=await question_history(svc, conn, uid, connector_id, row["parent_id"]),
             )
-        return {"job": job}
+        return {"job": job, **protocol}
+
+
+async def record_usage(
+    conn: Conn, connector_id: UUID, question_id: UUID, previous: dict[str, Any] | None, usage: Usage
+) -> None:
+    # device_tx serializes the worker's ordered snapshots. Context can decrease after compaction.
+    observation = usage.model_dump(exclude_none=True)
+    merged = (previous or {}) | observation
+    if merged == previous:
+        return
+    await conn.execute(
+        "update app.work_connector_questions set usage=$3::jsonb where connector_id=$1 and id=$2",
+        connector_id,
+        question_id,
+        merged,
+    )
+    windows = observation.get("rate_limits")
+    if windows is not None and windows != (previous or {}).get("rate_limits"):
+        await conn.execute(
+            """update app.work_connectors set rate_limits=$2::jsonb, rate_limits_observed_at=now()
+               where id=$1""",
+            connector_id,
+            windows,
+        )
 
 
 @router.post("/{connector_id}/questions/{question_id}/progress", status_code=204)
 async def progress(
     connector_id: UUID, question_id: UUID, body: Progress, svc: SvcDep, authorization: Bearer = None
 ) -> Response:
-    async with device_tx(svc, connector_id, authorization) as (conn, uid):
+    async with device_tx(svc, connector_id, authorization) as (conn, uid, _):
         row = await conn.fetchrow(
-            """select partial_enc, partial_key_version from app.work_connector_questions
+            """select partial_enc, partial_key_version, usage from app.work_connector_questions
                where connector_id=$1 and id=$2 and status='running' and lease_token=$3
                  and least(lease_until,expires_at)>now()""",
             connector_id,
@@ -488,25 +585,30 @@ async def progress(
         )
         if row is None:
             raise HTTPException(409, "this question lease is no longer current")
-        key = f"{connector_id}:{question_id}:partial"
-        if row["partial_enc"] is not None:
-            previous = await unseal(
-                svc, conn, uid, key, row["partial_enc"], row["partial_key_version"]
-            )
-            if previous.startswith(body.partial_answer):
-                # A retry or an earlier prefix arrived late. Keep the longest published snapshot.
-                return Response(status_code=204)
-            if not body.partial_answer.startswith(previous):
-                raise HTTPException(409, "partial answer must extend the previous text")
-        encrypted, version = await seal(svc, conn, uid, key, body.partial_answer)
-        await conn.execute(
-            """update app.work_connector_questions set partial_enc=$3,partial_key_version=$4
-               where connector_id=$1 and id=$2""",
-            connector_id,
-            question_id,
-            encrypted,
-            version,
-        )
+        partial = body.partial_answer
+        if partial is not None:
+            key = f"{connector_id}:{question_id}:partial"
+            previous = None
+            if row["partial_enc"] is not None:
+                previous = await unseal(
+                    svc, conn, uid, key, row["partial_enc"], row["partial_key_version"]
+                )
+                if partial != previous and previous.startswith(partial):
+                    return Response(status_code=204)
+                if not partial.startswith(previous):
+                    raise HTTPException(409, "partial answer must extend the previous text")
+            if partial != previous:
+                encrypted, version = await seal(svc, conn, uid, key, partial)
+                await conn.execute(
+                    """update app.work_connector_questions set partial_enc=$3,partial_key_version=$4
+                       where connector_id=$1 and id=$2""",
+                    connector_id,
+                    question_id,
+                    encrypted,
+                    version,
+                )
+        if body.usage is not None:
+            await record_usage(conn, connector_id, question_id, row["usage"], body.usage)
     return Response(status_code=204)
 
 
@@ -518,9 +620,9 @@ async def complete(
     svc: SvcDep,
     authorization: Bearer = None,
 ) -> Response:
-    async with device_tx(svc, connector_id, authorization) as (conn, uid):
+    async with device_tx(svc, connector_id, authorization) as (conn, uid, _):
         row = await conn.fetchrow(
-            """select status, result_enc, result_key_version,
+            """select status, result_enc, result_key_version, usage,
                       least(lease_until,expires_at)>now() as current
                from app.work_connector_questions
                where connector_id=$1 and id=$2 and lease_token=$3""",
@@ -540,6 +642,12 @@ async def complete(
             )
             if row["status"] != status or previous != text:
                 raise HTTPException(409, "a different result was already recorded")
+            if body.usage is not None:
+                saved: dict[str, Any] = row["usage"] or {}
+                if any(
+                    saved.get(k) != v for k, v in body.usage.model_dump(exclude_none=True).items()
+                ):
+                    raise HTTPException(409, "different usage was already recorded for this result")
         elif row["current"]:
             encrypted, version = await seal(svc, conn, uid, record_key, text)
             await conn.execute(
@@ -553,6 +661,8 @@ async def complete(
                 encrypted,
                 version,
             )
+            if body.usage is not None:
+                await record_usage(conn, connector_id, question_id, row["usage"], body.usage)
         else:
             raise HTTPException(409, "this question lease has expired")
     return Response(status_code=204)

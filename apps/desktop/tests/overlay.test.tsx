@@ -56,7 +56,7 @@ describe("the overlay's answers", () => {
     }));
     start([live(), detected("old", "An earlier question")]);
     const opener = await screen.findByRole("button", { name: "Project AI" });
-    expect(ipc.apiCalls().filter(call => call.path === "/work-connectors")).toEqual([]);
+    expect(ipc.apiCalls().filter(call => call.path.startsWith("/work-connectors"))).toEqual([]);
     await user.click(opener);
     await screen.findByRole("option", { name: /Office/ });
     await user.selectOptions(screen.getByRole("combobox", { name: /work laptop and project/i }), laptop.id);

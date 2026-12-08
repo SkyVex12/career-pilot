@@ -4,6 +4,7 @@ import asyncio
 from uuid import UUID, uuid4
 
 import pytest
+from httpx2 import Response
 
 from copilot_api.testing import Api
 from copilot_core.db import user_tx
@@ -351,3 +352,163 @@ async def test_follow_up_history_only_includes_bounded_completed_turns_on_this_p
         json={"id": str(uuid4()), "question": "Earlier?", "parent_id": first},
     )
     assert cross.status_code == 404
+
+
+async def test_provider_usage_is_scoped_merged_and_replayed_per_lease(api: Api):
+    _, owner = api.user("relay-provider-metrics")
+    _, stranger = api.user("relay-metrics-stranger")
+    path, device = await enroll(api, owner, "Work", **CAPABILITIES)
+    _, wrong_device = await enroll(api, stranger, "Their project")
+    queue = path + "/questions"
+
+    async def connector(headers):
+        return (await api.client.get(BASE, headers=headers)).json()["connectors"][0]
+
+    async def claim(qid):
+        accepted = await api.client.post(
+            queue, headers=owner, json={"id": str(qid), "question": "How much?"}
+        )
+        assert accepted.status_code == 202
+        assert "usage" not in accepted.json()
+        response = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()
+        assert response["accepts_usage"] is True
+        return response["job"]["lease_token"]
+
+    first = uuid4()
+    url = queue + "/" + str(first)
+    lease = await claim(first)
+
+    async def send(endpoint: str, **body: object) -> Response:
+        return await api.client.post(
+            url + endpoint, headers=device, json={"lease_token": lease, **body}
+        )
+
+    async def usage():
+        return (await api.client.get(url, headers=owner)).json().get("usage")
+
+    assert (await connector(owner))["rate_limits_observed_at"] is None
+    for invalid in (
+        {},
+        {"input_tokens": True},
+        {"context_window": 0},
+        {"context_tokens": -1},
+        {"quota": "Unlimited"},
+        {"rate_limits": [{}]},
+        {"rate_limits": [{"used_percent": 101}]},
+        {"rate_limits": [{"status": "private-plan"}]},
+    ):
+        assert (await send("/progress", usage=invalid)).status_code == 422
+    assert (await send("/progress")).status_code == 422
+    measurement = {"input_tokens": 4200, "context_tokens": 4500, "context_window": 16000}
+    assert (
+        await api.client.post(
+            url + "/progress",
+            headers=wrong_device,
+            json={"lease_token": lease, "usage": measurement},
+        )
+    ).status_code == 401
+    assert (await send("/progress", usage=measurement)).status_code == 204
+    assert await usage() == measurement
+    assert (await connector(owner))["rate_limits"] is None
+    windows = [
+        {"window_minutes": 300, "used_percent": 23.5, "resets_at": 1800000000},
+        {"status": "warning"},
+    ]
+    patch = {"context_tokens": 1700, "rate_limits": windows}
+    assert (await send("/progress", partial_answer="Answer", usage=patch)).status_code == 204
+    assert await usage() == measurement | patch
+    observed = (await connector(owner))["rate_limits_observed_at"]
+    assert observed
+    assert (await connector(owner))["rate_limits"] == windows
+    assert (await connector(stranger))["rate_limits"] is None
+    assert (await api.client.get(url, headers=stranger)).status_code == 404
+    assert (await send("/progress", partial_answer="Answer", usage=patch)).status_code == 204
+    assert (await connector(owner))["rate_limits_observed_at"] == observed
+    assert (
+        await send("/progress", partial_answer="An", usage={"context_tokens": 2000})
+    ).status_code == 204
+    assert (await usage())["context_tokens"] == 1700
+    final = {"output_tokens": 100, "cached_input_tokens": 0, "reasoning_output_tokens": 12}
+    for _ in range(2):
+        assert (await send("/complete", answer="Answer.", usage=final)).status_code == 204
+    assert await usage() == measurement | patch | final
+    assert (
+        await send("/complete", answer="Answer.", usage={"output_tokens": 99})
+    ).status_code == 409
+    assert (await send("/progress", usage={"rate_limits": []})).status_code == 409
+    assert (await connector(owner))["rate_limits"] == windows
+
+    second = uuid4()
+    url = queue + "/" + str(second)
+    lease = await claim(second)
+    assert await usage() is None
+    assert (await send("/progress", usage={"input_tokens": 30})).status_code == 204
+    await api.admin.execute(
+        "update app.work_connector_questions set lease_until=now()-interval '1 second' where id=$1",
+        second,
+    )
+    fresh = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()["job"]
+    assert await usage() is None
+    assert (await send("/progress", usage={"input_tokens": 999})).status_code == 409
+    lease = fresh["lease_token"]
+    assert (
+        await send("/complete", error="Provider limit", usage={"rate_limits": []})
+    ).status_code == 204
+    assert await usage() == {"rate_limits": []}
+    cleared = await connector(owner)
+    assert cleared["rate_limits"] == []
+    assert cleared["rate_limits_observed_at"] > observed
+
+
+async def test_acp_profiles_keep_local_settings_and_support_private_followups(api: Api):
+    _, owner = api.user("relay-acp")
+    _, other = api.user("relay-acp-other")
+    caps = {"supports_streaming": True, "supports_model_settings": False}
+    path, device = await enroll(
+        api, owner, "Laptop", agent="acp", agent_label="Team Reviewer", **caps
+    )
+    assert (await api.client.get(BASE, headers=owner)).json()["connectors"] == []
+    listings = BASE + "?include_acp=true"
+    visible = (await api.client.get(listings, headers=owner)).json()["connectors"][0]
+    assert (visible["agent"], visible["agent_label"], visible["model"], visible["effort"]) == (
+        "acp",
+        "Team Reviewer",
+        None,
+        None,
+    )
+    assert visible["supports_model_settings"] is False
+    assert (await api.client.get(listings, headers=other)).json()["connectors"] == []
+    data = {"label": "Laptop", "project_label": "Demo", "agent": "acp"}
+    assert (
+        await api.client.post(BASE, headers=owner, json=data | {"agent_label": "Agent\nLabel"})
+    ).status_code == 422
+    assert (
+        await api.client.post(BASE, headers=owner, json=data | {"model": "gpt-6.2-sol"})
+    ).status_code == 422
+    assert (await api.client.patch(path, headers=owner, json={"effort": "low"})).status_code == 422
+    first = str(uuid4())
+    queue = path + "/questions"
+    q = {"id": first, "question": "What changed?"}
+    assert (
+        await api.client.post(queue, headers=owner, json=q | {"effort": "high"})
+    ).status_code == 422
+    assert (await api.client.post(queue, headers=owner, json=q)).status_code == 202
+    assert (await api.client.post(path + "/poll", headers=device)).json() == {"job": None}
+    claimed = (await api.client.post(path + "/poll", headers=device, json=caps)).json()
+    assert claimed["accepts_usage"] is True
+    job = claimed["job"]
+    assert (job["id"], job["model"], job["effort"], job["history"]) == (first, None, None, [])
+    answer = {"lease_token": job["lease_token"], "answer": "The cache changed."}
+    assert (
+        await api.client.post(queue + "/" + first + "/complete", headers=device, json=answer)
+    ).status_code == 204
+    second = {"id": str(uuid4()), "question": "How?", "parent_id": first}
+    assert (await api.client.post(queue, headers=owner, json=second)).status_code == 202
+    # An overstated capability report cannot turn on model overrides for an ACP grant.
+    next_job = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()[
+        "job"
+    ]
+    assert next_job["history"] == [{"question": q["question"], "answer": answer["answer"]}]
+    assert (await api.client.get(listings, headers=owner)).json()["connectors"][0][
+        "supports_model_settings"
+    ] is False

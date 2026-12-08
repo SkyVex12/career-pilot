@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { CodeAnswer } from "./CodeAnswer";
+import { activeReset, limitTime } from "./ProjectChatUsage";
 import { COPIED_MS, copyText } from "./follow";
 import type { ChatTurn, ProjectChatStore } from "./projectChatSession";
 import { IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
-import { createWorkQuestion, getWorkQuestion } from "./workConnector";
+import { createWorkQuestion, getWorkQuestion, projectAIAgentLabel, supportsProjectAIFollowups, type WorkRateLimit } from "./workConnector";
 
 /** One window submits and reads a turn. Other windows render its shared progress. */
 export function ProjectChatDelivery({ store, turn, accountScope }: {
@@ -43,8 +44,9 @@ function fileReferences(answer: string) {
   return [...new Set(answer.match(/(?:[\w@.+-]+\/)*[\w@+-]+(?:\.[\w-]+)+(?:#L|:)\d+(?:-(?:L)?\d+)?\b/g) ?? [])];
 }
 
-export function ProjectChatTurn({ turn, onReply, onRetry, activeReply }: {
+export function ProjectChatTurn({ turn, onReply, onRetry, activeReply, limits, onEvidence, onSummary }: {
   turn: ChatTurn; onReply: () => void; onRetry: () => void; activeReply: boolean;
+  limits: WorkRateLimit[]; onEvidence: () => void; onSummary: () => void;
 }) {
   const [copyState, setCopyState] = useState<"" | "copied" | "failed">("");
   useEffect(() => {
@@ -56,9 +58,18 @@ export function ProjectChatTurn({ turn, onReply, onRetry, activeReply }: {
   const status = response?.status;
   const complete = status === "completed";
   const failed = Boolean(turn.error) || status === "failed" || status === "expired";
+  const [timerTick, refreshReset] = useState(0);
+  const now = Date.now();
+  const turnReset = activeReset(response?.usage?.rate_limits ?? [], now);
+  const reset = status === "failed" && turnReset && activeReset(limits, now) ? turnReset : 0;
+  useEffect(() => {
+    if (!reset) return;
+    const timer = setTimeout(() => refreshReset(value => value + 1), Math.min(2_147_483_647, Math.max(1, reset * 1000 - Date.now() + 1)));
+    return () => clearTimeout(timer);
+  }, [reset, timerTick]);
   const answer = complete ? response?.answer : response?.partial_answer;
   const source = turn.source === "meeting" ? "Meeting question" : "You";
-  const label = turn.connector.agent === "claude" ? "Claude Code" : "Codex";
+  const label = projectAIAgentLabel(turn.connector);
   const references = complete && answer ? fileReferences(answer) : [];
   const meta = [response?.model ?? turn.options?.model, response?.effort ?? turn.options?.effort].filter(Boolean).join(" · ");
   const phase = turn.error || response?.error || (status === "expired" ? "The question expired before the work laptop answered."
@@ -81,15 +92,25 @@ export function ProjectChatTurn({ turn, onReply, onRetry, activeReply }: {
             onClick={() => { void copyText(answer).then(ok => setCopyState(ok ? "copied" : "failed")); }} />}
         </div>
         {answer && <div className="project-chat-body" aria-live="off"><CodeAnswer text={answer} streaming={!complete && !failed} /></div>}
-        <div className={complete ? "project-chat-sr" : failed ? "project-chat-error" : "project-chat-phase"} role="status">{phase}</div>
+        <div className={complete ? "project-chat-sr" : failed ? "project-chat-error" : "project-chat-phase"} role="status">
+          {failed && <strong>Request failed</strong>}{phase}
+          {Boolean(reset) && <span>Provider limit resets {limitTime(reset)}.</span>}
+        </div>
         {copyState === "failed" && <small role="status">Couldn’t copy. Select the answer to copy it.</small>}
         {references.length > 0 && <details className="project-chat-sources">
           <summary><Icon name="files" size={13} />{references.length === 1 ? "1 source reference" : references.length + " source references"}</summary>
           <ul>{references.map(ref => <li key={ref}><code>{ref}</code></li>)}</ul>
         </details>}
-        {failed && <button className="project-chat-text-btn" type="button" onClick={onRetry}><Icon name="refresh" size={13} />Retry</button>}
-        {complete && turn.connector.supports_model_settings && <button className="project-chat-text-btn" type="button"
-          aria-pressed={activeReply} onClick={onReply}><Icon name="restore" size={13} />Follow up</button>}
+        {(failed || (complete && supportsProjectAIFollowups(turn.connector))) && <div className="project-chat-turn-actions">
+          {failed ? <button className="project-chat-text-btn" type="button" onClick={onRetry} disabled={Boolean(reset)}>
+            <Icon name="refresh" size={13} />Retry</button> : <>
+            <button className="project-chat-text-btn" type="button" aria-pressed={activeReply} onClick={onReply}><Icon name="restore" size={13} />Follow up</button>
+            {activeReply && <>
+              <button className="project-chat-text-btn" type="button" onClick={onEvidence}><Icon name="files" size={13} />Show evidence</button>
+              <button className="project-chat-text-btn" type="button" aria-label="Summarize for the meeting" onClick={onSummary}><Icon name="textLength" size={13} />Summarize</button>
+            </>}
+          </>}
+        </div>}
       </section>
     </article>
   );

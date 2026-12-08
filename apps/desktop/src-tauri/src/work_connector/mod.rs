@@ -1,11 +1,14 @@
+mod acp;
 mod agent;
 mod context;
 #[cfg(test)]
 mod flow_test;
+mod provider_error;
 mod relay;
 mod stream;
 #[cfg(test)]
 mod stream_test;
+mod usage;
 
 use crate::AppState;
 use agent::{AgentSettings, Provider};
@@ -26,6 +29,12 @@ struct Grant {
     id: Uuid,
     label: String,
     provider: Provider,
+    #[serde(default)]
+    agent_profile_id: Option<String>,
+    #[serde(default)]
+    agent_label: Option<String>,
+    #[serde(default)]
+    launch_pin: Option<String>,
     #[serde(flatten, default)]
     settings: AgentSettings,
     project_path: PathBuf,
@@ -62,6 +71,8 @@ pub(crate) struct ConnectorStatus {
     connector_id: Option<Uuid>,
     label: Option<String>,
     provider: Option<Provider>,
+    agent_profile_id: Option<String>,
+    agent_label: Option<String>,
     #[serde(flatten)]
     settings: AgentSettings,
     project_path: Option<PathBuf>,
@@ -95,7 +106,12 @@ impl Controller {
             if grant.owner_namespace == owner_namespace(account).await?
                 && Some(revision) == account.startup_credits.active_revision()
             {
-                self.start(grant, relay::client(&account.client)?, login);
+                self.start(
+                    grant,
+                    relay::client(&account.client)?,
+                    login,
+                    profile_reader(account.handle.clone()),
+                );
             } else {
                 account
                     .secrets
@@ -107,9 +123,18 @@ impl Controller {
         Ok(())
     }
 
-    fn start(&mut self, grant: Grant, http: reqwest::Client, mut login: watch::Receiver<()>) {
+    fn start(
+        &mut self,
+        grant: Grant,
+        http: reqwest::Client,
+        mut login: watch::Receiver<()>,
+        read_profile: impl Fn(&str, Provider, Option<&str>) -> Result<LocalProfile, String>
+        + Send
+        + Sync
+        + 'static,
+    ) {
         self.notice = Arc::default();
-        let work = relay::work(http, grant.clone(), self.notice.clone());
+        let work = relay::work(http, grant.clone(), self.notice.clone(), read_profile);
         self.task = Some(tokio::spawn(async move {
             tokio::select! {
                 biased;
@@ -127,6 +152,8 @@ impl Controller {
             connector_id: g.map(|g| g.id),
             label: g.map(|g| g.label.clone()),
             provider: g.map(|g| g.provider),
+            agent_profile_id: g.and_then(|g| g.agent_profile_id.clone()),
+            agent_label: g.and_then(|g| g.agent_label.clone()),
             settings: g.map(|g| g.settings.clone()).unwrap_or_default(),
             project_path: g.map(|g| g.project_path.clone()),
             last_error: self.notice.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -165,6 +192,31 @@ pub(crate) fn restore(app: AppHandle) {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
+}
+
+type LocalProfile = (Option<crate::agent_hub::AgentLaunch>, String);
+
+fn profile_reader(app: AppHandle) -> impl Fn(&str, Provider, Option<&str>) -> Result<LocalProfile, String> {
+    move |id, provider, pin| {
+        if !matches!(provider, Provider::Acp) {
+            return Ok((None, crate::agent_hub::behavior(&app, id)?));
+        }
+        let (launch, _, behavior) = crate::agent_hub::binding(&app, Some(id), "acp")?;
+        let mut launch = launch.ok_or("Choose a registered agent on the work laptop.")?;
+        if pin != Some(acp::fingerprint(&mut launch)?.as_str()) {
+            return Err("The registered agent's launch settings changed. Reconnect the project on the work laptop to use them.".into());
+        }
+        Ok((Some(launch), behavior))
+    }
+}
+
+pub(crate) fn installed_program(provider: &str) -> Option<PathBuf> {
+    let provider = match provider {
+        "codex" => Provider::Codex,
+        "claude" => Provider::Claude,
+        _ => return None,
+    };
+    agent::executable(provider).ok()
 }
 
 fn local_window(window: &WebviewWindow) -> Result<(), String> {
@@ -217,6 +269,7 @@ pub(crate) async fn work_connector_enable(
     account: State<'_, AppState>,
     project_path: String,
     provider: String,
+    agent_profile_id: Option<String>,
     label: String,
     model: Option<String>,
     effort: Option<String>,
@@ -229,11 +282,23 @@ pub(crate) async fn work_connector_enable(
     let provider = match provider.as_str() {
         "codex" => Provider::Codex,
         "claude" => Provider::Claude,
-        _ => return Err("Choose Codex or Claude Code.".into()),
+        "acp" => Provider::Acp,
+        _ => return Err("Choose an available project agent.".into()),
     };
     let settings = AgentSettings { model, effort };
     settings.validate(provider)?;
-    agent::executable(provider)?;
+    let (mut launch, agent_label, _) =
+        crate::agent_hub::binding(&app, agent_profile_id.as_deref(), provider.name())?;
+    let launch_pin = match provider {
+        Provider::Acp => {
+            Some(acp::fingerprint(launch.as_mut().ok_or("Select a registered agent on the work laptop.")?)?)
+        }
+        _ => {
+            agent::executable(provider)?;
+            None
+        }
+    };
+    let custom = matches!(provider, Provider::Acp);
     let mut c = state.controller.lock().await;
     c.load(&account, state.login_changes.subscribe()).await?;
     if c.grant.is_some() {
@@ -256,14 +321,17 @@ pub(crate) async fn work_connector_enable(
     let api = account.api(&app, true).await?.with_profile(None);
     let api_base = relay::api_base(api.base_url())?;
     let http = relay::client(&account.client)?;
-    let enrollment = json!({
+    let mut enrollment = json!({
         "label":label,"project_label":project_label,"agent":provider,
-        "supports_model_settings":true,"supports_streaming":true,
+        "supports_model_settings":!custom,"supports_streaming":true,
         "model":settings.model,"effort":settings.effort
     });
+    if custom {
+        enrollment["agent_label"] = json!(agent_label);
+    }
     let response = match api.call("POST", "/work-connectors", Some(&enrollment)).await {
         Ok(value) => value,
-        Err(error) if error.status() == Some(422) && settings == AgentSettings::default() => {
+        Err(error) if error.status() == Some(422) && !custom && settings == AgentSettings::default() => {
             // A 0.4.2 relay rejects unknown fields before inserting. Preserve pairing with CLI defaults.
             api.call(
                 "POST",
@@ -272,6 +340,9 @@ pub(crate) async fn work_connector_enable(
             )
             .await
             .map_err(|e| crate::api_error(&app, e))?
+        }
+        Err(error) if error.status() == Some(422) && custom => {
+            return Err("Update the CoRuby server to connect a registered agent.".into());
         }
         Err(error) if error.status() == Some(422) => {
             return Err("Update the CoRuby server to save model and effort choices.".into());
@@ -284,6 +355,9 @@ pub(crate) async fn work_connector_enable(
         id: enrolled.id,
         label: label.into(),
         provider,
+        launch_pin,
+        agent_profile_id: Some(agent_profile_id.unwrap_or_else(|| provider.name().to_string())),
+        agent_label: Some(agent_label),
         settings,
         project_path: root,
         api_base,
@@ -301,7 +375,7 @@ pub(crate) async fn work_connector_enable(
         );
     }
     c.selected = None;
-    c.start(grant, http, login);
+    c.start(grant, http, login, profile_reader(app.clone()));
     Ok(c.status())
 }
 

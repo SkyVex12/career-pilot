@@ -1,0 +1,223 @@
+use super::agent::{Diagnostic, command, finished_text};
+use super::stream::{Draft, event, rpc};
+use super::usage::{self, Publisher};
+use crate::agent_hub::AgentLaunch;
+use serde_json::json;
+use std::path::Path;
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
+
+pub(super) fn verify(launch: &AgentLaunch) -> Result<(), String> {
+    if !launch.program.is_absolute() || !launch.program.is_file() {
+        return Err(
+            "The registered agent executable is unavailable. Choose it again on the work laptop.".into()
+        );
+    }
+    Ok(())
+}
+
+/// Windows credential records have a small size limit. Pin the full invocation without
+/// duplicating arbitrarily long local argv in the grant. Argument boundaries are included.
+pub(super) fn fingerprint(launch: &mut AgentLaunch) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    verify(launch)?;
+    launch.program =
+        std::fs::canonicalize(&launch.program).map_err(|_| "Choose an accessible local agent executable.")?;
+    let invocation = serde_json::to_vec(&(&launch.program, &launch.args))
+        .map_err(|_| "Choose a valid local agent executable.")?;
+    Ok(format!("{:x}", Sha256::digest(invocation)))
+}
+
+pub(super) async fn answer(
+    launch: &AgentLaunch,
+    scratch: &Path,
+    prompt: &str,
+    publish: &Publisher,
+) -> Result<String, String> {
+    verify(launch)?;
+    let mut cmd = command(&launch.program, scratch)?;
+    cmd.args(&launch.args);
+    let mut child = cmd.spawn().map_err(|_| "Couldn't start the registered agent on the work laptop.")?;
+    let mut diagnostic = Diagnostic::capture(&mut child);
+    let mut input = child.stdin.take().ok_or("The registered agent has no input pipe.")?;
+    let mut output = BufReader::new(child.stdout.take().ok_or("The registered agent has no output pipe.")?);
+    match converse(&mut output, &mut input, scratch, prompt, publish).await {
+        Ok(answer) => Ok(answer),
+        Err(error) => Err(diagnostic.failure(error).await),
+    }
+}
+
+async fn converse(
+    output: &mut (impl AsyncBufRead + Unpin),
+    input: &mut (impl AsyncWrite + Unpin),
+    scratch: &Path,
+    prompt: &str,
+    publish: &Publisher,
+) -> Result<String, String> {
+    rpc(input, json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"coruby","version":env!("CARGO_PKG_VERSION")}}})).await?;
+    let mut pending = 1;
+    let mut session = None;
+    let mut draft = Draft::default();
+    while let Some(msg) = event(output).await? {
+        if msg["jsonrpc"] != "2.0" {
+            return Err("The registered agent returned an invalid ACP message.".into());
+        }
+        if let Some(method) = msg["method"].as_str() {
+            if let Some(id) = msg.get("id") {
+                // No local tools, filesystem, terminals, interactive approval or MCP servers are exposed.
+                let response = if method == "session/request_permission" {
+                    json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported client capability"}})
+                };
+                rpc(input, response).await?;
+            } else if method == "session/update"
+                && pending == 3
+                && msg["params"]["sessionId"].as_str() == session.as_deref()
+            {
+                let update = &msg["params"]["update"];
+                match update["sessionUpdate"].as_str() {
+                    Some("agent_message_chunk") if update["content"]["type"] == "text" => {
+                        if let Some(text) = update["content"]["text"].as_str() {
+                            draft.append(text, publish);
+                        }
+                    }
+                    Some("usage_update") => usage::acp_context(publish, update),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if msg["id"] != pending {
+            continue;
+        }
+        if msg["error"].is_object() {
+            let known = super::provider_error::from_event(&msg);
+            let generic = if msg["error"]["code"] == -32000 {
+                "Open and sign in to the registered agent on the work laptop, then retry."
+            } else {
+                "The registered agent rejected the request. Check its ACP setup on the work laptop."
+            };
+            return Err(known.unwrap_or(generic).into());
+        }
+        let result = &msg["result"];
+        match pending {
+            1 => {
+                if result["protocolVersion"] != 1 {
+                    return Err(
+                        "The registered agent must support ACP version 1 over standard input and output."
+                            .into(),
+                    );
+                }
+                rpc(input,json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":scratch,"mcpServers":[]}})).await?;
+                pending = 2;
+            }
+            2 => {
+                let id = result["sessionId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 1024)
+                    .ok_or("The registered agent returned an invalid session.")?;
+                session = Some(id.to_owned());
+                rpc(input,json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":prompt}]}})).await?;
+                pending = 3;
+            }
+            _ => {
+                return match result["stopReason"].as_str() {
+                    Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => {
+                        finished_text(&draft.text)
+                    }
+                    Some("cancelled") => Err("The registered agent cancelled the question.".into()),
+                    _ => Err("The registered agent did not finish its answer.".into()),
+                };
+            }
+        }
+    }
+    Err("The registered agent closed before finishing its answer.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work_connector::usage::Progress;
+    use tokio::io::{duplex, split};
+    use tokio::sync::watch;
+
+    #[test]
+    fn grant_pin_covers_the_executable_and_argument_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("runner");
+        std::fs::write(&program, b"local fixture").unwrap();
+        let mut launch = AgentLaunch { program, args: vec!["a b".into()] };
+        let pinned = fingerprint(&mut launch).unwrap();
+        assert_eq!(pinned.len(), 64);
+        assert_eq!(pinned, fingerprint(&mut launch).unwrap());
+        launch.args = vec!["a".into(), "b".into()];
+        assert_ne!(pinned, fingerprint(&mut launch).unwrap());
+        launch.program = "relative".into();
+        assert!(fingerprint(&mut launch).is_err());
+    }
+
+    #[tokio::test]
+    async fn negotiated_session_denies_tools_and_streams_only_answer_text() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (client, agent) = duplex(8192);
+        let (client_read, mut client_write) = split(client);
+        let (agent_read, mut agent_write) = split(agent);
+        let mut agent_read = BufReader::new(agent_read);
+        let mut client_read = BufReader::new(client_read);
+        let (publish, mut meeting) = watch::channel(Progress::default());
+        let local_agent = async {
+            let init = event(&mut agent_read).await.unwrap().unwrap();
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["params"]["clientCapabilities"], json!({}));
+            rpc(&mut agent_write, json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}))
+                .await
+                .unwrap();
+            let open = event(&mut agent_read).await.unwrap().unwrap();
+            assert_eq!(open["method"], "session/new");
+            assert_eq!(open["params"]["cwd"], json!(scratch.path()));
+            assert_eq!(open["params"]["mcpServers"], json!([]));
+            rpc(&mut agent_write, json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"local"}}))
+                .await
+                .unwrap();
+            let prompt = event(&mut agent_read).await.unwrap().unwrap();
+            assert_eq!(prompt["params"]["prompt"], json!([{"type":"text","text":"Grounded question"}]));
+            for method in ["session/request_permission", "terminal/create", "fs/read_text_file"] {
+                rpc(&mut agent_write, json!({"jsonrpc":"2.0","id":99,"method":method,"params":{}}))
+                    .await
+                    .unwrap();
+                let denial = event(&mut agent_read).await.unwrap().unwrap();
+                assert_eq!(denial["id"], 99);
+                if method == "session/request_permission" {
+                    assert_eq!(denial["result"]["outcome"]["outcome"], "cancelled");
+                } else {
+                    assert_eq!(denial["error"]["code"], -32601);
+                }
+            }
+            for (session, kind, text) in [
+                ("local", "agent_thought_chunk", "private"),
+                ("another", "agent_message_chunk", "wrong"),
+                ("local", "agent_message_chunk", "Early"),
+            ] {
+                rpc(&mut agent_write,json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}}})).await.unwrap();
+            }
+            meeting.changed().await.unwrap();
+            assert_eq!(meeting.borrow_and_update().text, "Early");
+            rpc(&mut agent_write,json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local","update":{"sessionUpdate":"usage_update","size":1000,"used":40,"cost":{"amount":9,"currency":"USD"}}}})).await.unwrap();
+            rpc(&mut agent_write,json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" answer."}}}})).await.unwrap();
+            rpc(&mut agent_write, json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}))
+                .await
+                .unwrap();
+        };
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::join!(
+                local_agent,
+                converse(&mut client_read, &mut client_write, scratch.path(), "Grounded question", &publish)
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "Early answer.");
+        assert_eq!(json!(meeting.borrow().usage), json!({"context_window":1000,"context_tokens":40}));
+    }
+}

@@ -32,6 +32,11 @@ async fn request(socket: &mut TcpStream) -> (String, String, Value) {
 
 #[tokio::test]
 async fn work_laptop_polls_reads_the_selected_project_and_returns_a_leased_answer() {
+    for supports in [false, true] {
+        check_work_laptop(supports).await;
+    }
+}
+async fn check_work_laptop(accepts_usage: bool) {
     let project = tempfile::tempdir().unwrap();
     let root = project.path().canonicalize().unwrap();
     fs::write(root.join("rollout.md"), "A canary review is pending.").unwrap();
@@ -44,6 +49,9 @@ async fn work_laptop_polls_reads_the_selected_project_and_returns_a_leased_answe
         label: "work".into(),
         provider: Provider::Codex,
         settings: Default::default(),
+        launch_pin: None,
+        agent_label: None,
+        agent_profile_id: None,
         project_path: root.clone(),
         api_base: url,
         owner_namespace: "test-owner".into(),
@@ -53,31 +61,41 @@ async fn work_laptop_polls_reads_the_selected_project_and_returns_a_leased_answe
     let signal = partial_received.clone();
     let server = async move {
         let endpoint = format!("/v1/work-connectors/{id}");
-        for step in 0..4 {
+        for step in 0..(4 + usize::from(accepts_usage)) {
             let (mut connection, _) = socket.accept().await.unwrap();
             let (line, auth, body) = request(&mut connection).await;
             assert_eq!(auth, "Bearer device-only");
-            let (status, reply) = match step {
+            let stage = if step == 0 { 0 } else { step + usize::from(!accepts_usage) };
+            let usage = json!({"input_tokens":4,"context_tokens":5});
+            let (status, reply) = match stage {
                 0 => {
                     assert_eq!(line, format!("POST {endpoint}/poll HTTP/1.1"));
                     assert_eq!(body, json!({"supports_model_settings":true,"supports_streaming":true}));
                     (
                         "200 OK",
-                        json!({"job":{"id":question_id,"lease_token":"lease-1","question":"What blocks rollout?","model":"gpt-6.2-sol","effort":"low","history":[{"question":"Earlier?","answer":"An earlier reply."}]}}),
+                        json!({"accepts_usage":accepts_usage,"job":{"id":question_id,"lease_token":"lease-1","question":"What blocks rollout?","model":"gpt-6.2-sol","effort":"low","history":[{"question":"Earlier?","answer":"An earlier reply."}]}}),
                     )
                 }
-                1 => {
+                1 | 2 => {
                     assert_eq!(line, format!("POST {endpoint}/questions/{question_id}/progress HTTP/1.1"));
-                    assert_eq!(body, json!({"lease_token":"lease-1","partial_answer":"A canary"}));
+                    let mut expected = json!({"lease_token":"lease-1"});
+                    if stage == 2 {
+                        expected["partial_answer"] = json!("A canary");
+                    }
+                    if accepts_usage && stage == 1 {
+                        expected["usage"] = usage;
+                    }
+                    assert_eq!(body, expected);
                     signal.notify_one();
                     ("204 No Content", Value::Null)
                 }
-                2 => {
+                3 => {
                     assert_eq!(line, format!("POST {endpoint}/questions/{question_id}/complete HTTP/1.1"));
-                    assert_eq!(
-                        body,
-                        json!({"lease_token":"lease-1","answer":"A canary review is pending. (rollout.md:1)"})
-                    );
+                    let mut expected = json!({"lease_token":"lease-1","answer":"A canary review is pending. (rollout.md:1)"});
+                    if accepts_usage {
+                        expected["usage"] = usage;
+                    }
+                    assert_eq!(body, expected);
                     ("204 No Content", Value::Null)
                 }
                 _ => ("401 Unauthorized", Value::Null),
@@ -102,7 +120,15 @@ async fn work_laptop_polls_reads_the_selected_project_and_returns_a_leased_answe
                 assert_eq!(task.history[0].answer, "An earlier reply.");
                 let question = task.question;
                 assert_eq!(question, "What blocks rollout?");
-                publish.send_replace("A canary".into());
+                super::usage::codex_event(
+                    &publish,
+                    &json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t","tokenUsage":{"last":{"inputTokens":4,"totalTokens":5}}}}),
+                    "t",
+                );
+                if accepts_usage {
+                    partial_received.notified().await;
+                }
+                publish.send_modify(|snapshot| snapshot.text = "A canary".into());
                 partial_received.notified().await;
                 let found = serde_json::to_value(context::retrieve(&folder, &question)?).unwrap();
                 Ok(format!(
@@ -131,6 +157,9 @@ async fn changing_account_stops_work_and_erases_the_saved_grant() {
         label: "former work device".into(),
         provider: Provider::Codex,
         settings: Default::default(),
+        launch_pin: None,
+        agent_label: None,
+        agent_profile_id: None,
         project_path: "project".into(),
         api_base: "https://test.example/v1".into(),
         owner_namespace: "prior-user".into(),
@@ -165,13 +194,16 @@ async fn retiring_login_cancels_the_running_project_worker() {
         label: "Example".into(),
         provider: Provider::Codex,
         settings: Default::default(),
+        launch_pin: None,
+        agent_label: None,
+        agent_profile_id: None,
         project_path: root.path().into(),
         api_base: "http://127.0.0.1:9/v1".into(),
         owner_namespace: "owner".into(),
         device_token: "fixture-token".into(),
     };
     let mut controller = super::Controller::default();
-    controller.start(grant, relay::client("test").unwrap(), login);
+    controller.start(grant, relay::client("test").unwrap(), login, |_, _, _| Ok((None, String::new())));
     change.send_replace(());
     tokio::time::timeout(Duration::from_secs(2), controller.task.take().unwrap())
         .await

@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ProjectAIModelPicker } from "../src/ProjectAIModelPicker";
 import { WorkConnectorAsk } from "../src/WorkConnectorAsk";
 import { WorkConnectorSettings } from "../src/WorkConnectorSettings";
 import * as transport from "../src/workConnector";
@@ -11,6 +12,7 @@ vi.mock("../src/workConnector", async importOriginal => ({
   createWorkQuestion: vi.fn(),
   getWorkQuestion: vi.fn(),
   getWorkConnectorStatus: vi.fn(),
+  getWorkAgentHub: vi.fn(),
   chooseWorkProject: vi.fn(),
   enableWorkConnector: vi.fn(),
   updateWorkConnectorSettings: vi.fn(),
@@ -25,6 +27,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(transport.listWorkConnectors).mockResolvedValue([connector]);
   vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(disconnected);
+  vi.mocked(transport.getWorkAgentHub).mockRejectedValue(new Error('Unknown command agent_hub_state'));
 });
 
 afterEach(() => {
@@ -63,6 +66,54 @@ describe("work laptop connection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clear connection" }));
     expect(await screen.findByText("Remove the offline laptop from the original CoRuby account.")).toBeVisible();
     expect(transport.disableWorkConnector).toHaveBeenCalledOnce();
+  });
+
+  it("pairs the device's default ACP agent by local profile ID and keeps its own model settings", async () => {
+    vi.mocked(transport.getWorkAgentHub).mockResolvedValue({ default_id: "reviewer", profiles: [
+      { id: "codex", provider: "codex", name: "Codex", available: true },
+      { id: "reviewer", provider: "acp", name: "Project Reviewer", available: true },
+      { id: "absent", provider: "acp", name: "Missing tool", available: false },
+    ] });
+    vi.mocked(transport.chooseWorkProject).mockResolvedValue("/work/orders");
+    vi.mocked(transport.enableWorkConnector).mockResolvedValue({
+      ...connected, provider: "acp", agentProfileId: "reviewer", agentLabel: "Project Reviewer",
+    });
+    render(<WorkConnectorSettings />);
+    const provider = await screen.findByLabelText("Local AI");
+    await waitFor(() => expect(provider).toHaveValue("reviewer"));
+    expect(screen.getByRole("option", { name: "Missing tool (unavailable)" })).toBeDisabled();
+    expect(screen.queryByRole("combobox", { name: "Model" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Reasoning effort" })).toBeNull();
+    fireEvent.change(provider, { target: { value: "codex" } });
+    expect(screen.getByRole("combobox", { name: "Model" })).toHaveTextContent(/Sol/i);
+    fireEvent.change(provider, { target: { value: "reviewer" } });
+    fireEvent.click(screen.getByRole("button", { name: "Choose project folder" }));
+    await screen.findByText("/work/orders");
+    fireEvent.click(screen.getByRole("button", { name: "Connect this project" }));
+    await screen.findByRole("button", { name: "Disconnect this project" });
+    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ projectPath: "/work/orders", provider: "acp",
+      agentProfileId: "reviewer", label: "Work laptop", model: null, effort: null });
+    expect(screen.getByText(/uses the model and reasoning settings/)).toHaveTextContent("Project Reviewer");
+    expect(screen.queryByRole("button", { name: "Save defaults" })).toBeNull();
+  });
+
+  it("navigates the live toolbar menus by keyboard and identifies the inherited choice", () => {
+    const onChange = vi.fn();
+    render(<ProjectAIModelPicker compact inherited provider="claude" value={{ model: "sonnet", effort: "low" }} onChange={onChange} />);
+    const effort = screen.getByRole("combobox", { name: "Reasoning effort" });
+    expect(effort).toHaveAccessibleDescription(/Using the project defaults/);
+    effort.focus();
+    fireEvent.keyDown(effort, { key: " " });
+    expect(screen.getByRole("option", { name: "Low", selected: true })).toBeVisible();
+    fireEvent.keyDown(effort, { key: "ArrowDown" });
+    fireEvent.keyDown(effort, { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith({ model: "sonnet", effort: "medium" });
+    expect(effort).toHaveFocus();
+    const model = screen.getByRole("combobox", { name: "Model" });
+    fireEvent.keyDown(model, { key: "Enter" });
+    expect(screen.getByRole("option", { name: "Claude Sonnet", selected: true })).toBeVisible();
+    fireEvent.keyDown(model, { key: "Escape" });
+    expect(model).toHaveAttribute("aria-expanded", "false");
   });
 
   it("pairs the selected folder and agent and allows local disconnection", async () => {

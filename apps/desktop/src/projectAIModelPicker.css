@@ -8,14 +8,63 @@
 .project-ai-model-picker .ui-field + .ui-field { margin-top: 0; }
 
 .project-ai-model-picker-compact {
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
-  gap: var(--space-2);
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 2px;
 }
 
-.project-ai-model-picker-compact .ui-input {
-  min-height: 1.85rem;
-  height: auto;
-  font-size: var(--text-xs);
-}
-
+.project-ai-model-picker-compact .ui-field { flex: 0 1 auto; min-width: 0; }
 .project-ai-model-picker-compact .ui-field-hint { display: none; }
+.project-ai-model-picker-compact .ui-select-wrap { width: fit-content; max-width: 100%; }
+.project-ai-model-picker-compact .ui-select {
+  justify-content: flex-start;
+  min-height: 26px;
+  height: auto;
+  margin: 0;
+  padding: 3px 15px 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--chat-muted, var(--text-2));
+  font: 500 var(--text-xs)/1.3 var(--font);
+}
+.project-ai-model-picker-compact .ui-select bdi {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.project-ai-model-picker-compact .ui-select bdi > svg { flex: none; }
+.project-ai-model-picker-compact .ui-select bdi > span { overflow: hidden; text-overflow: ellipsis; }
+.project-ai-model-picker-compact .ui-select-wrap::after {
+  width: 4px;
+  height: 4px;
+  right: 5px;
+  color: var(--chat-muted, var(--text-3));
+}
+.project-ai-model-picker-compact .ui-select:is(:hover, :focus-visible, [aria-expanded="true"]):not(:disabled) {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  color: var(--chat-fg, var(--text));
+}
+.project-ai-model-picker-compact .ui-select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.project-ai-toolbar-menu.ui-select-menu {
+  padding: 4px;
+  border-color: var(--border);
+  border-radius: 9px;
+  font-size: var(--text-sm);
+}
+.project-ai-toolbar-menu .ui-select-option {
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 5px;
+}
+.project-ai-toolbar-menu .ui-select-option.is-active {
+  background: var(--surface-2);
+  outline-color: var(--border);
+}
+.project-ai-toolbar-menu .ui-select-option[aria-selected="true"] > :last-child { color: var(--accent); }

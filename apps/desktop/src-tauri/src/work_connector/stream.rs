@@ -1,13 +1,16 @@
-use super::agent::{AgentSettings, Provider, command, finished_text};
+use super::agent::{AgentSettings, Diagnostic, Provider, command, finished_text};
+use super::{
+    provider_error,
+    usage::{self, Publisher},
+};
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
 
 const MAX_EVENT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ANSWER_CHARS: usize = 16_000;
 
-async fn event(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Value>, String> {
+pub(super) async fn event(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Value>, String> {
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -36,8 +39,8 @@ fn bounded(value: &str) -> String {
 }
 
 #[derive(Default)]
-struct Draft {
-    text: String,
+pub(super) struct Draft {
+    pub(super) text: String,
     length: usize,
 }
 
@@ -49,23 +52,23 @@ impl Draft {
         }
     }
 
-    fn append(&mut self, delta: &str, partial: &watch::Sender<String>) {
+    pub(super) fn append(&mut self, delta: &str, partial: &Publisher) {
         let old = self.length;
         self.push(delta);
         if self.length != old {
-            partial.send_replace(self.text.clone());
+            partial.send_modify(|snapshot| snapshot.text.clone_from(&self.text));
         }
     }
 }
 
-pub(super) async fn claude(
+pub(super) fn claude_command(
     binary: &Path,
     scratch: &Path,
-    prompt: &str,
     settings: &AgentSettings,
-    partial: &watch::Sender<String>,
-) -> Result<String, String> {
+) -> Result<tokio::process::Command, String> {
     let mut cmd = command(binary, scratch)?;
+    // Interactive meeting questions need a prompt retry result; Claude defaults to ten retries.
+    cmd.env("CLAUDE_CODE_MAX_RETRIES", "1").env_remove("CLAUDE_CODE_RETRY_WATCHDOG");
     cmd.args(Provider::Claude.args());
     if let Some(model) = &settings.model {
         cmd.args(["--model", model]);
@@ -73,7 +76,19 @@ pub(super) async fn claude(
     if let Some(effort) = &settings.effort {
         cmd.args(["--effort", effort]);
     }
+    Ok(cmd)
+}
+
+pub(super) async fn claude(
+    binary: &Path,
+    scratch: &Path,
+    prompt: &str,
+    settings: &AgentSettings,
+    partial: &Publisher,
+) -> Result<String, String> {
+    let mut cmd = claude_command(binary, scratch, settings)?;
     let mut child = cmd.spawn().map_err(|_| "Couldn't start Claude Code on the work laptop.")?;
+    let mut diagnostic = Diagnostic::capture(&mut child);
     let mut input = child.stdin.take().ok_or("Claude Code input unavailable.")?;
     let output = child.stdout.take().ok_or("Claude Code output unavailable.")?;
     let write = async move {
@@ -81,20 +96,30 @@ pub(super) async fn claude(
         input.shutdown().await.map_err(|_| "Couldn't finish writing to Claude Code.".to_string())
     };
     let mut reader = BufReader::new(output);
-    let (_, text) = tokio::try_join!(write, read_claude(&mut reader, partial))?;
+    let (_, text) = match tokio::try_join!(write, read_claude(&mut reader, partial)) {
+        Ok(result) => result,
+        Err(error) => return Err(diagnostic.failure(error).await),
+    };
     if !child.wait().await.map_err(|_| "Couldn't wait for Claude Code.")?.success() {
-        return Err("Claude Code couldn't answer. Check the selected model, sign-in and usage limit on the work laptop.".into());
+        return Err(diagnostic.failure("Claude Code couldn't answer. Check the selected model, sign-in and usage limit on the work laptop.".into()).await);
     }
     Ok(text)
 }
 
 pub(super) async fn read_claude(
     reader: &mut (impl AsyncBufRead + Unpin),
-    partial: &watch::Sender<String>,
+    partial: &Publisher,
 ) -> Result<String, String> {
     let mut draft = Draft::default();
     let mut last_message = None;
+    let mut model = None;
+    let mut provider_failure = None;
     while let Some(msg) = event(reader).await? {
+        usage::claude_event(partial, &msg, &mut model);
+        if msg["type"] == "assistant" && !msg["error"].is_null() {
+            provider_failure = provider_error::from_event(&msg).or(provider_failure);
+            continue;
+        }
         match msg["type"].as_str() {
             Some("stream_event")
                 if msg.pointer("/event/type").and_then(Value::as_str) == Some("content_block_delta")
@@ -118,6 +143,9 @@ pub(super) async fn read_claude(
             }
             Some("result") => {
                 if msg["is_error"] == true || msg["subtype"] != "success" {
+                    if let Some(guidance) = provider_error::from_event(&msg).or(provider_failure) {
+                        return Err(guidance.into());
+                    }
                     return Err("Claude Code couldn't answer. Check the selected model, sign-in and usage limit on the work laptop.".into());
                 }
                 return finished_text(
@@ -130,11 +158,11 @@ pub(super) async fn read_claude(
     Err("Claude Code closed the stream before finishing its answer.".into())
 }
 
-async fn rpc(input: &mut (impl AsyncWrite + Unpin), msg: Value) -> Result<(), String> {
+pub(super) async fn rpc(input: &mut (impl AsyncWrite + Unpin), msg: Value) -> Result<(), String> {
     let mut line = msg.to_string();
     line.push('\n');
-    input.write_all(line.as_bytes()).await.map_err(|_| "Couldn't write to Codex.")?;
-    input.flush().await.map_err(|_| "Couldn't flush the Codex request.".into())
+    input.write_all(line.as_bytes()).await.map_err(|_| "Couldn't write to the local agent.")?;
+    input.flush().await.map_err(|_| "Couldn't flush the local agent request.".into())
 }
 
 async fn reject_request(input: &mut (impl AsyncWrite + Unpin), msg: &Value) -> Result<(), String> {
@@ -242,13 +270,14 @@ pub(super) async fn codex(
     scratch: &Path,
     prompt: &str,
     settings: &AgentSettings,
-    partial: &watch::Sender<String>,
+    partial: &Publisher,
 ) -> Result<String, String> {
     let mut cmd = command(binary, scratch)?;
     cmd.args(["app-server", "--listen", "stdio://", "--strict-config"]);
     Provider::codex_config(&mut cmd);
     cmd.args(["-c", "features.remote_control=false", "-c", "features.remote_plugin=false"]);
     let mut child = cmd.spawn().map_err(|_| "Couldn't start Codex on the work laptop.")?;
+    let mut diagnostic = Diagnostic::capture(&mut child);
     let mut input = child.stdin.take().ok_or("Codex input unavailable.")?;
     let mut output = BufReader::new(child.stdout.take().ok_or("Codex output unavailable.")?);
     let setup = async {
@@ -278,7 +307,7 @@ pub(super) async fn codex(
         Ok(Ok(thread)) => thread,
         _ => {
             let _ = child.kill().await;
-            return super::agent::codex_exec(binary, scratch, prompt, settings).await;
+            return super::agent::codex_exec(binary, scratch, prompt, settings, partial).await;
         }
     };
     rpc(
@@ -287,21 +316,35 @@ pub(super) async fn codex(
         "input":[{"type":"text","text":prompt}],"effort":settings.effort}}),
     )
     .await?;
-    read_codex(&mut output, &mut input, &thread, partial).await
+    // Ask the same local CLI for account limits after dispatching the turn. A failed or slow
+    // quota lookup cannot block tokens or completion, and never creates another model request.
+    let _ = rpc(
+        &mut input,
+        json!({"id":5,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}),
+    )
+    .await;
+    match read_codex(&mut output, &mut input, &thread, partial).await {
+        Ok(answer) => Ok(answer),
+        Err(error) => Err(diagnostic.failure(error).await),
+    }
 }
 
 pub(super) async fn read_codex(
     reader: &mut (impl AsyncBufRead + Unpin),
     input: &mut (impl AsyncWrite + Unpin),
     thread: &str,
-    partial: &watch::Sender<String>,
+    partial: &Publisher,
 ) -> Result<String, String> {
     let mut active = String::new();
     let mut separate_item = false;
     let mut draft = Draft::default();
     let mut complete = Draft::default();
     while let Some(msg) = event(reader).await? {
+        usage::codex_event(partial, &msg, thread);
         if msg["id"] == 4 && msg.get("error").is_some() {
+            if let Some(guidance) = provider_error::from_event(&msg) {
+                return Err(guidance.into());
+            }
             return Err("Codex rejected the question. Check the selected model, effort and sign-in.".into());
         }
         reject_request(input, &msg).await?;
@@ -336,6 +379,9 @@ pub(super) async fn read_codex(
             }
             Some("turn/completed") => {
                 if p["turn"]["status"] != "completed" {
+                    if let Some(guidance) = provider_error::from_event(&msg) {
+                        return Err(guidance.into());
+                    }
                     return Err("Codex couldn't answer. Check the selected model, sign-in and usage limit on the work laptop.".into());
                 }
                 // The final item is authoritative, including on CLI versions that omit deltas.
