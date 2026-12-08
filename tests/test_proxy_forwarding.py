@@ -117,6 +117,7 @@ async def test_actual_nginx_companion_upgrade_and_rest_fallback(tmp_path):
                     json.dumps(
                         {
                             "type": "companion.join",
+                            "session_id": response.json()["session_id"],
                             "attachment_id": response.json()["attachment_id"],
                             "access_token": "fictional-native-fixture-access",
                         }

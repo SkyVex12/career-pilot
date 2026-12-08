@@ -470,14 +470,8 @@ docker_run tls wait
     assert "caddy:test" in trace
 
 
-@pytest.mark.parametrize("has_include", [False, True])
-def test_proxy_keeps_existing_forwarding_config_writable_for_maintenance(tmp_path, has_include):
-    include = "        include /etc/nginx/coruby-project-*.conf;\n"
-    fallback = "        location / {\n            proxy_pass http://api;\n        }\n"
-    original = "# host-specific forwarding\n"
-    (tmp_path / "forwarding.conf").write_text(
-        original + (include if has_include else "") + fallback
-    )
+def stage_host_proxy_config(tmp_path: Path, original: str) -> Path:
+    (tmp_path / "forwarding.conf").write_text(original, encoding="utf-8")
     result = shell(
         tmp_path,
         """
@@ -496,7 +490,18 @@ printf '%s\\n' "${ARGS[@]}" > "$STATE/proxy-args"
 """,
     )
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "run/nginx.conf").read_text() == original + include + fallback
+    return tmp_path / "run/nginx.conf"
+
+
+@pytest.mark.parametrize("has_include", [False, True])
+def test_proxy_keeps_existing_forwarding_config_writable_for_maintenance(tmp_path, has_include):
+    include = "        include /etc/nginx/coruby-project-*.conf;\n"
+    fallback = "        location / {\n            proxy_pass http://api;\n        }\n"
+    original = "# host-specific forwarding\n"
+    staged = stage_host_proxy_config(
+        tmp_path, original + (include if has_include else "") + fallback
+    )
+    assert staged.read_text() == original + include + fallback
     args = (tmp_path / "proxy-args").read_text().splitlines()
     assert "./run/nginx.conf:/etc/nginx/nginx.conf" in args
     assert "./run/nginx.conf:/etc/nginx/nginx.conf:ro" not in args
