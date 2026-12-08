@@ -191,6 +191,12 @@ describe("Interview prep workspace", () => {
     expect(trigger).toHaveFocus();
     expect(screen.getByRole("dialog", { name: "Application details" })).toBeVisible();
     await userEvent.click(trigger);
+    // A pointer can switch menus between paints; the next Escape must go to the new menu.
+    fireEvent.click(screen.getByRole("menuitem", { name: "Actions for Northwind backend.pdf" }));
+    const back = within(screen.getByRole("menu", { name: "Resume actions" })).getByRole("menuitem", { name: "Northwind backend.pdf" });
+    expect(back).toHaveFocus();
+    fireEvent.keyDown(back, { key: "Escape" });
+    expect(screen.getByRole("menuitem", { name: "Actions for Northwind backend.pdf" })).toHaveFocus();
     await userEvent.click(section.getByRole("heading", { name: "Resume" }));
     expect(screen.queryByRole("menu", { name: "Choose resume" })).toBeNull();
     expect(ipc.apiCalls("PATCH")).toHaveLength(0);

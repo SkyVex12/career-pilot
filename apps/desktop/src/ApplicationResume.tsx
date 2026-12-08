@@ -91,15 +91,20 @@ function ResumePicker({ id, button, versions, value, close, choose, add, rename,
   const position = useOverlayPopover(true, close, button, panel, "end", false, 215);
   useLayoutEffect(() => {
     if (position.visibility !== "visible") return;
-    const frame = requestAnimationFrame(() => {
-      const root = panel.current;
-      if (!root) return;
-      const returning = !managed && previousVersion.current
-        ? [...root.querySelectorAll<HTMLButtonElement>("[data-version-actions]")].find(el => el.dataset.versionActions === previousVersion.current)
-        : undefined;
-      const selected = root.querySelector<HTMLElement>(managed ? "[data-back]" : '[aria-checked="true"]');
-      (returning ?? selected ?? root.querySelector("button"))?.focus({ preventScroll: true });
-    });
+    const root = panel.current;
+    if (!root) return;
+    const returning = !managed && previousVersion.current
+      ? [...root.querySelectorAll<HTMLButtonElement>("[data-version-actions]")].find(el => el.dataset.versionActions === previousVersion.current)
+      : undefined;
+    const selected = root.querySelector<HTMLElement>(managed ? "[data-back]" : '[aria-checked="true"]');
+    const target = returning ?? selected ?? root.querySelector("button");
+    if (!target) return;
+    // Replacing a focused menu item sends focus to the body. Give the new menu its
+    // focus before the next key can reach the surrounding drawer.
+    target.focus({ preventScroll: true });
+    if (root.ownerDocument.activeElement === target) return;
+    // A newly positioned panel can still be hidden until the browser paints it.
+    const frame = requestAnimationFrame(() => target.focus({ preventScroll: true }));
     return () => cancelAnimationFrame(frame);
   }, [position.visibility, managed]);
   function onKey(event: KeyboardEvent<HTMLDivElement>) {
