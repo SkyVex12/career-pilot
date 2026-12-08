@@ -299,9 +299,10 @@ it("opens only the chosen linked role under its scope and shows the returned mat
   const record = within(await screen.findByRole("region", { name: "Application" }));
   expect(await record.findByText("We build routing.")).toBeInTheDocument();
   expect(record.getByRole("button", { name: "Mock interview" })).toBeEnabled();
-  expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path: "/career-os/applications/external/open", body: { user_id: "self" } }]);
+  expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path: "/career-os/applications/external/open", body: { user_id: "self", preview_only: true, company_hint: "Harbor" } }]);
   expect(ipc.calls.find(c => c.args.path === "/career-os/applications/external/open")?.args.workspaceScope).toEqual(scope);
   expect(ipc.apiCalls("GET").some(c => c.path === "/applications/external")).toBe(false);
+  expect(ipc.apiCalls("PATCH")).toHaveLength(0);
   await userEvent.click(record.getByRole("button", { name: "Application actions" }));
   await userEvent.click(await screen.findByRole("menuitem", { name: /Delete application/ }));
   expect(screen.getByRole("alertdialog")).toHaveTextContent("still appear in Interview Tracker");

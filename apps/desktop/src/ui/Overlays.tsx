@@ -37,6 +37,7 @@ export function Dialog({
   onOpenChange,
   title,
   titleLabel,
+  returnFocusRef,
   description,
   children,
   footer,
@@ -47,12 +48,13 @@ export function Dialog({
   title: ReactNode;
   /** Accessible heading when the visible title also contains a separate action. */
   titleLabel?: string;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   description?: ReactNode;
   children?: ReactNode;
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
 }) {
-  const returnFocus = useReturnFocus(open);
+  const returnFocus = useReturnFocus(open, returnFocusRef);
   return (
     <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
       <RadixDialog.Portal>

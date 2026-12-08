@@ -201,7 +201,7 @@ it("opens a managed HubRuby card in its owner’s profile after the native switc
     user: { id: "jordan", name: managed.name }, profile_id: managed.id,
   }], next_cursor: null }));
   ipc.api("POST", /^\/career-os\/applications\/hub-cedar\/open$/, (_path, body) => {
-    expect(body).toEqual({ user_id: "jordan" });
+    expect(body).toEqual({ user_id: "jordan", preview_only: true, company_hint: saved.company });
     return { ...detail(saved), profile_id: managed.id };
   });
   ipc.handle("set_profile", args => new Promise<void>(resolve => {
@@ -544,39 +544,43 @@ it.each(["Cancel", "Save setup"])("keeps the ordinary Call draft and retires its
   ipc.api("GET", /^\/profile\/call-preferences$/, () => ({ spoken_language: "en" }));
   ipc.handle("start_session", () => { throw "Test audio disconnected"; });
   await setup();
-  const calendar = screen.getByRole("button", { name: "Calendar" });
+  const navigation = within(screen.getByRole("navigation", { name: "Main" }));
+  const calendar = navigation.getByRole("button", { name: "Calendar" });
+  const sessionTab = navigation.getByRole("button", { name: "Session" });
+  const sessionSetup = () => within(document.querySelector<HTMLElement>('.desktop-workspace[data-page="start"]')!);
   await userEvent.click(calendar);
-  await userEvent.click(await screen.findByRole("button", { name: "Start session" }));
+  const calendarPage = within(document.querySelector<HTMLElement>('.desktop-workspace[data-page="calendar"]')!);
+  await userEvent.click(await calendarPage.findByRole("button", { name: "Start session" }));
   await screen.findByText("Test audio disconnected");
 
-  await userEvent.click(screen.getByRole("radio", { name: "Work" }));
-  await userEvent.click(screen.getByText("Agenda", { selector: "summary > strong" }));
-  const original = screen.getByRole("textbox", { name: "Agenda" });
+  await userEvent.click(sessionSetup().getByRole("radio", { name: "Work" }));
+  await userEvent.click(sessionSetup().getByText("Agenda", { selector: "summary > strong" }));
+  const original = sessionSetup().getByRole("textbox", { name: "Agenda" });
   fireEvent.change(original, { target: { value: "My unsaved session agenda" } });
   await userEvent.click(calendar);
-  await userEvent.click(await screen.findByRole("button", { name: "Edit session context" }));
+  await userEvent.click(await calendarPage.findByRole("button", { name: "Edit session context" }));
   const editor = within(await screen.findByRole("region", { name: event.title }));
   expect(editor.getByRole("heading", { name: event.title })).toBeVisible();
   expect(screen.getByRole("button", { name: "Medium window" })).toBeDisabled();
-  expect(screen.getByRole("radio", { name: "Interview" })).toBeChecked();
-  await userEvent.click(screen.getByRole("radio", { name: "Work" }));
+  expect(editor.getByRole("radio", { name: "Interview" })).toBeChecked();
+  await userEvent.click(editor.getByRole("radio", { name: "Work" }));
   await userEvent.click(editor.getByText("Agenda", { selector: "summary > strong" }));
   const edited = editor.getByRole("textbox", { name: "Agenda" });
   expect(edited.id).not.toBe(original.id);
   expect(edited).toHaveValue("");
   fireEvent.change(edited, { target: { value: "For the scheduled event" } });
-  await userEvent.click(screen.getByRole("button", { name: finish }));
-  await screen.findByRole("heading", { name: "Calendar" });
-  await userEvent.click(screen.getByRole("button", { name: "Session" }));
+  await userEvent.click(editor.getByRole("button", { name: finish }));
+  await calendarPage.findByRole("heading", { name: "Calendar" });
+  await userEvent.click(sessionTab);
 
-  expect(screen.getByRole("radio", { name: "Work" })).toBeChecked();
-  expect(screen.getByRole("textbox", { name: "Agenda" })).toBe(original);
-  expect(screen.getByRole("button", { name: "Medium window" })).toBeEnabled();
+  expect(sessionSetup().getByRole("radio", { name: "Work" })).toBeChecked();
+  expect(sessionSetup().getByRole("textbox", { name: "Agenda" })).toBe(original);
+  expect(sessionSetup().getByRole("button", { name: "Medium window" })).toBeEnabled();
   expect(original).toHaveValue("My unsaved session agenda");
   expect(ipc.apiCalls("PUT")).toHaveLength(finish === "Cancel" ? 0 : 1);
   expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(1);
   ipc.handle("start_session", () => undefined);
-  await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+  await userEvent.click(sessionSetup().getByRole("button", { name: "Start session" }));
   await waitFor(() => expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(2));
   expect(ipc.calls.filter(call => call.cmd === "start_session")[1].args.request).toMatchObject({
     mode: "meeting", agenda: "My unsaved session agenda", job_id: null,
@@ -600,14 +604,13 @@ it("adds and renames the base resume in the current Session draft", async () => 
 
   await userEvent.click(screen.getByRole("button", { name: "Add resume" }));
   const add = await screen.findByRole("dialog", { name: "Add your base resume" });
-  await userEvent.type(within(add).getByLabelText("Resume text"), "Experience leading a design team.");
+  fireEvent.change(within(add).getByLabelText("Resume text"), { target: { value: "Experience leading a design team." } });
   await userEvent.click(within(add).getByRole("button", { name: "Save pasted text" }));
   await userEvent.click(await screen.findByRole("button", { name: "Manage resume" }));
   const manage = screen.getByRole("dialog", { name: "Manage base resume" });
   await userEvent.click(await within(manage).findByRole("button", { name: "Rename" }));
   const rename = await screen.findByRole("dialog", { name: "Rename resume" });
-  await userEvent.clear(within(rename).getByLabelText("Name"));
-  await userEvent.type(within(rename).getByLabelText("Name"), "Design leadership");
+  fireEvent.change(within(rename).getByLabelText("Name"), { target: { value: "Design leadership" } });
   await userEvent.click(within(rename).getByRole("button", { name: "Save" }));
   expect(await screen.findByText(/Resume · Design leadership/)).toBeVisible();
 });

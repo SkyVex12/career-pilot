@@ -1,10 +1,49 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { Practice } from "../src/Practice";
 import { ipc } from "./ipc";
+
 afterEach(() => vi.unstubAllGlobals());
 const fixture = () => ({ id: "p1", status: "answering", setup: { topic: "Engineering" }, questions: [{ id: "q1", text: "Describe a tradeoff.", kind: "experience", attempts: [], assistance: [], saved_for_later: false }], current_question_id: "q1", elapsed_seconds: 0, sources: [], spoken_language: "en", voice_available: false, speech_available: false });
 function setup() { ipc.api("GET", /^\/practice\/context$/, () => ({ sources: [], notice: "" })); ipc.api("GET", /^\/ask\/context-options/, () => ({ options: [] })); }
+
+it("prepares a mock setup selection under its workspace without launching a mock", async () => {
+  setup();
+  const workspace = { accountScope: "account-one", profile: "delegate" };
+  ipc.api("GET", /^\/ask\/context-options/, () => ({ options: [{ id: "role1", label: "Alder engineer" }, { id: "role2", label: "Juniper planner" }] }));
+  ipc.api("PATCH", /^\/applications\/role2$/, () => ({}));
+  const page = <Practice active running={false} workspaceScope={workspace} />;
+  const view = render(page);
+  await screen.findByRole("option", { name: "Alder engineer", hidden: true });
+  expect(ipc.apiCalls("PATCH")).toEqual([]);
+  await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
+  await userEvent.click(screen.getByRole("option", { name: "Juniper planner" }));
+  await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
+    { method: "PATCH", path: "/applications/role2", body: { prepare_for_session: true } },
+  ]));
+  expect(ipc.calls.find(call => call.args.method === "PATCH")?.args.workspaceScope).toEqual(workspace);
+  view.rerender(<Practice active={false} running={false} workspaceScope={workspace} />);
+  view.rerender(page);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+  expect(ipc.apiCalls("PATCH")).toHaveLength(1);
+  expect(ipc.apiCalls("POST")).toEqual([]);
+});
+
+it("waits for preset mock setup to become visible before preparing its role", async () => {
+  setup();
+  ipc.api("PATCH", /^\/applications\/role1$/, () => ({}));
+  const entry = { n: 4, application_id: "role1" };
+  const view = render(<Practice active={false} running={false} entry={entry} />);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+  expect(ipc.apiCalls("PATCH")).toEqual([]);
+  view.rerender(<Practice active running={false} entry={entry} />);
+  await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
+    { method: "PATCH", path: "/applications/role1", body: { prepare_for_session: true } },
+  ]));
+  expect(ipc.apiCalls("POST")).toEqual([]);
+});
+
 it("retries a one-click launch using the same request and skips setup reads", async () => {
   setup();
   const ids: string[] = [];
@@ -13,11 +52,16 @@ it("retries a one-click launch using the same request and skips setup reads", as
     if (ids.length === 1) throw new Error("Connection interrupted");
     return fixture();
   });
-  render(<Practice active running={false} entry={{ launch: true, n: 1 }} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Retry mock interview" }));
+  render(<Practice active running={false} entry={{ launch: true, n: 1, application_id: "role1" }} />);
+  const retry = await screen.findByRole("button", { name: "Retry mock interview" });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+  expect(ipc.apiCalls("PATCH")).toEqual([]);
+  fireEvent.click(retry);
   expect(await screen.findByRole("region", { name: "Mock interview" })).toBeVisible();
   expect(ids).toHaveLength(2);
   expect(ids[0]).toBe(ids[1]);
+  expect(ipc.apiCalls("POST")[0].body).toMatchObject({ application_id: "role1" });
+  expect(ipc.apiCalls("PATCH")).toEqual([]);
   expect(ipc.apiCalls("GET").some(call => /context-options|practice\/context/.test(call.path))).toBe(false);
 });
 it("requires transcript consent and keeps text practice usable without voice", async () => {

@@ -56,12 +56,12 @@ export function TrackerPanelCards({ id, panel, folded, hasCards, loading, query,
         </div>}
         {!busy && !failed && !hasCards && <p className="tracker-empty">{query ? "No matches in this panel" : "No applications"}</p>}
         {failed && (!hasCards || feed?.error) && <div className="tracker-panel-issue">
-          <span>{hasCards ? "Couldn’t load more cards" : "Applications unavailable"}</span>
+          <span>{query && unavailable ? "Search interrupted" : hasCards ? "Couldn’t load more cards" : "Applications unavailable"}</span>
           {feed?.error && onRetry && <button type="button" className="tracker-retry" aria-label={"Retry " + panel.title + " applications"}
             onClick={() => onRetry(panel.id)}>Retry</button>}
         </div>}
         {busy && <div className="tracker-page-status" role="status" aria-label={"Loading " + panel.title + " applications"}>
-          <Spinner size="sm" label={null} /><span>{hasCards ? "Loading more…" : query ? "Searching…" : "Loading applications…"}</span>
+          <Spinner size="sm" label={null} /><span>{query && (!hasCards || feed?.counting) ? "Searching…" : hasCards ? "Loading more…" : "Loading applications…"}</span>
         </div>}
       </div>
     </div>

@@ -32,9 +32,10 @@ function supportedMimes() {
 export function recordingMime(): string { return supportedMimes()[0]; }
 
 function screenVideoBitrate(pixels: number, mime: string) {
-  // Variable-rate targets for a 24 fps desktop. Static text uses only a fraction of this.
-  const bitsPerPixelPerSecond = mime === VP9 ? 1.15 : 1.8;
-  return Math.round(Math.min(14_000_000, Math.max(550_000, pixels * bitsPerPixelPerSecond)) / 1000) * 1000;
+  // Give thin text and scrolling code enough bitrate for changing frames. Static frames use
+  // far less than this variable-rate target. Cap UHD separately to bound sustained file growth.
+  const [bitsPerPixelPerSecond, ceiling] = mime === VP9 ? [3.5, 20_000_000] : [4.5, 24_000_000];
+  return Math.round(Math.min(ceiling, Math.max(850_000, pixels * bitsPerPixelPerSecond)) / 1000) * 1000;
 }
 
 async function vp9CanKeepUp(width: number, height: number) {

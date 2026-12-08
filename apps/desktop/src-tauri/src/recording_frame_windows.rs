@@ -1,6 +1,6 @@
-//! The OS JPEG codec is a transport between the capture worker and the recording WebView.
-//! Preserve full chroma detail on colored glyphs before MediaRecorder encodes the final video.
-use image::RgbaImage;
+//! Encode the selected capture for IPC. Screen text uses lossless RGB; photographs and
+//! sources needing a resize use the Windows 4:4:4 JPEG codec. MediaRecorder encodes the file.
+use image::{ImageEncoder, RgbImage, RgbaImage, buffer::ConvertBuffer, codecs::png};
 use windows::{
     Win32::{
         Foundation::RPC_E_CHANGED_MODE,
@@ -30,6 +30,41 @@ fn dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
     let scale = 1.0_f64.min(max_w / f64::from(width)).min(max_h / f64::from(height));
     let even = |dimension| ((dimension * scale) as u32 & !1).max(2);
     Ok((even(f64::from(width)), even(f64::from(height))))
+}
+
+// Sample neighbouring RGB pairs across the whole frame. Flat UI backgrounds compress well;
+// camera feeds and movies are better served by JPEG. This scan never changes output geometry.
+fn flat_ui(image: &RgbaImage) -> bool {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    if w < 2 || h == 0 {
+        return false;
+    }
+    let bytes = image.as_raw();
+    let mut flat = 0;
+    let mut sampled = 0;
+    for y in (0..h).step_by((h / 32).max(1)) {
+        for x in (0..w - 1).step_by((w / 97).max(1)) {
+            let i = (y * w + x) * 4;
+            flat += usize::from(bytes[i..i + 3] == bytes[i + 4..i + 7]);
+            sampled += 1;
+        }
+    }
+    flat * 100 >= sampled * 68
+}
+
+fn lossless_ui(image: &RgbaImage, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    // GDI alpha belongs to the source surface, not the visible color of the displayed desktop.
+    let rgb: RgbImage = image.convert();
+    let rgb = if rgb.dimensions() == (width, height) {
+        rgb
+    } else {
+        image::imageops::crop_imm(&rgb, 0, 0, width, height).to_image()
+    };
+    let mut bytes = Vec::new();
+    png::PngEncoder::new_with_quality(&mut bytes, png::CompressionType::Fast, png::FilterType::Sub)
+        .write_image(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 struct Apartment(bool);
@@ -66,7 +101,13 @@ impl Encoder {
 
     pub(super) fn encode(&self, image: &RgbaImage) -> Result<(Vec<u8>, u32, u32), String> {
         let (width, height) = dimensions(image.width(), image.height())?;
-        self.jpeg(image, width, height).map(|jpeg| (jpeg, width, height)).map_err(|e| e.to_string())
+        let native_size = image.width() - width <= 1 && image.height() - height <= 1;
+        let bytes = if native_size && flat_ui(image) {
+            lossless_ui(image, width, height)?
+        } else {
+            self.jpeg(image, width, height).map_err(|e| e.to_string())?
+        };
+        Ok((bytes, width, height))
     }
 
     fn jpeg(&self, image: &RgbaImage, width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
@@ -154,26 +195,36 @@ mod tests {
     }
 
     #[test]
-    fn windows_codec_preserves_pixel_scale_and_color_of_one_pixel_strokes() {
+    fn flat_ui_preserves_opaque_pixel_color_exactly_on_one_pixel_strokes() {
         let mut input = RgbaImage::from_pixel(2561, 1441, Rgba([245, 245, 245, 255]));
         for y in 128..192 {
             for x in (512..768).step_by(2) {
-                input.put_pixel(x, y, Rgba([185, 0, 40, 255]));
+                input.put_pixel(x, y, Rgba([185, 0, 40, 0]));
             }
         }
         let encoder = Encoder::new().unwrap();
-        let (jpeg, width, height) = encoder.encode(&input).unwrap();
+        let (bytes, width, height) = encoder.encode(&input).unwrap();
+        assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Png);
         assert_eq!((width, height), (2560, 1440));
-        let decoded = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+        let decoded = image::load_from_memory(&bytes).unwrap().into_rgb8();
         assert_eq!(decoded.dimensions(), (width, height));
         for x in 520..760 {
             let target = input.get_pixel(x, 155);
             let actual = decoded.get_pixel(x, 155);
             for channel in 0..3 {
-                assert!(target[channel].abs_diff(actual[channel]) < 16, "pixel {x}, {channel}: {actual:?}");
+                assert_eq!(target[channel], actual[channel], "pixel {x}, {channel}");
             }
         }
         // A text-focused screen needs only a small binary transfer despite its native dimensions.
-        assert!(jpeg.len() < 300_000);
+        assert!(bytes.len() < 300_000);
+    }
+    #[test]
+    fn moving_photographic_surfaces_use_the_full_chroma_jpeg_path() {
+        let pixels = RgbaImage::from_fn(320, 180, |x, y| {
+            Rgba([(x * 11 + y * 5) as u8, (x + y * 5) as u8, (x * 13 + y) as u8, 255])
+        });
+        let (bytes, w, h) = Encoder::new().unwrap().encode(&pixels).unwrap();
+        assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Jpeg);
+        assert_eq!((w, h), pixels.dimensions());
     }
 }

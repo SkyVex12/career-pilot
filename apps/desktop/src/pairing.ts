@@ -1,5 +1,5 @@
 // What the applications screens decide, apart from rendering (tested in tests/pairing.test.ts).
-import type { ApplicationDetail, ApplicationItem, CareerOsConnection, CareerOsItem, ResumeStatus, Stage, TrackerLayout, TrackerPanel } from "./api";
+import type { ApplicationDetail, ApplicationItem, CareerOsConnection, CareerOsItem, Stage, TrackerLayout, TrackerPanel } from "./api";
 
 export const STAGES: [Stage, string][] = [
   ["applied", "Applied"],
@@ -30,10 +30,6 @@ export function resumeLabel(app: Pick<ApplicationItem, "resume">): string {
   if (!app.resume) return "No resume yet";
   const kind = app.resume.kind === "base" ? "Base" : "Tailored";
   return `${kind}: ${app.resume.label}${app.resume.manual ? " (chosen)" : ""}`;
-}
-
-export function resumeStatusLabel(status: ResumeStatus): string {
-  return { saved: "Saved", extracting: "Reading", extracted: "Ready", failed: "Could not read it" }[status];
 }
 
 /** The start screen's line for an application. */

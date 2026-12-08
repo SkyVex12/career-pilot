@@ -22,14 +22,24 @@ function SessionRecording({ sessionId }: { sessionId: string | null }) {
   const [started, setStarted] = useState<number | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const owner = useRef<symbol | null>(null);
+  const stopping = useRef(false);
+  const primary = useRef<HTMLButtonElement>(null);
+  const focusAfterAction = useRef<HTMLButtonElement | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
   const close = useCallback(() => setOpen(false), []);
 
+  const busy = phase === "starting" || phase === "stopping";
+  const recording = phase === "recording";
+  useEffect(() => {
+    if (busy || !focusAfterAction.current) return;
+    if (document.activeElement === document.body) focusAfterAction.current.focus({ preventScroll: true });
+    focusAfterAction.current = null;
+  }, [busy, phase]);
   useEffect(() => () => {
     if (owner.current) {
       owner.current = null;
-      void stopLocalRecording().catch(() => undefined);
+      if (!stopping.current) void stopLocalRecording().catch(() => undefined);
     }
   }, []);
   useEffect(() => {
@@ -39,7 +49,7 @@ function SessionRecording({ sessionId }: { sessionId: string | null }) {
   }, [started]);
 
   async function start() {
-    if (!sessionId || owner.current) return;
+    if (!sessionId || owner.current || stopping.current) return;
     const request = Symbol();
     owner.current = request;
     setOpen(false); setError(""); setFeedback(""); setPhase("starting");
@@ -50,7 +60,6 @@ function SessionRecording({ sessionId }: { sessionId: string | null }) {
         setPhase("idle"); setStarted(null);
         if (result.error) {
           setError(result.recording ? `A partial recording was saved on this device. ${result.error}` : result.error);
-          setOpen(true);
         } else if (result.recording) setFeedback("Recording saved on this device.");
       });
       if (owner.current !== request) return;
@@ -60,36 +69,53 @@ function SessionRecording({ sessionId }: { sessionId: string | null }) {
       owner.current = null;
       setPhase("idle");
       if (!(reason instanceof DOMException && reason.name === "AbortError")) {
-        setError(reason instanceof Error ? reason.message : String(reason)); setOpen(true);
+        setError(reason instanceof Error ? reason.message : String(reason));
       }
     }
   }
 
   async function stop() {
     const request = owner.current;
-    if (!request) return;
-    setPhase("stopping");
+    if (!request || stopping.current) return;
+    stopping.current = true;
+    setOpen(false); setError(""); setPhase("stopping");
     try {
       await stopLocalRecording();
     } catch (reason) {
-      if (owner.current === request) { setError(reason instanceof Error ? reason.message : String(reason)); setOpen(true); }
+      if (owner.current === request) setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      stopping.current = false;
       if (owner.current === request) { owner.current = null; setStarted(null); setPhase("idle"); }
     }
   }
 
+  function toggleRecording(fromMenu: boolean) {
+    if (busy || !sessionId) return;
+    focusAfterAction.current = fromMenu ? trigger.current : primary.current;
+    if (recording) void stop();
+    else void start();
+  }
+
+  const actionLabel = phase === "starting" ? "Starting recording" : phase === "stopping" ? "Saving recording"
+    : recording ? "Stop recording" : "Record session";
   return <>
-    {phase === "idle" ? <IconButton ref={trigger} label="Record session" title="Recording options" size="sm" disabled={!sessionId}
-      aria-expanded={open} aria-controls={open ? id : undefined} icon={<Icon name="video" size={16} />}
-      onClick={() => { setError(""); setOpen(current => !current); }} />
-      : <button type="button" className="ov-recording-stop" disabled={phase === "stopping"} onClick={() => void stop()}
-          aria-label={phase === "starting" ? "Cancel recording start" : "Stop recording"}
-          title={phase === "starting" ? "Cancel recording start" : "Stop recording"}>
-          <span className="ov-recording-stop-mark" aria-hidden="true" />
-          <span>{phase === "starting" ? "Starting…" : phase === "stopping" ? "Saving…" : `${clock(elapsed)} · Stop`}</span>
-        </button>}
+    <div className="ov-recording-controls" role="group" aria-label="Session recording">
+      <IconButton ref={primary} label={actionLabel} size="sm" className="ov-recording-primary" disabled={!sessionId || busy}
+        title={phase === "idle" ? "Record screen and audio · " + (source?.title ?? "Monitor with overlay") : actionLabel}
+        aria-busy={busy || undefined}
+        icon={phase === "idle" ? <Icon name="video" size={16} /> : <span className="ov-recording-time">
+          <span className="ov-recording-stop-mark" />
+          {phase === "starting" ? "Starting…" : phase === "stopping" ? "Saving…" : clock(elapsed)}
+        </span>} onClick={() => toggleRecording(false)} />
+      <IconButton ref={trigger} label="Recording options" size="sm" className="ov-recording-arrow" disabled={!sessionId || busy}
+        aria-expanded={open} aria-controls={open ? id : undefined} icon={<Icon name="chevronDown" size={13} />}
+        onClick={() => setOpen(current => !current)} />
+    </div>
     {feedback && <span className="ui-visually-hidden" role="status">{feedback}</span>}
-    {open && phase === "idle" && <RecordingMenu id={id} trigger={trigger} source={source}
-      select={value => { setSource(value); setError(""); }} error={error} close={close} start={() => void start()} />}
+    {error && !open && <p className="ov-rec-notice" role="alert">{error}
+      <IconButton label="Dismiss recording message" size="sm" icon={<Icon name="close" size={13} />} onClick={() => setError("")} />
+    </p>}
+    {open && !busy && <RecordingMenu id={id} trigger={trigger} source={source} recording={recording}
+      select={value => { setSource(value); setError(""); }} error={error} close={close} toggleRecording={() => toggleRecording(true)} />}
   </>;
 }

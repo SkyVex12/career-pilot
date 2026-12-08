@@ -30,7 +30,9 @@ import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, 
 import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
-import { isTextFile, resumeStatusLabel } from "./pairing";
+import { isTextFile } from "./pairing";
+import { displayApplicationResume } from "./resumeLabels";
+import { usePrepareSessionApplication } from "./usePrepareSessionApplication";
 import { DevicePickers } from "./AudioDevices";
 import { useWindowMode } from "./windowMode";
 import { Icon, type IconName } from "./ui/Icon";
@@ -322,7 +324,13 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const catalog = useCatalog(tokenSet && active);
   const reloadCatalog = catalog.reload;
   const [target, setTarget] = useState(initialContext?.mode === "interview" && initialContext.application_id ? `job:${initialContext.application_id}` : "");
+  const [chosenTarget, setChosenTarget] = useState(initialContext ? target : "");
   const targetInitialized = useRef(Boolean(initialContext));
+  function chooseTarget(value: string) {
+    targetInitialized.current = true;
+    setTarget(value);
+    setChosenTarget(value);
+  }
   const [interviewRole, setInterviewRole] = useState("");
   const [interviewCompany, setInterviewCompany] = useState("");
   const appliedPreset = useRef<CallPreset | null>(null);
@@ -385,7 +393,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     appliedPreset.current = preset;
     setInterviewRole("");
     setInterviewCompany("");
-    setMode(preset.mode ?? "interview"); setMeetingTitle(preset.meetingTitle ?? null); setTarget(preset.target);
+    setMode(preset.mode ?? "interview"); setMeetingTitle(preset.meetingTitle ?? null); chooseTarget(preset.target);
     if (preset.calendarContext) {
       const context = preset.calendarContext;
       if (context.mode !== "interview") setEmployerId(context.employer_id ?? "");
@@ -395,6 +403,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   }, [preset]);
   const interview = target.startsWith("interview:") ? catalog.interviews?.find(i => `interview:${i.id}` === target) : undefined;
   const application = target.startsWith("job:") ? catalog.applications?.find(a => `job:${a.id}` === target) : interview ? catalog.applications?.find(a => a.id === interview.job_id) : undefined;
+  const prepareSessionApplication = usePrepareSessionApplication(dataActive && tokenSet && !running && !atWork && !addingApplication && target === chosenTarget
+    ? application?.id : null, calendarWorkspace);
   const documentScope = JSON.stringify([scope, application?.id ?? null]);
   const [interviewSelection, setInterviewSelection] = useState({ scope: documentScope, ids: NO_DOCUMENT_IDS });
   const interviewDocumentIds = interviewSelection.scope === documentScope ? interviewSelection.ids : NO_DOCUMENT_IDS;
@@ -451,6 +461,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       const workAgenda = calendar ? calendar.agenda : launchMode === "meeting" ? agenda : null;
       const launchDocuments = !calendar && launchMode === "interview" ? interviewDocumentIds : [];
       const generalInterview = !calendar && launchMode === "interview" && !target;
+      if (launchMode === "interview") prepareSessionApplication(picked.job_id);
       await api.startSession({ mode: launchMode, ...picked, meeting_title: calendar ? preset?.meetingTitle ?? null : meetingTitle,
         ...(generalInterview && interviewRole.trim() && { interview_role: interviewRole.trim() }),
         ...(generalInterview && interviewCompany.trim() && { interview_company: interviewCompany.trim() }),
@@ -514,8 +525,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   if (session.seat && running) return <Watching s={session} dispatch={dispatch ?? (() => undefined)} />;
   if (running) return <Live session={session} settings={settings} onSettingsSaved={onSettingsSaved} mode={mode} answerStyle={answerStyle} onAnswerStyle={changeStyle} responseLength={responseLength} onResponseLength={changeLength} forWhat={forWhat} consent={consent} message={message} onMessage={setMessage} />;
   const disabled = busy || joining || savingApplication;
-  const selectedResume = application ? (detail?.id === application.id ? detail : application).resume : baseResume.resume;
-  const resumeSummary = selectedResume ? `Resume · ${selectedResume.label} · ${resumeStatusLabel(selectedResume.status)}`
+  const selectedResume = application ? displayApplicationResume(detail?.id === application.id ? detail : application) : baseResume.resume;
+  const resumeSummary = selectedResume ? `Resume · ${selectedResume.label}`
     : application || baseResume.resume === null ? "No resume attached" : baseResume.error ? "Resume unavailable" : "Loading resume…";
   const contextName = atWork ? employer?.name ?? "Choose a company" : application
     ? `${application.company} · ${application.role}` : "General interview";
@@ -561,7 +572,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
                 const next = e.target.value;
                 targetInitialized.current = true;
                 setAddingApplication(next === NEW_APPLICATION);
-                if (next !== NEW_APPLICATION) setTarget(next ? `job:${next}` : "");
+                if (next !== NEW_APPLICATION) chooseTarget(next ? `job:${next}` : "");
               }}>
               <option value={NEW_APPLICATION}>New application…</option>
               <option value="">General interview · Base resume</option>
@@ -583,7 +594,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
               setAddingApplication(open);
               if (!open) requestAnimationFrame(() => document.getElementById(fieldId("application"))?.focus());
             }}
-            onAdded={app => { catalog.includeApplication(app); setTarget(`job:${app.id}`); void reloadCatalog(); }} />
+            onAdded={app => { catalog.includeApplication(app); chooseTarget(`job:${app.id}`); void reloadCatalog(); }} />
         </MotionDisclosure>
         {catalog.error && <ContextLoadError label="Applications" detail={catalog.error} onSettings={onSettings} />}
       </>}

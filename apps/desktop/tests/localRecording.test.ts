@@ -178,10 +178,10 @@ it("fails when a selected window closes instead of recording audio alone or sele
 });
 
 it.each([
-  { width: 640, height: 360, bitrate: 550_000 },
-  { width: 1920, height: 1080, bitrate: 2_385_000 },
-  { width: 1440, height: 2560, bitrate: 4_239_000 },
-  { width: 3840, height: 2160, bitrate: 9_539_000 },
+  { width: 640, height: 360, bitrate: 850_000 },
+  { width: 1920, height: 1080, bitrate: 7_258_000 },
+  { width: 1440, height: 2560, bitrate: 12_902_000 },
+  { width: 3840, height: 2160, bitrate: 20_000_000 },
 ])("sets a bounded encoder target for the first $width×$height native frame", async ({ width, height, bitrate }) => {
   video.mediaStreamTrack.getSettings.mockReturnValue({ width: 300, height: 150 });
   shares.set(video.mediaStreamTrack, { dimensions: { width, height } });
@@ -196,10 +196,10 @@ it("uses the faster supported fallback if this WebView cannot encode VP9 smoothl
   vi.stubGlobal("navigator", { mediaCapabilities: { encodingInfo } });
   await startLocalRecording(session, chosen);
   expect(encodingInfo).toHaveBeenCalledWith({ type: "record", video: {
-    contentType: "video/webm;codecs=vp9", width: 1920, height: 1080, framerate: 24, bitrate: 2_385_000,
+    contentType: "video/webm;codecs=vp9", width: 1920, height: 1080, framerate: 24, bitrate: 7_258_000,
   } });
   expect(encoderOptions).toHaveBeenCalledWith({
-    mimeType: "video/webm;codecs=vp8,opus", videoBitsPerSecond: 3_732_000, audioBitsPerSecond: 48_000,
+    mimeType: "video/webm;codecs=vp8,opus", videoBitsPerSecond: 9_331_000, audioBitsPerSecond: 48_000,
   });
   expect(invoke).toHaveBeenCalledWith("recording_begin", { sessionId: session, mode: "screen", mime: "video/webm;codecs=vp8,opus" });
 });
@@ -214,7 +214,7 @@ it("tries other containers if the installed WebView advertises a codec but rejec
   });
   await startLocalRecording(session, chosen);
   expect(encoderOptions).toHaveBeenCalledWith({
-    mimeType: "video/mp4;codecs=avc1,mp4a.40.2", videoBitsPerSecond: 3_732_000, audioBitsPerSecond: 64_000,
+    mimeType: "video/mp4;codecs=avc1,mp4a.40.2", videoBitsPerSecond: 9_331_000, audioBitsPerSecond: 64_000,
   });
   expect(invoke).toHaveBeenCalledWith("recording_begin", { sessionId: session, mode: "screen", mime: "video/mp4;codecs=avc1,mp4a.40.2" });
 });

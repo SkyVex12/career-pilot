@@ -170,6 +170,65 @@ async def test_uploaded_resume_for_an_application(api: Api) -> None:
     assert r.status_code == 404
 
 
+async def test_tracker_attachments_are_saved_until_session_setup(api: Api) -> None:
+    _, headers = api.user()
+    app = await create(api, headers)
+    aid = uuid.UUID(app["id"])
+    await api.admin.execute(
+        """update app.applications set career_os_baseline='{"prepare_deferred":"1"}' where id=$1""",
+        aid,
+    )
+    api.jobs.sent.clear()
+    pasted = await api.client.post(
+        "/v1/resumes",
+        headers=headers,
+        json={"kind": "tailored", "application_id": str(aid), "text": RESUME},
+    )
+    assert pasted.status_code == 201, pasted.text
+    assert pasted.json()["status"] == "saved"
+    data = b"My tailored file"
+    document = await api.client.post(
+        "/v1/documents",
+        headers=headers,
+        json={
+            "kind": "resume",
+            "content_type": "text/plain",
+            "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "application_id": str(aid),
+        },
+    )
+    assert document.status_code == 201, document.text
+    upload = document.json()["upload"]
+    async with httpx2.AsyncClient() as client:
+        sent = await client.request(
+            upload["method"], upload["url"], headers=upload["headers"], content=data
+        )
+    assert sent.is_success
+    ingest_path = f"/v1/documents/{document.json()['document_id']}/ingest"
+    ingest = await api.client.post(ingest_path, headers=headers)
+    assert ingest.status_code == 202, ingest.text
+    version = ingest.json()["resume_version_id"]
+    again = await api.client.post(ingest_path, headers=headers)
+    assert again.json()["resume_version_id"] == version
+    detail = await api.client.get(f"/v1/applications/{aid}", headers=headers)
+    assert detail.json()["resume"]["version_id"] == version
+    assert not api.take("resume.extract")
+    assert not api.take("pack.build")
+    setup = await api.client.patch(
+        f"/v1/applications/{aid}", headers=headers, json={"prepare_for_session": True}
+    )
+    assert setup.status_code == 200, setup.text
+    [extract] = api.take("resume.extract")
+    assert extract["payload"]["resume_version_id"] == version
+    assert (
+        await api.admin.fetchval(
+            "select status from app.resume_versions where id=$1", uuid.UUID(pasted.json()["id"])
+        )
+        == "saved"
+    )
+
+
 async def test_applications_and_resumes_are_per_user(api: Api) -> None:
     _, a = api.user()
     _, b = api.user()

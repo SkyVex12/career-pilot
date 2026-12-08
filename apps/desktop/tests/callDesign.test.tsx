@@ -45,6 +45,47 @@ async function chooseGuest(email: string) {
 }
 
 describe("the Call setup design", () => {
+
+  it("prepares only the deliberately selected application and keeps preparation errors quiet", async () => {
+    routes();
+    const workspace = { accountScope: "account-one", profile: "delegate" };
+    const other = detail(app("a2", "Lumen", "Design"));
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [role, other] }));
+    ipc.api("GET", /^\/applications\/a2$/, () => other);
+    ipc.api("PATCH", /^\/applications\/a2$/, () => { throw new Error("Background preparation unavailable"); });
+    render(tree({ calendarWorkspace: workspace }));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
+
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+    expect(ipc.apiCalls("PATCH")).toEqual([]);
+    await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
+    await userEvent.click(screen.getByRole("option", { name: "Lumen · Design" }));
+    await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
+      { method: "PATCH", path: "/applications/a2", body: { prepare_for_session: true } },
+    ]));
+    expect(ipc.calls.find(call => call.args.method === "PATCH")?.args.workspaceScope).toEqual(workspace);
+    expect(screen.queryByText(/Background preparation unavailable/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Start session" })).toBeEnabled();
+  });
+
+  it("prepares a preset interview once and only while session setup is visible", async () => {
+    routes();
+    ipc.api("PATCH", /^\/applications\/a1$/, () => role);
+    const preset = { target: "interview:i1", n: 8 };
+    const view = render(tree({ active: false, preset }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+    expect(ipc.apiCalls("PATCH")).toEqual([]);
+    view.rerender(tree({ active: true, preset }));
+    await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
+      { method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true } },
+    ]));
+    view.rerender(tree({ active: false, preset }));
+    view.rerender(tree({ active: true, preset }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+    expect(ipc.apiCalls("PATCH")).toHaveLength(1);
+    expect(ipc.calls.some(call => call.cmd === "start_session")).toBe(false);
+  });
+
   it("blocks interviews with exhausted minutes and restores Start after a top-up", async () => {
     routes();
     let minutes = -1;
@@ -202,7 +243,9 @@ describe("the Call setup design", () => {
     ipc.api("PATCH", /^\/applications\/a1$/, (_path, body) => { current = { ...current, ...(body as object) }; return current; });
     const onApplications = vi.fn();
     render(tree({ onApplications }));
-    expect(await screen.findByText("Resume · Backend version · Ready")).toBeVisible();
+    expect(await screen.findByText(/Backend version/)).toBeVisible();
+    expect(screen.queryByText(/(?:^|· )(?:Reading|Ready)$|Pack building/i)).toBeNull();
+    expect(ipc.apiCalls("PATCH")).toHaveLength(0);
     expect(screen.queryByRole("combobox", { name: "Resume" })).not.toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: "Round" })).not.toBeInTheDocument();
     expect(screen.queryByText("Upcoming")).not.toBeInTheDocument();
@@ -244,8 +287,9 @@ describe("the Call setup design", () => {
     await screen.findByText("We build routing.");
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(screen.getByRole("option", { name: "Lumen · Design" }));
-    expect(await screen.findByText("Resume · Lumen design · Reading")).toBeVisible();
-    expect(screen.queryByText("Resume · Base · Ready")).not.toBeInTheDocument();
+    expect(await screen.findByText(/Lumen design/)).toBeVisible();
+    expect(screen.queryByText(/(?:^|· )(?:Reading|Ready)$|Pack building/i)).toBeNull();
+    expect(screen.queryByText(/^Resume · Base/)).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(ipc.calls.find(call => call.cmd === "start_session")?.args.request).toMatchObject({ job_id: "a2", interview_id: null });
   });

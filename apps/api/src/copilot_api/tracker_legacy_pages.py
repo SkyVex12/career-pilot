@@ -129,13 +129,24 @@ async def legacy_panels(
         return rows, nxt is not None
 
     if saved:
-        # A complete, unfiltered first page proves membership even for locally moved or orphaned
-        # source records. For larger/filtered feeds, only a real matching source row can do so.
-        if first is None or q:
+        # A complete source page accounts for moved/locally renamed cards and native roles.
+        # When filtered, an absent source with a matching local label needs live resolution.
+        if first is None:
             raise flat_only()
         rows, more = verified(first, None, 0, limit)
         if more:
             raise flat_only()
+        if q:
+            # The legacy provider matches one SQL substring. Its page cannot rule out
+            # multi-word matches assembled across source and locally edited fields.
+            term = q.strip()
+            if len(term.split()) != 1 or "%" in term or "_" in term:
+                raise flat_only()
+            found = {(r["user"]["id"], r["id"]) for r in rows}
+            if any(
+                k not in found and matches(r["company"], r["role"], term) for k, r in saved.items()
+            ):
+                raise flat_only()
         visible = [lane] if lane else list(STAGES)
         merged: dict[str, dict[str, Any]] = {
             name: {"items": [], "total": local[name], "next_cursor": None} for name in visible
@@ -148,12 +159,17 @@ async def legacy_panels(
             entry = summary_out(
                 {**raw, "board_list_id": raw["stage"]}, homes.of(key[0]), record, None, set(STAGES)
             )
-            stage = entry["pulled"]["tracker"]["stage"] if record else raw["stage"]
+            tracker = entry["pulled"]["tracker"] if record else raw
+            stage = tracker["stage"]
             if record and record["user_id"] == selected.user_id:
                 linked.add(str(record["id"]))
-                if record["stage"] in merged:
+                if record["stage"] in merged and matches(record["company"], record["role"], q):
                     merged[record["stage"]]["total"] -= 1
-            if stage in merged:
+            still_matches = (tracker["company"], tracker["role"]) == (
+                raw["company"],
+                raw["role"],
+            ) or matches(tracker["company"], tracker["role"], q)
+            if stage in merged and still_matches:
                 merged[stage]["items"].append(entry)
                 merged[stage]["total"] += 1
         await require_same_link(svc, homes.account, token)

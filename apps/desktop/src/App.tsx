@@ -434,7 +434,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       onOpenLive={openLive}
       preset={callPreset}
       claimCalendarStart={claimCalendarStart}
-      calendarWorkspace={callPreset?.calendarEdit ? calendarWorkspace : undefined}
+      calendarWorkspace={calendarWorkspace}
       newAppointmentDraft={callPreset?.calendarEdit?.creating ? editor?.draft : undefined}
       onAppointmentDraft={draft => setCalendarEditor(current => current?.n === callPreset?.n && current?.reference.creating ? { ...current, draft } : current)}
       onCalendarEditDone={finishCalendarEdit}

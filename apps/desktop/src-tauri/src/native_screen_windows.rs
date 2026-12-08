@@ -1,8 +1,8 @@
 //! Windows capture uses Ruby's explicit source picker and stop controls, rather than a
 //! second WebView2 sharing toolbar. Frames stay in memory and only the newest is retained.
 use super::{CapturePurpose, Frame, Source, recording_packet};
-#[path = "recording_jpeg_windows.rs"]
-mod recording_jpeg;
+#[path = "recording_frame_windows.rs"]
+mod recording_frame_encoder;
 use base64::Engine;
 use std::sync::{
     Arc, Mutex,
@@ -205,7 +205,7 @@ pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> R
     let started = std::thread::Builder::new().name("ruby-screen-capture".into()).spawn(move || {
         let capture = Capture::find(id, &kind);
         let is_recording = purpose == CapturePurpose::Recording;
-        let mut encoder = is_recording.then(recording_jpeg::Encoder::new);
+        let mut encoder = is_recording.then(recording_frame_encoder::Encoder::new);
         let interval = if is_recording { Duration::from_nanos(1_000_000_000 / 24) } else { FRAME_INTERVAL };
         let mut previous: Option<image::RgbaImage> = None;
         let mut last_change = Instant::now();

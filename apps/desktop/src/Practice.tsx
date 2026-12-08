@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { request, POLL_READ } from "./api";
-import { usePolling } from "./usePolling";
+import { request, POLL_READ, type WorkspaceRequestScope } from "./api";
+import { usePrepareSessionApplication } from "./usePrepareSessionApplication";
+import { useDataActivity, usePolling } from "./usePolling";
 import { Banner, Button, ConfirmDialog, Field, Input, Select, Spinner } from "./ui";
 import "./feature-pages.css";
 import { registerPracticePause } from "./practiceAudio";
@@ -18,7 +19,7 @@ const inProgress = (s: Session | null) => !!s && ["answering", "preparing", "pro
 const base = "/practice/sessions";
 const generalTopic = "General interview preparation";
 type InterviewSetup = { topic: string; application_id: string | null; interview_type: string; duration_minutes: number; retain_audio: false; source_question?: PracticeEntry["source_question"] };
-export function Practice({ active, running, entry, onReview }: { active: boolean; running: boolean; entry?: PracticeEntry | null; onReview?: (id: string) => void }) {
+export function Practice({ active, running, entry, workspaceScope, onReview }: { active: boolean; running: boolean; entry?: PracticeEntry | null; workspaceScope?: WorkspaceRequestScope; onReview?: (id: string) => void }) {
   const quiet = useMockNotificationQuiet();
   const [current, setCurrent] = useState<Session | null>(null);
   const [topic, setTopic] = useState(generalTopic), [application, setApplication] = useState(""), [kind, setKind] = useState("behavioral"), [duration, setDuration] = useState(15);
@@ -43,6 +44,8 @@ export function Practice({ active, running, entry, onReview }: { active: boolean
   const valid = (ticket: number) => alive.current && generation.current === ticket;
   const invalidate = () => { generation.current++; commandRevision.current++; acting.current = false; setError(null); setBusy(false); setDeleting(false); };
   const pending = useRef<{ payload: string; id: string } | null>(null);
+  const setupVisible = useDataActivity(active && !running && !current && !startingDirect);
+  usePrepareSessionApplication(setupVisible ? application : null, workspaceScope);
   const inRoom = !!current && current.id === room && current.status !== "finished" && active && !running;
   const activeQuestion = current?.questions.find(q => q.id === current.current_question_id);
   const audio = useMockInterviewAudio(inRoom && current.status === "answering" && activeQuestion ? {

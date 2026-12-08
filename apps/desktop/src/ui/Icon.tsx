@@ -57,6 +57,8 @@ const paths = {
   layers: <><path d="m12 3 10 6-10 6L2 9ZM3 13l9 5 9-5M3 17l9 5 9-5" /></>,
   shield: <><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z" /><path d="m8 12 3 3 5-6" /></>,
   split: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M10 4v16" /></>,
+  play: <path d="m7 4 13 8-13 8z" fill="currentColor" strokeWidth="1" />,
+  pause: <><path d="M8 5v14m8-14v14" strokeWidth="4" /></>,
   expand: <path d="M8 3H3v5m13 13h5v-5M3 3l7 7m11 11-7-7" />,
   compact: <path d="M3 3l7 7M5 10h5V5m11 16-7-7m5 0h-5v5" />,
   chevronUp: <path d="m7 14 5-5 5 5" />,

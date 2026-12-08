@@ -20,8 +20,11 @@ beforeEach(() => {
 
 const options = () => screen.getByRole("region", { name: "Recording options" });
 
+const arrow = () => screen.getByRole("button", { name: "Recording options" });
+const camera = () => screen.getByRole("button", { name: "Record session" });
+
 async function openRecording() {
-  await userEvent.click(screen.getByRole("button", { name: "Record session" }));
+  await userEvent.click(arrow());
   const menu = await screen.findByRole("region", { name: "Recording options" });
   expect(screen.queryByRole("dialog")).toBeNull();
   return within(menu);
@@ -29,11 +32,10 @@ async function openRecording() {
 
 it("defaults to the overlay monitor, records screen and audio, and stops from the elapsed-time control", async () => {
   const view = render(<RecordingControl sessionId="session-a" />);
-  const menu = await openRecording();
-  expect(menu.getByRole("radio", { name: /Monitor with overlay/ })).toBeChecked();
-  expect(menu.queryByRole("radio", { name: /audio only/i })).toBeNull();
-  expect(startLocalRecording).not.toHaveBeenCalled();
-  await userEvent.click(menu.getByRole("button", { name: "Start recording" }));
+  expect(arrow()).toHaveAttribute("aria-expanded", "false");
+  await userEvent.click(camera());
+  expect(screen.queryByRole("region", { name: "Recording options" })).toBeNull();
+  expect(ipc.calls.some(call => call.cmd === "native_screen_sources")).toBe(false);
   expect(startLocalRecording).toHaveBeenCalledWith("session-a", null, expect.any(Function));
   const stop = await screen.findByRole("button", { name: "Stop recording" });
   expect(stop).toHaveTextContent("0:00");
@@ -44,9 +46,11 @@ it("defaults to the overlay monitor, records screen and audio, and stops from th
   expect(await screen.findByRole("button", { name: "Record session" })).toBeEnabled();
 });
 
-it.each(["display", "window"])("records the chosen %s only after Start recording", async kind => {
+it.each(["display", "window"])("the camera remembers the selected %s after the menu closes", async kind => {
   render(<RecordingControl sessionId="session-b" />);
   const menu = await openRecording();
+  expect(menu.getByRole("radio", { name: "Monitor with overlay" })).toBeChecked();
+  expect(menu.queryByRole("radio", { name: /audio only/i })).toBeNull();
   const target = kind === "window" ? appWindow : display;
   if (kind === "window") {
     await userEvent.click(menu.getByRole("button", { name: /Choose a window/i }));
@@ -57,7 +61,10 @@ it.each(["display", "window"])("records the chosen %s only after Start recording
   }
   await userEvent.click(await menu.findByRole("radio", { name: new RegExp(target.title, "i") }));
   expect(startLocalRecording).not.toHaveBeenCalled();
-  await userEvent.click(within(options()).getByRole("button", { name: "Start recording" }));
+  await userEvent.keyboard("{Escape}");
+  expect(arrow()).toHaveFocus();
+  expect(camera()).toHaveAttribute("title", expect.stringContaining(target.title));
+  await userEvent.click(camera());
   expect(startLocalRecording).toHaveBeenCalledWith("session-b", target, expect.any(Function));
 });
 
@@ -76,17 +83,67 @@ it("dismisses without recording and opens the device folder without starting a c
   expect(stopLocalRecording).not.toHaveBeenCalled();
 });
 
-it("cancels a pending start from the toolbar and ignores its late resolution", async () => {
-  let finish!: () => void;
-  vi.mocked(startLocalRecording).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+it("guards both controls during start and save, including repeated clicks", async () => {
+  let startDone!: () => void;
+  let stopDone!: () => void;
+  vi.mocked(startLocalRecording).mockImplementationOnce(() => new Promise(resolve => { startDone = resolve; }));
+  vi.mocked(stopLocalRecording).mockImplementationOnce(() => new Promise(resolve => { stopDone = () => resolve(null); }));
   render(<RecordingControl sessionId="session-a" />);
-  const menu = await openRecording();
-  await userEvent.click(menu.getByRole("button", { name: "Start recording" }));
-  await userEvent.click(await screen.findByRole("button", { name: "Cancel recording start" }));
+  await userEvent.dblClick(camera());
+  expect(screen.getByRole("button", { name: "Starting recording" })).toBeDisabled();
+  expect(arrow()).toBeDisabled();
+  expect(startLocalRecording).toHaveBeenCalledOnce();
+  expect(stopLocalRecording).not.toHaveBeenCalled();
+  await act(async () => { startDone(); });
+  const stop = await screen.findByRole("button", { name: "Stop recording" });
+  await userEvent.dblClick(stop);
+  expect(screen.getByRole("button", { name: "Saving recording" })).toBeDisabled();
+  expect(arrow()).toBeDisabled();
   expect(stopLocalRecording).toHaveBeenCalledOnce();
-  await act(async () => { finish(); });
-  expect(screen.getByRole("button", { name: "Record session" })).toBeEnabled();
-  expect(screen.queryByRole("button", { name: "Stop recording" })).toBeNull();
+  await act(async () => { stopDone(); });
+  expect(camera()).toBeEnabled();
+  expect(arrow()).toBeEnabled();
+});
+
+it("supports keyboard recording and opens the menu independently while active", async () => {
+  render(<RecordingControl sessionId="session-a" />);
+  await userEvent.tab();
+  expect(camera()).toHaveFocus();
+  await userEvent.tab();
+  expect(arrow()).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  let menu = within(options());
+  const start = menu.getByRole("button", { name: "Start recording" });
+  expect(start).toHaveFocus();
+  expect(startLocalRecording).not.toHaveBeenCalled();
+  await userEvent.keyboard(" ");
+  expect(startLocalRecording).toHaveBeenCalledWith("session-a", null, expect.any(Function));
+  expect(screen.queryByRole("region", { name: "Recording options" })).toBeNull();
+  expect(arrow()).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  menu = within(options());
+  expect(menu.getByRole("button", { name: "Stop recording" })).toHaveFocus();
+  expect(menu.getByRole("radio", { name: "Monitor with overlay" })).toBeDisabled();
+  expect(await menu.findByRole("radio", { name: display.title })).toBeDisabled();
+  expect(menu.getByRole("button", { name: "Open folder" })).toBeEnabled();
+  expect(stopLocalRecording).not.toHaveBeenCalled();
+  await userEvent.keyboard("{Enter}");
+  expect(stopLocalRecording).toHaveBeenCalledOnce();
+  expect(camera()).toBeEnabled();
+  expect(screen.queryByRole("region", { name: "Recording options" })).toBeNull();
+});
+
+it("keeps start failures visible, leaves the menu closed and allows a retry", async () => {
+  vi.mocked(startLocalRecording).mockRejectedValueOnce(new Error("Display disconnected."));
+  render(<RecordingControl sessionId="session-a" />);
+  await userEvent.click(camera());
+  expect(await screen.findByRole("alert")).toHaveTextContent("Display disconnected.");
+  expect(screen.queryByRole("region", { name: "Recording options" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Dismiss recording message" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  await userEvent.click(camera());
+  expect(startLocalRecording).toHaveBeenCalledTimes(2);
+  expect(await screen.findByRole("button", { name: "Stop recording" })).toBeEnabled();
 });
 
 it("protects the next session from an earlier start and cancels a pending capture when the call ends", async () => {
@@ -99,7 +156,8 @@ it("protects the next session from an earlier start and cancels a pending captur
   expect(stopLocalRecording).toHaveBeenCalledOnce();
   await act(async () => { finish(); });
   expect(screen.queryByRole("region", { name: "Recording options" })).toBeNull();
-  expect(screen.getByRole("button", { name: "Record session" })).toBeDisabled();
+  expect(camera()).toBeDisabled();
+  expect(arrow()).toBeDisabled();
   view.rerender(<RecordingControl sessionId="session-b" />);
   expect(screen.getByRole("button", { name: "Record session" })).toBeEnabled();
   expect(screen.queryByRole("button", { name: "Stop recording" })).toBeNull();

@@ -332,3 +332,21 @@ it("decodes Tauri postMessage byte replies on a WebKit runtime without ImageBitm
     expect(revoke).toHaveBeenCalledWith("blob:recording-frame");
   } finally { local.stop(); }
 });
+
+it("decodes lossless native text frames through the same recording stream", async () => {
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "native_screen_start") return 42;
+    if (cmd === "native_recording_frame") {
+      if ((args as { after: number }).after > 0) return new ArrayBuffer(0);
+      const bytes = new Uint8Array(24);
+      bytes.set(new Uint8Array(packet(1, 1920, 1080)).subarray(0, 16));
+      bytes.set([137, 80, 78, 71, 13, 10, 26, 10], 16);
+      return bytes.buffer;
+    }
+  });
+  const [local] = await captureNativeScreen(undefined, "recording", source);
+  try {
+    expect(createImageBitmap).toHaveBeenCalledWith(expect.objectContaining({ type: "image/png" }));
+    expect(nativeShares.get(track)?.dimensions).toEqual({ width: 1920, height: 1080 });
+  } finally { local.stop(); }
+});

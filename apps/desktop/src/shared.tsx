@@ -1,19 +1,9 @@
-// Small pieces the screens share: a pack's state, dates, plurals, and refreshing a kept-open tab.
+// Small pieces the screens share: dates, plurals, and refreshing a kept-open tab.
 import { useEffect, useRef, useState } from "react";
-import type { PackInfo } from "./api";
-import { Badge } from "./ui";
 import { useDataActivity } from "./usePolling";
 
 export function plural(n: number, word: string, many = `${word}s`): string {
   return `${n} ${n === 1 ? word : many}`;
-}
-
-/** An interview or application pack: ready (with its prepared answers), building, or expired. */
-export function PackBadge({ pack }: { pack: PackInfo | null | undefined }) {
-  if (["queued", "running"].includes(pack?.operation_state ?? "")) return <Badge tone="warning">Pack building</Badge>;
-  if (pack?.operation_state === "failed") return <Badge tone="danger">Pack failed</Badge>;
-  if (!pack?.available) return <Badge tone="neutral">{pack?.availability === "expired" ? "Pack expired" : "Pack unavailable"}</Badge>;
-  return <Badge tone="success">Pack ready{pack.prepared_answers != null ? ` (${plural(pack.prepared_answers, "answer")})` : ""}</Badge>;
 }
 
 export function when(iso: string): string {

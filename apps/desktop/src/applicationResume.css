@@ -1,0 +1,56 @@
+.application-resume h3 { margin: 0 0 6px; font-size: var(--text-sm); font-weight: 600; }
+.application-resume-trigger {
+  display: flex; align-items: center; gap: 9px; box-sizing: border-box; width: 100%; min-width: 0;
+  padding: 6px 9px; min-height: 42px; border: 1px solid var(--border); border-radius: 7px;
+  background: var(--surface-2); font: inherit; text-align: start; color: var(--text); cursor: pointer;
+}
+.application-resume-trigger:hover, .application-resume-trigger[aria-expanded=true] { border-color: var(--text-3); }
+.application-resume-trigger:focus-visible, .resume-picker button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.application-resume-file { display: grid; flex: none; place-items: center; width: 26px; height: 28px; color: var(--accent); }
+.application-resume-identity { flex: 1; min-width: 0; }
+.application-resume-identity strong, .application-resume-identity small, .resume-picker-label, .resume-picker-back span, .resume-add-file > span {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.application-resume-identity strong { font-size: var(--text-sm); font-weight: 550; line-height: 1.35; }
+.application-resume-identity small { color: var(--text-2); font-size: var(--text-xs); line-height: 1.4; }
+.application-resume-change { display: inline-flex; align-items: center; gap: 3px; color: var(--text-2); font-size: var(--text-xs); }
+.resume-picker {
+  z-index: var(--layer-popup); box-sizing: border-box; width: min(296px, calc(100vw - 32px));
+  padding: 4px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text);
+  box-shadow: 0 7px 24px color-mix(in srgb, var(--scrim) 38%, transparent);
+}
+.resume-picker button {
+  display: flex; align-items: center; gap: 7px; border: 0; border-radius: 4px;
+  box-sizing: border-box; min-width: 0; width: 100%; min-height: 31px; padding: 5px 7px;
+  background: transparent; color: var(--text); font: inherit; font-size: var(--text-sm); text-align: start; cursor: pointer;
+}
+.resume-picker button:hover, .resume-picker button:focus-visible { background: var(--surface-2); }
+.resume-picker button > svg, .resume-picker-check { flex: none; }
+.resume-picker-check { display: inline-flex; justify-content: center; width: 15px; color: var(--accent); }
+.resume-picker-version { display: flex; align-items: center; }
+.resume-picker .resume-picker-choice { flex: 1; }
+.resume-picker-label { flex: 1; }
+.resume-picker-choice small { color: var(--text-3); font-size: var(--text-xs); }
+.resume-picker .resume-picker-more { flex: none; justify-content: center; width: 30px; min-height: 30px; color: var(--text-2); }
+.resume-picker [role=separator] { margin: 3px 4px; border-top: 1px solid var(--border); }
+.resume-picker .resume-picker-back { color: var(--text-2); }
+.resume-picker-back svg { transform: rotate(180deg); }
+.resume-picker .resume-picker-danger { color: var(--danger); }
+.resume-add-form { display: grid; gap: 14px; }
+.resume-add-form .ui-field { margin: 0; }
+.resume-add-method { display: inline-flex; gap: 2px; justify-self: start; margin: 0; padding: 2px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
+.resume-add-method label { position: relative; cursor: pointer; }
+.resume-add-method input { position: absolute; inset: 0; opacity: 0; }
+.resume-add-method span { display: block; padding: 4px 10px; border-radius: 4px; color: var(--text-2); font-size: var(--text-sm); }
+.resume-add-method input:checked + span { color: var(--text); background: var(--surface); box-shadow: 0 0 0 1px var(--border); }
+.resume-add-method input:focus-visible + span { outline: 2px solid var(--focus); }
+.resume-add-file { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.resume-add-file > span { min-width: 0; color: var(--text-2); font-size: var(--text-xs); }
+@media (pointer: coarse) { .resume-picker button, .resume-picker .resume-picker-more { min-height: 38px; } }
+
+
+@media (prefers-reduced-motion: reduce) {
+  /* Preserve immediate keyboard focus while the anchored menu becomes visible. */
+  .resume-picker, .resume-picker * { transition-property: none !important; }
+}

@@ -1,17 +1,13 @@
 // Resumes: the base resume and the tailored versions (each owned by one application), uploaded
-// as a file or pasted, with labels; their processing and each one's digest. Interview packs
+// as a file or pasted, with labels and a digest for each version. Interview packs
 // for an application use only the version it is paired with (ARCHITECTURE.md, "Resume versions").
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, rest, POLL_READ, type ResumeVersion } from "./api";
-import { isTextFile, resumeStatusLabel } from "./pairing";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { api, rest, POLL_READ, type ResumeVersion, type WorkspaceRequestScope } from "./api";
+import { isTextFile } from "./pairing";
 import { ACCEPT, plural, useOnShow, when } from "./shared";
 import { usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
-import { Badge, Banner, Button, Card, ConfirmDialog, Dialog, EmptyState, Field, Input, List, ListRow, ListState, Menu, PageHeader, SkeletonList, Textarea, useToast, type Tone } from "./ui";
-
-export function statusTone(s: ResumeVersion["status"]): Tone {
-  return s === "extracted" ? "success" : s === "failed" ? "danger" : s === "extracting" ? "warning" : "neutral";
-}
+import { Banner, Button, Card, ConfirmDialog, Dialog, EmptyState, Field, Input, List, ListRow, ListState, Menu, PageHeader, SkeletonList, Textarea, useToast } from "./ui";
 
 export function versionFacts(v: ResumeVersion): string {
   return [
@@ -74,14 +70,7 @@ export function Resumes({ active = true, onOpenApplication }: { active?: boolean
           </Banner>
         ) : base ? (
           <Card
-            title={
-              <span className="ui-row-inline">
-                <span className="ui-truncate" title={base.label}>
-                  {base.label}
-                </span>
-                <Badge tone={statusTone(base.status)}>{resumeStatusLabel(base.status)}</Badge>
-              </span>
-            }
+            title={<span className="ui-truncate" title={base.label}>{base.label}</span>}
             actions={
               <>
                 <Button onClick={() => setRenaming(base)}>Rename…</Button>
@@ -127,7 +116,6 @@ export function Resumes({ active = true, onOpenApplication }: { active?: boolean
                   title={v.label}
                   fullTitle={v.label}
                   meta={v.application ? `${v.application.company} · ${v.application.role}` : "Available for any role"}
-                  trailing={<Badge tone={statusTone(v.status)}>{resumeStatusLabel(v.status)}</Badge>}
                   actions={
                     <Menu
                       label={`Actions for ${v.label}`}
@@ -251,7 +239,10 @@ function ReplaceBase({ open, onOpenChange, hasBase, onDone }: { open: boolean; o
   );
 }
 
-export function RenameResume({ version, onClose, onDone }: { version: Pick<ResumeVersion, "id" | "label"> | null; onClose: () => void; onDone: () => void }) {
+export function RenameResume({ version, onClose, onDone, workspaceScope, returnFocusRef }: {
+  version: Pick<ResumeVersion, "id" | "label"> | null; onClose: () => void; onDone: () => void;
+  workspaceScope?: WorkspaceRequestScope; returnFocusRef?: RefObject<HTMLElement | null>;
+}) {
   const [label, setLabel] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -267,7 +258,7 @@ export function RenameResume({ version, onClose, onDone }: { version: Pick<Resum
     }
     setBusy(true);
     try {
-      await rest.updateResume(version.id, { label: label.trim() });
+      await rest.updateResume(version.id, { label: label.trim() }, workspaceScope);
       onClose();
       onDone();
     } catch (e) {
@@ -281,7 +272,7 @@ export function RenameResume({ version, onClose, onDone }: { version: Pick<Resum
       open={version !== null}
       onOpenChange={(o) => !o && onClose()}
       size="sm"
-      title="Rename resume"
+      title="Rename resume" returnFocusRef={returnFocusRef}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
@@ -337,7 +328,7 @@ export function SessionResumeEditor({ onClose, onChanged }: { onClose: () => voi
         <Button variant="primary" onClick={() => setAction("replace")}>Replace resume</Button>
       </>}>
       {error ? <Banner tone="danger" title="Could not load resume" action={<Button size="sm" onClick={() => setAttempt(n => n + 1)}>Retry</Button>}>{error}</Banner>
-        : base ? <div className="ui-row-inline"><strong>{base.label}</strong><Badge tone={statusTone(base.status)}>{resumeStatusLabel(base.status)}</Badge></div>
+        : base ? <strong>{base.label}</strong>
         : <p role="status">Loading resume…</p>}
     </Dialog>
   );

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from copilot_core import jobs, keys
+from copilot_core import jobs, keys, operations
 from copilot_core.db import Conn
 from copilot_core.packs import Digest
 from copilot_core.valkey_client import Valkey
@@ -28,6 +28,8 @@ class Pairing:
     jd_sha256: str
     rev: int  # applications.pairing_rev
     resume_revision_id: UUID | None = None
+    preparation_deferred: bool = False
+    source_unresolved: bool = False
 
 
 def sha256_text(text: str) -> str:
@@ -39,7 +41,9 @@ async def pairing(conn: Conn, application_id: UUID) -> Pairing | None:
     """The application's resume pairing, or None if it is not this user's."""
     row = await conn.fetchrow(
         "select a.id, a.jd_text, a.pairing_rev, a.resume_version_id is not null as manual,"
-        " p.rv, v.kind,v.current_revision_id from app.applications a"
+        " coalesce(a.career_os_baseline ? 'prepare_deferred',false) as deferred,"
+        " a.career_os_baseline as baseline,p.rv,v.kind,v.source,v.current_revision_id"
+        " from app.applications a"
         " cross join lateral (select app.paired_resume(a.id) as rv) p"
         " left join app.resume_versions v on v.id = p.rv"
         " where a.id = $1",
@@ -47,6 +51,15 @@ async def pairing(conn: Conn, application_id: UUID) -> Pairing | None:
     )
     if row is None:
         return None
+    baseline: dict[str, Any] = row["baseline"] or {}
+    source: dict[str, Any] = baseline.get("source_resume") or {}
+    unresolved = (
+        bool(row["deferred"])
+        and not row["manual"]
+        and source.get("kind") in ("base", "tailored")
+        and not baseline.get("resume_id")
+        and (row["kind"] != "tailored" or row["source"] == "career_os")
+    )
     return Pairing(
         application_id=row["id"],
         resume_version_id=row["rv"],
@@ -55,6 +68,8 @@ async def pairing(conn: Conn, application_id: UUID) -> Pairing | None:
         jd_sha256=sha256_text(str(row["jd_text"])),
         rev=int(row["pairing_rev"]),
         resume_revision_id=row["current_revision_id"],
+        preparation_deferred=row["deferred"],
+        source_unresolved=unresolved,
     )
 
 
@@ -89,7 +104,7 @@ async def pack_messages(
     """`pack.build` for an application and its upcoming interviews, for its current pairing:
     what to enqueue after the pairing, the JD or the paired resume changed."""
     p = await pairing(conn, application_id)
-    if p is None:
+    if p is None or p.preparation_deferred:
         return []
     now = now or datetime.now(UTC)
     digest = await version_digest(valkey, uid, p.resume_version_id, p.is_base)
@@ -119,6 +134,78 @@ async def pack_messages(
     return out
 
 
+async def local_tailored_choice(conn: Conn, application_id: UUID) -> UUID | None:
+    """Return the local tailored version taking priority over a pending source attachment."""
+    return await conn.fetchval(
+        "select v.id from app.applications a join app.resume_versions v"
+        " on v.id=app.paired_resume(a.id)"
+        " where a.id=$1 and v.kind='tailored' and v.application_id=a.id and v.source<>'career_os'",
+        application_id,
+    )
+
+
+async def prepare_application(
+    conn: Conn,
+    valkey: Valkey,
+    uid: UUID,
+    application_id: UUID,
+    embedding_model: str | None,
+    actor: UUID,
+) -> None:
+    """Accept work for the session pairing. Revision and pack keys deduplicate retries."""
+    row = await conn.fetchrow(
+        "select career_os_baseline as baseline,resume_version_id from app.applications"
+        " where id=$1 for update",
+        application_id,
+    )
+    if row is None:
+        return
+    baseline: dict[str, Any] = row["baseline"] or {}
+    if (
+        not row["resume_version_id"]
+        and not await local_tailored_choice(conn, application_id)
+        and (
+            baseline.get("detail_pending")
+            or (
+                (baseline.get("resume_pending") or baseline.get("file_on_setup"))
+                and not baseline.get("resume_id")
+            )
+        )
+    ):
+        # Wait for the source attachment instead of substituting the workspace base.
+        return
+    if baseline.get("prepare_deferred"):
+        await conn.execute(
+            "update app.applications set career_os_baseline=career_os_baseline-'prepare_deferred'"
+            " where id=$1",
+            application_id,
+        )
+    version = await conn.fetchrow(
+        "select id,status,content_sha256,current_revision_id from app.resume_versions"
+        " where id=app.paired_resume($1) for update",
+        application_id,
+    )
+    if version and version["status"] in ("saved", "failed"):
+        await conn.execute(
+            "update app.resume_versions set status='extracting' where id=$1", version["id"]
+        )
+        await operations.enqueue(
+            conn,
+            jobs.resume_extract(
+                uid,
+                version["id"],
+                version["content_sha256"],
+                resume_revision_id=version["current_revision_id"],
+            ),
+            account_id=actor,
+        )
+    if version and version["status"] in ("saved", "extracting", "failed"):
+        # Extraction builds the digest, then queues packs for applications using that version.
+        return
+    for message in await pack_messages(conn, valkey, uid, application_id, embedding_model):
+        await operations.enqueue(conn, message, account_id=actor)
+
+
 async def applications_using(conn: Conn, resume_version_id: UUID) -> list[UUID]:
     """Applications whose interview packs use this version."""
     rows = await conn.fetch(
@@ -134,6 +221,15 @@ async def base_version(conn: Conn, uid: UUID) -> UUID | None:
     )
 
 
+async def application_defers_extraction(conn: Conn, application_id: UUID) -> bool | None:
+    """Serialize a tailored attachment with session preparation for its application."""
+    return await conn.fetchval(
+        "select coalesce(career_os_baseline ? 'prepare_deferred',false)"
+        " from app.applications where id=$1 for update",
+        application_id,
+    )
+
+
 async def attach_document(
     conn: Conn,
     uid: UUID,
@@ -142,24 +238,27 @@ async def attach_document(
     application_id: UUID | None,
     resume_version_id: UUID | None,
     label: str | None,
+    *,
+    defer_extraction: bool = False,
 ) -> UUID:
     """Make an uploaded resume file a version's content: the version it names, else a new
     tailored version of its application, else the base (created on first upload). Returns the
-    version, now `extracting` that content."""
+    version containing that file."""
     from copilot_core.ids import uuid7
 
+    status = "saved" if defer_extraction else "extracting"
     replace = (
         "update app.resume_versions set source = 'file', document_id = $2, text_enc = null,"
         " key_version = null, file_s3_key = null, file_name_enc = null,"
         " file_content_type = null, career_os_ref = null, pulled_at = null,"
-        " content_sha256 = $3, status = 'extracting', label = coalesce($4, label),"
+        " content_sha256 = $3, status = $5, label = coalesce($4, label),"
         " updated_at = now() where id = $1 returning id"
     )
     target = resume_version_id
     if target is None and application_id is None:
         target = await base_version(conn, uid)
     if target is not None:
-        done = await conn.fetchval(replace, target, document_id, sha256, label)
+        done = await conn.fetchval(replace, target, document_id, sha256, label, status)
         if done is not None:
             await conn.execute(
                 "update app.documents set resume_version_id = $2 where id = $1", document_id, done
@@ -169,10 +268,10 @@ async def attach_document(
     kind = "tailored" if application_id is not None else "base"
     await conn.execute(
         "insert into app.resume_versions (id, user_id, kind, application_id, label, source,"
-        " document_id, content_sha256, status) values ($1, $2, $3, $4, $5, 'file', $6, $7,"
-        " 'extracting')",
+        " document_id, content_sha256, status) values ($1, $2, $3, $4, $5, 'file', $6, $7, $8)",
         new_id, uid, kind, application_id,
-        label or ("Base resume" if kind == "base" else "Tailored resume"), document_id, sha256,
+        label or ("Base resume" if kind == "base" else "Tailored resume"),
+        document_id, sha256, status,
     )  # fmt: skip
     await conn.execute(
         "update app.documents set resume_version_id = $2 where id = $1", document_id, new_id

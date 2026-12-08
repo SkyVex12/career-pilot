@@ -66,6 +66,38 @@ async function openCard() {
   return within(screen.getByRole("region", { name: "Application preview" }));
 }
 
+it.each([false, true])("shows the source résumé until the user chooses a local default (manual: %s)", async manual => {
+  const sourceResume = { kind: "tailored" as const, label: "Engineering CV", filename: "alder-engineering.pdf" };
+  const localResume = { ...record.resume!, label: "My default CV", manual };
+  const pending = request<typeof record & { source_resume: typeof sourceResume }>();
+  tracker(() => pending.promise);
+  await openCard();
+  await act(async () => pending.resolve({ ...record, source_resume: sourceResume, resume: localResume }));
+  const resume = within(screen.getByRole("region", { name: "Resume" }));
+  expect(resume.getByText(manual ? localResume.label : sourceResume.label)).toBeVisible();
+  if (manual) {
+    expect(resume.queryByText(sourceResume.filename)).toBeNull();
+  } else {
+    expect(resume.getByText(sourceResume.filename)).toBeVisible();
+    expect(resume.getByText(/tailored for this application · HubRuby/i)).toBeVisible();
+  }
+  expect(ipc.apiCalls("PATCH")).toEqual([]);
+});
+
+it.each(["extracting", "extracted"] as const)("shows the attached résumé without processing badges while its status is %s", async status => {
+  const pending = request();
+  const attached = { ...record.resume!, label: "Alder engineering résumé", status };
+  const pack = { pack_id: null, available: false, operation_state: "running" as const };
+  tracker(() => pending.promise);
+  await openCard();
+  await act(async () => pending.resolve({ ...record, resume: attached, pack }));
+  const drawer = within(screen.getByRole("dialog", { name: "Application details" }));
+  expect(drawer.getByText(attached.label)).toBeVisible();
+  expect(drawer.queryByText(/^(?:Résumé |Resume )?(Reading|Ready)$|Pack building/i)).toBeNull();
+  expect(ipc.apiCalls("POST").map(call => call.body)).toEqual([{ user_id: owner.id, preview_only: true, company_hint: listing.company }]);
+  expect(ipc.apiCalls("PATCH")).toEqual([]);
+});
+
 it.each([
   { failure: "Upstream failed (HTTP 502)", quiet: false },
   { failure: "Network error: failed to fetch", quiet: false },
@@ -109,10 +141,10 @@ it.each([
   const writes = ipc.calls.filter(c => c.args.method === "POST");
   expect(writes).toHaveLength(2);
   for (const { args } of writes) expect(args).toMatchObject({
-    path: "/career-os/applications/external-57/open", body: { user_id: owner.id }, workspaceScope: scope,
+    path: "/career-os/applications/external-57/open", body: { user_id: owner.id, preview_only: true, company_hint: listing.company }, workspaceScope: scope,
   });
-  expect(writes[0].args.body).not.toHaveProperty("company_hint");
-  expect(writes[1].args.body).toHaveProperty("company_hint", listing.company);
+  expect(ipc.apiCalls("PATCH")).toEqual([]);
+
 });
 
 it.each(["This account cannot open the application (HTTP 403)", "HubRuby no longer accepts this link (HTTP 409)"])(
@@ -298,7 +330,7 @@ it("retains saved notes and the earlier description while retrying missing sourc
   expect(scoped.getByText(record.jd_text)).toBeVisible();
   expect(scoped.getByText(earlier.note)).toBeVisible();
   expect(scoped.queryByRole("button", { name: "Retry materials" })).toBeNull();
-  expect(ipc.apiCalls("POST").map(call => call.body)).toEqual([{ user_id: owner.id }, { user_id: owner.id, company_hint: listing.company }]);
+  expect(ipc.apiCalls("POST").map(call => call.body)).toEqual([{ user_id: owner.id, preview_only: true, company_hint: listing.company }, { user_id: owner.id, preview_only: true, company_hint: listing.company }]);
 });
 
 it("retries an older server that explicitly rejects the company hint without sending it again", async () => {
@@ -311,7 +343,26 @@ it("retries an older server that explicitly rejects the company hint without sen
   await act(async () => initial.reject(new Error("Not Found (HTTP 404)")));
   await userEvent.click(preview.getByRole("button", { name: "Retry details" }));
   expect(await within(screen.getByRole("dialog")).findByText(record.jd_text)).toBeVisible();
-  expect(ipc.apiCalls("POST").map(call => call.body)).toEqual([{ user_id: owner.id }, { user_id: owner.id, company_hint: listing.company }, { user_id: owner.id }]);
+  expect(ipc.apiCalls("POST").map(call => call.body)).toEqual([{ user_id: owner.id, preview_only: true, company_hint: listing.company }, { user_id: owner.id, preview_only: true, company_hint: listing.company }, { user_id: owner.id, preview_only: true }]);
+});
+
+it("keeps Tracker browsing read-only when a server rejects preview_only, including retries", async () => {
+  const denied = new Error("preview_only: Extra inputs are not permitted (HTTP 422)");
+  const pending = request();
+  const open = vi.fn().mockReturnValueOnce(pending.promise).mockRejectedValue(denied);
+  tracker(open);
+  const preview = await openCard();
+  await act(async () => pending.reject(denied));
+  expect(await preview.findByRole("button", { name: "Retry details" })).toBeVisible();
+  expect(open).toHaveBeenCalledTimes(1);
+  await userEvent.click(preview.getByRole("button", { name: "Retry details" }));
+  await waitFor(() => expect(preview.getByRole("button", { name: "Retry details" })).toBeEnabled());
+  expect(ipc.apiCalls("POST").map(call => call.body)).toEqual([
+    { user_id: owner.id, preview_only: true, company_hint: listing.company },
+    { user_id: owner.id, preview_only: true, company_hint: listing.company },
+  ]);
+  expect(ipc.apiCalls("PATCH")).toHaveLength(0);
+  expect(preview.getByRole("heading", { name: listing.role })).toBeVisible();
 });
 
 const missingOnReleasedServer = () => Promise.reject(new Error("Not Found (HTTP 404)"));

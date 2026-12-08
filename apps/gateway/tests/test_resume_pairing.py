@@ -3,12 +3,14 @@
 application's pack only when the pack was built from that version, reading the pairing from
 Postgres as app_gateway. Needs Postgres from the docker compose stack."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from uuid import UUID
 
 import asyncpg
+import httpx2
 import pytest
 import pytest_asyncio
 
@@ -210,3 +212,74 @@ async def test_another_users_application_loads_nothing(env, db: Db) -> None:
         assert (state[b"pack_id"], state[b"digest_version"]) == (b"", b"")
         await c.send({"type": "session.end"})
         assert await c.closed() == 1000
+
+
+async def test_direct_start_prepares_pending_attachment_without_pinning_workspace_base(
+    env, db: Db, monkeypatch
+) -> None:
+    app_id = uuid7()
+    await db.admin.execute(
+        "insert into app.applications(id,user_id,company,role,jd_text,career_os_baseline)"
+        " values($1,$2,'Example','Engineer','Design systems',$3::jsonb)",
+        app_id,
+        USER_A,
+        json.dumps(
+            {
+                "prepare_deferred": "1",
+                "resume_id": "",
+                "file_on_setup": "1",
+                "source_resume": {"kind": "tailored"},
+            }
+        ),
+    )
+    contacted, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def provider(request):
+        requests.append(request)
+        contacted.set()
+        await release.wait()
+        return httpx2.Response(200, json={})
+
+    factory = httpx2.AsyncClient
+    monkeypatch.setattr(
+        httpx2,
+        "AsyncClient",
+        lambda **opts: factory(transport=httpx2.MockTransport(provider), **opts),
+    )
+    try:
+        async with GatewayServer(
+            env.services(env.settings(calendar_api_url="https://api.example.test"), pool=db.pool)
+        ) as gateway:
+            for _ in range(2):
+                c = ProtocolClient(gateway.url)
+                await c.connect()
+                await c.send(
+                    {
+                        "type": "session.start",
+                        "mode": "interview",
+                        "job_id": str(app_id),
+                        "platform": "zoom",
+                        "client_version": "test",
+                        "consent": {"store_transcript": True},
+                        "audio": {"sample_rate": 16000, "encoding": "pcm16"},
+                    }
+                )
+                message = await c.wait_type("error", code="memory_not_ready")
+                assert message["retry_after_ms"] > 0
+                await c.closed()
+            await asyncio.wait_for(contacted.wait(), 2)
+            assert len(requests) == 1
+            request = requests[0]
+            assert request.method == "PATCH"
+            assert request.url == f"https://api.example.test/v1/applications/{app_id}"
+            assert request.headers["authorization"] == "Bearer token-a"
+            assert request.headers["x-copilot-profile"] == str(USER_A)
+            assert json.loads(request.content) == {"prepare_for_session": True}
+            assert not await db.admin.fetchval(
+                "select count(*) from app.sessions where job_id=$1", app_id
+            )
+            release.set()
+    finally:
+        release.set()
+        await db.admin.execute("delete from app.applications where id=$1", app_id)

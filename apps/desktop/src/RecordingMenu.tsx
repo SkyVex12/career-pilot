@@ -13,10 +13,11 @@ interface Props {
   select: (source: NativeScreenSource | null) => void;
   error: string;
   close: () => void;
-  start: () => void;
+  recording: boolean;
+  toggleRecording: () => void;
 }
 
-export function RecordingMenu({ id, trigger, source, select, error, close, start }: Props) {
+export function RecordingMenu({ id, trigger, source, select, error, close, recording, toggleRecording }: Props) {
   const panel = useRef<HTMLElement>(null);
   const startButton = useRef<HTMLButtonElement>(null);
   const windowButton = useRef<HTMLButtonElement>(null);
@@ -54,11 +55,12 @@ export function RecordingMenu({ id, trigger, source, select, error, close, start
   return createPortal(<section id={id} ref={panel} role="region" aria-label="Recording options"
     tabIndex={-1} className="ov-menu ov-recording-menu" data-windows={showWindows} style={position}
     onBlur={event => { if (event.relatedTarget instanceof Node && !panel.current?.contains(event.relatedTarget) && event.relatedTarget !== trigger.current) close(); }}>
-    <button ref={startButton} type="button" className="ov-rec-action ov-rec-start" disabled={!available}
-      title="Record this screen with microphone and call audio" onClick={start}>
-      <Icon name="video" size={16} /><span>Start recording</span>
+    <button ref={startButton} type="button" className="ov-rec-action ov-rec-start" disabled={!recording && !available}
+      title={recording ? "Stop recording" : "Record this screen with microphone and call audio"} onClick={toggleRecording}>
+      {recording ? <span className="ov-recording-stop-mark" aria-hidden="true" /> : <Icon name="video" size={16} />}
+      <span>{recording ? "Stop recording" : "Start recording"}</span>
     </button>
-    <fieldset className="ov-rec-sources">
+    <fieldset className="ov-rec-sources" disabled={recording}>
       <legend>Display</legend>
       <label className="ov-rec-row">
         <Icon name="monitor" size={15} /><span>Monitor with overlay</span>
@@ -70,7 +72,7 @@ export function RecordingMenu({ id, trigger, source, select, error, close, start
       </label>)}
     </fieldset>
     {(windows.length > 0 || source?.kind === "window") && <div className="ov-rec-windows">
-      <button ref={windowButton} className="ov-rec-action" type="button" aria-expanded={showWindows}
+      <button ref={windowButton} className="ov-rec-action" type="button" disabled={recording} aria-expanded={showWindows}
         aria-label={showWindows ? "Back to recording options" : "Choose a window…"} onClick={() => setShowWindows(value => !value)}>
         <Icon name={showWindows ? "chevronUp" : "square"} size={15} /><span title={source?.kind === "window" ? source.title : undefined}>{showWindows ? "Choose a window" : source?.kind === "window" ? source.title : "Choose a window…"}</span>
         {!showWindows && <Icon name="chevronDown" size={14} />}
@@ -80,7 +82,7 @@ export function RecordingMenu({ id, trigger, source, select, error, close, start
     </div>}
     {!sources && !sourceError && <p role="status" className="ov-rec-hint">Finding displays…</p>}
     {sourceError && <p role="alert" className="ov-rec-hint">{sourceError}</p>}
-    {sources && !available && <p role="alert" className="ov-rec-hint">That source is no longer available. Choose another display or window.</p>}
+    {!recording && sources && !available && <p role="alert" className="ov-rec-hint">That source is no longer available. Choose another display or window.</p>}
     {(error || folderError) && <p className="ov-recording-error" role="alert">{folderError || error}</p>}
     <div className="ov-rec-footer"><button type="button" className="ov-rec-action" onClick={() => void openFolder()}>
       <Icon name="folder" size={15} /><span>Open folder</span>
