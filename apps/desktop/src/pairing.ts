@@ -1,5 +1,5 @@
 // What the applications screens decide, apart from rendering (tested in tests/pairing.test.ts).
-import type { ApplicationDetail, ApplicationItem, CareerOsItem, ResumeStatus, Stage } from "./api";
+import type { ApplicationDetail, ApplicationItem, CareerOsConnection, CareerOsItem, ResumeStatus, Stage } from "./api";
 
 export const STAGES: [Stage, string][] = [
   ["applied", "Applied"],
@@ -36,13 +36,6 @@ export function resumeStatusLabel(status: ResumeStatus): string {
   return { saved: "Saved", extracting: "Reading", extracted: "Ready", failed: "Could not read it" }[status];
 }
 
-/** A Career-OS search result as the pull dialog shows it. */
-export function pullState(item: Pick<CareerOsItem, "pulled">): { label: string; action: "Pull" | "Pull again" | null } {
-  if (!item.pulled) return { label: "", action: "Pull" };
-  if (item.pulled.changed) return { label: "Changed in HubRuby since the pull", action: "Pull again" };
-  return { label: "Pulled", action: null };
-}
-
 /** The start screen's line for an application. */
 export function applicationOption(app: Pick<ApplicationItem, "company" | "role" | "resume">): string {
   return [app.company, app.role, resumeLabel(app)].join(" · ");
@@ -51,4 +44,42 @@ export function applicationOption(app: Pick<ApplicationItem, "company" | "role" 
 /** Files read in the app as pasted text; a PDF goes up as a file instead. */
 export function isTextFile(name: string): boolean {
   return /\.(txt|md|markdown)$/i.test(name);
+}
+
+export interface TrackerItem {
+  id: string;
+  company: string;
+  role: string;
+  stage: Stage;
+  resumeLabel: string;
+  sourceLabel: string | null;
+  ownerName?: string;
+  local?: ApplicationItem;
+  remote?: CareerOsItem;
+  otherProfile: boolean;
+}
+
+/** External IDs belong to an owner. Only an authorized same-profile match can reuse a local UUID. */
+export function trackerItems(local: ApplicationItem[], remote: CareerOsItem[], here: string | null,
+  connection: CareerOsConnection | null | undefined, currentProfile: string | null): TrackerItem[] {
+  const rows = new Map<string, TrackerItem>(local.map(app => [app.id, { id: app.id, company: app.company, role: app.role,
+    stage: app.stage, local: app, resumeLabel: app.resume?.label ?? "No resume attached",
+    sourceLabel: app.career_os ? "From HubRuby" : null, otherProfile: false }]));
+  const localByExternal = new Map(local.filter(app => app.career_os).map(app => [app.career_os!.application_id, app]));
+  const admin = connection?.account_type === "admin" || connection?.account_type === "super_admin";
+  for (const item of remote) {
+    const owner = item.user?.id ?? connection?.user?.id ?? "";
+    const otherProfile = !!(item.profile_id ? item.profile_id !== here :
+      admin && !currentProfile && owner !== connection?.user?.id);
+    const known = otherProfile ? undefined : (item.pulled && rows.get(item.pulled.application_id)?.local) || localByExternal.get(item.id);
+    const id = known?.id ?? "hubruby-" + encodeURIComponent(JSON.stringify([owner, item.id]));
+    const summary = item.pulled?.tracker ?? known ?? item;
+    const stage = STAGES.some(([value]) => value === summary.stage) ? summary.stage as Stage : "applied";
+    rows.set(id, { id, company: summary.company, role: summary.role, stage, local: known, remote: item, otherProfile,
+      ownerName: admin && !currentProfile && item.user ? item.user.name || owner : undefined,
+      sourceLabel: admin && !currentProfile && item.user ? "HubRuby · " + (item.user.name || owner) : "From HubRuby",
+      resumeLabel: known?.resume?.label ?? (item.resume === "tailored" ? "HubRuby tailored resume" :
+        item.resume === "base" ? "HubRuby base resume" : "No resume attached") });
+  }
+  return Array.from(rows.values());
 }

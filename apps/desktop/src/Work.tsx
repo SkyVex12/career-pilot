@@ -153,7 +153,7 @@ export function Work({ active = true, askEntry, onOpenMcp }: {
             {role && <span id={roleId} className="rd-work-role" title={role}><bdi>{role}</bdi></span>}
           </div>
         </div>}
-        <div className="rd-work-company-actions">
+        <div className="rd-work-company-actions" data-tour={!employers ? "work-context" : undefined}>
           <Button variant="secondary" aria-label="Ask a question" icon={<ChatMark size={17} />} onClick={toggleChat}>Ask</Button>
           {employer && <Menu
             label="Company actions"
@@ -177,7 +177,7 @@ export function Work({ active = true, askEntry, onOpenMcp }: {
           icon={<CompanyIllustration />}
           title="Add your first company"
           action={
-            <Button variant="primary" icon={<Icon name="plus" size={15} />} onClick={() => setForm("add")}>
+            <Button variant="primary" data-tour="work-context" icon={<Icon name="plus" size={15} />} onClick={() => setForm("add")}>
               Add company
             </Button>
           }
@@ -185,7 +185,7 @@ export function Work({ active = true, askEntry, onOpenMcp }: {
       ) : (
         employer && (
           <RadixTabs.Root value={tab} onValueChange={setTab} className="ui-tabs rd-work-tabs">
-            <RadixTabs.List aria-label="Company" className="ui-tablist rd-work-tablist">
+            <RadixTabs.List aria-label="Company" className="ui-tablist rd-work-tablist" data-tour="work-context">
               {workTabs.map(([value, label, icon]) => (
                 <RadixTabs.Trigger key={value} value={value} className="ui-tab">
                   <Icon name={icon} size={17} /><span>{label}</span>

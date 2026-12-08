@@ -10,7 +10,8 @@
   `GET /applications/{id}` (with its JD and resume as text), `GET /applications/{id}/resume-file`,
   and `DELETE /link` (revoke).
 
-Nothing is fetched unless the user asks: no sync runs on its own.
+Opening the desktop Tracker reads application summaries. Details and résumé files are fetched
+when the user acts on an application.
 
 Sign-in ("Career-OS sign-in" in ARCHITECTURE.md) adds two calls with no token:
 `POST /oauth/token` exchanges the authorization code the desktop app got in the browser (with

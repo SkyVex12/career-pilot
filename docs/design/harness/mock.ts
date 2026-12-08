@@ -3,6 +3,7 @@ import { productionCommand } from "./production";
 // The Rust core's commands and events, faked for the design harness (README.md). The URL picks
 // the state, for example /?data=empty, /?call=midcall&compact=1#overlay:
 //
+//   hubruby  user (individual link) | offline (local applications remain) | empty (connected without remote rows)
 //   data     full (default) | empty | loading | error | long | locked | signedout
 //   call     none (default) | midcall | stream | ended | degraded | reconnecting | session_active
 //   update   none (default) | downloading | ready
@@ -14,7 +15,7 @@ import { productionCommand } from "./production";
 // window.__harness.play() streams a new question's answers into a running call (call=stream).
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { AudioPreference, Numbered, ServerState, SettingsView, UiEvent, UpdateState } from "../../../apps/desktop/src/api";
+import type { ApplicationDetail, AudioPreference, Numbered, ServerState, SettingsView, UiEvent, UpdateState } from "../../../apps/desktop/src/api";
 import type { ServerMessage } from "../../../packages/protocol/src/generated";
 import * as fx from "./fixtures";
 
@@ -32,6 +33,56 @@ const fixtureAccounts = {
 };
 let signedIn: keyof typeof fixtureAccounts | null = data === "signedout" ? null : "alex";
 let accountRevision = 0;
+
+const profileKey = () => "harness.profile." + signedIn;
+const individualHubLink = q.get("hubruby") === "user";
+const currentProfile = () => individualHubLink ? null : sessionStorage.getItem(profileKey());
+const applicationKey = (profile: string) => ["harness.applications", data, signedIn, profile].join(".");
+function savedApplications(profile: string): ApplicationDetail[] {
+  return JSON.parse(sessionStorage.getItem(applicationKey(profile)) ?? "[]");
+}
+
+function saveApplication(profile: string, app: ApplicationDetail) {
+  const previous = savedApplications(profile).filter(row => row.id !== app.id);
+  sessionStorage.setItem(applicationKey(profile), JSON.stringify([...previous, app]));
+}
+
+function localApplications(profile: string) {
+  const saved = savedApplications(profile);
+  const baseline = !empty && profile === "me" ? fx.applications(long) : [];
+  return [...baseline.filter(row => !saved.some(entry => entry.id === row.id)), ...saved];
+}
+
+function applicationDetail(profile: string, id: string) {
+  const saved = savedApplications(profile).find(row => row.id === id);
+  if (saved) return saved;
+  if (profile === "me" && !empty && fx.applications(long).some(row => row.id === id)) return fx.applicationDetail(id, long);
+  throw "Application not found (HTTP 404)";
+}
+
+function hubRubyApplications() {
+  if (q.get("hubruby") === "offline") throw "HubRuby could not be reached (HTTP 502)";
+  if (empty || q.get("hubruby") === "empty") return [];
+  const profile = individualHubLink ? "me" : currentProfile();
+  return fx.careerOsItems(long).filter(item => !profile || item.profile_id === profile).map(item => {
+    const local = savedApplications(item.profile_id ?? "me").find(row => row.career_os?.application_id === item.id);
+    if (!local?.career_os) return item;
+    return { ...item, pulled: { application_id: local.id, pulled_at: local.career_os.pulled_at, changed: false,
+      tracker: { company: local.company, role: local.role, stage: local.stage } } };
+  });
+}
+
+function hubRubyPage(path: string) {
+  const params = new URL(path, location.origin).searchParams;
+  const query = (params.get("q") ?? "").trim().toLowerCase();
+  const matches = hubRubyApplications().filter(item =>
+    (!params.get("user_id") || item.user?.id === params.get("user_id"))
+    && (!params.get("stage") || item.stage === params.get("stage"))
+    && (item.company + " " + item.role).toLowerCase().includes(query));
+  const start = params.has("cursor") ? matches.findIndex(item => item.id === params.get("cursor")) + 1 : 0;
+  const items = matches.slice(start, start + Number(params.get("limit") ?? 25));
+  return { items, next_cursor: start + items.length < matches.length ? items[items.length - 1]?.id ?? null : null };
+}
 
 // The overlay's view prefs live in localStorage; set them before the app reads them.
 try {
@@ -194,7 +245,7 @@ function settingsView(): SettingsView {
       display_name: "Copilot",
       show_debug: false,
       last_session_id: null,
-      profile: null,
+      profile: currentProfile(),
       update_mode: "auto",
       last_version: null,
       pending_update: null,
@@ -307,6 +358,22 @@ function rest(method: string, path: string, body?: unknown): unknown {
     savedNotes.set(id, notes);
     return { notes };
   }
+  const profile = currentProfile() ?? "me";
+  const remoteOpen = m(/^\/career-os\/applications\/([^/]+)\/open$/);
+  if (method === "POST" && remoteOpen) {
+    const owner = (body as { user_id?: string | null } | undefined)?.user_id;
+    const item = hubRubyApplications().find(row => row.id === decodeURIComponent(remoteOpen[1]) && row.user?.id === owner);
+    if (!item?.profile_id) throw "HubRuby application not found (HTTP 404)";
+    const app = item.pulled ? applicationDetail(item.profile_id, item.pulled.application_id) : fx.openCareerOsItem(item);
+    saveApplication(item.profile_id, app);
+    return { ...app, profile_id: item.profile_id };
+  }
+  const localId = m(/^\/applications\/([^/]+)$/)?.[1];
+  if (method === "PATCH" && localId) {
+    const app = { ...applicationDetail(profile, localId), ...body as Partial<ApplicationDetail>, updated_at: new Date().toISOString() };
+    saveApplication(profile, app);
+    return app;
+  }
   if (method !== "GET") {
     if (m(/^\/employers\/[^/]+\/packs\/\w+$/)) return { mode: "standup", status: "ready", built_at: new Date().toISOString() };
     return {};
@@ -338,6 +405,7 @@ function rest(method: string, path: string, body?: unknown): unknown {
   }
   if (p === "/usage") return { period: "October", live_seconds: 9000, live_minutes: empty ? 0 : 150, sessions: empty ? 0 : 4 };
   if (p === "/profiles") {
+    if (individualHubLink) return { items: [{ id: "me", name: "Alex Rivera", career_os_user_id: "u1", me: true }], career_os: "user" };
     return empty
       ? { items: [{ id: "me", name: "Alex Rivera", career_os_user_id: null, me: true }], career_os: null }
       : { items: [{ id: "me", name: "Alex Rivera", career_os_user_id: "u1", me: true }, { id: "p2", name: "Jordan Lee", career_os_user_id: "u2", me: false }], career_os: "admin" };
@@ -345,13 +413,17 @@ function rest(method: string, path: string, body?: unknown): unknown {
   if (p === "/career-os/connection") {
     if (data === "locked") return { connected: false, available: true, required: true };
     if (empty) return { connected: false, available: true, required: false };
-    return { connected: true, available: true, status: "active", user: { id: "u1", name: "Alex Rivera" }, account_type: "admin", connected_at: new Date(Date.now() - 864e6).toISOString() };
+    return { connected: true, available: true, status: "active", user: { id: "u1", name: "Alex Rivera" }, account_type: individualHubLink ? "user" : "admin", connected_at: new Date(Date.now() - 864e6).toISOString() };
   }
-  if (p === "/career-os/applications") return { items: fx.careerOsItems(), next_cursor: null };
-  if (p === "/applications") return { applications: empty ? [] : fx.applications(long) };
-  if (m(/^\/applications\/([^/]+)$/)) return fx.applicationDetail(m(/^\/applications\/([^/]+)$/)![1], long);
-  if (p === "/interviews") return { interviews: empty ? [] : fx.interviews(long) };
-  if (p === "/resumes") return empty ? { base: null, versions: [] } : fx.resumes(long);
+  if (p === "/career-os/applications") return hubRubyPage(path);
+  if (p === "/applications") return { applications: localApplications(profile) };
+  if (p === "/applications/status") return {
+    applications: localApplications(profile).map(row => ({ id: row.id, resume_status: row.resume?.status ?? null, pack: row.pack })),
+    interviews: !empty && profile === "me" ? fx.interviews(long) : [], resumes: [], documents: [],
+  };
+  if (localId) return applicationDetail(profile, localId);
+  if (p === "/interviews") return { interviews: !empty && profile === "me" ? fx.interviews(long) : [] };
+  if (p === "/resumes") return !empty && profile === "me" ? fx.resumes(long) : { base: null, versions: [] };
   if (p === "/sessions") return sessionHistory(path);
   if (p === "/sessions/live") return { sessions: [] };
   if (m(/^\/sessions\/([^/]+)\/replay$/)) return fx.replay(m(/^\/sessions\/([^/]+)\/replay$/)![1]);
@@ -383,6 +455,10 @@ mockIPC(
       case "plugin:window|set_decorations": return null;
       case "open_main_settings":
         return emit("copilot://open-settings");
+      case "set_profile":
+        if (typeof a.profile === "string") sessionStorage.setItem(profileKey(), a.profile);
+        else sessionStorage.removeItem(profileKey());
+        return null;
       case "get_settings":
         return settingsView();
       case "set_audio_preference": {
@@ -419,7 +495,9 @@ mockIPC(
       case "set_overlay_on_top": return updateWindowPrefs({ on_top: Boolean(a.on) });
       case "set_window_click_through":
       case "set_click_through": return updateWindowPrefs({ click_through: Boolean(a.on) });
-      case "api_call":
+      case "api_call": {
+        const scope = a.workspaceScope as { accountScope: string; profile: string | null } | undefined;
+        if (scope && (scope.accountScope !== String(accountRevision) || scope.profile !== currentProfile())) throw "Workspace changed (HTTP 409)";
         if (/^\/me\/overlay-notes(?:[/?]|$)/.test(String(a.path))) {
           if (a.accountScope !== String(accountRevision)) throw "Account changed";
           if (data === "loading") return never();
@@ -427,6 +505,7 @@ mockIPC(
           return overlayNotes(String(a.method), String(a.path), a.body);
         }
         return rest(String(a.method), String(a.path), a.body);
+      }
       default:
         // Every other command (start, end, hotkeys, feedback…) succeeds and does nothing.
         return null;

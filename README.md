@@ -333,10 +333,9 @@ Markdown or text file.
 5. **Add the base resume** under Resumes (upload or paste). Expect Reading, then Ready with
    its digest's facts within about 1 to 2 minutes (Opus, or the OpenAI extract model, reads
    the resume; the worker logs `resume.extract`, then `digest.rebuild`).
-6. **Add the application** under Applications: company, role and the job description (or
-   pull it from Career-OS, once connected under Settings), and a tailored resume if you have
-   one. Expect "Pack ready (N answers)" a minute later (`pack.build`), built from that
-   application's resume only.
+6. **Open Tracker.** Linked HubRuby applications appear alongside roles you add in CoRuby.
+   Open a role to load its job description and résumé, or choose **Add application** to enter your own.
+   Its interview pack uses the paired résumé. Check the application for the pack’s status.
 7. **Schedule the interview** under Applications: the application, the round you will play
    (technical or system design works best), and a start time about 15 minutes out. Expect
    "Pack ready" in the Interviews list within about a minute.

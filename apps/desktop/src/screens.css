@@ -453,32 +453,6 @@
   }
 }
 
-.ui-dialog:has(.pull-search) {
-  height: calc(100dvh - 2 * var(--space-8));
-  max-height: 640px;
-}
-.ui-dialog:has(.pull-search) .ui-dialog-body {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  overflow: hidden;
-}
-.pull-search, .pull-search + .ui-banner { flex: none; }
-.pull-results { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; }
-.pull-search {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 140px;
-  align-items: center;
-  gap: var(--space-3);
-  margin-bottom: var(--space-4);
-}
-.pull-search > .ui-input {
-  height: var(--control-h-md);
-  padding-block: 0;
-}
-.pull-search + .ui-banner {
-  margin-bottom: var(--space-4);
-}
 .career-code {
   display: grid;
   grid-template-columns: 1fr auto;

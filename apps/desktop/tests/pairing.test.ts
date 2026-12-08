@@ -2,7 +2,7 @@
 // The applications screens' logic (src/pairing.ts).
 import { describe, expect, it } from "vitest";
 import type { ApplicationDetail } from "../src/api";
-import { applicationOption, isTextFile, pairingChoices, pairingValue, pullState, resumeLabel } from "../src/pairing";
+import { applicationOption, isTextFile, pairingChoices, pairingValue, resumeLabel } from "../src/pairing";
 import { queryString, rest } from "../src/api";
 import { app as application, detail as applicationDetail, resume as resumeVersion } from "./fixtures";
 import { ipc } from "./ipc";
@@ -31,7 +31,7 @@ describe("resume pairing", () => {
   });
 });
 
-describe("HubRuby pull", () => {
+describe("HubRuby application labels", () => {
   it("displays generated labels from older imports throughout the catalog and keeps custom names", async () => {
     const legacy = "Career-OS resume (2026-10-01)";
     const imported = applicationDetail(application("a1", "Northwind", "Engineer"));
@@ -54,13 +54,6 @@ describe("HubRuby pull", () => {
     const resumes = await rest.resumes();
     expect(resumes.base?.label).toBe(legacy);
     expect(resumes.versions[0].label).toBe("HubRuby base resume");
-  });
-
-  it("offers a pull, a pull again after a change, or nothing", () => {
-    expect(pullState({ pulled: null })).toEqual({ label: "", action: "Pull" });
-    const pulled = { application_id: "a", pulled_at: "2026-10-22T10:00:00Z", changed: false };
-    expect(pullState({ pulled }).action).toBeNull();
-    expect(pullState({ pulled: { ...pulled, changed: true } }).action).toBe("Pull again");
   });
 
   it("builds the search query without empty values", () => {

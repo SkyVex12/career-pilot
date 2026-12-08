@@ -347,7 +347,7 @@ export function McpWorkspace({ context = profileContext, onBackToWork }: McpWork
               <p>{setup ? "Your administrator can enable OAuth and register an AI client. You can still prepare a brief using copy and paste." : "Update your CoRuby server to connect an AI client. You can still prepare a brief using copy and paste."}</p>
               {endpoint && <div className="mcp-client-list">{clientRow("")}</div>}
             </div>}
-        <section className="mcp-private-briefs" aria-label="Private briefs">
+        <section className="mcp-private-briefs" aria-label="Private briefs" data-tour="mcp-briefs">
           <h2>Private briefs</h2>
           <div className="mcp-brief-actions">
             <button type="button" className="mcp-brief-entry" onClick={e => openBrief("prepare", e.currentTarget)}>

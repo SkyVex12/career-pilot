@@ -47,7 +47,7 @@ function CreditBalance() {
     return <section className="minutes-balance" aria-label="Ruby wallet">
       <h2 className="minutes-balance-title">Shared wallet</h2>
       <div className="minutes-balance-main">
-        <div className="minutes-available">
+        <div className="minutes-available" data-tour="usage-balance">
           {rubies != null
             ? <><p className="minutes-amount ui-num"><span className="minutes-number">{rubyAmount(rubies)}</span></p><InterviewTimeEstimate /></>
             : <p className="credits-pending" role="status">{wallet.error || wallet.data ? "Wallet unavailable" : "Loading wallet…"}</p>}
@@ -64,7 +64,7 @@ function CreditBalance() {
   return <section className="minutes-balance" aria-label="Credit balance">
     <h2 className="minutes-balance-title"><Icon name="clock" size={20} />Available time</h2>
     <div className="minutes-balance-main">
-      <div className="minutes-available">
+      <div className="minutes-available" data-tour="usage-balance">
         {seconds != null
           ? <BalanceAmount seconds={seconds} />
           : <p className="credits-pending" role="status">{usage && !latest && !usage.error ? "Loading balance…" : "Balance unavailable"}</p>}

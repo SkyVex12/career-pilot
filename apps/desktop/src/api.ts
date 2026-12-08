@@ -646,10 +646,12 @@ export interface CareerOsItem {
   user: CareerOsUser | null;
   profile_id: string | null;
   resume: "tailored" | "base" | "none";
-  pulled: { application_id: string; pulled_at: string; changed: boolean } | null;
+  pulled: { application_id: string; pulled_at: string; changed: boolean; tracker?: { company: string; role: string; stage: Stage } } | null;
 }
 
 export interface CareerOsQuery {
+  cursor?: string | null;
+  limit?: number;
   q?: string;
   stage?: Stage | "";
 }
@@ -1099,8 +1101,8 @@ export const rest = {
   application: (id: string, policy?: ReadPolicy) => call<ApplicationDetail>("GET", `/applications/${id}`, undefined, policy).then(applicationResumeLabels),
   createApplication: (fields: ApplicationFields & { resume_text?: string | null; resume_label?: string | null }) =>
     call<ApplicationDetail>("POST", "/applications", fields).then(applicationResumeLabels),
-  updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string }) =>
-    call<ApplicationDetail>("PATCH", `/applications/${id}`, fields).then(applicationResumeLabels),
+  updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string }, workspaceScope?: WorkspaceRequestScope) =>
+    call<ApplicationDetail>("PATCH", `/applications/${id}`, fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
   deleteApplication: (id: string) => call<null>("DELETE", `/applications/${id}`),
   resumes: async (policy?: ReadPolicy) => {
     const { base, versions } = await call<{ base: ResumeVersion | null; versions: ResumeVersion[] }>("GET", "/resumes", undefined, policy);
@@ -1116,10 +1118,11 @@ export const rest = {
   disconnectCareerOs: () => call<null>("DELETE", "/career-os/connection"),
   careerOsUsers: () => call<{ items: CareerOsUser[] }>("GET", "/career-os/users"),
   profiles: () => call<{ items: Profile[]; career_os: "user" | "admin" | "super_admin" | null }>("GET", "/profiles"),
-  searchCareerOs: (query: CareerOsQuery) =>
-    call<{ items: CareerOsItem[]; next_cursor: string | null }>("GET", `/career-os/applications${queryString(query)}`),
-  pullCareerOs: (id: string) =>
-    call<ApplicationDetail & { profile_id: string }>("POST", `/career-os/applications/${encodeURIComponent(id)}/pull`).then(applicationResumeLabels),
+  searchCareerOs: (query: CareerOsQuery, workspaceScope: WorkspaceRequestScope, refresh = false) =>
+    call<{ items: CareerOsItem[]; next_cursor: string | null }>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),
+  openCareerOs: (id: string, userId: string, workspaceScope: WorkspaceRequestScope) =>
+    call<ApplicationDetail & { profile_id: string }>("POST", `/career-os/applications/${encodeURIComponent(id)}/open`,
+      { user_id: userId }, { workspaceScope }).then(applicationResumeLabels),
   scheduleInterview: (jobId: string, round: Round, startsAt: string) =>
     call<InterviewItem>("POST", "/interviews", { job_id: jobId, round, starts_at: startsAt }),
   sessions: (before?: string | null, policy?: ReadPolicy, cursor?: string | null, options: HistoryOptions = {}) =>

@@ -169,7 +169,7 @@ export function SyncedCalendar({ refreshKey, workspaceScope, colorPreferences, o
           <button type="button" className="synced-arrow" aria-label={"Next " + view} onClick={() => changePeriod(1)}><i aria-hidden="true" /></button>
         </div>
       </div>
-      <div className="rd-calendar-actions">
+      <div className="rd-calendar-actions" data-tour="calendar-tools">
         <div className="synced-views" role="group" aria-label="Calendar view">
           <button type="button" aria-pressed={view === "month"} onClick={() => setView("month")}>Month</button>
           <button type="button" aria-pressed={view === "week"} onClick={() => setView("week")}>Week</button>

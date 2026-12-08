@@ -287,7 +287,7 @@ export function History({
         <Button size="sm" variant="ghost" icon={<Icon name="refresh" size={15} />} loading={refreshing} disabled={loadingMore} onClick={() => void read({ refresh: true })}>Refresh</Button>
       </div>
       <div className="history-controls">
-        <div className="history-search-field">
+        <div className="history-search-field" data-tour="history-filters">
           <Icon name="search" size={16} />
           <Input type="search" aria-label="Search sessions" placeholder="Search by role, company, title, or date" value={query} onChange={e => setQuery(e.target.value)} />
         </div>

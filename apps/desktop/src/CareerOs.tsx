@@ -1,13 +1,9 @@
-// The Career-OS link (ARCHITECTURE.md, "Career-OS link"): connecting with a one-time code made in
-// Career-OS (the Call screen's setup and Settings, Account), and the dialog that searches
-// Career-OS and pulls one application on demand. Nothing syncs by itself.
-import { useContext, useEffect, useRef, useState } from "react";
-import { rest, type ApplicationDetail, type CareerOsConnection, type CareerOsItem, type Stage } from "./api";
-import { ProfileContext } from "./profiles";
-import { STAGES, pullState, stageLabel } from "./pairing";
+// Settings and setup share this account-level HubRuby connection.
+import { useEffect, useRef, useState } from "react";
+import { rest, accessRejected, type CareerOsConnection, type ApplicationItem, type CareerOsItem, type WorkspaceRequestScope } from "./api";
+import { useDataActivity } from "./usePolling";
 import { when } from "./shared";
-import { Icon } from "./ui/Icon";
-import { Badge, Banner, Button, ConfirmDialog, Dialog, EmptyState, Field, Input, List, ListRow, ListState, Select, Spinner, useToast } from "./ui";
+import { Badge, Banner, Button, ConfirmDialog, Field, Input, Spinner, useToast } from "./ui";
 
 /** The connection, loaded per account (callers key it by account). */
 export function useCareerOs(ready: boolean) {
@@ -66,7 +62,7 @@ export function CareerOsConnect({ conn, onConnected }: { conn: CareerOsConnectio
         <Field
           label="One-time code"
           error={error}
-          hint="In HubRuby, open your profile and make a CoRuby code (valid 10 minutes). CoRuby can then read your applications (an admin: their users'), their job descriptions and resumes, read-only, and only when you pull one."
+          hint="Create a CoRuby code in your HubRuby profile. The code lasts 10 minutes. Once linked, your applications appear in Interview Tracker."
         >
           <Input value={code} onChange={(e) => setCode(e.target.value)} placeholder="Paste the code" autoComplete="off" spellCheck={false} />
         </Field>
@@ -99,7 +95,7 @@ export function CareerOsSettings({ ready }: { ready: boolean }) {
         conn={conn}
         onConnected={(c) => {
           setConn(c);
-          toast({ tone: "success", text: "Connected. Pull applications from Applications." });
+          toast({ tone: "success", text: "Connected. Your HubRuby applications appear in Interview Tracker." });
         }}
       />
     );
@@ -109,7 +105,7 @@ export function CareerOsSettings({ ready }: { ready: boolean }) {
       <Badge tone="success">Connected</Badge>
       <span className="ui-text-2">
         as {conn.user?.name || conn.user?.id}
-        {conn.account_type && conn.account_type !== "user" ? " (admin: their users' applications)" : ""}
+        {conn.account_type && conn.account_type !== "user" ? " (administrator)" : ""}
         {conn.connected_at ? `, since ${when(conn.connected_at)}` : ""}
       </span>
       <Button size="sm" variant="danger-ghost" onClick={() => setDisconnecting(true)}>
@@ -124,7 +120,7 @@ export function CareerOsSettings({ ready }: { ready: boolean }) {
           try {
             await rest.disconnectCareerOs();
             setConn(await rest.careerOs());
-            toast({ tone: "success", text: "Disconnected; the link is revoked in HubRuby too." });
+            toast({ tone: "success", text: "Disconnected from HubRuby." });
           } catch (e) {
             const text = String(e);
             toast({
@@ -136,139 +132,87 @@ export function CareerOsSettings({ ready }: { ready: boolean }) {
           }
         }}
       >
-        Applications already pulled stay. To pull more you will need a new code{conn.required ? ", and the app waits until you connect again" : ""}.
+        CoRuby will stop reading your HubRuby applications. You can reconnect with a new code.{conn.required && " This workspace requires a HubRuby connection."}
       </ConfirmDialog>
     </div>
   );
 }
 
-/** Search Career-OS and pull one application, its JD and resume. */
-export function PullDialog({ open, onOpenChange, onPulled }: { open: boolean; onOpenChange: (o: boolean) => void; onPulled: (app: ApplicationDetail) => void }) {
-  const { here } = useContext(ProfileContext);
-  const [q, setQ] = useState("");
-  const [stage, setStage] = useState<Stage | "">("");
-  const [items, setItems] = useState<CareerOsItem[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  // Results of more than one Career-OS user ("Me" on an admin link): say whose each one is.
-  const several = new Set((items ?? []).map((i) => i.user?.id ?? "")).size > 1;
+function sourceAccessLost(error: unknown) {
+  return accessRejected(error) || /HTTP 40[34]|revoked|no longer accepts (this |the )?link|not[ _-]?(linked|connected)/i.test(String(error));
+}
 
-  const [searching, setSearching] = useState(false);
-  const [refresh, setRefresh] = useState(0);
-  const previous = useRef({ open: false, stage, refresh });
-  const search = () => setRefresh(value => value + 1);
+interface HubPage {
+  key: string;
+  items: CareerOsItem[];
+  cursor: string | null;
+  loading: boolean;
+  error: string | null;
+}
+
+export function useTrackerHubApplications(active: boolean, connection: CareerOsConnection | null | undefined,
+  scope: WorkspaceRequestScope | undefined, query: string, onConnectionInvalid?: () => void) {
+  const enabled = useDataActivity(active && !!connection?.connected && !!scope);
+  const text = query.trim().slice(0, 200);
+  const accountScope = scope?.accountScope, profile = scope?.profile ?? null;
+  const key = JSON.stringify([accountScope, profile, connection?.user?.id, text]);
+  const [page, setPage] = useState<HubPage | null>(null);
+  const refreshConnection = useRef(onConnectionInvalid);
+  refreshConnection.current = onConnectionInvalid;
+  const lostAccess = useRef<(error: unknown) => void>(() => {});
+  const updateItem = useRef<(remote: CareerOsItem, local: ApplicationItem, refreshed: boolean) => void>(() => {});
+  const fetchPage = useRef<(refresh?: boolean) => void>(() => {});
   useEffect(() => {
-    const wasOpen = previous.current.open;
-    const immediate = !wasOpen || previous.current.stage !== stage || previous.current.refresh !== refresh;
-    previous.current = { open, stage, refresh };
-    if (!open) {
-      setSearching(false);
-      return;
-    }
-    if (!wasOpen) {
-      setItems(null);
-      setMessage(null);
-    }
-    let current = true;
-    setSearching(true);
-    setError(null);
-    const load = async () => {
-      try {
-        const result = await rest.searchCareerOs({ q: q.trim(), stage });
-        if (current) setItems(result.items);
-      } catch (e) {
-        if (current) { setError(String(e)); setItems([]); }
-      } finally {
-        if (current) setSearching(false);
-      }
+    if (!connection?.connected || accountScope === undefined) { setPage(null); return; }
+    if (!enabled) return;
+    let live = true, busy = false, sequence = 0, recheckingConnection = false;
+    const checkConnection = (failure: unknown) => {
+      if (recheckingConnection || !/revoked|no longer accepts (this |the )?link|not[ _-]?(linked|connected)/i.test(String(failure))) return;
+      recheckingConnection = true;
+      refreshConnection.current?.();
     };
-    // Changing the stage or retrying is deliberate; typing waits for a short pause.
-    const timer = immediate ? (void load(), undefined) : setTimeout(load, 300);
-    return () => { current = false; clearTimeout(timer); };
-  }, [open, q, stage, refresh]);
-
-  const pull = async (item: CareerOsItem) => {
-    setBusy(item.id);
-    setMessage(null);
-    try {
-      const app = await rest.pullCareerOs(item.id);
-      const verb = app.pulled === "again" ? "Pulled again" : "Pulled";
-      if (app.profile_id === here) {
-        setMessage(`${verb}: ${app.company} · ${app.role}.`);
-        onPulled(app);
-      } else {
-        // An application lives with its Career-OS user: switch to them to work on it.
-        setMessage(`${verb} into ${item.user?.name || "their"} profile: ${app.company} · ${app.role}. Switch profile to work on it.`);
-      }
-      search();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      size="lg"
-      title="Pull from HubRuby"
-      description="Copies the application, its job description and its resume into its HubRuby user's profile. Nothing else is imported, and nothing syncs by itself."
-      footer={<Button onClick={() => onOpenChange(false)}>Done</Button>}
-    >
-      <div className="pull-search">
-        <Input type="search" aria-label="Company or role" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Company or role" />
-        <Select aria-label="Stage" value={stage} onChange={(e) => setStage(e.target.value as Stage | "")}>
-          <option value="">Any stage</option>
-          {STAGES.map(([v, l]) => (
-            <option key={v} value={v}>
-              {l}
-            </option>
-          ))}
-        </Select>
-      </div>
-      {message && <Banner tone="success">{message}</Banner>}
-      <div className="pull-results" aria-busy={searching}>
-      {searching && items && <span className="ui-visually-hidden" role="status">Updating search results</span>}
-      <ListState
-        items={items}
-        error={error}
-        onRetry={search}
-        loadingLabel="HubRuby applications"
-        empty={<EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications match">Try another company or role, or any stage.</EmptyState>}
-      >
-        {(list) => (
-          <List label="HubRuby applications">
-            {list.map((i) => {
-              const state = pullState(i);
-              const title = `${i.company} · ${i.role}`;
-              return (
-                <ListRow
-                  key={i.id}
-                  title={title}
-                  fullTitle={title}
-                  meta={[several ? i.user?.name || i.user?.id : null, when(i.created_at), stageLabel(i.stage), i.resume === "tailored" ? "Tailored resume" : i.resume === "base" ? "Base resume" : "No resume"]
-                    .filter(Boolean)
-                    .join(" · ")}
-                  trailing={
-                    <>
-                      {state.label && <Badge tone={i.pulled?.changed ? "warning" : "success"}>{i.pulled?.changed ? "Changed since the pull" : "Pulled"}</Badge>}
-                      {state.action && (
-                        <Button size="sm" variant={state.action === "Pull" ? "primary" : "secondary"} disabled={searching || (busy !== null && busy !== i.id)} loading={busy === i.id} onClick={() => pull(i)} aria-label={`${state.action}: ${title}`}>
-                          {state.action}
-                        </Button>
-                      )}
-                    </>
-                  }
-                />
-              );
-            })}
-          </List>
-        )}
-      </ListState>
-      </div>
-    </Dialog>
-  );
+    let items: CareerOsItem[] = [], cursor: string | null = null;
+    const seen = new Set<string>();
+    const load = async (refresh = false) => {
+      if (!live || busy) return;
+      busy = true;
+      const ticket = ++sequence;
+      setPage(previous => previous?.key === key ? { ...previous, loading: true, error: null }
+        : { key, items, cursor, loading: true, error: null });
+      try {
+        const batch = await rest.searchCareerOs({ q: text, limit: 50, cursor }, { accountScope, profile }, refresh);
+        if (!live || ticket !== sequence) return;
+        if (batch.next_cursor && (batch.next_cursor === cursor || seen.has(batch.next_cursor))) throw new Error("HubRuby returned a repeated page.");
+        if (cursor) seen.add(cursor);
+        items = [...items, ...batch.items];
+        cursor = batch.next_cursor ?? null;
+        setPage({ key, items, cursor, loading: false, error: null });
+      } catch (failure) {
+        if (!live || ticket !== sequence) return;
+        if (sourceAccessLost(failure)) { items = []; cursor = null; seen.clear(); checkConnection(failure); }
+        setPage({ key, items, cursor, loading: false, error: String(failure) });
+      } finally { if (ticket === sequence) busy = false; }
+    };
+    lostAccess.current = failure => {
+      if (!sourceAccessLost(failure)) return;
+      checkConnection(failure);
+      ++sequence; busy = false; items = []; cursor = null; seen.clear();
+      setPage({ key, items, cursor, error: String(failure), loading: true });
+      void load(true);
+    };
+    updateItem.current = (source, local, refreshed) => {
+      items = items.map(row => row.id === source.id && row.user?.id === source.user?.id ? { ...row,
+        pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? local.updated_at, changed: !refreshed && !!row.pulled?.changed,
+          tracker: { company: local.company, role: local.role, stage: local.stage } } } : row);
+      setPage(previous => previous?.key === key ? { ...previous, items } : previous);
+    };
+    fetchPage.current = load;
+    const timer = text ? setTimeout(() => void load(), 250) : (void load(), undefined);
+    return () => { live = false; clearTimeout(timer); fetchPage.current = () => {}; updateItem.current = () => {}; lostAccess.current = () => {}; };
+  }, [enabled, accountScope, profile, key, text, connection?.connected]);
+  const current = connection?.connected && page?.key === key ? page : null;
+  return { items: current?.items ?? [], cursor: current?.cursor, error: current?.error,
+    loading: enabled && (current?.loading ?? true), more: () => fetchPage.current(), retry: () => fetchPage.current(true),
+    accessFailure: (error: unknown) => lostAccess.current(error),
+    saved: (source: CareerOsItem, local: ApplicationItem, refreshed: boolean) => updateItem.current(source, local, refreshed) };
 }

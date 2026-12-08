@@ -72,7 +72,7 @@ export function SettingsScreen({
   update,
   check,
   section: initial,
-  onReplayTutorial,
+  onReplayTour,
 }: {
   view: SettingsView;
   running: boolean;
@@ -83,7 +83,7 @@ export function SettingsScreen({
   section?: Section;
   /** Remount private settings data when the active account or profile changes. */
   profileScope?: string;
-  onReplayTutorial?: () => void;
+  onReplayTour?: () => void;
 }) {
   const [section, setSection] = useState<Section>(initial ?? "general");
   useEffect(() => {
@@ -108,7 +108,7 @@ export function SettingsScreen({
     <>
       <PageHeader title="Settings" hideTitle />
       <div className="settings prefs-workspace" data-section={section}>
-        <nav className="settings-nav" aria-label="Settings sections">
+        <nav className="settings-nav" aria-label="Settings sections" data-tour="settings-sections">
           <div className="prefs-compact-index">
             <Select aria-label="Settings section" value={section} onChange={event => setSection(event.target.value as Section)}
               displayValue={<span className="prefs-compact-value"><SectionIcon section={section} />{SECTIONS.find(([key]) => key === section)?.[1]}</span>}>
@@ -131,7 +131,10 @@ export function SettingsScreen({
             {inTauri && view.ready && <Card title="Local recordings">
               <Button onClick={() => api.openRecordingsFolder().catch(error => toast({ tone: "error", text: String(error) }))}>Open recordings folder</Button>
             </Card>}
-            {onReplayTutorial && <Card title="Session tutorial"><Button onClick={onReplayTutorial}>Replay tutorial</Button></Card>}
+            {onReplayTour && <Card title="Workspace tour" actions={<Button size="sm" data-tour-replay
+              icon={<Icon name="compass" size={15} />} onClick={onReplayTour}>Replay tour</Button>}>
+              <p className="ui-field-hint">Explore the main pages and session controls with a guided tour.</p>
+            </Card>}
           </>}
           {section === "calendar" && (view.ready && view.account_scope
             ? <CalendarSettings key={view.account_scope} accountScope={view.account_scope} />

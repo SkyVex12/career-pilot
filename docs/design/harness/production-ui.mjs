@@ -38,7 +38,12 @@ const calendar = sequence(details("Meeting preparation"), async p => {
   await p.locator(".calendar-connections").scrollIntoViewIfNeeded();
 });
 const ask = sequence(nav("Work context"), async p => p.getByRole("button", { name: "Ask a question", exact: true }).first().click());
-const practice = sequence(nav("Interview Tracker"), async p => p.getByRole("button", { name: "Practice interview", exact: true }).first().click());
+const tracker = async p => {
+  const jump = p.locator('summary[data-tour="workspace-navigation"]');
+  if (await jump.isVisible()) await jump.click();
+  await nav("Tracker")(p);
+};
+const generalMock = p => p.getByRole("button", { name: "Start general mock interview", exact: true });
 const scenes = [
   ["call-start", "", null],
   ["call-language", "", sequence(details("Customize"), openSelect("Language"))],
@@ -58,7 +63,7 @@ const scenes = [
   ["settings-audio", "", sequence(settings, async p => p.getByRole("button", { name: "Audio", exact: true }).click())],
   ["settings-account", "", sequence(settings, async p => p.getByRole("button", { name: "Account", exact: true }).click())],
   ["settings-shortcuts", "", sequence(settings, async p => p.getByRole("button", { name: "Shortcuts", exact: true }).click())],
-  ["interview-prep", "", nav("Interview Tracker")],
+  ["interview-prep", "", tracker],
   ["work-context", "", nav("Work context")],
   ["past-calls", "", nav("Past calls")],
   ["ask", "", ask],
@@ -66,14 +71,17 @@ const scenes = [
     await p.getByRole("option", { name: "Prepare for Acme", exact: true }).click();
     await p.getByText("Which project best fits this role?", { exact: true }).waitFor();
   })],
-  ["practice", "", practice],
-  ["practice-active", "", sequence(practice, openSelect("Practice history"), async p => {
-    await p.getByRole("option", { name: /Backend engineering/ }).click();
-    await p.getByRole("heading", { name: /Tell me about/ }).waitFor();
+  ["practice", "", sequence(tracker, async p => {
+    await generalMock(p).focus();
+    await p.getByRole("tooltip").waitFor();
+  })],
+  ["practice-active", "", sequence(tracker, async p => {
+    await generalMock(p).click();
+    await p.getByRole("heading", { name: /Tell me about a time you traded latency for consistency/ }).waitFor();
   })],
   ["personal-ai", "", sequence(nav("Work context"), details("Context from my AI"))],
   ...["empty", "error", "loading", "long"].flatMap(state => [
-    [`interview-prep-${state}`, `?data=${state}`, nav("Interview Tracker"), true],
+    [`interview-prep-${state}`, `?data=${state}`, tracker, true],
     [`work-context-${state}`, `?data=${state}`, nav("Work context"), true],
     [`past-calls-${state}`, `?data=${state}`, nav("Past calls"), true],
   ]),
@@ -100,7 +108,13 @@ try {
     });
     try {
       await page.goto(base + query);
-      await page.getByRole("navigation", { name: "Main", exact: true }).waitFor();
+      if (scene.startsWith("interview-prep") || scene.startsWith("practice")) {
+        const skip = page.getByRole("button", { name: "Skip tour", exact: true });
+        await page.addLocatorHandler(skip, () => skip.click());
+        await page.locator(".desktop-workspace").waitFor();
+      } else {
+        await page.getByRole("navigation", { name: "Main", exact: true }).waitFor();
+      }
       await page.waitForTimeout(250);
       if (act) await act(page);
       await page.waitForTimeout(200);

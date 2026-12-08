@@ -1,19 +1,20 @@
 import { Practice, type PracticeEntry } from "./Practice";
 import { openAsk } from "./Ask";
+import { useTrackerHubApplications } from "./CareerOs";
+import { ProfileContext } from "./profiles";
 import { TrackerBoard } from "./TrackerBoard";
 import { MotionDisclosure } from "./ui/MotionDisclosure";
 import { listen } from "@tauri-apps/api/event";
 // Applications: what the user applied to (company, role, stage, JD), each paired with a resume
-// version (ARCHITECTURE.md, "Resume versions"); added by hand or pulled from HubRuby. The
+// version (ARCHITECTURE.md, "Resume versions"); created in CoRuby or linked through HubRuby. The
 // application workspace keeps each role, resume and interview context together.
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, rest, POLL_READ, type ReadPolicy, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage } from "./api";
-import { STAGES, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
+import { api, rest, POLL_READ, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage } from "./api";
+import { STAGES, trackerItems, type TrackerItem, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
 import { upcoming } from "./catalog";
-import { BaseResumeUtility, RenameResume, statusTone } from "./Resumes";
+import { RenameResume, statusTone } from "./Resumes";
 import "./prep.css";
 import "./feature-pages.css";
-import { PullDialog, useCareerOs } from "./CareerOs";
 import { ACCEPT, PackBadge } from "./shared";
 import { DataActivity, useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
@@ -146,7 +147,7 @@ function useOwnedCatalog(active: boolean): Catalog {
 }
 
 /** Search every application by company or role, regardless of stage. */
-export function filterApplications(list: ApplicationItem[], q: string): ApplicationItem[] {
+export function filterApplications<T extends Pick<ApplicationItem, "company" | "role">>(list: T[], q: string): T[] {
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   return list.filter((a) => words.every((w) => `${a.company} ${a.role}`.toLowerCase().includes(w)));
 }
@@ -176,18 +177,21 @@ export function Applications({
   active = true,
   practiceEntry,
   onReviewMock,
+  hubRubyConnection, hubRubyLinkError, onRetryHubRubyLink, workspaceScope, onHubRubyOpen,
   running = false,
   focus,
-  baseResumeRequest = 0,
 }: {
   active?: boolean;
+  hubRubyConnection?: CareerOsConnection | null;
+  hubRubyLinkError?: string | null;
+  onRetryHubRubyLink?: () => void;
+  workspaceScope?: WorkspaceRequestScope;
+  onHubRubyOpen?: (profileId: string, entry: { id: string; role: string; action: "detail" | "mock" }) => void;
   practiceEntry?: PracticeEntry | null;
   onReviewMock?: (id: string) => void;
   running?: boolean;
   /** An application to show, selected from call setup. */
   focus?: { id: string; n: number } | null;
-  /** Open the shared resume editor from call setup or onboarding. */
-  baseResumeRequest?: number;
 }) {
   const [practice, setPractice] = useState<{ visible: boolean; entry: PracticeEntry | null } | null>(null);
   const entrySequence = useRef(0);
@@ -201,7 +205,7 @@ export function Applications({
     openPractice(app ? { launch: true, application_id: app.id, topic: `Interview for ${app.role}` } : { launch: true });
   };
   useEffect(() => { if (practiceEntry) openPractice(practiceEntry); }, [practiceEntry?.n]);
-  useEffect(() => { if (focus || baseResumeRequest) closePractice(); }, [focus?.n, baseResumeRequest]);
+  useEffect(() => { if (focus) closePractice(); }, [focus?.n]);
   const { applications, error, reload, includeApplication } = useCatalog(active && !practicing);
   const [view, setView] = useState<"board" | "list">("board");
   const stageWrites = useRef(new Set<string>());
@@ -209,38 +213,95 @@ export function Applications({
   const toast = useToast();
   const [selected, setSelected] = useState<string | null>(focus?.id ?? null);
   const [adding, setAdding] = useState(false);
-  const [pulling, setPulling] = useState(false);
   const [q, setQ] = useState("");
   const origin = useRef<HTMLButtonElement | null>(null);
   const search = useRef<HTMLInputElement | null>(null);
-  const { conn } = useCareerOs(true);
 
   useEffect(() => { if (focus) setSelected(focus.id); }, [focus]);
-  useEffect(() => { if (baseResumeRequest) setSelected(null); }, [baseResumeRequest]);
-  async function moveStage(app: ApplicationItem, stage: Stage) {
-    if (app.stage === stage || stageWrites.current.has(app.id)) return;
-    stageWrites.current.add(app.id);
-    setPendingStages(new Set(stageWrites.current));
-    try {
-      const updated = await rest.updateApplication(app.id, { stage });
-      includeApplication(updated);
-      toast({ tone: "success", text: `${app.role} at ${app.company} moved to ${stageLabel(updated.stage)}.` });
-      requestAnimationFrame(() => {
-        if (document.activeElement === document.body) document.getElementById("tracker-stage-" + app.id)?.focus();
-      });
-    } catch (error) {
-      toast({ tone: "error", text: `Could not change the stage for ${app.company}. ${String(error)}` });
-    } finally {
-      stageWrites.current.delete(app.id);
-      setPendingStages(new Set(stageWrites.current));
+  const [openedDetail, setOpenedDetail] = useState<ApplicationDetail | null>(null);
+  const { here } = useContext(ProfileContext);
+  const hub = useTrackerHubApplications(active && !practicing && !selected, hubRubyConnection, workspaceScope, q, onRetryHubRubyLink);
+  const lifetime = useRef(0);
+  const navigation = useRef(0);
+  useLayoutEffect(() => {
+    stageWrites.current.clear();
+    setPendingStages(previous => previous.size ? new Set() : previous);
+    return () => { ++lifetime.current; ++navigation.current; };
+  }, [active, running, workspaceScope?.accountScope, workspaceScope?.profile, hubRubyConnection?.connected, hubRubyConnection?.user?.id]);
+  const visible = useMemo(() => trackerItems(applications ?? [], hub.items, here ?? workspaceScope?.profile ?? null,
+    hubRubyConnection, workspaceScope?.profile ?? null), [applications, hub.items, here, hubRubyConnection, workspaceScope?.profile]);
+
+  async function resolveRow(row: TrackerItem) {
+    if (row.local && !row.otherProfile && !row.remote?.pulled?.changed) return { application: row.local, foreign: null, detail: null };
+    const owner = row.remote?.user?.id ?? (hubRubyConnection?.account_type === "user" ? hubRubyConnection.user?.id : undefined);
+    if (!row.remote || !workspaceScope || !owner) throw new Error("The linked application's workspace is unavailable.");
+    const epoch = lifetime.current;
+    let detail: ApplicationDetail & { profile_id: string };
+    try { detail = await rest.openCareerOs(row.remote.id, owner, workspaceScope); }
+    catch (failure) {
+      if (!row.local || row.otherProfile || epoch !== lifetime.current) throw failure;
+      hub.accessFailure(failure);
+      toast({ tone: "info", text: "Using the saved CoRuby copy. HubRuby could not refresh this application." });
+      return { application: row.local, foreign: null, detail: null };
     }
+    const foreign = row.otherProfile || (here != null && detail.profile_id !== here) ? detail.profile_id : null;
+    return { application: detail, foreign, detail };
+  }
+  function setPending(id: string, pending: boolean) {
+    if (pending) stageWrites.current.add(id);
+    else stageWrites.current.delete(id);
+    setPendingStages(new Set(stageWrites.current));
+  }
+  async function activate(row: TrackerItem, action: "detail" | "mock", button?: HTMLButtonElement) {
+    if (!active || stageWrites.current.has(row.id) || (action === "mock" && running)) return;
+    if (row.otherProfile && running) { toast({ tone: "info", text: "Finish the current session to switch workspaces." }); return; }
+    if (button) origin.current = button;
+    const ticket = ++navigation.current;
+    const epoch = lifetime.current;
+    setPending(row.id, true);
+    try {
+      const { application, detail, foreign } = await resolveRow(row);
+      if (epoch !== lifetime.current || ticket !== navigation.current) return;
+      if (foreign) {
+        if (running) throw new Error("Finish the current session to switch workspaces.");
+        if (!onHubRubyOpen) throw new Error("Switch to the application's workspace to open it.");
+        onHubRubyOpen(foreign, { id: application.id, role: application.role, action });
+      } else {
+        if (detail) includeApplication(detail);
+        if (action === "mock") launchMock(application);
+        else { setOpenedDetail(detail); setSelected(application.id); }
+      }
+    } catch (failure) {
+      if (epoch === lifetime.current && row.remote) hub.accessFailure(failure);
+      if (epoch === lifetime.current && ticket === navigation.current) toast({ tone: "error", text: "Could not open " + row.company + ". " + String(failure) });
+    } finally { if (epoch === lifetime.current) setPending(row.id, false); }
+  }
+  async function moveStage(row: TrackerItem, stage: Stage) {
+    if (!active || row.otherProfile || row.stage === stage || stageWrites.current.has(row.id)) return;
+    const epoch = lifetime.current;
+    setPending(row.id, true);
+    try {
+      const { application, foreign, detail } = await resolveRow(row);
+      if (epoch !== lifetime.current) return;
+      if (foreign) throw new Error("Open the application in its owner's workspace to change the stage.");
+      const updated = await rest.updateApplication(application.id, { stage }, workspaceScope);
+      if (epoch !== lifetime.current) return;
+      includeApplication(updated);
+      if (row.remote) hub.saved(row.remote, updated, !!detail);
+      toast({ tone: "success", text: updated.role + " at " + updated.company + " moved to " + stageLabel(updated.stage) + "." });
+    } catch (failure) {
+      if (epoch === lifetime.current && row.remote) hub.accessFailure(failure);
+      if (epoch === lifetime.current) toast({ tone: "error", text: "Could not change the stage for " + row.company + ". " + String(failure) });
+    } finally { if (epoch === lifetime.current) setPending(row.id, false); }
   }
 
   const backToLibrary = () => {
     setSelected(null);
+    setOpenedDetail(null);
     requestAnimationFrame(() => (origin.current?.isConnected ? origin.current : search.current)?.focus());
   };
-  const shown = useMemo(() => (applications ? filterApplications(applications, q) : null), [applications, q]);
+  const checkingLink = !!workspaceScope && hubRubyConnection === null && !hubRubyLinkError;
+  const shown = visible.length || (applications && !hub.loading && !checkingLink) ? filterApplications(visible, q) : null;
 
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
@@ -252,46 +313,49 @@ export function Applications({
       <DataActivity.Provider value={active && !practicing}><div hidden={practicing} className="prep-library-layout">
         <section className="prep-library" hidden={Boolean(selected)} aria-label="Applications">
           <div className="prep-library-heading">
-            <h1>Interview Tracker {applications && <span aria-hidden="true">{applications.length}</span>}</h1>
-            <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding(true)}>Add application</Button>
+            <h1>Interview Tracker {!q && shown && <span aria-hidden="true">{visible.length}{hub.cursor ? "+" : ""}</span>}</h1>
+            <div className="ui-row-inline">
+              <MockInterviewButton running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />
+              <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding(true)}>Add application</Button>
+            </div>
           </div>
-          <div className="prep-library-tools">
+          <div className="prep-library-tools" data-tour="tracker-views">
             <div className="prep-search">
               <Icon name="search" size={16} />
               <Input ref={search} type="search" aria-label="Search company or role" placeholder="Search company or role" value={q} onChange={(e) => setQ(e.target.value)} />
             </div>
             <SegmentedControl size="sm" label="Tracker view" value={view} onChange={setView} options={[["board", "Board"], ["list", "List"]]} />
-            {conn?.connected && <Button variant="ghost" icon={<Icon name="refresh" size={15} />} onClick={() => setPulling(true)}>Pull from HubRuby…</Button>}
           </div>
-          <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={applications?.length ?
+          {hubRubyLinkError && <Banner tone="warning" title="Could not check the HubRuby connection" action={onRetryHubRubyLink && <Button size="sm" onClick={onRetryHubRubyLink}>Retry connection</Button>}>{hubRubyLinkError}</Banner>}
+          {checkingLink && <p role="status" className="ui-field-hint">Checking the HubRuby connection…</p>}
+          {hub.error && <Banner tone="warning" title="Could not load HubRuby applications" action={<Button size="sm" onClick={hub.retry}>Retry HubRuby</Button>}>{hub.error}</Banner>}
+          {hub.loading && <p role="status" className="ui-field-hint">Loading HubRuby applications…</p>}
+          <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={hubRubyLinkError || checkingLink || hub.error || hub.loading ? null : q.trim() ?
             <EmptyState icon={<Icon name="search" size={28} />} title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
             <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding(true)}>Add application</Button>} />
           }>
             {(list) => view === "board" ? <TrackerBoard applications={list} pending={pendingStages} onMove={(app, stage) => void moveStage(app, stage)}
-              onOpen={(app, button) => { origin.current = button; setSelected(app.id); }}
-              mockAction={app => <MockInterviewButton running={running} iconLabel={`Start mock interview for ${app.role} at ${app.company}`} onStart={() => launchMock(app)} />} />
+              onOpen={(row, button) => void activate(row, "detail", button)}
+              mockAction={app => <MockInterviewButton running={running} iconLabel={`Start mock interview for ${app.role} at ${app.company}`} onStart={() => void activate(app, "mock")} />} />
               : <div className="prep-index">
               <div className="prep-index-labels" aria-hidden="true"><span>Company &amp; role</span><span>Resume</span><span>Stage</span></div>
               <ul aria-label="All applications">{list.map(a => <li key={a.id}>
-                <button type="button" className="prep-index-row" onClick={event => { origin.current = event.currentTarget; setSelected(a.id); }}>
+                <button type="button" className="prep-index-row" disabled={pendingStages.has(a.id)} onClick={event => void activate(a, "detail", event.currentTarget)}>
                   <span className="prep-index-identity">
                     <span className="prep-company-initials" aria-hidden="true">{a.company.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase()}</span>
-                    <span><strong>{a.company}</strong><small>{a.role}</small></span>
+                    <span><strong>{a.company}</strong><small>{a.role}</small>{a.sourceLabel && <small>{a.sourceLabel}</small>}</span>
                   </span>
-                  <span className="prep-index-resume"><Icon name="document" size={15} /><span>{a.resume?.label ?? "No resume attached"}</span></span>
+                  <span className="prep-index-resume"><Icon name="document" size={15} /><span>{a.resumeLabel}</span></span>
                   <span className="prep-index-stage" data-stage={a.stage}>{stageLabel(a.stage)}</span>
                 </button>
-                <MockInterviewButton running={running} iconLabel={`Start mock interview for ${a.role} at ${a.company}`} onStart={() => launchMock(a)} />
+                <MockInterviewButton running={running} iconLabel={`Start mock interview for ${a.role} at ${a.company}`} onStart={() => void activate(a, "mock")} />
               </li>)}</ul>
             </div>}
           </ListState>
-          <div className="prep-default-resume"><span className="prep-default-icon"><Icon name="document" size={21} /></span>
-          <BaseResumeUtility active={active} request={baseResumeRequest} revision={applications?.map(a => a.resume?.label).join("|")} onChanged={reload}
-            action={<MockInterviewButton running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />} />
-          </div>
+          {hub.cursor && !hub.error && <Button size="sm" disabled={hub.loading} onClick={hub.more}>Load more applications</Button>}
         </section>
         {selected && <section className="prep-record" aria-label="Application">
-          <ApplicationView key={selected} id={selected}
+          <ApplicationView key={selected} id={selected} initial={openedDetail?.id === selected ? openedDetail : null}
             stamp={listStamp(applications?.find((a) => a.id === selected))}
             running={running} onMockInterview={launchMock}
             onBack={backToLibrary} onChanged={reload}
@@ -300,7 +364,6 @@ export function Applications({
         </section>}
       </div></DataActivity.Provider>
       <AddApplication open={adding} onOpenChange={setAdding} onAdded={(app) => { void reload(); setSelected(app.id); }} />
-      <PullDialog open={pulling} onOpenChange={setPulling} onPulled={(app) => { void reload(); setSelected(app.id); }} />
     </div>
   );
 }
@@ -452,14 +515,14 @@ export function AddApplication({ open, inline = false, onOpenChange, onAdded, on
 }
 
 /** What the list knows of an application that its open view also shows: when the list reloads
- * (shown again, polled while a pack builds, after a pull) and this changes, the view reloads. */
+ * (shown again, polled while a pack builds, after a source update) and this changes, the view reloads. */
 export function listStamp(a: ApplicationItem | undefined): string {
   if (!a) return "";
   return JSON.stringify([a.updated_at, a.pack?.pack_id ?? null, a.pack?.available ?? null, a.resume?.version_id ?? null, a.resume?.label ?? null, a.resume?.status ?? null, a.career_os?.pulled_at ?? null]);
 }
 
-function ApplicationView({ id, stamp, running, onMockInterview, onBack, onChanged, onDeleted }: {
-  id: string;
+function ApplicationView({ id, initial, stamp, running, onMockInterview, onBack, onChanged, onDeleted }: {
+  id: string; initial: ApplicationDetail | null;
   stamp: string;
   running: boolean;
   onMockInterview: (app: ApplicationDetail) => void;
@@ -467,7 +530,7 @@ function ApplicationView({ id, stamp, running, onMockInterview, onBack, onChange
   onChanged: () => void;
   onDeleted: () => void;
 }) {
-  const [app, setApp] = useState<ApplicationDetail | null>(null);
+  const [app, setApp] = useState<ApplicationDetail | null>(initial);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -475,7 +538,8 @@ function ApplicationView({ id, stamp, running, onMockInterview, onBack, onChange
     try { setApp(await rest.application(id, policy)); setError(null); }
     catch (e) { setError(String(e)); return false; }
   }, [id]);
-  useEffect(() => { void load(); }, [load, stamp]);
+  const loadedStamp = useRef<string | null>(initial ? stamp : null);
+  useEffect(() => { if (loadedStamp.current !== stamp) { loadedStamp.current = stamp; void load(); } }, [load, stamp]);
   usePolling(async () => {
     const status = await rest.catalogStatus();
     if (app?.versions.some(version => status.resumes.find(item => item.id === version.id)?.status !== version.status)) return load(POLL_READ);
@@ -507,7 +571,7 @@ function ApplicationView({ id, stamp, running, onMockInterview, onBack, onChange
       </div>
     </> : !error && <div className="ui-skeleton-list" aria-busy="true"><span className="ui-visually-hidden" role="status">Loading the application…</span></div>}
     <ConfirmDialog open={deleting} onOpenChange={setDeleting} title={`Delete ${app?.company ?? "this application"}?`} confirmLabel="Delete application" onConfirm={async () => { await rest.deleteApplication(id); onDeleted(); }}>
-      Its tailored resumes and its interviews are deleted too.
+      {app?.career_os ? "This deletes the CoRuby copy, its tailored resumes, and its interviews. The application will still appear in Interview Tracker while it is in HubRuby." : "Its tailored resumes and its interviews are deleted too."}
     </ConfirmDialog>
   </div>;
 }

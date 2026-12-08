@@ -276,6 +276,8 @@ class FakeCareerOs:
                 a = d["application"]
                 if q and q not in (a["company"] + " " + a["role"]).lower():
                     continue
+                if request.url.params.get("stage") and request.url.params["stage"] != a["stage"]:
+                    continue
                 items.append({
                     **{k: a[k] for k in ("id", "company", "role", "stage", "source_site", "url",
                                          "created_at", "updated_at")},
@@ -284,7 +286,16 @@ class FakeCareerOs:
                         "base" if d["base_resume"] else "none"),
                     "content_hash": self.hash_of(d),
                 })  # fmt: skip
-            return httpx2.Response(200, json={"items": items, "next_cursor": None})
+            items.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
+            start = int(request.url.params.get("cursor") or 0)
+            end = start + int(request.url.params.get("limit") or 25)
+            return httpx2.Response(
+                200,
+                json={
+                    "items": items[start:end],
+                    "next_cursor": str(end) if end < len(items) else None,
+                },
+            )
         parts = path.strip("/").split("/")
         if parts[0] == "applications" and len(parts) >= 2:
             d = apps.get(parts[1])

@@ -128,7 +128,7 @@ export function WorkspaceMenu({ currentPage, children }: { currentPage?: string;
     };
   }, [id]);
   return <details ref={menuRef} onToggle={fitMenu} className={currentPage ? "workspace-menu rd-page-jump" : "workspace-menu"}>
-    <summary aria-label={currentPage ? `Workspace navigation, current page: ${currentPage}` : "App menu"} title="Workspace navigation" onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} onClick={event => {
+    <summary data-tour={currentPage ? "workspace-navigation" : undefined} aria-label={currentPage ? `Workspace navigation, current page: ${currentPage}` : "App menu"} title="Workspace navigation" onPointerEnter={hover.onPointerEnter} onPointerLeave={hover.onPointerLeave} onClick={event => {
       event.preventDefault(); hover.cancel();
       if (openedByHover.current) openedByHover.current = false;
       else changeOpen(!menuRef.current?.open);
@@ -243,7 +243,7 @@ export function Shell({
     [
       "Preparation",
       [
-        { tab: "applications", label: "Interview Tracker", icon: "briefcase" },
+        { tab: "applications", label: "Tracker", icon: "briefcase" },
         { tab: "work", label: "Work", icon: "work", badge: pending ? <span className="shell-count">{pending}</span> : undefined },
         { tab: "mcp", label: "MCP", icon: "plug" },
       ],
@@ -259,7 +259,7 @@ export function Shell({
 
   const link = (it: NavItem) => (
     <li key={it.tab}>
-      <button type="button" className="shell-link" data-destination={it.tab} aria-label={it.label} aria-description={it.live ? "Session is live" : undefined} aria-current={tab === it.tab ? "page" : undefined} onClick={() => onTab(it.tab)} title={it.label}>
+      <button type="button" className="shell-link" data-destination={it.tab} data-tour={`nav-${it.tab}`} aria-label={it.label} aria-description={it.live ? "Session is live" : undefined} aria-current={tab === it.tab ? "page" : undefined} onClick={() => onTab(it.tab)} title={it.label}>
         <span className="shell-link-icon" aria-hidden="true">
           <Icon name={it.icon} />
           {it.live && <span className="session-live-dot" />}
@@ -269,9 +269,11 @@ export function Shell({
       </button>
     </li>
   );
+  const navigationLinks = groups.map(([group, items]) =>
+    <ul className="shell-nav" key={group} aria-label={group}>{items.map(link)}</ul>);
   const navigation = <nav className="shell-side" aria-label="Main">
-        {groups.map(([group, items]) => <ul className="shell-nav" key={group} aria-label={group}>{items.map(link)}</ul>)}
-      </nav>;
+    {showSidebar ? <div className="shell-page-links" data-tour="workspace-navigation">{navigationLinks}</div> : navigationLinks}
+  </nav>;
   const account = <AccountMenu state={profiles} signedInAs={signedInAs} running={live || callBusy}
     onSwitch={onSwitchProfile} onSignOut={onSignOut ? signOut : undefined} pending={signOutPending}
     describedBy={profileError ? profileAlertId : undefined} />;
@@ -307,7 +309,7 @@ export function Shell({
             </div>
           </div>
           {showSidebar && <aside className="rd-sidebar" aria-label="Workspace navigation">{navigation}{account}</aside>}
-          <div className="workspace-card-body" role="region" aria-label={`${currentPage} workspace`} tabIndex={tab === "start" ? undefined : 0}>
+          <div className="workspace-card-body" data-tour={`page-${tab}`} role="region" aria-label={`${currentPage} workspace`} tabIndex={tab === "start" ? undefined : 0}>
             {(windowError || profileError) && <div className="workspace-notices">
               {windowError && <p className="ui-field-error" role="alert">{windowError}</p>}
               {profileError && <p className="ui-field-error" id={profileAlertId} role="alert">{profileError}</p>}

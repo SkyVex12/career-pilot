@@ -2,6 +2,7 @@
 and pull on demand, pull again after a change, disconnect on both sides. Career-OS is a fake
 answering with the contract fixture's shapes (copilot_api.testing.FakeCareerOs)."""
 
+import asyncio
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,7 @@ from typing import Any
 import pytest
 
 from copilot_api.testing import Api, FakeCareerOs
+from copilot_core.careeros import CareerOsError
 from copilot_core.teststack import MIGRATIONS
 
 pytestmark = pytest.mark.stack
@@ -399,3 +401,348 @@ async def test_legacy_import_labels_upgrade_without_reimport_or_changing_user_la
         assert resumes["base"]["label"] == "Career-OS resume (2026-10-01)"
         assert resumes["versions"][0]["label"] == expected
         assert resumes["versions"][0]["revision_id"] == str(current_revision)
+
+
+async def test_live_tracker_lists_pages_without_copying_then_opens_the_selected_owner(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers, "a1")
+    path = "/v1/career-os/applications"
+    first = (await api.client.get(path, headers=headers, params={"limit": 1})).json()
+    second = (
+        await api.client.get(
+            path, headers=headers, params={"limit": 1, "cursor": first["next_cursor"]}
+        )
+    ).json()
+    assert second["next_cursor"] is None
+    rows = {r["user"]["id"]: r for r in first["items"] + second["items"]}
+    assert set(rows) == {"u1", "u2"}
+    assert all(r["pulled"] is None for r in rows.values())
+    assert not any("/applications/" in call for call in fake.calls)
+    assert (await api.client.get("/v1/applications", headers=headers)).json()["applications"] == []
+    assert api.jobs.sent == []
+
+    route = path + "/app_other_1/open"
+    assert (
+        await api.client.post(route, headers=headers, json={"user_id": "u1"})
+    ).status_code == 404
+    opened = await api.client.post(route, headers=headers, json={"user_id": "u2"})
+    assert opened.status_code == 200, opened.text
+    one = opened.json()
+    assert one["company"] == "Initech"
+    assert (await api.client.get("/v1/applications", headers=headers)).json()["applications"] == []
+    selected = {**headers, "x-copilot-profile": one["profile_id"]}
+    visible = (await api.client.get(path, headers=selected)).json()["items"]
+    assert [(r["id"], r["pulled"]["application_id"]) for r in visible] == [
+        ("app_other_1", one["id"])
+    ]
+    assert (
+        await api.client.get(path, headers=selected, params={"user_id": "u1"})
+    ).status_code == 404
+    other = await api.client.post(
+        path + "/app_acme_1/open", headers=selected, json={"user_id": "u1"}
+    )
+    assert other.status_code == 404
+    fake.admin_users["a1"] = ["u1"]
+    assert (
+        await api.client.post(route, headers=headers, json={"user_id": "u2"})
+    ).status_code == 404
+
+
+async def test_tracker_open_merges_source_changes_and_preserves_local_notes_pairing_and_labels(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    catalog = "/v1/career-os/applications"
+    route = catalog + "/app_acme_1/open"
+    owner = {"user_id": "u1"}
+    first = await api.client.post(route, headers=h, json=owner)
+    assert first.status_code == 200, first.text
+    row = first.json()
+    application_id, resume_id = row["id"], row["resume"]["version_id"]
+    assert len(api.take("resume.extract")) == 1
+    assert len(api.take("pack.build")) == 1
+    files = fake.calls.count("GET /applications/app_acme_1/resume-file")
+    again = await api.client.post(route, headers=h, json=owner)
+    assert again.json()["id"] == application_id
+    assert fake.calls.count("GET /applications/app_acme_1/resume-file") == files
+    assert api.jobs.sent == []
+
+    local_resume = await api.client.post(
+        "/v1/resumes", headers=h, json={"kind": "base", "text": "My local base"}
+    )
+    local_id = local_resume.json()["id"]
+    edited = await api.client.patch(
+        f"/v1/applications/{application_id}",
+        headers=h,
+        json={
+            "stage": "applied",
+            "note": "My private interview note",
+            "resume_version_id": local_id,
+        },
+    )
+    assert edited.status_code == 200
+    renamed = await api.client.patch(
+        f"/v1/resumes/{resume_id}", headers=h, json={"label": "My interview copy"}
+    )
+    assert renamed.status_code == 200
+    remote = fake.apps["u1"]["app_acme_1"]
+    remote["application"].update(
+        company="Acme Labs", role="Staff Engineer", note="Source note", stage="offer"
+    )
+    remote["job_description"]["text"] = "New responsibilities"
+    remote["resume_version"]["text"] += "\nNew project"
+    [projection] = (await api.client.get(catalog, headers=h)).json()["items"]
+    assert projection["pulled"]["changed"]
+    assert projection["pulled"]["tracker"] == {
+        "company": "Acme Labs",
+        "role": "Staff Engineer",
+        "stage": "applied",
+    }
+    refreshed = (await api.client.post(route, headers=h, json=owner)).json()
+    assert refreshed["id"] == application_id
+    assert (refreshed["company"], refreshed["role"], refreshed["jd_text"]) == (
+        "Acme Labs",
+        "Staff Engineer",
+        "New responsibilities",
+    )
+    assert (refreshed["stage"], refreshed["note"], refreshed["resume"]["version_id"]) == (
+        "applied",
+        "My private interview note",
+        local_id,
+    )
+    assert (
+        next(r for r in refreshed["versions"] if r["id"] == resume_id)["label"]
+        == "My interview copy"
+    )
+    assert not (await api.client.get(catalog, headers=h)).json()["items"][0]["pulled"]["changed"]
+    fake.down = True
+    assert (await api.client.get(catalog, headers=h)).status_code == 502
+    assert (await api.client.get(f"/v1/applications/{application_id}", headers=h)).json()[
+        "note"
+    ] == "My private interview note"
+    fake.down = False
+    del fake.apps["u1"]["app_acme_1"]
+    assert (await api.client.get(catalog, headers=h)).json()["items"] == []
+    assert (await api.client.post(route, headers=h, json=owner)).status_code == 404
+    assert (
+        await api.client.get(f"/v1/applications/{application_id}", headers=h)
+    ).status_code == 200
+
+
+async def test_tracker_open_follows_withdrawn_resume_without_losing_manual_pairing_or_history(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    remote = fake.apps["u1"]["app_acme_1"]
+    owner = {"user_id": "u1"}
+    route = "/v1/career-os/applications/app_acme_1/open"
+    first = (await api.client.post(route, headers=h, json=owner)).json()
+    original = first["resume"]["version_id"]
+    saved_version = remote["resume_version"]
+    remote["resume_version"] = None
+    remote["base_resume"] = {"text": "Current HubRuby base résumé", "updated_at": "2026-10-16"}
+    refreshed = (await api.client.post(route, headers=h, json=owner)).json()
+    assert refreshed["resume"]["kind"] == "base"
+    assert refreshed["resume"]["version_id"] != original
+    remote["base_resume"] = None
+    withdrawn = (await api.client.post(route, headers=h, json=owner)).json()
+    assert withdrawn["resume"] is None
+    history = (await api.client.get(f"/v1/resumes/{original}/revisions", headers=h)).json()
+    assert history["revisions"]
+    restored = await api.client.patch(
+        f"/v1/applications/{first['id']}", headers=h, json={"resume_version_id": original}
+    )
+    assert restored.json()["resume"]["manual"]
+    remote["application"]["stage"] = "offer"
+    manual = (await api.client.post(route, headers=h, json=owner)).json()
+    assert manual["resume"]["version_id"] == original
+    remote["resume_version"] = saved_version
+    await api.client.patch(
+        f"/v1/applications/{first['id']}", headers=h, json={"resume_version_id": "auto"}
+    )
+    again = (await api.client.post(route, headers=h, json=owner)).json()
+    assert again["resume"]["version_id"] == original
+    assert not again["resume"]["manual"]
+
+
+@pytest.mark.parametrize("use_base", [False, True])
+async def test_tracker_open_keeps_local_edits_to_the_previously_imported_resume(
+    api: Api,
+    fake: FakeCareerOs,
+    use_base: bool,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    remote = fake.apps["u1"]["app_acme_1"]
+    if use_base:
+        remote["resume_version"] = None
+        remote["base_resume"] = {"text": "Original base", "updated_at": "2026-10-01"}
+    route = "/v1/career-os/applications/app_acme_1/open"
+    owner = {"user_id": "u1"}
+    first = (await api.client.post(route, headers=h, json=owner)).json()
+    version = first["resume"]["version_id"]
+    resume_route = f"/v1/resumes/{version}"
+    edit = await api.client.patch(resume_route, headers=h, json={"text": "My edited résumé"})
+    assert edit.status_code == 200
+    if use_base:
+        remote["base_resume"]["text"] = "Replacement base from the source"
+    else:
+        tailored = remote["resume_version"]
+        assert tailored is not None
+        tailored["text"] = "Replacement tailored résumé from the source"
+    again = (await api.client.post(route, headers=h, json=owner)).json()
+    assert again["resume"]["version_id"] == version
+    assert again["resume"]["source"] == "text"
+    assert (await api.client.get(resume_route, headers=h)).json()["text"] == "My edited résumé"
+
+
+@pytest.mark.parametrize("locally_edited", [False, True])
+async def test_tracker_open_respects_legacy_copies_without_field_fingerprints(
+    api: Api,
+    fake: FakeCareerOs,
+    locally_edited: bool,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    old = await pull(api, h)
+    app_id = uuid.UUID(old["id"])
+    await api.admin.execute(
+        "update app.applications set career_os_baseline=null where id=$1", app_id
+    )
+    if locally_edited:
+        changed = await api.client.patch(
+            f"/v1/applications/{app_id}", headers=h, json={"role": "My interview title"}
+        )
+        assert changed.status_code == 200
+    remote = fake.apps["u1"]["app_acme_1"]["application"]
+    remote.update(company="New source company", role="New source role")
+    result = await api.client.post(
+        "/v1/career-os/applications/app_acme_1/open", headers=h, json={"user_id": "u1"}
+    )
+    assert result.status_code == 200, result.text
+    updated = result.json()
+    assert updated["id"] == old["id"]
+    if locally_edited:
+        assert (updated["company"], updated["role"]) == (old["company"], "My interview title")
+    else:
+        assert (updated["company"], updated["role"]) == ("New source company", "New source role")
+    assert (
+        await api.admin.fetchval(
+            "select jsonb_typeof(career_os_baseline) from app.applications where id=$1", app_id
+        )
+        == "object"
+    )
+
+
+async def test_live_tracker_accepts_the_upstream_opaque_owner_identifier(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    owner = "imported+alex@example.test"
+    fake.admin_users["a1"].append(owner)
+    fake.users[owner] = "Alex"
+    source = fake.apps["u3"].pop("app_hooli_1")
+    source["user"] = {"id": owner, "name": "Alex"}
+    fake.apps[owner] = {"app_hooli_1": source}
+    catalog = "/v1/career-os/applications"
+    [row] = (await api.client.get(catalog, headers=h, params={"user_id": owner})).json()["items"]
+    assert row["user"]["id"] == owner
+    opened = await api.client.post(
+        f"{catalog}/{row['id']}/open", headers=h, json={"user_id": owner}
+    )
+    assert opened.status_code == 200, opened.text
+
+
+async def test_live_tracker_unmapped_delegate_cannot_browse_admins_other_owners(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    opened = await pull(api, h, "app_other_1")
+    delegated = {**h, "x-copilot-profile": opened["profile_id"]}
+    # A local membership and its records survive disconnection of the upstream owner.
+    await api.admin.execute(
+        "delete from app.external_workspace_links where provider='career_os' and external_id='u2'"
+    )
+    assert (await api.client.get("/v1/applications", headers=delegated)).status_code == 200
+    before = len(fake.calls)
+    catalog = "/v1/career-os/applications"
+    assert (await api.client.get(catalog, headers=delegated)).status_code == 404
+    denied = await api.client.post(
+        catalog + "/app_acme_1/open", headers=delegated, json={"user_id": "u1"}
+    )
+    assert denied.status_code == 404
+    assert len(fake.calls) == before
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_live_tracker_drops_late_results_for_a_replaced_link(
+    api: Api,
+    fake: FakeCareerOs,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: bool,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    client = api.svc.career_os
+    assert client is not None
+    started, release = asyncio.Event(), asyncio.Event()
+    search = client.search
+
+    async def delayed(token: str, params: dict[str, str]) -> dict[str, Any]:
+        result = await search(token, params)
+        started.set()
+        await asyncio.wait_for(release.wait(), 10)
+        if refused:
+            raise CareerOsError(401, "Old token revoked")
+        return result
+
+    monkeypatch.setattr(client, "search", delayed)
+    catalog = "/v1/career-os/applications"
+    pending = asyncio.create_task(api.client.get(catalog, headers=h))
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        assert (await api.client.delete("/v1/career-os/connection", headers=h)).status_code == 204
+        await connect(api, fake, h, "u1")
+    finally:
+        release.set()
+    assert (await pending).status_code == 409
+    connection = (await api.client.get("/v1/career-os/connection", headers=h)).json()
+    assert connection["connected"]
+    assert connection["user"]["id"] == "u1"
+
+
+async def test_simultaneous_tracker_opens_share_one_local_application_and_one_set_of_work(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    uid, h = api.user()
+    await connect(api, fake, h)
+    api.process_accepted_work = False
+    route = "/v1/career-os/applications/app_acme_1/open"
+    results = await asyncio.gather(
+        *(api.client.post(route, headers=h, json={"user_id": "u1"}) for _ in range(2))
+    )
+    assert [r.status_code for r in results] == [200, 200]
+    assert results[0].json()["id"] == results[1].json()["id"]
+    assert (
+        await api.admin.fetchval("select count(*) from app.applications where user_id=$1", uid) == 1
+    )
+    assert (
+        await api.admin.fetchval("select count(*) from app.resume_versions where user_id=$1", uid)
+        == 1
+    )
+    jobs = await api.admin.fetch(
+        "select job_type from app.operations where user_id=$1 order by job_type", uid
+    )
+    assert [row["job_type"] for row in jobs] == ["pack.build", "resume.extract"]
