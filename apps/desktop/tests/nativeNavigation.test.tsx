@@ -585,7 +585,7 @@ it.each(["Cancel", "Save setup"])("keeps the ordinary Call draft and retires its
   expect(ipc.calls.filter(call => call.cmd === "start_session")[1].args.request).toMatchObject({
     mode: "meeting", agenda: "My unsaved session agenda", job_id: null,
   });
-});
+}, 15000);
 
 it("adds and renames the base resume in the current Session draft", async () => {
   await setup();

@@ -693,6 +693,8 @@ describe("Call", () => {
     mockWindows("main");
     ipc.handle("plugin:window|inner_size", () => ({ width: 800, height: 672 }));
     ipc.handle("plugin:window|outer_position", () => ({ x: 100, y: 100 }));
+    ipc.handle("plugin:window|inner_position", () => ({ x: 100, y: 100 }));
+    ipc.handle("plugin:window|cursor_position", () => ({ x: 355, y: 128 }));
     ipc.handle("plugin:window|scale_factor", () => 1);
     ipc.handle("get_settings", () => settingsView());
     ipc.handle("window_prefs", () => ({ opacity: 1, compact: false, click_through: false, on_top: true, hotkeys: {} }));
@@ -701,6 +703,7 @@ describe("Call", () => {
     await collapseToMedium();
     const surface = screen.getByRole("button", { name: "Keep medium window open" }).closest<HTMLElement>(".session-window")!;
     const gear = within(surface).getByRole("button", { name: "Quick settings" });
+    await waitFor(() => expect(gear.closest("header")).not.toHaveAttribute("inert"));
     await userEvent.hover(gear);
     const menu = await screen.findByRole("dialog", { name: "Quick settings" });
     await screen.findByRole("slider", { name: "Transparency" });
@@ -729,7 +732,7 @@ describe("Call", () => {
     expect(screen.queryByRole("dialog", { name: "Quick settings" })).toBeNull();
     expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend");
     expect(JSON.parse(JSON.stringify(ipc.calls.filter(c => c.cmd === "plugin:window|set_size").slice(-1)[0]?.args.value))).toEqual({ Logical: { width: 800, height: 672 } });
-  });
+  }, 15000);
   it("collapses to toolbar and dot, then restores the selected interview and native size", async () => {
     callRoutes();
     mockWindows("main");

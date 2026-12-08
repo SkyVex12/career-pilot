@@ -129,8 +129,6 @@ jobs:
           path: ${{ runner.temp }}/workspace-layout
           if-no-files-found: warn
           retention-days: 14
-      - name: Frontend and packaging tests
-        run: pnpm --filter @copilot/desktop test
       - name: Check native bridge syntax and macOS 13 availability
         run: |
           sdk="$(xcrun --sdk macosx --show-sdk-path)"
@@ -166,6 +164,8 @@ jobs:
         working-directory: apps/desktop
         timeout-minutes: 25
         run: python3 scripts/macos-updater-smoke.py
+      - name: Frontend and packaging tests
+        run: pnpm --filter @copilot/desktop test
       - name: Configure bundle and updater
         working-directory: apps/desktop
         env:
