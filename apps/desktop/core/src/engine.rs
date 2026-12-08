@@ -74,6 +74,7 @@ pub struct Engine {
     client: ClientHandle,
     audio: Mutex<Option<AudioThread>>,
     captures_audio: bool,
+    pub recording_audio: Arc<crate::audio::recording::RecordingAudio>,
     latency: Arc<Mutex<LatencyTracker>>,
     levels: Arc<Mutex<Levels>>,
     completion: watch::Receiver<Option<StopReason>>,
@@ -101,13 +102,16 @@ impl Engine {
         duration: FrameDuration,
     ) -> Result<Arc<Self>, CaptureError> {
         let captures_audio = !config.start.no_call;
+        let recording_audio = Arc::new(crate::audio::recording::RecordingAudio::default());
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let (client, task) = client::spawn(config, tokens, events_tx);
         let latency = Arc::new(Mutex::new(LatencyTracker::default()));
         let session_id = Arc::new(Mutex::new(None));
         // Audio thread: frames to the client, speech edges to the UI and the latency tracker.
         let audio_thread = if captures_audio {
-            let pipeline = Pipeline::with_frame_duration(audio.aec, audio.them_vad, audio.me_vad, duration);
+            let mut pipeline =
+                Pipeline::with_frame_duration(audio.aec, audio.them_vad, audio.me_vad, duration);
+            pipeline.recording = Some(recording_audio.clone());
             let audio_client = client.clone();
             let latency = latency.clone();
             let sink = sink.clone();
@@ -186,6 +190,7 @@ impl Engine {
             client,
             audio: Mutex::new(audio_thread),
             captures_audio,
+            recording_audio,
             latency,
             levels,
             completion,
@@ -267,21 +272,28 @@ impl Engine {
     /// "Coding mode"). Its first word is timed from now, as a forced question's is.
     pub async fn screenshot(
         &self,
+        session_id: Uuid,
         question_id: Uuid,
         images: Vec<ScreenImage>,
+        question: Option<String>,
         answer_mode: AnswerMode,
         language: Option<String>,
-    ) {
+    ) -> bool {
         self.latency.lock().unwrap().on_force(Instant::now());
         let language = language.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
-        self.send(ClientMessage::Screenshot(Screenshot {
-            images,
-            question_id: Some(question_id),
-            answer_mode: Some(answer_mode),
-            language,
-            default_language: None,
-        }))
-        .await;
+        self.client
+            .send_for_session(
+                session_id,
+                ClientMessage::Screenshot(Screenshot {
+                    images,
+                    question,
+                    question_id: Some(question_id),
+                    answer_mode: Some(answer_mode),
+                    language,
+                    default_language: None,
+                }),
+            )
+            .await
     }
 
     pub async fn expand(&self, question_id: Uuid) {

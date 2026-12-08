@@ -243,7 +243,7 @@ export function Shell({
     [
       "Preparation",
       [
-        { tab: "applications", label: "Applications", icon: "briefcase" },
+        { tab: "applications", label: "Interview Tracker", icon: "briefcase" },
         { tab: "work", label: "Work", icon: "work", badge: pending ? <span className="shell-count">{pending}</span> : undefined },
         { tab: "mcp", label: "MCP", icon: "plug" },
       ],

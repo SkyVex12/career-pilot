@@ -3131,10 +3131,11 @@ class Session:
             answer_mode=msg.answer_mode or "interview",
             language=msg.language,
             default_language=msg.default_language or s.screen_default_language,
+            question=(msg.question or "").strip() or None,
         )
         q = Question(
             qid=qid,
-            text=screen.summary(None),
+            text=ask.question or screen.summary(None),
             qtype="coding",
             confidence=1.0,
             addressed=True,

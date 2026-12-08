@@ -48,6 +48,7 @@ pub struct Pipeline {
     me_framer: SpeechFramer,
     tick: u64,
     me_clean: Vec<f32>,
+    pub(crate) recording: Option<Arc<super::recording::RecordingAudio>>,
 }
 
 impl Pipeline {
@@ -69,6 +70,7 @@ impl Pipeline {
             me_framer: SpeechFramer::with_frame_duration(CHANNEL_ME, duration),
             tick: 0,
             me_clean: vec![0.0; TICK_SAMPLES],
+            recording: None,
         }
     }
 
@@ -80,6 +82,9 @@ impl Pipeline {
         let mut out = TickOutput::default();
         self.me_clean.copy_from_slice(me);
         self.aec.process(them, &mut self.me_clean);
+        if let Some(recording) = &self.recording {
+            recording.push(them, &self.me_clean);
+        }
 
         let them_events = self.them_vad.push(them);
         out.frames.extend(self.them_framer.push(&to_i16(them), &them_events));

@@ -18,6 +18,7 @@ import { CalendarSetupLayout } from "./CalendarSetupLayout";
 import type { SessionMcpContext } from "./PersonalAI";
 import { InterviewDocuments } from "./InterviewDocuments";
 import { CallTypePicker } from "./CallTypePicker";
+import { SessionTutorialTip, type SessionTutorial } from "./SessionTutorial";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
 import { useInterviewMinutesExhausted } from "./Wallet";
@@ -126,6 +127,7 @@ export interface CallProps {
   onApplications?: (applicationId?: string) => void;
   onWork?: () => void;
   onMcpContextChange?: (context: SessionMcpContext) => void;
+  tutorial?: SessionTutorial;
   onHistory?: () => void;
   onOpenLive: (live: LiveSession) => Promise<void>;
   /** An interview to start a call for, chosen elsewhere (Applications' "Start"). */
@@ -285,7 +287,7 @@ function Step({ n, done, title, doneText, disabled, children }: { n: number; don
 
 // --- Ready and live -----------------------------------------------------------------------------
 
-function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings, onSettingsSaved, onSettings, onResumes, onWork, onMcpContextChange, onOpenLive, preset, claimCalendarStart, onCalendarEditDone, calendarWorkspace, newAppointmentDraft, onAppointmentDraft, active = true }: CallProps) {
+function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings, onSettingsSaved, onSettings, onResumes, onWork, onMcpContextChange, onOpenLive, preset, claimCalendarStart, onCalendarEditDone, calendarWorkspace, newAppointmentDraft, onAppointmentDraft, tutorial, active = true }: CallProps) {
   const editor = preset?.calendarEdit;
   const local = editor?.provider === "coruby";
   const creating = Boolean(local && editor?.creating);
@@ -519,8 +521,11 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const formatName = answerStyle === "bullets" ? "Bullets" : "Paragraphs";
   const preferenceSummary = [languageName, formatName, guests.length > 0 ? `${guests.length} assistant${guests.length === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ");
   const full = Boolean(editor) || mini.mode === "full";
+  const tourStep = active && full && !editor && !busy && !joining ? tutorial?.step : null;
+  const touring = Boolean(tourStep && tourStep !== "welcome");
+  const tutorialTip = tourStep && tutorial ? <SessionTutorialTip step={tourStep} tutorial={tutorial} work={atWork} /> : null;
   const startButton = <Button className="session-start" variant="primary" loading={busy}
-    disabled={interviewBlocked || joining || documentsPending || addingApplication} onClick={startFromButton}>
+    disabled={touring || interviewBlocked || joining || documentsPending || addingApplication} onClick={startFromButton}>
     {interviewBlocked ? "No minutes left" : "Start session"}<Icon name="arrow" size={full ? 17 : 16} />
   </Button>;
   const canSave = !addingApplication && (creating || languageReady) && (!local || !!slot) && (!atWork ? !target || Boolean(application) : !employerId || Boolean(employer));
@@ -532,6 +537,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   </div>;
   const selection = <div className="call-context-top">
     <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
+    {tourStep === "type" && tutorialTip}
     <div className="call-context-selection">
       {atWork ? <>
         <div className="call-row call-company-row">
@@ -634,7 +640,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       {mini.mode === "toolbar" && <>{startButton}
         <WorkspaceQuickSettings running={running} sessionId={session.sessionId} compact open={mini.menuOpen} onOpenChange={open => { void mini.setMenuOpen(open); }} /></>}
     </header>
-    <NotificationVisibility.Provider value={full && !mini.busy}><section className={editor ? "call-design ss-calendar" : "call-design rd-setup ss-launcher"} hidden={!full}>
+    <NotificationVisibility.Provider value={full && !mini.busy}><section className={editor ? "call-design ss-calendar" : "call-design rd-setup ss-launcher"} data-tutorial={tourStep ?? undefined} hidden={!full}>
       {editingJd && detail ? <CallJdEditor app={detail} onBack={() => setEditingJd(false)} onSaved={savedDetail} /> : editor ? <CalendarSetupLayout
         title={local ? "Edit scheduled session" : editor.title || "Event setup"}
         source={calendarEditorSource(editor)} isLocal={local} creating={creating}
@@ -650,10 +656,12 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
         <h1 className="ui-visually-hidden">Session setup</h1>
         <div className="ss-scroll">
           {notices}
+          {tourStep === "welcome" && tutorialTip}
           <div className="ss-essentials">
             <section className="ss-selection" aria-label="Session context">
               <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name={atWork ? "work" : "briefcase"} size={22} /></span>Session context</h2>
               {selection}
+              {tourStep === "context" && tutorialTip}
             </section>
             <section className="ss-audio" aria-label="Audio setup">
               <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name="headphones" size={22} /></span>Audio setup</h2>
@@ -667,6 +675,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
               <div className="rd-context-group-body">{preferences}</div>
             </details>
           </div>
+          {(tourStep === "start" || tourStep === "preview") && tutorialTip}
         </div>
         <footer className="ss-footer">
           {transcript}

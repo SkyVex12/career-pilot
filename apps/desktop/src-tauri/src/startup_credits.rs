@@ -92,11 +92,18 @@ impl StartupCredits {
     }
 
     pub(crate) fn begin_change(&self, secrets: &dyn SecretStore) -> u64 {
+        self.begin_change_if(None, secrets).unwrap()
+    }
+
+    pub(crate) fn begin_change_if(&self, expected: Option<u64>, secrets: &dyn SecretStore) -> Option<u64> {
         let mut login = self.login.lock().unwrap();
+        if expected.is_some_and(|revision| login.pending != 0 || login.revision != revision) {
+            return None;
+        }
         login.revision += 1;
         login.pending += 1;
         let _ = secrets.delete(KEY);
-        login.revision
+        Some(login.revision)
     }
 
     pub(crate) fn finish_change(&self) -> Option<u64> {

@@ -102,6 +102,7 @@ describe("Applications", () => {
   it("lists every stage, filters by words, and opens the selected application", async () => {
     appRoutes();
     wrap(<Applications />);
+    await userEvent.click(screen.getByRole("radio", { name: "List" }));
     const list = await screen.findByRole("list", { name: "All applications" });
     expect(within(list).getAllByRole("listitem")).toHaveLength(2);
     await userEvent.type(screen.getByRole("searchbox", { name: "Search company or role" }), "lum");
@@ -356,6 +357,13 @@ describe("Work", () => {
 // --- Settings ---------------------------------------------------------------------------------
 
 describe("Settings", () => {
+  it("opens this profile's recordings folder even after a History entry has been deleted", async () => {
+    ipc.handle("recording_open_folder", () => null);
+    wrap(<SettingsScreen view={settingsView({ ready: true })} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />);
+    await userEvent.click(screen.getByRole("button", { name: "Open recordings folder" }));
+    expect(ipc.calls.some(call => call.cmd === "recording_open_folder")).toBe(true);
+  });
+
   it("puts concise help beside setting titles and keeps the controls directly usable", async () => {
     wrap(<SettingsScreen view={settingsView()} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />);
     expect(screen.queryByRole("button", { name: /^(Details|Hide details)$/ })).not.toBeInTheDocument();
@@ -976,7 +984,7 @@ describe("accessibility", () => {
     const screensToCheck: [string, ReactNode, () => Promise<unknown>][] = [
       ["Session", <CallScreen {...callProps()} />, () => screen.findByRole("combobox", { name: "Application" })],
       ["Session setup", <CallScreen {...callProps({ tokenSet: false, careerOs: null })} />, () => screen.findByRole("heading", { name: "Get ready for your first session" })],
-      ["Applications", <Applications />, () => screen.findByRole("list", { name: "All applications" })],
+      ["Applications", <Applications />, () => screen.findByRole("group", { name: "Application board" })],
       ["Resumes", <Resumes />, () => screen.findByText("Northwind v2")],
       ["Work", <Work />, () => screen.findByRole("tab", { name: "Work log" })],
       ["Settings", <SettingsScreen view={settingsView()} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />, () => screen.findByRole("navigation", { name: "Settings sections" })],

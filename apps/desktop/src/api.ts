@@ -79,7 +79,7 @@ export interface Settings {
   click_through_off_hotkey: string;
   opacity_up_hotkey: string;
   opacity_down_hotkey: string;
-  /** Coding mode: a shot of the window in front into the tray, and the tray sent to be solved. */
+  /** Add a screenshot to the tray, then send its images as one question. */
   add_shot_hotkey: string;
   solve_hotkey: string;
   /** Coding mode's answer mode and the language picked for the code ("" lets the screen decide);
@@ -153,7 +153,8 @@ export interface ShotView {
   height: number;
   title: string | null;
   bytes: number;
-  source: "window" | "monitor";
+  source: "window" | "monitor" | "attachment";
+  attachment_session?: string | null;
   capture_ms: number;
   encode_ms: number;
 }
@@ -337,6 +338,7 @@ export function onUpdate(handler: (u: UpdateState) => void): Promise<UnlistenFn>
 }
 
 export const api = {
+  openRecordingsFolder: () => invoke<void>("recording_open_folder"),
   getSettings: () => invoke<SettingsView>("get_settings"),
   wakeServer: () => invoke<void>("wake_server"),
   updateStatus: () => invoke<UpdateState>("update_status"),
@@ -386,7 +388,7 @@ export const api = {
         headers: { "x-api-path": encodeURIComponent(path), "x-file-name": encodeURIComponent(file.name) },
       }),
     ),
-  deleteAccount: () => invoke<{ status: string }>("delete_account"),
+  deleteAccount: () => invoke<{ status: string; sign_out_error?: string }>("delete_account"),
   startSession: (request: StartRequest) => invoke<void>("start_session", { request }),
   /** `summarize: false` keeps the transcript only, with no post-call outputs. */
   endSession: (summarize = true) => invoke<void>("end_session", { summarize }),
@@ -407,10 +409,16 @@ export const api = {
   /** End the profile's running call wherever it runs; `profile` is the app's (null: "Me"). */
   endLiveSession: (sessionId: string, profile: string | null) => invoke<string>("end_live_session", { sessionId, profile }),
   forceQuestion: (text: string | null) => invoke<void>("force_question", { text }),
-  /** Coding mode: a shot of the window in front into the tray; Solve sends the tray (or one new
-   * shot) as one problem; the tray's shots; take one out; the answer mode and language. */
-  codingAddShot: () => invoke<void>("coding_add_shot"),
-  codingSolve: () => invoke<void>("coding_solve"),
+  /** Capture a screenshot or import an image into the current session's tray. */
+  codingAddShot: (windowOnly: boolean, sessionId: string | null) => invoke<void>("coding_add_shot", { windowOnly, sessionId }),
+  codingAttachImage: async (file: File, sessionId: string) => {
+    if (file.size > 16 * 1024 * 1024) throw new Error("Choose an image of 16 MB or less.");
+    await invoke<void>("coding_attach_image", new Uint8Array(await file.arrayBuffer()), {
+      headers: { "x-session-id": sessionId, "x-file-name": encodeURIComponent(file.name || "Pasted image") },
+    });
+  },
+  codingSolve: (question: string | null, shotIds: number[], sessionId: string | null) =>
+    invoke<void>("coding_solve", { question, shotIds, sessionId }),
   codingShots: () => invoke<ShotView[]>("coding_shots"),
   /** The shots of the last problems sent, by question, for their cards. */
   codingSentShots: () => invoke<SentShots[]>("coding_sent_shots"),

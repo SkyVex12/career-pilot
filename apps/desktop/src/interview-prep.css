@@ -29,7 +29,7 @@
   }
   & .prep-library-heading, & .prep-library-tools { justify-content: space-between; }
   & .prep-library-heading { flex-wrap: wrap; }
-  & .prep-library-heading h2 {
+  & .prep-library-heading h1 {
     display: flex;
     align-items: baseline;
     gap: 8px;
@@ -40,7 +40,7 @@
     letter-spacing: -.04em;
     font-weight: 650;
   }
-  & .prep-library-heading h2 > span {
+  & .prep-library-heading h1 > span {
     color: var(--text-3);
     font-size: var(--text-md);
     font-weight: 500;

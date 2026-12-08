@@ -64,6 +64,53 @@ fn params() -> StartParams {
         no_call: true,
     }
 }
+#[tokio::test]
+async fn session_scoped_send_waits_for_a_live_matching_socket() {
+    use copilot_protocol::{ClientMessage, QuestionForce};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let sid = Uuid::now_v7();
+    let (started, started_rx) = oneshot::channel();
+    let (release, ready) = oneshot::channel::<()>();
+    let server = OwnedTask::new(tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("session.start"));
+        started.send(()).unwrap();
+        ready.await.unwrap();
+        let message = serde_json::json!({"type":"session.ready","seq":1,"session_id":sid,"server_time":"2026-12-07T12:00:00Z","limits":{"max_minutes":60}});
+        ws.send(Message::text(message.to_string())).await.unwrap();
+        let first = ws.next().await.unwrap().unwrap();
+        assert!(first.to_text().unwrap().contains("accepted question"));
+        let _ = ws.next().await;
+    }));
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let (handle, client) = client::spawn(ClientConfig::new(url, params()), Arc::new(Tokens), tx);
+    let client = OwnedTask::new(client);
+    let ask = |text: &str| {
+        ClientMessage::QuestionForce(QuestionForce { text: Some(text.into()), kind: None, note_id: None })
+    };
+    tokio::time::timeout(Duration::from_secs(3), started_rx).await.unwrap().unwrap();
+    assert!(!handle.send_for_session(sid, ask("too soon")).await);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, ClientEvent::Connection(ConnectionState::Live { .. })) {
+                return;
+            }
+        }
+        panic!("session did not connect");
+    })
+    .await
+    .unwrap();
+    assert!(!handle.send_for_session(Uuid::now_v7(), ask("wrong session")).await);
+    assert!(handle.send_for_session(sid, ask("accepted question")).await);
+    handle.command(Command::Shutdown).await;
+    client.finish(Duration::from_secs(3)).await;
+    server.finish(Duration::from_secs(3)).await;
+}
+
 async fn scenario(
     stop: bool,
     error: Option<(&'static str, bool)>,

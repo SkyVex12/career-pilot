@@ -273,6 +273,7 @@
   #root .rd-sidebar .shell-link-text, #root .rd-sidebar .rd-account-caption {
     display:block; flex:none; overflow:visible; font-size:calc(12px * var(--app-text-scale, 1)); line-height:1.5; white-space:nowrap;
   }
+  #root .rd-sidebar [data-destination="applications"] .shell-link-text { max-width:100%; white-space:normal; line-height:1.15; }
   #root .rd-sidebar .rd-account-identity { flex-direction:column; gap:2px; }
   #root .rd-sidebar .rd-account-name, #root .rd-sidebar .rd-account-identity > svg { display:none; }
   #root .rd-sidebar .rd-account-caption { font-weight:500; }

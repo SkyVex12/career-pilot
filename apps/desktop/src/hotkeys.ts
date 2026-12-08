@@ -22,7 +22,7 @@ export const HOTKEYS: { key: keyof Settings; action: HotkeyAction; label: string
     key: "add_shot_hotkey",
     action: "add_shot",
     label: "Coding: add a shot",
-    hint: "The window in front, into the tray. Scroll or switch files and add more, up to 6.",
+    hint: isMac() ? "Adds the front window to the image tray." : "Adds the full display containing the front window to the image tray. Use + to capture a single window.",
   },
   { key: "solve_hotkey", action: "solve", label: "Coding: solve", hint: "Sends the tray's shots as one problem; with none, takes one first." },
 ];

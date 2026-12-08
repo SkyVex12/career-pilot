@@ -112,10 +112,10 @@ describe("a screenshot's card", () => {
     await waitFor(() => expect(card.querySelector(".pass-deep .code-block")).not.toBeNull());
   });
 
-  it("shows the shots it was asked with, and one opens large on a click", async () => {
+  it.each([["s7", "Screen"], ["s8", "What changed in this image?"]])("shows the shots on card %s before the reading arrives, and opens one on click", async (questionId, text) => {
     n = 0;
-    ipc.handle("coding_sent_shots", () => [{ question_id: "s7", shots: [shot(7, "Problem - Chrome"), shot(8, "main.c")] }]);
-    overlay([srv({ type: "question.detected", question_id: "s7", text: "Screen", question_type: "coding", confidence: 1, speculative: false })]);
+    ipc.handle("coding_sent_shots", () => [{ question_id: questionId, shots: [shot(7, "Problem - Chrome"), shot(8, "main.c")] }]);
+    overlay([srv({ type: "question.detected", question_id: questionId, text, question_type: "coding", confidence: 1, speculative: false })]);
     const card = await screen.findByRole("article");
     const strip = await within(card).findByRole("list", { name: "Shots sent" });
     const second = within(strip).getByRole("button", { name: "Shot 2: main.c" });

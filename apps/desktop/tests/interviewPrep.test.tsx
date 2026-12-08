@@ -110,7 +110,7 @@ describe("Interview prep workspace", () => {
     routes(); wrap();
     const application = await openApplication();
     expect(application.getByRole("heading", { name: "Backend engineer" })).toBeVisible();
-    expect(screen.getByRole("heading", { name: "Interview prep" })).toHaveClass("ui-visually-hidden");
+    expect(screen.getByRole("heading", { name: "Interview Tracker" })).toHaveClass("ui-visually-hidden");
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
     expect(application.getByRole("heading", { name: "Resume" })).toBeInTheDocument();
     expect(application.getByText("Northwind backend.pdf")).toBeInTheDocument();
@@ -124,8 +124,37 @@ describe("Interview prep workspace", () => {
     expect(screen.queryByRole("menuitem", { name: /Schedule interview/ })).not.toBeInTheDocument();
     await userEvent.keyboard("{Escape}");
     await userEvent.click(application.getByRole("button", { name: "Applications" }));
-    expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Northwind backend.pdf")).toBeInTheDocument();
+    expect(within(screen.getByRole("group", { name: "Application board" })).getByText("Northwind backend.pdf")).toBeInTheDocument();
   });
+  it("opens on the board, moves existing applications by stage, and retains the searchable list", async () => {
+    const state = routes();
+    state.set({ ...state.get(), career_os: { application_id: "external-1", pulled_at: "", content_hash: null } });
+    wrap();
+    const application = await screen.findByRole("button", { name: "Northwind Backend engineer" });
+    expect(screen.getByRole("radio", { name: "Board" })).toBeChecked();
+    expect(within(screen.getByRole("region", { name: "Applied" })).getByText("From HubRuby")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Offer" })).not.toContainElement(application);
+    await userEvent.click(screen.getByRole("combobox", { name: "Stage for Backend engineer at Northwind" }));
+    await userEvent.click(screen.getByRole("option", { name: "Offer" }));
+    const offer = within(screen.getByRole("region", { name: "Offer" }));
+    expect(await offer.findByRole("button", { name: "Northwind Backend engineer" })).toBeVisible();
+    expect(ipc.apiCalls("PATCH").map(({ path, body }) => ({ path, body }))).toEqual([{ path: "/applications/a1", body: { stage: "offer" } }]);
+    await userEvent.click(screen.getByRole("radio", { name: "List" }));
+    expect(within(screen.getByRole("list", { name: "All applications" })).getByText("Offer")).toBeVisible();
+    await userEvent.type(screen.getByRole("searchbox"), "No match");
+    expect(screen.getByRole("heading", { name: "No applications match" })).toBeVisible();
+  });
+
+  it("keeps a card in its original stage after a failed move and allows retry", async () => {
+    routes(); wrap();
+    const failure = () => { throw new Error("Save failed"); };
+    ipc.api("PATCH", /^\/applications\/a1$/, failure);
+    await userEvent.click(await screen.findByRole("combobox", { name: "Stage for Backend engineer at Northwind" }));
+    await userEvent.click(screen.getByRole("option", { name: "Interviewing" }));
+    expect(await screen.findByText(/Could not change the stage/)).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "Applied" })).getByRole("combobox")).toBeEnabled();
+  });
+
   it("changes the paired resume inside the application and refreshes its summary", async () => {
     routes(); wrap(); await openApplication();
     await userEvent.click(await screen.findByRole("button", { name: "Change resume" }));

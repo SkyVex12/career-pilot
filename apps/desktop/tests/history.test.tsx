@@ -700,6 +700,34 @@ describe("A call's detail", () => {
     ...over,
   });
 
+  it("plays a device recording before the transcript or summary is available", async () => {
+    ipc.api("GET", /^\/sessions\/s1$/, () => pending());
+    const clip = { id: "clip-1", session_id: "s1", mode: "screen", started_at_ms: Date.now(), duration_ms: 65000, size_bytes: 45000 };
+    ipc.handle("recording_list", () => [clip]);
+    render(<ToastProvider><SessionDetail sessionId="s1" /></ToastProvider>);
+    await userEvent.click(screen.getByRole("tab", { name: "Recordings" }));
+    expect(await screen.findByText("Screen and audio")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(ipc.calls).toContainEqual({ cmd: "recording_open", args: { sessionId: "s1", id: clip.id } });
+    await userEvent.click(screen.getByRole("button", { name: "Show in folder" }));
+    expect(ipc.calls).toContainEqual({ cmd: "recording_reveal", args: { sessionId: "s1", id: clip.id } });
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete recording" }));
+    expect(await screen.findByText("No recordings on this device")).toBeVisible();
+    expect(ipc.apiCalls("DELETE")).toHaveLength(0);
+  });
+
+  it("loads recordings for a session with transcript retention off", async () => {
+    ipc.api("GET", /^\/sessions\/s1$/, () => ready({ store_transcript: false }));
+    ipc.handle("recording_list", () => []);
+    render(<ToastProvider><SessionDetail sessionId="s1" /></ToastProvider>);
+    await screen.findByText("Summary text.");
+    expect(screen.queryByRole("tab", { name: "Transcript" })).toBeNull();
+    await userEvent.click(screen.getByRole("tab", { name: "Recordings" }));
+    expect(await screen.findByText("No recordings on this device")).toBeVisible();
+    expect(ipc.apiCalls().some(c => c.path.endsWith("/replay"))).toBe(false);
+  });
+
   it("waiting: says what it waits for", () => {
     ipc.api("GET", /^\/sessions\/s1$/, () => pending());
     render(<SessionDetail sessionId="s1" />);

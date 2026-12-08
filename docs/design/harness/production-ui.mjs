@@ -38,7 +38,7 @@ const calendar = sequence(details("Meeting preparation"), async p => {
   await p.locator(".calendar-connections").scrollIntoViewIfNeeded();
 });
 const ask = sequence(nav("Work context"), async p => p.getByRole("button", { name: "Ask a question", exact: true }).first().click());
-const practice = sequence(nav("Interview prep"), async p => p.getByRole("button", { name: "Practice interview", exact: true }).first().click());
+const practice = sequence(nav("Interview Tracker"), async p => p.getByRole("button", { name: "Practice interview", exact: true }).first().click());
 const scenes = [
   ["call-start", "", null],
   ["call-language", "", sequence(details("Customize"), openSelect("Language"))],
@@ -58,7 +58,7 @@ const scenes = [
   ["settings-audio", "", sequence(settings, async p => p.getByRole("button", { name: "Audio", exact: true }).click())],
   ["settings-account", "", sequence(settings, async p => p.getByRole("button", { name: "Account", exact: true }).click())],
   ["settings-shortcuts", "", sequence(settings, async p => p.getByRole("button", { name: "Shortcuts", exact: true }).click())],
-  ["interview-prep", "", nav("Interview prep")],
+  ["interview-prep", "", nav("Interview Tracker")],
   ["work-context", "", nav("Work context")],
   ["past-calls", "", nav("Past calls")],
   ["ask", "", ask],
@@ -73,7 +73,7 @@ const scenes = [
   })],
   ["personal-ai", "", sequence(nav("Work context"), details("Context from my AI"))],
   ...["empty", "error", "loading", "long"].flatMap(state => [
-    [`interview-prep-${state}`, `?data=${state}`, nav("Interview prep"), true],
+    [`interview-prep-${state}`, `?data=${state}`, nav("Interview Tracker"), true],
     [`work-context-${state}`, `?data=${state}`, nav("Work context"), true],
     [`past-calls-${state}`, `?data=${state}`, nav("Past calls"), true],
   ]),

@@ -20,6 +20,7 @@ import { calendarReminderAction } from "./interviewReminders";
 import { appointmentForm, type AppointmentForm } from "./AppointmentFields";
 import type { CalendarSlot } from "./calendarEvents";
 import { CallScreen, type CallPreset } from "./CallScreen";
+import { useSessionTutorial } from "./SessionTutorial";
 import { GuestInvitationProvider } from "./GuestInvitations";
 import { prepareForRealCall } from "./practiceAudio";
 import { holdSessionNotifications, useSessionNotificationQuiet } from "./sessionNotificationQuiet";
@@ -164,6 +165,11 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     setBaseResumeRequest(0);
   }, [session.running, dispatch]);
   const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext);
+  // The authenticated account's own profile remains stable across sign-ins and delegated profiles.
+  const primaryId = profiles.state.profiles.find(profile => profile.me)?.id;
+  const tutorialOrigin = environment === "cloud" ? view?.settings.cloud_api_url : view?.settings.api_url;
+  const tutorial = useSessionTutorial(tokenSet && primaryId
+    ? JSON.stringify([environment, tutorialOrigin?.trim().replace(/\/+$/, ""), primaryId]) : null);
   const calendarWorkspace = useMemo(() => view?.account_scope == null ? undefined : {
     accountScope: view.account_scope, profile: profiles.state.current,
   }, [view?.account_scope, profiles.state.current]);
@@ -384,6 +390,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       onApplications={(id) => { if (id) setFocusApp({ id, n: Date.now() }); setTab("applications"); }}
       onWork={() => setTab("work")}
       onMcpContextChange={rememberMcpDraft}
+      tutorial={visible && !callPreset?.calendarEdit && !callPreset?.calendarContext ? tutorial : undefined}
       onHistory={() => setTab("history")}
       onOpenLive={openLive}
       preset={callPreset}
@@ -507,7 +514,13 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         {tab === "settings" && view && (
           <div className="shell-content">
             <Suspense fallback={<SkeletonList rows={3} />}>
-              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked ? "account" : undefined} profileScope={contextKey.current} />
+              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked ? "account" : undefined} profileScope={contextKey.current}
+                onReplayTutorial={tutorial && !locked && !session.running ? () => {
+                  pendingCalendarStart.current = null;
+                  setPreset(null);
+                  tutorial.go("type");
+                  setTab("start");
+                } : undefined} />
             </Suspense>
           </div>
         )}

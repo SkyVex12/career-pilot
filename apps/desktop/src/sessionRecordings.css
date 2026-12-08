@@ -1,0 +1,6 @@
+.sd-recordings h2 { font-size: 1rem; margin: 0 0 12px; }
+.sd-recordings ul { list-style: none; padding: 0; margin: 0; }
+.sd-recordings li { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.sd-record-details { display: grid; gap: 3px; flex: 1 1 140px; }
+.sd-record-details span { color: var(--text-2); font-size: 12px; }
+.sd-record-actions { display: flex; flex-wrap: wrap; gap: 6px; }

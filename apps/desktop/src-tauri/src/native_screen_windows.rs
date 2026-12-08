@@ -151,7 +151,7 @@ pub fn start(owner: String, id: u32, kind: String) -> Result<u64, String> {
     Capture::find(id, &kind)?;
     let mut running = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
     if running.is_some() {
-        return Err("Stop the current screen share before starting another.".into());
+        return Err("A screen share or recording is already using screen capture. Stop it before choosing another source.".into());
     }
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));

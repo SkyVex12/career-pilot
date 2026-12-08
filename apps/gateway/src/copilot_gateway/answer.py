@@ -332,6 +332,7 @@ class ScreenAsk:
     answer_mode: str
     language: str | None
     default_language: str
+    question: str | None = None
 
 
 @dataclass(frozen=True)
@@ -612,7 +613,7 @@ class AnswerEngine:
         q.reading = reading
         if reading is None:
             return
-        q.text = screen.summary(reading)
+        q.text = (q.screen.question if q.screen else None) or screen.summary(reading)
         self.host.emit(
             models.QuestionDetected,
             question_id=q.qid,
@@ -1785,6 +1786,7 @@ class AnswerEngine:
                 "call": transcript if ask.answer_mode == "interview" else None,
                 "language": ask.language,
                 "default_language": ask.default_language,
+                "question": ask.question,
             }
             if pass_ == "fast":
                 req = screen.fast_pass(
@@ -1882,7 +1884,13 @@ class AnswerEngine:
         p = self.problem
         if pass_ == "fast" or p is None or p.qid != q.qid:
             p = screen.Problem(
-                qid=q.qid, shots=q.screen.shots, reading=q.reading, answer="", code="", at=q.t0
+                qid=q.qid,
+                shots=q.screen.shots,
+                reading=q.reading,
+                answer="",
+                code="",
+                at=q.t0,
+                question=q.screen.question,
             )
             self.problem = p
         p.reading = q.reading

@@ -1,0 +1,300 @@
+import { invoke } from "@tauri-apps/api/core";
+import { captureNativeScreen } from "./nativeScreen";
+
+export type RecordingMode = "audio" | "screen";
+export type LocalRecording = {
+  id: string;
+  session_id: string;
+  mode: RecordingMode;
+  started_at_ms: number;
+  duration_ms: number;
+  size_bytes: number;
+  interrupted?: boolean;
+};
+type RecordingResult = { recording?: LocalRecording; error?: string };
+type Notify = (result: RecordingResult) => void;
+const CHUNK_BYTES = 512 * 1024;
+const MAX_QUEUE = 16 * 1024 * 1024;
+const SAMPLE_RATE = 16000;
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+export function recordingMime(mode: RecordingMode): string {
+  if (typeof MediaRecorder === "undefined") throw new Error("This desktop runtime cannot encode recordings.");
+  const candidates = mode === "screen"
+    ? ["video/webm;codecs=vp8,opus", "video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm"]
+    : ["audio/mp4;codecs=mp4a.40.2", "audio/webm;codecs=opus", "audio/mp4", "audio/webm"];
+  const selected = candidates.find(value => MediaRecorder.isTypeSupported(value));
+  if (!selected) throw new Error("This desktop runtime has no compatible recording encoder.");
+  return selected;
+}
+
+export const listLocalRecordings = (sessionId: string) =>
+  invoke<LocalRecording[]>("recording_list", { sessionId });
+export const openLocalRecording = (sessionId: string, id: string) =>
+  invoke<void>("recording_open", { sessionId, id });
+export const revealLocalRecording = (sessionId: string, id: string) =>
+  invoke<void>("recording_reveal", { sessionId, id });
+export const deleteLocalRecording = (sessionId: string, id: string) =>
+  invoke<void>("recording_delete", { sessionId, id });
+
+// One encoder per overlay. Native capture already aligns both call channels with the same
+// clock and echo-cancels the microphone. The Web Audio graph feeds only the encoder.
+class LocalRecorder {
+  private readonly cancel = new AbortController();
+  private context?: AudioContext;
+  private destination?: MediaStreamAudioDestinationNode;
+  private video?: Awaited<ReturnType<typeof captureNativeScreen>>[number];
+  private recorder?: MediaRecorder;
+  private id?: string;
+  private audioStarted = false;
+  private startedAt = 0;
+  private nextAudio = 0;
+  private pumping?: Promise<void>;
+  private writes = Promise.resolve();
+  private queuedBytes = 0;
+  private written = 0;
+  private sequence = 0;
+  private writeError = "";
+  private interruption = "";
+  private finishPromise?: Promise<LocalRecording | null>;
+  private didStop?: () => void;
+  opening?: Promise<void>;
+
+  constructor(private sessionId: string, private mode: RecordingMode, private onStopped?: Notify) {}
+
+  private checkStarting() {
+    if (this.cancel.signal.aborted) throw new DOMException("Recording cancelled", "AbortError");
+  }
+  private args() { return { sessionId: this.sessionId, id: this.id }; }
+
+  private resumeAudio(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const signal = this.cancel.signal;
+      const abort = () => finish(new DOMException("Recording cancelled", "AbortError"));
+      const timer = setTimeout(() => finish(new Error("The recording audio clock did not start. Try starting the recording again.")), 3500);
+      const finish = (error?: unknown) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        if (error) reject(error); else resolve();
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) { abort(); return; }
+      this.context!.resume().then(() => finish(), finish);
+    });
+  }
+
+  async open() {
+    const mime = recordingMime(this.mode);
+    try {
+      // Chromium can clock the encoder without opening or feeding a speaker device.
+      // WebKit ignores the optional sink and uses its normal media clock.
+      this.context = new AudioContext({ sinkId: { type: "none" } } as AudioContextOptions);
+      // Resume inside the start gesture before opening the display/window picker.
+      await this.resumeAudio();
+      this.checkStarting();
+      this.destination = this.context.createMediaStreamDestination();
+      this.destination.channelCount = 1;
+      const tracks = this.destination.stream.getAudioTracks();
+      if (this.mode === "screen") {
+        const [video] = await captureNativeScreen(this.cancel.signal, "recording");
+        this.video = video;
+        if (!video) throw new Error("The selected screen has no video track.");
+        tracks.push(video.mediaStreamTrack);
+      }
+      this.checkStarting();
+      this.recorder = new MediaRecorder(new MediaStream(tracks), {
+        mimeType: mime, audioBitsPerSecond: 96000,
+        ...(this.mode === "screen" ? { videoBitsPerSecond: 3000000 } : {}),
+      });
+      this.id = await invoke<string>("recording_begin", { sessionId: this.sessionId, mode: this.mode, mime });
+      this.checkStarting();
+      await invoke("recording_audio_start", this.args());
+      this.audioStarted = true;
+      this.checkStarting();
+      const first = await this.readFirstSamples();
+      this.checkStarting();
+      this.recorder.ondataavailable = event => this.enqueue(event.data);
+      this.recorder.onerror = () => this.interrupt("The local media encoder stopped unexpectedly.");
+      this.recorder.onstop = () => {
+        this.didStop?.();
+        if (!this.finishPromise) this.interrupt("The local encoder ended the recording.");
+      };
+      this.video?.mediaStreamTrack.addEventListener("ended", this.screenEnded);
+      window.addEventListener("pagehide", this.pageHidden, { once: true });
+      this.startedAt = performance.now();
+      this.recorder.start(500);
+      this.schedule(first);
+      this.pumping = this.pump();
+    } catch (error) {
+      await this.release();
+      if (this.id) await invoke("recording_abort", { id: this.id }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private screenEnded = () => this.interrupt("The selected display or window stopped supplying video.");
+  private pageHidden = () => { void this.stop().catch(() => undefined); };
+  private interrupt(reason: string) {
+    this.interruption ||= reason;
+    void this.stop().catch(() => undefined);
+  }
+
+  private async readSamples(wait = true) {
+    return new Int16Array(await invoke<ArrayBuffer>("recording_audio_read", { ...this.args(), wait }));
+  }
+  private async readFirstSamples() {
+    const deadline = performance.now() + 2500;
+    while (performance.now() < deadline) {
+      this.checkStarting();
+      const samples = await this.readSamples();
+      if (samples.length) return samples;
+      await delay(20);
+    }
+    throw new Error("The call audio did not start. Check the call audio devices and try again.");
+  }
+  private schedule(samples: Int16Array) {
+    if (!samples.length) return;
+    const context = this.context!;
+    const buffer = context.createBuffer(1, samples.length, SAMPLE_RATE);
+    const out = buffer.getChannelData(0);
+    for (let i = 0; i < out.length; i++) out[i] = samples[i] / 32768;
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(this.destination!);
+    source.onended = () => source.disconnect();
+    const at = Math.max(context.currentTime + 0.015, this.nextAudio || context.currentTime + 0.1);
+    source.start(at);
+    this.nextAudio = at + buffer.duration;
+  }
+  private async pump() {
+    while (!this.cancel.signal.aborted) {
+      try {
+        const samples = await this.readSamples();
+        if (this.cancel.signal.aborted) { this.schedule(samples); return; }
+        if (this.context?.state !== "running" || this.nextAudio > this.context.currentTime + 2) {
+          throw new Error("The recording audio clock was interrupted.");
+        }
+        this.schedule(samples);
+      } catch (error) {
+        if (!this.cancel.signal.aborted) this.interrupt(message(error));
+        return;
+      }
+    }
+  }
+
+  private enqueue(blob: Blob) {
+    if (!blob.size || this.writeError) return;
+    if (this.queuedBytes + blob.size > MAX_QUEUE) {
+      this.writeError = "The local disk could not keep up with the recording.";
+      this.interrupt(this.writeError);
+      return;
+    }
+    this.queuedBytes += blob.size;
+    this.writes = this.writes.then(async () => {
+      if (this.writeError) return;
+      for (let offset = 0; offset < blob.size; offset += CHUNK_BYTES) {
+        const bytes = new Uint8Array(await blob.slice(offset, offset + CHUNK_BYTES).arrayBuffer());
+        await invoke("recording_append", bytes, { headers: {
+          "x-recording-id": this.id!, "x-recording-sequence": String(this.sequence),
+        } });
+        this.sequence++;
+        this.written += bytes.byteLength;
+      }
+    }).catch(error => {
+      this.writeError = message(error);
+      this.interrupt(this.writeError);
+    }).finally(() => { this.queuedBytes -= blob.size; });
+  }
+
+  stop(): Promise<LocalRecording | null> {
+    // Install the promise before abort listeners or recorder events can request another stop.
+    this.finishPromise ??= Promise.resolve().then(() => this.finish());
+    return this.finishPromise;
+  }
+
+  private async finish(): Promise<LocalRecording | null> {
+    this.cancel.abort();
+    try {
+      await this.opening;
+    } catch {
+      return null; // open() already discarded the unused file and released devices.
+    }
+    const id = this.id;
+    if (!id || !this.recorder) return null;
+    const durationMs = Math.max(1, Math.round(performance.now() - this.startedAt));
+    let result: RecordingResult = {};
+    try {
+      await this.pumping;
+      // Take the final native samples and render them before flushing the codec.
+      if (this.audioStarted) {
+        try { this.schedule(await this.readSamples(false)); } catch { /* call ended */ }
+        await invoke("recording_audio_stop", this.args()).catch(() => undefined);
+        this.audioStarted = false;
+      }
+      const deadline = performance.now() + 3200;
+      while (this.context?.state === "running" && this.context.currentTime < this.nextAudio && performance.now() < deadline) {
+        await delay(Math.min(80, Math.max(5, (this.nextAudio - this.context.currentTime) * 1000)));
+      }
+      if (this.recorder.state !== "inactive") {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("The recording encoder did not finish.")), 5000);
+          this.didStop = () => { clearTimeout(timer); resolve(); };
+          this.recorder!.stop();
+        });
+      }
+      await this.writes;
+      if (this.writeError || !this.written) throw new Error(this.writeError || this.interruption || "No recording data was produced.");
+      const recording = await invoke<LocalRecording>("recording_finish", { id, durationMs });
+      result = { recording, ...(this.interruption ? { error: this.interruption } : {}) };
+      return recording;
+    } catch (error) {
+      await invoke("recording_abort", { id }).catch(() => undefined);
+      result = { error: message(error) };
+      throw error;
+    } finally {
+      await this.release();
+      this.onStopped?.(result);
+    }
+  }
+
+  private async release() {
+    window.removeEventListener("pagehide", this.pageHidden);
+    this.video?.mediaStreamTrack.removeEventListener("ended", this.screenEnded);
+    if (this.recorder) {
+      this.recorder.onstop = null;
+      this.recorder.onerror = null;
+      this.recorder.ondataavailable = null;
+      if (this.recorder.state !== "inactive") this.recorder.stop();
+    }
+    this.video?.stop();
+    this.destination?.stream.getTracks().forEach(track => track.stop());
+    if (this.audioStarted) {
+      await invoke("recording_audio_stop", this.args()).catch(() => undefined);
+      this.audioStarted = false;
+    }
+    if (this.context && this.context.state !== "closed") await this.context.close().catch(() => undefined);
+  }
+}
+
+let current: LocalRecorder | null = null;
+
+export async function startLocalRecording(sessionId: string, mode: RecordingMode, onStopped?: Notify) {
+  if (current) throw new Error("A recording is already starting or in progress.");
+  const recorder = new LocalRecorder(sessionId, mode, result => {
+    if (current === recorder) current = null;
+    onStopped?.(result);
+  });
+  current = recorder;
+  try {
+    recorder.opening = recorder.open();
+    await recorder.opening;
+  } catch (error) {
+    if (current === recorder) current = null;
+    throw error;
+  }
+}
+
+export function stopLocalRecording(): Promise<LocalRecording | null> {
+  return current?.stop() ?? Promise.resolve(null);
+}

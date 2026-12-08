@@ -197,7 +197,7 @@ mod native {
         }
         let mut running = RUNNING.lock().unwrap();
         if running.is_some() {
-            return Err("Stop the current screen share before starting another.".into());
+            return Err("A screen share or recording is already using screen capture. Stop it before choosing another source.".into());
         }
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         *LATEST.lock().unwrap() =

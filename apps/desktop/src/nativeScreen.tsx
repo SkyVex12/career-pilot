@@ -11,7 +11,7 @@ export const NATIVE_SCREEN_SIZE = "coruby:native-screen-size";
 export const nativeShares = new WeakMap<MediaStreamTrack, Source & { error?: string; dimensions?: { width: number; height: number }; setQuality?: (height: number) => Promise<void> }>();
 const cancelled = () => new DOMException("Share cancelled", "AbortError");
 
-function choose(sources: Source[], signal?: AbortSignal): Promise<Source> {
+function choose(sources: Source[], signal?: AbortSignal, recording = false): Promise<Source> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(cancelled()); return; }
     const host = document.createElement("div");
@@ -27,12 +27,12 @@ function choose(sources: Source[], signal?: AbortSignal): Promise<Source> {
       if (source) resolve(source); else reject(cancelled());
     };
     signal?.addEventListener("abort", abort, { once: true });
-    root.render(<Dialog open onOpenChange={(open) => { if (!open) finish(); }} title="Choose what to share"
-      description="Share a display for mouse and keyboard control, or a single window for viewing."
+    root.render(<Dialog open onOpenChange={(open) => { if (!open) finish(); }} title={recording ? "Choose what to record" : "Choose what to share"}
+      description={recording ? "Choose a display or window for the recording saved on this computer." : "Share a display for mouse and keyboard control, or a single window for viewing."}
       footer={<Button onClick={() => finish()}>Cancel</Button>}>
       <div className="capture-sources">
         {sources.map((source) => <Button className="capture-source" key={`${source.kind}-${source.id}`} onClick={() => finish(source)}>
-          <Icon name={source.kind === "monitor" ? "monitor" : "document"} size={22} /><span><strong>{source.title}</strong><small>{source.kind === "monitor" ? "View and remote control" : "View only"}</small></span>
+          <Icon name={source.kind === "monitor" ? "monitor" : "document"} size={22} /><span><strong>{source.title}</strong><small>{recording ? (source.kind === "monitor" ? "Display" : "Window") : source.kind === "monitor" ? "View and remote control" : "View only"}</small></span>
         </Button>)}
         {!sources.length && <p>No screens or windows are available.</p>}
       </div>
@@ -42,11 +42,11 @@ function choose(sources: Source[], signal?: AbortSignal): Promise<Source> {
 
 /** Native capture provides one app-owned picker and stop control on Windows and macOS. Latest-frame polling
  * provides backpressure: a slow renderer never accumulates old video or delays remote input. */
-export async function captureNativeScreen(signal?: AbortSignal): Promise<LocalVideoTrack[]> {
+export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharing" | "recording" = "sharing"): Promise<LocalVideoTrack[]> {
   if (signal?.aborted) throw cancelled();
   const canvas = document.createElement("canvas");
   if (typeof canvas.captureStream !== "function") throw new Error("This webview cannot publish screen video. Update the app and its webview runtime.");
-  const source = await choose(await invoke<Source[]>("native_screen_sources"), signal);
+  const source = await choose(await invoke<Source[]>("native_screen_sources"), signal, purpose === "recording");
   if (signal?.aborted) throw cancelled();
   const token = await invoke<number>("native_screen_start", { id: source.id, kind: source.kind });
   let stopped = false;

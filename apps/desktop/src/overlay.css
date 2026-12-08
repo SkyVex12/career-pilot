@@ -979,10 +979,10 @@ html[data-window="overlay"] #root {
   background: #000;
 }
 .ov-shot img {
+  display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
-  object-position: top left;
+  object-fit: contain;
 }
 .ov-shot-n {
   position: absolute;
@@ -1120,12 +1120,6 @@ html[data-window="overlay"] #root {
   background: none;
   cursor: zoom-in;
 }
-.card-shot-btn img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: top left;
-}
 .ov-shot.is-open {
   outline: 2px solid var(--ov-fast);
 }
@@ -1143,6 +1137,8 @@ html[data-window="overlay"] #root {
   display: block;
   width: 100%;
   height: auto;
+  max-height: 55vh;
+  object-fit: contain;
 }
 /* Approved compact desktop overlay. Content scrolls inside a stable native frame. */
 .ov, .ov-menu {
@@ -1258,7 +1254,7 @@ html[data-window="overlay"] #root {
 .ov-composer { position:relative;flex:none; }
 .ov-screenshot-tray { position:absolute;left:12px;bottom:calc(100% + 8px);z-index:8;display:flex;gap:8px;max-width:calc(100% - 24px);margin:0;padding:8px;list-style:none;overflow-x:auto;background:rgb(var(--ov-panel));border:1px solid var(--ov-line);border-radius:8px;box-shadow:var(--shadow-2); }
 .ov-screenshot-tray .ov-shot { flex:0 0 104px;width:104px;height:64px;margin:0; }
-.ov-screenshot-tray .ov-shot img { width:100%;height:100%;object-fit:cover;border-radius:4px; }
+.ov-screenshot-tray .ov-shot img { border-radius:4px; }
 .ov-screenshot-tray .ov-shot-x { opacity:0;transition:opacity .12s; }
 .ov-screenshot-tray .ov-shot:hover .ov-shot-x, .ov-screenshot-tray .ov-shot:focus-within .ov-shot-x { opacity:1; }
 @media (hover:none) { .ov-screenshot-tray .ov-shot-x { opacity:1; } }

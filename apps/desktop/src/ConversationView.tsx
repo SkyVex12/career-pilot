@@ -349,7 +349,7 @@ const QuestionCard = memo(function QuestionCard({
         {q.text}
         {q.speculative && <span className="ui-visually-hidden"> (still listening)</span>}
       </p>
-      {screen && <ShotStrip questionId={q.id} />}
+      {(screen || q.type === "coding") && <ShotStrip questionId={q.id} />}
       {q.screen && <ScreenTasks reading={q.screen} />}
 
       {adaptive ? <AdaptiveAnswer q={q} onExpand={requestExpansion} canExpand={!past && !readOnly} compact={compact} /> : <>

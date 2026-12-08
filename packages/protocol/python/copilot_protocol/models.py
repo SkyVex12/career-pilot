@@ -1142,6 +1142,10 @@ class Screenshot(BaseModel):
         populate_by_name=True,
     )
     type: Literal["screenshot"]
+    question: Annotated[str | None, Field(max_length=4000, min_length=1)] = None
+    """
+    The user’s question about the attached images.
+    """
     images: Annotated[list[ScreenImage], Field(max_length=6, min_length=1)]
     question_id: UUID | None = None
     """

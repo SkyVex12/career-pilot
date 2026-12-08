@@ -1,5 +1,6 @@
 import { Practice, type PracticeEntry } from "./Practice";
 import { openAsk } from "./Ask";
+import { TrackerBoard } from "./TrackerBoard";
 import { MotionDisclosure } from "./ui/MotionDisclosure";
 import { listen } from "@tauri-apps/api/event";
 // Applications: what the user applied to (company, role, stage, JD), each paired with a resume
@@ -30,6 +31,7 @@ import {
   ListRow,
   ListState,
   Menu,
+  SegmentedControl,
   Select,
   Textarea,
   Tooltip,
@@ -200,7 +202,11 @@ export function Applications({
   };
   useEffect(() => { if (practiceEntry) openPractice(practiceEntry); }, [practiceEntry?.n]);
   useEffect(() => { if (focus || baseResumeRequest) closePractice(); }, [focus?.n, baseResumeRequest]);
-  const { applications, error, reload } = useCatalog(active && !practicing);
+  const { applications, error, reload, includeApplication } = useCatalog(active && !practicing);
+  const [view, setView] = useState<"board" | "list">("board");
+  const stageWrites = useRef(new Set<string>());
+  const [pendingStages, setPendingStages] = useState<ReadonlySet<string>>(new Set());
+  const toast = useToast();
   const [selected, setSelected] = useState<string | null>(focus?.id ?? null);
   const [adding, setAdding] = useState(false);
   const [pulling, setPulling] = useState(false);
@@ -211,6 +217,25 @@ export function Applications({
 
   useEffect(() => { if (focus) setSelected(focus.id); }, [focus]);
   useEffect(() => { if (baseResumeRequest) setSelected(null); }, [baseResumeRequest]);
+  async function moveStage(app: ApplicationItem, stage: Stage) {
+    if (app.stage === stage || stageWrites.current.has(app.id)) return;
+    stageWrites.current.add(app.id);
+    setPendingStages(new Set(stageWrites.current));
+    try {
+      const updated = await rest.updateApplication(app.id, { stage });
+      includeApplication(updated);
+      toast({ tone: "success", text: `${app.role} at ${app.company} moved to ${stageLabel(updated.stage)}.` });
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body) document.getElementById("tracker-stage-" + app.id)?.focus();
+      });
+    } catch (error) {
+      toast({ tone: "error", text: `Could not change the stage for ${app.company}. ${String(error)}` });
+    } finally {
+      stageWrites.current.delete(app.id);
+      setPendingStages(new Set(stageWrites.current));
+    }
+  }
+
   const backToLibrary = () => {
     setSelected(null);
     requestAnimationFrame(() => (origin.current?.isConnected ? origin.current : search.current)?.focus());
@@ -219,7 +244,7 @@ export function Applications({
 
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
-      <h1 className="ui-visually-hidden">Interview prep</h1>
+      {(practicing || selected) && <h1 className="ui-visually-hidden">Interview Tracker</h1>}
       {practicing && <div className="prep-return"><Button variant="ghost" onClick={closePractice}>Back to applications</Button></div>}
       {!practicing && error && !!applications?.length && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
       {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry}
@@ -227,7 +252,7 @@ export function Applications({
       <DataActivity.Provider value={active && !practicing}><div hidden={practicing} className="prep-library-layout">
         <section className="prep-library" hidden={Boolean(selected)} aria-label="Applications">
           <div className="prep-library-heading">
-            <h2>Applications {applications && <span>{applications.length}</span>}</h2>
+            <h1>Interview Tracker {applications && <span aria-hidden="true">{applications.length}</span>}</h1>
             <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding(true)}>Add application</Button>
           </div>
           <div className="prep-library-tools">
@@ -235,13 +260,17 @@ export function Applications({
               <Icon name="search" size={16} />
               <Input ref={search} type="search" aria-label="Search company or role" placeholder="Search company or role" value={q} onChange={(e) => setQ(e.target.value)} />
             </div>
+            <SegmentedControl size="sm" label="Tracker view" value={view} onChange={setView} options={[["board", "Board"], ["list", "List"]]} />
             {conn?.connected && <Button variant="ghost" icon={<Icon name="refresh" size={15} />} onClick={() => setPulling(true)}>Pull from HubRuby…</Button>}
           </div>
           <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={applications?.length ?
             <EmptyState icon={<Icon name="search" size={28} />} title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
             <EmptyState icon={<Icon name="briefcase" size={28} />} title="No applications yet" action={<Button onClick={() => setAdding(true)}>Add application</Button>} />
           }>
-            {(list) => <div className="prep-index">
+            {(list) => view === "board" ? <TrackerBoard applications={list} pending={pendingStages} onMove={(app, stage) => void moveStage(app, stage)}
+              onOpen={(app, button) => { origin.current = button; setSelected(app.id); }}
+              mockAction={app => <MockInterviewButton running={running} iconLabel={`Start mock interview for ${app.role} at ${app.company}`} onStart={() => launchMock(app)} />} />
+              : <div className="prep-index">
               <div className="prep-index-labels" aria-hidden="true"><span>Company &amp; role</span><span>Resume</span><span>Stage</span></div>
               <ul aria-label="All applications">{list.map(a => <li key={a.id}>
                 <button type="button" className="prep-index-row" onClick={event => { origin.current = event.currentTarget; setSelected(a.id); }}>

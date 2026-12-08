@@ -218,6 +218,10 @@ export interface QuestionForce {
 export interface Screenshot {
   type: "screenshot";
   /**
+   * The user’s question about the attached images.
+   */
+  question?: string;
+  /**
    * @minItems 1
    * @maxItems 6
    */

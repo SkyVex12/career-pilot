@@ -16,7 +16,7 @@ import { useSessionNotificationQuiet } from "./sessionNotificationQuiet";
 // The transcript pane (split) keeps following its newest line. Text size steps with A-/A+ or
 // Ctrl+plus/minus/0; compact shows the answers only. Window comfort settings are shared with
 // the main workspace; Ask and Answer remain available below the conversation.
-import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, inTauri, onOverlayPrefs, rest, type OverlayPrefs, type SessionDetail } from "./api";
@@ -31,7 +31,7 @@ import { badge, useSession, type SessionView } from "./session";
 import { useTextScaleKeys, useViewPrefs } from "./viewPreferences";
 export { ConversationView, ViewControls, passState } from "./ConversationView";
 export { textKeyStep, useViewPrefs, type ViewPrefs } from "./viewPreferences";
-import { Banner, Button, ConfirmDialog, IconButton, Kbd, cx } from "./ui";
+import { Banner, Button, ConfirmDialog, IconButton, Kbd, MenuList, cx } from "./ui";
 import { RubyMark } from "./ui/RubyMark";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { OverlayNotes } from "./OverlayNotes";
@@ -39,6 +39,8 @@ import { createWorkspaceSettings } from "./workspaceSettings";
 import { OverlayAudio } from "./OverlayAudio";
 import { LiveUsage } from "./Usage";
 import { OverlayQuickSettings } from "./OverlayQuickSettings";
+import { isMac } from "./platform";
+import { RecordingControl } from "./RecordingControl";
 import { startWindowResize } from "./windowDrag";
 
 import { MockInterviewOverlay } from "./MockInterviewOverlay";
@@ -246,6 +248,13 @@ function AccountNotes({ open, onClose }: { open: boolean; onClose: () => void })
 
 function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<typeof useSession>[1] }) {
   const mock = usePracticeOverlayClient();
+  const activeSessionId = s.running ? s.sessionId : null;
+  const [composer, setComposer] = useState({ sessionId: activeSessionId, generation: 0 });
+  if (composer.sessionId !== activeSessionId) {
+    // Keep the same input while the initial snapshot loads. Once a call owns a draft,
+    // leaving it also retires its pending chooser, upload callbacks and local controls.
+    setComposer({ sessionId: activeSessionId, generation: composer.sessionId ? composer.generation + 1 : composer.generation });
+  }
   const requestExpansion = useCallback((id: string) => dispatch({ type: "deep_requested", id }), [dispatch]);
   const { opacity, compact, clickThrough, onTop, hotkeys, setCompact, setOpacityLive, setOnTop } = useOverlayPrefs();
   const view = useViewPrefs();
@@ -353,7 +362,7 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
       ) : (
         <>
           <NotesLane s={s} dispatch={dispatch} />
-          <AskBox disabled={!s.running} />
+          <AskBox key={composer.generation} disabled={!s.running} connected={s.connection?.state === "live" && !s.socketClosed} sessionId={activeSessionId} />
         </>
       )}
       {grip}
@@ -420,17 +429,23 @@ function OverlayPower({ running, sessionId }: { running: boolean; sessionId: str
       >
         <label className="ov-summary-choice"><input type="checkbox" checked={summary} disabled={finishing} onChange={e => setSummary(e.target.checked)} />Create a summary</label>
         {context?.mode === "standup" && <p>The summary keeps your standup report and commitments.</p>}
-        {context?.store_transcript === false && <p>The transcript is not stored. Without a summary, only the session duration is kept.</p>}
+        {context?.store_transcript === false && <p>The transcript is not stored. Any recording you made stays on this device.</p>}
       </ConfirmDialog>
     </>
   );
 }
 
-function AskBox({ disabled }: { disabled: boolean }) {
+function AskBox({ disabled, connected, sessionId }: { disabled: boolean; connected: boolean; sessionId: string | null }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const shots = useScreenshotTray(!disabled);
+  const shots = useScreenshotTray(sessionId);
+  const waitingToSendImages = shots.length > 0 && !connected;
+  const imagePicker = useRef<HTMLInputElement>(null);
+  const attachmentButton = useRef<HTMLButtonElement>(null);
+  const attachmentMenuId = useId();
+  const [attachmentMenu, setAttachmentMenu] = useState(false);
+  const closeAttachments = useCallback(() => setAttachmentMenu(false), []);
   const inFlight = useRef(false);
   const run = async (action: () => Promise<unknown>, clear = false) => {
     if (inFlight.current) return;
@@ -439,16 +454,55 @@ function AskBox({ disabled }: { disabled: boolean }) {
     catch (e) { setError(String(e)); }
     finally { inFlight.current = false; setBusy(false); }
   };
+  function attachImages(files: File[]) {
+    if (!files.length || !sessionId || disabled) return;
+    void run(async () => {
+      if (files.length + shots.length > 6) throw new Error("Attach up to six images to one question.");
+      let added = 0;
+      for (const file of files) {
+        try { await api.codingAttachImage(file, sessionId); }
+        catch (error) { throw new Error((added ? `Added ${added} of ${files.length} images. ` : "") + String(error)); }
+        added++;
+      }
+    });
+  }
+
   return <div className="ov-composer">
     <CodingBar shots={shots} disabled={busy} />
     <form className="ov-ask" onSubmit={e => {
-      e.preventDefault(); if (disabled) return;
+      e.preventDefault(); if (disabled || waitingToSendImages) return;
       const value = text.trim();
-      void run(() => value ? api.forceQuestion(value) : shots.length ? api.codingSolve() : api.respond(null), true);
+      void run(() => shots.length ? api.codingSolve(value || null, shots.map(shot => shot.id), sessionId) : value ? api.forceQuestion(value) : api.respond(null), true);
     }}>
-      <IconButton label="Capture screenshot" icon={<Icon name="monitor" size={16} />} size="sm" disabled={disabled || busy || shots.length >= 6} onClick={() => void run(api.codingAddShot)} />
-      <input className="ov-ask-input" aria-label="Question" value={text} disabled={disabled || busy} onChange={e => setText(e.target.value)} placeholder={disabled ? "No session running" : "Ask anything…"} />
-      <button type="submit" className="ov-ask-btn" disabled={disabled || busy} title={!text.trim() && shots.length ? "Answer from screenshots" : undefined}>{text.trim() ? "Ask" : "Answer"}</button>
+      <RecordingControl sessionId={sessionId} />
+      <input hidden ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="Choose images"
+        onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ""; attachImages(files); }} />
+      <IconButton ref={attachmentButton} label="Attach images" icon={<Icon name="plus" size={16} />} size="sm" disabled={!sessionId || disabled || busy || shots.length >= 6}
+        aria-haspopup="menu" aria-expanded={attachmentMenu} aria-controls={attachmentMenu ? attachmentMenuId : undefined} onClick={() => setAttachmentMenu(open => !open)} />
+      <MenuList id={attachmentMenuId} open={attachmentMenu} floating align="start" label="Image attachments" button={attachmentButton} close={closeAttachments} items={[
+        { label: "Choose images…", onSelect: () => imagePicker.current?.click() },
+        ...(!isMac() ? [{ label: "Capture full display", onSelect: () => void run(() => api.codingAddShot(false, sessionId)) }] : []),
+        { label: "Capture window", onSelect: () => void run(() => api.codingAddShot(true, sessionId)) },
+      ]} />
+      <input className="ov-ask-input" aria-label="Question" onPaste={event => {
+        const files = Array.from(event.clipboardData.files ?? []);
+        if (!files.length) {
+          for (const item of Array.from(event.clipboardData.items ?? [])) {
+            const file = item.kind === "file" ? item.getAsFile() : null;
+            if (file) files.push(file);
+          }
+        }
+        if (!files.length) return;
+        event.preventDefault();
+        const pastedText = event.clipboardData.getData("text/plain");
+        if (pastedText) {
+          const input = event.currentTarget;
+          const start = input.selectionStart ?? text.length, end = input.selectionEnd ?? start;
+          setText(text.slice(0, start) + pastedText + text.slice(end));
+        }
+        attachImages(files);
+      }} value={text} disabled={disabled || busy} onChange={e => setText(e.target.value)} placeholder={disabled ? "No session running" : "Ask anything…"} />
+      <button type="submit" className="ov-ask-btn" disabled={disabled || busy || waitingToSendImages} title={waitingToSendImages ? "Waiting for the session to reconnect" : !text.trim() && shots.length ? "Answer from screenshots" : undefined}>{text.trim() ? "Ask" : "Answer"}</button>
       {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}
     </form>
   </div>;

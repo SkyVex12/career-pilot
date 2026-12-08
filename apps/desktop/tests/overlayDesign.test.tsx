@@ -288,6 +288,80 @@ describe("the approved overlay interactions", () => {
     expect(ipc.calls.some(c => c.cmd === "respond")).toBe(false);
   });
 
+  it.each([["Capture full display", false], ["Capture window", true]] as const)("uses the requested screenshot area from the plus menu: %s", async (label, windowOnly) => {
+    start();
+    await userEvent.click(await screen.findByRole("button", { name: "Attach images" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: label }));
+    expect(ipc.calls).toContainEqual({ cmd: "coding_add_shot", args: { windowOnly, sessionId: "s1" } });
+  });
+
+  it.each(["picker", "paste"])("adds an image via %s and sends it with the typed question", async entry => {
+    start();
+    const input = await screen.findByRole("textbox", { name: "Question" });
+    const file = Object.assign(new File(["image"], "diagram.png", { type: "image/png" }), {
+      arrayBuffer: async () => Uint8Array.of(1, 2, 3).buffer,
+    });
+    await userEvent.type(input, "What changed?");
+    if (entry === "picker") {
+      const picker = screen.getByLabelText("Choose images");
+      const open = vi.spyOn(picker, "click");
+      await userEvent.click(screen.getByRole("button", { name: "Attach images" }));
+      await userEvent.click(screen.getByRole("menuitem", { name: "Choose images…" }));
+      expect(open).toHaveBeenCalledTimes(1);
+      fireEvent.change(picker, { target: { files: [file] } });
+    } else {
+      fireEvent.paste(input, { clipboardData: { files: [file], getData: () => "" } });
+    }
+    await waitFor(() => expect(ipc.calls.some(call => call.cmd === "coding_attach_image")).toBe(true));
+    await act(() => emit("copilot://coding-shots", [{ ...shot(23), source: "attachment", attachment_session: "s1", title: file.name }]));
+    await userEvent.click(screen.getByRole("button", { name: "Ask" }));
+    expect(ipc.calls).toContainEqual({ cmd: "coding_solve", args: { question: "What changed?", shotIds: [23], sessionId: "s1" } });
+    expect(ipc.calls.some(call => call.cmd === "force_question")).toBe(false);
+    expect(input).toHaveValue("");
+  });
+
+  it("clears a previous session's draft and ignores its late attachment event after switching calls", async () => {
+    start();
+    const oldInput = await screen.findByRole("textbox", { name: "Question" });
+    const oldImage = { ...shot(32), source: "attachment", attachment_session: "s1" };
+    await act(() => emit("copilot://coding-shots", [oldImage]));
+    await userEvent.type(oldInput, "Old draft");
+    await screen.findByRole("img", { name: /Problem 32/ });
+    await act(() => emit("copilot://event", event({ kind: "connection", state: { state: "live", session_id: "s2", resumed: false } })));
+    const input = screen.getByRole("textbox", { name: "Question" });
+    expect(input).toHaveValue("");
+    await act(() => emit("copilot://coding-shots", [oldImage]));
+    expect(screen.queryByRole("img", { name: /Problem 32/ })).toBeNull();
+    await userEvent.type(input, "New draft");
+    await act(() => emit("copilot://coding-shots", [{ ...shot(33), source: "attachment", attachment_session: "s2" }]));
+    await screen.findByRole("img", { name: /Problem 33/ });
+    await act(() => emit("copilot://coding-shots", [oldImage]));
+    await act(() => emit("copilot://coding-shots", [{ ...shot(34), source: "monitor", attachment_session: "s1" }]));
+    expect(screen.queryByRole("img", { name: /Problem 34/ })).toBeNull();
+    expect(screen.getByRole("img", { name: /Problem 33/ })).toBeVisible();
+    expect(input).toHaveValue("New draft");
+  });
+
+  it("keeps the image and editable question while disconnected and sends them after reconnecting", async () => {
+    ipc.handle("coding_shots", () => [shot(42)]);
+    start();
+    const input = await screen.findByRole("textbox", { name: "Question" });
+    await screen.findByRole("img", { name: /Problem 42/ });
+    await userEvent.type(input, "Why did retries increase?");
+    const ask = screen.getByRole("button", { name: "Ask" });
+    await act(() => emit("copilot://event", event({ kind: "closed", code: null, reason: "offline" })));
+    expect(ask).toBeDisabled();
+    await act(() => emit("copilot://event", event({ kind: "connection", state: { state: "reconnecting", attempt: 1, in_ms: 1000, close_code: null } })));
+    fireEvent.submit(input.closest("form")!);
+    expect(ipc.calls.some(call => call.cmd === "coding_solve")).toBe(false);
+    expect(input).toHaveValue("Why did retries increase?");
+    expect(screen.getByRole("img", { name: /Problem 42/ })).toBeVisible();
+    await act(() => emit("copilot://event", live()));
+    expect(ask).toBeEnabled();
+    await userEvent.click(ask);
+    expect(ipc.calls).toContainEqual({ cmd: "coding_solve", args: { question: "Why did retries increase?", shotIds: [42], sessionId: "s1" } });
+  });
+
   it("opens Assistants on hover, bridges to its panel, and closes after leaving", async () => {
     start();
     const button = await screen.findByRole("button", {name:/Assistants/});

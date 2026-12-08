@@ -13,7 +13,7 @@ beforeAll(async () => {
   await Promise.all([import("../src/SettingsScreen"), import("../src/Debug"), import("../src/Credits")]);
 });
 
-async function setup(applications: ReturnType<typeof app>[] = [], getSettings = () => settingsView()) {
+async function setup(applications: ReturnType<typeof app>[] = [], getSettings = () => settingsView(), getPrimaryId = () => "account") {
   mockWindows("main");
   ipc.handle("get_settings", getSettings);
   ipc.handle("snapshot", () => [[], false, 0]);
@@ -29,7 +29,7 @@ async function setup(applications: ReturnType<typeof app>[] = [], getSettings = 
   ipc.handle("plugin:window|is_minimized", () => false);
   ipc.handle("plugin:window|is_resizable", () => true);
   ipc.handle("set_compact_window_shape", () => true);
-  ipc.api("GET", /^\/profiles$/, () => ({ items: [{ id: "account", name: "Dana", me: true, career_os_user_id: null }] }));
+  ipc.api("GET", /^\/profiles$/, () => ({ items: [{ id: getPrimaryId(), name: "Dana", me: true, career_os_user_id: null }] }));
   ipc.api("GET", /^\/career-os\/connection$/, () => ({ connected: true, available: true }));
   ipc.api("GET", /^\/applications$/, () => ({ applications }));
   ipc.api("GET", /^\/applications\/[^/]+$/, path => detail(applications.find(a => path.endsWith(a.id))!));
@@ -40,6 +40,45 @@ async function setup(applications: ReturnType<typeof app>[] = [], getSettings = 
   // Settle settings and profile bootstrap before polling the interactive controls.
   await act(async () => { render(<App />); });
 }
+
+it("skips, replays and finishes a first-run tutorial without creating a session", async () => {
+  const user = userEvent.setup();
+  let scope = "1", primaryId = "tutorial-owner";
+  const receipt = (id: string) => localStorage.getItem("coruby.sessionTutorial.v1." +
+    JSON.stringify(["cloud", settingsView().settings.cloud_api_url, id]));
+  await setup([], () => settingsView({ account_scope: scope, signed_in_as: primaryId + "@example.com" }), () => primaryId);
+  await user.click(await screen.findByRole("button", { name: "Skip tutorial" }));
+  expect(receipt("tutorial-owner")).toBe("skipped");
+  expect(screen.queryByRole("button", { name: "Take tour" })).toBeNull();
+
+  const main = within(screen.getByRole("navigation", { name: "Main" }));
+  await user.click(main.getByRole("button", { name: "Settings" }));
+  await user.click(await screen.findByRole("button", { name: "Replay tutorial" }));
+  expect(await screen.findByRole("heading", { name: "Choose the session type" })).toHaveFocus();
+  await user.click(screen.getByRole("radio", { name: "Work" }));
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  expect(screen.getByText(/Choose the company whose saved documents/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Preview overlay" }));
+  expect(screen.getByText("What changed this week?")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Finish tutorial" }));
+  expect(receipt("tutorial-owner")).toBe("completed");
+  expect(screen.getByRole("radio", { name: "Work" })).toHaveFocus();
+  expect(ipc.calls.some(call => ["start_session", "open_session"].includes(call.cmd))).toBe(false);
+
+  scope = "2";
+  await act(async () => { await emit("copilot://settings", scope); });
+  expect(await screen.findByRole("radio", { name: "Interview" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Take tour" })).toBeNull();
+
+  primaryId = "another-owner"; // A different sign-in can reuse the same native revision.
+  await act(async () => { await emit("copilot://settings", scope); });
+  await user.click(await screen.findByRole("button", { name: "Take tour" }));
+  await user.keyboard("{Escape}");
+  expect(receipt("another-owner")).toBe("skipped");
+  expect(receipt("tutorial-owner")).toBe("completed");
+});
 
 function totals(remaining: number): UsageTotals {
   return {
@@ -379,7 +418,7 @@ it("opens the shared resume editor within Interview prep from an unpaired genera
   const dialog = await screen.findByRole("dialog", { name: "Add your base resume" });
   expect(within(dialog).getByLabelText("Resume text")).toBeVisible();
   await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-  expect(screen.getByRole("heading", { name: "Interview prep" })).toHaveClass("ui-visually-hidden");
+  expect(screen.getByRole("heading", { name: "Interview Tracker" })).toBeVisible();
   expect(screen.getByRole("heading", { name: "Default resume" })).toBeVisible();
   expect(screen.queryByRole("heading", { name: "Resumes" })).not.toBeInTheDocument();
 });
@@ -401,7 +440,7 @@ it("opens Ask inside Work and practice inside Interview prep without adding main
   expect(screen.getByLabelText("Ask a question")).toHaveValue("Keep this thought");
   await act(async () => { window.dispatchEvent(new CustomEvent("copilot:open-practice", { detail: { topic: "A saved interview question" } })); });
   expect(await screen.findByLabelText("Role or topic")).toHaveValue("A saved interview question");
-  expect(within(main).getByRole("button", { name: "Applications" })).toHaveAttribute("aria-current", "page");
+  expect(within(main).getByRole("button", { name: "Interview Tracker" })).toHaveAttribute("aria-current", "page");
   expect(within(main).queryByRole("button", { name: /^Ask$/ })).toBeNull();
   expect(within(main).queryByRole("button", { name: /^Practice$/ })).toBeNull();
   expect(ipc.calls.some(call => ["start_session", "open_session"].includes(call.cmd))).toBe(false);

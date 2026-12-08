@@ -17,10 +17,12 @@ mod event_delivery;
 mod history;
 mod hotkeys;
 mod layout;
+mod local_recording;
 #[cfg(windows)]
 mod native_helpers;
 mod native_screen;
 mod program_name;
+mod recording_audio;
 mod release;
 mod remote;
 #[cfg(any(target_os = "macos", test))]
@@ -271,6 +273,10 @@ impl AppState {
         self.gate.begin_start(running).map_err(str::to_string)
     }
 
+    fn active_session_id(&self) -> Option<Uuid> {
+        self.engine().ok().and_then(|engine| engine.session_id())
+    }
+
     fn engine(&self) -> Result<Arc<Engine>, String> {
         self.engine.lock().unwrap().clone().ok_or_else(|| "no session is running".into())
     }
@@ -370,6 +376,10 @@ impl AppState {
     /// even when deleting a local credential or revoking a sign-in returns an error.
     fn begin_login_change(&self) -> LoginChange<'_> {
         let revision = self.startup_credits.begin_change(self.secrets.as_ref());
+        self.publish_login_change(revision)
+    }
+
+    fn publish_login_change(&self, revision: u64) -> LoginChange<'_> {
         calendar_reminders::clear(&self.handle);
         #[cfg(windows)]
         session_feedback::clear(&self.handle);
@@ -1350,11 +1360,30 @@ async fn set_profile(app: AppHandle, state: State<'_, AppState>, profile: Option
 #[tauri::command]
 async fn delete_account(app: AppHandle, state: State<'_, AppState>) -> Res<Value> {
     state.data_cache.clear();
-    let result = state.api(&app, true).await?.delete("/me").await.map_err(|e| api_error(&app, e))?;
-    let _change = state.begin_login_change();
-    state.update_settings(|s| s.last_session_id = None);
-    if state.settings.lock().unwrap().environment == Environment::Cloud {
-        let _ = state.clear_sign_ins(None).await;
+    let revision = state.startup_credits.active_revision().ok_or("Your sign-in is changing.")?;
+    let origin = state.settings.lock().unwrap().active_urls().1.to_owned();
+    let api = state.api(&app, true).await?;
+    let me = api.get("/me").await.map_err(|e| api_error(&app, e))?;
+    let root = local_recording::recording_root(&state)?;
+    let account = local_recording::account_key(&origin, &me)?;
+    let store = app.state::<local_recording::RecordingStore>();
+    let _purge = state.startup_credits.with_login(|current| {
+        if current != Some(revision) || state.settings.lock().unwrap().active_urls().1 != origin {
+            return Err("Your sign-in changed. Reopen Settings.".into());
+        }
+        store.purge_account(&root, &account)
+            .map_err(|e| format!("Could not finish removing recordings on this device. Account deletion has not been requested. {e}"))
+    })?;
+    let mut result = api.delete("/me").await.map_err(|e| {
+        format!("Recordings for this account were removed from this device. Account deletion could not be confirmed. {}", api_error(&app, e))
+    })?;
+    if let Some(next) = state.startup_credits.begin_change_if(Some(revision), state.secrets.as_ref()) {
+        let _change = state.publish_login_change(next);
+        state.update_settings(|s| s.last_session_id = None);
+        let cloud = state.settings.lock().unwrap().environment == Environment::Cloud;
+        if cloud && let Err(e) = state.clear_sign_ins(None).await {
+            result["sign_out_error"] = Value::String(e);
+        }
     }
     Ok(result)
 }
@@ -1726,10 +1755,9 @@ async fn respond(state: State<'_, AppState>, text: Option<String>) -> Res<()> {
     Ok(())
 }
 
-/// Coding mode: a shot of the problem's window (shots.rs), on a worker thread: capturing and
-/// encoding take 100 to 400 ms. With stealth off, the overlay is kept out of a monitor grab
-/// (a window grab never shows it). The current Stealth choice is restored after the grab.
-async fn take_shot(app: &AppHandle) -> Res<shots::Shot> {
+/// Capture on a worker thread. A display grab temporarily applies the overlay's capture
+/// exclusion and restores the user's previous setting once the image is available.
+async fn take_shot(app: &AppHandle, window_only: bool) -> Res<shots::Shot> {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let exclusion = std::sync::Mutex::new(None);
@@ -1745,7 +1773,11 @@ async fn take_shot(app: &AppHandle) -> Res<shots::Shot> {
                 exclusion.lock().unwrap().take();
             }
         };
-        let shot = shots::grab(std::process::id(), &keep_out)?;
+        let shot = if window_only {
+            shots::grab_window(std::process::id(), &keep_out)
+        } else {
+            shots::grab(std::process::id(), &keep_out)
+        }?;
         tracing::info!(
             "coding shot {}: {:?}, {}x{}, {} KB, capture {} ms, encode {} ms",
             shot.id,
@@ -1762,39 +1794,82 @@ async fn take_shot(app: &AppHandle) -> Res<shots::Shot> {
     .map_err(|e| e.to_string())?
 }
 
+fn current_shots(state: &AppState) -> std::sync::MutexGuard<'_, Vec<shots::Shot>> {
+    let session = state.active_session_id();
+    let mut tray = state.shots.lock().unwrap();
+    tray.retain(|shot| shot.belongs_to_session(session));
+    tray
+}
+
 fn emit_shots(app: &AppHandle) {
     let views: Vec<shots::ShotView> =
-        app.state::<AppState>().shots.lock().unwrap().iter().map(|s| s.view()).collect();
+        current_shots(&app.state::<AppState>()).iter().map(|s| s.view()).collect();
     let _ = app.emit(SHOTS_EVENT, views);
 }
 
 fn tray_full(app: &AppHandle) -> Res<()> {
-    if app.state::<AppState>().shots.lock().unwrap().len() >= shots::MAX_SHOTS {
+    if current_shots(&app.state::<AppState>()).len() >= shots::MAX_SHOTS {
         return Err(format!("{} shots at most: solve these, or remove one", shots::MAX_SHOTS));
     }
     Ok(())
 }
 
 /// The Add shot hotkey and button: one more shot of this problem into the tray.
-async fn add_shot(app: &AppHandle) -> Res<()> {
+async fn add_shot(app: &AppHandle, window_only: bool, session_id: Option<Uuid>) -> Res<()> {
+    if session_id.is_some() && session_id != app.state::<AppState>().active_session_id() {
+        return Err("The session changed before the screen could be captured.".into());
+    }
     tray_full(app)?;
-    let shot = take_shot(app).await?;
-    tray_full(app)?;
-    app.state::<AppState>().shots.lock().unwrap().push(shot);
+    let mut shot = take_shot(app, window_only).await?;
+    shot.attachment_session = session_id;
+    push_shot(app, shot)
+}
+
+fn push_shot(app: &AppHandle, shot: shots::Shot) -> Res<()> {
+    let state = app.state::<AppState>();
+    if !shot.belongs_to_session(state.active_session_id()) {
+        return Err("The session ended before the image could be attached.".into());
+    }
+    let mut tray = current_shots(&state);
+    if tray.len() >= shots::MAX_SHOTS {
+        return Err(format!("{} images at most. Remove one and try again.", shots::MAX_SHOTS));
+    }
+    tray.push(shot);
+    drop(tray);
     emit_shots(app);
     Ok(())
 }
 
 /// The Solve hotkey and button: the tray's shots (or, with none, one taken now) sent as one
 /// problem, in the overlay's answer mode and language. The tray empties once they are sent.
-async fn solve(app: &AppHandle) -> Res<()> {
+async fn solve(
+    app: &AppHandle,
+    question: Option<String>,
+    shot_ids: Option<Vec<u32>>,
+    session_id: Option<Uuid>,
+) -> Res<()> {
     let state = app.state::<AppState>();
     let engine = state
         .engine()
         .map_err(|_| "Start a session first: shots are answered in a running session".to_string())?;
-    let mut shots: Vec<shots::Shot> = state.shots.lock().unwrap().clone();
+    let current_session =
+        engine.session_id().ok_or("Wait for the session to connect before sending images.")?;
+    if session_id.is_some_and(|expected| expected != current_session) {
+        return Err("The session has changed. Open the current session before attaching images.".into());
+    }
+    let question = question.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
+    if question.as_ref().is_some_and(|text| text.chars().count() > 4000) {
+        return Err("Keep the image question to 4,000 characters.".into());
+    }
+    let mut shots: Vec<shots::Shot> = current_shots(&state).clone();
+    if let Some(ids) = shot_ids {
+        shots.retain(|shot| ids.contains(&shot.id));
+        if shots.is_empty() || shots.len() != ids.len() {
+            return Err("The attachments changed. Check the tray and send again.".into());
+        }
+    }
     if shots.is_empty() {
-        shots.push(take_shot(app).await?);
+        shots.push(take_shot(app, false).await?);
     }
     let (mode, language) = {
         let s = state.settings.lock().unwrap();
@@ -1819,6 +1894,9 @@ async fn solve(app: &AppHandle) -> Res<()> {
     // The question's id is ours, so its card can show the shots it was asked with.
     let question_id = Uuid::now_v7();
     let record = SentShots { question_id, shots: shots.iter().map(|s| s.view()).collect() };
+    if !engine.screenshot(current_session, question_id, images, question, answer_mode, Some(language)).await {
+        return Err("Images were not sent. Check the session connection and try again.".into());
+    }
     {
         let mut kept = state.sent_shots.lock().unwrap();
         kept.push_back(record.clone());
@@ -1827,7 +1905,6 @@ async fn solve(app: &AppHandle) -> Res<()> {
         }
     }
     let _ = app.emit(SHOTS_SENT_EVENT, record);
-    engine.screenshot(question_id, images, answer_mode, Some(language)).await;
     // Shots added while this one was being taken stay for the next problem.
     state.shots.lock().unwrap().retain(|s| !sent.contains(&s.id));
     emit_shots(app);
@@ -1835,13 +1912,51 @@ async fn solve(app: &AppHandle) -> Res<()> {
 }
 
 #[tauri::command]
-async fn coding_add_shot(app: AppHandle) -> Res<()> {
-    add_shot(&app).await
+async fn coding_add_shot(app: AppHandle, window_only: Option<bool>, session_id: Option<Uuid>) -> Res<()> {
+    let session_id = session_id.or_else(|| app.state::<AppState>().active_session_id());
+    add_shot(&app, window_only.unwrap_or(false), session_id).await
 }
 
 #[tauri::command]
-async fn coding_solve(app: AppHandle) -> Res<()> {
-    solve(&app).await
+async fn coding_attach_image(app: AppHandle, request: Request<'_>) -> Res<()> {
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected image bytes.".into());
+    };
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("Choose an image of 16 MB or less.".into());
+    }
+    let session_id = request
+        .headers()
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or("Start a session before attaching an image.")?;
+    let title = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode)
+        .unwrap_or_else(|| "Pasted image".to_string());
+    let state = app.state::<AppState>();
+    if state.engine()?.session_id() != Some(session_id) {
+        return Err("Start a session before attaching an image.".into());
+    }
+    tray_full(&app)?;
+    let image = bytes.clone();
+    let shot = tauri::async_runtime::spawn_blocking(move || shots::attachment(&image, title, session_id))
+        .await
+        .map_err(|error| error.to_string())??;
+    push_shot(&app, shot)
+}
+
+#[tauri::command]
+async fn coding_solve(
+    app: AppHandle,
+    question: Option<String>,
+    shot_ids: Option<Vec<u32>>,
+    session_id: Option<Uuid>,
+) -> Res<()> {
+    solve(&app, question, shot_ids, session_id).await
 }
 
 #[tauri::command]
@@ -1858,7 +1973,7 @@ fn coding_sent_shots(state: State<'_, AppState>) -> Vec<SentShots> {
 
 #[tauri::command]
 fn coding_shots(state: State<'_, AppState>) -> Vec<shots::ShotView> {
-    state.shots.lock().unwrap().iter().map(|s| s.view()).collect()
+    current_shots(&state).iter().map(|s| s.view()).collect()
 }
 
 /// The overlay's answer mode ("interview" or "assessment") and language ("" lets the screen
@@ -2191,9 +2306,16 @@ fn dispatch(app: &AppHandle, action: Action) {
         Action::OpacityUp => nudge_opacity(app, 1),
         Action::OpacityDown => nudge_opacity(app, -1),
         Action::AddShot | Action::Solve => {
+            let session_id = app.state::<AppState>().active_session_id();
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let done = if action == Action::AddShot { add_shot(&app).await } else { solve(&app).await };
+                let done = if action == Action::AddShot {
+                    add_shot(&app, false, session_id).await
+                } else if session_id.is_some() {
+                    solve(&app, None, None, session_id).await
+                } else {
+                    Err("Start a session before sending images.".into())
+                };
                 if let Err(e) = done {
                     let _ = app.emit(SHOTS_ERROR_EVENT, e);
                 }
@@ -2540,6 +2662,9 @@ pub fn run() {
             if payload.event() != tauri::webview::PageLoadEvent::Started {
                 return;
             }
+            if webview.label() == "overlay" {
+                recording_audio::interrupt(webview.app_handle());
+            }
             if webview.label() == "main" {
                 session_notifications::main_reloaded(webview.app_handle());
             }
@@ -2554,6 +2679,9 @@ pub fn run() {
                 return;
             }
             compact_window::on_window_event(window, event);
+            if window.label() == "overlay" && matches!(event, WindowEvent::Destroyed) {
+                recording_audio::interrupt(window.app_handle());
+            }
             if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
                 // A guest's control ends with the app: nothing they held stays pressed.
                 remote::end();
@@ -2566,6 +2694,7 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_opener::init())
+        .manage(local_recording::RecordingStore::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -2836,6 +2965,7 @@ pub fn run() {
             end_live_session,
             force_question,
             coding_add_shot,
+            coding_attach_image,
             coding_solve,
             coding_remove_shot,
             coding_shots,
@@ -2855,6 +2985,18 @@ pub fn run() {
             ask_note,
             set_sharing,
             voice_devices,
+            local_recording::recording_begin,
+            local_recording::recording_append,
+            local_recording::recording_finish,
+            local_recording::recording_abort,
+            local_recording::recording_list,
+            local_recording::recording_open,
+            local_recording::recording_reveal,
+            local_recording::recording_open_folder,
+            local_recording::recording_delete,
+            recording_audio::recording_audio_start,
+            recording_audio::recording_audio_read,
+            recording_audio::recording_audio_stop,
             native_screen::native_screen_sources,
             native_screen::native_screen_start,
             native_screen::native_screen_frame,
