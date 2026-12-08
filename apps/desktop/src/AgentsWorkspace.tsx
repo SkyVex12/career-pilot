@@ -46,7 +46,7 @@ export function AgentsWorkspace({
   initialTab?: HubTab;
   workspaceScope?: WorkspaceRequestScope;
   mcp: ReactNode;
-  onPair: () => void;
+  onPair: (destination: "local-project" | "work-laptop") => void;
 }) {
   const [tab, setTab] = useState<HubTab>(initialTab);
   const [hub, setHub] = useState<Hub | null>(null);
@@ -226,10 +226,11 @@ export function AgentsWorkspace({
           <Icon name="monitor" size={18} />
         </span>
         <div>
-          <h3>Work laptop</h3>
-          <p>Choose the project an agent can use during a meeting.</p>
+          <h3>Meeting project</h3>
+          <p>Choose the folder your agent can read during a meeting.</p>
         </div>
-        <Button size="sm" onClick={onPair}>
+        <Button size="sm" onClick={() => onPair("local-project")}>Choose project folder</Button>
+        <Button size="sm" onClick={() => onPair("work-laptop")}>
           Connect a work laptop
         </Button>
       </div>

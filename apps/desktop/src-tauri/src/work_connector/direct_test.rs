@@ -1,0 +1,296 @@
+use super::super::usage;
+use super::*;
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::oneshot;
+
+fn binding() -> Binding {
+    Binding { login_revision: 1, connector: Uuid::new_v4() }
+}
+
+async fn reaches(
+    receiver: &mut watch::Receiver<LocalSnapshot>,
+    predicate: impl Fn(&LocalSnapshot) -> bool,
+) -> LocalSnapshot {
+    timeout(Duration::from_secs(10), receiver.wait_for(predicate)).await.unwrap().unwrap().clone()
+}
+
+#[test]
+fn options_preserve_inheritance_and_explicit_provider_defaults() {
+    let defaults = AgentSettings { model: Some("gpt-6.2-sol".into()), effort: Some("low".into()) };
+    let options: LocalOptions = serde_json::from_value(json!({"effort":null})).unwrap();
+    let settings = options.settings(defaults.clone());
+    assert_eq!(settings.model, defaults.model);
+    assert!(settings.effort.is_none());
+    assert!(settings.validate(agent::Provider::Acp).is_err());
+    assert!(serde_json::from_value::<LocalOptions>(json!({"path":"unselected/root"})).is_err());
+    assert!(serde_json::from_value::<LocalOptions>(json!({"exec":"unregistered"})).is_err());
+}
+
+#[tokio::test]
+async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_waiting() {
+    let mut queue = Ledger::default();
+    let binding = binding();
+    let id = Uuid::new_v4();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let count = runs.clone();
+    let (finish, continue_run) = oneshot::channel::<()>();
+    let question = "How is the report generated?".to_owned();
+    let first = queue
+        .start(
+            binding,
+            id,
+            question.clone(),
+            LocalOptions::default(),
+            AgentSettings::default(),
+            move |request, publish| async move {
+                assert_eq!(request.question, "How is the report generated?");
+                count.fetch_add(1, Ordering::SeqCst);
+                publish.send_modify(|p| p.text = "From ".into());
+                usage::codex_event(
+                    &publish,
+                    &json!({"method":"thread/tokenUsage/updated","params":{
+                "threadId":"x","tokenUsage":{"last":{"inputTokens":12},"modelContextWindow":100}}}),
+                    "x",
+                );
+                let _ = continue_run.await;
+                Ok("From weekly ledger events.".into())
+            },
+        )
+        .unwrap();
+    assert!(first.status == Status::Queued);
+    let repeat = queue
+        .start(binding, id, question, LocalOptions::default(), AgentSettings::default(), |_, _| async {
+            panic!("a repeated submit must not restart the provider")
+        })
+        .unwrap();
+    assert_eq!(repeat.id, first.id);
+    assert!(
+        queue
+            .start(
+                binding,
+                id,
+                "different question".into(),
+                LocalOptions::default(),
+                AgentSettings::default(),
+                |_, _| async { Ok("wrong".into()) }
+            )
+            .is_err()
+    );
+    let mut receiver = queue.find(binding, id).unwrap().state.clone();
+    let partial = reaches(&mut receiver, |s| s.usage.is_some() && s.partial_answer.is_some()).await;
+    assert!(partial.status == Status::Running);
+    assert_eq!(partial.partial_answer.as_deref(), Some("From "));
+    assert_ne!(partial.revision, first.revision);
+    assert_eq!(serde_json::to_value(&partial).unwrap()["usage"]["input_tokens"], 12);
+    finish.send(()).unwrap();
+    let done = get(receiver.clone(), Some(partial.revision)).await.unwrap();
+    assert!(done.status == Status::Completed);
+    assert_eq!(done.answer.as_deref(), Some("From weekly ledger events."));
+    let final_again =
+        timeout(Duration::from_secs(1), get(receiver, Some(done.revision.clone()))).await.unwrap().unwrap();
+    assert_eq!(done.revision, final_again.revision);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+/// Run an isolated ACP process with only its ordinary stdin/stdout transport.
+#[tokio::test]
+async fn local_queue_streams_evidence_from_the_selected_folder_through_a_real_acp_process() {
+    use crate::agent_hub::AgentLaunch;
+    use std::fs;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let finding = format!("Rollout is owned by {}.", Uuid::new_v4());
+    fs::write(root.join("rollout.md"), &finding).unwrap();
+
+    let fixture = tempfile::tempdir().unwrap();
+    let script_path = fixture.path().join("fixture.mjs");
+    let resume = fixture.path().join("finish");
+    let node_name = format!("node{}", std::env::consts::EXE_SUFFIX);
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&node_name))
+        .find(|path| path.is_file())
+        .expect("the desktop project's Node.js runtime is required");
+    fs::write(
+        &script_path,
+        r#"
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { setTimeout as wait } from "node:timers/promises";
+const send = msg => console.log(JSON.stringify({jsonrpc: "2.0", ...msg}));
+const chunk = text => send({method: "session/update", params: {sessionId: "fixture",
+    update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text}}}});
+for await (const line of createInterface({input: process.stdin})) {
+    const {id, method, params} = JSON.parse(line);
+    if (method === "initialize") send({id, result: {protocolVersion: 1}});
+    if (method === "session/new") send({id, result: {sessionId: "fixture"}});
+    if (method === "session/prompt") {
+        const prompt = params.prompt[0].text;
+        const [excerpt] = JSON.parse(prompt.slice(prompt.indexOf("\n") + 1)).project_excerpts;
+        chunk(excerpt.text.trim());
+        while (!existsSync(process.argv[2])) await wait(10);
+        chunk(" (" + excerpt.path + ":" + excerpt.line + ")");
+        send({id, result: {stopReason: "end_turn"}});
+        break;
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut launch = AgentLaunch {
+        program: node,
+        args: vec![script_path.to_str().unwrap().into(), resume.to_str().unwrap().into()],
+    };
+    super::super::acp::fingerprint(&mut launch).unwrap();
+    let mut queue = Ledger::default();
+    let binding = binding();
+    let id = Uuid::new_v4();
+    queue
+        .start(
+            binding,
+            id,
+            "Who owns rollout?".into(),
+            LocalOptions::default(),
+            AgentSettings::default(),
+            move |request, publisher| {
+                agent::answer(agent::Provider::Acp, root, request, publisher, Some(launch), String::new())
+            },
+        )
+        .unwrap();
+
+    let mut updates = queue.find(binding, id).unwrap().state.clone();
+    let partial = reaches(&mut updates, |s| s.partial_answer.is_some() || !s.active()).await;
+    assert_eq!(partial.partial_answer.as_deref(), Some(finding.as_str()), "{:?}", partial.error);
+    assert!(partial.status == Status::Running);
+    fs::write(resume, []).unwrap();
+    let done = reaches(&mut updates, |s| !s.active()).await;
+    assert!(done.status == Status::Completed);
+    assert_eq!(done.answer.unwrap(), format!("{finding} (rollout.md:1)"));
+}
+
+#[tokio::test]
+async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_text() {
+    let mut queue = Ledger::default();
+    let binding = binding();
+    let first = Uuid::new_v4();
+    queue
+        .start(
+            binding,
+            first,
+            "What is Ivy?".into(),
+            LocalOptions::default(),
+            AgentSettings::default(),
+            |_, _| async { Ok("An indexing worker.".into()) },
+        )
+        .unwrap();
+    let mut state = queue.find(binding, first).unwrap().state.clone();
+    reaches(&mut state, |s| !s.active()).await;
+    let next = Uuid::new_v4();
+    let follow = LocalOptions {
+        parent_id: Some(first),
+        history: vec![Exchange { question: "Spoof".into(), answer: "Wrong parent".into() }],
+        ..LocalOptions::default()
+    };
+    for other in [Binding { login_revision: 2, ..binding }, Binding { connector: Uuid::new_v4(), ..binding }]
+    {
+        assert!(queue.find(other, first).is_none());
+        assert!(
+            queue
+                .start(other, next, "How?".into(), follow.clone(), AgentSettings::default(), |_, _| async {
+                    panic!("wrong owner or connector")
+                })
+                .is_err()
+        );
+    }
+    queue
+        .start(binding, next, "How?".into(), follow, AgentSettings::default(), |req, progress| async move {
+            assert_eq!(req.history.len(), 1);
+            assert_eq!(req.history[0].answer, "An indexing worker.");
+            progress.send_modify(|p| p.text = "Starting".into());
+            Err("The work laptop’s AI account has reached its usage limit.".into())
+        })
+        .unwrap();
+    let mut channel = queue.find(binding, next).unwrap().state.clone();
+    let failed = reaches(&mut channel, |s| !s.active()).await;
+    assert!(failed.status == Status::Failed);
+    assert!(failed.error.unwrap().contains("usage limit"));
+    assert_eq!(failed.partial_answer.as_deref(), Some("Starting"));
+    assert!(failed.answer.is_none());
+    let excessive = LocalOptions {
+        history: vec![Exchange { question: "q".into(), answer: "a".repeat(1501) }],
+        ..LocalOptions::default()
+    };
+    assert!(
+        queue
+            .start(
+                binding,
+                Uuid::new_v4(),
+                "question".into(),
+                excessive,
+                AgentSettings::default(),
+                |_, _| async { panic!("oversized history") }
+            )
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn queue_is_bounded_and_cancellation_stops_waiting_agents_and_active_work() {
+    let mut queue = Ledger::default();
+    let binding = binding();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (marker, dropped) = oneshot::channel::<()>();
+    let id = Uuid::new_v4();
+    let count = runs.clone();
+    queue
+        .start(
+            binding,
+            id,
+            "first".into(),
+            LocalOptions::default(),
+            AgentSettings::default(),
+            move |_, _| async move {
+                let _marker = marker;
+                count.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<Result<String, String>>().await
+            },
+        )
+        .unwrap();
+    let mut rx = queue.find(binding, id).unwrap().state.clone();
+    reaches(&mut rx, |s| s.status == Status::Running).await;
+    for _ in 1..MAX_PENDING {
+        let count = runs.clone();
+        queue
+            .start(
+                binding,
+                Uuid::new_v4(),
+                "queued".into(),
+                LocalOptions::default(),
+                AgentSettings::default(),
+                move |_, _| async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok("other".into())
+                },
+            )
+            .unwrap();
+    }
+    assert!(
+        queue
+            .start(
+                binding,
+                Uuid::new_v4(),
+                "overflow".into(),
+                LocalOptions::default(),
+                AgentSettings::default(),
+                |_, _| async { Ok("overflow".into()) }
+            )
+            .is_err()
+    );
+    queue.clear();
+    assert!(queue.records.is_empty());
+    assert!(queue.find(binding, id).is_none());
+    assert!(timeout(Duration::from_secs(1), dropped).await.unwrap().is_err());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}

@@ -38,8 +38,10 @@ it("manages profiles, chooses the setup default, and keeps MCP reachable inside 
   ipc.handle("agent_hub_default", ({ id }) => ({ ...state, default_id: id }));
   await user.click(await screen.findByRole("button", { name: "Set Team agent as default" }));
   expect(await screen.findByRole("button", { name: "Set Codex as default" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "Choose project folder" }));
+  expect(pair).toHaveBeenCalledWith("local-project");
   await user.click(screen.getByRole("button", { name: "Connect a work laptop" }));
-  expect(pair).toHaveBeenCalledOnce();
+  expect(pair).toHaveBeenLastCalledWith("work-laptop");
   await user.click(screen.getByRole("tab", { name: "MCP" }));
   expect(await screen.findByText("Connected AI clients")).toBeVisible();
 });

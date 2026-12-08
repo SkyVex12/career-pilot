@@ -117,6 +117,30 @@ async def test_archive_cross_device_order_and_deletion(api: Api):
         assert (await api.client.get(f"{BASE}/{group_id}", headers=auth)).json() == {"turns": []}
 
 
+async def test_opted_in_device_project_history_without_pairing(api: Api):
+    _, owner = api.user()
+    _, guest = api.user()
+    sid, cid = uuid4(), uuid4()
+    turn = exchange(str(cid))
+    url = f"{BASE}/{sid}/turns/{turn['turnId']}"
+    assert (await put(api, owner, sid, turn)).status_code == 404
+    result = await api.client.put(
+        url,
+        headers=owner,
+        json={"destination": "server", "standalone": True, "localAgent": True, "turn": turn},
+    )
+    assert result.status_code == 204, result.text
+    [saved] = (await api.client.get(f"{BASE}/{sid}", headers=owner)).json()["turns"]
+    assert saved["answer"] == turn["answer"]
+    assert (await api.client.get(f"{BASE}/{sid}", headers=guest)).json() == {"turns": []}
+    assert not await api.admin.fetchval("select 1 from app.work_connectors where id=$1", cid)
+    company = await api.client.post("/v1/employers", headers=owner, json={"name": "Cedar"})
+    result = await api.client.post(
+        url + "/knowledge", headers=owner, json={"employerId": company.json()["id"]}
+    )
+    assert result.status_code == 200, result.text
+
+
 async def test_review_and_correct_answered_evidence(api: Api):
     _, auth = api.user()
     cid = await connector(api, auth)

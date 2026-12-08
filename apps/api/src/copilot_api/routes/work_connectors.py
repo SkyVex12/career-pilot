@@ -163,19 +163,26 @@ async def device_tx(
         raise unauthorized from exc
     # The account hint only chooses the RLS scope. The random per-enrollment secret
     # authenticates the device, and locking this row serializes claim, completion and revoke.
-    async with user_tx(svc.pool, account_id, actor_account_id=account_id) as conn:
-        agent = await conn.fetchval(
-            """update app.work_connectors set last_seen_at=now()
-               where id=$1 and account_id=$2 and device_token_hash=$3
-                 and exists(select 1 from app.accounts where id=$2 and status='active')
-               returning agent""",
-            connector_id,
-            account_id,
-            token_hash(token),
-        )
-        if agent is None:
-            raise unauthorized
-        yield conn, account_id, agent
+    contact = """update app.work_connectors set last_seen_at=clock_timestamp()
+                 where id=$1 and account_id=$2 and device_token_hash=$3
+                   and exists(select 1 from app.accounts where id=$2 and status='active')
+                 returning agent"""
+    credentials = (connector_id, account_id, token_hash(token))
+    agent = None
+    try:
+        async with user_tx(svc.pool, account_id, actor_account_id=account_id) as conn:
+            agent = await conn.fetchval(contact, *credentials)
+            if agent is None:
+                raise unauthorized
+            yield conn, account_id, agent
+    except HTTPException:
+        if agent is not None:
+            # A failed claim/progress/completion rolls back its lease changes. The laptop
+            # still reached the relay. Revalidate the secret and account after that rollback
+            # so a concurrent revocation cannot restore the pairing or update its timestamp.
+            async with user_tx(svc.pool, account_id, actor_account_id=account_id) as conn:
+                await conn.fetchval(contact, *credentials)
+        raise
 
 
 def private_store(svc: Services) -> PrivateDelivery:
@@ -285,6 +292,7 @@ async def enroll(
         "rate_limits": None,
         "rate_limits_observed_at": None,
         "online": False,
+        "last_seen_at": None,
         "device_token": token,
     }
 
@@ -298,7 +306,7 @@ async def list_connectors(
         rows = await conn.fetch(
             """select c.id, c.description_enc, c.key_version, c.agent, c.model, c.effort,
                    c.supports_model_settings, c.supports_streaming,
-                   c.rate_limits, c.rate_limits_observed_at,
+                   c.rate_limits, c.rate_limits_observed_at, c.last_seen_at,
                    (coalesce(c.last_seen_at > now() - interval '45 seconds', false)
                     or exists(select 1 from app.work_connector_questions q
                               where q.connector_id=c.id and q.status='running'
@@ -330,6 +338,7 @@ async def list_connectors(
                     "rate_limits": row["rate_limits"],
                     "rate_limits_observed_at": row["rate_limits_observed_at"],
                     "online": row["online"],
+                    "last_seen_at": row["last_seen_at"],
                 }
             )
         return {"connectors": connectors}

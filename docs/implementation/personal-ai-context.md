@@ -1,5 +1,11 @@
 # Context from my AI implementation
 
+## Using a project on this computer
+
+When the project and meeting are on the same computer, open **Project AI** and select the project labeled **This computer**. If this account has not selected a folder yet, choose **Choose a project on this computer**, select the folder and agent, then select **Use this project on this computer**. You can also open local setup from **Agents → My agents → Choose project folder**. Leave **Also allow my other computers** off for a local project.
+
+Questions and streaming replies go directly between CoRuby and the selected agent on this computer. The agent uses its own provider connection. Each account has its own project selection. Signing back in restores the folder that account authorized. If an older version cleared the authorization, choose the folder once on this account.
+
 ## Using a work laptop during a meeting
 
 Install the CoRuby desktop app on both laptops and sign in to the same account on the same CoRuby deployment. The work laptop also needs a working local Codex or Claude Code installation. The meeting laptop only needs CoRuby.
@@ -12,9 +18,11 @@ Install the CoRuby desktop app on both laptops and sign in to the same account o
 
 For each question, the work laptop selects up to ten excerpts from project text and supplies their relative paths and line numbers to the local agent. The selected provider processes those excerpts. To include a decision that lives only in an earlier AI conversation, save it in a project note. The relay carries questions and answers between the laptops. If the work laptop sleeps or loses connectivity, queued questions wait up to five minutes for it to reconnect.
 
+Signing out pauses remote sharing. Signing back in to the account that shared the folder resumes it while CoRuby is open. If a separate computer appears offline, check its account and connection in **Settings → Work laptop**. You can revoke a stale entry under **Manage connected projects**.
+
 ## Project AI history and meeting knowledge
 
-On the meeting laptop, open **Agents → Behavior → Project AI chat storage**. **On this device** is the default. Questions and replies from the work laptop appear in **History → Project AI chats** on the meeting laptop, including standalone conversations. A meeting’s History also has a Project AI chat view alongside its recordings. With updated clients, the connector relays the exchange through short-lived encrypted memory and keeps chat content out of its delivery database.
+On the meeting laptop, open **Agents → Behavior → Project AI chat storage**. **On this device** is the default. Questions and replies from the selected project agent appear in **History → Project AI chats** on the meeting laptop, including standalone conversations. A meeting’s History also has a Project AI chat view alongside its recordings. With updated clients, the connector relays the exchange through short-lived encrypted memory and keeps chat content out of its delivery database.
 
 Choose **In my server History and knowledge** to archive new local-agent exchanges in your account’s server History. Changing this setting applies to future questions. Earlier device-only conversations stay on that device. Regular meeting assistant replies and transcripts follow the meeting’s existing retention settings.
 
@@ -31,7 +39,7 @@ Open **Agents** in the sidebar on the work laptop.
 - **Behavior** saves local instructions for answering project questions. Changes apply to the next question, including on an existing pairing.
 - **MCP** manages machine-local HTTP and stdio server profiles. Copy their Claude Code or Codex configuration into the client you want to use. The same page also contains CoRuby’s OAuth connections for external AI clients and the existing private brief workflow.
 
-Open **Usage** next to the chat composer to see the context used by the selected request and the account limits the provider last reported. Reset times and percentages appear when available. API-key and custom-agent sessions can expose fewer metrics. A regional restriction refers to the connection from the work laptop to its AI provider. Check that laptop’s network or VPN settings. An access-denied error without a region-specific explanation is shown as a permissions problem.
+Open **Usage** next to the chat composer to see the context used by the selected request and the account limits the provider last reported. Reset times and percentages appear when available. API-key and custom-agent sessions can expose fewer metrics. A regional restriction refers to the computer running the agent. Check that computer’s network or VPN settings. An access-denied error without a region-specific explanation is shown as a permissions problem.
 
 ## Syncing company work context
 

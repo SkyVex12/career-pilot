@@ -241,6 +241,7 @@ impl Drop for LoginChange<'_> {
     fn drop(&mut self) {
         self.0.data_cache.clear();
         self.0.pending_revocations.finish_change(&self.0.startup_credits, |revision| {
+            work_connector::login_committed(self.0);
             let _ = self.0.handle.emit(SETTINGS_EVENT, revision.to_string());
         });
     }
@@ -990,6 +991,13 @@ async fn api_call(
             state.data_cache.invalidate(&path);
         }
         check()?;
+        if is_read
+            && path == "/me"
+            && profile.flatten().is_none()
+            && let Ok(me) = &result
+        {
+            work_connector::observed_account(&state, revision, me);
+        }
         if profile_write {
             let _ = app.emit("copilot://data-changed", &path);
         }
@@ -1384,6 +1392,7 @@ async fn delete_account(app: AppHandle, state: State<'_, AppState>) -> Res<Value
     let mut result = api.delete("/me").await.map_err(|e| {
         format!("Recordings and Project AI chats for this account were removed from this device. Account deletion could not be confirmed. {}", api_error(&app, e))
     })?;
+    work_connector::account_deleted(&state, &account, revision);
     if let Some(next) = state.startup_credits.begin_change_if(Some(revision), state.secrets.as_ref()) {
         let _change = state.publish_login_change(next);
         state.update_settings(|s| s.last_session_id = None);
@@ -1456,7 +1465,7 @@ fn emit(
 }
 
 /// The server's message when the stage requires a Career-OS link (copilot_core.careeros).
-const CAREER_OS_REQUIRED: &str = "Please link your HubRuby account to use this app (Settings → HubRuby).";
+const CAREER_OS_REQUIRED: &str = "Please link your HubRuby account to use this app (Settings â†’ HubRuby).";
 
 #[tauri::command]
 async fn start_session(app: AppHandle, state: State<'_, AppState>, request: StartRequest) -> Res<()> {
@@ -2585,12 +2594,13 @@ fn set_overlay_on_top(app: AppHandle, on: bool) -> Res<()> {
 }
 /// The overlay's "All settings…": bring the main window forward on its Settings screen.
 #[tauri::command]
-fn open_main_settings(app: AppHandle) -> Res<()> {
+fn open_main_settings(app: AppHandle, destination: Option<String>) -> Res<()> {
     let w = app.get_webview_window("main").ok_or("no main window")?;
     stealth::show(&w)?;
     let _ = w.unminimize();
     let _ = w.set_focus();
-    let _ = app.emit_to("main", OPEN_SETTINGS_EVENT, ());
+    let destination = destination.as_deref().filter(|value| *value == "local-project");
+    let _ = app.emit_to("main", OPEN_SETTINGS_EVENT, destination);
     Ok(())
 }
 
@@ -2687,6 +2697,9 @@ pub fn run() {
                 return;
             }
             compact_window::on_window_event(window, event);
+            if window.label() == "main" && matches!(event, WindowEvent::Focused(true)) {
+                work_connector::resumed(window.app_handle());
+            }
             if window.label() == "overlay" && matches!(event, WindowEvent::Destroyed) {
                 recording_audio::interrupt(window.app_handle());
             }
@@ -2773,6 +2786,7 @@ pub fn run() {
                 let _ = secrets.delete(OLD_RECORDING_KEY);
             }
             app.manage(work_connector::WorkConnector::default());
+            app.manage(work_connector::direct::LocalJobs::default());
             app.manage(workspace_window::WorkspaceWindowState::default());
             let data_cache = DataCache::new(app.path().app_cache_dir()?.join("data-v1"), secrets.as_ref());
             app.manage(AppState {
@@ -2918,6 +2932,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             work_connector::work_connector_status,
+            work_connector::work_connector_local,
+            work_connector::direct::work_connector_local_ask,
+            work_connector::direct::work_connector_local_get,
             agent_hub::agent_hub_state,
             agent_hub::agent_hub_choose,
             agent_hub::agent_hub_save,

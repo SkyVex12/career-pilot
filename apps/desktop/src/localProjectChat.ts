@@ -75,7 +75,7 @@ function savedTurn(turn: ChatTurn): SavedProjectTurn {
 // a late write from the previous delivery window after a handoff.
 export function createProjectChatWriter(workspaceScope: WorkspaceRequestScope, session: string | undefined, onFailure: (destination: ChatDestination | null) => void, standaloneId?: string) {
   const sessionId = session ?? standaloneId ?? crypto.randomUUID();
-  const pending = new Map<string, { destination: ChatDestination; turn: SavedProjectTurn }>();
+  const pending = new Map<string, { destination: ChatDestination; turn: SavedProjectTurn; localAgent: boolean }>();
   // The gateway can register a new meeting after several persistence cycles.
   const retryDelays = [1500, 3000, 6000, 12000, 20000, 30000, 30000, 30000, 30000];
   let failures = 0;
@@ -96,11 +96,11 @@ export function createProjectChatWriter(workspaceScope: WorkspaceRequestScope, s
     pending.clear();
     let failure: ChatDestination | null = null;
     void Promise.all(batch.map(async ([key, item]) => {
-      const { destination, turn } = item;
+      const { destination, turn, localAgent } = item;
       try {
         if (destination === "server") {
           await request<void>("PUT", groupPath(sessionId) + "/turns/" + encodeURIComponent(turn.turnId),
-            { destination, standalone: !session, turn }, { workspaceScope, wake: false });
+            { destination, standalone: !session, turn, ...(localAgent ? { localAgent: true } : {}) }, { workspaceScope, wake: false });
         } else {
           await invoke("project_chat_save", { workspaceScope, sessionId, standalone: !session, turn });
         }
@@ -124,7 +124,7 @@ export function createProjectChatWriter(workspaceScope: WorkspaceRequestScope, s
     record(turn: ChatTurn) {
       const value = savedTurn(turn);
       const destination = turn.destination ?? "local";
-      pending.set(turn.key, { destination, turn: value });
+      pending.set(turn.key, { destination, turn: value, localAgent: turn.connector.local === true });
       if (value.status === "running") schedule(destination === "server" ? 1500 : 750);
       else flush();
     },

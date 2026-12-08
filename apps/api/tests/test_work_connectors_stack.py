@@ -1,6 +1,7 @@
 """The two laptops communicate through the product API and a disposable migrated database."""
 
 import asyncio
+from datetime import datetime
 from uuid import UUID, uuid4
 
 import pytest
@@ -166,6 +167,100 @@ async def test_private_delivery_refuses_a_persistent_store(api: Api, monkeypatch
         )
         == 0
     )
+
+
+async def test_device_presence_during_idle_wait_and_busy_lease(api: Api, monkeypatch):
+    _, owner = api.user("presence-owner")
+    _, other = api.user("presence-new-account")
+    path, device = await enroll(api, owner, "Work")
+    connector_id = UUID(path.split("/")[-1])
+    _, other_device = await enroll(api, other, "Other")
+
+    async def connector():
+        response = await api.client.get(BASE, headers=owner)
+        assert response.status_code == 200
+        return response.json()["connectors"][0]
+
+    assert (await connector())["last_seen_at"] is None
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def controlled_wait(*args):
+        entered.set()
+        await resume.wait()
+        return True
+
+    monkeypatch.setattr(wake, "wait", controlled_wait)
+    question = {"id": str(uuid4()), "question": "Which service builds the reports?"}
+    async with asyncio.TaskGroup() as group:
+        poll = group.create_task(api.client.post(path + "/poll?wait=true", headers=device))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            # A second connection must see an idle device before the blocked poll returns.
+            idle = await connector()
+            assert idle["online"]
+            assert datetime.fromisoformat(idle["last_seen_at"]).utcoffset() is not None
+            posted = await api.client.post(path + "/questions", headers=owner, json=question)
+            assert posted.status_code == 202
+        finally:
+            resume.set()
+    assert poll.result().json()["job"]["id"] == question["id"]
+    await api.admin.execute(
+        "update app.work_connectors set last_seen_at=now()-interval '60 seconds' where id=$1",
+        connector_id,
+    )
+    busy = await connector()
+    assert busy["online"]
+    await api.admin.execute(
+        "update app.work_connector_questions set lease_until=now()-interval '1 second' where id=$1",
+        UUID(question["id"]),
+    )
+    assert (await connector())["online"] is False
+    assert (await api.client.post(path + "/poll", headers=other_device)).status_code == 401
+    assert (await connector())["last_seen_at"] == busy["last_seen_at"]
+    other_list = (await api.client.get(BASE, headers=other)).json()["connectors"]
+    assert all(row["id"] != str(connector_id) for row in other_list)
+    assert (await api.client.post(path + "/poll", headers=device)).status_code == 200
+    reconnected = await connector()
+    assert reconnected["online"]
+    assert datetime.fromisoformat(reconnected["last_seen_at"]) > datetime.fromisoformat(
+        busy["last_seen_at"]
+    )
+
+
+async def test_authenticated_private_delivery_failure_keeps_heartbeat_but_rolls_back_lease(
+    api: Api,
+    monkeypatch,
+):
+    _, owner = api.user("presence-relay-error")
+    path, device = await enroll(api, owner, "Work", **CAPABILITIES)
+    ident = uuid4()
+    response = await api.client.post(
+        path + "/questions",
+        headers=owner,
+        json={"id": str(ident), "question": "Which job renews tokens?", "delivery": "memory"},
+    )
+    assert response.status_code == 202
+    private = api.svc.private_delivery
+    assert private is not None
+
+    async def disconnected(*args):
+        raise OSError("test delivery service offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(private.client, "get", disconnected)
+        failed = await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)
+    assert failed.status_code == 503
+    presence = (await api.client.get(BASE, headers=owner)).json()["connectors"][0]
+    assert presence["online"]
+    assert presence["last_seen_at"]
+    row = await api.admin.fetchrow(
+        "select status,lease_token from app.work_connector_questions where id=$1",
+        ident,
+    )
+    assert row is not None
+    assert tuple(row) == ("queued", None)
+    recovered = await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)
+    assert recovered.json()["job"]["id"] == str(ident)
 
 
 async def test_offline_queue_limit_and_agent_failure_recovery(api: Api):

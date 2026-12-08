@@ -49,6 +49,7 @@ class Turn(Input):
 class Save(Input):
     destination: Literal["server"]
     standalone: bool
+    localAgent: bool = False
     turn: Turn
 
 
@@ -171,13 +172,16 @@ async def save_turn(
             if not newer(prior, turn):
                 return Response(status_code=204)
         else:
-            owned = await conn.fetchval(
-                "select exists(select from app.work_connectors where id=$1 and account_id=$2)",
-                turn.connectorId,
-                account.user_id,
-            )
-            if not owned:
-                raise HTTPException(404, "This project connection is unavailable.")
+            # Direct-device chats can be archived without a relay enrollment. Their IDs
+            # name only this account's encrypted history and grant no connector access.
+            if not body.localAgent:
+                owned = await conn.fetchval(
+                    "select exists(select from app.work_connectors where id=$1 and account_id=$2)",
+                    turn.connectorId,
+                    account.user_id,
+                )
+                if not owned:
+                    raise HTTPException(404, "This project connection is unavailable.")
             count = await conn.fetchval(
                 f"select count(*) from app.project_chat_turns where {GROUP}", *scope
             )

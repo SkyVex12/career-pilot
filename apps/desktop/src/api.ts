@@ -461,7 +461,7 @@ export const api = {
   /** The overlay "Keep on top" toggle. */
   setOverlayOnTop: (on: boolean) => invoke<void>("set_overlay_on_top", { on }),
   /** Bring the main window forward on its Settings screen ("All settings…"). */
-  openMainSettings: () => invoke<void>("open_main_settings"),
+  openMainSettings: (destination?: "local-project") => invoke<void>("open_main_settings", destination ? { destination } : undefined),
   /** Return from the overlay to the main Call screen. */
   openMainCall: () => invoke<void>("open_main_call"),
   /** Show one session-bound consent prompt without changing saved window preferences. */
@@ -484,8 +484,8 @@ export function onOverlayPrefs(handler: (p: OverlayPrefs) => void): Promise<Unli
 }
 
 /** The overlay asked the main window to open its Settings screen ("All settings…"). */
-export function onOpenSettings(handler: () => void): Promise<UnlistenFn> {
-  return listen("copilot://open-settings", () => handler());
+export function onOpenSettings(handler: (destination?: "local-project") => void): Promise<UnlistenFn> {
+  return listen<unknown>("copilot://open-settings", ({ payload }) => handler(payload === "local-project" ? payload : undefined));
 }
 
 /** A native call transition asks the workspace to show its Call screen. */

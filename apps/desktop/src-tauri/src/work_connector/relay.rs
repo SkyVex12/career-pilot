@@ -68,13 +68,14 @@ pub(super) async fn work(
     http: Client,
     grant: Grant,
     info: Notice,
+    retry: Arc<tokio::sync::Notify>,
     read_profile: impl Fn(&str, agent::Provider, Option<&str>) -> Result<super::LocalProfile, String>
     + Send
     + Sync,
 ) {
     let profile = grant.agent_profile_id.clone().unwrap_or_else(|| grant.provider.name().to_string());
     let pin = grant.launch_pin.clone();
-    work_with(http, grant, info, |provider, folder, request, updates| {
+    work_with(http, grant, info, retry, |provider, folder, request, updates| {
         let profile = read_profile(&profile, provider, pin.as_deref());
         async move {
             let (launch, behavior) = profile?;
@@ -84,8 +85,13 @@ pub(super) async fn work(
     .await;
 }
 
-pub(super) async fn work_with<F, Fut>(http: Client, grant: Grant, info: Notice, answer_question: F)
-where
+pub(super) async fn work_with<F, Fut>(
+    http: Client,
+    grant: Grant,
+    info: Notice,
+    retry: Arc<tokio::sync::Notify>,
+    answer_question: F,
+) where
     F: Fn(agent::Provider, std::path::PathBuf, agent::AgentQuestion, Publisher) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
@@ -113,7 +119,10 @@ where
         };
         let Some(poll) = poll else {
             notice(&info, Some("Waiting to reconnect to the CoRuby server."));
-            sleep(Duration::from_secs(delay)).await;
+            tokio::select! {
+                _ = sleep(Duration::from_secs(delay)) => {},
+                _ = retry.notified() => {},
+            }
             delay = (delay * 2).min(30);
             continue;
         };

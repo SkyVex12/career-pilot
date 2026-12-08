@@ -7,7 +7,7 @@ import { COPIED_MS, copyText } from "./follow";
 import type { ChatTurn, ProjectChatStore } from "./projectChatSession";
 import { IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
-import { createWorkQuestion, getWorkQuestion, projectAIAgentLabel, supportsProjectAIFollowups, type WorkRateLimit } from "./workConnector";
+import { createLocalWorkQuestion, createWorkQuestion, getLocalWorkQuestion, getWorkQuestion, projectAIAgentLabel, supportsProjectAIFollowups, type WorkRateLimit } from "./workConnector";
 
 /** One window submits and reads a turn. Other windows render its shared progress. */
 export function ProjectChatDelivery({ store, turn, accountScope }: {
@@ -17,14 +17,16 @@ export function ProjectChatDelivery({ store, turn, accountScope }: {
   const initial = useRef(turn).current;
   useEffect(() => {
     let active = true;
+    const createQuestion = initial.connector.local ? createLocalWorkQuestion : createWorkQuestion;
+    const readQuestion = initial.connector.local ? getLocalWorkQuestion : getWorkQuestion;
     let last = initial.response;
     let watch = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function run() {
       try {
         const result = last
-          ? await getWorkQuestion(initial.connector.id, initial.jobId, accountScope, watch ? { after: last.revision } : undefined)
-          : await createWorkQuestion(initial.connector.id, initial.jobId, initial.question, accountScope, initial.options);
+          ? await readQuestion(initial.connector.id, initial.jobId, accountScope, watch ? { after: last.revision } : undefined)
+          : await createQuestion(initial.connector.id, initial.jobId, initial.question, accountScope, initial.options);
         if (!active) return;
         // The first GET starts immediately. A watch-capable relay waits on changes;
         // older relays and those without notifications keep the ordinary polling cadence.
@@ -71,7 +73,8 @@ export function ProjectChatTurn({ turn, onReply, onRetry, onEdit, onRefresh, has
   const label = projectAIAgentLabel(turn.connector);
   const references = complete && answer ? fileReferences(answer) : [];
   const meta = [response?.model ?? turn.options?.model, response?.effort ?? turn.options?.effort].filter(Boolean).join(" · ");
-  const phase = status === "queued" ? "Waiting for the work laptop…" : status === "running"
+  const waiting = turn.connector.local ? "Waiting for the local agent…" : "Waiting for the work laptop…";
+  const phase = status === "queued" ? waiting : status === "running"
     ? answer ? "Answering…" : "Checking the project…" : complete ? "Answer ready" : "Sending…";
   return (
     <article className="project-chat-turn" data-project-turn={turn.key}>

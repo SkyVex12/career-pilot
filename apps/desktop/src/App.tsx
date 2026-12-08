@@ -88,14 +88,15 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   // Sharing the screen runs in the window where the host clicked (screen.ts).
   useEffect(() => (inTauri ? startScreenHost() : undefined), []);
   const [tab, setTab] = useState<Tab>("start");
-  const [settingsDestination, setSettingsDestination] = useState<"work-laptop">();
+  const [settingsDestination, setSettingsDestination] = useState<"work-laptop" | "local-project">();
   useEffect(() => {
     if (tab !== "settings") setSettingsDestination(undefined);
   }, [tab]);
-  const openWorkLaptop = () => {
-    setSettingsDestination("work-laptop");
+  const openProjectSettings = (destination: "local-project" | "work-laptop") => {
+    setSettingsDestination(destination);
     setTab("settings");
   };
+  const openWorkLaptop = () => openProjectSettings("work-laptop");
   const beforeCredits = useRef<Tab>("start");
   const contextKey = useRef("");
   const sessionMcpDraft = useRef<{ owner: string; context: SessionMcpContext } | null>(null);
@@ -338,7 +339,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       finally { navigating = false; }
     };
     // The overlay's "All settings…" opens this window on the Settings screen.
-    const offOpen = onOpenSettings(() => { void navigate("settings"); });
+    const offOpen = onOpenSettings(destination => { setSettingsDestination(destination); void navigate("settings"); });
     const offCall = onOpenCall(() => { void navigate("start"); });
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "d") {
@@ -377,6 +378,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     profiles.switchTo(id).catch((err) => setProfileError(String(err)));
   };
   const locked = link.locked;
+  const localProjectSetup = settingsDestination === "local-project" && !!view?.ready && !view.account_changing;
   const tourEnabled = sessionReady && !session.running && !locked && !view?.account_changing && !profiles.state.switching;
   const tourPaused = !!(editor || reminderStart || pendingCalendarStart.current || (tab === "start" && preset?.calendarContext));
   // A screen that needs the account: before sign-in, or while the Career-OS link is missing,
@@ -530,7 +532,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             true,
           )}
           {page("work", gate(<Work active={tab === "work"} askEntry={askEntry?.owner === contextKey.current ? askEntry : null} onOpenMcp={openWorkMcp} onOpenWorkLaptop={openWorkLaptop} />), true)}
-          {tab === "agents" && page("agents", <AgentsWorkspace key={owner} workspaceScope={tokenSet && !view?.account_changing && !profiles.state.switching ? calendarWorkspace : undefined} initialTab={workMcp ? "mcp" : "agents"} onPair={openWorkLaptop} mcp={gate(<McpWorkspace
+          {tab === "agents" && page("agents", <AgentsWorkspace key={owner} workspaceScope={tokenSet && !view?.account_changing && !profiles.state.switching ? calendarWorkspace : undefined} initialTab={workMcp ? "mcp" : "agents"} onPair={openProjectSettings} mcp={gate(<McpWorkspace
             context={workMcp?.context ?? (sessionMcpDraft.current?.owner === owner ? sessionMcpDraft.current.context : undefined)}
             onBackToWork={workMcp ? returnToWork : undefined} onOpenWorkLaptop={openWorkLaptop} />)} />, true)}
           {page(
@@ -569,7 +571,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         {tab === "settings" && view && (
           <div className="shell-content">
             <Suspense fallback={<SkeletonList rows={3} />}>
-              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked ? "account" : settingsDestination} profileScope={contextKey.current}
+              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked && !localProjectSetup ? "account" : settingsDestination ? "work-laptop" : undefined}
+                localProject={localProjectSetup} profileScope={contextKey.current}
                 onReplayTour={tourScope && tourEnabled && !tourPaused ? () => tourRef.current?.replay() : undefined} />
             </Suspense>
           </div>

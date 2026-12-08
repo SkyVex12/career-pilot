@@ -362,6 +362,15 @@ function holdRestore() {
   };
 }
 
+it("opens local folder setup in the main window with remote sharing off when requested from Project AI", async () => {
+  ipc.handle("work_connector_status", () => ({ enabled: false, connectorId: null, lastError: null }));
+  await setup([], () => settingsView({ ready: true, account_scope: "19" }));
+  await act(() => emit("copilot://open-settings", "local-project"));
+  expect(await screen.findByRole("checkbox", { name: "Also allow my other computers" })).not.toBeChecked();
+  expect(screen.getByRole("button", { name: "Use this project on this computer" })).toBeDisabled();
+  expect(ipc.apiCalls("POST").filter(call => call.path.includes("work-connectors"))).toHaveLength(0);
+});
+
 it.each(["toolbar", "dot"] as const)("restores %s bounds before opening native Settings", async mode => {
   await setup();
   const surface = await compact(mode);

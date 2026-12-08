@@ -25,6 +25,17 @@ function relayFailure(message: string): ChatFailure {
     case "Update CoRuby on the work laptop to continue a conversation.":
       return { summary: detail, title: "Work laptop update needed",
         detail: "Install the update on that computer, then retry this question.", icon: "monitor" };
+    case "This computer already has eight questions waiting.":
+      return { summary: detail, title: "Queue full",
+        detail: "Retry after one of the pending questions finishes.", icon: "clock" };
+    case "This project connection changed. Open the current project and try again.":
+      return { summary: detail, title: "Project selection changed",
+        detail: "Refresh your projects and choose the folder for this account.", icon: "monitor", action: "refresh" };
+    case "The previous answer is no longer available on this computer.":
+    case "This question ID is already in use on this computer.":
+    case "This local project question is no longer available.":
+      return { summary: detail, title: "Start a new question",
+        detail: "Open the question in the composer and send it again.", icon: "restore", action: "edit" };
     case "this work connector already has eight pending questions":
       return { summary: "The work laptop already has eight questions in its queue.", title: "Queue full",
         detail: "Retry after one of the pending questions finishes.", icon: "clock" };
@@ -48,8 +59,12 @@ function relayFailure(message: string): ChatFailure {
 // first sentences. Unknown messages remain plain text, including older clients'.
 export function chatFailure(turn: ChatTurn): ChatFailure | undefined {
   const provider = projectAIAgentLabel(turn.connector);
+  const device = turn.connector.local ? "this computer" : "the work laptop";
   if (turn.error) return relayFailure(turn.error);
   const response = turn.response;
+  if (response?.status === "expired" && turn.connector.local) return {
+    summary: "The local agent did not finish this question.", title: "Local question timed out",
+    detail: "Retry the question on this computer.", icon: "clock" };
   if (response?.status === "expired") return { summary: "The question expired before the work laptop answered.",
     title: "Work laptop timed out", detail: "Open CoRuby on the work laptop, then retry.", icon: "monitor" };
   if (response?.status !== "failed") return;
@@ -58,23 +73,23 @@ export function chatFailure(turn: ChatTurn): ChatFailure | undefined {
   switch (first) {
     case "The work laptop’s AI account has reached its usage limit":
       return { summary: provider + " reached its usage limit.", title: "Usage limit reached",
-        detail: "Check the account’s limits on the work laptop before retrying.", icon: "clock", usage: true };
+        detail: "Check the account’s limits on " + device + " before retrying.", icon: "clock", usage: true };
     case "The AI provider temporarily limited requests from the work laptop":
       return { summary: provider + " is receiving too many requests.", title: "Requests temporarily limited",
         detail: "Wait a moment, then retry this question.", icon: "clock", usage: true };
     case "The AI provider reported a billing or spending limit":
       return { summary: provider + " stopped at the account’s spending limit.", title: "Billing needs attention",
-        detail: "Check the account’s credits and spending limits on the work laptop.", icon: "activity" };
+        detail: "Check the account’s credits and spending limits on " + device + ".", icon: "activity" };
     case "The AI provider does not support the region it sees for the work laptop":
-      return { summary: provider + " is unavailable in the work laptop’s region.", title: "Region restriction",
-        detail: "Check the work laptop’s network. If you use a VPN, confirm it uses your supported work location.", icon: "globe" };
+      return { summary: provider + " is unavailable in " + device + "’s region.", title: "Region restriction",
+        detail: "Check " + device + "’s network. If you use a VPN, confirm it uses your supported work location.", icon: "globe" };
     case "The work laptop’s AI sign-in was rejected":
     case "Open and sign in to the registered agent on the work laptop, then retry":
       return { summary: provider + " needs you to sign in again.", title: "Sign-in required",
-        detail: "Open " + provider + " on the work laptop and sign in, then retry.", icon: "user" };
+        detail: "Open " + provider + " on " + device + " and sign in, then retry.", icon: "user" };
     case "The AI provider denied access":
       return { summary: provider + " denied access to this request.", title: "Access denied",
-        detail: "Check model permissions and organization settings for the work laptop’s account.", icon: "shield" };
+        detail: "Check model permissions and organization settings for " + device + "’s account.", icon: "shield" };
     case "This request exceeded the model’s context limit":
       return { summary: "This question exceeds the model’s context window.", title: "Context window full",
         detail: "Start a new question with a shorter prompt or choose a model with more context.", icon: "textLength", action: "edit" };
@@ -85,12 +100,12 @@ export function chatFailure(turn: ChatTurn): ChatFailure | undefined {
       return { summary: provider + " is temporarily unavailable.", title: "Provider unavailable",
         detail: "Wait a moment, then retry this question.", icon: "activity" };
     case "The work laptop could not reach the AI provider":
-      return { summary: "The work laptop could not reach " + provider + ".", title: "Network connection interrupted",
-        detail: "Check the work laptop’s network or proxy, then retry.", icon: "globe" };
+      return { summary: (turn.connector.local ? "This computer" : "The work laptop") + " could not reach " + provider + ".", title: "Network connection interrupted",
+        detail: "Check " + device + "’s network or proxy, then retry.", icon: "globe" };
     case "The registered agent returned an invalid ACP message":
     case "The registered agent returned an invalid session":
       return { summary: provider + " returned an invalid protocol response.", title: "Agent setup needs attention",
-        detail: "Check that the registered command starts an ACP agent on the work laptop.", icon: "code" };
+        detail: "Check that the registered command starts an ACP agent on " + device + ".", icon: "code" };
     default:
       return { summary: message || provider + " stopped before it could answer.", title: "Answer interrupted",
         detail: "Retry this question when the agent is ready.", icon: "activity" };

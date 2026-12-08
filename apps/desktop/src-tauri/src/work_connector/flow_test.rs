@@ -45,6 +45,7 @@ async fn check_work_laptop(accepts_usage: bool) {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", socket.local_addr().unwrap());
     let grant = Grant {
+        local_only: false,
         id,
         label: "work".into(),
         provider: Provider::Codex,
@@ -112,6 +113,7 @@ async fn check_work_laptop(accepts_usage: bool) {
         relay::client("desktop-test").unwrap(),
         grant,
         Default::default(),
+        Default::default(),
         |_, folder, task, publish| {
             let partial_received = partial_received.clone();
             async move {
@@ -148,11 +150,12 @@ async fn check_work_laptop(accepts_usage: bool) {
 }
 
 #[tokio::test]
-async fn changing_account_stops_work_and_erases_the_saved_grant() {
+async fn changing_account_stops_work_and_preserves_only_the_original_owners_permission() {
     use copilot_client::auth::{MemorySecretStore, SecretStore};
     let store = MemorySecretStore::default();
-    store.set(super::GRANT_KEY, "device credential").unwrap();
+
     let prior = Grant {
+        local_only: false,
         id: Uuid::now_v7(),
         label: "former work device".into(),
         provider: Provider::Codex,
@@ -165,6 +168,14 @@ async fn changing_account_stops_work_and_erases_the_saved_grant() {
         owner_namespace: "prior-user".into(),
         device_token: "device credential".into(),
     };
+    let origin = prior.api_base.clone();
+    let old_id = prior.id;
+    store.set(super::GRANT_KEY, &serde_json::to_string(&prior).unwrap()).unwrap();
+    assert!(super::pairing::load(&store, "user-b", "login-b", &origin).unwrap().is_none());
+    assert!(store.get(super::GRANT_KEY).unwrap().is_some());
+    let migrated = super::pairing::load(&store, "user-a", "prior-user", &origin).unwrap().unwrap();
+    assert_eq!(migrated.id, old_id);
+    assert!(store.get(super::GRANT_KEY).unwrap().is_none());
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, wait) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(async move {
@@ -178,11 +189,40 @@ async fn changing_account_stops_work_and_erases_the_saved_grant() {
         ..Default::default()
     };
     ready.await.unwrap();
-    assert!(current.stop(&store).await.unwrap().is_some());
+    current.suspend().await;
     assert!(!current.status().enabled);
     assert!(current.selected.is_none());
     assert!(store.get(super::GRANT_KEY).unwrap().is_none());
     assert!(release.is_closed());
+    assert!(super::pairing::load(&store, "user-b", "login-b", &origin).unwrap().is_none());
+    let mut separate = migrated.clone();
+    separate.id = Uuid::now_v7();
+    separate.project_path = "explicit-new-project".into();
+    separate.owner_namespace = "user-b".into();
+    super::pairing::save(&store, &separate).unwrap();
+    let restored = super::pairing::load(&store, "user-a", "login-a", &origin).unwrap().unwrap();
+    assert_eq!(restored.id, old_id);
+    assert_ne!(restored.project_path, separate.project_path);
+    super::pairing::forget(&store, "user-b").unwrap();
+    assert!(super::pairing::load(&store, "user-b", "login-b", &origin).unwrap().is_none());
+    assert_eq!(super::pairing::load(&store, "user-a", "login-a", &origin).unwrap().unwrap().id, old_id);
+}
+
+fn start_on_test_relay(
+    controller: &mut super::Controller,
+    grant: Grant,
+    login: tokio::sync::watch::Receiver<()>,
+) {
+    controller.start(
+        grant,
+        login,
+        |grant, info, retry| {
+            relay::work(relay::client("test").unwrap(), grant, info, retry, |_, _, _| {
+                Ok((None, String::new()))
+            })
+        },
+        || {},
+    );
 }
 
 #[tokio::test]
@@ -190,6 +230,7 @@ async fn retiring_login_cancels_the_running_project_worker() {
     let (change, login) = tokio::sync::watch::channel(());
     let root = tempfile::tempdir().unwrap();
     let grant = Grant {
+        local_only: false,
         id: Uuid::now_v7(),
         label: "Example".into(),
         provider: Provider::Codex,
@@ -203,10 +244,72 @@ async fn retiring_login_cancels_the_running_project_worker() {
         device_token: "fixture-token".into(),
     };
     let mut controller = super::Controller::default();
-    controller.start(grant, relay::client("test").unwrap(), login, |_, _, _| Ok((None, String::new())));
+    start_on_test_relay(&mut controller, grant, login);
     change.send_replace(());
     tokio::time::timeout(Duration::from_secs(2), controller.task.take().unwrap())
         .await
         .expect("retiring the login should release the worker immediately")
         .unwrap();
+}
+
+#[tokio::test]
+async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls() {
+    use copilot_client::auth::MemorySecretStore;
+    let store = MemorySecretStore::default();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}/v1", server.local_addr().unwrap());
+    let folder = tempfile::tempdir().unwrap();
+    let grant_for = |key: &str, local_only| Grant {
+        local_only,
+        id: Uuid::now_v7(),
+        label: format!("{key} laptop"),
+        provider: Provider::Codex,
+        settings: Default::default(),
+        launch_pin: None,
+        agent_label: None,
+        agent_profile_id: None,
+        project_path: folder.path().join(key),
+        api_base: origin.clone(),
+        owner_namespace: key.into(),
+        device_token: if local_only { String::new() } else { format!("secret-{key}") },
+    };
+    let a = grant_for("account-a", false);
+    let b = grant_for("account-b", false);
+    let offline = grant_for("offline-login", true);
+    for grant in [&a, &b, &offline] {
+        super::pairing::save(&store, grant).unwrap();
+    }
+    let (retire, _) = tokio::sync::watch::channel(());
+    let mut controller = super::Controller::default();
+    for (key, expected) in
+        [("account-a", &a), ("account-b", &b), ("account-a", &a), ("offline-login", &offline)]
+    {
+        let restored = super::pairing::load(&store, key, key, &origin).unwrap().unwrap();
+        start_on_test_relay(&mut controller, restored, retire.subscribe());
+        let status = controller.status();
+        assert_eq!(status.connector_id, Some(expected.id));
+        assert_eq!(status.project_path.as_deref(), Some(expected.project_path.as_path()));
+        if expected.local_only {
+            assert!(controller.task.is_none());
+            assert!(tokio::time::timeout(Duration::from_millis(100), server.accept()).await.is_err());
+        } else {
+            let (mut heartbeat, _) =
+                tokio::time::timeout(Duration::from_secs(2), server.accept()).await.unwrap().unwrap();
+            let (path, bearer, _) = request(&mut heartbeat).await;
+            assert!(path.contains(&format!("/work-connectors/{}/poll?wait=true", expected.id)));
+            assert_eq!(bearer, format!("Bearer {}", expected.device_token));
+            retire.send_replace(());
+            let task = controller.task.take().unwrap();
+            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        }
+        controller.suspend().await;
+        assert!(!controller.status().enabled);
+    }
+    super::pairing::verified(&store, "offline-login", "real-account-uuid-key").unwrap();
+    assert!(super::pairing::load(&store, "offline-login", "offline-login", &origin).unwrap().is_none());
+    let promoted =
+        super::pairing::load(&store, "real-account-uuid-key", "another-login", &origin).unwrap().unwrap();
+    assert!(promoted.local_only);
+    assert!(promoted.device_token.is_empty());
+    assert_eq!(promoted.id, offline.id);
 }
