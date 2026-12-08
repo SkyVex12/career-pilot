@@ -41,6 +41,38 @@ typedef void (*ErrorFn)(uint64_t, const char *);
     }
 }
 @end
+// Called inside Tauri's with_webview callback while this NSWindow is on AppKit's main thread.
+uint32_t copilot_window_display_id(void *handle) {
+    if (![NSThread isMainThread] || !handle) return kCGNullDirectDisplay;
+    NSWindow *window = (__bridge NSWindow *)handle;
+    NSNumber *number = window.screen.deviceDescription[@"NSScreenNumber"];
+    return number.unsignedIntValue;
+}
+
+// Resolve the exact display or window in ScreenCaptureKit's permission-filtered source list.
+static SCContentFilter *copilot_source_filter(SCShareableContent *content, uint32_t identifier, bool window, CGSize *size) {
+    if (window) {
+        for (SCWindow *item in content.windows) {
+            if (item.windowID == identifier && item.owningApplication.processID != getpid()) {
+                *size = CGSizeMake(item.frame.size.width * 2, item.frame.size.height * 2);
+                return [[SCContentFilter alloc] initWithDesktopIndependentWindow:item];
+            }
+        }
+    } else {
+        for (SCDisplay *display in content.displays) {
+            if (display.displayID == identifier) {
+                NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
+                for (SCRunningApplication *app in content.applications) {
+                    if (app.processID == getpid()) [excluded addObject:app];
+                }
+                *size = CGSizeMake(CGDisplayPixelsWide(identifier), CGDisplayPixelsHigh(identifier));
+                return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
+            }
+        }
+    }
+    return nil;
+}
+
 // Called on a Rust worker, never the main thread: ScreenCaptureKit completions must run.
 void *copilot_screen_start(uint32_t identifier, bool window, uint64_t token, FrameFn frame, ErrorFn error) {
     @autoreleasepool {
@@ -52,26 +84,9 @@ void *copilot_screen_start(uint32_t identifier, bool window, uint64_t token, Fra
         }];
         dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
         if (!content) { error(token, (failure.localizedDescription ?: @"Screen Recording permission is required.").UTF8String); return NULL; }
-        SCContentFilter *filter = nil;
-        CGFloat width = 0, height = 0;
-        if (window) {
-            for (SCWindow *item in content.windows) {
-                if (item.windowID == identifier && item.owningApplication.processID != getpid()) {
-                    filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:item];
-                    width = item.frame.size.width * 2; height = item.frame.size.height * 2;
-                    break;
-                }
-            }
-        } else {
-            NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
-            for (SCRunningApplication *app in content.applications) if (app.processID == getpid()) [excluded addObject:app];
-            for (SCDisplay *display in content.displays) {
-                if (display.displayID == identifier) {
-                    filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
-                    width = CGDisplayPixelsWide(display.displayID); height = CGDisplayPixelsHigh(display.displayID); break;
-                }
-            }
-        }
+        CGSize size = CGSizeZero;
+        SCContentFilter *filter = copilot_source_filter(content, identifier, window, &size);
+        CGFloat width = size.width, height = size.height;
         if (!filter || width <= 0 || height <= 0) { error(token, "The selected screen or window is no longer available."); return NULL; }
         CGFloat scale = MIN(1.0, MIN(1920.0 / width, 1080.0 / height));
         SCStreamConfiguration *config = [SCStreamConfiguration new];
@@ -128,24 +143,33 @@ void copilot_screen_stop(void *handle) {
     }
 }
 
+static NSData *copilot_encode_snapshot(CGImageRef image, BOOL preview) {
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:image];
+    if (preview) {
+        return [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @0.72}];
+    }
+    return [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
 // Ventura has SCStream but not SCScreenshotManager. Collect exactly one complete frame
-// from the same selected-window filter. No display fallback and no Rust callbacks outlive
+// from the selected source filter. No display fallback and no Rust callbacks outlive
 // the synchronous snapshot request, including timeout/error paths.
 @interface CopilotSnapshot : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (strong) dispatch_semaphore_t ready;
-@property (strong) NSData *png;
+@property (strong) NSData *data;
+@property BOOL preview;
 @property (strong) NSString *failure;
 @property BOOL finished;
 @property BOOL started;
 @property BOOL stopping;
-- (void)finish:(NSData *)png error:(NSString *)error;
+- (void)finish:(NSData *)data error:(NSString *)error;
 @end
 @implementation CopilotSnapshot
-- (void)finish:(NSData *)png error:(NSString *)error {
+- (void)finish:(NSData *)data error:(NSString *)error {
     @synchronized (self) {
         if (self.finished) return;
         self.finished = YES;
-        self.png = png;
+        self.data = data;
         self.failure = error;
         dispatch_semaphore_signal(self.ready);
     }
@@ -168,10 +192,9 @@ void copilot_screen_stop(void *handle) {
         CIContext *context = [CIContext contextWithOptions:nil];
         CGImageRef cgImage = [context createCGImage:image fromRect:image.extent];
         if (!cgImage) { [self finish:nil error:@"Could not read the screenshot."]; return; }
-        NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:cgImage];
+        NSData *data = copilot_encode_snapshot(cgImage, self.preview);
         CGImageRelease(cgImage);
-        NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        [self finish:png error:png ? nil : @"Could not encode the screenshot."];
+        [self finish:data error:data ? nil : @"Could not encode the screenshot."];
     }
 }
 @end
@@ -187,8 +210,9 @@ static void copilot_snapshot_stop(SCStream *stream, CopilotSnapshot *owner) {
     }];
 }
 
-static NSData *copilot_snapshot_stream(SCContentFilter *filter, SCStreamConfiguration *config, NSString **failure) {
+static NSData *copilot_snapshot_stream(SCContentFilter *filter, SCStreamConfiguration *config, BOOL preview, NSString **failure) {
     CopilotSnapshot *owner = [CopilotSnapshot new];
+    owner.preview = preview;
     owner.ready = dispatch_semaphore_create(0);
     dispatch_queue_t queue = dispatch_queue_create("com.copilot.screen.snapshot", DISPATCH_QUEUE_SERIAL);
     SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:owner];
@@ -207,16 +231,16 @@ static NSData *copilot_snapshot_stream(SCContentFilter *filter, SCStreamConfigur
         }
     }];
     if (dispatch_semaphore_wait(owner.ready, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0)
-        [owner finish:nil error:@"The selected window did not provide a screenshot. Try again."];
+        [owner finish:nil error:@"The selected source did not provide a screenshot. Try again."];
     // Keep the output owner alive until native capture stops, even when a timeout returns.
     copilot_snapshot_stop(stream, owner);
     *failure = owner.failure;
-    return owner.png;
+    return owner.data;
 }
 
-// One-shot window capture also uses ScreenCaptureKit, replacing removed legacy CG capture.
+// A one-shot request owns its own filter and capture, independently of a running share or recording.
 typedef void (*SnapshotFn)(void *, const unsigned char *, size_t, const char *);
-void copilot_window_snapshot(uint32_t identifier, void *context, SnapshotFn callback) {
+void copilot_source_snapshot(uint32_t identifier, bool window, bool preview, void *context, SnapshotFn callback) {
     @autoreleasepool {
         dispatch_semaphore_t ready = dispatch_semaphore_create(0);
         __block SCShareableContent *content = nil;
@@ -229,38 +253,39 @@ void copilot_window_snapshot(uint32_t identifier, void *context, SnapshotFn call
             callback(context, NULL, 0, "Screen access is still pending. Allow Screen Recording, then try again.");
             return;
         }
-        SCWindow *selected = nil;
-        for (SCWindow *window in content.windows) if (window.windowID == identifier && window.owningApplication.processID != getpid()) { selected = window; break; }
-        if (!selected) { callback(context, NULL, 0, (failure.localizedDescription ?: @"The selected window is no longer available.").UTF8String); return; }
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:selected];
+        CGSize size = CGSizeZero;
+        SCContentFilter *filter = copilot_source_filter(content, identifier, window, &size);
+        if (!filter || size.width <= 0 || size.height <= 0) {
+            callback(context, NULL, 0, (failure.localizedDescription ?: @"The selected display or window is no longer available.").UTF8String);
+            return;
+        }
         SCStreamConfiguration *config = [SCStreamConfiguration new];
-        CGFloat width = selected.frame.size.width * 2, height = selected.frame.size.height * 2;
-        CGFloat scale = MIN(1.0, 1568.0 / MAX(width, height));
-        config.width = MAX(1, (NSUInteger)(width * scale));
-        config.height = MAX(1, (NSUInteger)(height * scale));
+        CGFloat maxWidth = preview ? 320.0 : 1568.0, maxHeight = preview ? 180.0 : 1568.0;
+        CGFloat scale = MIN(1.0, MIN(maxWidth / size.width, maxHeight / size.height));
+        config.width = MAX(1, (NSUInteger)(size.width * scale));
+        config.height = MAX(1, (NSUInteger)(size.height * scale));
         config.showsCursor = NO;
-        NSData *png = nil;
+        NSData *data = nil;
         NSString *error = nil;
         if (@available(macOS 14.0, *)) {
             CopilotSnapshot *result = [CopilotSnapshot new];
             result.ready = dispatch_semaphore_create(0);
             [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image, NSError *err) {
-                if (!image) [result finish:nil error:err.localizedDescription ?: @"Window capture failed."];
+                if (!image) [result finish:nil error:err.localizedDescription ?: @"Screen capture failed."];
                 else {
-                    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:image];
-                    NSData *encoded = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    NSData *encoded = copilot_encode_snapshot(image, preview);
                     [result finish:encoded error:encoded ? nil : @"Could not encode the screenshot."];
                 }
             }];
             if (dispatch_semaphore_wait(result.ready, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0)
-                [result finish:nil error:@"The selected window did not provide a screenshot. Try again."];
-            png = result.png;
+                [result finish:nil error:@"The selected source did not provide a screenshot. Try again."];
+            data = result.data;
             error = result.failure;
         } else {
-            png = copilot_snapshot_stream(filter, config, &error);
+            data = copilot_snapshot_stream(filter, config, preview, &error);
         }
         // Exactly one callback on the calling worker, before its Rust context is released.
-        if (png) callback(context, png.bytes, png.length, NULL);
-        else callback(context, NULL, 0, (error ?: @"Window capture failed.").UTF8String);
+        if (data) callback(context, data.bytes, data.length, NULL);
+        else callback(context, NULL, 0, (error ?: @"Screen capture failed.").UTF8String);
     }
 }

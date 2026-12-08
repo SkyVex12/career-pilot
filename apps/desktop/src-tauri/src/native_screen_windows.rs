@@ -7,6 +7,41 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
+#[path = "native_screen_window_preview.rs"]
+mod window_preview;
+
+pub fn overlay_monitor(window: &tauri::WebviewWindow) -> Result<u32, String> {
+    use windows::Win32::{
+        Foundation::HWND,
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+    };
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let monitor = unsafe { MonitorFromWindow(HWND(hwnd.0), MONITOR_DEFAULTTONEAREST) };
+    if monitor.0.is_null() {
+        return Err("The display containing the overlay is unavailable.".into());
+    }
+    // xcap::Monitor::id uses the same HMONITOR value on Windows.
+    Ok(monitor.0 as u32)
+}
+
+fn display_title(name: &str, primary: bool, width: u32, height: u32) -> String {
+    let label = name.strip_prefix(r"\\.\DISPLAY").map(|n| format!("Display {n}"));
+    let primary = if primary { " (main)" } else { "" };
+    format!("{}{primary} · {width} × {height}", label.as_deref().unwrap_or(name))
+}
+
+pub fn source_preview(kind: &str, id: u32) -> Result<Vec<u8>, String> {
+    let pixels = match Capture::find(id, kind)? {
+        Capture::Monitor(monitor) => monitor.capture_image().map_err(|e| e.to_string())?,
+        Capture::Window(_) => window_preview::snapshot(id).map_err(|e| e.to_string())?,
+    };
+    let rgb = image::DynamicImage::ImageRgba8(pixels).thumbnail(320, 180).to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 78)
+        .encode_image(&rgb)
+        .map_err(|e| e.to_string())?;
+    Ok(jpeg)
+}
 
 const LEASE: Duration = Duration::from_secs(10);
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -76,12 +111,7 @@ pub fn sources() -> Result<Vec<Source>, String> {
         else {
             continue;
         };
-        let title = format!(
-            "{} · {} × {}",
-            if monitor.is_primary().unwrap_or(false) { "Main display" } else { "External display" },
-            width,
-            height
-        );
+        let title = display_title(&name, monitor.is_primary().unwrap_or(false), width, height);
         result.push(Source { id, kind: "monitor", title, monitor_id: Some(name) });
     }
     for window in xcap::Window::all().map_err(|e| e.to_string())? {
@@ -114,8 +144,9 @@ impl Capture {
                 .into_iter()
                 .find(|w| {
                     w.id().ok() == Some(id)
-                        && w.pid().ok() != Some(std::process::id())
+                        && w.pid().is_ok_and(|pid| pid != 0 && pid != std::process::id())
                         && !w.is_minimized().unwrap_or(true)
+                        && w.title().is_ok_and(|title| !title.trim().is_empty())
                 })
                 .map(Self::Window),
             _ => return Err("Unknown capture source.".into()),
@@ -273,6 +304,105 @@ pub fn quality(owner: &str, token: u64, height: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn monitor_titles_distinguish_displays_with_equal_dimensions() {
+        assert_eq!(display_title(r"\\.\DISPLAY1", true, 1920, 1080), "Display 1 (main) · 1920 × 1080");
+        assert_eq!(display_title(r"\\.\DISPLAY2", false, 1920, 1080), "Display 2 · 1920 × 1080");
+    }
+
+    #[test]
+    #[ignore = "opens a temporary test-owned window on the interactive Windows desktop"]
+    fn native_preview_captures_only_the_test_window() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let title = format!("CoRuby preview test {}", std::process::id());
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = if let Some(browser) = std::env::var_os("CORUBY_PREVIEW_TEST_BROWSER") {
+            let path = temp.path().join("fixture.html");
+            let page = r#"<title>__TITLE__</title><style>*{margin:0} canvas{width:100vw;height:100vh;display:block}</style>
+                <canvas width="640" height="360"></canvas><script>
+                const ctx=document.querySelector('canvas').getContext('2d');
+                ctx.fillStyle='red';ctx.fillRect(0,0,320,360);ctx.fillStyle='blue';ctx.fillRect(320,0,320,360);
+                </script>"#.replace("__TITLE__", &title);
+            std::fs::write(&path, page).unwrap();
+            let mut command = Command::new(browser);
+            command
+                .arg(format!("--user-data-dir={}", temp.path().join("profile").display()))
+                .args([
+                    "--no-first-run",
+                    "--disable-features=msEdgeFirstRunExperience,CalculateNativeWinOcclusion",
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-renderer-backgrounding",
+                    "--no-default-browser-check",
+                    "--disable-sync",
+                    "--disable-background-mode",
+                    "--window-size=680,420",
+                ])
+                .arg(format!("--app={}", tauri::Url::from_file_path(path).unwrap()));
+            command
+        } else {
+            let script = r#"
+                Add-Type -AssemblyName System.Windows.Forms
+                $form = New-Object System.Windows.Forms.Form
+                $form.Text = $env:CORUBY_PREVIEW_FIXTURE
+                $form.ClientSize = New-Object System.Drawing.Size(640,360)
+                $form.BackColor = [System.Drawing.Color]::Red
+                $right = New-Object System.Windows.Forms.Panel
+                $right.Width = 320
+                $right.Dock = 'Right'
+                $right.BackColor = [System.Drawing.Color]::Blue
+                $form.Controls.Add($right)
+                [System.Windows.Forms.Application]::Run($form)
+            "#;
+            let mut command = Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .env("CORUBY_PREVIEW_FIXTURE", &title)
+                .creation_flags(0x08000000);
+            command
+        };
+        let fixture = Fixture(command.stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let id = loop {
+            if let Some(source) =
+                sources().unwrap().into_iter().find(|s| s.kind == "window" && s.title.contains(&title))
+            {
+                break source.id;
+            }
+            assert!(Instant::now() < deadline, "The test window did not open.");
+            std::thread::sleep(Duration::from_millis(80));
+        };
+
+        let Capture::Window(window) = Capture::find(id, "window").unwrap() else { unreachable!() };
+        assert_eq!(window.pid().unwrap(), fixture.0.id());
+        let painted = Instant::now() + Duration::from_secs(6);
+        loop {
+            let jpeg = source_preview("window", id).unwrap();
+            let pixels = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+            let (width, height) = pixels.dimensions();
+            assert!(width <= 320 && height <= 180 && width > height && height > 100);
+            let left = pixels.get_pixel(width / 4, height / 2);
+            let right = pixels.get_pixel(width * 3 / 4, height / 2);
+            if left[0] > 180 && left[2] < 70 && right[2] > 180 && right[0] < 70 {
+                break;
+            }
+            assert!(Instant::now() < painted, "The test window never returned its red and blue panels.");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let image = Capture::find(id, "window").unwrap().image().unwrap();
+        let (width, height) = image.dimensions();
+        let left = image.get_pixel(width / 4, height / 2);
+        let right = image.get_pixel(width * 3 / 4, height / 2);
+        assert!(left[0] > 180 && left[2] < 70 && right[2] > 180 && right[0] < 70);
+    }
+
     #[test]
     fn capture_lease_is_bound_to_the_window_and_generation() {
         let now = Instant::now();

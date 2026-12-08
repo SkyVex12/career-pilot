@@ -2998,6 +2998,8 @@ pub fn run() {
             recording_audio::recording_audio_read,
             recording_audio::recording_audio_stop,
             native_screen::native_screen_sources,
+            native_screen::native_screen_thumbnail,
+            native_screen::native_recording_monitor,
             native_screen::native_screen_start,
             native_screen::native_screen_frame,
             native_screen::native_screen_stop,

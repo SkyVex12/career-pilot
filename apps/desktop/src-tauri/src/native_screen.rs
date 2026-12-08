@@ -26,6 +26,47 @@ pub async fn native_screen_sources() -> Result<Vec<Source>, String> {
     Err("Native screen capture is unavailable on this platform.".into())
 }
 #[tauri::command]
+pub async fn native_screen_thumbnail(
+    window: tauri::WebviewWindow,
+    id: u32,
+    kind: String,
+) -> Result<tauri::ipc::Response, String> {
+    if !matches!(window.label(), "main" | "overlay") || !matches!(kind.as_str(), "window" | "monitor") {
+        return Err("Preview unavailable for this source.".into());
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        // A dismissed picker can still have a snapshot finishing in the OS.
+        static SNAPSHOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let permit = SNAPSHOTS.try_acquire().map_err(|_| "Preview capture is busy.".to_string())?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            native::source_preview(&kind, id).map(tauri::ipc::Response::new)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = id;
+        Err("Native screen capture is unavailable on this platform.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn native_recording_monitor(window: tauri::WebviewWindow) -> Result<u32, String> {
+    if window.label() != "overlay" {
+        return Err("Start recording from the overlay.".into());
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    return tauri::async_runtime::spawn_blocking(move || native::overlay_monitor(&window))
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("Native screen capture is unavailable on this platform.".into())
+}
+
+#[tauri::command]
 pub async fn native_screen_start(window: tauri::WebviewWindow, id: u32, kind: String) -> Result<u64, String> {
     #[cfg(any(windows, target_os = "macos"))]
     return tauri::async_runtime::spawn_blocking(move || native::start(window.label().to_owned(), id, kind))
@@ -108,6 +149,7 @@ mod native {
             frame: extern "C" fn(u64, *const u8, usize, u32, u32),
             error: extern "C" fn(u64, *const c_char),
         ) -> *mut c_void;
+        fn copilot_window_display_id(handle: *mut c_void) -> u32;
         fn copilot_screen_stop(handle: *mut c_void);
         fn copilot_screen_quality(handle: *mut c_void, height: u32) -> bool;
     }
@@ -159,20 +201,54 @@ mod native {
             value.error = Some(unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned());
         }
     }
+    pub fn overlay_monitor(window: &tauri::WebviewWindow) -> Result<u32, String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |webview| {
+                // SAFETY: with_webview borrows the live NSWindow on AppKit's main thread.
+                let display = unsafe { copilot_window_display_id(webview.ns_window()) };
+                let _ = sender.send(display);
+            })
+            .map_err(|error| error.to_string())?;
+        let display = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "Could not locate the overlay window on a display.")?;
+        if display == 0 {
+            Err("The overlay window is not attached to a display.".into())
+        } else {
+            Ok(display)
+        }
+    }
+
+    pub fn source_preview(kind: &str, id: u32) -> Result<Vec<u8>, String> {
+        let window = match kind {
+            "window" => true,
+            "monitor" => false,
+            _ => return Err("Unknown capture source.".into()),
+        };
+        // Listing sources already requests access. Loading several previews must not prompt again.
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err("Screen Recording permission is required to preview a source.".into());
+        }
+        super::mac_snapshot(id, window, true)
+    }
+
     pub fn sources() -> Result<Vec<Source>, String> {
         if !unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
             return Err("Allow CoRuby in System Settings > Privacy & Security > Screen Recording, then reopen the app.".into());
         }
         let mut sources: Vec<Source> = crate::remote_macos::monitors()
             .into_iter()
-            .filter_map(|m| {
+            .enumerate()
+            .filter_map(|(index, m)| {
                 Some(Source {
                     id: m.id.parse().ok()?,
                     kind: "monitor",
                     monitor_id: Some(m.id.clone()),
                     title: format!(
-                        "{}display ({} x {})",
-                        if m.primary { "Main " } else { "External " },
+                        "Display {}{} · {} × {}",
+                        index + 1,
+                        if m.primary { " (Main)" } else { "" },
                         m.rect.w,
                         m.rect.h
                     ),
@@ -275,14 +351,46 @@ mod native {
         crate::remote::end();
         Ok(())
     }
+
+    #[cfg(test)]
+    mod preview_tests {
+        use super::*;
+
+        #[test]
+        fn rejects_an_unknown_preview_source_before_checking_permissions() {
+            assert!(source_preview("desktop", 1).unwrap_err().contains("Unknown capture source"));
+        }
+
+        #[test]
+        #[ignore = "requires a physical display and an existing macOS Screen Recording grant"]
+        fn selected_display_returns_a_bounded_jpeg() {
+            assert!(unsafe { CGPreflightScreenCaptureAccess() }, "Grant Screen Recording before this test");
+            let display = sources().unwrap().into_iter().find(|item| item.kind == "monitor").unwrap();
+            let data = source_preview(display.kind, display.id).unwrap();
+            assert_eq!(image::guess_format(&data).unwrap(), image::ImageFormat::Jpeg);
+            let preview = image::load_from_memory(&data).unwrap();
+            assert!((1..=320).contains(&preview.width()));
+            assert!((1..=180).contains(&preview.height()));
+            assert!(source_preview("window", u32::MAX).is_err());
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub fn capture_window(id: u32) -> Result<image::RgbaImage, String> {
+    image::load_from_memory(&mac_snapshot(id, true, false)?)
+        .map(|image| image.into_rgba8())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_snapshot(id: u32, window: bool, preview: bool) -> Result<Vec<u8>, String> {
     use std::ffi::{CStr, c_char, c_void};
     unsafe extern "C" {
-        fn copilot_window_snapshot(
+        fn copilot_source_snapshot(
             id: u32,
+            window: bool,
+            preview: bool,
             context: *mut c_void,
             callback: extern "C" fn(*mut c_void, *const u8, usize, *const c_char),
         );
@@ -294,7 +402,7 @@ pub fn capture_window(id: u32) -> Result<image::RgbaImage, String> {
             let result = &mut *(context as *mut Result<Vec<u8>, String>);
             *result = if !error.is_null() {
                 Err(CStr::from_ptr(error).to_string_lossy().into_owned())
-            } else if bytes.is_null() || len > 32_000_000 {
+            } else if bytes.is_null() || len == 0 || len > 32_000_000 {
                 Err("Invalid screenshot data.".into())
             } else {
                 Ok(std::slice::from_raw_parts(bytes, len).to_vec())
@@ -303,7 +411,7 @@ pub fn capture_window(id: u32) -> Result<image::RgbaImage, String> {
     }
     let mut result: Result<Vec<u8>, String> = Err("No screenshot arrived.".into());
     unsafe {
-        copilot_window_snapshot(id, &mut result as *mut _ as *mut c_void, receive);
+        copilot_source_snapshot(id, window, preview, &mut result as *mut _ as *mut c_void, receive);
     }
-    image::load_from_memory(&result?).map(|image| image.into_rgba8()).map_err(|e| e.to_string())
+    result
 }

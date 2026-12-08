@@ -33,6 +33,8 @@ const paths = {
   calendar: <><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M7 3v4M17 3v4M3 11h18M7 15h3m4 0h3M7 18h3" /></>,
   square: <rect x="4" y="4" width="16" height="16" rx="1" />,
   users: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M22 21v-2a4 4 0 0 0-3-3.87" /><circle cx="9" cy="7" r="4" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></>,
+  video: <><rect x="2.5" y="5.5" width="13" height="13" rx="2" /><path d="m15.5 10 6-3.5v11l-6-3.5" /></>,
+  folder: <path d="M3 18.5V6a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v1H8a2 2 0 0 0-2 1.5L4 19h14a2 2 0 0 0 2-1.5L22 10" />,
   monitor: <><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></>,
   mouse: <><rect x="5" y="2" width="14" height="20" rx="7" /><path d="M12 2v6" /></>,
   menu: <><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></>,

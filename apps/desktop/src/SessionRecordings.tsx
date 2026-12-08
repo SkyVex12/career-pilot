@@ -33,7 +33,7 @@ export function SessionRecordings({ sessionId }: { sessionId: string }) {
     {error && <Banner tone="danger" action={<Button size="sm" onClick={() => setRound(n => n + 1)}>Retry</Button>}>{error}</Banner>}
     {!clips && !error && <SkeletonList rows={2} label="Loading recordings" />}
     {clips?.length === 0 && <EmptyState icon={<Icon name="monitor" size={26} />} title="No recordings on this device">
-      Choose Record session in the overlay to save audio or a screen recording here.
+      Choose Record session in the overlay to save your screen, microphone and call audio here.
     </EmptyState>}
     {clips && clips.length > 0 && <>
       <h2>On this device</h2>

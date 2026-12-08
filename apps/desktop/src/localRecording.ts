@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { captureNativeScreen } from "./nativeScreen";
+import { captureNativeScreen, type NativeScreenSource } from "./nativeScreen";
 
 export type RecordingMode = "audio" | "screen";
 export type LocalRecording = {
@@ -19,11 +19,9 @@ const SAMPLE_RATE = 16000;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-export function recordingMime(mode: RecordingMode): string {
+export function recordingMime(): string {
   if (typeof MediaRecorder === "undefined") throw new Error("This desktop runtime cannot encode recordings.");
-  const candidates = mode === "screen"
-    ? ["video/webm;codecs=vp8,opus", "video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm"]
-    : ["audio/mp4;codecs=mp4a.40.2", "audio/webm;codecs=opus", "audio/mp4", "audio/webm"];
+  const candidates = ["video/webm;codecs=vp8,opus", "video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm"];
   const selected = candidates.find(value => MediaRecorder.isTypeSupported(value));
   if (!selected) throw new Error("This desktop runtime has no compatible recording encoder.");
   return selected;
@@ -61,7 +59,7 @@ class LocalRecorder {
   private didStop?: () => void;
   opening?: Promise<void>;
 
-  constructor(private sessionId: string, private mode: RecordingMode, private onStopped?: Notify) {}
+  constructor(private sessionId: string, private source: NativeScreenSource | null, private onStopped?: Notify) {}
 
   private checkStarting() {
     if (this.cancel.signal.aborted) throw new DOMException("Recording cancelled", "AbortError");
@@ -84,30 +82,41 @@ class LocalRecorder {
     });
   }
 
+  private resolveSource(): Promise<NativeScreenSource> {
+    if (this.source) return Promise.resolve(this.source);
+    return new Promise((resolve, reject) => {
+      const signal = this.cancel.signal;
+      const abort = () => reject(new DOMException("Recording cancelled", "AbortError"));
+      if (signal.aborted) { abort(); return; }
+      signal.addEventListener("abort", abort, { once: true });
+      invoke<number>("native_recording_monitor").then(id => {
+        if (!Number.isInteger(id) || id < 0) throw new Error("Could not locate the overlay's display.");
+        resolve({ id, kind: "monitor", title: "Monitor with overlay" });
+      }).catch(reject).finally(() => signal.removeEventListener("abort", abort));
+    });
+  }
+
   async open() {
-    const mime = recordingMime(this.mode);
+    const mime = recordingMime();
     try {
       // Chromium can clock the encoder without opening or feeding a speaker device.
       // WebKit ignores the optional sink and uses its normal media clock.
       this.context = new AudioContext({ sinkId: { type: "none" } } as AudioContextOptions);
-      // Resume inside the start gesture before opening the display/window picker.
-      await this.resumeAudio();
+      // Unlock Web Audio and resolve the overlay's current monitor in the same Record gesture.
+      const [, source] = await Promise.all([this.resumeAudio(), this.resolveSource()]);
       this.checkStarting();
       this.destination = this.context.createMediaStreamDestination();
       this.destination.channelCount = 1;
-      const tracks = this.destination.stream.getAudioTracks();
-      if (this.mode === "screen") {
-        const [video] = await captureNativeScreen(this.cancel.signal, "recording");
-        this.video = video;
-        if (!video) throw new Error("The selected screen has no video track.");
-        tracks.push(video.mediaStreamTrack);
-      }
+      const [audio] = this.destination.stream.getAudioTracks();
+      if (!audio) throw new Error("The call has no recording audio track.");
+      const [video] = await captureNativeScreen(this.cancel.signal, "recording", source);
+      if (!video) throw new Error("The selected screen has no video track.");
+      this.video = video;
       this.checkStarting();
-      this.recorder = new MediaRecorder(new MediaStream(tracks), {
-        mimeType: mime, audioBitsPerSecond: 96000,
-        ...(this.mode === "screen" ? { videoBitsPerSecond: 3000000 } : {}),
+      this.recorder = new MediaRecorder(new MediaStream([audio, video.mediaStreamTrack]), {
+        mimeType: mime, audioBitsPerSecond: 96000, videoBitsPerSecond: 3000000,
       });
-      this.id = await invoke<string>("recording_begin", { sessionId: this.sessionId, mode: this.mode, mime });
+      this.id = await invoke<string>("recording_begin", { sessionId: this.sessionId, mode: "screen", mime });
       this.checkStarting();
       await invoke("recording_audio_start", this.args());
       this.audioStarted = true;
@@ -127,6 +136,7 @@ class LocalRecorder {
       this.schedule(first);
       this.pumping = this.pump();
     } catch (error) {
+      this.cancel.abort();
       await this.release();
       if (this.id) await invoke("recording_abort", { id: this.id }).catch(() => undefined);
       throw error;
@@ -279,9 +289,9 @@ class LocalRecorder {
 
 let current: LocalRecorder | null = null;
 
-export async function startLocalRecording(sessionId: string, mode: RecordingMode, onStopped?: Notify) {
+export async function startLocalRecording(sessionId: string, source: NativeScreenSource | null, onStopped?: Notify) {
   if (current) throw new Error("A recording is already starting or in progress.");
-  const recorder = new LocalRecorder(sessionId, mode, result => {
+  const recorder = new LocalRecorder(sessionId, source, result => {
     if (current === recorder) current = null;
     onStopped?.(result);
   });

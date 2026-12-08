@@ -295,6 +295,17 @@ describe("the approved overlay interactions", () => {
     expect(ipc.calls).toContainEqual({ cmd: "coding_add_shot", args: { windowOnly, sessionId: "s1" } });
   });
 
+  it("keeps Add image between the question input and its submit button", async () => {
+    start();
+    const question = await screen.findByRole("textbox", { name: "Question" });
+    const form = question.closest("form")!;
+    const add = within(form).getByRole("button", { name: "Attach images" });
+    const submit = within(form).getByRole("button", { name: "Answer" });
+    expect(submit).toHaveAttribute("type", "submit");
+    expect(question.compareDocumentPosition(add) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(add.compareDocumentPosition(submit) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it.each(["picker", "paste"])("adds an image via %s and sends it with the typed question", async entry => {
     start();
     const input = await screen.findByRole("textbox", { name: "Question" });

@@ -294,7 +294,7 @@ from the command line.
 Your own words are transcribed live, like the other side's: the app sends your microphone's
 speech (after echo cancellation, silence never sent) to the gateway, which shows them in the
 overlay as "You said" lines and uses them in answers. The transcript setting controls whether those words are saved.
-To keep a playable file, choose **Record session** beside the overlay question box. Select **Audio only** or **Screen and audio**. The desktop saves these recordings on the host device. Open the session in **History → Recordings** to play a file, show it in its folder, or delete it.
+To keep a playable file, choose **Record session** beside the overlay question box. The camera menu defaults to the display containing the overlay. You can choose another display or window, then select **Start recording** to capture it with microphone and call audio. The desktop saves these recordings on the host device. Open the session in **History → Recordings** to play a file, show it in its folder, or delete it.
 A version before this one kept a recording in `%LOCALAPPDATA%\com.copilot.desktop\me-audio`;
 the app deletes that folder at its next start.
 

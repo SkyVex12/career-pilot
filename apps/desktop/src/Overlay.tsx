@@ -477,13 +477,6 @@ function AskBox({ disabled, connected, sessionId }: { disabled: boolean; connect
       <RecordingControl sessionId={sessionId} />
       <input hidden ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="Choose images"
         onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ""; attachImages(files); }} />
-      <IconButton ref={attachmentButton} label="Attach images" icon={<Icon name="plus" size={16} />} size="sm" disabled={!sessionId || disabled || busy || shots.length >= 6}
-        aria-haspopup="menu" aria-expanded={attachmentMenu} aria-controls={attachmentMenu ? attachmentMenuId : undefined} onClick={() => setAttachmentMenu(open => !open)} />
-      <MenuList id={attachmentMenuId} open={attachmentMenu} floating align="start" label="Image attachments" button={attachmentButton} close={closeAttachments} items={[
-        { label: "Choose images…", onSelect: () => imagePicker.current?.click() },
-        ...(!isMac() ? [{ label: "Capture full display", onSelect: () => void run(() => api.codingAddShot(false, sessionId)) }] : []),
-        { label: "Capture window", onSelect: () => void run(() => api.codingAddShot(true, sessionId)) },
-      ]} />
       <input className="ov-ask-input" aria-label="Question" onPaste={event => {
         const files = Array.from(event.clipboardData.files ?? []);
         if (!files.length) {
@@ -502,6 +495,13 @@ function AskBox({ disabled, connected, sessionId }: { disabled: boolean; connect
         }
         attachImages(files);
       }} value={text} disabled={disabled || busy} onChange={e => setText(e.target.value)} placeholder={disabled ? "No session running" : "Ask anything…"} />
+      <IconButton ref={attachmentButton} label="Attach images" icon={<Icon name="plus" size={16} />} size="sm" disabled={!sessionId || disabled || busy || shots.length >= 6}
+        aria-haspopup="menu" aria-expanded={attachmentMenu} aria-controls={attachmentMenu ? attachmentMenuId : undefined} onClick={() => setAttachmentMenu(open => !open)} />
+      <MenuList id={attachmentMenuId} open={attachmentMenu} floating align="end" label="Image attachments" button={attachmentButton} close={closeAttachments} items={[
+        { label: "Choose images…", onSelect: () => imagePicker.current?.click() },
+        ...(!isMac() ? [{ label: "Capture full display", onSelect: () => void run(() => api.codingAddShot(false, sessionId)) }] : []),
+        { label: "Capture window", onSelect: () => void run(() => api.codingAddShot(true, sessionId)) },
+      ]} />
       <button type="submit" className="ov-ask-btn" disabled={disabled || busy || waitingToSendImages} title={waitingToSendImages ? "Waiting for the session to reconnect" : !text.trim() && shots.length ? "Answer from screenshots" : undefined}>{text.trim() ? "Ask" : "Answer"}</button>
       {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}
     </form>

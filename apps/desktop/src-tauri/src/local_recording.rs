@@ -162,6 +162,27 @@ impl RecordingStore {
         deleting.insert(account.clone());
         Ok(DeletingRecordings { store: self, account })
     }
+    fn ensure_profile_folder(&self, dir: &Path) -> Res<()> {
+        let deleting = self.1.lock().unwrap();
+        if deleting.iter().any(|account| dir.starts_with(account)) {
+            return Err("Recordings are being deleted for this account.".into());
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.recursive(false).create(dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(io_error(e)),
+        }
+        if !fs::symlink_metadata(dir).is_ok_and(|meta| is_real_directory(&meta)) {
+            return Err("Invalid local recording directory.".into());
+        }
+        Ok(())
+    }
     pub(crate) fn owns(&self, session: Uuid, id: Uuid) -> bool {
         self.0.lock().unwrap().as_ref().is_some_and(|writer| writer.id == id && writer.session == session)
     }
@@ -375,10 +396,6 @@ async fn profile_scope(state: &AppState) -> Res<(PathBuf, u64, Option<String>)> 
     Ok((account.join(profile_key), revision, profile))
 }
 
-pub(crate) async fn recording_profile_dir(state: &AppState) -> Res<PathBuf> {
-    Ok(profile_scope(state).await?.0)
-}
-
 async fn session_dir(state: &AppState, session: Uuid) -> Res<(PathBuf, u64, Option<String>)> {
     let (profile_dir, revision, profile) = profile_scope(state).await?;
     Ok((profile_dir.join(session.to_string()), revision, profile))
@@ -394,6 +411,9 @@ pub(crate) async fn recording_begin(
     mime: String,
 ) -> Res<Uuid> {
     require(&window, "overlay")?;
+    if mode != RecordingMode::Screen {
+        return Err("A new recording requires screen and audio.".into());
+    }
     let name = media_filename(mode, &mime)?;
     let (dir, revision, profile) = session_dir(&state, session_id).await?;
     let engine = state.engine()?;
@@ -507,11 +527,16 @@ pub(crate) async fn recording_reveal(
 
 #[tauri::command]
 pub(crate) async fn recording_open_folder(window: WebviewWindow, state: State<'_, AppState>) -> Res<()> {
-    require(&window, "main")?;
-    let dir = recording_profile_dir(&state).await?;
-    if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-        return Err("No recordings have been saved for this profile on this device.".into());
+    if !matches!(window.label(), "main" | "overlay") {
+        return Err("Recording is unavailable in this window.".into());
     }
+    let (dir, revision, profile) = profile_scope(&state).await?;
+    state.startup_credits.with_login(|current| -> Res<()> {
+        if current != Some(revision) || state.settings.lock().unwrap().profile != profile {
+            return Err("Recording workspace changed.".into());
+        }
+        state.handle.state::<RecordingStore>().ensure_profile_folder(&dir)
+    })?;
     window.opener().open_path(dir.to_string_lossy().into_owned(), None::<&str>).map_err(|e| e.to_string())
 }
 
@@ -586,7 +611,13 @@ mod tests {
         let other = account_key("https://other.example", &identity).unwrap();
         let account = root.join(&key);
         let store = RecordingStore::default();
-        let first = account.join("me").join(session.to_string());
+        fs::create_dir_all(&account).unwrap();
+        let profile_folder = account.join("me");
+        // Opening the folder before any recordings is idempotent.
+        store.ensure_profile_folder(&profile_folder).unwrap();
+        store.ensure_profile_folder(&profile_folder).unwrap();
+        assert!(profile_folder.is_dir());
+        let first = profile_folder.join(session.to_string());
         let second = account.join("coached-profile").join(session.to_string());
         for dir in [&first, &second] {
             let id = store.begin(dir, session, 1, None, "audio.m4a").unwrap();
@@ -602,6 +633,7 @@ mod tests {
         let deletion = store.purge_account(&root, &key).unwrap();
         assert!(!store.owns(session, draft));
         assert!(!account.exists());
+        assert!(store.ensure_profile_folder(&profile_folder).is_err());
         assert!(account_for_login(&root, "login-email").unwrap().is_none());
         assert!(store.begin(&second, session, 1, None, "audio.m4a").is_err());
         let other_dir = root.join(&other).join("me").join(session.to_string());
