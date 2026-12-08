@@ -4,6 +4,7 @@ import { useCallback, useContext, useEffect, useState } from "react";
 import { api, rest, POLL_READ, type HistorySession, type InterviewIdentity, type LiveSession, type SessionItem } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { sessionDateTime } from "./shared";
+import { audioPermissionDetails, AudioFailureBanner } from "./MacAudioPermissions";
 import { ProfileContext } from "./profiles";
 import { Badge, Banner, Button, ConfirmDialog, type Tone } from "./ui";
 
@@ -103,6 +104,7 @@ export function LiveNow({
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [ending, setEnding] = useState<LiveSession | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -117,20 +119,25 @@ export function LiveNow({
   }, [load, active]);
   usePolling(load, 10_000, active, { timeoutMs: Infinity });
 
+  if (live.length === 0 && openError) return <AudioFailureBanner message={openError} />;
   if (live.length === 0) return message ? <Banner tone="success">{message}</Banner> : null;
 
   const open = async (l: LiveSession) => {
     setBusy(l.id);
+    setOpenError(null);
     setMessage(null);
     try {
       await onOpen(l);
     } catch (e) {
-      setMessage(String(e));
+      const error = String(e);
+      if (audioPermissionDetails(error).kinds.length) setOpenError(error);
+      else setMessage(error);
       setBusy(null);
     }
   };
   const end = async (l: LiveSession) => {
     await api.endLiveSession(l.id, current);
+    setOpenError(null);
     setMessage("Ended. Its summary appears in Session history in a minute.");
     await load();
     onEnded?.();
@@ -166,6 +173,7 @@ export function LiveNow({
           </Banner>
         );
       })}
+      {openError && <AudioFailureBanner message={openError} />}
       {message && <p className="ui-field-hint">{message}</p>}
       <ConfirmDialog
         open={ending !== null}

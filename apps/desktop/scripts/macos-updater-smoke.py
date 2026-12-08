@@ -1,4 +1,4 @@
-"""Verify a native automatic Mac upgrade, using an ephemeral feed or the archived public preview."""
+"""Verify a native automatic Mac upgrade, using an ephemeral feed or archived public installers."""
 
 import argparse
 import functools
@@ -32,6 +32,9 @@ ORIGINAL_DMG = (
     "/previews/5afb2743857c6f25c90bad4a7aeb2d70dcb0ffa0/48129634592-1/Copilot-universal.dmg"
 )
 ORIGINAL_SHA256 = "bcd8e9c168effed30f1768b8c5f1bb26c9daaa5cde1bea4618561c8858cb866f"
+PRIOR_RELEASE = "0.4.10"
+PRIOR_DMG = "/previews/482376f3dc4466ebe90fc0d13b2aa76e3f8373a4/48174491114-1/Copilot-universal.dmg"
+PRIOR_SHA256 = "d0242fa98982f31c37504ae6faef2ee34c3374091c702eb5a1ce68ad2f004b75"
 
 
 def run(*args, env=None, quiet=False):
@@ -77,15 +80,26 @@ def check_public_preview(root):
         ):
             raise RuntimeError(f"The live manifest has no {arch} Mac package.")
 
+    sources = [(OLD, ORIGINAL_DMG, ORIGINAL_SHA256)]
+    if tuple(map(int, version.split("."))) > tuple(map(int, PRIOR_RELEASE.split("."))):
+        sources.append((PRIOR_RELEASE, PRIOR_DMG, PRIOR_SHA256))
+    for source_version, path, digest in sources:
+        with tempfile.TemporaryDirectory(prefix=f"from-{source_version}-", dir=root) as directory:
+            check_public_upgrade(Path(directory), version, source_version, path, digest)
+
+
+def check_public_upgrade(root, version, source_version, path, expected_digest):
     dmg = root / "original.dmg"
     digest = hashlib.sha256()
-    with fetch(PUBLIC_RELEASE + ORIGINAL_DMG) as response, dmg.open("wb") as output:
+    with fetch(PUBLIC_RELEASE + path) as response, dmg.open("wb") as output:
         while chunk := response.read(1024 * 1024):
             digest.update(chunk)
             output.write(chunk)
-    if digest.hexdigest() != ORIGINAL_SHA256:
-        raise RuntimeError("The archived public installer differs from its pinned SHA-256.")
-    print(f"Original preview DMG SHA-256 {digest.hexdigest()}", flush=True)
+    if digest.hexdigest() != expected_digest:
+        raise RuntimeError(
+            f"The public {source_version} installer differs from its pinned SHA-256."
+        )
+    print(f"Archived {source_version} DMG SHA-256 {digest.hexdigest()}", flush=True)
     mount = root / "mount"
     mount.mkdir()
     installed = root / "Applications" / APP
@@ -99,15 +113,18 @@ def check_public_preview(root):
     info = plistlib.loads((installed / "Contents" / "Info.plist").read_bytes())
     if (
         info["CFBundleIdentifier"] != "com.copilot.desktop"
-        or info["CFBundleShortVersionString"] != OLD
+        or info["CFBundleShortVersionString"] != source_version
     ):
-        raise RuntimeError("The installed bundle is not the original CoRuby 0.0.0-ci preview.")
+        raise RuntimeError(f"Expected the archived CoRuby {source_version} bundle.")
 
     home = root / "user"
-    _, journal = enable_auto(home, info["CFBundleIdentifier"])
+    _, journal = enable_auto(home, info["CFBundleIdentifier"], source_version)
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(root)}
     verify_upgrade(installed, env, journal, version)
-    print(f"Archived {OLD} automatically updated to live {version} and restarted.", flush=True)
+    print(
+        f"Archived {source_version} automatically updated to live {version} and restarted.",
+        flush=True,
+    )
 
 
 def fetch(url):
@@ -115,11 +132,11 @@ def fetch(url):
     return urllib.request.urlopen(request, timeout=60)
 
 
-def enable_auto(home, identifier):
+def enable_auto(home, identifier, source_version):
     journal = home / "Library" / "Logs" / identifier / "updates.log"
     settings = home / "Library" / "Application Support" / identifier / "settings.json"
     settings.parent.mkdir(parents=True, exist_ok=False)
-    settings.write_text(json.dumps({"update_mode": "auto", "last_version": OLD}))
+    settings.write_text(json.dumps({"update_mode": "auto", "last_version": source_version}))
     return settings, journal
 
 
@@ -127,9 +144,10 @@ def verify_upgrade(installed, env, journal, version):
     plist = installed / "Contents" / "Info.plist"
     before = plistlib.loads(plist.read_bytes())
     executable = installed / "Contents" / "MacOS" / before["CFBundleExecutable"]
+    source_version = before["CFBundleShortVersionString"]
     with launch(executable, env):
         wait_for(journal, f"{version} downloaded and verified")
-        wait_for(journal, f"updated to {version} (from {OLD})")
+        wait_for(journal, f"updated to {version} (from {source_version})")
         assert plistlib.loads(plist.read_bytes())["CFBundleShortVersionString"] == version
         run("codesign", "--verify", "--strict", "--deep", installed)
 
@@ -228,7 +246,7 @@ def check(root, port):
     executable = (
         installed / "Contents" / "MacOS" / plistlib.loads(plist.read_bytes())["CFBundleExecutable"]
     )
-    settings, journal = enable_auto(Path.home(), identifier)
+    settings, journal = enable_auto(Path.home(), identifier, OLD)
 
     # A valid archive signed for NEW must be rejected if the manifest promises a different version.
     manifest.write_text(json.dumps({"version": "0.0.2", "platforms": platforms}))

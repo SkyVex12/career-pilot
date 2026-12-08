@@ -21,6 +21,45 @@ struct Receipt {
     balance: Balance,
 }
 
+/// An optional startup hint. A denied read or write falls back to memory for this run.
+#[derive(Default)]
+struct SavedBalance {
+    loaded: bool,
+    unavailable: bool,
+    receipt: Option<Receipt>,
+}
+
+impl SavedBalance {
+    fn read(&mut self, secrets: &dyn SecretStore) {
+        if !self.loaded {
+            match secrets.get(KEY) {
+                Ok(value) => self.receipt = value.and_then(|text| serde_json::from_str(&text).ok()),
+                Err(_) => self.unavailable = true,
+            }
+            self.loaded = true;
+        }
+    }
+
+    fn for_login(&self, origin: &str, login: &str) -> Option<&Balance> {
+        self.receipt.as_ref().filter(|r| r.origin == origin && r.login == login).map(|r| &r.balance)
+    }
+
+    fn replace(&mut self, secrets: &dyn SecretStore, receipt: Option<Receipt>) {
+        if !self.unavailable {
+            let result = match &receipt {
+                None if self.loaded && self.receipt.is_none() => Ok(()),
+                None => secrets.delete(KEY),
+                Some(value) => serde_json::to_string(value)
+                    .map_err(|e| AuthError::Store(e.to_string()))
+                    .and_then(|text| secrets.set(KEY, &text)),
+            };
+            self.unavailable = result.is_err();
+        }
+        self.loaded = true;
+        self.receipt = receipt;
+    }
+}
+
 #[derive(Default)]
 struct LoginState {
     revision: u64,
@@ -30,6 +69,7 @@ struct LoginState {
 #[derive(Default)]
 pub(crate) struct StartupCredits {
     login: Mutex<LoginState>,
+    saved: Mutex<SavedBalance>,
 }
 
 /// Even a 401 retry or a token refresh that began before sign-out must use the original login.
@@ -59,6 +99,10 @@ impl ScopedTokens {
 }
 
 impl TokenProvider for ScopedTokens {
+    fn session_only(&self) -> bool {
+        self.login.with_login(|scope| scope == Some(self.revision) && self.provider.session_only())
+    }
+
     fn stored_login_id(&self) -> Option<String> {
         self.login.with_login(|scope| {
             (scope == Some(self.revision)).then(|| self.provider.stored_login_id()).flatten()
@@ -102,7 +146,7 @@ impl StartupCredits {
         }
         login.revision += 1;
         login.pending += 1;
-        let _ = secrets.delete(KEY);
+        self.saved.lock().unwrap().replace(secrets, None);
         Some(login.revision)
     }
 
@@ -113,9 +157,9 @@ impl StartupCredits {
     }
 
     pub(crate) fn load(&self, secrets: &dyn SecretStore, origin: &str, login: &str) -> Option<Balance> {
-        let text = secrets.get(KEY).ok().flatten()?;
-        let receipt: Receipt = serde_json::from_str(&text).ok()?;
-        (receipt.origin == origin && receipt.login == login).then_some(receipt.balance)
+        let mut saved = self.saved.lock().unwrap();
+        saved.read(secrets);
+        saved.for_login(origin, login).cloned()
     }
 
     pub(crate) fn record(
@@ -139,19 +183,18 @@ impl StartupCredits {
             .filter(|v| v.get("session_id").is_some_and(Value::is_null))
             .and_then(|v| serde_json::from_value::<Balance>(v.clone()).ok())
             .filter(|b| b.remaining_minutes.is_finite() && b.remaining_minutes >= 0.0 && !b.as_of.is_empty());
+        let mut saved = self.saved.lock().unwrap();
+        saved.read(secrets);
         let Some(balance) = balance else {
-            let _ = secrets.delete(KEY);
+            saved.replace(secrets, None);
             return;
         };
         // Idle polls often report the same balance. Keep the time of the saved observation.
-        if self.load(secrets, origin, login).is_some_and(|b| b.remaining_minutes == balance.remaining_minutes)
-        {
+        if saved.for_login(origin, login).is_some_and(|b| b.remaining_minutes == balance.remaining_minutes) {
             return;
         }
         let receipt = Receipt { origin: origin.into(), login: login.into(), balance };
-        if let Ok(text) = serde_json::to_string(&receipt) {
-            let _ = secrets.set(KEY, &text);
-        }
+        saved.replace(secrets, Some(receipt));
     }
 }
 
@@ -175,6 +218,35 @@ mod tests {
         restarted.finish_change();
         restarted.record(0, &secrets, "stage", "login A", &totals);
         assert!(restarted.load(&secrets, "stage", "login A").is_none());
+    }
+
+    #[test]
+    fn focus_and_idle_polling_leave_an_unavailable_keychain_alone() {
+        struct Locked(std::sync::atomic::AtomicUsize);
+        impl SecretStore for Locked {
+            fn get(&self, _: &str) -> Result<Option<String>, AuthError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(AuthError::Store("locked".into()))
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), AuthError> {
+                panic!("an unavailable balance store should stay in memory");
+            }
+            fn delete(&self, _: &str) -> Result<(), AuthError> {
+                panic!("clearing this balance should only touch memory");
+            }
+        }
+        let secrets = Locked(0.into());
+        let credits = StartupCredits::default();
+        let totals = Ok(json!({"remaining_minutes":17, "as_of":"now", "session_id":null}));
+        assert!(credits.load(&secrets, "stage", "login").is_none());
+        for _ in 0..16 {
+            credits.record(0, &secrets, "stage", "login", &totals);
+            assert_eq!(credits.load(&secrets, "stage", "login").unwrap().remaining_minutes, 17.0);
+            assert!(credits.load(&secrets, "stage", "other").is_none());
+        }
+        credits.begin_change(&secrets);
+        assert!(credits.load(&secrets, "stage", "login").is_none());
+        assert_eq!(secrets.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

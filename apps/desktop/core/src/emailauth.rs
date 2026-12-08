@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthError, BoxFuture, SecretStore, Token, TokenProvider};
+use crate::auth::{AuthError, BoxFuture, SecretStore, StoredLogin, Token, TokenProvider};
 
 /// An access token this close to its expiry is refreshed before use.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(120);
@@ -122,7 +122,7 @@ pub struct EmailTokenProvider {
     /// Names the stage in the credential store: its API URL as configured (`{host}` and all).
     stage: String,
     base: Arc<dyn ApiBase>,
-    store: Arc<dyn SecretStore>,
+    login: StoredLogin,
     http: reqwest::Client,
     /// Held across a refresh, so there is one at a time.
     cached: tokio::sync::Mutex<Option<Cached>>,
@@ -130,10 +130,13 @@ pub struct EmailTokenProvider {
 
 impl EmailTokenProvider {
     pub fn new(stage: impl Into<String>, base: Arc<dyn ApiBase>, store: Arc<dyn SecretStore>) -> Self {
+        let stage = stage.into();
+        let login =
+            StoredLogin::new(store, format!("email-refresh:{stage}"), Some(format!("email-user:{stage}")));
         Self {
-            stage: stage.into(),
+            stage,
             base,
-            store,
+            login,
             http: reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().expect("an HTTP client"),
             cached: tokio::sync::Mutex::new(None),
         }
@@ -143,20 +146,13 @@ impl EmailTokenProvider {
         &self.stage
     }
 
-    fn refresh_key(&self) -> String {
-        format!("email-refresh:{}", self.stage)
-    }
-
-    fn user_key(&self) -> String {
-        format!("email-user:{}", self.stage)
-    }
-
     /// Who is signed in with an emailed code, if anyone: the address.
     pub fn signed_in_as(&self) -> Option<String> {
-        match self.store.get(&self.refresh_key()) {
-            Ok(Some(_)) => Some(self.store.get(&self.user_key()).ok().flatten().unwrap_or_default()),
-            _ => None,
-        }
+        self.login.signed_in_as()
+    }
+
+    pub fn retry_login_lookup(&self) {
+        self.login.retry_lookup();
     }
 
     async fn post(&self, path: &str, body: serde_json::Value) -> Result<String, EmailFailure> {
@@ -193,14 +189,9 @@ impl EmailTokenProvider {
         let mut cached = self.cached.lock().await;
         before_store();
         *cached = None;
-        crate::auth::save_login(
-            self.store.as_ref(),
-            &self.refresh_key(),
-            &self.user_key(),
-            &tokens.refresh_token,
-            &signed_in,
-        )
-        .map_err(|e| EmailFailure::new("unavailable", e.to_string()))?;
+        self.login
+            .save(&tokens.refresh_token, &signed_in)
+            .map_err(|e| EmailFailure::new("unavailable", e.to_string()))?;
         *cached = Some(Cached { token: token_of(&tokens), at: Instant::now() });
         Ok(signed_in)
     }
@@ -218,11 +209,8 @@ impl EmailTokenProvider {
     pub async fn clear_sign_in(&self) -> (Option<String>, Result<(), AuthError>) {
         // Wait for any token rotation, then forget access, refresh and user together.
         let mut cached = self.cached.lock().await;
-        let refresh = self.store.get(&self.refresh_key()).ok().flatten();
         *cached = None;
-        let refresh_deleted = self.store.delete(&self.refresh_key());
-        let user_deleted = self.store.delete(&self.user_key());
-        (refresh, refresh_deleted.and(user_deleted))
+        self.login.clear()
     }
 
     /// Revoke only the removed token. A subsequent local sign-in is independent of this request.
@@ -240,7 +228,8 @@ impl EmailTokenProvider {
                 return Ok(c.token.clone());
             }
         }
-        let Some(refresh) = self.store.get(&self.refresh_key())? else {
+        let Some(refresh) = self.login.credential()? else {
+            *cached = None;
             return Err(AuthError::NotSignedIn("sign in under Settings".into()));
         };
         match self.post("refresh", serde_json::json!({ "refresh_token": refresh })).await {
@@ -249,14 +238,17 @@ impl EmailTokenProvider {
                     .map_err(|e| AuthError::NotSignedIn(format!("token response: {e}")))?;
                 // The old refresh token is spent the moment the server answers: keep the new one
                 // before anything else.
-                self.store.set(&self.refresh_key(), &tokens.refresh_token)?;
+                if let Err(error) = self.login.rotate(&refresh, &tokens.refresh_token) {
+                    *cached = None;
+                    return Err(error);
+                }
                 let token = token_of(&tokens);
                 *cached = Some(Cached { token: token.clone(), at: Instant::now() });
                 Ok(token)
             }
             Err(f) if f.code == "invalid_refresh_token" => {
                 // Expired, signed out elsewhere, or revoked.
-                let _ = self.store.delete(&self.refresh_key());
+                let _ = self.login.delete_credential();
                 *cached = None;
                 Err(AuthError::NotSignedIn("the sign-in expired; sign in again under Settings".into()))
             }
@@ -274,7 +266,11 @@ fn token_of(tokens: &TokenResponse) -> Token {
 
 impl TokenProvider for EmailTokenProvider {
     fn stored_login_id(&self) -> Option<String> {
-        crate::auth::stored_login_id(self.store.as_ref(), &self.refresh_key())
+        self.login.id()
+    }
+
+    fn session_only(&self) -> bool {
+        self.login.session_only()
     }
 
     fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
@@ -349,6 +345,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_authenticated_memory_only_login_refreshes_and_revokes_its_rotated_token() {
+        struct Locked;
+        impl SecretStore for Locked {
+            fn get(&self, _: &str) -> Result<Option<String>, AuthError> {
+                Err(AuthError::InteractionRequired)
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), AuthError> {
+                Err(AuthError::InteractionRequired)
+            }
+            fn delete(&self, _: &str) -> Result<(), AuthError> {
+                Err(AuthError::InteractionRequired)
+            }
+        }
+        let (url, requests) = fake_api(vec![
+            (200, tokens("access-one", "refresh-one", 5)),
+            (200, tokens("access-two", "refresh-two", 3600)),
+            (200, "{}".into()),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let recover =
+            || Arc::new(crate::auth::RecoverableLoginStore::new(Arc::new(Locked), dir.path().into()));
+        let base = Arc::new(FixedApi(url));
+        let provider = EmailTokenProvider::new("stage", base.clone(), recover());
+        provider.verify("sam@example.com", "123456").await.unwrap();
+        assert!(provider.session_only());
+        assert_eq!(provider.signed_in_as().as_deref(), Some("sam@example.com"));
+        assert_eq!(provider.current().await.unwrap().access_token, "access-two");
+        assert_eq!(
+            provider.stored_login_id(),
+            Some(crate::api::sha256_hex(b"email-refresh:stage\nrefresh-two"))
+        );
+        assert!(EmailTokenProvider::new("stage", base, recover()).signed_in_as().is_none());
+        provider.sign_out().await.unwrap();
+        assert!(!provider.session_only());
+        assert!(provider.signed_in_as().is_none());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].contains("\"refresh_token\":\"refresh-two\""));
+    }
+
+    #[tokio::test]
     async fn the_code_signs_in_and_the_refresh_token_is_kept() {
         let sent = "{\"sent\":true,\"code_length\":6,\"expires_in_s\":600,\"resend_after_s\":60}";
         let (url, seen) = fake_api(vec![(200, sent.into()), (200, tokens("at-1", "rt-1", 3600))]).await;
@@ -414,7 +452,7 @@ mod tests {
             assert_eq!(provider.current().await.unwrap().access_token, "first-access");
             assert!(provider.verify("other@example.com", "123456").await.is_err());
             assert!(provider.cached.lock().await.is_none());
-            let refresh = store.get(&provider.refresh_key()).unwrap();
+            let refresh = store.get(&provider.login.key).unwrap();
             if fail_rollback {
                 assert!(provider.signed_in_as().is_none());
                 assert!(refresh.is_none());
@@ -532,13 +570,13 @@ mod tests {
             result = &mut signing_out => panic!("sign-out did not wait for token rotation: {result:?}"),
             _ = std::future::ready(()) => {}
         }
-        store.set(&p.refresh_key(), "rt-2").unwrap();
+        store.set(&p.login.key, "rt-2").unwrap();
         drop(cached);
         signing_out.await.unwrap();
 
         assert!(seen.lock().unwrap()[1].contains("\"refresh_token\":\"rt-2\""));
-        assert!(store.get(&p.refresh_key()).unwrap().is_none());
-        assert!(store.get(&p.user_key()).unwrap().is_none());
+        assert!(store.get(&p.login.key).unwrap().is_none());
+        assert!(store.get(p.login.user_key.as_deref().unwrap()).unwrap().is_none());
         assert!(p.signed_in_as().is_none());
         assert!(matches!(p.current().await, Err(AuthError::NotSignedIn(_))));
     }
@@ -550,8 +588,8 @@ mod tests {
         p.verify("sam@example.com", "123456").await.unwrap();
         p.sign_out().await.unwrap();
         assert!(p.signed_in_as().is_none());
-        assert!(store.get(&p.refresh_key()).unwrap().is_none());
-        assert!(store.get(&p.user_key()).unwrap().is_none());
+        assert!(store.get(&p.login.key).unwrap().is_none());
+        assert!(store.get(p.login.user_key.as_deref().unwrap()).unwrap().is_none());
         assert!(matches!(p.current().await, Err(AuthError::NotSignedIn(_))));
         let seen = seen.lock().unwrap();
         assert!(seen[1].starts_with("POST /v1/auth/email/signout "));

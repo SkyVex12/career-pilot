@@ -28,6 +28,10 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["serde", "v7"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+security-framework-sys = "2"
+
 # CPAL's macOS backend imports process-tap symbols introduced after Ventura. Mac capture
 # uses the native AudioQueue/ScreenCaptureKit bridge so it can launch on macOS 13.
 [target.'cfg(not(target_os = "macos"))'.dependencies]

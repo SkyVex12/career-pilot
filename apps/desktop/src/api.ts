@@ -194,6 +194,7 @@ export interface SettingsView {
   dev_token_set: boolean;
   /** The cloud environment's signed-in user (their email), if any. */
   signed_in_as: string | null;
+  session_only_login?: boolean;
   /** Last confirmed balance for this login, supplied by the native credential store. */
   last_known_credits?: { remaining_minutes: number; as_of: string } | null;
   /** Opaque native scope for this login, including local development credentials. */
@@ -307,6 +308,11 @@ export interface AudioVerdict {
   sound_ms: number;
 }
 export type AudioPart = "mic" | "call";
+export type AudioPrivacyKind = "microphone" | "system_audio";
+export interface MacAudioPermissions {
+  microphone: "granted" | "not_determined" | "denied" | "restricted" | "unknown";
+  system_audio: "granted" | "unknown";
+}
 export interface AudioCheckResult {
   mic: AudioVerdict;
   call: AudioVerdict;
@@ -367,6 +373,8 @@ export const api = {
   listDevices: () => invoke<{ inputs: DeviceInfo[]; outputs: DeviceInfo[] }>("list_devices"),
   /** About five seconds: speak for three, then a test sound plays on the output. */
   /** "mic" listens only, "call" plays the test tone only; without a part, both in turn. */
+  getAudioPermissions: () => invoke<MacAudioPermissions | null>("get_audio_permissions"),
+  openAudioPrivacySettings: (kind: AudioPrivacyKind) => invoke<void>("open_audio_privacy_settings", { kind }),
   audioCheck: (micDevice: string | null, outputDevice: string | null, part?: AudioPart) =>
     invoke<AudioCheckResult>("audio_check", { micDevice, outputDevice, part: part ?? null }),
   /** `target`: a tailored resume's application, a version whose content it replaces, a label;

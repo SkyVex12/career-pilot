@@ -148,6 +148,9 @@ jobs:
           "$RUNNER_TEMP/audio-checks"
       - name: Native Rust tests (also compiles the Apple bridges)
         run: cargo test -p copilot-client -p copilot-desktop --lib --locked
+      - name: Check repeated login reads against the macOS Keychain
+        timeout-minutes: 5
+        run: python3 apps/desktop/scripts/macos-lifecycle-keychain.py --login-reads
       - name: Verify Project AI with Claude Code 2.1.220
         timeout-minutes: 5
         run: |

@@ -838,6 +838,8 @@ dependencies = [
  "ort",
  "rand 0.9.5",
  "reqwest 0.12.28",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",

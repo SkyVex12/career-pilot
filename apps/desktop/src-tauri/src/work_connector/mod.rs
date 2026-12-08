@@ -66,6 +66,9 @@ impl Default for WorkConnector {
 #[derive(Default)]
 struct Controller {
     loaded: bool,
+    parked: Option<String>,
+    unverified_marker: Option<String>,
+    needs_resolution: bool,
     login_revision: u64,
     selected: Option<PathBuf>,
     grant: Option<Grant>,
@@ -106,7 +109,26 @@ fn sign_in_marker(account: &AppState, origin: &str) -> Result<String, String> {
     Ok(copilot_client::api::sha256_hex(format!("desktop-login\n{origin}\n{login}").as_bytes()))
 }
 
-async fn owner(account: &AppState, wake: bool, local_setup: bool) -> Result<(String, String), String> {
+enum OwnerError {
+    Access(String),
+    Network(String),
+}
+
+impl From<String> for OwnerError {
+    fn from(message: String) -> Self {
+        Self::Access(message)
+    }
+}
+
+impl From<OwnerError> for String {
+    fn from(error: OwnerError) -> Self {
+        match error {
+            OwnerError::Access(message) | OwnerError::Network(message) => message,
+        }
+    }
+}
+
+async fn owner(account: &AppState, wake: bool, local_setup: bool) -> Result<(String, String), OwnerError> {
     let expected = revision(account, None)?;
     let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
     let marker = sign_in_marker(account, &origin)?;
@@ -121,13 +143,24 @@ async fn owner(account: &AppState, wake: bool, local_setup: bool) -> Result<(Str
         // This path makes no account, relay or enrollment requests.
         return Ok((marker.clone(), marker));
     }
-    let token = account.api_tokens()?.current().await.map_err(|err| err.to_string())?;
+    use copilot_client::auth::AuthError;
+    let token = account.api_tokens()?.current().await.map_err(|err| match err {
+        AuthError::Store(_) | AuthError::InteractionRequired => OwnerError::Access(err.to_string()),
+        AuthError::NotSignedIn(_) => OwnerError::Network(err.to_string()),
+    })?;
     let login = copilot_client::data_cache::namespace(&origin, &token.access_token, None);
     let key = match pairing::cached_owner(secrets, &login)? {
         Some(key) => key,
         None => {
-            let api = account.api(&account.handle, wake).await?.with_profile(None);
-            let me = api.get("/me").await.map_err(|e| crate::api_error(&account.handle, e))?;
+            let api =
+                account.api(&account.handle, wake).await.map_err(OwnerError::Network)?.with_profile(None);
+            let me = api.get("/me").await.map_err(|error| {
+                use copilot_client::api::ApiError;
+                let transient =
+                    matches!(error, ApiError::Network(_) | ApiError::Status { status: 429 | 500..=599, .. });
+                let message = crate::api_error(&account.handle, error);
+                if transient { OwnerError::Network(message) } else { OwnerError::Access(message) }
+            })?;
             crate::local_recording::account_key(&origin, &me)?
         }
     };
@@ -142,77 +175,139 @@ async fn owner(account: &AppState, wake: bool, local_setup: bool) -> Result<(Str
 }
 
 /// Record only an authenticated account-wide Me response for the still-active sign-in.
-pub(crate) fn observed_account(account: &AppState, expected: u64, me: &serde_json::Value) {
-    let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
-    let (Ok(key), Ok(marker)) =
-        (crate::local_recording::account_key(&origin, me), sign_in_marker(account, &origin))
-    else {
+pub(crate) async fn observed_account(account: &AppState, expected: u64, me: &serde_json::Value) {
+    let state = account.handle.state::<WorkConnector>();
+    let mut c = state.controller.lock().await;
+    if revision(account, None) != Ok(expected)
+        || c.load(account, state.login_changes.subscribe()).await.is_err()
+        || c.parked.is_some()
+        || c.unverified_marker.is_none()
+    {
         return;
-    };
-    let changed = account.startup_credits.with_login(|active| {
-        active == Some(expected)
-            && pairing::cached_owner(account.secrets.as_ref(), &marker)
-                .is_ok_and(|existing| existing.as_deref() != Some(&key))
-            && pairing::verified(account.secrets.as_ref(), &marker, &key).is_ok()
-    });
-    if changed {
-        login_committed(account);
+    }
+    let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+    if let Ok(key) = crate::local_recording::account_key(&origin, me) {
+        let result = account.startup_credits.with_login(|active| {
+            if active == Some(expected) { c.verified_owner(account.secrets.as_ref(), &key) } else { Ok(()) }
+        });
+        if let Err(error) = result {
+            c.park(error);
+        } else if !c.loaded {
+            state.committed.send_replace(());
+        }
     }
 }
 
 impl Controller {
+    fn park(&mut self, error: String) {
+        relay::notice(&self.notice, Some(&error));
+        self.parked = Some(error);
+    }
+
+    fn retry_restore(&mut self) {
+        if self.parked.take().is_some() {
+            self.needs_resolution |= self.unverified_marker.is_some();
+            relay::notice(&self.notice, None);
+        }
+        if self.grant.is_none() {
+            self.loaded = false;
+        }
+    }
+
+    fn should_load(&self) -> Result<bool, String> {
+        if let Some(message) = &self.parked {
+            // A verification failure does not interrupt an already authorized offline project.
+            return if self.grant.is_some() { Ok(false) } else { Err(message.clone()) };
+        }
+        Ok(!self.loaded)
+    }
+
+    fn verified_owner(
+        &mut self,
+        secrets: &dyn copilot_client::auth::SecretStore,
+        key: &str,
+    ) -> Result<(), String> {
+        let Some(marker) = &self.unverified_marker else { return Ok(()) };
+        if pairing::cached_owner(secrets, marker)?.as_deref() != Some(key) {
+            pairing::verified(secrets, marker, key)?;
+        }
+        // A different grant already bound to this account keeps the offline project login-scoped.
+        let owner = pairing::cached_owner(secrets, marker)?.ok_or("Missing project owner.")?;
+        if self.owner.as_ref() != Some(&owner) {
+            if let Some(grant) = &mut self.grant {
+                if grant.local_only && grant.owner_namespace == *marker {
+                    grant.owner_namespace = owner.clone();
+                }
+            } else {
+                self.loaded = false;
+            }
+            self.owner = Some(owner);
+        }
+        self.unverified_marker = None;
+        self.needs_resolution = false;
+        Ok(())
+    }
+
     async fn load(&mut self, account: &AppState, login: watch::Receiver<()>) -> Result<(), String> {
         let current = revision(account, None)?;
-        if self.loaded
-            && self.login_revision == current
-            && let Some(grant) = &mut self.grant
-        {
-            // A token refresh keeps the same sign-in revision. A verified Me response can
-            // promote an offline receipt without changing the local project or its live jobs.
-            if grant.local_only
-                && let Some(key) = pairing::cached_owner(account.secrets.as_ref(), &grant.owner_namespace)?
-                && key != grant.owner_namespace
-            {
-                grant.owner_namespace = key.clone();
-                self.owner = Some(key);
-            }
-            return Ok(());
-        }
         if self.login_revision != current {
             self.suspend().await;
+            self.login_revision = current;
         }
-        self.login_revision = current;
+        if !self.should_load()? {
+            return Ok(());
+        }
+        let result = self.load_saved(account, login, current);
+        if let Err(error) = &result {
+            self.park(error.clone());
+        }
+        result
+    }
+
+    fn load_saved(
+        &mut self,
+        account: &AppState,
+        login: watch::Receiver<()>,
+        current: u64,
+    ) -> Result<(), String> {
         let store = account.secrets.as_ref();
-        if pairing::exists(store)? {
+        let identity = pairing::saved_login(store, || {
             let environment = account.settings.lock().unwrap().environment;
             let signed_in = match environment {
                 crate::Environment::Cloud => account.signed_in().is_some(),
                 crate::Environment::Local => account.dev_tokens.is_set(),
             };
-            if signed_in {
-                let (key, identity) = owner(account, false, true).await?;
-                if self.loaded && self.owner.as_ref() == Some(&key) {
-                    return Ok(());
-                }
-                let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
-                let mut grant = pairing::load(store, &key, &identity, &origin)?;
-                if let Some(grant) = &mut grant
-                    && !grant.local_only
-                    && !origin.contains("{host}")
-                {
-                    grant.api_base = relay::api_base(&origin)?;
-                }
-                account.startup_credits.with_login(|active| -> Result<(), String> {
-                    if active != Some(current) {
-                        return Err("Your sign-in changed while restoring project sharing.".into());
-                    }
-                    if let Some(grant) = grant {
-                        self.attach(grant, relay::client(&account.client)?, login, account.handle.clone());
-                    }
-                    self.owner = Some(key);
-                    Ok(())
-                })?;
+            if !signed_in {
+                return Ok(None);
             }
+            let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+            sign_in_marker(account, &origin).map(Some)
+        })?;
+        if let Some(identity) = identity {
+            let known = pairing::cached_owner(store, &identity)?;
+            let needs_resolution = known.is_none();
+            let key = known.unwrap_or_else(|| identity.clone());
+            let unverified = key == identity;
+            let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+            let mut grant = pairing::load(store, &key, &identity, &origin)?;
+            if let Some(grant) = &mut grant
+                && !grant.local_only
+                && !origin.contains("{host}")
+            {
+                grant.api_base = relay::api_base(&origin)?;
+            }
+            account.startup_credits.with_login(|active| -> Result<(), String> {
+                if active != Some(current) {
+                    return Err("Your sign-in changed while restoring project sharing.".into());
+                }
+                if let Some(grant) = grant {
+                    self.attach(grant, relay::client(&account.client)?, login, account.handle.clone());
+                }
+                self.owner = Some(key);
+                self.unverified_marker = unverified.then_some(identity);
+                self.needs_resolution = needs_resolution;
+                Ok(())
+            })?;
         }
         self.loaded = true;
         Ok(())
@@ -306,6 +401,9 @@ impl Controller {
         self.owner = None;
         self.selected = None;
         self.loaded = false;
+        self.parked = None;
+        self.unverified_marker = None;
+        self.needs_resolution = false;
         relay::notice(&self.notice, None);
     }
 }
@@ -316,50 +414,58 @@ pub(crate) fn restore(app: AppHandle) {
         let mut committed = state.committed.subscribe();
         let mut retiring = state.login_changes.subscribe();
         loop {
-            let result = {
-                let mut controller = state.controller.lock().await;
-                let result = controller.load(&app.state::<AppState>(), state.login_changes.subscribe()).await;
-                if let Err(message) = &result {
-                    relay::notice(&controller.notice, Some(message));
-                }
-                result
-            };
             let account = app.state::<AppState>();
-            // Resolve a returning owner's changed credentials outside the controller lock,
-            // so an offline direct question never waits for network authentication.
-            let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
-            if let Ok(marker) = sign_in_marker(&account, &origin)
-                && pairing::exists(account.secrets.as_ref()).unwrap_or(false)
-                && pairing::cached_owner(account.secrets.as_ref(), &marker).ok().flatten().is_none()
-            {
+            let pending = {
+                let mut c = state.controller.lock().await;
+                let ready = c.load(&account, state.login_changes.subscribe()).await.is_ok();
+                (ready && c.parked.is_none() && c.needs_resolution).then_some(c.login_revision)
+            };
+            if let Some(expected) = pending {
+                // Resolve returning owners outside the lock so offline questions can still run.
                 let resolved = tokio::select! {
                     biased;
                     result = retiring.changed() => { if result.is_err() { return; } continue; },
                     result = committed.changed() => { if result.is_err() { return; } continue; },
                     result = owner(&account, false, false) => result,
                 };
-                if let Ok((key, login)) = &resolved {
-                    // Older template-based hosts may have a different resolved endpoint today.
-                    // An exact original login namespace still proves the legacy slot.
-                    let _ = pairing::load(account.secrets.as_ref(), key, login, &origin);
-                } else {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
-                        change = committed.changed() => if change.is_err() { return; },
-                    }
+                let mut c = state.controller.lock().await;
+                if c.login_revision != expected
+                    || revision(&account, None) != Ok(expected)
+                    || !c.needs_resolution
+                {
                     continue;
                 }
-                continue;
+                match resolved {
+                    Ok((key, login)) => {
+                        let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+                        let store = account.secrets.as_ref();
+                        let result = account.startup_credits.with_login(|active| {
+                            if active == Some(expected) {
+                                // Legacy LAN grants may identify a returning owner by the original login namespace.
+                                pairing::load(store, &key, &login, &origin)?;
+                                c.verified_owner(store, &key)?;
+                            }
+                            Ok::<_, String>(())
+                        });
+                        if let Err(error) = result {
+                            c.park(error);
+                        } else {
+                            continue;
+                        }
+                    }
+                    Err(OwnerError::Access(error)) => c.park(error),
+                    Err(OwnerError::Network(_)) => {
+                        drop(c);
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
+                            change = committed.changed() => if change.is_err() { return; },
+                        }
+                        continue;
+                    }
+                }
             }
-            if result.is_ok() {
-                if committed.changed().await.is_err() {
-                    return;
-                }
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
-                    change = committed.changed() => if change.is_err() { return; },
-                }
+            if committed.changed().await.is_err() {
+                return;
             }
         }
     });
@@ -374,7 +480,7 @@ pub(crate) fn resumed(app: &AppHandle) {
         && let Ok(c) = state.controller.try_lock()
     {
         c.retry.notify_one();
-        if !c.loaded {
+        if !c.loaded && c.parked.is_none() {
             state.committed.send_replace(());
         }
     }
@@ -478,10 +584,16 @@ pub(crate) async fn work_connector_status(
     state: State<'_, WorkConnector>,
     account: State<'_, AppState>,
     account_scope: Option<String>,
+    retry: Option<bool>,
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
     let expected = revision(&account, account_scope.as_deref())?;
     let mut c = state.controller.lock().await;
+    if retry == Some(true) && revision(&account, None)? == expected {
+        account.retry_saved_login();
+        c.retry_restore();
+        state.committed.send_replace(());
+    }
     c.load(&account, state.login_changes.subscribe()).await?;
     if revision(&account, None)? != expected {
         return Err("Your sign-in changed.".into());
@@ -647,6 +759,9 @@ pub(crate) async fn work_connector_enable(
         }
         pairing::remember_owner(account.secrets.as_ref(), &login_alias, &grant.owner_namespace)?;
         pairing::save(account.secrets.as_ref(), &grant)?;
+        c.unverified_marker =
+            (local_only && grant.owner_namespace == login_alias).then_some(login_alias.clone());
+        c.needs_resolution = false;
         c.owner = Some(grant.owner_namespace.clone());
         c.selected = None;
         c.attach(grant, http, login, app.clone());
