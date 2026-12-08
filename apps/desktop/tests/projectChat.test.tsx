@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ipc } from "./ipc";
 import { WorkConnectorAsk } from "../src/WorkConnectorAsk";
 import { ProjectChatDelivery } from "../src/ProjectChatTurn";
 import { createProjectChat } from "../src/projectChatSession";
@@ -24,6 +25,50 @@ beforeEach(() => {
   vi.mocked(transport.listWorkConnectors).mockResolvedValue([laptop]);
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it("delivers and streams a local project question through native IPC while the relay is unavailable", async () => {
+  const accountScope = "41";
+  const local = { ...laptop, id: crypto.randomUUID(), local: true };
+  const id = crypto.randomUUID();
+  const scope = { accountScope, connectorId: local.id, questionId: id };
+  const queued: WorkQuestion = { id, status: "queued", answer: null, error: null, revision: "queued" };
+  vi.mocked(transport.listWorkConnectors).mockRejectedValue(new Error("Relay unavailable"));
+  ipc.handle("work_connector_local", () => local);
+  ipc.handle("work_connector_local_ask", () => queued);
+  let finish!: (value: WorkQuestion) => void;
+  const finished = new Promise<WorkQuestion>(resolve => { finish = resolve; });
+  ipc.handle("work_connector_local_get", ({ after }) => after === "queued"
+    ? { ...queued, status: "running", partial_answer: "Reading the local project", revision: "partial" } : finished);
+
+  render(<WorkConnectorAsk accountScope={accountScope} requestedQuestion={{ ...question, id, requestKey: "local-card" }} />);
+  await screen.findByText("Reading the local project");
+  const card = screen.getByRole("region", { name: "Codex answer" });
+  await act(async () => finish(closed(id, "Approvals are stored in the local ledger.")));
+  await within(card).findByText("Approvals are stored in the local ledger.");
+  expect(ipc.calls.filter(c => c.cmd === "work_connector_local_ask").map(c => c.args))
+    .toEqual([{ ...scope, question: question.question, options: undefined }]);
+  expect(ipc.calls.filter(c => c.cmd === "work_connector_local_get").map(c => c.args))
+    .toEqual([{ ...scope, after: "queued" }, { ...scope, after: "partial" }]);
+  expect(transport.createWorkQuestion).not.toHaveBeenCalled();
+  expect(transport.getWorkQuestion).not.toHaveBeenCalled();
+});
+
+it("keeps a scoped local question on this computer when the native grant changes", async () => {
+  const local = { ...laptop, id: crypto.randomUUID(), local: true };
+  const accountScope = "42", id = crypto.randomUUID();
+  const changed = "This project connection changed. Open the current project and try again.";
+  vi.mocked(transport.listWorkConnectors).mockResolvedValue([{ ...local, local: false }]);
+  ipc.handle("work_connector_local", () => local);
+  ipc.handle("work_connector_local_ask", () => ({ id, status: "queued", answer: null, error: null, revision: "queued" }));
+  ipc.handle("work_connector_local_get", () => { throw new Error(changed); });
+  render(<WorkConnectorAsk accountScope={accountScope} requestedQuestion={{ ...question, id, requestKey: "changed" }} />);
+  await screen.findByText(changed);
+  expect(screen.getByText("Project selection changed")).toBeInTheDocument();
+  expect(ipc.calls.filter(c => c.cmd === "work_connector_local_get").map(c => c.args))
+    .toEqual([{ accountScope, connectorId: local.id, questionId: id, after: "queued" }]);
+  expect(transport.createWorkQuestion).not.toHaveBeenCalled();
+  expect(transport.getWorkQuestion).not.toHaveBeenCalled();
+});
 
 it("keeps one answer card while real partial snapshots arrive, then sends follow-ups with the completed job ID and live settings", async () => {
   const send = vi.mocked(transport.createWorkQuestion);

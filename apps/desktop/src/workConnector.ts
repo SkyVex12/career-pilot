@@ -61,6 +61,8 @@ export interface WorkUsage {
 }
 
 export interface WorkConnector extends Partial<ProjectAIOptions> {
+  /** Only the native, account-scoped local descriptor can select on-device delivery. */
+  local?: boolean;
   rate_limits?: WorkRateLimit[] | null;
   rate_limits_observed_at?: string | null;
   id: string;
@@ -69,6 +71,7 @@ export interface WorkConnector extends Partial<ProjectAIOptions> {
   agent: WorkAgent;
   agent_label?: string | null;
   online: boolean;
+  last_seen_at?: string | null;
   supports_model_settings?: boolean;
   supports_streaming?: boolean;
 }
@@ -76,6 +79,14 @@ export interface WorkConnector extends Partial<ProjectAIOptions> {
 export function projectAIAgentLabel(connector: Pick<WorkConnector, "agent" | "agent_label">): string {
   if (connector.agent === "acp") return connector.agent_label?.trim() || "ACP agent";
   return connector.agent === "claude" ? "Claude Code" : "Codex";
+}
+
+export function lastConnectorCheckIn(connector: WorkConnector): string | null {
+  if (connector.last_seen_at === null) return "Awaiting the first check-in.";
+  if (!connector.last_seen_at) return null;
+  const last = new Date(connector.last_seen_at);
+  if (!Number.isFinite(last.getTime())) return null;
+  return "Last check-in " + last.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + ".";
 }
 
 export function supportsProjectAIOptions(connection: WorkConnector): connection is WorkConnector & { agent: "codex" | "claude" } {
@@ -97,6 +108,7 @@ export interface WorkQuestion extends Partial<ProjectAIOptions> {
 }
 
 export interface LocalWorkConnector extends Partial<ProjectAIOptions> {
+  localOnly?: boolean;
   enabled: boolean;
   connectorId: string | null;
   label: string | null;
@@ -122,6 +134,16 @@ export function createWorkQuestion(connectorId: string, id: string, question: st
   return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions`, { id, question, ...options, delivery: "memory" }, { accountScope });
 }
 
+export function createLocalWorkQuestion(connectorId: string, questionId: string, question: string, accountScope?: string, options?: WorkQuestionOptions) {
+  if (!accountScope) return Promise.reject(new Error("Sign in to use an agent on this computer."));
+  return invoke<WorkQuestion>("work_connector_local_ask", { accountScope, connectorId, questionId, question, options });
+}
+
+export function getLocalWorkQuestion(connectorId: string, questionId: string, accountScope?: string, watch?: { after?: string }) {
+  if (!accountScope) return Promise.reject(new Error("Sign in to use an agent on this computer."));
+  return invoke<WorkQuestion>("work_connector_local_get", { accountScope, connectorId, questionId, after: watch?.after });
+}
+
 export function getWorkQuestion(connectorId: string, questionId: string, accountScope?: string, watch?: { after?: string }) {
   const path = `/work-connectors/${encodeURIComponent(connectorId)}/questions/${encodeURIComponent(questionId)}`;
   const query = watch ? "?watch=true" + (watch.after ? "&after=" + encodeURIComponent(watch.after) : "") : "";
@@ -130,22 +152,26 @@ export function getWorkQuestion(connectorId: string, questionId: string, account
   });
 }
 
-export function getWorkConnectorStatus() {
-  return invoke<LocalWorkConnector>("work_connector_status");
+export function getLocalWorkProject(accountScope: string) {
+  return invoke<WorkConnector | null>("work_connector_local", { accountScope });
 }
 
-export function chooseWorkProject() {
-  return invoke<string | null>("work_connector_choose_project");
+export function getWorkConnectorStatus(accountScope?: string) {
+  return invoke<LocalWorkConnector>("work_connector_status", { accountScope });
 }
 
-export function enableWorkConnector(options: { projectPath: string; provider: WorkAgent; label: string; agentProfileId?: string } & Partial<ProjectAIOptions>) {
+export function chooseWorkProject(accountScope?: string) {
+  return invoke<string | null>("work_connector_choose_project", { accountScope });
+}
+
+export function enableWorkConnector(options: { projectPath: string; provider: WorkAgent; label: string; agentProfileId?: string; accountScope?: string; localOnly?: boolean } & Partial<ProjectAIOptions>) {
   return invoke<LocalWorkConnector>("work_connector_enable", options);
 }
 
-export function updateWorkConnectorSettings(options: ProjectAIOptions) {
+export function updateWorkConnectorSettings(options: ProjectAIOptions & { accountScope?: string }) {
   return invoke<LocalWorkConnector>("work_connector_update_settings", { ...options });
 }
 
-export function disableWorkConnector() {
-  return invoke<LocalWorkConnector>("work_connector_disable");
+export function disableWorkConnector(accountScope?: string) {
+  return invoke<LocalWorkConnector>("work_connector_disable", { accountScope });
 }

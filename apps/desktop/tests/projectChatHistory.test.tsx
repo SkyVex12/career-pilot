@@ -29,7 +29,7 @@ it("records only the destination pinned at submission and flushes the latest par
   const persisted: SavedProjectTurn[] = [];
   ipc.handle("project_chat_save", args => { expect(args.workspaceScope).toEqual(scope); expect(args.sessionId).toBe(recording); persisted.push(args.turn as SavedProjectTurn); });
   const store = createProjectChat(scope.accountScope, recording, scope.profile, writer.record);
-  const key = store.add({ connector, jobId: job, question: saved.question, source: "meeting", destination: "local" });
+  const key = store.add({ connector: { ...connector, local: true }, jobId: job, question: saved.question, source: "meeting", destination: "local" });
   await waitFor(() => expect(persisted[0].status).toBe("queued"));
   store.received(key, job, { id: job, status: "running", partial_answer: "Partial", answer: null, error: null });
   store.received(key, job, { id: job, status: "running", partial_answer: "Partial update", answer: null, error: null });
@@ -41,9 +41,9 @@ it("records only the destination pinned at submission and flushes the latest par
   const serverWriter = createProjectChatWriter(scope, undefined, fail);
   const end = serverWriter.connect();
   const isolated = createProjectChat(scope.accountScope, undefined, scope.profile, serverWriter.record);
-  const remote = isolated.add({ connector, jobId: shared, question: "Only shared question", source: "user", destination: "server" });
+  const remote = isolated.add({ connector: { ...connector, local: true }, jobId: shared, question: "Only shared question", source: "user", destination: "server" });
   isolated.received(remote, shared, {id: shared, status: "completed", answer:"Shared answer", error:null});
-  await waitFor(() => expect(last(ipc.apiCalls("PUT"))?.body).toMatchObject({destination:"server",standalone:true,turn:{question:"Only shared question",answer:"Shared answer"}}));
+  await waitFor(() => expect(last(ipc.apiCalls("PUT"))?.body).toMatchObject({destination:"server",standalone:true,localAgent:true,turn:{question:"Only shared question",answer:"Shared answer"}}));
   expect(persisted.every(t => t.jobId === job)).toBe(true);
   expect(ipc.calls.filter(q => q.cmd === "api_call" && q.args.method === "PUT").every(c => (c.args.workspaceScope as typeof scope)?.profile === scope.profile)).toBe(true);
   end();

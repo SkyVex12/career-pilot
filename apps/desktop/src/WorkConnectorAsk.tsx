@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { atBottom } from "./follow";
-import { inTauri } from "./api";
+import { listen } from "@tauri-apps/api/event";
+import { accessRejected, api, inTauri } from "./api";
 import { useProjectChatStorage, type ChatDestination } from "./ProjectChatStorage";
 import { createProjectChatWriter } from "./localProjectChat";
 import { ProjectChatComposer, entryQuestion, evidenceQuestion, summaryQuestion } from "./ProjectChatComposer";
@@ -11,7 +12,7 @@ import { createProjectChat, pendingTurn, type ChatTurn } from "./projectChatSess
 import { Button, ConfirmDialog, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import {
-  listWorkConnectors, projectAIAgentLabel, projectAIOptions, removeWorkConnector, supportsProjectAIOptions, supportsProjectAIFollowups,
+  getLocalWorkProject, lastConnectorCheckIn, listWorkConnectors, projectAIAgentLabel, projectAIOptions, removeWorkConnector, supportsProjectAIOptions, supportsProjectAIFollowups,
   type WorkConnector, type WorkQuestionOptions,
 } from "./workConnector";
 import "./workConnector.css";
@@ -26,6 +27,9 @@ export interface WorkQuestionRequest extends WorkQuestionCandidate {
 interface WorkConnectorAskProps {
   candidates?: readonly WorkQuestionCandidate[];
   accountScope?: string;
+  accountLabel?: string | null;
+  onScopeMismatch?: () => void;
+  pairedConnectorId?: string | null;
   profile?: string | null;
   manageConnections?: boolean;
   sessionId?: string;
@@ -49,7 +53,7 @@ export function WorkConnectorAsk(props: WorkConnectorAskProps) {
   return <WorkConnectorQuestions key={JSON.stringify([props.accountScope, props.profile, props.sessionId, props.standaloneId])} {...props} />;
 }
 
-function WorkConnectorQuestions({ candidates, accountScope, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion }: WorkConnectorAskProps) {
+function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScopeMismatch, pairedConnectorId, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion }: WorkConnectorAskProps) {
   const storage = useProjectChatStorage(accountScope ? { accountScope, profile } : undefined);
   const [saveFailed, setSaveFailed] = useState<ChatDestination | null>(null);
   const [history] = useState(() => inTauri && accountScope
@@ -59,9 +63,20 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
   const { turns, preferences } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   useEffect(store.connect, [store]);
   const { project: selectedId, automatic } = preferences;
-  const [connectors, setConnectors] = useState<WorkConnector[]>([]);
+  const [remoteProjects, setRemoteProjects] = useState<WorkConnector[]>([]);
+  const [connectedHere, setConnectedHere] = useState<WorkConnector | null>(null);
+  const [readingLocal, setReadingLocal] = useState(Boolean(accountScope));
+  const [localReadFailed, setLocalReadFailed] = useState(false);
+  const [confirmedRemote, setConfirmedRemote] = useState<string | null>(null);
+  const [setupError, setSetupError] = useState("");
+  const localId = connectedHere?.id;
+  const connectors = useMemo(() => connectedHere
+    ? [connectedHere, ...remoteProjects.filter(item => item.id !== connectedHere.id)] : remoteProjects, [connectedHere, remoteProjects]);
+  const appliedPair = useRef<string | null>(null);
+  const [announcedId, setAnnouncedId] = useState<string | null>(null);
   const [listError, setListError] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [readingRemote, setReadingRemote] = useState(true);
+  const loading = !connectedHere && (readingLocal || readingRemote);
   const [refresh, setRefresh] = useState(0);
   const [notice, setNotice] = useState("");
   const [usageOpen, setUsageOpen] = useState(false);
@@ -78,40 +93,103 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
   const [awayFromLatest, setAwayFromLatest] = useState(false);
 
   useEffect(() => {
+    if (!accountScope) return;
+    let active = true;
+    const changed = listen<{ accountScope: string; connectorId: string | null }>("work-connector-paired", ({ payload }) => {
+      if (!active || payload?.accountScope !== accountScope) return;
+      setReadingLocal(true);
+      setConnectedHere(null);
+      setConfirmedRemote(null);
+      setAnnouncedId(payload.connectorId);
+      setRefresh(n => n + 1);
+    });
+    const reload = () => setRefresh(n => n + 1);
+    window.addEventListener("online", reload);
+    window.addEventListener("focus", reload);
+    return () => {
+      active = false;
+      window.removeEventListener("online", reload);
+      window.removeEventListener("focus", reload);
+      void changed.then(stop => stop(), () => {});
+    };
+  }, [accountScope]);
+
+  useEffect(() => {
+    if (!accountScope) return;
+    let active = true;
+    void getLocalWorkProject(accountScope).then(project => {
+      if (active) { setConnectedHere(project?.local === true ? project : null); setLocalReadFailed(false); }
+    }, () => {
+      if (active) { setConnectedHere(null); setLocalReadFailed(true); }
+    }).finally(() => { if (active) setReadingLocal(false); });
+    return () => { active = false; };
+  }, [accountScope, refresh, pairedConnectorId]);
+
+  useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function update(passive = false) {
+      let delay = 15000;
       try {
         const response = await listWorkConnectors(accountScope, passive);
         if (!active) return;
-        const available = response.filter(item => !removed.current.has(item.id));
-        setConnectors(available);
+        const available = response.filter(item => !removed.current.has(item.id)).map(item => ({ ...item, local: false }));
+        setRemoteProjects(available);
         setListError("");
         const current = store.getSnapshot().preferences.project;
-        if (current && !available.some(c => c.id === current)) {
-          store.setPreferences({ project: "", automatic: false, options: null });
-        }
+        if (available.some(c => c.id === current && !c.online)) delay = 4000;
       } catch (cause) {
-        if (active) setListError(cause instanceof Error ? cause.message : String(cause));
+        if (!active) return;
+        setListError(cause instanceof Error ? cause.message : String(cause));
+        if (accessRejected(cause) || /(?:workspace|account|login|sign-in) changed/i.test(String(cause))) {
+          setRemoteProjects([]);
+          onScopeMismatch?.();
+        }
       } finally {
         if (active) {
-          setLoading(false);
-          timer = setTimeout(() => void update(true), 15000);
+          setReadingRemote(false);
+          timer = setTimeout(() => void update(true), delay);
         }
       }
     }
     void update();
     return () => { active = false; clearTimeout(timer); };
-  }, [accountScope, refresh, store]);
+  }, [accountScope, refresh, store, onScopeMismatch, pairedConnectorId]);
 
-  const selected = connectors.find(item => item.id === selectedId);
-  const visibleTurns = turns.filter(turn => turn.connector.id === selectedId);
+  const freshPair = announcedId ?? pairedConnectorId;
+  const missingLocal = !!selectedId && preferences.projectLocal === true && connectedHere?.id !== selectedId;
+  const remoteReady = !readingLocal && (!localReadFailed || confirmedRemote === selectedId);
+  const selected = !missingLocal && (remoteReady || connectedHere?.id === selectedId) ? connectors.find(item => item.id === selectedId) : undefined;
+  useEffect(() => {
+    if (selected?.local && !preferences.projectLocal) store.setPreferences({ projectLocal: true });
+    else if (selectedId && !selected && !missingLocal && !localReadFailed && !readingRemote && !readingLocal && !listError) {
+      store.setPreferences({ project: "", projectLocal: false, automatic: false, options: null });
+    }
+  }, [selectedId, selected, preferences.projectLocal, missingLocal, localReadFailed, readingRemote, readingLocal, listError, store]);
+  useEffect(() => {
+    if (!connectedHere || appliedPair.current === connectedHere.id) return;
+    const explicitPair = connectedHere.id === freshPair;
+    const onlyOnline = connectedHere.online && connectors.every(item => item.id === connectedHere.id || !item.online);
+    if ((!selectedId && (manageConnections || explicitPair || onlyOnline)) || (manageConnections && explicitPair)) {
+      appliedPair.current = connectedHere.id;
+      store.setPreferences({ project: connectedHere.id, projectLocal: true, automatic: false, options: null });
+    }
+  }, [connectedHere, connectors, freshPair, manageConnections, selectedId, store]);
+  const choiceText = (item: WorkConnector) => [item.label, item.project_label, projectAIAgentLabel(item)].join(" · ");
+  const labels = new Map<string, number>();
+  for (const item of connectors) {
+    const label = choiceText(item).toLocaleLowerCase();
+    labels.set(label, (labels.get(label) ?? 0) + 1);
+  }
+  const localRoute = missingLocal || !!selected?.local;
+  const visibleTurns = turns.filter(turn => turn.connector.id === selectedId && !!turn.connector.local === localRoute);
   const latest = visibleTurns[visibleTurns.length - 1];
   const failure = latest && chatFailure(latest);
   const focused = replyFocus?.project === selectedId ? visibleTurns.find(t => t.key === replyFocus.key) : latest;
   const reply = focused?.response?.status === "completed" && selected && supportsProjectAIFollowups(selected)
     && (storage.destination !== "server" || focused.destination === "server") ? focused : null;
-  const text = drafts[selectedId] ?? "";
+  const draftKey = JSON.stringify([selectedId, localRoute]);
+  const text = drafts[draftKey] ?? "";
   const settings = selected ? preferences.options ?? projectAIOptions(selected) : null;
   // Context belongs to a particular request. Changing the selected model must
   // not present another model's context window as the current one.
@@ -122,12 +200,12 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
   const limits = reportedLimits(selected, visibleTurns);
   function editDraft(value: string) {
     if (!text && value) setReplyFocus({ project: selectedId, key: reply?.key ?? null });
-    setDrafts(prev => ({ ...prev, [selectedId]: value }));
+    setDrafts(prev => ({ ...prev, [draftKey]: value }));
   }
 
   function reviseQuestion(turn: ChatTurn) {
     if (!text.trim()) {
-      setDrafts(prev => ({ ...prev, [selectedId]: turn.question }));
+      setDrafts(prev => ({ ...prev, [draftKey]: turn.question }));
       setReplyFocus({ project: selectedId, key: null });
     }
     composer.current?.focus();
@@ -135,7 +213,9 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
 
   function pickProject(id: string) {
     for (const q of candidates ?? []) seenCandidates.current.add(q.id);
-    store.setPreferences({ project: id, options: null, automatic: false });
+    setConfirmedRemote(localReadFailed && !readingLocal && id !== localId ? id : null);
+    store.setPreferences({ project: id, projectLocal: connectors.some(item => item.id === id && !!item.local), options: null, automatic: false });
+    if (connectors.some(item => item.id === id && !item.online)) setRefresh(n => n + 1);
     setNotice("");
     setReplyFocus(null);
     followsLatest.current = true;
@@ -153,7 +233,7 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
     const pref = store.getSnapshot().preferences;
     let options: WorkQuestionOptions | undefined;
     if (supportsProjectAIOptions(target) && target.id === pref.project && pref.options) options = { ...pref.options };
-    if (supportsProjectAIFollowups(target) && parent?.connector.id === target.id && parent.response?.status === "completed"
+    if (supportsProjectAIFollowups(target) && parent?.connector.id === target.id && !!parent.connector.local === !!target.local && parent.response?.status === "completed"
         && parent.response.answer && (storage.destination !== "server" || parent.destination === "server")) {
       const exchange = {
         question: Array.from(parent.question).slice(0, 500).join(""),
@@ -165,26 +245,27 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
   }, [store, storage.destination]);
 
   useEffect(() => {
+    if (automatic && selectedId && !selected && readingLocal) return;
     for (const item of candidates ?? []) {
       if (seenCandidates.current.has(item.id)) continue;
       seenCandidates.current.add(item.id);
       if (automatic && preferences.automaticOwner === store.peer && selected) submit(selected, item.question, "meeting", item.id);
     }
-  }, [automatic, preferences.automaticOwner, store, candidates, selected, submit]);
+  }, [automatic, preferences.automaticOwner, store, candidates, selectedId, selected, readingLocal, submit]);
 
   useEffect(() => {
-    if (!requestedQuestion || handledRequest.current === requestedQuestion.requestKey || loading) return;
+    if (!requestedQuestion || handledRequest.current === requestedQuestion.requestKey || loading || (!selected && (selectedId || localReadFailed))) return;
     // A deliberate click with one paired project is unambiguous. With multiple
     // targets we keep the clicked question until the person selects one.
     const target = selected ?? (connectors.length === 1 ? connectors[0] : undefined);
     if (!target) return;
     handledRequest.current = requestedQuestion.requestKey;
-    if (!selected) store.setPreferences({ project: target.id, options: null, automatic: false });
+    if (!selected) store.setPreferences({ project: target.id, projectLocal: !!target.local, options: null, automatic: false });
     const key = submit(target, requestedQuestion.question, "meeting", requestedQuestion.id);
     if (!key) return;
     setReplyFocus({ project: target.id, key });
     requestedScroll.current = key;
-  }, [requestedQuestion, selected, connectors, loading, store, submit]);
+  }, [requestedQuestion, selectedId, selected, connectors, loading, localReadFailed, store, submit]);
 
   useLayoutEffect(() => {
     const list = feed.current;
@@ -205,7 +286,7 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
     const key = submit(selected, question, "user", undefined, parent);
     if (!key) return;
     if (!keepDraft) {
-      setDrafts(prev => ({ ...prev, [selected.id]: "" }));
+      setDrafts(prev => ({ ...prev, [draftKey]: "" }));
       setReplyFocus({ project: selected.id, key });
     }
     followsLatest.current = true;
@@ -216,7 +297,7 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
   async function revoke(target: WorkConnector) {
     await removeWorkConnector(target.id, accountScope);
     removed.current.add(target.id);
-    setConnectors(current => current.filter(item => item.id !== target.id));
+    setRemoteProjects(current => current.filter(item => item.id !== target.id));
     if (store.getSnapshot().preferences.project === target.id) pickProject("");
     setRemoveTarget(null);
     setRefresh(n => n + 1);
@@ -225,27 +306,43 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
   const waitingForTarget = requestedQuestion && !selected && handledRequest.current !== requestedQuestion.requestKey;
   const suggestedQuestions = [...(candidates ?? [])].slice(-2).reverse();
   return (
-    <section className="work-connector-ask project-chat" aria-label="Ask your work laptop">
+    <section className="work-connector-ask project-chat" aria-label="Project AI conversation">
       {turns.filter(turn => turn.owner === store.peer && pendingTurn(turn)).map(turn =>
         <ProjectChatDelivery key={turn.key + "/" + turn.jobId + "/" + turn.attempt} turn={turn} store={store} accountScope={accountScope} />)}
       <div className="project-chat-connections">
         <div className="project-chat-connection-row">
           <Icon name="monitor" size={16} />
-          {connectors.length > 0 ? <select className="project-chat-select" aria-label="Work laptop and project" value={selectedId} onChange={e => pickProject(e.target.value)}>
+          {connectors.length > 0 ? <select className="project-chat-select" aria-label="Work laptop and project" value={selected ? selectedId : ""} onChange={e => pickProject(e.target.value)}>
             <option value="">Select a project</option>
             {connectors.map(item => <option key={item.id} value={item.id}>
-              {item.label} · {item.project_label} · {projectAIAgentLabel(item)}{item.online ? "" : " (offline)"}
+              {item.id === localId ? ["This computer", item.project_label, projectAIAgentLabel(item)].join(" · ") : choiceText(item)}{(labels.get(choiceText(item).toLocaleLowerCase()) ?? 0) > 1 ? " · " + item.id.slice(-8) : ""}{item.local ? "" : listError ? " (status unknown)" : item.online ? "" : " (offline)"}
             </option>)}
-          </select> : <strong>{loading ? "Finding work laptops…" : "Work laptops"}</strong>}
+          </select> : <strong>{loading ? "Finding projects…" : "Projects"}</strong>}
           <IconButton size="sm" label="Refresh work laptops" icon={<Icon name="refresh" size={14} />} onClick={() => setRefresh(n => n + 1)} />
         </div>
-        {listError && <p role="alert" className="project-chat-error">{listError}</p>}
+        {accountLabel && <p className="project-chat-hint">Projects for {accountLabel}</p>}
+        {listError && <p role={connectedHere ? "status" : "alert"} className={connectedHere ? "project-chat-hint" : "project-chat-error"}>
+          {connectedHere ? "Couldn’t refresh other computers." : listError}</p>}
+        {localReadFailed && <p className="project-chat-hint" role="status">Couldn’t check this computer’s project access. Refresh projects or select a shared project to use it.</p>}
+        {missingLocal && !localReadFailed && !readingLocal && <p className="project-chat-hint" role="status">Your local project is unavailable. Choose its folder again or select a shared connection.</p>}
+        {selected?.local && <p className="project-chat-hint">Questions run on this computer.</p>}
+        {!manageConnections && accountScope && !readingLocal && !connectedHere && <div>
+          <Button size="sm" onClick={() => { setSetupError(""); void api.openMainSettings("local-project").catch(error => setSetupError(String(error))); }}>
+            Choose a project on this computer
+          </Button>
+          {setupError && <p role="alert" className="project-chat-error">{setupError}</p>}
+        </div>}
         <p className="project-chat-hint">New questions · {storage.destination === "server" ? "Server History and knowledge" : "Device History"}</p>
         {storage.error && <p role="status" className="project-chat-hint">{storage.error} <button className="project-chat-text-btn" onClick={storage.reload}>Refresh</button></p>}
         {saveFailed && <div role="status" className="project-chat-hint">Couldn’t save this chat to {saveFailed === "server" ? "server" : "device"} History.{" "}
           <button type="button" className="project-chat-text-btn" onClick={history?.retry}>Retry saving</button></div>}
-        {selected && !selected.online && <p className="project-chat-hint" role="status">This laptop is offline. Questions can wait up to five minutes for it to reconnect.</p>}
-        {manageConnections && selected && <Button size="sm" variant="danger-ghost" onClick={() => setRemoveTarget(selected)}>Remove from account…</Button>}
+        {!listError && selected && !selected.local && !selected.online && <p className="project-chat-hint" role="status">
+          The relay hasn’t heard from this laptop. Open CoRuby on it and check Settings → Work laptop under the same account.
+          {" "}{lastConnectorCheckIn(selected)} Questions can wait up to five minutes.
+        </p>}
+        {selectedId && connectedHere && selectedId !== connectedHere.id && (missingLocal || freshPair === connectedHere.id || !selected?.online) &&
+          <Button size="sm" onClick={() => pickProject(connectedHere.id)}>Use this computer · {connectedHere.project_label}</Button>}
+        {manageConnections && selected && !selected.local && <Button size="sm" variant="danger-ghost" onClick={() => setRemoveTarget(selected)}>Remove from account…</Button>}
         {candidates !== undefined && selected && <label className="project-chat-auto">
           <input type="checkbox" checked={automatic} aria-label="Send new meeting questions to this project automatically" onChange={e => {
             for (const q of candidates) seenCandidates.current.add(q.id);
@@ -258,9 +355,9 @@ function WorkConnectorQuestions({ candidates, accountScope, profile = null, mana
         onScroll={e => { followsLatest.current = atBottom(e.currentTarget); setAwayFromLatest(!followsLatest.current); }}>
         {visibleTurns.length === 0 && !loading && <div className="project-chat-empty">
           <span className="project-chat-empty-mark"><Icon name="layers" size={23} /></span>
-          <h3>{waitingForTarget ? "Choose a project for this question" : selected ? "Ask about " + selected.project_label : "Connect to your project"}</h3>
+          <h3>{waitingForTarget ? "Choose a project for this question" : selected ? "Ask about " + selected.project_label : "Choose a project"}</h3>
           {waitingForTarget && <blockquote>{requestedQuestion.question}</blockquote>}
-          {!selected && <p>{connectors.length ? "Select the work laptop and project above." : "Open Settings → Work laptop on the computer with your project."}</p>}
+          {!selected && <p>{connectors.length ? "Select the work laptop and project above." : "Choose a local folder, or share one from another computer signed in to this account."}</p>}
           {selected && (suggestedQuestions.length > 0
             ? <div className="project-chat-prompts">{suggestedQuestions.map(q =>
               <button key={q.id} type="button" onClick={() => submit(selected, q.question, "meeting", q.id)}><Icon name="mic" size={13} />{q.question}</button>)}</div>

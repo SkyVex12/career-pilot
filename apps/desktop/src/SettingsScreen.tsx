@@ -74,6 +74,7 @@ export function SettingsScreen({
   update,
   check,
   section: initial,
+  localProject = false,
   onReplayTour,
 }: {
   view: SettingsView;
@@ -83,6 +84,7 @@ export function SettingsScreen({
   check: { busy: boolean; error: string | null; start: () => void };
   /** The section to open on (the Career-OS lock opens Account). */
   section?: Section;
+  localProject?: boolean;
   /** Remount private settings data when the active account or profile changes. */
   profileScope?: string;
   onReplayTour?: () => void;
@@ -144,8 +146,8 @@ export function SettingsScreen({
               ? "Calendar settings are unavailable for this connection."
               : "Sign in to manage calendar settings."}</p></Card>)}
           {section === "work-laptop" && (
-            <Card title="Work laptop">
-              <WorkConnectorSettings key={view.account_scope ?? accountOf(view)} accountReady={view.ready && !view.account_changing && view.account_scope != null} accountScope={view.account_scope ?? undefined} profile={view.settings.profile} />
+            <Card title={localProject ? "Project on this computer" : "Work laptop"}>
+              <WorkConnectorSettings key={JSON.stringify([view.account_scope ?? accountOf(view), localProject])} initialLocalOnly={localProject} accountReady={view.ready && !view.account_changing && view.account_scope != null} accountScope={view.account_scope ?? undefined} accountLabel={view.signed_in_as} profile={view.settings.profile} />
             </Card>
           )}
           {section === "background" && <BackgroundSettings />}

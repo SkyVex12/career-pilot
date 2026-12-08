@@ -1,8 +1,10 @@
 mod acp;
 mod agent;
 mod context;
+pub(crate) mod direct;
 #[cfg(test)]
 mod flow_test;
+mod pairing;
 mod provider_error;
 mod relay;
 mod stream;
@@ -16,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -26,6 +28,8 @@ const GRANT_KEY: &str = "work-project-connector-v1";
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Grant {
+    #[serde(default)]
+    local_only: bool,
     id: Uuid,
     label: String,
     provider: Provider,
@@ -46,11 +50,16 @@ struct Grant {
 pub(crate) struct WorkConnector {
     controller: Mutex<Controller>,
     login_changes: watch::Sender<()>,
+    committed: watch::Sender<()>,
 }
 
 impl Default for WorkConnector {
     fn default() -> Self {
-        Self { controller: Mutex::default(), login_changes: watch::channel(()).0 }
+        Self {
+            controller: Mutex::default(),
+            login_changes: watch::channel(()).0,
+            committed: watch::channel(()).0,
+        }
     }
 }
 
@@ -60,14 +69,18 @@ struct Controller {
     login_revision: u64,
     selected: Option<PathBuf>,
     grant: Option<Grant>,
+    owner: Option<String>,
     task: Option<JoinHandle<()>>,
     notice: relay::Notice,
+    retry: Arc<tokio::sync::Notify>,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConnectorStatus {
     enabled: bool,
+    local_only: bool,
     connector_id: Option<Uuid>,
     label: Option<String>,
     provider: Option<Provider>,
@@ -79,76 +92,200 @@ pub(crate) struct ConnectorStatus {
     last_error: Option<String>,
 }
 
-async fn owner_namespace(account: &AppState) -> Result<String, String> {
+fn revision(account: &AppState, scope: Option<&str>) -> Result<u64, String> {
+    let current = account.startup_credits.active_revision().ok_or("Your sign-in is changing.")?;
+    if scope.is_some_and(|s| s.parse::<u64>().ok() != Some(current)) {
+        return Err("Your sign-in changed. Open project sharing again.".into());
+    }
+    Ok(current)
+}
+
+fn sign_in_marker(account: &AppState, origin: &str) -> Result<String, String> {
+    let login =
+        account.tokens()?.stored_login_id().ok_or("Sign in to authorize a project on this computer.")?;
+    Ok(copilot_client::api::sha256_hex(format!("desktop-login\n{origin}\n{login}").as_bytes()))
+}
+
+async fn owner(account: &AppState, wake: bool, local_setup: bool) -> Result<(String, String), String> {
+    let expected = revision(account, None)?;
     let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+    let marker = sign_in_marker(account, &origin)?;
+    let secrets = account.secrets.as_ref();
+    if let Some(key) = pairing::cached_owner(secrets, &marker)?
+        && (local_setup || key != marker)
+    {
+        return Ok((key, marker));
+    }
+    if local_setup {
+        // Explicit offline authorization is scoped to this persisted sign-in credential.
+        // This path makes no account, relay or enrollment requests.
+        return Ok((marker.clone(), marker));
+    }
     let token = account.api_tokens()?.current().await.map_err(|err| err.to_string())?;
-    Ok(copilot_client::data_cache::namespace(&origin, &token.access_token, None))
+    let login = copilot_client::data_cache::namespace(&origin, &token.access_token, None);
+    let key = match pairing::cached_owner(secrets, &login)? {
+        Some(key) => key,
+        None => {
+            let api = account.api(&account.handle, wake).await?.with_profile(None);
+            let me = api.get("/me").await.map_err(|e| crate::api_error(&account.handle, e))?;
+            crate::local_recording::account_key(&origin, &me)?
+        }
+    };
+    account.startup_credits.with_login(|active| {
+        if active != Some(expected) {
+            return Err("Your sign-in changed.".into());
+        }
+        pairing::remember_owner(secrets, &login, &key)?;
+        pairing::verified(secrets, &marker, &key)
+    })?;
+    Ok((key, login))
+}
+
+/// Record only an authenticated account-wide Me response for the still-active sign-in.
+pub(crate) fn observed_account(account: &AppState, expected: u64, me: &serde_json::Value) {
+    let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+    let (Ok(key), Ok(marker)) =
+        (crate::local_recording::account_key(&origin, me), sign_in_marker(account, &origin))
+    else {
+        return;
+    };
+    let changed = account.startup_credits.with_login(|active| {
+        active == Some(expected)
+            && pairing::cached_owner(account.secrets.as_ref(), &marker)
+                .is_ok_and(|existing| existing.as_deref() != Some(&key))
+            && pairing::verified(account.secrets.as_ref(), &marker, &key).is_ok()
+    });
+    if changed {
+        login_committed(account);
+    }
 }
 
 impl Controller {
     async fn load(&mut self, account: &AppState, login: watch::Receiver<()>) -> Result<(), String> {
-        let revision = account.startup_credits.active_revision().ok_or("Your sign-in is changing.")?;
-        if self.loaded && self.login_revision == revision {
+        let current = revision(account, None)?;
+        if self.loaded
+            && self.login_revision == current
+            && let Some(grant) = &mut self.grant
+        {
+            // A token refresh keeps the same sign-in revision. A verified Me response can
+            // promote an offline receipt without changing the local project or its live jobs.
+            if grant.local_only
+                && let Some(key) = pairing::cached_owner(account.secrets.as_ref(), &grant.owner_namespace)?
+                && key != grant.owner_namespace
+            {
+                grant.owner_namespace = key.clone();
+                self.owner = Some(key);
+            }
             return Ok(());
         }
-        if self.loaded {
-            self.stop(account.secrets.as_ref()).await?;
+        if self.login_revision != current {
+            self.suspend().await;
         }
-        self.login_revision = revision;
-        if let Some(stored) = account
-            .secrets
-            .get(GRANT_KEY)
-            .map_err(|_| "Couldn't read the saved pairing from the system credential store.")?
-        {
-            let grant: Grant = serde_json::from_str(&stored)
-                .map_err(|_| "Couldn't restore this laptop's pairing. Disconnect and pair again.")?;
-            relay::api_base(&grant.api_base)?;
-            if grant.owner_namespace == owner_namespace(account).await?
-                && Some(revision) == account.startup_credits.active_revision()
-            {
-                self.start(
-                    grant,
-                    relay::client(&account.client)?,
-                    login,
-                    profile_reader(account.handle.clone()),
-                );
-            } else {
-                account
-                    .secrets
-                    .delete(GRANT_KEY)
-                    .map_err(|_| "Couldn't clear the previous account's pairing.")?;
+        self.login_revision = current;
+        let store = account.secrets.as_ref();
+        if pairing::exists(store)? {
+            let environment = account.settings.lock().unwrap().environment;
+            let signed_in = match environment {
+                crate::Environment::Cloud => account.signed_in().is_some(),
+                crate::Environment::Local => account.dev_tokens.is_set(),
+            };
+            if signed_in {
+                let (key, identity) = owner(account, false, true).await?;
+                if self.loaded && self.owner.as_ref() == Some(&key) {
+                    return Ok(());
+                }
+                let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+                let mut grant = pairing::load(store, &key, &identity, &origin)?;
+                if let Some(grant) = &mut grant
+                    && !grant.local_only
+                    && !origin.contains("{host}")
+                {
+                    grant.api_base = relay::api_base(&origin)?;
+                }
+                account.startup_credits.with_login(|active| -> Result<(), String> {
+                    if active != Some(current) {
+                        return Err("Your sign-in changed while restoring project sharing.".into());
+                    }
+                    if let Some(grant) = grant {
+                        self.attach(grant, relay::client(&account.client)?, login, account.handle.clone());
+                    }
+                    self.owner = Some(key);
+                    Ok(())
+                })?;
             }
         }
         self.loaded = true;
         Ok(())
     }
 
-    fn start(
+    fn attach(&mut self, grant: Grant, http: reqwest::Client, login: watch::Receiver<()>, app: AppHandle) {
+        let owner = grant.owner_namespace.clone();
+        let notify_app = app.clone();
+        self.start(
+            grant,
+            login,
+            move |mut grant, info, retry| async move {
+                let account = app.state::<AppState>();
+                let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+                if origin.contains("{host}") {
+                    loop {
+                        if let Ok(url) = account.fill_url(&app, &origin, true).await
+                            && let Ok(url) = relay::api_base(&url)
+                        {
+                            grant.api_base = url;
+                            break;
+                        }
+                        relay::notice(&info, Some("Waiting to reconnect to the CoRuby server."));
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
+                            _ = retry.notified() => {},
+                        }
+                    }
+                }
+                relay::work(http, grant, info, retry, profile_reader(app)).await;
+            },
+            move || {
+                let account = notify_app.state::<AppState>();
+                let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+                let _ = pairing::forget_legacy(account.secrets.as_ref(), &owner, &origin);
+                let _ = pairing::forget(account.secrets.as_ref(), &owner);
+                direct::cancel(&notify_app);
+            },
+        );
+    }
+
+    fn start<F: Future<Output = ()> + Send + 'static>(
         &mut self,
         grant: Grant,
-        http: reqwest::Client,
         mut login: watch::Receiver<()>,
-        read_profile: impl Fn(&str, Provider, Option<&str>) -> Result<LocalProfile, String>
-        + Send
-        + Sync
-        + 'static,
+        work: impl FnOnce(Grant, relay::Notice, Arc<tokio::sync::Notify>) -> F,
+        on_revoked: impl FnOnce() + Send + 'static,
     ) {
         self.notice = Arc::default();
-        let work = relay::work(http, grant.clone(), self.notice.clone(), read_profile);
+        self.revoked = Arc::default();
+        self.grant = Some(grant.clone());
+        if grant.local_only {
+            return;
+        }
+        let revoked = self.revoked.clone();
+        let worker = work(grant, self.notice.clone(), self.retry.clone());
         self.task = Some(tokio::spawn(async move {
             tokio::select! {
                 biased;
-                _ = login.changed() => {}
-                _ = work => {}
+                _ = login.changed() => {},
+                _ = worker => {
+                    revoked.store(true, std::sync::atomic::Ordering::Release);
+                    on_revoked();
+                },
             }
         }));
-        self.grant = Some(grant);
     }
 
     fn status(&self) -> ConnectorStatus {
         let g = self.grant.as_ref();
         ConnectorStatus {
             enabled: g.is_some(),
+            local_only: g.is_some_and(|g| g.local_only),
             connector_id: g.map(|g| g.id),
             label: g.map(|g| g.label.clone()),
             provider: g.map(|g| g.provider),
@@ -160,38 +297,146 @@ impl Controller {
         }
     }
 
-    async fn stop(
-        &mut self,
-        secrets: &dyn copilot_client::auth::SecretStore,
-    ) -> Result<Option<Grant>, String> {
+    async fn suspend(&mut self) {
         if let Some(worker) = self.task.take() {
             worker.abort();
             let _ = worker.await;
         }
-        secrets.delete(GRANT_KEY).map_err(
-            |_| "Couldn't erase the saved pairing. Unlock the system credential store and disconnect again.",
-        )?;
+        self.grant = None;
+        self.owner = None;
         self.selected = None;
-        self.loaded = true;
+        self.loaded = false;
         relay::notice(&self.notice, None);
-        Ok(self.grant.take())
     }
 }
 
 pub(crate) fn restore(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let state = app.state::<WorkConnector>();
+        let mut committed = state.committed.subscribe();
+        let mut retiring = state.login_changes.subscribe();
         loop {
-            let state = app.state::<WorkConnector>();
-            {
+            let result = {
                 let mut controller = state.controller.lock().await;
-                match controller.load(&app.state::<AppState>(), state.login_changes.subscribe()).await {
-                    Ok(()) => return,
-                    Err(message) => relay::notice(&controller.notice, Some(&message)),
+                let result = controller.load(&app.state::<AppState>(), state.login_changes.subscribe()).await;
+                if let Err(message) = &result {
+                    relay::notice(&controller.notice, Some(message));
+                }
+                result
+            };
+            let account = app.state::<AppState>();
+            // Resolve a returning owner's changed credentials outside the controller lock,
+            // so an offline direct question never waits for network authentication.
+            let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+            if let Ok(marker) = sign_in_marker(&account, &origin)
+                && pairing::exists(account.secrets.as_ref()).unwrap_or(false)
+                && pairing::cached_owner(account.secrets.as_ref(), &marker).ok().flatten().is_none()
+            {
+                let resolved = tokio::select! {
+                    biased;
+                    result = retiring.changed() => { if result.is_err() { return; } continue; },
+                    result = committed.changed() => { if result.is_err() { return; } continue; },
+                    result = owner(&account, false, false) => result,
+                };
+                if let Ok((key, login)) = &resolved {
+                    // Older template-based hosts may have a different resolved endpoint today.
+                    // An exact original login namespace still proves the legacy slot.
+                    let _ = pairing::load(account.secrets.as_ref(), key, login, &origin);
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
+                        change = committed.changed() => if change.is_err() { return; },
+                    }
+                    continue;
+                }
+                continue;
+            }
+            if result.is_ok() {
+                if committed.changed().await.is_err() {
+                    return;
+                }
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
+                    change = committed.changed() => if change.is_err() { return; },
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
+}
+
+pub(crate) fn login_committed(account: &AppState) {
+    account.handle.state::<WorkConnector>().committed.send_replace(());
+}
+
+pub(crate) fn resumed(app: &AppHandle) {
+    if let Some(state) = app.try_state::<WorkConnector>()
+        && let Ok(c) = state.controller.try_lock()
+    {
+        c.retry.notify_one();
+        if !c.loaded {
+            state.committed.send_replace(());
+        }
+    }
+}
+
+async fn validated_local(app: &AppHandle, account: &AppState, expected: u64) -> Result<Grant, String> {
+    let state = app.state::<WorkConnector>();
+    let mut c = state.controller.lock().await;
+    c.load(account, state.login_changes.subscribe()).await?;
+    if revision(account, None)? != expected || c.login_revision != expected {
+        return Err("Your sign-in changed. Choose the project again.".into());
+    }
+    if c.revoked.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(
+            "This project connection was revoked. Authorize the project again on this computer.".into()
+        );
+    }
+    let grant = c.grant.clone().ok_or("Choose a local project in Agents first.")?;
+    drop(c);
+    let path = grant.project_path.clone();
+    let same_folder = tokio::task::spawn_blocking(move || {
+        std::fs::canonicalize(&path).is_ok_and(|current| current == path && current.is_dir())
+    })
+    .await
+    .unwrap_or(false);
+    if !same_folder {
+        return Err(
+            "The authorized project folder moved or is unavailable. Choose it again in Agents.".into()
+        );
+    }
+    Ok(grant)
+}
+
+#[tauri::command]
+pub(crate) async fn work_connector_local(
+    window: WebviewWindow,
+    app: AppHandle,
+    account: State<'_, AppState>,
+    account_scope: Option<String>,
+) -> Result<Option<serde_json::Value>, String> {
+    if !matches!(window.label(), "main" | "overlay") {
+        return Err("Unavailable in this window.".into());
+    }
+    let expected = revision(&account, account_scope.as_deref())?;
+    let state = app.state::<WorkConnector>();
+    let mut c = state.controller.lock().await;
+    c.load(&account, state.login_changes.subscribe()).await?;
+    if revision(&account, None)? != expected {
+        return Err("Your sign-in changed.".into());
+    }
+    if c.revoked.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(None);
+    }
+    Ok(c.grant.as_ref().map(|g| {
+        json!({
+            "id":g.id, "label":g.label, "agent":g.provider, "agent_label":g.agent_label,
+            "project_label":g.project_path.file_name().and_then(|name| name.to_str()).unwrap_or("Project"),
+            "model":g.settings.model, "effort":g.settings.effort, "supports_streaming":true,
+            "supports_model_settings":!matches!(g.provider, Provider::Acp), "local":true, "online":true,
+            "localOnly":g.local_only,
+        })
+    }))
 }
 
 type LocalProfile = (Option<crate::agent_hub::AgentLaunch>, String);
@@ -232,10 +477,15 @@ pub(crate) async fn work_connector_status(
     window: WebviewWindow,
     state: State<'_, WorkConnector>,
     account: State<'_, AppState>,
+    account_scope: Option<String>,
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
+    let expected = revision(&account, account_scope.as_deref())?;
     let mut c = state.controller.lock().await;
     c.load(&account, state.login_changes.subscribe()).await?;
+    if revision(&account, None)? != expected {
+        return Err("Your sign-in changed.".into());
+    }
     Ok(c.status())
 }
 
@@ -243,8 +493,18 @@ pub(crate) async fn work_connector_status(
 pub(crate) async fn work_connector_choose_project(
     window: WebviewWindow,
     state: State<'_, WorkConnector>,
+    account: State<'_, AppState>,
+    account_scope: Option<String>,
 ) -> Result<Option<String>, String> {
     local_window(&window)?;
+    let expected = revision(&account, account_scope.as_deref())?;
+    {
+        let mut c = state.controller.lock().await;
+        if c.login_revision != expected {
+            c.suspend().await;
+            c.login_revision = expected;
+        }
+    }
     let (send, receive) = oneshot::channel();
     window.dialog().file().set_title("Choose the project CoRuby may read").pick_folder(move |chosen| {
         let _ = send.send(chosen);
@@ -256,7 +516,11 @@ pub(crate) async fn work_connector_choose_project(
         return Err("Choose a project folder.".into());
     }
     let display = path.to_str().ok_or("The selected folder path must be UTF-8.")?.to_string();
-    state.controller.lock().await.selected = Some(root);
+    let mut c = state.controller.lock().await;
+    if revision(&account, None)? != expected || c.login_revision != expected {
+        return Err("Your sign-in changed. Choose the project under the current account.".into());
+    }
+    c.selected = Some(root);
     Ok(Some(display))
 }
 
@@ -273,8 +537,12 @@ pub(crate) async fn work_connector_enable(
     label: String,
     model: Option<String>,
     effort: Option<String>,
+    local_only: Option<bool>,
+    account_scope: Option<String>,
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
+    let local_only = local_only.unwrap_or(false);
+    let expected = revision(&account, account_scope.as_deref())?;
     let label = label.trim();
     if label.is_empty() || label.chars().count() > 120 {
         return Err("Enter a laptop name of up to 120 characters.".into());
@@ -316,42 +584,50 @@ pub(crate) async fn work_connector_enable(
         .take(120)
         .collect();
     let login = state.login_changes.subscribe();
-    let revision = account.startup_credits.active_revision().ok_or("Your sign-in is changing.")?;
-    let owner_namespace = owner_namespace(&account).await?;
-    let api = account.api(&app, true).await?.with_profile(None);
-    let api_base = relay::api_base(api.base_url())?;
-    let http = relay::client(&account.client)?;
-    let mut enrollment = json!({
-        "label":label,"project_label":project_label,"agent":provider,
-        "supports_model_settings":!custom,"supports_streaming":true,
-        "model":settings.model,"effort":settings.effort
-    });
-    if custom {
-        enrollment["agent_label"] = json!(agent_label);
+    if revision(&account, None)? != expected || c.login_revision != expected {
+        return Err("Your sign-in changed. Choose the project again.".into());
     }
-    let response = match api.call("POST", "/work-connectors", Some(&enrollment)).await {
-        Ok(value) => value,
-        Err(error) if error.status() == Some(422) && !custom && settings == AgentSettings::default() => {
-            // A 0.4.2 relay rejects unknown fields before inserting. Preserve pairing with CLI defaults.
-            api.call(
-                "POST",
-                "/work-connectors",
-                Some(&json!({"label":label,"project_label":project_label,"agent":provider})),
-            )
-            .await
-            .map_err(|e| crate::api_error(&app, e))?
+    let (owner_namespace, login_alias) = owner(&account, !local_only, local_only).await?;
+    let http = relay::client(&account.client)?;
+    let (enrolled, api_base, api) = if local_only {
+        (relay::Enrollment { id: Uuid::new_v4(), device_token: String::new() }, String::new(), None)
+    } else {
+        let api = account.api(&app, true).await?.with_profile(None);
+        let api_base = relay::api_base(api.base_url())?;
+        let mut enrollment = json!({
+            "label":label,"project_label":project_label,"agent":provider,
+            "supports_model_settings":!custom,"supports_streaming":true,
+            "model":settings.model,"effort":settings.effort
+        });
+        if custom {
+            enrollment["agent_label"] = json!(agent_label);
         }
-        Err(error) if error.status() == Some(422) && custom => {
-            return Err("Update the CoRuby server to connect a registered agent.".into());
-        }
-        Err(error) if error.status() == Some(422) => {
-            return Err("Update the CoRuby server to save model and effort choices.".into());
-        }
-        Err(error) => return Err(crate::api_error(&app, error)),
+        let response = match api.call("POST", "/work-connectors", Some(&enrollment)).await {
+            Ok(value) => value,
+            Err(error) if error.status() == Some(422) && !custom && settings == AgentSettings::default() => {
+                // A 0.4.2 relay rejects unknown fields before inserting. Preserve pairing with CLI defaults.
+                api.call(
+                    "POST",
+                    "/work-connectors",
+                    Some(&json!({"label":label,"project_label":project_label,"agent":provider})),
+                )
+                .await
+                .map_err(|e| crate::api_error(&app, e))?
+            }
+            Err(error) if error.status() == Some(422) && custom => {
+                return Err("Update the CoRuby server to connect a registered agent.".into());
+            }
+            Err(error) if error.status() == Some(422) => {
+                return Err("Update the CoRuby server to save model and effort choices.".into());
+            }
+            Err(error) => return Err(crate::api_error(&app, error)),
+        };
+        let enrolled: relay::Enrollment =
+            serde_json::from_value(response).map_err(|_| "Invalid pairing response.")?;
+        (enrolled, api_base, Some(api))
     };
-    let enrolled: relay::Enrollment =
-        serde_json::from_value(response).map_err(|_| "Invalid pairing response.")?;
     let grant = Grant {
+        local_only,
         id: enrolled.id,
         label: label.into(),
         provider,
@@ -364,18 +640,25 @@ pub(crate) async fn work_connector_enable(
         owner_namespace,
         device_token: enrolled.device_token,
     };
-    let stored = serde_json::to_string(&grant).map_err(|_| "Couldn't save the pairing.")?;
-    if account.secrets.set(GRANT_KEY, &stored).is_err()
-        || Some(revision) != account.startup_credits.active_revision()
-    {
-        let _ = account.secrets.delete(GRANT_KEY);
-        let _ = api.delete(&format!("/work-connectors/{}", grant.id)).await;
-        return Err(
-            "Couldn't save this pairing. Check the signed-in account and system credential store.".into()
-        );
+    let enrolled_id = grant.id;
+    let saved = account.startup_credits.with_login(|active| -> Result<(), String> {
+        if active != Some(expected) {
+            return Err("Your sign-in changed while pairing.".into());
+        }
+        pairing::remember_owner(account.secrets.as_ref(), &login_alias, &grant.owner_namespace)?;
+        pairing::save(account.secrets.as_ref(), &grant)?;
+        c.owner = Some(grant.owner_namespace.clone());
+        c.selected = None;
+        c.attach(grant, http, login, app.clone());
+        Ok(())
+    });
+    if let Err(error) = saved {
+        if let Some(api) = api {
+            let _ = api.delete(&format!("/work-connectors/{enrolled_id}")).await;
+        }
+        return Err(error);
     }
-    c.selected = None;
-    c.start(grant, http, login, profile_reader(app.clone()));
+    paired_event(&app, expected, Some(enrolled_id));
     Ok(c.status())
 }
 
@@ -387,70 +670,67 @@ pub(crate) async fn work_connector_update_settings(
     account: State<'_, AppState>,
     model: Option<String>,
     effort: Option<String>,
+    account_scope: Option<String>,
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
+    let expected = revision(&account, account_scope.as_deref())?;
     let mut c = state.controller.lock().await;
     c.load(&account, state.login_changes.subscribe()).await?;
-    let revision = account.startup_credits.active_revision().ok_or("Your sign-in is changing.")?;
+    if revision(&account, None)? != expected || c.login_revision != expected {
+        return Err("Your sign-in changed while opening the project settings.".into());
+    }
     let g = c.grant.as_mut().ok_or("Connect a project first.")?;
     let settings = AgentSettings { model, effort };
     settings.validate(g.provider)?;
-    let api = account.api(&app, true).await?.with_profile(None);
-    if relay::api_base(api.base_url())? != g.api_base || owner_namespace(&account).await? != g.owner_namespace
-    {
-        return Err("The signed-in account changed. Reopen the project settings.".into());
+    if !g.local_only {
+        let api = account.api(&app, true).await?.with_profile(None);
+        if relay::api_base(api.base_url())? != g.api_base {
+            return Err("The signed-in account changed. Reopen the project settings.".into());
+        }
+        api.call("PATCH", &format!("/work-connectors/{}", g.id), Some(&json!(settings)))
+            .await
+            .map_err(|e| crate::api_error(&app, e))?;
     }
-    api.call("PATCH", &format!("/work-connectors/{}", g.id), Some(&json!(settings)))
-        .await
-        .map_err(|e| crate::api_error(&app, e))?;
-    if Some(revision) != account.startup_credits.active_revision() {
-        return Err("Your sign-in changed while the settings were being saved.".into());
-    }
-    let mut updated = g.clone();
-    updated.settings = settings;
-    let saved = serde_json::to_string(&updated).map_err(|_| "Couldn't save the pairing.")?;
-    account.secrets.set(GRANT_KEY, &saved).map_err(
-        |_| "Server preferences were saved. Unlock your credential store and retry to save them locally.",
-    )?;
-    if Some(revision) != account.startup_credits.active_revision() {
-        let _ = account.secrets.delete(GRANT_KEY);
-        return Err("Your sign-in changed while the settings were being saved.".into());
-    }
-    *g = updated;
+    account.startup_credits.with_login(|active| -> Result<(), String> {
+        if active != Some(expected) {
+            return Err("Your sign-in changed while saving the project settings.".into());
+        }
+        let mut updated = g.clone();
+        updated.settings = settings;
+        pairing::save(account.secrets.as_ref(), &updated)?;
+        *g = updated;
+        Ok(())
+    })?;
     Ok(c.status())
 }
 
 /// Stop every poll and in-flight answer as soon as the app retires a login.
 pub(crate) fn login_changing(account: &AppState) {
     account.handle.state::<WorkConnector>().login_changes.send_replace(());
-    if let Err(error) = account.secrets.delete(GRANT_KEY) {
-        tracing::warn!("Could not clear the previous login's work-laptop pairing: {error}");
-    }
+    direct::cancel(&account.handle);
 }
 
-pub(crate) async fn disconnect(app: &AppHandle, account: &AppState) -> Result<ConnectorStatus, String> {
-    let state = app.state::<WorkConnector>();
-    let mut c = state.controller.lock().await;
-    // A damaged saved record must still be removable.
-    let _ = c.load(account, state.login_changes.subscribe()).await;
-    if let Some(grant) = c.stop(account.secrets.as_ref()).await? {
-        let removed = match account.api(app, false).await {
-            Ok(api) if relay::api_base(api.base_url()).ok().as_ref() == Some(&grant.api_base) => {
-                match api.with_profile(None).delete(&format!("/work-connectors/{}", grant.id)).await {
-                    Ok(_) => true,
-                    Err(error) => error.status() == Some(404),
-                }
-            }
-            _ => false,
-        };
-        if !removed {
-            relay::notice(
-                &c.notice,
-                Some("Disconnected locally. Remove the offline laptop from the original CoRuby account."),
-            );
+fn paired_event(app: &AppHandle, revision: u64, id: Option<Uuid>) {
+    let _ =
+        app.emit("work-connector-paired", json!({"accountScope": revision.to_string(), "connectorId": id}));
+}
+
+pub(crate) fn account_deleted(account: &AppState, owner: &str, expected: u64) {
+    let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+    let marker = sign_in_marker(account, &origin).ok();
+    let store = account.secrets.as_ref();
+    account.startup_credits.with_login(|active| {
+        if let Err(error) = pairing::forget(store, owner) {
+            tracing::warn!("Could not remove the deleted account's project grant: {error}");
         }
-    }
-    Ok(c.status())
+        if active == Some(expected)
+            && let Some(marker) = marker
+        {
+            // A project explicitly authorized offline may still use its login-scoped key.
+            let _ = pairing::forget(store, &marker);
+            let _ = pairing::forget_legacy(store, owner, &origin);
+        }
+    });
 }
 
 #[tauri::command]
@@ -458,7 +738,48 @@ pub(crate) async fn work_connector_disable(
     window: WebviewWindow,
     app: AppHandle,
     account: State<'_, AppState>,
+    state: State<'_, WorkConnector>,
+    account_scope: Option<String>,
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
-    disconnect(&app, &account).await
+    let expected = revision(&account, account_scope.as_deref())?;
+    let mut c = state.controller.lock().await;
+    c.load(&account, state.login_changes.subscribe()).await?;
+    if revision(&account, None)? != expected || c.login_revision != expected {
+        return Err("Your sign-in changed. Reopen project settings.".into());
+    }
+    let Some(key) = c.owner.clone() else {
+        return Ok(c.status());
+    };
+    let grant = c.grant.clone();
+    let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
+    pairing::forget_legacy(account.secrets.as_ref(), &key, &origin)?;
+    pairing::forget(account.secrets.as_ref(), &key)?;
+    direct::cancel(&app);
+    c.suspend().await;
+    c.loaded = true;
+    if let Some(g) = grant
+        && !g.local_only
+    {
+        let result = match account.api(&app, false).await {
+            Ok(api)
+                if revision(&account, None)? == expected
+                    && relay::api_base(api.base_url())? == g.api_base =>
+            {
+                api.with_profile(None)
+                    .delete(&format!("/work-connectors/{}", g.id))
+                    .await
+                    .map_or_else(|error| error.status() == Some(404), |_| true)
+            }
+            _ => false,
+        };
+        if !result {
+            relay::notice(
+                &c.notice,
+                Some("Disconnected locally. Remove the offline laptop from the original CoRuby account."),
+            );
+        }
+    }
+    paired_event(&app, expected, None);
+    Ok(c.status())
 }

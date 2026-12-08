@@ -4,6 +4,7 @@ import { api, onSettingsChanged, type SettingsView } from "./api";
 export function createWorkspaceSettings() {
   let snapshot: { view: SettingsView | null; failed: boolean } = { view: null, failed: false };
   let request = 0;
+  let resumePending = false;
   let listening: ReturnType<typeof onSettingsChanged> | undefined;
   const subscribers = new Set<() => void>();
 
@@ -17,6 +18,12 @@ export function createWorkspaceSettings() {
       view => { if (ticket === request) publish(view?.account_changing ? null : view); },
       () => { if (ticket === request) publish(snapshot.view, true); },
     );
+  };
+
+  const resume = () => {
+    if (document.visibilityState === "hidden" || resumePending) return;
+    resumePending = true;
+    queueMicrotask(() => { resumePending = false; if (listening) refresh(); });
   };
 
   return {
@@ -35,11 +42,15 @@ export function createWorkspaceSettings() {
         refresh();
       });
       listening = listener;
+      window.addEventListener("focus", resume);
+      document.addEventListener("visibilitychange", resume);
       const load = () => { if (listening === listener) refresh(); };
       void listener.then(load, load);
     },
     stop() {
       ++request;
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
       void listening?.then(unlisten => unlisten(), () => {});
       listening = undefined;
     },

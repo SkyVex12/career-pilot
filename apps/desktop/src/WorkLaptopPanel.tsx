@@ -43,9 +43,9 @@ export function WorkLaptopPanel({ questions, overlay = false, open, onClose, req
   const standaloneId = useStandaloneProjectChat(scope, profile, sessionId);
   const workspace = scope == null ? null : JSON.stringify([scope, profile]);
   if (previousScope.current != null && previousScope.current !== workspace) blockedRequest.current = requestedQuestion?.requestKey;
-  previousScope.current = workspace;
+  if (workspace != null) previousScope.current = workspace;
   const content = scope != null
-    ? <WorkConnectorAsk key={JSON.stringify([workspace, sessionId])} accountScope={scope} profile={profile} sessionId={sessionId} standaloneId={standaloneId} candidates={candidates}
+    ? <WorkConnectorAsk key={JSON.stringify([workspace, sessionId])} accountScope={scope} accountLabel={view?.signed_in_as} onScopeMismatch={settings.reload} profile={profile} sessionId={sessionId} standaloneId={standaloneId} candidates={candidates}
         requestedQuestion={requestedQuestion?.requestKey === blockedRequest.current ? null : requestedQuestion} />
     : <div className="project-chat-account" role="status">
         {failed ? "Couldn’t load your account." : view ? "Sign in to use Project AI." : "Loading account…"}

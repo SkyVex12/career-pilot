@@ -4,6 +4,8 @@
 .work-connector-heading { justify-content: space-between; }
 .work-connector-settings label { display: grid; gap: .3rem; }
 .work-connector-settings select, .work-connector-settings input { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; }
+.work-connector-settings .work-connector-sharing { display: flex; align-items: center; gap: .5rem; }
+.work-connector-settings .work-connector-sharing input { width: auto; margin: 0; accent-color: var(--accent); }
 .work-connector-settings button { justify-self: start; }
 .work-connector-path { overflow-wrap: anywhere; }
 

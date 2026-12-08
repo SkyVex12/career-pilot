@@ -8,6 +8,7 @@ interface Version {
 
 export interface ChatTurn extends Version {
   key: string;
+  sourceQuestionId?: string;
   jobId: string;
   question: string;
   connector: WorkConnector;
@@ -24,6 +25,7 @@ export interface ChatTurn extends Version {
 
 interface Preferences extends Version {
   project: string;
+  projectLocal?: boolean;
   automatic: boolean;
   automaticOwner: string;
   options: ProjectAIOptions | null;
@@ -144,10 +146,15 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
   }
 
   function add(input: Pick<ChatTurn, "jobId" | "question" | "connector" | "source" | "options" | "destination">) {
-    const key = input.connector.id + "/" + input.jobId;
-    if (!snapshot.turns.some(t => t.key === key)) {
-      publish({ turns: [{ ...input, key, started: Date.now(), owner: peer, attempt: 0, ...stamp() }] });
-    }
+    const prefix = input.connector.id + "/";
+    const original = prefix + input.jobId;
+    const earlier = snapshot.turns.find(t => t.connector.id === input.connector.id && !!t.connector.local === !!input.connector.local
+      && (t.key === original || t.sourceQuestionId === input.jobId));
+    if (earlier) return earlier.key;
+    // An explicit send over a different connection has its own delivery and History ID.
+    const id = snapshot.turns.some(t => t.key === original) ? crypto.randomUUID() : input.jobId;
+    const key = prefix + id;
+    publish({ turns: [{ ...input, key, jobId: id, sourceQuestionId: input.jobId, started: Date.now(), owner: peer, attempt: 0, ...stamp() }] });
     return key;
   }
 
@@ -158,7 +165,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       listeners.add(notify);
       return () => { listeners.delete(notify); };
     },
-    setPreferences(changes: Partial<Pick<Preferences, "project" | "options" | "automatic">>) {
+    setPreferences(changes: Partial<Pick<Preferences, "project" | "projectLocal" | "options" | "automatic">>) {
       const previous = snapshot.preferences;
       const automaticOwner = changes.automatic === undefined ? previous.automaticOwner : changes.automatic ? peer : "";
       publish({ preferences: { ...previous, ...changes, automaticOwner, ...stamp() } });
