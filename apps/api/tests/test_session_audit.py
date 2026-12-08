@@ -11,20 +11,20 @@ from copilot_api.routes import session_audit as audit
 from copilot_core.crypto import DevKeyProvider, seal
 
 
-def test_audit_credential_and_pagination_scope():
+async def test_audit_credential_and_pagination_scope():
     token = "test-session-audit-read-token-at-least-32-characters"
     svc = Mock()
     svc.settings.session_audit_token = SecretStr(token)
     for value in (None, "Bearer ordinary-user-token", "Bearer minute-admin-token"):
         with pytest.raises(HTTPException) as denied:
-            audit.require_audit(svc, Response(), value)
+            await audit.require_audit(svc, Response(), value)
         assert denied.value.status_code == 401
     response = Response()
-    audit.require_audit(svc, response, "Bearer " + token)
+    await audit.require_audit(svc, response, "Bearer " + token)
     assert response.headers["cache-control"] == "private, no-store"
     svc.settings.session_audit_token = None
     with pytest.raises(HTTPException) as disabled:
-        audit.require_audit(svc, Response(), None)
+        await audit.require_audit(svc, Response(), None)
     assert disabled.value.status_code == 503
     session_id, moment = uuid4(), datetime.now(UTC)
     page = audit._cursor("selection", moment, str(session_id))

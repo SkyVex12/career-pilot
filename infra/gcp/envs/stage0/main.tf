@@ -177,7 +177,8 @@ locals {
       }, var.enable_usage_admin ? {
       COPILOT_USAGE_ADMIN_TOKEN = "{{secret:${local.prefix}-usage-admin-token}}"
       } : {}, var.enable_session_audit ? {
-      COPILOT_SESSION_AUDIT_TOKEN = local.secret["session-audit-token"]
+      COPILOT_SESSION_AUDIT_TOKEN               = local.secret["session-audit-token"]
+      COPILOT_SESSION_AUDIT_VERCEL_OIDC_ENABLED = tostring(var.enable_session_audit_vercel_oidc)
       } : {}, local.own_tokens ? {
       COPILOT_EMAIL_SIGNING_KEY = "{{secret:${local.prefix}-email-signing-key}}"
       } : {}, var.email_from == "" ? {} : {

@@ -11,6 +11,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 
+from copilot_api import session_audit_oidc
 from copilot_api.deps import SvcDep
 from copilot_core import keys
 from copilot_core.auth import bearer_token
@@ -18,7 +19,7 @@ from copilot_core.crypto import DecryptError, open_sealed
 from copilot_core.db import NO_USER, Conn
 
 
-def require_audit(
+async def require_audit(
     svc: SvcDep, response: Response, authorization: Annotated[str | None, Header()] = None
 ) -> None:
     secret = svc.settings.session_audit_token
@@ -26,7 +27,13 @@ def require_audit(
     if len(expected) < 32 or any(c.isspace() for c in expected):
         raise HTTPException(503, "session audit is not configured")
     provided = bearer_token(authorization)
-    if not provided or not compare_digest(provided.encode(), expected.encode()):
+    authorized = bool(provided) and compare_digest((provided or "").encode(), expected.encode())
+    if not authorized and provided and svc.settings.session_audit_vercel_oidc_enabled:
+        try:
+            authorized = await session_audit_oidc.is_admin_workload(provided)
+        except session_audit_oidc.SigningKeysUnavailable as exc:
+            raise HTTPException(503, "audit identity provider is unavailable") from exc
+    if not authorized:
         raise HTTPException(401, "invalid audit credential", headers={"WWW-Authenticate": "Bearer"})
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["Vary"] = "Authorization"

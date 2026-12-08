@@ -17,7 +17,8 @@ zone           = "us-central1-a"
 copilot_env    = "staging"
 
 # The review credential is provisioned before the API metadata is applied.
-enable_session_audit = true
+enable_session_audit             = true
+enable_session_audit_vercel_oidc = true
 
 # 2 shared vCPUs (one full vCPU sustained), 4 GiB. The e2-small (half that) ran above its CPU
 # share in every live session (130 to 163% in October 2026); the VM now runs only while used

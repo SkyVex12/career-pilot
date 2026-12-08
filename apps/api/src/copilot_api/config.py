@@ -13,6 +13,7 @@ class ApiSettings(DataSettings):
     # Dedicated credential for server-to-server account minute assignments.
     usage_admin_token: SecretStr | None = None
     session_audit_token: SecretStr | None = None
+    session_audit_vercel_oidc_enabled: bool = False
     hubruby_billing_origin: str = Field(default="", validation_alias="HUBRUBY_BILLING_ORIGIN")
     xruby_billing_read_token: SecretStr | None = Field(
         default=None, validation_alias="XRUBY_BILLING_READ_TOKEN"

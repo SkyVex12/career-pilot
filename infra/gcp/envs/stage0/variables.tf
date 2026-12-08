@@ -269,6 +269,12 @@ variable "career_os_site_url" {
   }
 }
 
+variable "enable_session_audit_vercel_oidc" {
+  type        = bool
+  default     = false
+  description = "Trust the pinned production XRuby Admin workload for retained session review."
+}
+
 variable "enable_session_audit" {
   type        = bool
   default     = false
