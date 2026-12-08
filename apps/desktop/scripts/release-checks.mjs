@@ -17,7 +17,7 @@ function fixture(t) {
   return { dir, run };
 }
 
-test("Mac config selects DMG and app; preview does not require an updater key", (t) => {
+test("Mac config selects DMG and app and signs updater archives for numbered versions", (t) => {
   const { dir, run } = fixture(t);
   for (const platform of ["darwin-aarch64", "darwin-x86_64", "darwin-universal", "windows-x86_64"]) {
     const out = join(dir, `${platform}.json`);
@@ -30,6 +30,10 @@ test("Mac config selects DMG and app; preview does not require an updater key", 
   const out = join(dir, "preview.json");
   assert.equal(run("config", "--version", "0.0.0-ci", "--platform", "darwin-aarch64", "--preview", "--out", out).status, 0);
   assert.equal(JSON.parse(readFileSync(out)).bundle.createUpdaterArtifacts, false);
+  assert.equal(run("config", "--version", "1.2.3", "--platform", "darwin-universal", "--preview", "--out", out).status, 0);
+  const preview = JSON.parse(readFileSync(out));
+  assert.equal(preview.bundle.createUpdaterArtifacts, true);
+  assert.equal(preview.plugins.updater.requireSignedVersion, true);
   assert.notEqual(run("config", "--version", "1.2.3", "--platform", "typo", "--out", out).status, 0);
 });
 
@@ -130,4 +134,26 @@ test("a Universal release serves the same signed updater and DMG to both Mac arc
   const merged = join(dir, "merged.json");
   assert.equal(run("merge", "--version", "1.2.3", "--out", merged, windows, join(out, "latest.json")).status, 0);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(merged)).platforms).sort(), ["darwin-aarch64", "darwin-x86_64", "windows-x86_64"]);
+});
+
+test("a numbered Universal preview stages only its signed update under a distinct URL for both Macs", t => {
+  const { dir, run } = fixture(t);
+  const archive = join(dir, "Copilot Desktop.app.tar.gz");
+  const out = join(dir, "out");
+  const pack = version => run("manifest", "--preview", "--version", version, "--platform", "darwin-universal", "--bundle-dir", dir, "--out", out);
+  writeFileSync(archive, "ad-hoc signed Universal bundle");
+  assert.notEqual(pack("1.2.3").status, 0);
+  writeFileSync(`${archive}.sig`, "");
+  assert.notEqual(pack("1.2.3").status, 0);
+  writeFileSync(`${archive}.sig`, "signed-archive");
+  assert.notEqual(pack("0.0.0-ci").status, 0);
+  const result = pack("1.2.3");
+  assert.equal(result.status, 0, result.stderr);
+  const name = "Copilot-Desktop_1.2.3_universal-preview.app.tar.gz";
+  const entry = { signature: "signed-archive", url: `https://example.com/desktop/1.2.3/${name}` };
+  assert.deepEqual(JSON.parse(readFileSync(join(out, "latest.json"))).platforms, {
+    "darwin-aarch64": entry, "darwin-x86_64": entry,
+  });
+  assert.equal(readFileSync(join(out, "1.2.3", name), "utf8"), "ad-hoc signed Universal bundle");
+  assert.equal(readFileSync(join(out, "1.2.3", name + ".sig"), "utf8"), "signed-archive");
 });

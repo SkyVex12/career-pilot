@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOLING_FILES = (
     "scripts/ci_changes.py",
     "scripts/desktop_release.py",
+    "scripts/publish_desktop.py",
     "tests/test_ci_changes.py",
     "tests/test_desktop_release.py",
 )

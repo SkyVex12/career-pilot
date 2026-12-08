@@ -1,7 +1,9 @@
 """scripts/desktop_release.py: the release-on-merge decision of release-desktop.yml, run
 against a throwaway git repository shaped like this one (a dry run of the workflow's logic)."""
 
+import argparse
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +18,13 @@ assert spec.loader
 dr = importlib.util.module_from_spec(spec)
 sys.modules["desktop_release"] = dr
 spec.loader.exec_module(dr)
+publish_spec = importlib.util.spec_from_file_location(
+    "publish_desktop", SCRIPT.with_name("publish_desktop.py")
+)
+assert publish_spec
+assert publish_spec.loader
+pub = importlib.util.module_from_spec(publish_spec)
+publish_spec.loader.exec_module(pub)
 
 
 class Repo:
@@ -241,3 +250,152 @@ def test_repaired_published_tag_prevents_a_duplicate_release(repo: Repo) -> None
     # Actual application changes must still produce the next version.
     repo.merge_pr("Next desktop update", {"apps/desktop/src/App.tsx": "v3"})
     assert repo.plan(published_version="0.1.1").version == "0.1.2"
+
+
+def staged_update(directory: Path, *, preview: bool) -> argparse.Namespace:
+    version, bucket = "1.2.3", "releases"
+    dest = directory / version
+    dest.mkdir()
+    windows = f"Copilot-Desktop_{version}_x64-setup.exe"
+    kind = "universal-preview" if preview else "universal"
+    mac = f"Copilot-Desktop_{version}_{kind}.app.tar.gz"
+    platforms = {}
+    for arch, name in ((pub.WINDOWS, windows), (pub.MACS[0], mac), (pub.MACS[1], mac)):
+        (dest / name).write_bytes(name.encode())
+        (dest / (name + ".sig")).write_text(name + "-signature")
+        platforms[arch] = {
+            "signature": name + "-signature",
+            "url": f"https://storage.googleapis.com/{bucket}/desktop/{version}/{name}",
+        }
+    (directory / "latest.json").write_text(json.dumps({"version": version, "platforms": platforms}))
+    (directory / "Copilot-setup.exe").write_bytes((dest / windows).read_bytes())
+    for name in pub.DMGS:
+        (directory / name).write_bytes(b"universal disk image")
+    return argparse.Namespace(
+        bucket=bucket,
+        directory=directory,
+        version=version,
+        preview_dmgs=directory if preview else None,
+        sha="a" * 40,
+        run="123-1",
+    )
+
+
+class ReleaseBucket:
+    def __init__(self) -> None:
+        self.info: dict[str, dict] = {}
+        self.data: dict[str, bytes] = {}
+        self.writes: list[str] = []
+
+    def read(self, bucket: str, key: str, generation: str | None = None) -> dict:
+        assert bucket == "releases"
+        if generation:
+            assert generation == self.info[key]["generation"]
+            return json.loads(self.data[key])
+        return self.info.get(key, {"generation": "0"})
+
+    def write(
+        self, bucket: str, key: str, file: Path, cache: str, generation: str, **metadata: str
+    ) -> None:
+        assert self.read(bucket, key)["generation"] == generation
+        self.writes.append(key)
+        self.data[key] = file.read_bytes()
+        self.info[key] = {
+            "generation": str(len(self.writes)),
+            "md5Hash": pub.digest(file),
+            "metadata": metadata,
+        }
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_publish_writes_one_complete_manifest_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preview: bool
+) -> None:
+    args = staged_update(tmp_path, preview=preview)
+    bucket = ReleaseBucket()
+    monkeypatch.setattr(pub, "storage_object", bucket.read)
+    monkeypatch.setattr(pub, "upload", bucket.write)
+    pub.publish_release(args)
+    assert bucket.writes[-1] == "desktop/latest.json"
+    result = json.loads(bucket.data[bucket.writes[-1]])
+    assert result["platforms"][pub.MACS[0]] == result["platforms"][pub.MACS[1]]
+    assert set(result["platforms"]) == {pub.WINDOWS, *pub.MACS}
+    for entry in result["platforms"].values():
+        path = entry["url"].removeprefix("https://storage.googleapis.com/releases/")
+        assert bucket.data[path]
+        assert bucket.data[path + ".sig"].decode() == entry["signature"]
+    assert "desktop/Copilot-setup.exe" in bucket.data
+    for name in pub.DMGS:
+        assert ("desktop/" + name in bucket.data) is (not preview)
+        assert ("desktop/previews/" + name in bucket.data) is preview
+
+
+def test_interrupted_upload_keeps_prior_signed_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = staged_update(tmp_path, preview=False)
+    bucket = ReleaseBucket()
+    monkeypatch.setattr(pub, "storage_object", bucket.read)
+    monkeypatch.setattr(pub, "upload", bucket.write)
+    name = f"Copilot-Desktop_{args.version}_x64-setup.exe"
+    old = tmp_path / "partial"
+    old.write_bytes(b"earlier signed build")
+    key = f"desktop/{args.version}/{name}"
+    bucket.write(args.bucket, key, old, pub.IMMUTABLE, "0")
+    pub.publish_release(args)
+    assert bucket.data[key] == old.read_bytes()
+    live = json.loads(bucket.data["desktop/latest.json"])
+    assert live["platforms"][pub.WINDOWS]["url"].endswith(f"/{args.run}/{name}")
+
+
+def test_release_rejects_downgrade_and_missing_platform_before_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = staged_update(tmp_path, preview=True)
+    manifest = json.loads((tmp_path / "latest.json").read_text())
+    pub.verify_advance(
+        {"version": "1.2.2", "platforms": {pub.WINDOWS: {}}}, {}, args.version, args.sha, True
+    )
+    with pytest.raises(ValueError, match="newer"):
+        pub.verify_advance({**manifest, "version": "1.2.4"}, {}, args.version, args.sha, True)
+    with pytest.raises(ValueError, match="different commit"):
+        pub.verify_advance(
+            manifest, {"metadata": {"source-sha": "b" * 40}}, args.version, args.sha, True
+        )
+    manifest["platforms"][pub.MACS[0]]["url"] = "https://example.com/CoRuby_universal.app.tar.gz"
+    with pytest.raises(ValueError, match="notarized"):
+        pub.verify_advance(manifest, {}, args.version, args.sha, True)
+    del manifest["platforms"][pub.MACS[0]]
+    (tmp_path / "latest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(
+        pub, "storage_object", lambda *_: pytest.fail("unverified release accessed storage")
+    )
+    with pytest.raises(ValueError, match="Apple Silicon"):
+        pub.publish_release(args)
+
+
+def test_concurrent_publication_cannot_replace_the_winning_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = staged_update(tmp_path, preview=False)
+    bucket = ReleaseBucket()
+    key = "desktop/latest.json"
+    winner = {"version": "2.0.0", "platforms": {pub.WINDOWS: {"url": "newer-release"}}}
+
+    def upload(
+        bucket_name: str, dest: str, file: Path, cache: str, generation: str, **metadata: str
+    ) -> None:
+        if dest == key:
+            # Another publisher completes after this publisher's initial version check.
+            assert generation == "0"
+            bucket.info[key] = {"generation": "98"}
+            bucket.data[key] = json.dumps(winner).encode()
+            raise subprocess.CalledProcessError(1, "gcloud", stderr="412 Precondition Failed")
+        bucket.write(bucket_name, dest, file, cache, generation, **metadata)
+
+    monkeypatch.setattr(pub, "storage_object", bucket.read)
+    monkeypatch.setattr(pub, "upload", upload)
+    with pytest.raises(subprocess.CalledProcessError):
+        pub.publish_release(args)
+    assert key not in bucket.writes
+    assert json.loads(bucket.data[key]) == winner

@@ -523,6 +523,35 @@ pub mod updater {
         }
     }
 
+    fn check_failure_message(error: &tauri_plugin_updater::Error) -> String {
+        use tauri_plugin_updater::Error;
+        let mac_package_missing = match error {
+            Error::TargetNotFound(target) => target.starts_with("darwin-"),
+            Error::TargetsNotFound(targets) => targets.iter().any(|target| target.starts_with("darwin-")),
+            _ => false,
+        };
+        if mac_package_missing {
+            "This update does not include a package for this Mac yet. CoRuby will check again in 30 minutes."
+                .into()
+        } else {
+            format!("Could not check for updates ({error}). Trying again in 30 minutes.")
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn missing_mac_package_reports_a_retry() {
+        use tauri_plugin_updater::Error;
+        for error in [
+            Error::TargetNotFound("darwin-x86_64".into()),
+            Error::TargetsNotFound(vec!["darwin-aarch64-app".into(), "darwin-aarch64".into()]),
+        ] {
+            assert!(check_failure_message(&error).contains("package for this Mac"));
+        }
+        let windows = Error::TargetNotFound("windows-x86_64".into());
+        assert!(check_failure_message(&windows).contains("windows-x86_64"));
+    }
+
     /// Ask the bucket for the newest version, retrying a failed check a few times in quick
     /// succession ([`schedule::CHECK_ATTEMPTS`]) before giving up to the longer
     /// [`schedule::RETRY_AFTER`] wait — a check often fails only because the network is not up
@@ -596,12 +625,7 @@ pub mod updater {
                 } else if was_checking {
                     updates.set(
                         app,
-                        UpdateState::CheckFailed {
-                            message: format!(
-                                "Could not check for updates ({e}). Trying again in 30 minutes."
-                            ),
-                            checked_at,
-                        },
+                        UpdateState::CheckFailed { message: check_failure_message(&e), checked_at },
                     );
                 }
                 return false;
