@@ -127,6 +127,11 @@ workload() {
       # This copy stays writable for the maintenance admission gate.
       if [ -f /var/lib/copilot/nginx.conf ]; then
         cp /var/lib/copilot/nginx.conf "$RUN/nginx.conf"
+        # Keep the host's forwarding rules. Older images can use the same config:
+        # nginx accepts a wildcard include with no matching files.
+        if ! grep -Fq 'include /etc/nginx/coruby-project-*.conf;' "$RUN/nginx.conf"; then
+          sed -i '/^[[:space:]]*location \/ {/i\        include /etc/nginx/coruby-project-*.conf;' "$RUN/nginx.conf"
+        fi
         ARGS+=(-v "$RUN/nginx.conf:/etc/nginx/nginx.conf")
       fi
       ;;
@@ -209,6 +214,23 @@ swap() {
   sysctl -qw vm.swappiness=10 vm.overcommit_memory=1
 }
 
+# Isolated from the persistent Valkey used for sessions. Its data, working
+# directory and immutable payload handles have no disk-backed storage.
+ensure_project_delivery() {
+  local name=copilot-project-delivery
+  if ! docker inspect "$name" >/dev/null 2>&1; then
+    docker run -d --restart unless-stopped --name "$name" --network host \
+      --memory 96m --memory-swap 96m --ulimit core=0 --read-only --tmpfs /data:rw,noexec,nosuid,nodev,size=2m \
+      --health-cmd 'valkey-cli -p 6380 ping' --health-interval 5s --health-timeout 2s \
+      --log-opt max-size=1m --log-opt max-file=2 "$(image valkey)" valkey-server \
+      --bind 127.0.0.1 --port 6380 --protected-mode yes --save '' --appendonly no \
+      --slowlog-log-slower-than -1 --maxmemory 48mb --maxmemory-policy noeviction >/dev/null
+  elif [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then
+    docker start "$name" >/dev/null
+  fi
+  healthy project-delivery || die "private project delivery is unavailable"
+}
+
 boot() {
   mkdir -p "$HOME"
   mount_data
@@ -225,6 +247,7 @@ boot() {
   fi
   systemctl start copilot-scheduler.timer copilot-idle.timer
   if [ "$(tag)" != none ]; then
+    ensure_project_delivery
     systemctl start "${APP_SERVICES[@]/#/copilot-}"
   else
     log "no image tag deployed yet: the app services wait for the first deploy"
@@ -256,6 +279,7 @@ healthy() {
 wait_data() {
   for s in "${DATA_SERVICES[@]}"; do systemctl is-active -q "copilot-$s" || systemctl start "copilot-$s"; done
   healthy postgres || die "postgres is not healthy"
+  ensure_project_delivery
 }
 
 prune_images() {

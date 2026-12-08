@@ -12,6 +12,16 @@ Install the CoRuby desktop app on both laptops and sign in to the same account o
 
 For each question, the work laptop selects up to ten excerpts from project text and supplies their relative paths and line numbers to the local agent. The selected provider processes those excerpts. To include a decision that lives only in an earlier AI conversation, save it in a project note. The relay carries questions and answers between the laptops. If the work laptop sleeps or loses connectivity, queued questions wait up to five minutes for it to reconnect.
 
+## Project AI history and meeting knowledge
+
+On the meeting laptop, open **Agents → Behavior → Project AI chat storage**. **On this device** is the default. Questions and replies from the work laptop appear in **History → Project AI chats** on the meeting laptop, including standalone conversations. A meeting’s History also has a Project AI chat view alongside its recordings. With updated clients, the connector relays the exchange through short-lived encrypted memory and keeps chat content out of its delivery database.
+
+Choose **In my server History and knowledge** to archive new local-agent exchanges in your account’s server History. Changing this setting applies to future questions. Earlier device-only conversations stay on that device. Regular meeting assistant replies and transcripts follow the meeting’s existing retention settings.
+
+At the end of a company meeting or standup with post-meeting processing enabled, your workspace’s post-meeting model compares the saved transcript from your microphone and the other speakers, and text you entered in the meeting’s Ask box, with saved company facts. Completed Project AI exchanges archived for that meeting can supply additional evidence, including a reply that finishes after the meeting ends. In **Work → select the company → Saved facts**, review the quoted evidence, edit the proposed text if needed, and approve a new fact or a correction. You can also dismiss a suggestion.
+
+Self-hosted deployments need a separate, loopback or private-network Valkey for project delivery. Set `COPILOT_PROJECT_DELIVERY_URL` if its address differs from `redis://127.0.0.1:6380/0`. The included Docker Compose and GCP configurations disable snapshots, append-only persistence and slow-query logging for this service.
+
 ## Managing agents and MCP
 
 Open **Agents** in the sidebar on the work laptop.

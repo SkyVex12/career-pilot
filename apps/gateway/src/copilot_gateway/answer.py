@@ -322,6 +322,7 @@ class Question:
     screen: "ScreenAsk | None" = None
     reading: dict[str, Any] | None = None
     code_unneeded: bool = False  # its code pass was stopped: the screen needs no code
+    user_typed: bool = False  # original text from the host's Ask box
 
 
 @dataclass(frozen=True)
@@ -2011,6 +2012,7 @@ class AnswerEngine:
                 "addressed_to_user": q.addressed,
                 "speculative_kept": kept,
                 "forced_by_hotkey": q.forced,
+                "user_typed": q.user_typed,
                 "answer_strategy": self.strategy(q),
                 "detector_depth": q.depth,
                 "detected_at": q.detected_at.isoformat(),

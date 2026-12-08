@@ -52,6 +52,13 @@ fn target() -> String {
 fn entry(id: &str) -> Result<&'static Entry, String> {
     ITEMS.iter().find(|e| e.id == id).ok_or_else(|| "Unknown catalog agent.".into())
 }
+pub(super) fn require_manual_entry(id: &str) -> Result<(), String> {
+    let item = entry(id)?;
+    if item.binary.contains_key(&target()) || item.npm.is_some() {
+        return Err("Install this agent from the catalog.".into());
+    }
+    Ok(())
+}
 #[tauri::command]
 pub(crate) fn agent_hub_catalog(window: WebviewWindow) -> Result<Vec<CatalogItem<'static>>, String> {
     main_window(&window)?;

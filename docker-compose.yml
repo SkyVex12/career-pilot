@@ -33,6 +33,20 @@ services:
       timeout: 3s
       retries: 30
 
+  project-delivery:
+    image: valkey/valkey:8.1-alpine
+    command: ["valkey-server", "--save", "", "--appendonly", "no", "--slowlog-log-slower-than", "-1", "--maxmemory", "48mb", "--maxmemory-policy", "noeviction"]
+    ports: ["127.0.0.1:6380:6379"]
+    read_only: true
+    tmpfs: [/data]
+    mem_limit: 96m
+    memswap_limit: 96m
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   elasticmq:
     # SQS-compatible queue. Endpoint http://localhost:9324, any credentials, region us-east-1.
     image: softwaremill/elasticmq-native:1.7.1

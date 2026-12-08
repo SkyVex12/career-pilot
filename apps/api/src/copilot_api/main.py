@@ -19,6 +19,7 @@ from copilot_api.config import ApiSettings
 from copilot_api.deps import Services, require_link
 from copilot_api.emailauth import EmailSignIn
 from copilot_api.mailer import make_mailer
+from copilot_api.private_delivery import PrivateDelivery
 from copilot_api.routes import (
     admin_minutes,
     admin_model_routes,
@@ -41,6 +42,7 @@ from copilot_api.routes import (
     personal_ai_oauth,
     practice,
     profiles,
+    project_chat_history,
     resumes,
     seats,
     session_audit,
@@ -153,6 +155,7 @@ async def build_services(settings: ApiSettings) -> Services:
         settings=settings,
         pool=pool,
         valkey=valkey,
+        private_delivery=PrivateDelivery(make_valkey(settings.project_delivery_url)),
         queue=SqsJobQueue(
             settings.sqs_queue_url, settings.aws_region, endpoint_url=settings.sqs_endpoint or None
         ),
@@ -221,6 +224,8 @@ def create_app(services: Services | None = None) -> FastAPI:
                 await app.state.services.close_model_providers()
                 await app.state.services.pool.close()
                 await app.state.services.valkey.aclose()
+                if app.state.services.private_delivery is not None:
+                    await app.state.services.private_delivery.client.aclose()
 
     app = FastAPI(title="CoRuby API", version=__version__, lifespan=lifespan)
     app.add_middleware(VersionGuard)
@@ -279,6 +284,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     ):
         app.include_router(module.router, prefix="/v1", dependencies=[Depends(require_link)])
     app.include_router(work_connectors.router, prefix="/v1")
+    app.include_router(project_chat_history.router, prefix="/v1")
     return app
 
 

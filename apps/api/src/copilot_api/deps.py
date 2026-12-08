@@ -34,6 +34,7 @@ from copilot_api.cache_context import snapshot
 from copilot_api.careeros_signin import CareerOsSignIn
 from copilot_api.config import ApiSettings
 from copilot_api.emailauth import EmailSignIn
+from copilot_api.private_delivery import PrivateDelivery
 from copilot_api.tokens import TokenService
 from copilot_core import (
     careeros,
@@ -74,6 +75,7 @@ class Services:
     tokens: TokenService | None = None  # the API's own tokens, when either of the two is on
     model_policy: ModelRoutePolicy | None = None
     model_providers: Sequence[LLMProvider] | None = None
+    private_delivery: PrivateDelivery | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.queue, pack_operations.ObservedQueue):

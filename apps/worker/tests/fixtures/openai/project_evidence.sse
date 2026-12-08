@@ -1,0 +1,6 @@
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_project_evidence","output_index":0,"content_index":0,"delta":"{\"proposals\":[{\"target\":\"\",\"kind\":\"system\",\"title\":\"ReportReader\",\"summary\":\"ReportReader reads Parquet row groups.\",\"citations\":[{\"ref\":\"seg:me:0\",\"quote\":\"ReportReader reads Parquet row groups.\"}]}]}","logprobs":[]}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_project_evidence","object":"response","created_at":1,"model":"fixture","status":"completed","output":[],"usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":0},"output_tokens":42,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":162}}}
+

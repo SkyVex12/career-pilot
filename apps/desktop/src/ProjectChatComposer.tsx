@@ -20,6 +20,7 @@ interface ComposerProps {
   onSend: (question: string, asReply: boolean, keepDraft?: boolean) => void;
   notice: string;
   usage: ReactNode;
+  recovery: ReactNode;
 }
 interface Command { name: string; label: string; icon: IconName; question?: string; needsReply?: boolean; }
 const commands: Command[] = [
@@ -29,7 +30,7 @@ const commands: Command[] = [
   { name: "entry", label: "Find the project entry point", icon: "compass", question: entryQuestion },
 ];
 
-export function ProjectChatComposer({ connector, options, onOptionsChange, editor, text, onTextChange, replyTo, onNewQuestion, onSend, notice, usage }: ComposerProps) {
+export function ProjectChatComposer({ connector, options, onOptionsChange, editor, text, onTextChange, replyTo, onNewQuestion, onSend, notice, usage, recovery }: ComposerProps) {
   const menuId = useId();
   const hintId = useId();
   const [showCommands, setShowCommands] = useState(false);
@@ -76,6 +77,7 @@ export function ProjectChatComposer({ connector, options, onOptionsChange, edito
   return (
     <form className="project-chat-compose" onSubmit={event => { event.preventDefault(); send(); }}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setShowCommands(false); }}>
+      {recovery}
       {notice && <p role="status">{notice}</p>}
       <div className="project-chat-input">
         {expanded && <div className="project-chat-commands" role="listbox" id={menuId} aria-label="Project commands">

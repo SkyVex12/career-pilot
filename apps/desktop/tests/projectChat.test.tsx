@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WorkConnectorAsk } from "../src/WorkConnectorAsk";
+import { ProjectChatDelivery } from "../src/ProjectChatTurn";
 import { createProjectChat } from "../src/projectChatSession";
 import * as transport from "../src/workConnector";
 import type { WorkConnector, WorkQuestion } from "../src/workConnector";
@@ -46,7 +47,8 @@ it("keeps one answer card while real partial snapshots arrive, then sends follow
   fireEvent.click(screen.getByRole("option", { name: "Medium" }));
   fireEvent.click(screen.getByRole("button", { name: "Show evidence" }));
   expect(send).toHaveBeenLastCalledWith(laptop.id, expect.any(String), expect.stringContaining("evidence"), "alice",
-    { parent_id: question.id, model: "gpt-6.2-sol", effort: "medium" });
+    { parent_id: question.id, model: "gpt-6.2-sol", effort: "medium",
+      history: [{ question: question.question, answer: "Approvals use the ledger in src/ledger.ts:14." }] });
   const q2 = { id: "gateway-two", question: "Who handles disputes?" };
   page.rerender(<WorkConnectorAsk accountScope="alice" candidates={[question, q2]} requestedQuestion={{ ...q2, requestKey: "card-2" }} />);
   await waitFor(() => expect(send).toHaveBeenCalledWith(laptop.id, q2.id, q2.question, "alice", { model: "gpt-6.2-sol", effort: "medium" }));
@@ -69,7 +71,7 @@ it("retains a clicked question until its project is chosen, deduplicates card ac
   expect(send).toHaveBeenCalledTimes(1);
   fireEvent.keyDown(editor, { key: "Enter" });
   await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
-  expect(send.mock.calls[1][4]).toEqual({ parent_id: question.id });
+  expect(send.mock.calls[1][4]).toEqual({ parent_id: question.id, history: [{ question: question.question, answer: "The answer." }] });
   fireEvent.change(screen.getByLabelText("Work laptop and project"), { target: { value: second.id } });
   expect(screen.queryByText("The answer.")).toBeNull();
   expect(screen.queryByRole("button", { name: "Show evidence" })).toBeNull();
@@ -94,7 +96,9 @@ class LocalChannel {
 it("hydrates a later-opening window, auto-forwards once, and continues the same pending job after its owner closes", async () => {
   vi.stubGlobal("BroadcastChannel", LocalChannel);
   const send = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "queued", answer: null, error: null }));
-  const read = vi.mocked(transport.getWorkQuestion).mockImplementation(async (_, id) => closed(id, "Confirmed by the project."));
+  const read = vi.mocked(transport.getWorkQuestion)
+    .mockImplementationOnce(() => new Promise(() => {}))
+    .mockImplementation(async (_, id) => closed(id, "Confirmed by the project."));
   const props = { accountScope: "alice", sessionId: "meeting", candidates: [] as typeof question[] };
   const main = render(<WorkConnectorAsk {...props} />);
   fireEvent.change(await screen.findByLabelText("Work laptop and project"), { target: { value: laptop.id } });
@@ -111,11 +115,72 @@ it("hydrates a later-opening window, auto-forwards once, and continues the same 
   main.unmount();
   await overlayUI.findByText("Confirmed by the project.", {}, { timeout: 5000 });
   expect(send).toHaveBeenCalledTimes(1);
-  expect(read).toHaveBeenCalledWith("office", question.id, "alice");
+  expect(read).toHaveBeenCalledWith("office", question.id, "alice", { after: undefined });
   const guest = render(<WorkConnectorAsk {...props} accountScope="bob" />);
   await within(guest.container).findByLabelText("Work laptop and project");
   expect(within(guest.container).queryByText("Confirmed by the project.")).toBeNull();
   expect(within(guest.container).getByLabelText("Work laptop and project")).toHaveValue("");
+});
+
+it("archives only the delivery owner's changes and preserves the destination and turn identity across a window handoff", async () => {
+  vi.stubGlobal("BroadcastChannel", LocalChannel);
+  const first = vi.fn(), second = vi.fn(), unrelated = vi.fn();
+  const a = createProjectChat("alice", "meeting", "eng", first);
+  const b = createProjectChat("alice", "meeting", "eng", second);
+  const c = createProjectChat("alice", "meeting", "sales", unrelated);
+  const leaveA = a.connect(), leaveB = b.connect(), leaveC = c.connect();
+  try {
+    const key = a.add({ connector: laptop, jobId: question.id, source: "meeting", question: question.question, destination: "local" });
+    await waitFor(() => expect(b.getSnapshot().turns).toHaveLength(1));
+    expect(second).not.toHaveBeenCalled();
+    expect(first).toHaveBeenCalledTimes(1);
+    leaveA?.();
+    await waitFor(() => expect(b.getSnapshot().turns[0].owner).toBe(b.peer));
+    b.received(key, question.id, closed(question.id, "Final answer"));
+    expect(second).toHaveBeenLastCalledWith(expect.objectContaining({
+      key, jobId: question.id, destination: "local", response: expect.objectContaining({ answer: "Final answer" }),
+    }));
+    expect(c.getSnapshot().turns).toEqual([]);
+    expect(unrelated).not.toHaveBeenCalled();
+  } finally { leaveB?.(); leaveC?.(); }
+});
+
+it("delivers an immediate provider failure without advancing a client poll timer", async () => {
+  vi.useFakeTimers();
+  const store = createProjectChat();
+  store.add({ connector: laptop, source: "user", question: question.question, jobId: question.id });
+  const turn = store.getSnapshot().turns[0];
+  const queued: WorkQuestion = { id: question.id, status: "queued", answer: null, error: null };
+  vi.mocked(transport.createWorkQuestion).mockResolvedValue(queued);
+  let fail!: (result: WorkQuestion) => void;
+  const read = vi.mocked(transport.getWorkQuestion)
+    .mockResolvedValueOnce({ ...queued, revision: "a" })
+    .mockReturnValueOnce(new Promise(resolve => { fail = resolve; }));
+  await act(async () => {
+    render(<ProjectChatDelivery store={store} turn={turn} accountScope="alice" />);
+  });
+  expect(read).toHaveBeenNthCalledWith(2, laptop.id, question.id, "alice", { after: "a" });
+  await act(async () => fail({ ...queued, status: "failed", revision: "b", error: "Provider limit" }));
+  expect(store.getSnapshot().turns[0].response?.error).toBe("Provider limit");
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a bounded polling cadence when the relay lacks watch support", async () => {
+  vi.useFakeTimers();
+  const store = createProjectChat();
+  store.add({ connector: laptop, source: "user", question: question.question, jobId: question.id });
+  const turn = store.getSnapshot().turns[0];
+  const queued: WorkQuestion = { id: question.id, status: "queued", answer: null, error: null };
+  vi.mocked(transport.createWorkQuestion).mockResolvedValue(queued);
+  const read = vi.mocked(transport.getWorkQuestion).mockResolvedValueOnce(queued)
+    .mockResolvedValueOnce(closed(question.id, "Done"));
+  await act(async () => { render(<ProjectChatDelivery store={store} turn={turn} />); });
+  expect(read).toHaveBeenCalledTimes(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(399); });
+  expect(read).toHaveBeenCalledTimes(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(read).toHaveBeenLastCalledWith(laptop.id, question.id, undefined, undefined);
+  expect(store.getSnapshot().turns[0].response?.answer).toBe("Done");
 });
 
 it("starts an independent job on terminal retry while an uncertain submission retains its request ID", async () => {

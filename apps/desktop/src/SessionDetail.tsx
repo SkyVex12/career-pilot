@@ -17,6 +17,7 @@ import { canEditInterviewIdentity, InterviewContext, sessionIdentity, sessionLab
 import { InterviewIdentityEditor } from "./InterviewIdentityEditor";
 import { InlineInterviewTitle } from "./InlineInterviewTitle";
 import { SessionRecordings } from "./SessionRecordings";
+import { SessionProjectChats } from "./ProjectChatHistory";
 import { EndedSessionFeedback } from "./EndedSessionFeedback";
 import { Icon } from "./ui/Icon";
 
@@ -329,6 +330,9 @@ export function SessionDetail({
           ...(outputTabs.length ? outputTabs : [{ value: "primary", label: "Summary", content: pendingOutput }]),
           ...(state.phase === "ready" && stored ? [{ value: "transcript", label: "Transcript", content: transcriptPanel }, { value: "replay", label: "Replay", content: replayPanel }] : []),
           { value: "recordings", label: "Recordings", content: <SessionRecordings key={sessionId} sessionId={sessionId} /> },
+          ...(workspaceScope ? [{ value: "project-chat", label: "Project AI chat", content: <SessionProjectChats
+            key={JSON.stringify([workspaceScope.accountScope, workspaceScope.profile, sessionId])}
+            workspaceScope={workspaceScope} sessionId={sessionId} /> }] : []),
           ...(state.phase === "ready" ? [{ value: "notes", label: "Notes", content: notesPanel }] : []),
         ]} />
       <ConfirmDialog open={leaving !== null} onOpenChange={(open) => !open && setLeaving(null)} title="Discard unsaved notes?" confirmLabel="Discard notes" onConfirm={async () => { drafts?.delete(sessionId); leaving?.(); setLeaving(null); }}>Your changes have not been saved.</ConfirmDialog>
@@ -344,7 +348,7 @@ export function SessionDetail({
             onDeleted();
           }}
         >
-          Its notes, transcript and outputs are deleted. Local recording files stay on this device. You can find them later in Settings → General → Open recordings folder. Facts already approved into your memory stay.
+          Its notes, transcript and outputs are deleted. Local recording files stay on this device. You can find them later in Settings → General → Open recordings folder. Local Project AI chats remain available in History → Project AI chats. Facts already approved into your memory stay.
         </ConfirmDialog>
       )}
     </article>

@@ -48,6 +48,7 @@ ACCOUNT_PRIVATE_TABLES = frozenset(
     {
         "integrations",
         "work_connectors",
+        "project_chat_archive",
         "overlay_notes",
         "ask_messages",
         "practice_sessions",

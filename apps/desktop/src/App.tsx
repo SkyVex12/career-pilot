@@ -414,6 +414,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       release={Boolean(view?.release)}
       signedInAs={view?.signed_in_as ?? null}
       settings={view?.settings ?? null}
+      workspaceScope={calendarWorkspace}
       careerOs={link.conn}
       locked={locked}
       onCareerOsChanged={() => {
@@ -529,7 +530,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             true,
           )}
           {page("work", gate(<Work active={tab === "work"} askEntry={askEntry?.owner === contextKey.current ? askEntry : null} onOpenMcp={openWorkMcp} onOpenWorkLaptop={openWorkLaptop} />), true)}
-          {tab === "agents" && page("agents", <AgentsWorkspace key={owner} initialTab={workMcp ? "mcp" : "agents"} onPair={openWorkLaptop} mcp={gate(<McpWorkspace
+          {tab === "agents" && page("agents", <AgentsWorkspace key={owner} workspaceScope={tokenSet && !view?.account_changing && !profiles.state.switching ? calendarWorkspace : undefined} initialTab={workMcp ? "mcp" : "agents"} onPair={openWorkLaptop} mcp={gate(<McpWorkspace
             context={workMcp?.context ?? (sessionMcpDraft.current?.owner === owner ? sessionMcpDraft.current.context : undefined)}
             onBackToWork={workMcp ? returnToWork : undefined} onOpenWorkLaptop={openWorkLaptop} />)} />, true)}
           {page(

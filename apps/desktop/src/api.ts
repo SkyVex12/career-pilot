@@ -1062,6 +1062,8 @@ export interface AskResult {
 
 export interface Proposal {
   id: string;
+  source?: { type?: string; origin?: string };
+  target_node_id?: string | null;
   employer_id: string | null;
   company_document_id: string | null;
   document_name: string | null;

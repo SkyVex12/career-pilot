@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { CodeAnswer } from "./CodeAnswer";
-import { activeReset, limitTime } from "./ProjectChatUsage";
+import { limitTime } from "./ProjectChatUsage";
+import { AgentIcon } from "./AgentIcon";
+import { chatFailure, RecoveryAction, useFailureReset } from "./ProjectChatFailure";
 import { COPIED_MS, copyText } from "./follow";
 import type { ChatTurn, ProjectChatStore } from "./projectChatSession";
 import { IconButton } from "./ui";
@@ -15,18 +17,23 @@ export function ProjectChatDelivery({ store, turn, accountScope }: {
   const initial = useRef(turn).current;
   useEffect(() => {
     let active = true;
-    let accepted = Boolean(initial.response);
+    let last = initial.response;
+    let watch = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function run() {
       try {
-        const result = accepted
-          ? await getWorkQuestion(initial.connector.id, initial.jobId, accountScope)
+        const result = last
+          ? await getWorkQuestion(initial.connector.id, initial.jobId, accountScope, watch ? { after: last.revision } : undefined)
           : await createWorkQuestion(initial.connector.id, initial.jobId, initial.question, accountScope, initial.options);
         if (!active) return;
-        accepted = true;
+        // The first GET starts immediately. A watch-capable relay waits on changes;
+        // older relays and those without notifications keep the ordinary polling cadence.
+        if (last) watch = Boolean(result.revision);
+        last = result;
         store.received(initial.key, initial.jobId, result);
         if (result.status === "running" || result.status === "queued") {
-          timer = setTimeout(() => void run(), initial.connector.supports_streaming ? 400 : 1500);
+          if (watch) void run();
+          else timer = setTimeout(() => void run(), initial.connector.supports_streaming ? 400 : 1500);
         }
       } catch (cause) {
         if (active) store.failed(initial.key, initial.jobId, cause instanceof Error ? cause.message : String(cause));
@@ -44,8 +51,8 @@ function fileReferences(answer: string) {
   return [...new Set(answer.match(/(?:[\w@.+-]+\/)*[\w@+-]+(?:\.[\w-]+)+(?:#L|:)\d+(?:-(?:L)?\d+)?\b/g) ?? [])];
 }
 
-export function ProjectChatTurn({ turn, onReply, onRetry, activeReply, limits, onEvidence, onSummary }: {
-  turn: ChatTurn; onReply: () => void; onRetry: () => void; activeReply: boolean;
+export function ProjectChatTurn({ turn, onReply, onRetry, onEdit, onRefresh, hasDraft, hasRecovery, activeReply, limits, onEvidence, onSummary }: {
+  turn: ChatTurn; onReply: () => void; onRetry: () => void; onEdit: () => void; onRefresh: () => void; hasDraft: boolean; hasRecovery: boolean; activeReply: boolean;
   limits: WorkRateLimit[]; onEvidence: () => void; onSummary: () => void;
 }) {
   const [copyState, setCopyState] = useState<"" | "copied" | "failed">("");
@@ -57,61 +64,56 @@ export function ProjectChatTurn({ turn, onReply, onRetry, activeReply, limits, o
   const response = turn.response;
   const status = response?.status;
   const complete = status === "completed";
-  const failed = Boolean(turn.error) || status === "failed" || status === "expired";
-  const [timerTick, refreshReset] = useState(0);
-  const now = Date.now();
-  const turnReset = activeReset(response?.usage?.rate_limits ?? [], now);
-  const reset = status === "failed" && turnReset && activeReset(limits, now) ? turnReset : 0;
-  useEffect(() => {
-    if (!reset) return;
-    const timer = setTimeout(() => refreshReset(value => value + 1), Math.min(2_147_483_647, Math.max(1, reset * 1000 - Date.now() + 1)));
-    return () => clearTimeout(timer);
-  }, [reset, timerTick]);
+  const failure = chatFailure(turn);
+  const reset = useFailureReset(turn, hasRecovery ? undefined : failure, limits);
   const answer = complete ? response?.answer : response?.partial_answer;
   const source = turn.source === "meeting" ? "Meeting question" : "You";
   const label = projectAIAgentLabel(turn.connector);
   const references = complete && answer ? fileReferences(answer) : [];
   const meta = [response?.model ?? turn.options?.model, response?.effort ?? turn.options?.effort].filter(Boolean).join(" · ");
-  const phase = turn.error || response?.error || (status === "expired" ? "The question expired before the work laptop answered."
-    : status === "failed" ? "The work laptop could not answer this question."
-    : status === "queued" ? "Waiting for the work laptop…" : status === "running"
-      ? answer ? "Answering…" : "Checking the project…" : complete ? "Answer ready" : "Sending…");
+  const phase = status === "queued" ? "Waiting for the work laptop…" : status === "running"
+    ? answer ? "Answering…" : "Checking the project…" : complete ? "Answer ready" : "Sending…";
   return (
     <article className="project-chat-turn" data-project-turn={turn.key}>
       <div className="project-chat-question">
         <span className="project-chat-byline"><Icon name={turn.source === "meeting" ? "mic" : "user"} size={13} />{source}</span>
         <p>{turn.question}</p>
       </div>
-      <section className="project-chat-answer" aria-label={label + " answer"}>
+      {(!failure || answer) && <section className="project-chat-answer" aria-label={label + " answer"}>
         <div className="project-chat-byline">
-          <span className="project-chat-ai-mark"><Icon name="code" size={14} /></span>
+          <span className="project-chat-ai-mark"><AgentIcon id={turn.connector.agent} size={15} /></span>
           <strong>{label}</strong>
           {meta && <small>{meta}</small>}
           {complete && answer && <IconButton label={copyState === "copied" ? "Copied answer" : "Copy answer"}
             size="sm" icon={<Icon name={copyState === "copied" ? "check" : "copy"} size={14} />}
             onClick={() => { void copyText(answer).then(ok => setCopyState(ok ? "copied" : "failed")); }} />}
         </div>
-        {answer && <div className="project-chat-body" aria-live="off"><CodeAnswer text={answer} streaming={!complete && !failed} /></div>}
-        <div className={complete ? "project-chat-sr" : failed ? "project-chat-error" : "project-chat-phase"} role="status">
-          {failed && <strong>Request failed</strong>}{phase}
-          {Boolean(reset) && <span>Provider limit resets {limitTime(reset)}.</span>}
-        </div>
+        {answer && <div className="project-chat-body" aria-live="off"><CodeAnswer text={answer} streaming={!complete && !failure} /></div>}
+        {!failure && <div className={complete ? "project-chat-sr" : "project-chat-phase"} role="status">{phase}</div>}
         {copyState === "failed" && <small role="status">Couldn’t copy. Select the answer to copy it.</small>}
         {references.length > 0 && <details className="project-chat-sources">
           <summary><Icon name="files" size={13} />{references.length === 1 ? "1 source reference" : references.length + " source references"}</summary>
           <ul>{references.map(ref => <li key={ref}><code>{ref}</code></li>)}</ul>
         </details>}
-        {(failed || (complete && supportsProjectAIFollowups(turn.connector))) && <div className="project-chat-turn-actions">
-          {failed ? <button className="project-chat-text-btn" type="button" onClick={onRetry} disabled={Boolean(reset)}>
-            <Icon name="refresh" size={13} />Retry</button> : <>
-            <button className="project-chat-text-btn" type="button" aria-pressed={activeReply} onClick={onReply}><Icon name="restore" size={13} />Follow up</button>
-            {activeReply && <>
-              <button className="project-chat-text-btn" type="button" onClick={onEvidence}><Icon name="files" size={13} />Show evidence</button>
-              <button className="project-chat-text-btn" type="button" aria-label="Summarize for the meeting" onClick={onSummary}><Icon name="textLength" size={13} />Summarize</button>
-            </>}
+        {complete && supportsProjectAIFollowups(turn.connector) && <div className="project-chat-turn-actions">
+          <button className="project-chat-text-btn" type="button" aria-pressed={activeReply} onClick={onReply}><Icon name="restore" size={13} />Follow up</button>
+          {activeReply && <>
+            <button className="project-chat-text-btn" type="button" onClick={onEvidence}><Icon name="files" size={13} />Show evidence</button>
+            <button className="project-chat-text-btn" type="button" aria-label="Summarize for the meeting" onClick={onSummary}><Icon name="textLength" size={13} />Summarize</button>
           </>}
         </div>}
-      </section>
+      </section>}
+      {failure && <div className="project-chat-interruption">
+        <div role="status"><Icon name={failure.icon} size={15} /><span>{failure.summary}</span></div>
+        {!hasRecovery && <details>
+          <summary>Recovery options</summary>
+          <p>{failure.detail}</p>
+          {reset > 0 && <p>Limit resets <time dateTime={new Date(reset * 1000).toISOString()}>{limitTime(reset)}</time>.</p>}
+          <div className="project-chat-recovery-actions">
+            <RecoveryAction failure={failure} reset={reset} hasDraft={hasDraft} onEdit={onEdit} onRetry={onRetry} onRefresh={onRefresh} />
+          </div>
+        </details>}
+      </div>}
     </article>
   );
 }

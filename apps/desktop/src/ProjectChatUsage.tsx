@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useOverlayPopover } from "./overlayPopover";
 import type { ChatTurn } from "./projectChatSession";
@@ -37,20 +37,24 @@ export function reportedLimits(connector: WorkConnector | undefined, turns: read
   return { windows, observed };
 }
 
-export function ProjectChatUsage({ connector, turn, limits }: {
+export function ProjectChatUsage({ connector, turn, limits, open, onOpenChange }: {
   connector?: WorkConnector; turn?: ChatTurn; limits: ReturnType<typeof reportedLimits>;
+  open: boolean; onOpenChange: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const opener = useRef<HTMLElement | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const id = useId();
-  const dismiss = useCallback(() => setOpen(false), []);
+  const dismiss = useCallback(() => onOpenChange(false), [onOpenChange]);
   const position = useOverlayPopover(open, dismiss, trigger, panel, "end", false, 320);
   useLayoutEffect(() => {
-    if (open && position.visibility === "visible") panel.current?.focus({ preventScroll: true });
+    if (open && position.visibility === "visible" && !panel.current?.contains(document.activeElement)) {
+      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      panel.current?.focus({ preventScroll: true });
+    }
   }, [open, position.visibility]);
   useEffect(dismiss, [connector?.id, dismiss]);
-  const close = () => { dismiss(); trigger.current?.focus({ preventScroll: true }); };
+  const close = () => { dismiss(); (opener.current?.isConnected && opener.current !== document.body ? opener.current : trigger.current)?.focus({ preventScroll: true }); };
   const provider = connector ? projectAIAgentLabel(connector) : "";
   const usage = turn?.response?.usage;
   const used = usage?.context_tokens, capacity = usage?.context_window;
@@ -72,7 +76,7 @@ export function ProjectChatUsage({ connector, turn, limits }: {
   return <>
     <button className="project-chat-usage" ref={trigger} type="button" aria-label="Usage" aria-haspopup="dialog"
       title={fraction === null ? "Usage and limits" : "Usage · " + pct(fraction) + " of context"}
-      aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}
+      aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => onOpenChange(!open)}
       onKeyDown={event => { if (open && event.key === "Escape") { event.stopPropagation(); event.preventDefault(); close(); } }}>
       <svg viewBox="0 0 20 20" width="17" height="17" fill="none" strokeWidth="1.8" aria-hidden="true">
         <circle cx="10" cy="10" r="6.7" stroke="currentColor" strokeDasharray={fraction === null ? "2.6 2" : undefined} opacity={fraction === null ? 0.8 : 0.35} />

@@ -145,7 +145,7 @@ export function SettingsScreen({
               : "Sign in to manage calendar settings."}</p></Card>)}
           {section === "work-laptop" && (
             <Card title="Work laptop">
-              <WorkConnectorSettings key={view.account_scope ?? accountOf(view)} accountReady={view.ready && view.account_scope != null} accountScope={view.account_scope ?? undefined} />
+              <WorkConnectorSettings key={view.account_scope ?? accountOf(view)} accountReady={view.ready && !view.account_changing && view.account_scope != null} accountScope={view.account_scope ?? undefined} profile={view.settings.profile} />
             </Card>
           )}
           {section === "background" && <BackgroundSettings />}
