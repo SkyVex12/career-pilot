@@ -205,7 +205,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ (inputs.version != '' || inputs.preview_version != '') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (inputs.version != '' || inputs.preview_version != '') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
+          bundles=()
           if [ "$RELEASE" != true ]; then
+            bundles=(--bundles app)
             # Tauri treats present-but-empty credentials as signing/notarization requests.
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
@@ -213,7 +215,11 @@ jobs:
           if [ "$SIGN_UPDATER" != true ]; then
             unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
           fi
-          pnpm tauri build --target universal-apple-darwin --features release --config src-tauri/tauri.release.conf.json
+          pnpm tauri build --target universal-apple-darwin --features release --config src-tauri/tauri.release.conf.json "${bundles[@]}"
+          if [ "$RELEASE" != true ]; then
+            bundle=../../target/universal-apple-darwin/release/bundle
+            bash scripts/macos-preview-dmg.sh "$bundle/macos/Copilot Desktop.app" "$bundle/dmg/Copilot Desktop_${VERSION}_universal.dmg"
+          fi
       - name: Verify the Universal app inside the DMG
         id: verify-dmg
         working-directory: apps/desktop
@@ -249,13 +255,13 @@ jobs:
           trap - EXIT
       - name: Reopen the background app through macOS Launch Services
         working-directory: apps/desktop
-        timeout-minutes: 4
+        timeout-minutes: 8
         run: |
           bundle="Copilot Desktop.app"
           installed="$RUNNER_TEMP/workspace-reopen/$bundle"
           mkdir -p "$RUNNER_TEMP/workspace-reopen"
           ditto "../../target/universal-apple-darwin/release/bundle/macos/$bundle" "$installed"
-          swift scripts/macos-reopen.swift "$installed"
+          python3 scripts/macos-lifecycle-keychain.py "$installed"
       - name: Save the verified installer for diagnosing a failed lifecycle check
         if: failure() && steps.verify-dmg.outcome == 'success'
         uses: actions/upload-artifact@v4
