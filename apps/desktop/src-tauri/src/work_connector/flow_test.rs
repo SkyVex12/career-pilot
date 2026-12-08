@@ -353,3 +353,47 @@ async fn claude_cli_streams_project_answer() {
     assert_eq!(usage["input_tokens"], 10);
     assert_eq!(usage["output_tokens"], 3);
 }
+
+#[tokio::test]
+async fn passive_restore_skips_unpaired_logins_and_parks_denied_access_until_retry_or_login_change() {
+    use copilot_client::auth::{AuthError, MemorySecretStore, SecretStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Denied(AtomicUsize);
+    impl SecretStore for Denied {
+        fn get(&self, _: &str) -> Result<Option<String>, AuthError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(AuthError::Store("denied".into()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), AuthError> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<(), AuthError> {
+            unreachable!()
+        }
+    }
+    let empty = MemorySecretStore::default();
+    let denied = Denied(AtomicUsize::new(0));
+    let read_login = || panic!("unpaired computers must never read the sign-in credential");
+    assert_eq!(super::pairing::saved_login(&empty, read_login).unwrap(), None);
+
+    let mut c = super::Controller::default();
+    let probe = |c: &mut super::Controller| {
+        if c.should_load() == Ok(true)
+            && let Err(error) = super::pairing::saved_login(&denied, read_login)
+        {
+            c.park(error);
+        }
+    };
+    for _ in 0..5 {
+        probe(&mut c);
+    }
+    assert_eq!(denied.0.load(Ordering::Relaxed), 1);
+    assert!(c.status().last_error.is_some());
+    c.retry_restore();
+    probe(&mut c);
+    assert_eq!(denied.0.load(Ordering::Relaxed), 2);
+    c.suspend().await;
+    probe(&mut c);
+    assert_eq!(denied.0.load(Ordering::Relaxed), 3);
+}

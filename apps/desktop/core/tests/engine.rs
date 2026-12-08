@@ -24,26 +24,9 @@ fn load(name: &str) -> Vec<f32> {
     hound::WavReader::open(path).unwrap().samples::<i16>().map(|s| f32::from(s.unwrap()) / 32768.0).collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn speech_from_the_fake_source_reaches_the_gateway() {
-    let gw = Gateway::start(0, &[TOKEN], None);
-    let them = load("them.wav");
-    // No headphones: the mic hears the far end 60 ms late.
-    let headset = FakeSource::with_echo(them.clone(), vec![], 60, 0.5);
-    let vad = || ChannelVad::new(Box::new(Silero::new().unwrap()), VadParams::default());
-    let parts = AudioParts {
-        source: Box::new(FakeSource::new(vec![], vec![])),
-        aec: Box::new(WebRtcAec::new()),
-        them_vad: vad(),
-        me_vad: vad(),
-    };
-    let events: Arc<Mutex<Vec<UiEvent>>> = Arc::default();
-    let sink = {
-        let events = events.clone();
-        Arc::new(move |e: UiEvent| events.lock().unwrap().push(e))
-    };
-    let config = ClientConfig::new(
-        gw.url(),
+fn session_config(url: String) -> ClientConfig {
+    ClientConfig::new(
+        url,
         StartParams {
             spoken_language: None,
             mode: Mode::Interview,
@@ -63,7 +46,77 @@ async fn speech_from_the_fake_source_reaches_the_gateway() {
             response_length: None,
             no_call: false,
         },
-    );
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_audio_request_never_contacts_the_gateway() {
+    use copilot_client::audio::aec::NoEchoCancellation;
+    use copilot_client::audio::source::{AudioSource, CaptureError, Packet};
+    use copilot_client::audio::vad::SpeechModel;
+    use std::sync::mpsc::{Receiver, SyncSender};
+
+    struct Denied {
+        waiting: Option<tokio::sync::oneshot::Sender<()>>,
+        decision: Receiver<()>,
+    }
+
+    impl AudioSource for Denied {
+        fn start(&mut self, _: SyncSender<Packet>) -> Result<(), CaptureError> {
+            self.waiting.take().unwrap().send(()).unwrap();
+            self.decision.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(CaptureError::Device("permission denied".into()))
+        }
+        fn stop(&mut self) {}
+    }
+
+    struct Silent;
+    impl SpeechModel for Silent {
+        fn probability(&mut self, _: &[f32]) -> f32 {
+            0.0
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = session_config(format!("ws://{}/v1/session", listener.local_addr().unwrap()));
+    let (waiting, requested) = tokio::sync::oneshot::channel();
+    let (release, decision) = std::sync::mpsc::channel();
+    let start = tokio::task::spawn_blocking(move || {
+        let vad = || ChannelVad::new(Box::new(Silent), VadParams::default());
+        let audio = AudioParts {
+            source: Box::new(Denied { waiting: Some(waiting), decision }),
+            aec: Box::new(NoEchoCancellation),
+            them_vad: vad(),
+            me_vad: vad(),
+        };
+        Engine::start(config, Arc::new(StaticTokens::one(TOKEN)), audio, Arc::new(|_| {}))
+    });
+    requested.await.unwrap();
+    let connected = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    release.send(()).unwrap();
+    assert!(matches!(start.await.unwrap(), Err(CaptureError::Device(_))));
+    assert!(connected.is_err(), "a session connected while capture permission was pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn speech_from_the_fake_source_reaches_the_gateway() {
+    let gw = Gateway::start(0, &[TOKEN], None);
+    let them = load("them.wav");
+    // No headphones: the mic hears the far end 60 ms late.
+    let headset = FakeSource::with_echo(them.clone(), vec![], 60, 0.5);
+    let vad = || ChannelVad::new(Box::new(Silero::new().unwrap()), VadParams::default());
+    let parts = AudioParts {
+        source: Box::new(FakeSource::new(vec![], vec![])),
+        aec: Box::new(WebRtcAec::new()),
+        them_vad: vad(),
+        me_vad: vad(),
+    };
+    let events: Arc<Mutex<Vec<UiEvent>>> = Arc::default();
+    let sink = {
+        let events = events.clone();
+        Arc::new(move |e: UiEvent| events.lock().unwrap().push(e))
+    };
+    let config = session_config(gw.url());
     let engine = Engine::start(config, Arc::new(StaticTokens::one(TOKEN)), parts, sink).unwrap();
 
     // Start on a quiet device, then move to a headset during the live session. Only the

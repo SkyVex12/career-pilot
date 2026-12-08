@@ -104,7 +104,7 @@ impl Engine {
         let captures_audio = !config.start.no_call;
         let recording_audio = Arc::new(crate::audio::recording::RecordingAudio::default());
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        let (client, task) = client::spawn(config, tokens, events_tx);
+        let (client, connection) = client::prepare(config, tokens, events_tx);
         let latency = Arc::new(Mutex::new(LatencyTracker::default()));
         let session_id = Arc::new(Mutex::new(None));
         // Audio thread: frames to the client, speech edges to the UI and the latency tracker.
@@ -127,17 +127,13 @@ impl Engine {
                     }
                     sink(UiEvent::Vad { channel, speaking, edge_ms });
                 }
-            });
-            match thread {
-                Ok(thread) => Some(thread),
-                Err(e) => {
-                    client.try_send(Command::Shutdown);
-                    return Err(e);
-                }
-            }
+            })?;
+            Some(thread)
         } else {
             None
         };
+        // A denied capture request must never start or take over a server session.
+        let task = tokio::spawn(connection);
         let levels = audio_thread.as_ref().map(|audio| audio.levels.clone()).unwrap_or_default();
 
         // Client events to UI events.

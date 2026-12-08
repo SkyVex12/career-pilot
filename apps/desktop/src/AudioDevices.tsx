@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { api, type AudioPreference, type DeviceInfo, type Settings } from "./api";
 import { DeviceTest } from "./AudioCheck";
 import { isMac } from "./platform";
-import { Banner, Select, Switch, useToast } from "./ui";
+import { Select, Switch, useToast } from "./ui";
+import { AudioFailureBanner } from "./MacAudioPermissions";
 import { Icon } from "./ui/Icon";
 
 export function useDevices() {
@@ -111,7 +112,7 @@ export function DevicePickers({ settings, onSaved, running = false, layout = "st
       {showEcho && <Switch label="Echo cancellation" hint="Removes the session's sound from the microphone. Needed without headphones." hintMode="tooltip" checked={echo} disabled={disabled} onChange={value => void pick({ key: "echo_cancellation", value })} />}
       {running && capturesAudio === false && <p className="ui-field-hint">This session does not capture audio on this computer.</p>}
       {saving && <span role="status" className={layout === "overlay" ? "ui-visually-hidden" : "ui-field-hint"}>{running ? "Updating live audio…" : "Saving audio settings…"}</span>}
-      {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}
+      {error && <AudioFailureBanner message={error} inlineWhenQuiet />}
     </div>
   );
 }

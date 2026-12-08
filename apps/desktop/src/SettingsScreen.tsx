@@ -13,6 +13,7 @@ import { CareerOsSettings } from "./CareerOs";
 import { AccountUsage } from "./Usage";
 import { useWallet } from "./Wallet";
 import { DevicePickers } from "./AudioDevices";
+import { MacAudioAccessHint } from "./MacAudioPermissions";
 import { HOTKEYS, clashWith } from "./hotkeys";
 import { accountOf } from "./profiles";
 import { SignIn, signInWays } from "./SignIn";
@@ -154,6 +155,7 @@ export function SettingsScreen({
           {section === "account" && <Account view={view} onSaved={onSaved} />}
           {section === "audio" && (
             <Card title="Audio">
+              <MacAudioAccessHint active={!running} />
               <DevicePickers settings={settings} running={running} onSaved={onSaved} showEcho />
             </Card>
           )}
@@ -276,6 +278,7 @@ function Account({ view, onSaved }: { view: SettingsView; onSaved: () => void })
                 <span className="prefs-identity-mark"><Icon name="user" size={21} /></span>
                 <strong>{view.signed_in_as || "Current account"}</strong>
               </div>
+              {view.session_only_login && <p className="ui-field-hint">This Mac could not save your sign-in. You’ll need to sign in again after quitting CoRuby.</p>}
               {separateSignInMethods && <SignInMethods offered={settings.career_os_sign_in} onChanged={onSaved} />}
             </div>
           ) : (
@@ -284,7 +287,7 @@ function Account({ view, onSaved }: { view: SettingsView; onSaved: () => void })
                 {signInWays(
                   settings.email_sign_in,
                   settings.career_os_sign_in,
-                  "The sign-in is kept in the Windows Credential Manager and renews itself, also during a session.",
+                  "CoRuby uses your computer’s secure storage to keep you signed in.",
                   settings.hubruby_accounts ?? null,
                 )}
               </p>

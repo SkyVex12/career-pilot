@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, onAudioCheck, type AudioPart } from "./api";
 import { type CheckState, meterFill, partLevel, partLine, partVerdict } from "./audiotest";
 import { Button, Tooltip } from "./ui";
+import { audioPermissionDetails, AudioPrivacyActions } from "./MacAudioPermissions";
 import { isMac } from "./platform";
 
 export function DeviceTest({
@@ -57,7 +58,7 @@ export function DeviceTest({
       runningRef.current = false;
     }
   };
-  const line = partLine(part, check);
+  const { text: line, kinds } = audioPermissionDetails(partLine(part, check));
   const ok = check.state === "done" ? partVerdict(part, check.result).ok : null;
   const tone = ok === true ? "is-ok" : ok === false || check.state === "failed" ? "is-bad" : "";
   const status = running ? (part === "mic" ? "Speak now" : "Listening…") : ok === true ? "Ready" : line ? "Check device" : null;
@@ -92,6 +93,7 @@ export function DeviceTest({
           </p>
         )}
       </div>
+      <AudioPrivacyActions kinds={kinds} />
       {disabled && disabledNote && <p className="ui-field-hint">{disabledNote}</p>}
     </div>
   );

@@ -9,6 +9,14 @@ pub(super) fn exists(secrets: &dyn SecretStore) -> Result<bool, String> {
         || secrets.get(GRANT_KEY).map_err(|_| STORE)?.is_some())
 }
 
+/// Only read the signed-in identity after finding a connector record on this computer.
+pub(super) fn saved_login(
+    secrets: &dyn SecretStore,
+    read_login: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    if exists(secrets)? { read_login() } else { Ok(None) }
+}
+
 fn key(owner: &str) -> String {
     format!("work-project-connector-v2-{owner}")
 }

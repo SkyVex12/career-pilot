@@ -34,6 +34,7 @@ import { isTextFile } from "./pairing";
 import { displayApplicationResume } from "./resumeLabels";
 import { usePrepareSessionApplication } from "./usePrepareSessionApplication";
 import { DevicePickers } from "./AudioDevices";
+import { audioPermissionDetails, AudioFailureBanner, MacAudioAccessHint } from "./MacAudioPermissions";
 import { useWindowMode } from "./windowMode";
 import { Icon, type IconName } from "./ui/Icon";
 import { WorkspaceQuickSettings } from "./WorkspaceQuickSettings";
@@ -259,6 +260,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
           </div>
         </Step>
         <Step n={num("audio")} done={false} title="Check your audio" doneText="">
+          <MacAudioAccessHint active={active} />
           {settings ? <DevicePickers settings={settings} onSaved={onSettingsSaved} /> : <Spinner label="Loading devices" />}
         </Step>
       </ol>
@@ -554,7 +556,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     {mini.error && <Banner tone="danger">{mini.error}</Banner>}
     {!editor && tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
     {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other session</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
-    {message && <Banner tone="danger">{message}</Banner>}
+    {message && <AudioFailureBanner message={message} />}
   </div>;
   const selection = <div className="call-context-top">
     <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
@@ -690,6 +692,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             </section>
             <section className="ss-audio" aria-label="Audio setup">
               <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name="headphones" size={22} /></span>Audio setup</h2>
+              <MacAudioAccessHint active={active && full && !audioPermissionDetails(message ?? "").kinds.length} />
               {audio}
             </section>
           </div>

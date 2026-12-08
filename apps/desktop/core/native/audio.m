@@ -20,6 +20,18 @@ static const int64_t StopWait = 5 * NSEC_PER_SEC;
 static void Failure(char **out, NSString *message) {
     if (out) *out = strdup((message ?: @"Mac audio operation failed.").UTF8String);
 }
+// These two queries never request consent. The screen preflight cannot distinguish an
+// audio-only grant from an app that has never asked. Only a real SCStream can decide.
+int copilot_audio_microphone_authorization(void) {
+    return (int)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+}
+bool copilot_audio_system_preflight(void) { return CGPreflightScreenCaptureAccess(); }
+
+static NSString *SystemAudioFailure(NSString *operation, NSError *problem) {
+    if ([problem.domain isEqualToString:SCStreamErrorDomain] && problem.code == SCStreamErrorUserDeclined)
+        return @"macos_audio_permission:system_audio Allow CoRuby to record system audio in System Settings, then try again.";
+    return problem ? [NSString stringWithFormat:@"%@: %@", operation, problem.localizedDescription] : operation;
+}
 static NSString *Status(NSString *operation, OSStatus status) {
     return [NSString stringWithFormat:@"%@ (Core Audio error %d).", operation, (int)status];
 }
@@ -99,7 +111,7 @@ void copilot_audio_free(char *value) { free(value); }
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     // Serialize errors with data delivery. Late completions after stop see inactive.
-    dispatch_async(self.queue, ^{ [self fail:[@"System audio capture stopped: " stringByAppendingString:error.localizedDescription]]; });
+    dispatch_async(self.queue, ^{ [self fail:SystemAudioFailure(@"System audio capture stopped", error)]; });
 }
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     if (!self.active || type != SCStreamOutputTypeAudio || !CMSampleBufferIsValid(sample) || !CMSampleBufferDataIsReady(sample)) return;
@@ -228,10 +240,20 @@ static BOOL MicrophonePermission(char **failure) {
             Failure(failure, @"Microphone permission is still pending. Approve it, then start the call again."); return NO;
         }
         if (allowed) return YES;
+        status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
     }
-    Failure(failure, @"Allow Microphone access for CoRuby in System Settings > Privacy & Security, then try again.");
+    if (status == AVAuthorizationStatusDenied)
+        Failure(failure, @"macos_audio_permission:microphone Allow CoRuby to use the microphone in System Settings, then try again.");
+    else if (status == AVAuthorizationStatusRestricted)
+        Failure(failure, @"macos_audio_permission:microphone This Mac restricts microphone access. Check System Settings or contact your administrator.");
+    else
+        Failure(failure, @"macOS could not confirm microphone access. Try starting the call again.");
     return NO;
 }
+bool copilot_audio_request_microphone(char **failure) {
+    @autoreleasepool { return MicrophonePermission(failure); }
+}
+
 static AudioStreamBasicDescription PCM(double rate) {
     AudioStreamBasicDescription format = {0};
     format.mSampleRate = rate;
@@ -292,12 +314,12 @@ static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
         content = value; problem = err; dispatch_semaphore_signal(ready);
     }];
     if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait)) != 0) {
-        Failure(failure, @"System audio permission is still pending. Allow Screen Recording, then start the call again."); return NO;
+        Failure(failure, @"macOS is still checking system audio access. Finish any permission request, then try again."); return NO;
     }
     SCDisplay *display = content.displays.firstObject;
     for (SCDisplay *candidate in content.displays) if (candidate.displayID == CGMainDisplayID()) { display = candidate; break; }
     if (!display) {
-        Failure(failure, problem ? [@"System audio needs Screen Recording permission: " stringByAppendingString:problem.localizedDescription] : @"No display is available for system audio capture.");
+        Failure(failure, problem ? SystemAudioFailure(@"Could not find a system audio source", problem) : @"No display is available for system audio capture.");
         return NO;
     }
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
@@ -312,7 +334,7 @@ static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
     config.showsCursor = NO;
     owner.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:owner];
     if (![owner.stream addStreamOutput:owner type:SCStreamOutputTypeAudio sampleHandlerQueue:owner.queue error:&problem]) {
-        Failure(failure, problem.localizedDescription); return NO;
+        Failure(failure, SystemAudioFailure(@"Could not configure system audio capture", problem)); return NO;
     }
     SCStream *stream = owner.stream;
     [stream startCaptureWithCompletionHandler:^(NSError *err) {
@@ -323,11 +345,11 @@ static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
     long startResult = dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait));
     if (startResult != 0) {
         // The completion may still write problem. Read it only after its signal.
-        Failure(failure, @"System audio capture timed out. Check Screen Recording permission and try again.");
+        Failure(failure, @"System audio capture timed out. Try starting the call again.");
         return NO;
     }
     if (problem) {
-        Failure(failure, [@"Could not capture system audio: " stringByAppendingString:problem.localizedDescription]);
+        Failure(failure, SystemAudioFailure(@"Could not capture system audio", problem));
         return NO;
     }
     return YES;

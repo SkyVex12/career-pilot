@@ -29,6 +29,29 @@ it("captures sign-in changes during bundle loading and discards an older setting
   }
 });
 
+it("coalesces focus events while the initial settings read is pending", async () => {
+  let finish!: (value: SettingsView) => void;
+  const initial = new Promise<SettingsView>(resolve => { finish = resolve; });
+  let reads = 0;
+  ipc.handle("get_settings", () => ++reads === 1 ? initial : settingsView());
+  const settings = createWorkspaceSettings();
+  settings.start();
+  try {
+    await waitFor(() => expect(reads).toBe(1));
+    for (let i = 0; i < 8; i++) {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    }
+    expect(reads).toBe(1);
+    finish(settingsView());
+    await waitFor(() => expect(settings.getSnapshot()).toBeTruthy());
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(reads).toBe(2));
+  } finally {
+    settings.stop();
+  }
+});
+
 it("hides the old account during revocation in existing windows and in windows opened during the switch", async () => {
   const oldView = settingsView({ account_scope: "0", signed_in_as: "old@example.com" });
   const changing = settingsView({ account_scope: null, account_changing: true, ready: false, signed_in_as: null });

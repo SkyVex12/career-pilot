@@ -156,8 +156,8 @@ export function getLocalWorkProject(accountScope: string) {
   return invoke<WorkConnector | null>("work_connector_local", { accountScope });
 }
 
-export function getWorkConnectorStatus(accountScope?: string) {
-  return invoke<LocalWorkConnector>("work_connector_status", { accountScope });
+export function getWorkConnectorStatus(accountScope?: string, retry = false) {
+  return invoke<LocalWorkConnector>("work_connector_status", { accountScope, ...(retry && { retry }) });
 }
 
 export function chooseWorkProject(accountScope?: string) {

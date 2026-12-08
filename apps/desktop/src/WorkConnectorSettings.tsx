@@ -79,10 +79,10 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    async function read() {
+    async function read(retry = false) {
       const before = revision.current;
       try {
-        const next = await getWorkConnectorStatus(accountScope);
+        const next = await getWorkConnectorStatus(accountScope, retry);
         if (active && revision.current === before) {
           setStatus(next);
           setError("");
@@ -95,7 +95,7 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
         if (active) timer = setTimeout(() => void read(), 15000);
       }
     }
-    void read();
+    void read(refresh > 0);
     return () => {
       active = false;
       clearTimeout(timer);
