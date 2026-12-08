@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, HttpUrl, SecretStr, field_validator
 
 from copilot_core.config import DataSettings
 from copilot_core.languages import DEFAULT_PRACTICE_VOICES
@@ -11,6 +11,9 @@ from copilot_core.livekit import LiveKit
 
 class ApiSettings(DataSettings):
     project_delivery_url: str = "redis://127.0.0.1:6380/0"
+    desktop_releases_url: str = (
+        "https://storage.googleapis.com/copilot-stage0-releases-career-pilot-512115/desktop"
+    )
     # Dedicated credential for server-to-server account minute assignments.
     usage_admin_token: SecretStr | None = None
     session_audit_token: SecretStr | None = None
@@ -71,6 +74,22 @@ class ApiSettings(DataSettings):
     livekit_url: str | None = None  # wss://<project>.livekit.cloud
     livekit_api_key: str | None = None
     livekit_api_secret: SecretStr | None = None
+
+    @field_validator("desktop_releases_url")
+    @classmethod
+    def public_desktop_releases_url(cls, value: str) -> str:
+        url = HttpUrl(value)
+        if (
+            url.scheme != "https"
+            or url.username is not None
+            or url.password is not None
+            or url.query is not None
+            or url.fragment is not None
+        ):
+            raise ValueError(
+                "Use a public HTTPS release URL without credentials, query, or fragment"
+            )
+        return str(url).rstrip("/")
 
     @property
     def hubruby_accounts(self) -> bool:

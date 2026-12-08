@@ -11,6 +11,12 @@ for the test tone and guest voice (older WebKit also requires it to be the syste
 Credentials use Keychain; `CommandOrControl` shortcuts
 use Command on Mac.
 
+## Install the Mac app
+
+Open the Universal DMG, drag **Copilot Desktop** into **Applications**, and launch it from there. The same download works on Apple Silicon and Intel. [Download CoRuby for Mac](https://coruby.xruby.tech/download/mac)
+
+The download endpoint selects the Apple Developer ID release when available. Until Apple signing and notarization are configured, it serves the ad-hoc signed preview. macOS may show a Gatekeeper warning for that build. To update a preview, download the current DMG and replace the app in Applications.
+
 ## Build on a Mac
 
 Install Xcode Command Line Tools (`xcode-select --install`), Rust stable, Node 22+ and the
@@ -117,10 +123,7 @@ For development, set the same variable before `pnpm --filter @copilot/desktop ta
 
 ## CI and public releases
 
-`desktop-macos.yml` runs manually or from the signed-release workflow. Opening a PR or
-pushing to `main` does not automatically start a Mac build. One Mac runner installs both Rust
-targets, runs native/frontend checks, and creates the Universal app. Main builds update the
-shared Rust cache; other branches only restore it.
+Each planned desktop release builds a Universal DMG at the same version as Windows. The Mac runner installs both Rust targets, runs the native and frontend tests, mounts the DMG, and verifies its signature, executable architectures, minimum macOS version and app version. With Apple release credentials enabled it publishes the Developer ID release. Otherwise it publishes a versioned preview. The workflow also supports manual preview builds.
 
 To build a preview:
 
@@ -144,9 +147,9 @@ be unexpired and match its verification receipt. Old single-architecture artifac
 be republished as Universal. Publication itself runs only on `main`, using the existing GCP
 Workload Identity and release service account.
 
-The public download uses the same GCP method as Windows:
+The public endpoint supports GET and HEAD. It redirects to the Universal DMG in release storage. [Public Mac download](https://coruby.xruby.tech/download/mac)
 
-`https://storage.googleapis.com/<GCP_RELEASES_BUCKET>/desktop/previews/Copilot-universal.dmg`
+The preview also has a direct download alias in the release bucket. [Universal preview DMG](https://storage.googleapis.com/copilot-stage0-releases-career-pilot-512115/desktop/previews/Copilot-universal.dmg)
 
 The older `Copilot-aarch64.dmg` and `Copilot-x86_64.dmg` preview links remain aliases of the
 same Universal app. Immutable build paths retain the source commit and run ID. Preview

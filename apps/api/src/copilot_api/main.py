@@ -34,6 +34,7 @@ from copilot_api.routes import (
     client_capabilities,
     companion,
     documents,
+    downloads,
     email_auth,
     employers,
     me,
@@ -236,6 +237,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         return {"status": "ok", "service": SERVICE, "version": __version__}
 
     app.add_exception_handler(personal_ai_oauth.OAuthError, personal_ai_oauth.oauth_exception)
+    app.include_router(downloads.router)
     app.include_router(personal_ai_oauth.router)
     app.include_router(xruby_oauth.router)
     app.include_router(xruby_browser.router)
