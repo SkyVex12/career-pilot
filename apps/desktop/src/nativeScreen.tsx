@@ -217,7 +217,9 @@ function choose(signal?: AbortSignal): Promise<Source> {
 
 const RECORDING_FPS = 24;
 
-async function decodeRecordingFrame(packet: ArrayBuffer) {
+async function decodeRecordingFrame(reply: ArrayBuffer | number[]) {
+  // Tauri's normal IPC fetch returns ArrayBuffer. Its postMessage fallback serializes bytes.
+  const packet = Array.isArray(reply) ? Uint8Array.from(reply).buffer : reply;
   if (packet.byteLength === 0) return null;
   if (packet.byteLength <= 16) throw new Error("The recording source returned an incomplete frame.");
   const header = new DataView(packet);
@@ -272,7 +274,7 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
   let lastPaint = 0;
   async function draw(): Promise<boolean> {
     if (recording) {
-      const packet = await invoke<ArrayBuffer>("native_recording_frame", { token, after: sequence });
+      const packet = await invoke<ArrayBuffer | number[]>("native_recording_frame", { token, after: sequence });
       if (stopped) return false;
       const frame = await decodeRecordingFrame(packet);
       if (!frame) return false;

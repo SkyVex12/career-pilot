@@ -315,3 +315,20 @@ it("releases the native recording lease after a malformed binary frame", async (
   await expect(captureNativeScreen(undefined, "recording", source)).rejects.toThrow("incomplete frame");
   expect(invoke).toHaveBeenCalledWith("native_screen_stop", { token: 42 });
 });
+
+it("decodes Tauri postMessage byte replies on a WebKit runtime without ImageBitmap", async () => {
+  const createURL = vi.fn(() => "blob:recording-frame");
+  const revoke = vi.fn();
+  vi.stubGlobal("createImageBitmap", undefined);
+  vi.stubGlobal("URL", class extends URL { static createObjectURL = createURL; static revokeObjectURL = revoke; });
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "native_screen_start") return 42;
+    if (cmd === "native_recording_frame") return (args as {after: number}).after === 0
+      ? Array.from(new Uint8Array(packet(1, 800, 450))) : [];
+  });
+  const [local] = await captureNativeScreen(undefined, "recording", source);
+  try {
+    expect(nativeShares.get(track)?.dimensions).toEqual({ width: 800, height: 450 });
+    expect(revoke).toHaveBeenCalledWith("blob:recording-frame");
+  } finally { local.stop(); }
+});
