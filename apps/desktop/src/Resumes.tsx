@@ -1,7 +1,7 @@
 // Resumes: the base resume and the tailored versions (each owned by one application), uploaded
 // as a file or pasted, with labels; their processing and each one's digest. Interview packs
 // for an application use only the version it is paired with (ARCHITECTURE.md, "Resume versions").
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, rest, POLL_READ, type ResumeVersion } from "./api";
 import { isTextFile, resumeStatusLabel } from "./pairing";
 import { ACCEPT, plural, useOnShow, when } from "./shared";
@@ -17,7 +17,7 @@ export function versionFacts(v: ResumeVersion): string {
   return [
     v.used_by.length ? `used by ${plural(v.used_by.length, "application")}` : "not used by an application now",
     v.digest ? `${plural(v.digest.facts, "fact")}${v.digest.built_at ? `, read ${when(v.digest.built_at)}` : ""}` : null,
-    v.career_os ? `pulled from HubRuby ${when(v.career_os.pulled_at)}` : null,
+    v.career_os ? `from HubRuby · ${when(v.career_os.pulled_at)}` : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -307,63 +307,38 @@ export function RenameResume({ version, onClose, onDone }: { version: Pick<Resum
   );
 }
 
-
-/** Shared default, kept in Interview prep beside the applications that may use it. */
-export function BaseResumeUtility({ active, request = 0, revision = "", onChanged, action }: {
-  active: boolean;
-  request?: number;
-  revision?: string;
-  onChanged: () => void;
-  action?: ReactNode;
-}) {
-  const [base, setBase] = useState<ResumeVersion | null>(null);
-  const [loaded, setLoaded] = useState(false);
+export function SessionResumeEditor({ onClose, onChanged }: { onClose: () => void; onChanged: () => void }) {
+  const [base, setBase] = useState<ResumeVersion | null>();
   const [error, setError] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(false);
-  const [replacing, setReplacing] = useState(false);
-  const [renaming, setRenaming] = useState<ResumeVersion | null>(null);
-  const load = useCallback(async () => {
-    try {
-      const result = await rest.resumes();
-      setBase(result.base);
-      setLoaded(true);
-      setError(null);
-    } catch (e) { setError(String(e)); }
-  }, []);
-  useEffect(() => { void load(); }, [load, revision]);
-  useOnShow(active, load);
-  usePolling(async () => {
-    try {
-      const status = await rest.catalogStatus();
-      if (base && status.resumes.find(item => item.id === base.id)?.status !== base.status) setBase((await rest.resumes(POLL_READ)).base);
-      setError(null);
-    }
-    catch (e) { setError(String(e)); return false; }
-  }, 3000, active && base?.status === "extracting");
+  const [attempt, setAttempt] = useState(0);
+  const [action, setAction] = useState<"manage" | "replace" | "rename">("manage");
   useEffect(() => {
-    if (request) { setExpanded(true); setReplacing(true); }
-  }, [request]);
-  const changed = () => { void load(); onChanged(); };
-  return <section className="prep-base" aria-label="Default resume">
-    <div className="prep-base-heading">
-      <h2>Default resume</h2>
-      <div className="ui-row-inline">
-        <Button size="sm" variant="ghost" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>Manage</Button>
-        {action}
-      </div>
-    </div>
-    <div className="prep-base-name" title={base?.label}>{base?.label ?? (loaded ? "No default resume" : "Loading…")}</div>
-    {expanded && <div className="prep-base-editor">
-      {base && <Badge tone={statusTone(base.status)}>{resumeStatusLabel(base.status)}</Badge>}
-      <p>Used by applications without a tailored resume.</p>
-      {error && <Banner tone="danger" action={<Button size="sm" onClick={load}>Retry</Button>}>{error}</Banner>}
-      <div className="prep-inline-actions">
-        {base && <Button size="sm" onClick={() => setRenaming(base)}>Rename</Button>}
-        <Button size="sm" onClick={() => setReplacing(true)}>{base ? "Replace resume" : "Add resume"}</Button>
-      </div>
-    </div>}
-    {error && !expanded && <Button size="sm" onClick={() => { setExpanded(true); void load(); }}>Could not load · Retry</Button>}
-    <ReplaceBase open={replacing} onOpenChange={setReplacing} hasBase={Boolean(base)} onDone={changed} />
-    <RenameResume version={renaming} onClose={() => setRenaming(null)} onDone={changed} />
-  </section>;
+    let current = true;
+    setError(null);
+    rest.resumes().then(
+      result => { if (current) setBase(result.base); },
+      reason => { if (current) setError(String(reason)); },
+    );
+    return () => { current = false; };
+  }, [attempt]);
+
+  const close = (open: boolean) => { if (!open) onClose(); };
+  if (base === null || action === "replace") {
+    return <ReplaceBase open onOpenChange={close} hasBase={!!base} onDone={onChanged} />;
+  }
+  if (base && action === "rename") {
+    return <RenameResume version={base} onClose={onClose} onDone={onChanged} />;
+  }
+  return (
+    <Dialog open onOpenChange={close} size="sm" title="Manage base resume"
+      description="Used for general interviews and applications without a tailored resume."
+      footer={base && <>
+        <Button onClick={() => setAction("rename")}>Rename</Button>
+        <Button variant="primary" onClick={() => setAction("replace")}>Replace resume</Button>
+      </>}>
+      {error ? <Banner tone="danger" title="Could not load resume" action={<Button size="sm" onClick={() => setAttempt(n => n + 1)}>Retry</Button>}>{error}</Banner>
+        : base ? <div className="ui-row-inline"><strong>{base.label}</strong><Badge tone={statusTone(base.status)}>{resumeStatusLabel(base.status)}</Badge></div>
+        : <p role="status">Loading resume…</p>}
+    </Dialog>
+  );
 }

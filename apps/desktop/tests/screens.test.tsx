@@ -73,10 +73,12 @@ describe("Applications", () => {
     expect(listStamp({ ...a, note: "only in the view's form" })).toBe(listStamp(a));
   });
 
-  it("loading: a skeleton", () => {
+  it("shows initial loading inside every board panel", () => {
     ipc.api("GET", /.*/, () => pending());
     wrap(<Applications />);
-    expect(screen.getByRole("status")).toHaveTextContent("Loading applications");
+    for (const stage of ["Applied", "Interview", "Offer", "Rejected"]) {
+      expect(screen.getByRole("status", { name: `Loading ${stage} applications` })).toHaveTextContent("Loading applications");
+    }
   });
 
   it("error: says what failed, Retry loads again", async () => {
@@ -93,15 +95,18 @@ describe("Applications", () => {
     expect(await screen.findByRole("button", { name: /^Northwind/ })).toBeInTheDocument();
   });
 
-  it("empty: says what to do, with Add application", async () => {
+  it("shows all empty panels and an Add application action", async () => {
     appRoutes([], []);
     wrap(<Applications />);
-    expect(await screen.findByRole("heading", { name: "No applications yet" })).toBeInTheDocument();
+    const board = await screen.findByRole("group", { name: "Application board" });
+    expect(within(board).getAllByRole("region").map(lane => lane.getAttribute("aria-label"))).toEqual(["Applied", "Interview", "Offer", "Rejected"]);
+    expect(screen.getByRole("button", { name: "Add application" })).toBeVisible();
   });
 
   it("lists every stage, filters by words, and opens the selected application", async () => {
     appRoutes();
     wrap(<Applications />);
+    await userEvent.click(screen.getByRole("radio", { name: "List" }));
     const list = await screen.findByRole("list", { name: "All applications" });
     expect(within(list).getAllByRole("listitem")).toHaveLength(2);
     await userEvent.type(screen.getByRole("searchbox", { name: "Search company or role" }), "lum");
@@ -356,6 +361,13 @@ describe("Work", () => {
 // --- Settings ---------------------------------------------------------------------------------
 
 describe("Settings", () => {
+  it("opens this profile's recordings folder even after a History entry has been deleted", async () => {
+    ipc.handle("recording_open_folder", () => null);
+    wrap(<SettingsScreen view={settingsView({ ready: true })} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />);
+    await userEvent.click(screen.getByRole("button", { name: "Open recordings folder" }));
+    expect(ipc.calls.some(call => call.cmd === "recording_open_folder")).toBe(true);
+  });
+
   it("puts concise help beside setting titles and keeps the controls directly usable", async () => {
     wrap(<SettingsScreen view={settingsView()} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />);
     expect(screen.queryByRole("button", { name: /^(Details|Hide details)$/ })).not.toBeInTheDocument();
@@ -996,7 +1008,7 @@ describe("accessibility", () => {
     const screensToCheck: [string, ReactNode, () => Promise<unknown>][] = [
       ["Session", <CallScreen {...callProps()} />, () => screen.findByRole("combobox", { name: "Application" })],
       ["Session setup", <CallScreen {...callProps({ tokenSet: false, careerOs: null })} />, () => screen.findByRole("heading", { name: "Get ready for your first session" })],
-      ["Applications", <Applications />, () => screen.findByRole("list", { name: "All applications" })],
+      ["Applications", <Applications />, () => screen.findByRole("group", { name: "Application board" })],
       ["Resumes", <Resumes />, () => screen.findByText("Northwind v2")],
       ["Work", <Work />, () => screen.findByRole("tab", { name: "Work log" })],
       ["Settings", <SettingsScreen view={settingsView()} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />, () => screen.findByRole("navigation", { name: "Settings sections" })],

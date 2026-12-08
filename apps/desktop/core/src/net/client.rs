@@ -30,7 +30,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde::Serialize;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -147,6 +147,12 @@ impl ClientConfig {
 pub enum Command {
     Frame(OutFrame),
     Send(Box<ClientMessage>),
+    /// A user submission whose local draft must persist until this session's socket accepts it.
+    SendForSession {
+        session_id: Uuid,
+        message: Box<ClientMessage>,
+        sent: oneshot::Sender<bool>,
+    },
     /// Send `session.end` and stop once the gateway closes; `summarize: false` skips the
     /// post-call outputs and keeps the transcript only.
     End {
@@ -231,6 +237,12 @@ impl ClientHandle {
 
     pub async fn send(&self, message: ClientMessage) {
         let _ = self.tx.send(Command::Send(Box::new(message))).await;
+    }
+
+    pub async fn send_for_session(&self, session_id: Uuid, message: ClientMessage) -> bool {
+        let (sent, received) = oneshot::channel();
+        let command = Command::SendForSession { session_id, message: Box::new(message), sent };
+        self.tx.send(command).await.is_ok() && received.await.unwrap_or(false)
     }
 
     pub fn try_send(&self, command: Command) -> bool {
@@ -464,6 +476,7 @@ impl Client {
                     Some(Command::Send(m)) => self.emit(ClientEvent::Warning {
                         message: format!("not connected; {} not sent", m.type_name()),
                     }),
+                    Some(Command::SendForSession { sent, .. }) => { let _ = sent.send(false); }
                     Some(Command::End { .. }) => {
                         // Nothing to tell a gateway we cannot reach; it ends the session after
                         // the resume window.
@@ -682,6 +695,17 @@ impl Client {
                             self.emit(ClientEvent::Warning { message: format!("session not ready; {} not sent", m.type_name()) });
                         } else if let Err(e) = Self::send_json(&mut ws, &m).await {
                             break Outcome::Closed { code: None, reason: e, retry_after_ms };
+                        }
+                    }
+                    Some(Command::SendForSession { session_id, message, sent }) => {
+                        if !live || announce_resume || self.ending || self.session_id != Some(session_id) {
+                            let _ = sent.send(false);
+                        } else {
+                            let result = Self::send_json(&mut ws, &message).await;
+                            let _ = sent.send(result.is_ok());
+                            if let Err(reason) = result {
+                                break Outcome::Closed { code: None, reason, retry_after_ms };
+                            }
                         }
                     }
                     Some(Command::End { summarize }) => {

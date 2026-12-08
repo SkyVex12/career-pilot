@@ -63,9 +63,9 @@ try {
       assert.match(selectedLanguage, /Punjabi/);
       await page.screenshot({ path: resolve(out, `keyboard-language-720-${scheme}.png`) });
 
-      await nav.getByRole("button", { name: "Interview prep", exact: true }).focus();
+      await nav.getByRole("button", { name: "Tracker", exact: true }).focus();
       await page.keyboard.press("Enter");
-      const add = page.getByRole("button", { name: "+ Add application", exact: true });
+      const add = page.getByRole("button", { name: "Add application", exact: true });
       await add.focus();
       await page.keyboard.press("Enter");
       const dialog = page.getByRole("dialog", { name: "Add application", exact: true });

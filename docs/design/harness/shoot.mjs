@@ -41,6 +41,18 @@ const seq = (...fs) => async (p) => {
   for (const f of fs) await f(p);
 };
 
+const tracker = async (p) => {
+  const skip = p.getByRole("button", { name: "Skip tour", exact: true });
+  await p.addLocatorHandler(skip, () => skip.click());
+  await p.getByRole("navigation", { name: "Main" }).getByRole("button", { name: "Tracker", exact: true }).click();
+  await p.getByRole("heading", { name: "Interview Tracker", exact: true }).waitFor();
+};
+const openApplication = (company, role) => seq(tracker, async (p) => {
+  await p.getByRole("button", { name: company + " " + role, exact: true }).click();
+  await p.getByRole("heading", { name: role, exact: true }).waitFor();
+});
+const northwind = openApplication("Northwind Freight", "Senior Backend Engineer");
+
 const main = [
   ["session-start", "?", null],
   ["session-start-standup", "?", click("Standup", { exact: true })],
@@ -57,18 +69,20 @@ const main = [
   ["session-postcall", "?call=ended", null],
   ["session-other-active", "?call=session_active", null],
   ["session-update-ready", "?update=ready", null],
-  ["applications", "?", tab("Applications")],
-  ["applications-empty", "?data=empty", tab("Applications")],
-  ["applications-loading", "?data=loading", tab("Applications")],
-  ["applications-error", "?data=error", tab("Applications")],
-  ["applications-long", "?data=long", tab("Applications")],
-  ["applications-editor", "?", seq(tab("Applications"), async (p) => (await p.locator(".apps-list .ui-row-hit").nth(1).click(), p.waitForTimeout(500)))],
-  ["applications-jd", "?", seq(tab("Applications"), click("Job description", { exact: true }))],
-  ["applications-resume", "?", seq(tab("Applications"), click("Resume", { exact: true }))],
-  ["applications-new", "?", seq(tab("Applications"), click("Add application"))],
-  ["applications-new-errors", "?", seq(tab("Applications"), click("Add application"), async (p) => (await p.locator(".ui-dialog-foot button", { hasText: "Add application" }).click(), p.waitForTimeout(300)))],
-  ["applications-pull", "?", seq(tab("Applications"), click("Pull from Career-OS"))],
-  ["applications-narrow", "?", seq(tab("Applications"), async (p) => (await p.setViewportSize({ width: 760, height: 780 }), p.waitForTimeout(400)))],
+  ["applications", "?", tracker],
+  ["applications-empty", "?data=empty", tracker],
+  ["applications-loading", "?data=loading", tracker],
+  ["applications-error", "?data=error", tracker],
+  ["applications-long", "?data=long", tracker],
+  ["applications-editor", "?", seq(northwind, click("Edit application", { exact: true }))],
+  ["applications-jd", "?", seq(northwind, click("Edit job description", { exact: true }))],
+  ["applications-resume", "?", seq(northwind, click("Change resume", { exact: true }))],
+  ["applications-new", "?", seq(tracker, click("Add application", { exact: true }))],
+  ["applications-new-errors", "?", seq(tracker, click("Add application", { exact: true }), async (p) => {
+    await p.getByRole("dialog", { name: "Add application" }).getByRole("button", { name: "Add application", exact: true }).click();
+  })],
+  ["applications-hubruby", "?", openApplication("Cedar Systems", "Backend Engineer")],
+  ["applications-narrow", "?", seq(tracker, (p) => p.setViewportSize({ width: 760, height: 780 }))],
   ["resumes", "?", tab("Resumes")],
   ["resumes-empty", "?data=empty", tab("Resumes")],
   ["resumes-loading", "?data=loading", tab("Resumes")],

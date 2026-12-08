@@ -16,6 +16,7 @@ import { Banner, Button, Card, ConfirmDialog, EmptyState, Field, Menu, PageHeade
 import { canEditInterviewIdentity, InterviewContext, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
 import { InterviewIdentityEditor } from "./InterviewIdentityEditor";
 import { InlineInterviewTitle } from "./InlineInterviewTitle";
+import { SessionRecordings } from "./SessionRecordings";
 import { EndedSessionFeedback } from "./EndedSessionFeedback";
 import { Icon } from "./ui/Icon";
 
@@ -324,13 +325,12 @@ export function SessionDetail({
             ? { ...current, session: { ...current.session, ...names } } : current);
           setEditingIdentity(null); setRound(previous => previous + 1); onIdentitySaved?.(names);
         }} />}
-      {state.phase === "ready" ? (
-        <Tabs label="Session review" value={tab} onChange={setTab} items={[
+      <Tabs label="Session review" value={tab} onChange={setTab} items={[
           ...(outputTabs.length ? outputTabs : [{ value: "primary", label: "Summary", content: pendingOutput }]),
-          ...(stored ? [{ value: "transcript", label: "Transcript", content: transcriptPanel }, { value: "replay", label: "Replay", content: replayPanel }] : []),
-          { value: "notes", label: "Notes", content: notesPanel },
+          ...(state.phase === "ready" && stored ? [{ value: "transcript", label: "Transcript", content: transcriptPanel }, { value: "replay", label: "Replay", content: replayPanel }] : []),
+          { value: "recordings", label: "Recordings", content: <SessionRecordings key={sessionId} sessionId={sessionId} /> },
+          ...(state.phase === "ready" ? [{ value: "notes", label: "Notes", content: notesPanel }] : []),
         ]} />
-      ) : pendingOutput}
       <ConfirmDialog open={leaving !== null} onOpenChange={(open) => !open && setLeaving(null)} title="Discard unsaved notes?" confirmLabel="Discard notes" onConfirm={async () => { drafts?.delete(sessionId); leaving?.(); setLeaving(null); }}>Your changes have not been saved.</ConfirmDialog>
       {onDeleted && (
         <ConfirmDialog
@@ -344,7 +344,7 @@ export function SessionDetail({
             onDeleted();
           }}
         >
-          Its notes, transcript and outputs are deleted. Facts already approved into your memory stay.
+          Its notes, transcript and outputs are deleted. Local recording files stay on this device. You can find them later in Settings → General → Open recordings folder. Facts already approved into your memory stay.
         </ConfirmDialog>
       )}
     </article>

@@ -144,7 +144,7 @@ describe("the overlay's answers", () => {
     expect(await within(transcript).findByText("What would you monitor first?")).toBeVisible();
     expect(await within(answers).findByText("Track latency")).toBeVisible();
     expect(screen.queryByRole("tab", { name: "Screen tools" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Capture screenshot" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Attach images" })).toBeVisible();
   });
 
   it("links a transcript question to its visible answer without changing the layout", async () => {

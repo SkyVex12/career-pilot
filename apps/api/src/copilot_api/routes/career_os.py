@@ -9,16 +9,16 @@ can narrow to one). The link is the account's (`AccountDep`), whichever profile 
 switched to: the token is sealed with the account's data key in `app.integrations`, like
 every tool token. Disconnecting revokes it on Career-OS first, then deletes it here.
 
-Nothing syncs on its own. The user searches Career-OS applications and pulls one: a copy of
-the application with its JD and its resume version (or base resume), recorded with the
-Career-OS id, its content hash and the pull time. A pulled application lives with its
-Career-OS user (ARCHITECTURE.md, "Profiles"): in the account itself for the linked user's own
-(a user link), else in that user's profile, made on the first pull. Search, switched to a
-profile, shows that profile's Career-OS user only. Search marks applications that changed in
-Career-OS since they were pulled; pulling again replaces the pulled fields, JD and resume.
+The tracker reads live application summaries and prepares a local application only when opened.
+Its source ID, content hash and per-field fingerprints let later opens refresh upstream edits
+while retaining local work. Older clients can still request an explicit replacement.
+Each application lives in its owner's workspace (ARCHITECTURE.md, "Profiles"). The linked
+user's workspace is Me. Other owners get a profile when an application is first opened.
+A selected profile's tracker only includes that owner's live source summaries.
 """
 
 import hashlib
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -32,6 +32,7 @@ from copilot_api.careeros_signin import CareerOsSignIn
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.links import ACCOUNT_TYPES
 from copilot_api.routes.applications import application_out, enqueue_packs
+from copilot_api.tracker_board import BoardList, TrackerBoard, TrackerPlacement, stored_placement
 from copilot_core import careeros, profiles, resumes
 from copilot_core.auth import CAREER_OS, Principal
 from copilot_core.careeros import CareerOsClient, CareerOsError, ResumeFile, principal_kind
@@ -45,6 +46,7 @@ router = APIRouter()
 
 PROVIDER = careeros.PROVIDER
 COS_ID = r"^[A-Za-z0-9_.:-]{1,128}$"
+OWNER_ID = r"^[^\x00-\x1f\x7f/\\]{1,200}$"
 STAGES = ("applied", "interview", "offer", "rejected")
 FILE_TYPES = ("application/pdf", "text/plain", "text/markdown",
               "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -54,6 +56,29 @@ FILE_TYPES = ("application/pdf", "text/plain", "text/markdown",
 class ConnectIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     code: str = Field(min_length=6, max_length=64)
+
+
+class OpenApplication(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(pattern=OWNER_ID)
+    include_materials: bool = True
+    company_hint: str | None = Field(default=None, max_length=200)
+
+
+def bounded_application(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize provider display fields while keeping source IDs and owners exact."""
+    fields = dict(raw)
+    for key, size in (("company", 200), ("role", 200), ("source_site", 200), ("note", 10_000)):
+        if isinstance(fields.get(key), str):
+            fields[key] = fields[key].replace("\x00", "")[:size]
+    url = fields.get("url")
+    if isinstance(url, str) and (len(url) > 2000 or "\x00" in url):
+        fields["url"] = None
+    return fields
+
+
+class ResumeStorageUnavailable(Exception):
+    """The optional file could not be persisted; the authorized role can still be opened."""
 
 
 class PulledApplication(BaseModel):
@@ -88,14 +113,34 @@ async def token_of(svc: Services, conn: Conn, uid: UUID) -> str:
     return await links.open_active_link(svc.crypto, conn, uid, row)
 
 
-async def remote_failed(svc: Services, user: Principal, e: CareerOsError) -> HTTPException:
+async def require_same_link(svc: Services, account: Principal, token: str) -> None:
+    async with svc.tx(account) as conn:
+        if await token_of(svc, conn, account.user_id) != token:
+            raise HTTPException(409, "The HubRuby connection changed. Try again.")
+
+
+async def remote_failed(
+    svc: Services, user: Principal, e: CareerOsError, token: str
+) -> HTTPException:
     """Career-OS refused: a revoked link is marked here, so the app asks to connect again."""
     if e.unauthorized:
         async with svc.tx(user) as conn:
-            await conn.execute(
-                "update app.integrations set status = 'revoked' where provider = $1", PROVIDER
+            current = await conn.fetchrow(
+                "select token_enc,key_version,status,hub_link_id from app.integrations"
+                " where provider=$1 and status='active' for update",
+                PROVIDER,
             )
+            if current:
+                active = await links.open_active_link(svc.crypto, conn, user.user_id, current)
+                if token != active:
+                    return HTTPException(409, "The HubRuby connection changed. Try again.")
+                await conn.execute(
+                    "update app.integrations set status='revoked' where provider=$1", PROVIDER
+                )
         return HTTPException(409, "HubRuby no longer accepts this link; connect again")
+    if e.status == 403:
+        # Never allow a denied workspace or attachment to fall back to cached source detail.
+        return HTTPException(403, "HubRuby denied access to this resource")
     if e.status in (404, 429):
         return HTTPException(e.status, e.message)
     return HTTPException(502, e.message)
@@ -260,7 +305,7 @@ async def users(svc: SvcDep, user: AccountDep) -> dict[str, Any]:
     try:
         found = await client.users(token)
     except CareerOsError as e:
-        raise await remote_failed(svc, user, e) from e
+        raise await remote_failed(svc, user, e, token) from e
     items = [user_out(obj(entry)) for entry in cast(list[object], found.get("items") or [])]
     return {"items": [i for i in items if i["id"]]}
 
@@ -277,12 +322,15 @@ class Homes:
 
     def __init__(self, svc: Services, account: Principal, linked_id: str | None, kind: str):
         self.svc, self.account = svc, account
+        self.kind = kind
         self.self_id = linked_id if kind == "user" else None
         self.by_cos: dict[str, Principal] = {}
         self.cos_of: dict[UUID, str] = {}
 
     @classmethod
-    async def load(cls, svc: Services, account: Principal) -> "Homes":
+    async def load(
+        cls, svc: Services, account: Principal, selected: Principal | None, owner: str | None = None
+    ) -> "Homes":
         async with svc.tx(account) as conn:
             row = await conn.fetchrow(
                 "select status, external_id, external_kind from app.integrations"
@@ -296,23 +344,48 @@ class Homes:
             me = await profiles.me_of(svc.pool, account)
             homes.by_cos[homes.self_id] = me
             homes.cos_of[me.user_id] = homes.self_id
-        for p in await profiles.listed(svc.pool, account):
-            pid = UUID(p["id"])
-            homes.by_cos.setdefault(
-                p["career_os_user_id"], Principal(pid, p["name"], account.expires_at)
-            )
-            homes.cos_of[pid] = p["career_os_user_id"]
+        selected_id = selected.user_id if selected and selected.user_id != account.user_id else None
+        await homes.include({owner} if owner else set(), selected_id)
         return homes
+
+    async def include(self, owners: set[str], workspace: UUID | None = None) -> None:
+        owners = owners.difference(self.by_cos)
+        if not owners and (workspace is None or workspace in self.cos_of):
+            return
+        async with self.svc.tx(self.account) as conn:
+            rows = await conn.fetch(
+                "select id,name,career_os_user_id from app.account_workspaces()"
+                " where career_os_user_id=any($1::text[]) or id=$2",
+                list(owners),
+                workspace,
+            )
+        for row in rows:
+            owner = row["career_os_user_id"]
+            if owner:
+                home = Principal(row["id"], row["name"], self.account.expires_at)
+                self.by_cos[owner] = home
+                self.cos_of[home.user_id] = owner
 
     def of(self, cos_user_id: str | None) -> Principal | None:
         """The home of a Career-OS user's applications, if it exists yet."""
         if not cos_user_id:
-            return self.account
+            return None
         return self.by_cos.get(cos_user_id)
+
+    def scoped_owner(self, selected: Principal, requested: str | None) -> str | None:
+        # Admin Me can browse the owners granted by its upstream token. An unmapped
+        # delegated workspace must never fall back to that all-users view.
+        if selected.user_id == self.account.user_id and self.kind in ("admin", "super_admin"):
+            return requested
+        owner = self.cos_of.get(selected.user_id)
+        if not owner or (requested is not None and requested != owner):
+            raise HTTPException(404, "HubRuby user not found in this workspace")
+        return owner
 
     async def make(self, cos_user: dict[str, Any]) -> Principal:
         """The home of a Career-OS user's applications, its profile made on first use."""
         cos_id = str(cos_user.get("id") or "")
+        await self.include({cos_id})
         found = self.of(cos_id)
         if found is not None:
             return found
@@ -328,11 +401,14 @@ async def search(
     svc: SvcDep,
     account: AccountDep,
     user: UserDep,
-    user_id: str | None = Query(default=None, pattern=COS_ID),
+    user_id: str | None = Query(default=None, pattern=OWNER_ID),
     q: str | None = Query(default=None, max_length=200),
     stage: Literal["applied", "interview", "offer", "rejected"] | None = None,
-    cursor: str | None = Query(default=None, max_length=200),
-    limit: int = Query(default=25, ge=1, le=50),
+    cursor: str | None = Query(default=None, max_length=8192),
+    limit: int | None = Query(default=None, ge=1, le=50),
+    include_board: bool = False,
+    view: Literal["board"] | None = None,
+    list_id: str | None = Query(default=None, pattern=COS_ID),
 ) -> dict[str, Any]:
     """The Career-OS applications the link reads (company, role, stage, whose), each marked
     with whether it was pulled here and whether it changed in Career-OS since. Switched to a
@@ -341,47 +417,129 @@ async def search(
     client = client_of(svc)
     async with svc.tx(account) as conn:
         token = await token_of(svc, conn, account.user_id)
-    homes = await Homes.load(svc, account)
-    if user is not account:
-        user_id = homes.cos_of.get(user.user_id) or user_id
+    homes = await Homes.load(svc, account, user)
+    user_id = homes.scoped_owner(user, user_id)
+    if view == "board":
+        from copilot_api.tracker_pages import grouped
+
+        if stage or (limit is not None and limit > 25):
+            raise HTTPException(422, "Board pages accept a list and a limit of at most 25")
+        return await grouped(svc, homes, user, token, user_id, q, list_id, cursor, limit or 12)
+    if list_id:
+        raise HTTPException(422, "A list requires the board view")
+    limit = limit or 25
     params = {k: v for k, v in (("user_id", user_id), ("q", q), ("stage", stage),
                                 ("cursor", cursor)) if v}  # fmt: skip
     params["limit"] = str(limit)
+    if include_board:
+        params["include_board"] = "true"
     try:
         found = await client.search(token, params)
     except CareerOsError as e:
-        raise await remote_failed(svc, account, e) from e
-    raws = [r for r in (obj(e) for e in cast(list[object], found.get("items") or [])) if r]
-    # What was pulled, from each home the results belong to.
+        raise await remote_failed(svc, account, e, token) from e
+    board = TrackerBoard.from_provider(found.get("board")) if include_board else None
+    list_ids: set[str] = {entry.id for entry in board.lists} if board else set()
+    raws = [obj(e) for e in cast(list[object], found.get("items") or [])]
+    if any(
+        not obj(r.get("user")).get("id") or (user_id and obj(r.get("user")).get("id") != user_id)
+        for r in raws
+    ):
+        raise HTTPException(502, "HubRuby returned an application outside the requested owner")
+    await require_same_link(svc, account, token)
+    # Inspect only linked records on this page, in their owning workspaces.
+    await homes.include({str(obj(r.get("user"))["id"]) for r in raws})
+    page_ids = [str(raw.get("id")) for raw in raws]
     pulled: dict[tuple[UUID, str], Any] = {}
     wanted = {h.user_id: h for r in raws if (h := homes.of(obj(r.get("user")).get("id")))}
     for home in wanted.values():
         async with svc.tx(home) as conn:
             for r in await conn.fetch(
-                "select id, career_os_application_id, career_os_hash, pulled_at"
-                " from app.applications where career_os_application_id is not null"
+                "select a.id, career_os_application_id, career_os_hash, pulled_at, updated_at,"
+                " career_os_baseline as baseline, career_os_stage_override, company, role, stage,"
+                " p.board_id as tracker_board_id, p.list_id as tracker_list_id"
+                " from app.applications a"
+                " left join app.tracker_placements p on p.application_id=a.id"
+                " where career_os_application_id = any($1::text[])",
+                page_ids,
             ):
                 pulled[(home.user_id, r["career_os_application_id"])] = r
     items: list[dict[str, Any]] = []
     for raw in raws:
-        item: dict[str, Any] = {k: raw.get(k) for k in (
-            "id", "company", "role", "stage", "source_site", "url", "created_at", "updated_at",
-            "resume")}  # fmt: skip
-        item["user"] = user_out(obj(raw.get("user"))) if raw.get("user") else None
         home = homes.of(obj(raw.get("user")).get("id"))
-        item["profile_id"] = None if home is None else str(home.user_id)
         here = None if home is None else pulled.get((home.user_id, str(raw.get("id"))))
-        item["pulled"] = (
-            None
-            if here is None
-            else {
-                "application_id": str(here["id"]),
-                "pulled_at": here["pulled_at"].isoformat(),
-                "changed": here["career_os_hash"] != raw.get("content_hash"),
-            }
+        items.append(summary_out(raw, home, here, board, list_ids, include_board))
+    result = {"items": items, "next_cursor": found.get("next_cursor")}
+    if include_board:
+        result["board"] = board.model_dump() if board else None
+    return result
+
+
+def summary_out(
+    raw: dict[str, Any],
+    home: Principal | None,
+    here: Any,
+    board: TrackerBoard | None,
+    list_ids: set[str],
+    include_board: bool = True,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {k: raw.get(k) for k in (
+        "id", "company", "role", "stage", "source_site", "url", "created_at", "updated_at",
+        "resume")}  # fmt: skip
+    item["user"] = user_out(obj(raw.get("user"))) if raw.get("user") else None
+    item["profile_id"] = None if home is None else str(home.user_id)
+    if include_board:
+        source_list = raw.get("board_list_id")
+        item["board_list_id"] = (
+            source_list if isinstance(source_list, str) and source_list in list_ids else None
         )
-        items.append(item)
-    return {"items": items, "next_cursor": found.get("next_cursor")}
+    item["pulled"] = None
+    if here is not None:
+        tracker = _merge_source(here, {k: item[k] for k in ("company", "role", "stage")})
+        if include_board:
+            placement = stored_placement(here)
+            valid = (
+                placement
+                and board
+                and placement["board_id"] == board.id
+                and placement["list_id"] in list_ids
+            )
+            tracker["tracker_placement"] = placement if valid else None
+        item["pulled"] = {
+            "application_id": str(here["id"]),
+            "pulled_at": here["pulled_at"].isoformat(),
+            "changed": here["career_os_hash"] != raw.get("content_hash")
+            or bool(obj(here["baseline"]).get("resume_pending")),
+            "tracker": tracker,
+        }
+    return item
+
+
+async def authorize_tracker_destination(
+    svc: Services, account: Principal, user: Principal, placement: TrackerPlacement
+) -> tuple[BoardList, dict[str, Any]]:
+    """Validate the linked actor's current board and the selected workspace's live grant."""
+    client = client_of(svc)
+    async with svc.tx(account) as conn:
+        token = await token_of(svc, conn, account.user_id)
+        link = await conn.fetchrow(
+            "select hub_link_id,token_enc from app.integrations where provider=$1", PROVIDER
+        )
+    homes = await Homes.load(svc, account, user)
+    owner = homes.scoped_owner(user, None)
+    params = {"include_board": "true", "limit": "1"}
+    if owner:
+        params["user_id"] = owner
+    try:
+        result = await client.search(token, params)
+    except CareerOsError as e:
+        raise await remote_failed(svc, account, e, token) from e
+    await require_same_link(svc, account, token)
+    board = TrackerBoard.from_provider(result.get("board"))
+    if board and board.id == placement.board_id and link:
+        for entry in board.lists:
+            if entry.id == placement.list_id:
+                return entry, dict(link)
+    raise HTTPException(409, "That HubRuby board or list changed. Refresh the tracker.")
 
 
 @router.get("/career-os/applications/{cos_id}/status")
@@ -402,7 +560,7 @@ async def status(cos_id: str, svc: SvcDep, account: AccountDep, user: UserDep) -
     try:
         detail = await client.application(token, cos_id)
     except CareerOsError as e:
-        raise await remote_failed(svc, account, e) from e
+        raise await remote_failed(svc, account, e, token) from e
     return {
         "changed": detail.get("content_hash") != row["career_os_hash"],
         "pulled_at": row["pulled_at"].isoformat(),
@@ -422,99 +580,313 @@ def _check_id(cos_id: str) -> None:
         raise HTTPException(422, "not a HubRuby application id")
 
 
+@router.post("/career-os/applications/{cos_id}/open")
+async def open_application(
+    cos_id: str,
+    body: OpenApplication,
+    svc: SvcDep,
+    account: AccountDep,
+    user: UserDep,
+) -> dict[str, Any]:
+    """Prepare a live tracker row in its owner's local workspace, retaining local edits."""
+    return await _materialize(
+        cos_id,
+        svc,
+        account,
+        selected=user,
+        expected_owner=body.user_id,
+        include_materials=body.include_materials,
+        company_hint=body.company_hint,
+    )
+
+
 @router.post("/career-os/applications/{cos_id}/pull")
 async def pull(cos_id: str, svc: SvcDep, account: AccountDep) -> dict[str, Any]:
-    """Copy one Career-OS application here with its JD and its resume version (or base
-    resume), or pull it again: the pulled fields, JD and resume are replaced, the application
-    keeps its id, interviews and a still-valid pairing. It goes to its Career-OS user's home
-    (the account, or that user's profile, made now if needed), whichever profile is switched
-    to; the response names it (`profile_id`)."""
+    """Older clients explicitly replace the copy with the provider's current fields."""
+    return await _materialize(cos_id, svc, account)
+
+
+def _fingerprint(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
+
+
+def _merge_source(row: Any, incoming: dict[str, Any]) -> dict[str, Any]:
+    """Use the provider value only while the local field still matches its prior source."""
+    baseline = row["baseline"]
+    # Old clients recorded the import time and the last local edit, but no per-field
+    # baseline. An untouched legacy copy can safely follow upstream in full.
+    if baseline is None and row["updated_at"] <= row["pulled_at"]:
+        merged = incoming
+    else:
+        merged = {
+            k: v if baseline and baseline.get(k) == _fingerprint(row[k]) else row[k]
+            for k, v in incoming.items()
+        }
+    if row["career_os_stage_override"] and "stage" in incoming:
+        return {**merged, "stage": row["stage"]}
+    return merged
+
+
+async def verified_summary(
+    client: CareerOsClient, token: str, source: str, owner: str, hint: str | None
+) -> dict[str, Any] | None:
+    """An exact owner and source match from a fresh read; the display hint grants no authority."""
+    result = await client.board_lookup(token, [source], owner, hint)
+    rows = result.get("items")
+    if not isinstance(rows, list):
+        raise CareerOsError(502, "HubRuby returned an invalid application lookup")
+    for value in cast(list[Any], rows):
+        row = obj(value)
+        if row.get("id") != source:
+            continue  # Older providers ignore the requested ID and return one ordinary search page.
+        if obj(row.get("user")).get("id") != owner:
+            raise CareerOsError(404, "HubRuby application not found for this owner")
+        if row.get("content_hash"):
+            return {"application": row, "user": row["user"], "content_hash": row["content_hash"]}
+    return None
+
+
+async def read_application(
+    client: CareerOsClient,
+    token: str,
+    source: str,
+    owner: str | None,
+    include_materials: bool,
+    hint: str | None,
+) -> tuple[dict[str, Any], bool]:
+    if owner and not include_materials:
+        try:
+            summary = await verified_summary(client, token, source, owner, hint)
+        except CareerOsError as exc:
+            if exc.status < 500:
+                raise
+        else:
+            if summary:
+                return summary, True
+    try:
+        return await client.application(token, source), False
+    except CareerOsError as exc:
+        if exc.status < 500 or not owner or not include_materials:
+            raise
+        # Older providers may fail while reading optional document text inside the full-detail
+        # request. A separately authorized source summary still lets the role open.
+        summary = await verified_summary(client, token, source, owner, hint)
+        if summary is None:
+            raise
+        return summary, True
+
+
+async def _materialize(
+    cos_id: str,
+    svc: Services,
+    account: Principal,
+    *,
+    selected: Principal | None = None,
+    expected_owner: str | None = None,
+    include_materials: bool = True,
+    company_hint: str | None = None,
+) -> dict[str, Any]:
     _check_id(cos_id)
     client = client_of(svc)
     async with svc.tx(account) as conn:
         token = await token_of(svc, conn, account.user_id)
+    homes = await Homes.load(svc, account, selected, expected_owner)
+    observed = None
+    pending = False
+    if selected is not None:
+        homes.scoped_owner(selected, expected_owner)
+        known = homes.of(expected_owner)
+        if known is not None:
+            async with svc.tx(known) as conn:
+                previous = await conn.fetchrow(
+                    "select career_os_hash, career_os_baseline from app.applications"
+                    " where career_os_application_id=$1",
+                    cos_id,
+                )
+                if previous:
+                    observed = previous["career_os_hash"]
+                    pending = bool(obj(previous["career_os_baseline"]).get("resume_pending"))
+    # Every path rechecks the live owner's grant before using a saved row.
     try:
-        detail = await client.application(token, cos_id)
-        try:
-            app = PulledApplication.model_validate(detail.get("application") or {})
-        except ValidationError as e:
-            raise CareerOsError(502, "HubRuby sent an application this app cannot store") from e
-        version = (
-            detail.get("resume_version") if isinstance(detail.get("resume_version"), dict) else None
+        detail, summary_only = await read_application(
+            client, token, cos_id, expected_owner, include_materials, company_hint
         )
-        base = detail.get("base_resume") if isinstance(detail.get("base_resume"), dict) else None
-        file: ResumeFile | None = None
-        if version is not None and version.get("file"):
-            file = await client.resume_file(token, cos_id)
-            if file is not None and file.content_type not in FILE_TYPES:
-                file = None
+        app = PulledApplication.model_validate(bounded_application(obj(detail.get("application"))))
+    except ValidationError as e:
+        raise HTTPException(502, "HubRuby sent an application this app cannot store") from e
     except CareerOsError as e:
-        raise await remote_failed(svc, account, e) from e
-    if app.id != cos_id:
-        raise HTTPException(502, "HubRuby sent another application than the one asked for")
-    homes = await Homes.load(svc, account)
-    user = await homes.make(obj(detail.get("user")))
-    uid = user.user_id
-    jd = str(obj(detail.get("job_description")).get("text") or "")[:50_000]
-    stage = app.stage if app.stage in STAGES else "applied"
+        raise await remote_failed(svc, account, e, token) from e
+    owner = obj(detail.get("user"))
+    if app.id != cos_id or not owner.get("id"):
+        raise HTTPException(502, "HubRuby returned an unexpected application or owner")
+    if expected_owner is not None and owner["id"] != expected_owner:
+        raise HTTPException(404, "HubRuby application not found for this owner")
     content_hash = str(detail.get("content_hash") or "")
-    extract: tuple[UUID, str] | None = None
+    if not content_hash:
+        raise HTTPException(502, "HubRuby did not identify the application revision")
+    version = obj(detail.get("resume_version"))
+    base = obj(detail.get("base_resume"))
+    file: ResumeFile | None = None
+    include_materials = include_materials and not summary_only
+    file_pending = not include_materials
+    if (
+        include_materials
+        and version.get("file")
+        and (selected is None or observed != content_hash or pending)
+    ):
+        try:
+            file = await client.resume_file(token, cos_id)
+        except CareerOsError as e:
+            if e.status < 500 and e.status not in (413, 415, 429):
+                raise await remote_failed(svc, account, e, token) from e
+        else:
+            if file is None:
+                # A missing file and a withdrawn owner grant can both return 404.
+                # Recheck the role itself before saving anything from its earlier response.
+                try:
+                    latest = await client.application(token, cos_id)
+                except CareerOsError as e:
+                    raise await remote_failed(svc, account, e, token) from e
+                if (
+                    obj(latest.get("application")).get("id") != cos_id
+                    or obj(latest.get("user")).get("id") != owner["id"]
+                ):
+                    raise HTTPException(404, "HubRuby application not found for this owner")
+                if latest.get("content_hash") != content_hash:
+                    raise HTTPException(409, "The HubRuby application changed. Open it again.")
+        if file is not None and file.content_type not in FILE_TYPES:
+            file = None
+        file_pending = file is None
+    await require_same_link(svc, account, token)
+    user = await homes.make(owner)
+    uid = user.user_id
+    fields = {
+        "company": app.company,
+        "role": app.role,
+        "url": app.url,
+        "source_site": app.source_site,
+        "stage": app.stage if app.stage in STAGES else "applied",
+        "note": app.note,
+        "jd_text": str(obj(detail.get("job_description")).get("text") or "").replace("\x00", "")[
+            :50_000
+        ],
+    }
+    source_label = (
+        _label("HubRuby resume", version.get("created_at"))
+        if version
+        else _label("HubRuby base resume", base.get("updated_at"))
+    )
+    baseline = {k: _fingerprint(v) for k, v in fields.items()}
+    baseline["resume_label"] = _fingerprint(source_label)
     async with svc.tx(user) as conn:
-        existing = await conn.fetchval(
-            "select id from app.applications where career_os_application_id = $1 for update",
+        # Protect the first INSERT as well as an existing row. Shared user/admin
+        # windows can open the same source concurrently.
+        await conn.execute(
+            "select pg_advisory_xact_lock(hashtextextended($1,0))", f"hubruby-applications:{uid}"
+        )
+        existing = await conn.fetchrow(
+            "select id, career_os_hash, career_os_baseline as baseline, updated_at, pulled_at,"
+            " career_os_stage_override, company, role, url, source_site, stage, note, jd_text"
+            " from app.applications"
+            " where career_os_application_id=$1 for update",
             cos_id,
         )
+        if (
+            selected is not None
+            and existing is not None
+            and (
+                (
+                    existing["career_os_hash"] == content_hash
+                    and (
+                        not include_materials or not obj(existing["baseline"]).get("resume_pending")
+                    )
+                )
+                or (
+                    existing["career_os_hash"] != observed
+                    and existing["career_os_hash"] != content_hash
+                )
+            )
+        ):
+            # A newer concurrent open wins. Repeated opens do not enqueue work, fetch
+            # another résumé file, or replace a field the person edited in CoRuby.
+            if existing["baseline"] is None and existing["career_os_hash"] == content_hash:
+                await conn.execute(
+                    "update app.applications set career_os_baseline=$2::jsonb where id=$1",
+                    existing["id"],
+                    baseline,
+                )
+            out = await application_out(svc, conn, uid, existing["id"], detail=True)
+            assert out is not None
+            return {**out, "profile_id": str(uid)}
+        if selected is not None and existing is None and observed is not None:
+            raise HTTPException(409, "The local application changed. Open it again.")
+        prior: dict[str, str] | None = None
         if existing is None:
             app_id = uuid7()
             await conn.execute(
-                "insert into app.applications (id, user_id, company, role, url, source_site,"
-                " stage, note, jd_text, career_os_application_id, career_os_hash, pulled_at)"
-                " values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())",
-                app_id, uid, app.company, app.role, app.url, app.source_site, stage, app.note,
-                jd, cos_id, content_hash,
-            )  # fmt: skip
-        else:
-            app_id = existing
-            await conn.execute(
-                "update app.applications set company = $2, role = $3, url = $4,"
-                " source_site = $5, stage = $6, note = $7, jd_text = $8, career_os_hash = $9,"
-                " pulled_at = now(), updated_at = now() where id = $1",
-                app_id, app.company, app.role, app.url, app.source_site, stage, app.note, jd,
+                "insert into app.applications (id,user_id,company,role,url,source_site,stage,note,"
+                " jd_text,career_os_application_id,career_os_hash,pulled_at)"
+                " values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,now())",
+                app_id,
+                uid,
+                *fields.values(),
+                cos_id,
                 content_hash,
-            )  # fmt: skip
-        if version is not None:
-            extract = await _pull_resume(
-                svc, conn, uid, app_id, "tailored", f"resume_version:{version.get('id')}",
-                _label("HubRuby resume", version.get("created_at")),
-                str(version.get("text") or ""), file,
-            )  # fmt: skip
-        elif base is not None and str(base.get("text") or "").strip():
-            # The Career-OS base resume: the home's base if it has none (or its base is an
-            # earlier copy of the same), otherwise this application's own version, so a base
-            # made here is never overwritten. Each Career-OS user has its own home, so one
-            # user's base never meets another's.
-            mine = await conn.fetchrow(
-                "select id, career_os_ref from app.resume_versions where kind = 'base'"
             )
-            ref = "base:career-os"
-            kind = "base" if mine is None or mine["career_os_ref"] == ref else "tailored"
-            extract = await _pull_resume(
-                svc, conn, uid, app_id, kind, ref,
-                _label("HubRuby base resume", base.get("updated_at")),
-                str(base["text"]), None,
-            )  # fmt: skip
-        await enqueue_packs(svc, conn, uid, app_id)
+        else:
+            app_id = existing["id"]
+            if summary_only:
+                # A summary cannot withdraw a richer document or note. Keep both their values
+                # and original fingerprints so a later full read can still merge local edits.
+                previous_baseline = obj(existing["baseline"])
+                for name in ("note", "jd_text", "resume_label"):
+                    if name in fields:
+                        fields[name] = existing[name]
+                    if name in previous_baseline:
+                        baseline[name] = previous_baseline[name]
+                    else:
+                        baseline.pop(name, None)
+            if selected is not None:
+                fields = _merge_source(existing, fields)
+                prior = cast(dict[str, str] | None, existing["baseline"]) or {}
+            await conn.execute(
+                "update app.applications set company=$2,role=$3,url=$4,source_site=$5,stage=$6,"
+                " note=$7,jd_text=$8,career_os_hash=$9,pulled_at=now(),updated_at=now(),"
+                " career_os_stage_override=career_os_stage_override and $10 where id=$1",
+                app_id,
+                *fields.values(),
+                content_hash,
+                selected is not None,
+            )
+        # Retain the last usable document/pairing when only an optional attachment fails.
+        old_resume = obj(existing["baseline"]).get("resume_id", "") if existing else ""
+        resume = None
+        if include_materials and not (file_pending and old_resume):
+            try:
+                resume = await _sync_application_resume(
+                    svc, conn, uid, app_id, version, base, file, source_label, prior
+                )
+            except ResumeStorageUnavailable:
+                file_pending = True
+        baseline["resume_id"] = str(resume[0]) if resume else old_resume if file_pending else ""
+        if file_pending:
+            baseline["resume_pending"] = "1"
+        if summary_only:
+            baseline["detail_pending"] = "1"
+        await conn.execute(
+            "update app.applications set career_os_baseline=$2::jsonb where id=$1", app_id, baseline
+        )
+        if include_materials:
+            await enqueue_packs(svc, conn, uid, app_id)
+        if resume and resume[1]:
+            await svc.extract_resume(conn, uid, resume[0], resume[1])
         out = await application_out(svc, conn, uid, app_id, detail=True)
-        if extract is not None:
-            await svc.extract_resume(conn, uid, *extract)
     async with svc.tx(account) as conn:
         await conn.execute(
-            "update app.integrations set last_sync_at = now() where provider = $1", PROVIDER
+            "update app.integrations set last_sync_at=now() where provider=$1", PROVIDER
         )
     assert out is not None
-    out["pulled"] = "new" if existing is None else "again"
-    out["profile_id"] = str(uid)
-    return out
+    return {**out, "pulled": "new" if existing is None else "again", "profile_id": str(uid)}
 
 
 def _label(prefix: str, when: object) -> str:
@@ -522,12 +894,58 @@ def _label(prefix: str, when: object) -> str:
     return f"{prefix} ({day})" if day else prefix
 
 
+async def _sync_application_resume(
+    svc: Services, conn: Conn, uid: UUID, app_id: UUID, version: dict[str, Any],
+    base: dict[str, Any], file: ResumeFile | None, label: str, prior: dict[str, str] | None,
+) -> tuple[UUID, str | None] | None:  # fmt: skip
+    if prior is not None:
+        # Editing an imported document converts its existing version to a local source.
+        # Keep that document even if HubRuby now offers another version or falls back to its base.
+        if "resume_id" in prior:
+            previous = prior["resume_id"]
+            local = await conn.fetchval(
+                "select id from app.resume_versions where id=$1 and source<>'career_os' for share",
+                UUID(previous) if previous else None,
+            )
+        else:
+            # Legacy imports lack a tracked source ID. Preserve an existing local auto-pairing.
+            local = await conn.fetchval(
+                "select v.id from app.applications a join app.resume_versions v "
+                "on v.id=app.paired_resume(a.id) where a.id=$1 and a.resume_version_id is null "
+                "and v.source<>'career_os' for share of v",
+                app_id,
+            )
+        if local:
+            return local, None
+    old_label = None if prior is None else prior.get("resume_label", "")
+    if version:
+        return await _pull_resume(
+            svc,
+            conn,
+            uid,
+            app_id,
+            "tailored",
+            f"resume_version:{version.get('id')}",
+            label,
+            str(version.get("text") or ""),
+            file,
+            old_label,
+        )
+    if not str(base.get("text") or "").strip():
+        return None
+    mine = await conn.fetchrow("select career_os_ref from app.resume_versions where kind='base'")
+    ref = "base:career-os"
+    kind = "base" if mine is None or mine["career_os_ref"] == ref else "tailored"
+    return await _pull_resume(
+        svc, conn, uid, app_id, kind, ref, label, str(base["text"]), None, old_label
+    )
+
+
 async def _pull_resume(
     svc: Services, conn: Conn, uid: UUID, app_id: UUID, kind: str, ref: str, label: str,
-    text: str, file: ResumeFile | None,
-) -> tuple[UUID, str] | None:  # fmt: skip
-    """Write the pulled resume into this application's pulled version (or the base), sealed.
-    Returns what to extract, or None when nothing changed."""
+    text: str, file: ResumeFile | None, old_label_hash: str | None = None,
+) -> tuple[UUID, str | None] | None:  # fmt: skip
+    """Return the selected local ID and the content hash that needs extraction, if any."""
     if not text.strip() and file is None:
         return None
     sha = (resumes.sha256_text(text) if text.strip()
@@ -535,16 +953,22 @@ async def _pull_resume(
     file_sha = hashlib.sha256(file.body).hexdigest() if file is not None else None
     if kind == "base":
         current = await conn.fetchrow(
-            "select id,content_sha256,file_sha256,source from app.resume_versions "
+            "select id,label,content_sha256,file_sha256,source from app.resume_versions "
             "where kind='base' for update"
         )
     else:
         current = await conn.fetchrow(
-            "select id,content_sha256,file_sha256,source from app.resume_versions"
+            "select id,label,content_sha256,file_sha256,source from app.resume_versions"
             " where application_id = $1 and career_os_ref is not null"
             " order by created_at desc limit 1 for update",
             app_id,
         )
+    if (
+        current is not None
+        and old_label_hash is not None
+        and _fingerprint(current["label"]) != old_label_hash
+    ):
+        label = current["label"]
     version = current["id"] if current is not None else uuid7()
     if (
         current is not None
@@ -558,7 +982,7 @@ async def _pull_resume(
             label,
             ref,
         )
-        return None
+        return version, None
     sealed, key_version = await svc.crypto.encrypt(conn, uid, "resume_versions", str(version), text)
     file_key = name_enc = file_type = None
     if file is not None:
@@ -571,7 +995,11 @@ async def _pull_resume(
         # Revision objects are immutable: never overwrite a file pinned by older history.
         file_key = resume_file_key(uid, version) + "/" + str(uuid7())
         file_type = file.content_type
-        await svc.store.put(file_key, body, "application/octet-stream")
+        try:
+            await svc.store.put(file_key, body, "application/octet-stream")
+        except Exception as exc:
+            # Only the optional object write can degrade. Database and crypto failures propagate.
+            raise ResumeStorageUnavailable from exc
     now = datetime.now(UTC)
     if current is None:
         await conn.execute(

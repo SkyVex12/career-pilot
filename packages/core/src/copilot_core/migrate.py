@@ -54,6 +54,48 @@ def load_migrations(directory: Path) -> list[Migration]:
     return migrations
 
 
+async def _renumber_tracker_preview(
+    conn: asyncpg.Connection,
+    migrations: list[Migration],
+    applied: dict[str, dict[str, str]],
+    *,
+    status_only: bool,
+) -> None:
+    """Recognize exact Tracker receipt names displaced by main's audit and connector migrations."""
+    by_name = {migration.name: migration for migration in migrations}
+    updated = applied.copy()
+    moves: list[tuple[str, str, str]] = []
+    for name, old_versions in (
+        ("0068_tracker_placements", ("0063", "0064", "0065")),
+        ("0067_hubruby_application_baseline", ("0062", "0063", "0064")),
+    ):
+        current = by_name.get(name)
+        if current is None:
+            continue
+        suffix = name.split("_", 1)[1]
+        for version in old_versions:
+            old_name = f"{version}_{suffix}"
+            previous = updated.get(version)
+            if previous is None or previous["name"] != old_name:
+                continue
+            if previous["checksum"] != current.checksum or current.version in updated:
+                raise SystemExit(f"Cannot safely renumber previously applied migration {old_name}")
+            moves.append((current.version, name, version))
+            del updated[version]
+            updated[current.version] = {**previous, "name": name, "version": current.version}
+    if not moves:
+        return
+    if not status_only:
+        # The caller holds the ordinary migration advisory lock. Update only receipts, retaining
+        # their original checksums/timestamps. All aliases are validated before writing anything.
+        async with conn.transaction():
+            await conn.executemany(
+                "update public.schema_migrations set version=$1, name=$2 where version=$3", moves
+            )
+    applied.clear()
+    applied.update(updated)
+
+
 async def apply(database_url: str, directory: Path, *, status_only: bool = False) -> list[str]:
     """Apply pending migrations; return the names of those applied (or pending)."""
     migrations = load_migrations(directory)
@@ -71,11 +113,12 @@ async def apply(database_url: str, directory: Path, *, status_only: bool = False
             """
         )
         applied = {
-            r["version"]: r
+            r["version"]: dict(r)
             for r in await conn.fetch(
                 "select version, name, checksum from public.schema_migrations"
             )
         }
+        await _renumber_tracker_preview(conn, migrations, applied, status_only=status_only)
         done: list[str] = []
         for m in migrations:
             row = applied.get(m.version)

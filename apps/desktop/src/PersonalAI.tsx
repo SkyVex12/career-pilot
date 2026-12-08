@@ -357,7 +357,7 @@ export function McpWorkspace({ context = profileContext, onBackToWork, onOpenWor
             <span className="mcp-row-text"><strong>Connect a work laptop</strong></span><Icon name="chevronRight" size={15}/>
           </button>
         </section>}
-        <section className="mcp-private-briefs" aria-label="Private briefs">
+        <section className="mcp-private-briefs" aria-label="Private briefs" data-tour="mcp-briefs">
           <h2>Private briefs</h2>
           <div className="mcp-brief-actions">
             <button type="button" className="mcp-brief-entry" onClick={e => openBrief("prepare", e.currentTarget)}>

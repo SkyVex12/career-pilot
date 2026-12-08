@@ -2,6 +2,8 @@
 and pull on demand, pull again after a change, disconnect on both sides. Career-OS is a fake
 answering with the contract fixture's shapes (copilot_api.testing.FakeCareerOs)."""
 
+import asyncio
+import copy
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -10,6 +12,8 @@ from typing import Any
 import pytest
 
 from copilot_api.testing import Api, FakeCareerOs
+from copilot_api.tracker_pages import lookup_batches
+from copilot_core.careeros import CareerOsError
 from copilot_core.teststack import MIGRATIONS
 
 pytestmark = pytest.mark.stack
@@ -399,3 +403,1307 @@ async def test_legacy_import_labels_upgrade_without_reimport_or_changing_user_la
         assert resumes["base"]["label"] == "Career-OS resume (2026-10-01)"
         assert resumes["versions"][0]["label"] == expected
         assert resumes["versions"][0]["revision_id"] == str(current_revision)
+
+
+async def test_live_tracker_lists_pages_without_copying_then_opens_the_selected_owner(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers, "a1")
+    path = "/v1/career-os/applications"
+    first = (await api.client.get(path, headers=headers, params={"limit": 1})).json()
+    second = (
+        await api.client.get(
+            path, headers=headers, params={"limit": 1, "cursor": first["next_cursor"]}
+        )
+    ).json()
+    assert second["next_cursor"] is None
+    rows = {r["user"]["id"]: r for r in first["items"] + second["items"]}
+    assert set(rows) == {"u1", "u2"}
+    assert all(r["pulled"] is None for r in rows.values())
+    assert not any("/applications/" in call for call in fake.calls)
+    assert (await api.client.get("/v1/applications", headers=headers)).json()["applications"] == []
+    assert api.jobs.sent == []
+
+    route = path + "/app_other_1/open"
+    assert (
+        await api.client.post(route, headers=headers, json={"user_id": "u1"})
+    ).status_code == 404
+    opened = await api.client.post(route, headers=headers, json={"user_id": "u2"})
+    assert opened.status_code == 200, opened.text
+    one = opened.json()
+    assert one["company"] == "Initech"
+    assert (await api.client.get("/v1/applications", headers=headers)).json()["applications"] == []
+    selected = {**headers, "x-copilot-profile": one["profile_id"]}
+    visible = (await api.client.get(path, headers=selected)).json()["items"]
+    assert [(r["id"], r["pulled"]["application_id"]) for r in visible] == [
+        ("app_other_1", one["id"])
+    ]
+    assert (
+        await api.client.get(path, headers=selected, params={"user_id": "u1"})
+    ).status_code == 404
+    other = await api.client.post(
+        path + "/app_acme_1/open", headers=selected, json={"user_id": "u1"}
+    )
+    assert other.status_code == 404
+    fake.admin_users["a1"] = ["u1"]
+    assert (
+        await api.client.post(route, headers=headers, json={"user_id": "u2"})
+    ).status_code == 404
+
+
+async def test_tracker_open_merges_source_changes_and_preserves_local_notes_pairing_and_labels(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    catalog = "/v1/career-os/applications"
+    route = catalog + "/app_acme_1/open"
+    owner = {"user_id": "u1"}
+    first = await api.client.post(route, headers=h, json=owner)
+    assert first.status_code == 200, first.text
+    row = first.json()
+    application_id, resume_id = row["id"], row["resume"]["version_id"]
+    assert len(api.take("resume.extract")) == 1
+    assert len(api.take("pack.build")) == 1
+    files = fake.calls.count("GET /applications/app_acme_1/resume-file")
+    again = await api.client.post(route, headers=h, json=owner)
+    assert again.json()["id"] == application_id
+    assert fake.calls.count("GET /applications/app_acme_1/resume-file") == files
+    assert api.jobs.sent == []
+
+    local_resume = await api.client.post(
+        "/v1/resumes", headers=h, json={"kind": "base", "text": "My local base"}
+    )
+    local_id = local_resume.json()["id"]
+    edited = await api.client.patch(
+        f"/v1/applications/{application_id}",
+        headers=h,
+        json={
+            "stage": "applied",
+            "note": "My private interview note",
+            "resume_version_id": local_id,
+        },
+    )
+    assert edited.status_code == 200
+    renamed = await api.client.patch(
+        f"/v1/resumes/{resume_id}", headers=h, json={"label": "My interview copy"}
+    )
+    assert renamed.status_code == 200
+    remote = fake.apps["u1"]["app_acme_1"]
+    remote["application"].update(
+        company="Acme Labs", role="Staff Engineer", note="Source note", stage="offer"
+    )
+    remote["job_description"]["text"] = "New responsibilities"
+    remote["resume_version"]["text"] += "\nNew project"
+    [projection] = (await api.client.get(catalog, headers=h)).json()["items"]
+    assert projection["pulled"]["changed"]
+    assert projection["pulled"]["tracker"] == {
+        "company": "Acme Labs",
+        "role": "Staff Engineer",
+        "stage": "applied",
+    }
+    refreshed = (await api.client.post(route, headers=h, json=owner)).json()
+    assert refreshed["id"] == application_id
+    assert (refreshed["company"], refreshed["role"], refreshed["jd_text"]) == (
+        "Acme Labs",
+        "Staff Engineer",
+        "New responsibilities",
+    )
+    assert (refreshed["stage"], refreshed["note"], refreshed["resume"]["version_id"]) == (
+        "applied",
+        "My private interview note",
+        local_id,
+    )
+    assert (
+        next(r for r in refreshed["versions"] if r["id"] == resume_id)["label"]
+        == "My interview copy"
+    )
+    assert not (await api.client.get(catalog, headers=h)).json()["items"][0]["pulled"]["changed"]
+    fake.down = True
+    assert (await api.client.get(catalog, headers=h)).status_code == 502
+    assert (await api.client.get(f"/v1/applications/{application_id}", headers=h)).json()[
+        "note"
+    ] == "My private interview note"
+    fake.down = False
+    del fake.apps["u1"]["app_acme_1"]
+    assert (await api.client.get(catalog, headers=h)).json()["items"] == []
+    assert (await api.client.post(route, headers=h, json=owner)).status_code == 404
+    assert (
+        await api.client.get(f"/v1/applications/{application_id}", headers=h)
+    ).status_code == 200
+
+
+async def test_tracker_open_follows_withdrawn_resume_without_losing_manual_pairing_or_history(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    remote = fake.apps["u1"]["app_acme_1"]
+    owner = {"user_id": "u1"}
+    route = "/v1/career-os/applications/app_acme_1/open"
+    first = (await api.client.post(route, headers=h, json=owner)).json()
+    original = first["resume"]["version_id"]
+    saved_version = remote["resume_version"]
+    remote["resume_version"] = None
+    remote["base_resume"] = {"text": "Current HubRuby base résumé", "updated_at": "2026-10-16"}
+    refreshed = (await api.client.post(route, headers=h, json=owner)).json()
+    assert refreshed["resume"]["kind"] == "base"
+    assert refreshed["resume"]["version_id"] != original
+    remote["base_resume"] = None
+    withdrawn = (await api.client.post(route, headers=h, json=owner)).json()
+    assert withdrawn["resume"] is None
+    history = (await api.client.get(f"/v1/resumes/{original}/revisions", headers=h)).json()
+    assert history["revisions"]
+    restored = await api.client.patch(
+        f"/v1/applications/{first['id']}", headers=h, json={"resume_version_id": original}
+    )
+    assert restored.json()["resume"]["manual"]
+    remote["application"]["stage"] = "offer"
+    manual = (await api.client.post(route, headers=h, json=owner)).json()
+    assert manual["resume"]["version_id"] == original
+    remote["resume_version"] = saved_version
+    await api.client.patch(
+        f"/v1/applications/{first['id']}", headers=h, json={"resume_version_id": "auto"}
+    )
+    again = (await api.client.post(route, headers=h, json=owner)).json()
+    assert again["resume"]["version_id"] == original
+    assert not again["resume"]["manual"]
+
+
+@pytest.mark.parametrize("use_base", [False, True])
+async def test_tracker_open_keeps_local_edits_to_the_previously_imported_resume(
+    api: Api,
+    fake: FakeCareerOs,
+    use_base: bool,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    remote = fake.apps["u1"]["app_acme_1"]
+    if use_base:
+        remote["resume_version"] = None
+        remote["base_resume"] = {"text": "Original base", "updated_at": "2026-10-01"}
+    route = "/v1/career-os/applications/app_acme_1/open"
+    owner = {"user_id": "u1"}
+    first = (await api.client.post(route, headers=h, json=owner)).json()
+    version = first["resume"]["version_id"]
+    resume_route = f"/v1/resumes/{version}"
+    edit = await api.client.patch(resume_route, headers=h, json={"text": "My edited résumé"})
+    assert edit.status_code == 200
+    if use_base:
+        remote["base_resume"]["text"] = "Replacement base from the source"
+    else:
+        tailored = remote["resume_version"]
+        assert tailored is not None
+        tailored["text"] = "Replacement tailored résumé from the source"
+    again = (await api.client.post(route, headers=h, json=owner)).json()
+    assert again["resume"]["version_id"] == version
+    assert again["resume"]["source"] == "text"
+    assert (await api.client.get(resume_route, headers=h)).json()["text"] == "My edited résumé"
+
+
+@pytest.mark.parametrize("locally_edited", [False, True])
+async def test_tracker_open_respects_legacy_copies_without_field_fingerprints(
+    api: Api,
+    fake: FakeCareerOs,
+    locally_edited: bool,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    old = await pull(api, h)
+    app_id = uuid.UUID(old["id"])
+    await api.admin.execute(
+        "update app.applications set career_os_baseline=null where id=$1", app_id
+    )
+    if locally_edited:
+        changed = await api.client.patch(
+            f"/v1/applications/{app_id}", headers=h, json={"role": "My interview title"}
+        )
+        assert changed.status_code == 200
+    remote = fake.apps["u1"]["app_acme_1"]["application"]
+    remote.update(company="New source company", role="New source role")
+    result = await api.client.post(
+        "/v1/career-os/applications/app_acme_1/open", headers=h, json={"user_id": "u1"}
+    )
+    assert result.status_code == 200, result.text
+    updated = result.json()
+    assert updated["id"] == old["id"]
+    if locally_edited:
+        assert (updated["company"], updated["role"]) == (old["company"], "My interview title")
+    else:
+        assert (updated["company"], updated["role"]) == ("New source company", "New source role")
+    assert (
+        await api.admin.fetchval(
+            "select jsonb_typeof(career_os_baseline) from app.applications where id=$1", app_id
+        )
+        == "object"
+    )
+
+
+async def test_live_tracker_accepts_the_upstream_opaque_owner_identifier(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    owner = "imported+alex@example.test"
+    fake.admin_users["a1"].append(owner)
+    fake.users[owner] = "Alex"
+    source = fake.apps["u3"].pop("app_hooli_1")
+    source["user"] = {"id": owner, "name": "Alex"}
+    fake.apps[owner] = {"app_hooli_1": source}
+    catalog = "/v1/career-os/applications"
+    [row] = (await api.client.get(catalog, headers=h, params={"user_id": owner})).json()["items"]
+    assert row["user"]["id"] == owner
+    opened = await api.client.post(
+        f"{catalog}/{row['id']}/open", headers=h, json={"user_id": owner}
+    )
+    assert opened.status_code == 200, opened.text
+
+
+async def test_live_tracker_unmapped_delegate_cannot_browse_admins_other_owners(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    opened = await pull(api, h, "app_other_1")
+    delegated = {**h, "x-copilot-profile": opened["profile_id"]}
+    # A local membership and its records survive disconnection of the upstream owner.
+    await api.admin.execute(
+        "delete from app.external_workspace_links where provider='career_os' and external_id='u2'"
+    )
+    assert (await api.client.get("/v1/applications", headers=delegated)).status_code == 200
+    before = len(fake.calls)
+    catalog = "/v1/career-os/applications"
+    assert (await api.client.get(catalog, headers=delegated)).status_code == 404
+    denied = await api.client.post(
+        catalog + "/app_acme_1/open", headers=delegated, json={"user_id": "u1"}
+    )
+    assert denied.status_code == 404
+    assert len(fake.calls) == before
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_live_tracker_drops_late_results_for_a_replaced_link(
+    api: Api,
+    fake: FakeCareerOs,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: bool,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    client = api.svc.career_os
+    assert client is not None
+    started, release = asyncio.Event(), asyncio.Event()
+    search = client.search
+
+    async def delayed(token: str, params: dict[str, str]) -> dict[str, Any]:
+        result = await search(token, params)
+        started.set()
+        await asyncio.wait_for(release.wait(), 10)
+        if refused:
+            raise CareerOsError(401, "Old token revoked")
+        return result
+
+    monkeypatch.setattr(client, "search", delayed)
+    catalog = "/v1/career-os/applications"
+    pending = asyncio.create_task(api.client.get(catalog, headers=h))
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        assert (await api.client.delete("/v1/career-os/connection", headers=h)).status_code == 204
+        await connect(api, fake, h, "u1")
+    finally:
+        release.set()
+    assert (await pending).status_code == 409
+    connection = (await api.client.get("/v1/career-os/connection", headers=h)).json()
+    assert connection["connected"]
+    assert connection["user"]["id"] == "u1"
+
+
+async def test_simultaneous_tracker_opens_share_one_local_application_and_one_set_of_work(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    uid, h = api.user()
+    await connect(api, fake, h)
+    api.process_accepted_work = False
+    route = "/v1/career-os/applications/app_acme_1/open"
+    results = await asyncio.gather(
+        *(api.client.post(route, headers=h, json={"user_id": "u1"}) for _ in range(2))
+    )
+    assert [r.status_code for r in results] == [200, 200]
+    assert results[0].json()["id"] == results[1].json()["id"]
+    assert (
+        await api.admin.fetchval("select count(*) from app.applications where user_id=$1", uid) == 1
+    )
+    assert (
+        await api.admin.fetchval("select count(*) from app.resume_versions where user_id=$1", uid)
+        == 1
+    )
+    jobs = await api.admin.fetch(
+        "select job_type from app.operations where user_id=$1 order by job_type", uid
+    )
+    assert [row["job_type"] for row in jobs] == ["pack.build", "resume.extract"]
+
+
+def board_for(fake: FakeCareerOs, actor: str) -> dict[str, Any]:
+    board = copy.deepcopy(fake.contract["search_board"]["response"]["board"])
+    board["id"] = "board_" + actor
+    fake.boards[actor] = board
+    return board
+
+
+async def board_page(api: Api, headers: dict[str, str], **params: Any) -> dict[str, Any]:
+    response = await api.client.get(
+        "/v1/career-os/applications", headers=headers, params={"include_board": "true", **params}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def test_tracker_board_exposes_ordered_empty_lists_and_safe_live_placement(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    # Old deployments omit the optional board; previous CoRuby clients see the original shape.
+    legacy = (await api.client.get("/v1/career-os/applications", headers=h)).json()
+    assert "board" not in legacy
+    assert "board_list_id" not in legacy["items"][0]
+    old_provider = await board_page(api, h)
+    assert old_provider["board"] is None
+    assert old_provider["items"][0]["board_list_id"] is None
+    board = board_for(fake, "u1")
+    board["lists"].reverse()
+    fake.board_lists["u1", "app_acme_1"] = "list_screen"
+    ordered = sorted(board["lists"], key=lambda entry: entry["position"])
+    page = await board_page(api, h)
+    assert page["board"] == {**board, "lists": ordered}
+    assert page["items"][0]["board_list_id"] == "list_screen"
+    empty = await board_page(api, h, q="unrelated role")
+    assert empty["board"] == page["board"]
+    assert empty["items"] == []
+    fake.board_lists["u1", "app_acme_1"] = "list_from_another_board"
+    assert (await board_page(api, h))["items"][0]["board_list_id"] is None
+    assert not any("/applications/" in call for call in fake.calls)
+    assert api.jobs.sent == []
+
+
+async def test_local_placement_survives_open_preserves_stage_and_falls_back_when_list_deleted(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    board = board_for(fake, "u1")
+    board["lists"].append(
+        {
+            **board["lists"][2],
+            "id": "list_onsite",
+            "title": "On-site interview",
+            "locked": False,
+            "position": 6,
+            "default_for_stages": [],
+        }
+    )
+    remote = fake.apps["u1"]["app_acme_1"]["application"]
+    fake.board_lists["u1", remote["id"]] = "list_screen"
+    open_route = "/v1/career-os/applications/app_acme_1/open"
+    opened = await api.client.post(open_route, headers=h, json={"user_id": "u1"})
+    assert opened.status_code == 200, opened.text
+    local = "/v1/applications/" + opened.json()["id"]
+    assert opened.json()["tracker_placement"] is None
+
+    # A prepared, untouched role follows the source's actual panel even between same-stage lists.
+    fake.board_lists["u1", remote["id"]] = "list_interview"
+    source = (await board_page(api, h))["items"][0]
+    assert source["board_list_id"] == "list_interview"
+    assert source["pulled"]["tracker"]["tracker_placement"] is None
+    marker = {"board_id": board["id"], "list_id": "list_onsite"}
+    edits = await api.client.patch(local, headers=h, json={"tracker_placement": marker})
+    assert edits.status_code == 200, edits.text
+    assert (edits.json()["tracker_placement"], edits.json()["stage"]) == (marker, "interview")
+    assert remote["stage"] == "interview"
+    remote["stage"] = "offer"
+    fake.board_lists["u1", remote["id"]] = "list_offer"
+    projected = (await board_page(api, h))["items"][0]
+    assert projected["board_list_id"] == "list_offer"
+    assert projected["pulled"]["tracker"]["tracker_placement"] == marker
+    assert projected["pulled"]["tracker"]["stage"] == "interview"
+    reopened = (await api.client.post(open_route, headers=h, json={"user_id": "u1"})).json()
+    assert (reopened["stage"], reopened["tracker_placement"]) == ("interview", marker)
+    keep = {"board_id": board["id"], "list_id": "list_screen"}
+    kept = (await api.client.patch(local, headers=h, json={"tracker_placement": keep})).json()
+    assert (kept["stage"], kept["tracker_placement"]) == ("interview", keep)
+    bad = await api.client.patch(
+        local, headers=h, json={"stage": "offer", "tracker_placement": keep}
+    )
+    assert bad.status_code == 422
+    assert remote["stage"] == "offer"
+    assert fake.board_lists["u1", remote["id"]] == "list_offer"
+
+    board["lists"] = [entry for entry in board["lists"] if entry["id"] != "list_screen"]
+    stale = await api.client.patch(local, headers=h, json={"tracker_placement": keep})
+    assert stale.status_code == 409
+    fallback = (await board_page(api, h))["items"][0]
+    assert fallback["board_list_id"] == "list_offer"
+    assert fallback["pulled"]["tracker"]["tracker_placement"] is None
+    fake.down = True
+    assert (await api.client.get(local, headers=h)).json()["tracker_placement"] == keep
+    manual = await api.client.patch(local, headers=h, json={"stage": "rejected"})
+    assert manual.status_code == 200
+    assert manual.json()["tracker_placement"] is None
+    assert manual.json()["stage"] == "rejected"
+    assert all(call.startswith("GET ") or call == "POST /link" for call in fake.calls)
+
+
+async def test_board_moves_are_scoped_to_the_actor_workspace_and_live_owner_grant(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, admin = api.user()
+    await connect(api, fake, admin, "a1")
+    admin_board = board_for(fake, "a1")
+    member_board = board_for(fake, "u2")
+    app = await pull(api, admin, "app_other_1")
+    delegated = {**admin, "x-copilot-profile": app["profile_id"]}
+    _, member = api.user()
+    await connect(api, fake, member, "u2")
+    assert (await api.client.get("/v1/profiles", headers=member)).status_code == 200
+    path = "/v1/applications/" + app["id"]
+    admin_marker = {"board_id": admin_board["id"], "list_id": "list_screen"}
+    member_marker = {"board_id": member_board["id"], "list_id": "list_screen"}
+
+    assert (await board_page(api, delegated))["board"]["id"] == admin_board["id"]
+    assert (await board_page(api, member))["board"]["id"] == member_board["id"]
+    wrong_workspace = await api.client.patch(
+        path, headers=admin, json={"tracker_placement": admin_marker}
+    )
+    assert wrong_workspace.status_code == 404
+    wrong_board = await api.client.patch(
+        path, headers=member, json={"tracker_placement": admin_marker}
+    )
+    assert wrong_board.status_code == 409
+    allowed = await api.client.patch(
+        path, headers=delegated, json={"tracker_placement": admin_marker}
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert (await api.client.get(path, headers=member)).json()["tracker_placement"] is None
+    personal = await api.client.patch(
+        path, headers=member, json={"tracker_placement": member_marker}
+    )
+    assert personal.status_code == 200, personal.text
+    assert (await api.client.get(path, headers=delegated)).json()[
+        "tracker_placement"
+    ] == admin_marker
+    for header, expected in (
+        (admin, admin_marker),
+        (delegated, admin_marker),
+        (member, member_marker),
+    ):
+        page = await board_page(api, header)
+        row = next(item for item in page["items"] if item["id"] == "app_other_1")
+        assert row["pulled"]["tracker"]["tracker_placement"] == expected
+
+    fake.admin_users["a1"] = ["u1"]
+    denied = await api.client.patch(
+        path, headers=delegated, json={"tracker_placement": admin_marker}
+    )
+    assert denied.status_code == 404
+    reset = await api.client.patch(path, headers=member, json={"tracker_placement": None})
+    assert reset.status_code == 200
+    assert reset.json()["tracker_placement"] is None
+    assert (await api.client.get(path, headers=delegated)).json()[
+        "tracker_placement"
+    ] == admin_marker
+
+
+async def test_create_directly_in_authorized_panel_sets_stage_and_preserves_unmapped_stage(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    board = board_for(fake, "u1")
+    base = {"company": "Local", "role": "Engineer", "jd_text": "Local description"}
+    for panel, supplied, expected in (
+        ("list_offer", {}, "offer"),
+        ("list_offer", {"stage": "offer"}, "offer"),
+        ("list_screen", {}, "applied"),
+        ("list_screen", {"stage": "rejected"}, "rejected"),
+    ):
+        placement = {"board_id": board["id"], "list_id": panel}
+        result = await api.client.post(
+            "/v1/applications",
+            headers=headers,
+            json={**base, **supplied, "tracker_placement": placement},
+        )
+        assert result.status_code == 201, result.text
+        row = result.json()
+        assert (row["tracker_placement"], row["stage"], row["career_os"]) == (
+            placement,
+            expected,
+            None,
+        )
+        saved = (await api.client.get("/v1/applications/" + row["id"], headers=headers)).json()
+        assert (saved["tracker_placement"], saved["stage"]) == (placement, expected)
+    assert all(call == "POST /link" or call.startswith("GET ") for call in fake.calls)
+
+
+async def test_create_in_delegated_panel_checks_local_write_access_and_current_upstream_owner(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    actor, admin = api.user()
+    await connect(api, fake, admin, "a1")
+    board = board_for(fake, "a1")
+    imported = await pull(api, admin, "app_other_1")
+    workspace = uuid.UUID(imported["profile_id"])
+    delegated = {**admin, "x-copilot-profile": str(workspace)}
+    member_id, member = api.user()
+    await connect(api, fake, member, "u2")
+    assert (await api.client.get("/v1/profiles", headers=member)).status_code == 200
+    placement = {"board_id": board["id"], "list_id": "list_screen"}
+    body = {
+        "company": "Local",
+        "role": "Engineer",
+        "jd_text": "Example",
+        "tracker_placement": placement,
+    }
+    saved = await api.client.post("/v1/applications", headers=delegated, json=body)
+    assert saved.status_code == 201, saved.text
+    assert saved.json()["tracker_placement"] == placement
+    path = "/v1/applications/" + saved.json()["id"]
+    assert (await api.client.get(path, headers=member)).json()["tracker_placement"] is None
+
+    # Keep the workspace owned while changing the linked admin to a viewer.
+    await api.admin.execute(
+        "update app.workspace_memberships set role='owner' where workspace_id=$1 and account_id=$2",
+        workspace,
+        member_id,
+    )
+    await api.admin.execute(
+        "update app.workspace_memberships set role='viewer'"
+        " where workspace_id=$1 and account_id=$2",
+        workspace,
+        actor,
+    )
+    denied = await api.client.post("/v1/applications", headers=delegated, json=body)
+    assert denied.status_code == 403, denied.text
+    await api.admin.execute(
+        "update app.workspace_memberships set role='editor'"
+        " where workspace_id=$1 and account_id=$2",
+        workspace,
+        actor,
+    )
+    fake.admin_users["a1"] = ["u1"]
+    revoked = await api.client.post("/v1/applications", headers=delegated, json=body)
+    assert revoked.status_code == 404, revoked.text
+    assert (
+        await api.admin.fetchval(
+            "select count(*) from app.applications where user_id=$1 and company='Local'", workspace
+        )
+        == 1
+    )
+
+
+async def test_create_rejects_stale_or_revoked_panel_before_creating_application_or_jobs(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from copilot_api.routes import career_os
+
+    uid, headers = api.user()
+    await connect(api, fake, headers)
+    board = board_for(fake, "u1")
+    placement = {"board_id": board["id"], "list_id": "list_offer"}
+    base = {
+        "company": "Local",
+        "role": "Engineer",
+        "jd_text": "Local description",
+        "resume_text": "Synthetic resume",
+        "tracker_placement": placement,
+    }
+    for changes, status in (
+        ({"stage": "rejected"}, 422),
+        ({"tracker_placement": {**placement, "list_id": "archived-panel"}}, 409),
+        ({"tracker_placement": {**placement, "board_id": "another-board"}}, 409),
+    ):
+        result = await api.client.post(
+            "/v1/applications", headers=headers, json={**base, **changes}
+        )
+        assert result.status_code == status, result.text
+
+    # A concurrent disconnect may occur between the provider read and the local write.
+    authorize = career_os.authorize_tracker_destination
+
+    async def disconnect_after_validation(*args: Any, **kwargs: Any) -> Any:
+        result = await authorize(*args, **kwargs)
+        await api.admin.execute(
+            "delete from app.integrations where user_id=$1 and provider='career_os'", uid
+        )
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(career_os, "authorize_tracker_destination", disconnect_after_validation)
+        result = await api.client.post("/v1/applications", headers=headers, json=base)
+        assert result.status_code == 409, result.text
+    await connect(api, fake, headers)
+    fake.revoked.update(fake.tokens)
+    rejected = await api.client.post("/v1/applications", headers=headers, json=base)
+    assert rejected.status_code == 409, rejected.text
+    assert not (await api.client.get("/v1/applications", headers=headers)).json()["applications"]
+    assert not await api.admin.fetchval(
+        "select count(*) from app.tracker_placements where account_id=$1", uid
+    )
+    assert not await api.admin.fetchval(
+        "select count(*) from app.resume_versions where user_id=$1", uid
+    )
+    assert not await api.admin.fetchval("select count(*) from app.operations where user_id=$1", uid)
+    assert api.jobs.sent == []
+
+
+async def test_local_only_roles_follow_local_moves_and_need_no_link_for_stage_edits(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    board = board_for(fake, "u1")
+    created = await api.client.post(
+        "/v1/applications",
+        headers=h,
+        json={"company": "Local", "role": "Engineer", "jd_text": "My local role"},
+    )
+    assert created.status_code == 201
+    path = "/v1/applications/" + created.json()["id"]
+    marker = {"board_id": board["id"], "list_id": "list_offer"}
+    moved = await api.client.patch(
+        path, headers=h, json={"tracker_placement": marker, "stage": "offer"}
+    )
+    assert moved.status_code == 200
+    assert moved.json()["career_os"] is None
+    assert (moved.json()["tracker_placement"], moved.json()["stage"]) == (marker, "offer")
+    fake.revoked.update(fake.tokens)
+    denied = await api.client.patch(path, headers=h, json={"tracker_placement": marker})
+    assert denied.status_code == 409
+    manual = await api.client.patch(path, headers=h, json={"stage": "interview"})
+    assert manual.status_code == 200
+    assert manual.json()["tracker_placement"] is None
+    assert manual.json()["stage"] == "interview"
+
+
+async def test_panel_pages_load_independently_and_report_exact_totals(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    for index in range(9):
+        entry = copy.deepcopy(fake.apps["u1"]["app_acme_1"])
+        ext = f"app_{index}"
+        entry["application"].update(id=ext, stage="offer" if index < 2 else "applied")
+        fake.apps["u1"][ext] = entry
+    page = await board_page(api, h, view="board", limit=2)
+    panels = page["panels"]
+    assert page["board"] is None
+    assert page["linked_local_ids"] == []
+    assert {p: v["total"] for p, v in panels.items()} == {
+        "applied": 7,
+        "interview": 1,
+        "offer": 2,
+        "rejected": 0,
+    }
+    assert [len(p["items"]) for p in panels.values()] == [2, 1, 2, 0]
+    cursor = panels["applied"]["next_cursor"]
+    wrong_lane = await api.client.get(
+        "/v1/career-os/applications",
+        headers=h,
+        params={"view": "board", "limit": 2, "list_id": "offer", "cursor": cursor},
+    )
+    assert wrong_lane.status_code == 409
+    seen = [r["id"] for r in panels["applied"]["items"]]
+    while cursor:
+        more = await board_page(api, h, view="board", limit=2, list_id="applied", cursor=cursor)
+        assert set(more["panels"]) == {"applied"}
+        lane = more["panels"]["applied"]
+        assert lane["total"] == 7
+        seen += [r["id"] for r in lane["items"]]
+        cursor = lane["next_cursor"]
+    assert len(set(seen)) == len(seen) == 7
+    assert not any("/applications/" in call for call in fake.calls)
+    fake.supports_board_pages = False
+    old_source = await board_page(api, h, view="board")
+    assert {k: v["total"] for k, v in old_source["panels"].items()} == {
+        k: v["total"] for k, v in panels.items()
+    }
+    assert "items" in await board_page(api, h)
+
+
+async def test_board_reconciles_old_managed_moves_native_roles_and_search(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, admin = api.user()
+    await connect(api, fake, admin, "a1")
+    board = board_for(fake, "a1")
+    for original in ("app_acme_1", "app_other_1"):
+        fake.board_lists["a1", original] = "list_interview"
+    for index in range(5):
+        entry = copy.deepcopy(fake.apps["u2"]["app_other_1"])
+        ext = f"new_{index}"
+        entry["application"].update(id=ext, created_at="2026-11-11T10:00:00Z")
+        fake.apps["u2"][ext] = entry
+        fake.board_lists["a1", ext] = "list_interview"
+    app = await pull(api, admin, "app_other_1")
+    selected = {**admin, "x-copilot-profile": app["profile_id"]}
+    moved = await api.client.patch(
+        "/v1/applications/" + app["id"],
+        headers=selected,
+        json={
+            "company": "Renamed locally",
+            "tracker_placement": {"board_id": board["id"], "list_id": "list_screen"},
+        },
+    )
+    assert moved.status_code == 200, moved.text
+    local = await api.client.post(
+        "/v1/applications",
+        headers=selected,
+        json={"company": "Independent", "role": "Analyst", "jd_text": "Local job"},
+    )
+    assert local.status_code == 201, local.text
+    first = await board_page(api, admin, view="board", limit=1)
+    assert first["panels"]["list_interview"]["total"] == 6
+    [older] = first["panels"]["list_screen"]["items"]
+    assert older["id"] == "app_other_1"
+    assert older["pulled"]["tracker"]["company"] == "Renamed locally"
+    assert first["panels"]["list_screen"]["total"] == 1
+    assert first["panels"]["list_applied"]["total"] == 0
+    assert first["linked_local_ids"] == []
+    delegated = await board_page(api, selected, view="board", limit=1)
+    assert delegated["linked_local_ids"] == [app["id"]]
+    assert delegated["panels"]["list_applied"]["total"] == 1
+    assert delegated["panels"]["list_interview"]["total"] == 5
+    renamed = await board_page(api, selected, view="board", q="Renamed")
+    assert renamed["panels"]["list_screen"]["total"] == 1
+    assert sum(p["total"] for p in renamed["panels"].values()) == 1
+    original_query = await board_page(api, selected, view="board", q="Initech")
+    assert original_query["panels"]["list_screen"]["total"] == 0
+    assert original_query["panels"]["list_interview"]["total"] == 5
+    del fake.apps["u2"]["app_other_1"]
+    orphan = await board_page(api, selected, view="board")
+    assert orphan["linked_local_ids"] == []
+    assert orphan["panels"]["list_screen"] == {"total": 1, "items": [], "next_cursor": None}
+    assert (await board_page(api, admin, view="board"))["panels"]["list_screen"]["total"] == 0
+    fake.admin_users["a1"] = ["u1"]
+    denied = await api.client.get(
+        "/v1/career-os/applications", headers=selected, params={"view": "board"}
+    )
+    assert denied.status_code == 404
+
+
+async def test_open_saves_role_and_retries_optional_file_after_stage_edit(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    app = fake.apps["u1"]["app_acme_1"]
+    app["application"].update(role="Long role " * 50, url="https://example.org/" + "a" * 2100)
+    app["resume_version"]["text"] = ""
+    app["job_description"] = None
+    client = api.svc.career_os
+    assert client is not None
+    original = client.resume_file
+
+    async def failing_file(_token: str, _app: str) -> None:
+        raise CareerOsError(502, "the original attachment is unavailable")
+
+    monkeypatch.setattr(client, "resume_file", failing_file)
+    path = "/v1/career-os/applications/app_acme_1/open"
+    first = await api.client.post(path, headers=h, json={"user_id": "u1"})
+    assert first.status_code == 200, first.text
+    role = first.json()
+    assert len(role["role"]) == 200
+    assert role["url"] is None
+    assert role["jd_text"] == ""
+    assert role["resume"] is None
+    local = "/v1/applications/" + role["id"]
+    assert (await api.client.patch(local, headers=h, json={"stage": "offer"})).status_code == 200
+    assert (await board_page(api, h))["items"][0]["pulled"]["changed"] is True
+    monkeypatch.setattr(client, "resume_file", original)
+    retried = await api.client.post(path, headers=h, json={"user_id": "u1"})
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["id"] == role["id"]
+    assert retried.json()["stage"] == "offer"
+    assert retried.json()["resume"]["version_id"]
+    assert (await board_page(api, h))["items"][0]["pulled"]["changed"] is False
+    app["application"]["note"] = "new revision"
+    monkeypatch.setattr(client, "resume_file", failing_file)
+    deferred = await api.client.post(path, headers=h, json={"user_id": "u1"})
+    assert deferred.status_code == 200
+    assert deferred.json()["resume"]["version_id"] == retried.json()["resume"]["version_id"]
+    stored = await api.client.get(
+        "/v1/resumes/" + retried.json()["resume"]["version_id"] + "/file", headers=h
+    )
+    assert stored.content == fake.pdf
+
+
+@pytest.mark.parametrize(("upstream", "expected"), [(401, 409), (403, 403)])
+async def test_open_enforces_authority_even_on_optional_file_failure(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch, upstream: int, expected: int
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    client = api.svc.career_os
+    assert client is not None
+
+    async def revoked(_token: str, _app: str) -> None:
+        raise CareerOsError(upstream, "link or owner refused")
+
+    monkeypatch.setattr(client, "resume_file", revoked)
+    response = await api.client.post(
+        "/v1/career-os/applications/app_acme_1/open", headers=h, json={"user_id": "u1"}
+    )
+    assert response.status_code == expected
+    assert (await api.client.get("/v1/applications", headers=h)).json()["applications"] == []
+
+
+async def test_metadata_only_open_moves_without_receiving_materials_until_detail(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    api.process_accepted_work = False
+    path = "/v1/career-os/applications/app_acme_1/open"
+    spoof = await api.client.post(
+        path, headers=h, json={"user_id": "u2", "include_materials": False}
+    )
+    assert spoof.status_code == 404
+    prepared = await api.client.post(
+        path, headers=h, json={"user_id": "u1", "include_materials": False}
+    )
+    assert prepared.status_code == 200, prepared.text
+    role = prepared.json()
+    assert role["resume"] is None
+    assert not any(call.endswith("/resume-file") for call in fake.calls)
+    assert not await api.admin.fetchval(
+        "select count(*) from app.operations where user_id=$1", uuid.UUID(role["profile_id"])
+    )
+    selected = {**h, "x-copilot-profile": role["profile_id"]}
+    local = "/v1/applications/" + role["id"]
+    assert (
+        await api.client.patch(local, headers=selected, json={"stage": "offer"})
+    ).status_code == 200
+    opened = await api.client.post(path, headers=selected, json={"user_id": "u1"})
+    assert opened.status_code == 200
+    assert opened.json()["id"] == role["id"]
+    assert opened.json()["stage"] == "offer"
+    assert opened.json()["resume"]["version_id"]
+    assert sum(call.endswith("/resume-file") for call in fake.calls) == 1
+
+
+async def test_temporarily_unavailable_store_preserves_the_role(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    put = api.svc.store.put
+
+    async def unavailable(_key: str, _body: bytes, _content_type: str) -> None:
+        raise OSError("object store unavailable")
+
+    monkeypatch.setattr(api.svc.store, "put", unavailable)
+    path = "/v1/career-os/applications/app_acme_1/open"
+    opened = await api.client.post(path, headers=h, json={"user_id": "u1"})
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["resume"] is None
+    monkeypatch.setattr(api.svc.store, "put", put)
+    repaired = await api.client.post(path, headers=h, json={"user_id": "u1"})
+    assert repaired.status_code == 200
+    assert repaired.json()["resume"]["version_id"]
+
+
+async def test_open_authorized_candidate_without_any_interview_materials(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    app = fake.apps["u2"]["app_other_1"]
+    app.update(job_description=None, resume_version=None, base_resume=None)
+    path = "/v1/career-os/applications/app_other_1/open"
+    prepared = await api.client.post(path, headers=h, json={"user_id": "u2"})
+    assert prepared.status_code == 200, prepared.text
+    selected = {**h, "x-copilot-profile": prepared.json()["profile_id"]}
+    fresh = await api.client.post(path, headers=selected, json={"user_id": "u2"})
+    assert fresh.status_code == 200
+    assert fresh.json()["jd_text"] == ""
+    assert fresh.json()["resume"] is None
+    assert fresh.json()["versions"] == []
+    assert not any(call.endswith("/resume-file") for call in fake.calls)
+    saved = await api.client.patch(
+        "/v1/applications/" + fresh.json()["id"], headers=selected, json={"stage": "offer"}
+    )
+    assert saved.status_code == 200
+    fake.admin_users["a1"] = ["u1"]
+    denied = await api.client.post(path, headers=selected, json={"user_id": "u2"})
+    assert denied.status_code == 404
+
+
+async def test_moved_in_and_native_source_pages_resume_without_duplicates(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    for name in ("moved_1", "moved_2", "moved_3", "offer_1", "offer_2", "offer_3"):
+        entry = copy.deepcopy(fake.apps["u1"]["app_acme_1"])
+        entry["application"].update(
+            id=name, stage="offer" if name.startswith("offer") else "applied"
+        )
+        fake.apps["u1"][name] = entry
+        if name.startswith("moved"):
+            saved = await api.client.post(
+                "/v1/career-os/applications/" + name + "/open",
+                headers=h,
+                json={"user_id": "u1", "include_materials": False},
+            )
+            assert saved.status_code == 200
+            moved = await api.client.patch(
+                "/v1/applications/" + saved.json()["id"], headers=h, json={"stage": "offer"}
+            )
+            assert moved.status_code == 200
+    first = await board_page(api, h, view="board", limit=2)
+    assert first["panels"]["applied"]["total"] == 0
+    lane = first["panels"]["offer"]
+    assert all(row["id"].startswith("moved") for row in lane["items"])
+    seen = [r["id"] for r in lane["items"]]
+    pages = 1
+    while lane["next_cursor"]:
+        result = await board_page(
+            api, h, view="board", list_id="offer", limit=2, cursor=lane["next_cursor"]
+        )
+        lane = result["panels"]["offer"]
+        assert lane["total"] == 6
+        assert len(lane["items"]) == 2
+        seen.extend(r["id"] for r in lane["items"])
+        pages += 1
+    assert pages == 3
+    assert len(set(seen)) == 6
+    assert set(seen) == {"moved_1", "moved_2", "moved_3", "offer_1", "offer_2", "offer_3"}
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_advertised_file_disappearing_rechecks_the_candidate_grant(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch, revoke: bool
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    client = api.svc.career_os
+    assert client is not None
+
+    async def missing(_token: str, _app: str) -> None:
+        if revoke:
+            fake.admin_users["a1"] = ["u2"]
+
+    monkeypatch.setattr(client, "resume_file", missing)
+    count_sql = "select count(*) from app.applications where career_os_application_id=$1"
+    before = await api.admin.fetchval(count_sql, "app_acme_1")
+    response = await api.client.post(
+        "/v1/career-os/applications/app_acme_1/open", headers=h, json={"user_id": "u1"}
+    )
+    if revoke:
+        assert response.status_code == 404
+        assert await api.admin.fetchval(count_sql, "app_acme_1") == before
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json()["company"] == "Acme Payments"
+
+
+async def test_original_numeric_provider_finds_exact_counts_without_scanning_rows(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    client = api.svc.career_os
+    assert client is not None
+    totals = {"applied": 100_011, "interview": 73, "offer": 3, "rejected": 0}
+    received: list[int] = []
+
+    async def numeric_page(_token: str, params: dict[str, str]) -> dict[str, Any]:
+        assert params["user_id"] == "u1"
+        start, limit = int(params.get("cursor") or "0"), int(params["limit"])
+        stage = params.get("stage")
+        groups = {stage: totals[stage]} if stage else totals
+        total = sum(groups.values())
+        rows: list[dict[str, Any]] = []
+        for index in range(start, min(total, start + limit)):
+            local = index
+            for name, size in groups.items():
+                if local < size:
+                    rows.append(
+                        {
+                            "id": f"{name}_{local}",
+                            "stage": name,
+                            "company": "Sample",
+                            "role": "Engineer",
+                            "user": {"id": "u1", "name": "Alex"},
+                        }
+                    )
+                    break
+                local -= size
+        received.append(len(rows))
+        return {"items": rows, "next_cursor": str(start + limit) if start + limit < total else None}
+
+    monkeypatch.setattr(client, "search", numeric_page)
+    new_role = await api.client.post(
+        "/v1/applications",
+        headers=h,
+        json={"company": "Local", "role": "Staff", "stage": "applied", "jd_text": "Example"},
+    )
+    assert new_role.status_code == 201, new_role.text
+    first = await board_page(api, h, view="board", limit=12)
+    assert {key: lane["total"] for key, lane in first["panels"].items()} == {
+        **totals,
+        "applied": 100_012,
+    }
+    assert len(first["panels"]["applied"]["items"]) == 12
+    assert sum(received) < 120
+    assert len(received) < 40
+    before = len(received)
+    cursor = first["panels"]["applied"]["next_cursor"]
+    second = await board_page(api, h, view="board", list_id="applied", limit=12, cursor=cursor)
+    assert len(received) - before == 2
+    assert second["panels"]["applied"]["items"][0]["id"] == "applied_12"
+    totals["applied"] += 1
+    stale = await api.client.get(
+        "/v1/career-os/applications",
+        headers=h,
+        params={"view": "board", "limit": 12, "list_id": "applied", "cursor": cursor},
+    )
+    assert stale.status_code == 409
+    totals.update(applied=100_000, interview=100_000, offer=100_000, rejected=100_000)
+    before = len(received)
+    expensive = await api.client.get(
+        "/v1/career-os/applications", headers=h, params={"view": "board", "limit": 12}
+    )
+    assert expensive.status_code == 501
+    assert (
+        expensive.json()["detail"]
+        == "HubRuby count budget reached. Retry background counts in 60 seconds."
+    )
+    assert len(received) - before <= 36
+
+
+async def test_legacy_offsets_decline_ambiguous_or_custom_source_counts(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    fake.supports_board_pages = False
+    path = "/v1/career-os/applications"
+    params = {"view": "board"}
+    board_for(fake, "u1")
+    assert (await api.client.get(path, headers=h, params=params)).status_code == 501
+    fake.boards.clear()
+    client = api.svc.career_os
+    assert client is not None
+    original = client.search
+
+    async def opaque(token: str, params: dict[str, str]) -> dict[str, Any]:
+        data = await original(token, params)
+        return {**data, "next_cursor": "opaque-token"}
+
+    monkeypatch.setattr(client, "search", opaque)
+    assert (await api.client.get(path, headers=h, params=params)).status_code == 501
+    monkeypatch.setattr(client, "search", original)
+    copied = await pull(api, h)
+    await api.client.patch("/v1/applications/" + copied["id"], headers=h, json={"stage": "offer"})
+    eligible = (await api.client.get(path, headers=h, params=params)).json()
+    assert eligible["linked_local_ids"] == [copied["id"]]
+    assert eligible["panels"]["interview"]["total"] == 0
+    assert eligible["panels"]["offer"]["total"] == 1
+    assert eligible["panels"]["offer"]["items"][0]["pulled"]["application_id"] == copied["id"]
+    assert (
+        await api.client.get(path, headers=h, params={**params, "q": "Acme"})
+    ).status_code == 501
+
+
+async def test_slow_detail_keeps_verified_role_and_preserves_richer_saved_material(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    client = api.svc.career_os
+    assert client is not None
+    original = client.application
+    path = "/v1/career-os/applications/app_acme_1/open"
+    body = {"user_id": "u1", "company_hint": "Acme"}
+    first = await api.client.post(path, headers=h, json=body)
+    assert first.status_code == 200
+    role = first.json()
+    delegated = {**h, "x-copilot-profile": role["profile_id"]}
+    local = "/v1/applications/" + role["id"]
+    saved = await api.client.patch(local, headers=delegated, json={"note": "My private prep"})
+    assert saved.status_code == 200
+    remote = fake.apps["u1"]["app_acme_1"]
+    remote["job_description"]["text"] = "Fresh responsibilities"
+    remote["application"]["company"] = "Acme New"
+
+    async def timeout(_token: str, _id: str) -> dict[str, Any]:
+        raise CareerOsError(502, "detail upstream timed out")
+
+    monkeypatch.setattr(client, "application", timeout)
+    partial = await api.client.post(path, headers=delegated, json=body)
+    assert partial.status_code == 200, partial.text
+    peek = partial.json()
+    assert peek["source_detail_pending"] is True
+    assert peek["id"] == role["id"]
+    assert peek["company"] == "Acme New"
+    assert peek["note"] == "My private prep"
+    assert peek["jd_text"] == role["jd_text"]
+    assert peek["resume"]["version_id"] == role["resume"]["version_id"]
+    assert (await api.client.get(local, headers=delegated)).json()["source_detail_pending"] is True
+    monkeypatch.setattr(client, "application", original)
+    fresh = (await api.client.post(path, headers=delegated, json=body)).json()
+    assert not fresh.get("source_detail_pending")
+    assert fresh["jd_text"] == "Fresh responsibilities"
+    assert fresh["note"] == "My private prep"
+    assert fresh["resume"]["version_id"] == role["resume"]["version_id"]
+
+
+async def test_summary_open_needs_current_owner_access_and_never_lists_further_pages(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h, "a1")
+    client = api.svc.career_os
+    assert client is not None
+    fake.supports_board_pages = False
+    path = "/v1/career-os/applications/app_acme_1/open"
+    prepared = await api.client.post(
+        path, headers=h, json={"user_id": "u1", "company_hint": "Acme", "include_materials": False}
+    )
+    assert prepared.status_code == 200, prepared.text
+    assert prepared.json()["source_detail_pending"] is True
+    assert not any(call.startswith("GET /applications/") for call in fake.calls)
+    assert fake.calls.count("GET /applications") == 1
+
+    async def denied(_token: str, _id: str) -> dict[str, Any]:
+        raise CareerOsError(403, "not authorized for this candidate")
+
+    monkeypatch.setattr(client, "application", denied)
+    fake.calls.clear()
+    result = await api.client.post(path, headers=h, json={"user_id": "u1", "company_hint": "Acme"})
+    assert result.status_code == 403
+    assert "GET /applications" not in fake.calls
+
+    async def failing(_token: str, _id: str) -> dict[str, Any]:
+        raise CareerOsError(502, "document read timed out")
+
+    monkeypatch.setattr(client, "application", failing)
+    fake.admin_users["a1"] = ["u2"]
+    revoked = await api.client.post(path, headers=h, json={"user_id": "u1", "company_hint": "Acme"})
+    assert revoked.status_code == 404
+
+
+async def test_lookup_batches_share_latency_and_remain_within_encoded_url_limit(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = api.svc.career_os
+    assert client is not None
+    active = peak = 0
+    batches: list[list[str]] = []
+
+    async def lookup(
+        _token: str, ids: list[str], owner: str | None, q: str | None
+    ) -> dict[str, Any]:
+        nonlocal active, peak
+        assert (owner, q) == ("owner", "role")
+        batches.append(ids)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return {"items": []}
+
+    monkeypatch.setattr(client, "board_lookup", lookup)
+    ids = [f"job_{n}" for n in range(350)] + [f"job_{n}" + ":" * 110 for n in range(100)]
+    returned = [i async for i in lookup_batches(client, "token", ids, "owner", "role")]
+    assert [v for b, _ in returned for v in b] == ids
+    assert len(batches[0]) == 100
+    assert peak == 3
+    for batch in batches:
+        assert len(batch) <= 100
+        assert sum(len(v.replace(":", "%3A")) + len("&source_id=") for v in batch) <= 5_000
+
+
+async def test_legacy_count_hints_revalidate_each_stage_and_are_scoped_to_live_authority(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, first = api.user()
+    await connect(api, fake, first)
+    _, other = api.user()
+    await connect(api, fake, other, "u2")
+    client = api.svc.career_os
+    assert client is not None
+    totals = {"applied": 6596, "interview": 4, "offer": 2, "rejected": 1}
+    reads: list[tuple[str | None, int]] = []
+    active = peak = 0
+    granted = True
+
+    async def provider(token: str, params: dict[str, str]) -> dict[str, Any]:
+        nonlocal active, peak
+        actual_owner = fake.tokens[token]
+        assert params["user_id"] == actual_owner
+        if not granted:
+            raise CareerOsError(401, "link revoked")
+        active += 1
+        peak = max(active, peak)
+        await asyncio.sleep(0)
+        active -= 1
+        stage = params.get("stage")
+        offset, size = int(params.get("cursor") or 0), int(params["limit"])
+        reads.append((stage, offset))
+        lanes = {stage: totals[stage]} if stage else totals
+        total = sum(lanes.values())
+        entries: list[dict[str, Any]] = []
+        for i in range(offset, min(offset + size, total)):
+            left = i
+            for lane, n in lanes.items():
+                if left < n:
+                    entries.append(
+                        {
+                            "id": f"{lane}_{left}",
+                            "company": "Sample",
+                            "role": "Engineer",
+                            "stage": lane,
+                            "user": {"id": actual_owner, "name": "Sample"},
+                        }
+                    )
+                    break
+                left -= n
+        return {
+            "items": entries,
+            "next_cursor": str(offset + size) if offset + size < total else None,
+        }
+
+    monkeypatch.setattr(client, "search", provider)
+
+    async def load(headers: dict[str, str], **extra: Any) -> int:
+        reads.clear()
+        reply = await board_page(api, headers, view="board", limit=12, **extra)
+        assert {stage: p["total"] for stage, p in reply["panels"].items()} == totals
+        return len(reads)
+
+    cold = await load(first)
+    assert 10 < cold <= 25
+    assert 2 <= peak <= 3
+    assert await load(first) == 7
+    assert ("applied", 6595) in reads
+    totals["applied"] -= 2
+    totals["interview"] += 2
+    assert await load(first) == 8  # Both changed lanes are verified despite unchanged global total.
+    assert await load(first) == 7
+    assert await load(first, q="other-term") > 10
+    assert await load(other) > 10
+    granted = False
+    refused = await api.client.get(
+        "/v1/career-os/applications", headers=first, params={"view": "board", "limit": 12}
+    )
+    assert refused.status_code == 409
+    assert "panels" not in refused.json()

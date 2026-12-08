@@ -1,0 +1,179 @@
+//! The OS JPEG codec is a transport between the capture worker and the recording WebView.
+//! Preserve full chroma detail on colored glyphs before MediaRecorder encodes the final video.
+use image::RgbaImage;
+use windows::{
+    Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
+        Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
+            GUID_WICPixelFormat32bppRGBA, IWICBitmapSource, IWICImagingFactory, WICBitmapEncoderNoCache,
+            WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICJpegYCrCbSubsampling444, WICRect,
+        },
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+                STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+                StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2},
+            },
+            Variant::VARIANT,
+        },
+    },
+    core::{Interface, PWSTR, w},
+};
+
+fn dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
+    if width < 2 || height < 2 {
+        return Err("The selected source is too small to record.".into());
+    }
+    let (long, short) = (3840., 2160.);
+    let (max_w, max_h) = if width >= height { (long, short) } else { (short, long) };
+    let scale = 1.0_f64.min(max_w / f64::from(width)).min(max_h / f64::from(height));
+    let even = |dimension| ((dimension * scale) as u32 & !1).max(2);
+    Ok((even(f64::from(width)), even(f64::from(height))))
+}
+
+struct Apartment(bool);
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+pub(super) struct Encoder {
+    factory: IWICImagingFactory,
+    // Keep the worker's apartment alive until after the factory has been released.
+    _apartment: Apartment,
+}
+
+impl Encoder {
+    pub(super) fn new() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let apartment = if hr.is_ok() {
+            Apartment(true)
+        } else if hr == RPC_E_CHANGED_MODE {
+            Apartment(false)
+        } else {
+            return Err(hr.message());
+        };
+        let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| e.to_string())?;
+        Ok(Self { factory, _apartment: apartment })
+    }
+
+    pub(super) fn encode(&self, image: &RgbaImage) -> Result<(Vec<u8>, u32, u32), String> {
+        let (width, height) = dimensions(image.width(), image.height())?;
+        self.jpeg(image, width, height).map(|jpeg| (jpeg, width, height)).map_err(|e| e.to_string())
+    }
+
+    fn jpeg(&self, image: &RgbaImage, width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
+        // The image owns the source buffer for the entire synchronous WIC conversion.
+        unsafe {
+            let source = self.factory.CreateBitmapFromMemory(
+                image.width(),
+                image.height(),
+                &GUID_WICPixelFormat32bppRGBA,
+                image.width() * 4,
+                image.as_raw(),
+            )?;
+            let source: IWICBitmapSource = if image.dimensions() == (width, height) {
+                source.cast()?
+            } else if image.width() - width <= 1 && image.height() - height <= 1 {
+                // Odd-sized HWNDs are common. Crop one edge pixel for video codecs instead
+                // of resampling every glyph simply to round the dimensions to even numbers.
+                let clipper = self.factory.CreateBitmapClipper()?;
+                clipper.Initialize(
+                    &source,
+                    &WICRect { X: 0, Y: 0, Width: width as i32, Height: height as i32 },
+                )?;
+                clipper.cast()?
+            } else {
+                let scaler = self.factory.CreateBitmapScaler()?;
+                scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
+                scaler.cast()?
+            };
+            let bgr = WICConvertBitmapSource(&GUID_WICPixelFormat24bppBGR, &source)?;
+            let stream = CreateStreamOnHGlobal(Default::default(), true)?;
+            let encoder = self.factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let (mut frame, mut options) = (None, None);
+            encoder.CreateNewFrame(&mut frame, &mut options)?;
+            let frame = frame.ok_or(windows::core::Error::empty())?;
+            let options = options.ok_or(windows::core::Error::empty())?;
+            let properties = [
+                PROPBAG2 { pstrName: PWSTR(w!("ImageQuality").as_ptr().cast_mut()), ..Default::default() },
+                PROPBAG2 {
+                    pstrName: PWSTR(w!("JpegYCrCbSubsampling").as_ptr().cast_mut()),
+                    ..Default::default()
+                },
+            ];
+            let values = [VARIANT::from(0.95_f32), VARIANT::from(WICJpegYCrCbSubsampling444.0 as u8)];
+            options.Write(properties.len() as u32, properties.as_ptr(), values.as_ptr())?;
+            frame.Initialize(&options)?;
+            frame.SetSize(width, height)?;
+            let mut format = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut format)?;
+            frame.WriteSource(&bgr, std::ptr::null())?;
+            frame.Commit()?;
+            encoder.Commit()?;
+
+            let mut stat = STATSTG::default();
+            stream.Stat(&mut stat, STATFLAG_NONAME)?;
+            stream.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut jpeg = vec![0; stat.cbSize as usize];
+            let mut read = 0;
+            stream.Read(jpeg.as_mut_ptr().cast(), jpeg.len() as u32, Some(&mut read)).ok()?;
+            jpeg.truncate(read as usize);
+            Ok(jpeg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn preserves_display_geometry_within_an_oriented_uhd_budget() {
+        for (input, expected) in [
+            ((2560, 1440), (2560, 1440)),
+            ((1440, 2560), (1440, 2560)),
+            ((5120, 1440), (3840, 1080)),
+            ((2160, 3840), (2160, 3840)),
+            ((2880, 5120), (2160, 3840)),
+            ((5120, 2880), (3840, 2160)),
+            ((1201, 701), (1200, 700)),
+        ] {
+            assert_eq!(dimensions(input.0, input.1).unwrap(), expected);
+        }
+        assert!(dimensions(1, 50).is_err());
+    }
+
+    #[test]
+    fn windows_codec_preserves_pixel_scale_and_color_of_one_pixel_strokes() {
+        let mut input = RgbaImage::from_pixel(2561, 1441, Rgba([245, 245, 245, 255]));
+        for y in 128..192 {
+            for x in (512..768).step_by(2) {
+                input.put_pixel(x, y, Rgba([185, 0, 40, 255]));
+            }
+        }
+        let encoder = Encoder::new().unwrap();
+        let (jpeg, width, height) = encoder.encode(&input).unwrap();
+        assert_eq!((width, height), (2560, 1440));
+        let decoded = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+        assert_eq!(decoded.dimensions(), (width, height));
+        for x in 520..760 {
+            let target = input.get_pixel(x, 155);
+            let actual = decoded.get_pixel(x, 155);
+            for channel in 0..3 {
+                assert!(target[channel].abs_diff(actual[channel]) < 16, "pixel {x}, {channel}: {actual:?}");
+            }
+        }
+        // A text-focused screen needs only a small binary transfer despite its native dimensions.
+        assert!(jpeg.len() < 300_000);
+    }
+}

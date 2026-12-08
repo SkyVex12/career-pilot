@@ -5,21 +5,25 @@ import { useToast } from "./ui";
 
 export function shotTitle(s: ShotView): string {
   const kb = Math.max(1, Math.round(s.bytes / 1024));
-  const from = s.source === "window" ? s.title || "window" : "screen";
+  const from = s.source === "monitor" ? "screen" : s.title || (s.source === "attachment" ? "image" : "window");
   return `${from} · ${s.width}×${s.height} · ${kb} KB · ${s.capture_ms + s.encode_ms} ms`;
 }
 
 
-export function useScreenshotTray(running: boolean) {
+export function useScreenshotTray(sessionId: string | null) {
   const [shots, setShots] = useState<ShotView[]>([]);
   const toast = useToast();
   useEffect(() => {
     if (!inTauri) return;
     let active = true; let updated = false;
-    void api.codingShots().then(s => { if (active && !updated) setShots(Array.isArray(s) ? s : []); }, () => undefined);
-    const offs = [onShots(s => { updated = true; if (active) setShots(s); }), onShotError(error => { if (active) toast({ tone:"error", text:error }); })];
+    // An old native event can arrive after the next session's composer mounts.
+    const current = (items: ShotView[]) => items.every(shot => shot.attachment_session ? shot.attachment_session === sessionId : shot.source !== "attachment");
+    void api.codingShots().then(s => { if (active && !updated && Array.isArray(s) && current(s)) setShots(s); }, () => undefined);
+    const offs = [onShots(s => {
+      if (active && current(s)) { updated = true; setShots(s); }
+    }), onShotError(error => { if (active) toast({ tone:"error", text:error }); })];
     return () => { active = false; offs.forEach(p => void p.then(off => off())); };
-  }, [running, toast]);
+  }, [sessionId, toast]);
   return shots;
 }
 

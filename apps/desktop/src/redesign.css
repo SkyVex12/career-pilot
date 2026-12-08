@@ -40,6 +40,7 @@
 #root .rd-page-jump>summary:focus-visible {outline:2px solid var(--focus);outline-offset:2px}
 #root .rd-page-jump .workspace-menu-panel {position:absolute;top:calc(100% + 6px);left:0;right:auto;display:flex;flex-direction:column;width:214px;max-width:calc(100vw - 20px);max-height:min(68vh,var(--menu-available-height,490px));overflow:hidden;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--surface);box-shadow:var(--shadow-2);z-index:40}
 #root :is(.rd-sidebar,.rd-page-jump) .shell-side {position:static;display:flex;flex:0 1 auto;flex-flow:column nowrap;align-items:stretch;gap:var(--space-4);width:100%;max-width:none;height:auto;min-height:0;margin:0;padding:0;border:0;background:transparent;box-shadow:none;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+#root .rd-sidebar .shell-page-links { display:flex; flex:none; flex-direction:column; gap:inherit; }
 #root :is(.rd-sidebar,.rd-page-jump) .shell-nav {list-style:none;display:grid;gap:2px;width:100%;padding:0;margin:0}
 #root :is(.rd-sidebar,.rd-page-jump) .shell-nav li {list-style:none;display:block}
 #root :is(.rd-sidebar,.rd-page-jump) .shell-link {display:flex;align-items:center;justify-content:flex-start;gap:9px;width:100%;min-height:35px;padding:6px 10px;position:relative;border:0;border-radius:6px;color:var(--text-2);background:transparent;box-shadow:none;text-align:left;font-size:var(--text-sm);line-height:var(--lh-sm);font-weight:500}
@@ -273,6 +274,7 @@
   #root .rd-sidebar .shell-link-text, #root .rd-sidebar .rd-account-caption {
     display:block; flex:none; overflow:visible; font-size:calc(12px * var(--app-text-scale, 1)); line-height:1.5; white-space:nowrap;
   }
+  #root .rd-sidebar [data-destination="applications"] .shell-link-text { max-width:100%; white-space:normal; line-height:1.15; }
   #root .rd-sidebar .rd-account-identity { flex-direction:column; gap:2px; }
   #root .rd-sidebar .rd-account-name, #root .rd-sidebar .rd-account-identity > svg { display:none; }
   #root .rd-sidebar .rd-account-caption { font-weight:500; }

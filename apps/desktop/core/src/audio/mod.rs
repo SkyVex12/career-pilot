@@ -18,6 +18,7 @@ pub mod check;
 pub mod clock;
 pub mod framer;
 pub mod pipeline;
+pub mod recording;
 pub mod resample;
 pub mod source;
 pub mod vad;

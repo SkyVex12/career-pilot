@@ -7,11 +7,12 @@ import { invoke } from "@tauri-apps/api/core";
 // Ctrl+Shift+D). Signing in and the Career-OS link, when the stage requires one, come first:
 // the Call screen walks through them, and the other screens wait.
 import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type UpdateState } from "./api";
+import { accessRejected, api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type UpdateState } from "./api";
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { QuitNotification, ServerNotification, UpdateNotification } from "./AppNotifications";
-import { Applications, CatalogProvider } from "./Applications";
-import { DataActivity, useDataActivity } from "./usePolling";
+import { Applications, CatalogProvider, type LinkedTrackerSelection } from "./Applications";
+import { SessionResumeEditor } from "./Resumes";
+import { DataActivity, useDataActivity, usePolling } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
 import { useInterviewReminders } from "./useInterviewReminders";
 import { CalendarEventActions, loadCalendarEditTarget, type CalendarCallContext, type CalendarEditReference, type CalendarEditTarget } from "./CalendarEventActions";
@@ -20,6 +21,7 @@ import { calendarReminderAction } from "./interviewReminders";
 import { appointmentForm, type AppointmentForm } from "./AppointmentFields";
 import type { CalendarSlot } from "./calendarEvents";
 import { CallScreen, type CallPreset } from "./CallScreen";
+import { WorkspaceTour, type WorkspaceTourHandle } from "./WorkspaceTour";
 import { GuestInvitationProvider } from "./GuestInvitations";
 import { prepareForRealCall } from "./practiceAudio";
 import { holdSessionNotifications, useSessionNotificationQuiet } from "./sessionNotificationQuiet";
@@ -149,8 +151,12 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     pendingCalendarStart.current = null;
     return true;
   }, []);
-  const [baseResumeRequest, setBaseResumeRequest] = useState(0);
-  const [focusApp, setFocusApp] = useState<{ id: string; n: number } | null>(null);
+  const [resumeEditorOwner, setResumeEditorOwner] = useState<string | null>(null);
+  const [resumeRevision, setResumeRevision] = useState(0);
+  const [focusApp, setFocusApp] = useState<{ id: string; n: number; sourceId?: string } | null>(null);
+  const [linkedSelection, setLinkedSelection] = useState<{
+    account: string; profileId: string; entry: LinkedTrackerSelection;
+  } | null>(null);
   // The current environment can make calls: the dev token is set (local) or signed in (cloud).
   const tokenSet = view?.ready ?? false;
   const environment = view?.settings.environment ?? "local";
@@ -170,9 +176,19 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     setPracticeEntry(null);
     setHistoryFocus(null);
     setFocusApp(null);
-    setBaseResumeRequest(0);
+    setResumeEditorOwner(null);
+    setResumeRevision(0);
   }, [session.running, dispatch]);
-  const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext);
+  const signedInAs = tokenSet && environment === "cloud" ? view?.signed_in_as?.trim() : undefined;
+  const profiles = useProfiles(tokenSet, view?.settings.profile ?? null, account, clearProfileContext, {
+    scope: view?.account_scope, signedInAs,
+  });
+  // The authenticated account's own profile remains stable across sign-ins and delegated profiles.
+  const primaryId = profiles.state.profiles.find(profile => profile.me)?.id;
+  const tutorialOrigin = environment === "cloud" ? view?.settings.cloud_api_url : view?.settings.api_url;
+  const tourScope = tokenSet && primaryId
+    ? JSON.stringify([environment, tutorialOrigin?.trim().replace(/\/+$/, ""), primaryId]) : null;
+  const tourRef = useRef<WorkspaceTourHandle>(null);
   const calendarWorkspace = useMemo(() => view?.account_scope == null ? undefined : {
     accountScope: view.account_scope, profile: profiles.state.current,
   }, [view?.account_scope, profiles.state.current]);
@@ -183,6 +199,21 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     ? JSON.stringify([environment, calendarOrigin?.trim().replace(/\/+$/, "") ?? "", calendarAccount, profiles.state.current])
     : undefined;
   contextKey.current = owner;
+  // A profile switch remounts Tracker. Deliver the selection only to its owning workspace.
+  useEffect(() => {
+    if (!linkedSelection) return;
+    if (profiles.state.switching && linkedSelection.account === account && tab === "applications") return;
+    setLinkedSelection(null);
+    if (!tokenSet || session.running || linkedSelection.account !== account || tab !== "applications"
+      || linkedSelection.profileId !== profiles.state.here) return;
+    const { entry } = linkedSelection;
+    if (entry.action === "mock") {
+      setPracticeEntry({ owner, n: Date.now(), launch: true, application_id: entry.id, topic: `Interview for ${entry.role}` });
+    } else {
+      setFocusApp({ id: entry.id, n: Date.now(), sourceId: entry.sourceId });
+    }
+  }, [linkedSelection, account, owner, tab, tokenSet, session.running, profiles.state.here, profiles.state.switching]);
+
   const rememberMcpDraft = useCallback((context: SessionMcpContext) => {
     if (owner === contextKey.current) sessionMcpDraft.current = { owner, context };
   }, [owner]);
@@ -346,6 +377,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     profiles.switchTo(id).catch((err) => setProfileError(String(err)));
   };
   const locked = link.locked;
+  const tourEnabled = sessionReady && !session.running && !locked && !view?.account_changing && !profiles.state.switching;
+  const tourPaused = !!(editor || reminderStart || pendingCalendarStart.current || (tab === "start" && preset?.calendarContext));
   // A screen that needs the account: before sign-in, or while the Career-OS link is missing,
   // it says what to do first and points at the Call screen's setup.
   const gate = (body: ReactNode) => {
@@ -389,7 +422,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       }}
       onSettingsSaved={reload}
       onSettings={() => setTab("settings")}
-      onResumes={() => { setBaseResumeRequest(n => n + 1); setTab("applications"); }}
+      onResumes={() => setResumeEditorOwner(owner)}
+      resumeRevision={resumeRevision}
       onApplications={(id) => { if (id) setFocusApp({ id, n: Date.now() }); setTab("applications"); }}
       onWork={() => setTab("work")}
       onMcpContextChange={rememberMcpDraft}
@@ -429,7 +463,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           reload();
           setTab("start");
         } : undefined}
-        signedInAs={tokenSet && environment === "cloud" ? view?.signed_in_as : null}
+        signedInAs={signedInAs}
         version={view?.version ?? null}
         showDebug={showDebug}
       >
@@ -467,6 +501,22 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
               <Applications
                 active={tab === "applications"}
                 practiceEntry={practiceEntry?.owner === contextKey.current ? practiceEntry : null}
+                workspaceScope={calendarWorkspace}
+                hubRubyConnection={link.conn}
+                hubRubyLinkError={link.conn ? null : link.error}
+                trackerPreferenceScope={tourScope ? JSON.stringify([tourScope, profiles.state.current, link.conn?.user?.id ?? null]) : undefined}
+                onRetryHubRubyLink={reloadLink}
+                onHubRubyOpen={(profileId, entry) => {
+                  if (owner !== contextKey.current || session.running || profiles.state.switching || tabRef.current !== "applications") return;
+                  const selection = { account, profileId, entry };
+                  setLinkedSelection(selection);
+                  setProfileError(null);
+                  void profiles.switchTo(profileId).catch(error => {
+                    if (owner !== contextKey.current || tabRef.current !== "applications") return;
+                    setLinkedSelection(current => current === selection ? null : current);
+                    setProfileError(`Couldn’t open this application’s workspace. ${String(error)}`);
+                  });
+                }}
                 onReviewMock={id => {
                   if (owner !== contextKey.current) return;
                   setHistoryFocus(previous => ({ id, n: (previous?.n ?? 0) + 1, owner }));
@@ -474,7 +524,6 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
                 }}
                 running={session.running}
                 focus={focusApp}
-                baseResumeRequest={baseResumeRequest}
               />,
             ),
             true,
@@ -501,6 +550,9 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             ),
           )}
           </CatalogProvider>
+          {resumeEditorOwner === owner && tokenSet && !locked && !session.running && (tab === "start" || showingEditor) && (
+            <SessionResumeEditor onClose={() => setResumeEditorOwner(null)} onChanged={() => setResumeRevision(n => n + 1)} />
+          )}
           </SessionNoteDrafts>
         </ProfileContext.Provider>
         {tab === "credits" && <div className="shell-content">
@@ -516,7 +568,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         {tab === "settings" && view && (
           <div className="shell-content">
             <Suspense fallback={<SkeletonList rows={3} />}>
-              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked ? "account" : settingsDestination} profileScope={contextKey.current} />
+              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked ? "account" : settingsDestination} profileScope={contextKey.current}
+                onReplayTour={tourScope && tourEnabled && !tourPaused ? () => tourRef.current?.replay() : undefined} />
             </Suspense>
           </div>
         )}
@@ -529,6 +582,8 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         )}
         </GuestInvitationProvider>
       </Shell>
+      {tourScope && <WorkspaceTour key={tourScope} ref={tourRef} scope={tourScope} enabled={tourEnabled} paused={tourPaused}
+        tab={tab} navigate={setTab} hasUsage={view?.account_scope != null} showDebug={showDebug} />}
     </ToastProvider>
   );
 }
@@ -643,23 +698,28 @@ function useCheckNow(update: UpdateState) {
  * is locked (the server refuses the work anyway). */
 function useLinkRequired(ready: boolean, account: string) {
   const visible = useDataActivity(ready);
-  const [conn, setConn] = useState<CareerOsConnection | null>(null);
+  const [result, setResult] = useState<{ account: string; conn: CareerOsConnection | null; error: string | null } | null>(null);
+  const current = ready && result?.account === account ? result : null;
   const generation = useRef(0);
   const reload = useCallback(async () => {
-    if (!visible) return;
-    const ticket = generation.current;
+    if (!visible) return false;
+    const ticket = ++generation.current;
     try {
-      const loaded = await rest.careerOs();
-      if (ticket === generation.current) setConn(loaded);
-    } catch {
-      if (ticket === generation.current) setConn(null);
+      const conn = await rest.careerOs();
+      if (ticket === generation.current) setResult({ account, conn, error: null });
+      return true;
+    } catch (error) {
+      if (ticket === generation.current) setResult(previous => ({
+        account, conn: previous?.account === account && !accessRejected(error) ? previous.conn : null, error: String(error),
+      }));
+      return false;
     }
-  }, [visible]);
+  }, [account, visible]);
   useEffect(() => {
-    generation.current++;
-    setConn(null);
-  }, [ready, account]);
-  useEffect(() => { if (visible) void reload(); }, [visible, ready, account]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => { generation.current++; }, []);
-  return { conn, locked: ready && isLocked(conn), reload };
+    if (visible) void reload();
+    return () => { ++generation.current; };
+  }, [visible, reload]);
+  usePolling(reload, 2_000, !!current?.error, { key: account, timeoutMs: Infinity });
+  const conn = current?.conn ?? null;
+  return { conn, error: current?.error ?? null, locked: ready && isLocked(conn), reload };
 }

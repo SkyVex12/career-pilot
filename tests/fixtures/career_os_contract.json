@@ -2,7 +2,7 @@
   "about": "The Career-OS API Career Pilot uses (/v1/career-pilot). The same file is in Career-OS (backend/tests/fixtures/career_pilot_contract.json): Career-OS's tests check its responses have these shapes, Career Pilot's fake Career-OS answers with them. Change both together.",
   "link_code": {
     "request": "POST /v1/career-pilot/link-codes (X-Auth-Token of a signed-in user, admin or super admin)",
-    "response": {"code": "K7QM-2XPA-9R", "expires_at": "2026-10-22T10:10:00"}
+    "response": {"code": "K7QM-2XPA-9R", "expires_at": "2026-10-22T10:10:00Z"}
   },
   "link": {
     "request": {"code": "K7QM-2XPA-9R", "client_label": "Career Pilot (alex@example.com)"},
@@ -30,8 +30,8 @@
           "stage": "interview",
           "source_site": "LinkedIn",
           "url": "https://jobs.example.com/acme/123",
-          "created_at": "2026-10-01T09:00:00",
-          "updated_at": "2026-10-05T12:00:00",
+          "created_at": "2026-10-01T09:00:00Z",
+          "updated_at": "2026-10-05T12:00:00Z",
           "user": {"id": "u20260101000000", "name": "Alex Doe"},
           "resume": "tailored",
           "content_hash": "3f1c2a9e0b7d4c6e8a1f2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70"
@@ -39,6 +39,22 @@
       ],
       "next_cursor": null
     }
+  },
+  "application_board": {
+    "request": "GET /v1/career-pilot/applications?board_view=panels&limit=12",
+    "response": {
+      "board": null,
+      "panels": {
+        "applied": {"items": [], "total": 0, "next_cursor": null},
+        "interview": {"items": [{"id":"app_acme_1","company":"Acme Payments","role":"Senior Backend Engineer","stage":"interview","source_site":"LinkedIn","url":"https://jobs.example.com/acme/123","created_at":"2026-10-01T09:00:00Z","updated_at":"2026-10-05T12:00:00Z","user":{"id":"u20260101000000","name":"Alex Doe"},"resume":"tailored","content_hash":"3f1c2a9e0b7d4c6e8a1f2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70","board_list_id":"interview"}], "total": 1, "next_cursor": null},
+        "offer": {"items": [], "total": 0, "next_cursor": null},
+        "rejected": {"items": [], "total": 0, "next_cursor": null}
+      }
+    }
+  },
+  "board_lookup": {
+    "request": "GET /v1/career-pilot/applications?board_view=lookup&source_id=app_acme_1&q=Acme",
+    "response": {"board": null, "items": [{"id":"app_acme_1","company":"Acme Payments","role":"Senior Backend Engineer","stage":"interview","source_site":"LinkedIn","url":"https://jobs.example.com/acme/123","created_at":"2026-10-01T09:00:00Z","updated_at":"2026-10-05T12:00:00Z","user":{"id":"u20260101000000","name":"Alex Doe"},"resume":"tailored","content_hash":"3f1c2a9e0b7d4c6e8a1f2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70","board_list_id":"interview","matches_query":true}]}
   },
   "application": {
     "request": "GET /v1/career-pilot/applications/app_acme_1",
@@ -51,19 +67,19 @@
         "source_site": "LinkedIn",
         "stage": "interview",
         "note": "Referred by Sam",
-        "created_at": "2026-10-01T09:00:00",
-        "updated_at": "2026-10-05T12:00:00"
+        "created_at": "2026-10-01T09:00:00Z",
+        "updated_at": "2026-10-05T12:00:00Z"
       },
       "user": {"id": "u20260101000000", "name": "Alex Doe"},
-      "job_description": {"text": "Acme Payments is hiring a Senior Backend Engineer to scale its ledger. Python, PostgreSQL, Kafka.", "created_at": "2026-10-01T09:00:00"},
+      "job_description": {"text": "Acme Payments is hiring a Senior Backend Engineer to scale its ledger. Python, PostgreSQL, Kafka.", "created_at": "2026-10-01T09:00:00Z"},
       "resume_version": {
         "id": "rv20261001090000",
         "schema_version": "categorizer_v2",
-        "created_at": "2026-10-01T09:05:00",
+        "created_at": "2026-10-01T09:05:00Z",
         "text": "Alex Doe\nSenior Backend Engineer\n\nExperience\nAcme Corp, Backend Engineer, 2021 to now\n- Moved the ledger to a new store with zero downtime; p95 latency down 40%\n",
         "file": {"filename": "resume.pdf", "content_type": "application/pdf"}
       },
-      "base_resume": {"text": "Alex Doe\nBackend Engineer\n\nExperience\nAcme Corp, Backend Engineer, 2021 to now\n- Built payment services\n", "updated_at": "2026-09-20T08:00:00"},
+      "base_resume": {"text": "Alex Doe\nBackend Engineer\n\nExperience\nAcme Corp, Backend Engineer, 2021 to now\n- Built payment services\n", "updated_at": "2026-09-20T08:00:00Z"},
       "content_hash": "3f1c2a9e0b7d4c6e8a1f2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70"
     }
   },
@@ -89,6 +105,78 @@
       "400": "{\"detail\": \"invalid_grant\"}: unknown, used or expired code, wrong verifier, redirect or client; a request that is not Career Pilot's",
       "403": "{\"detail\": \"account_disabled\"}: the account was disabled or deleted after approving",
       "503": "the server has no signing key: the sign-in is off"
+    }
+  },
+  "search_board": {
+    "request": "GET /v1/career-pilot/applications?include_board=true",
+    "response": {
+      "board": {
+        "id": "board_example",
+        "version": 3,
+        "lists": [
+          {
+            "id": "list_applied",
+            "title": "Applied",
+            "color": "indigo",
+            "position": 0,
+            "locked": true,
+            "on_enter_stage": "applied",
+            "default_for_stages": [
+              "applied"
+            ]
+          },
+          {
+            "id": "list_screen",
+            "title": "Recruiter call",
+            "color": "cyan",
+            "position": 1,
+            "locked": false,
+            "on_enter_stage": null,
+            "default_for_stages": []
+          },
+          {
+            "id": "list_interview",
+            "title": "Interview",
+            "color": "amber",
+            "position": 2,
+            "locked": false,
+            "on_enter_stage": "interview",
+            "default_for_stages": [
+              "interview"
+            ]
+          },
+          {
+            "id": "list_offer",
+            "title": "Offer",
+            "color": "emerald",
+            "position": 3,
+            "locked": false,
+            "on_enter_stage": "offer",
+            "default_for_stages": [
+              "offer"
+            ]
+          },
+          {
+            "id": "list_rejected",
+            "title": "Rejected",
+            "color": "slate",
+            "position": 4,
+            "locked": false,
+            "on_enter_stage": "rejected",
+            "default_for_stages": [
+              "rejected"
+            ]
+          }
+        ]
+      },
+      "items": [
+        {
+          "id": "app_acme_1",
+          "stage": "interview",
+          "board_list_id": "list_screen"
+        }
+      ],
+      "next_cursor": null
     }
   },
   "errors": {

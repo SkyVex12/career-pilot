@@ -1,17 +1,199 @@
 import { invoke } from "@tauri-apps/api/core";
 import { LocalVideoTrack, Track } from "livekit-client";
+import * as Tabs from "@radix-ui/react-tabs";
+import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import { createRoot } from "react-dom/client";
 import { Button, Dialog } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./capture.css";
 
-type Source = { id: number; kind: "monitor" | "window"; title: string; monitor_id?: string };
+export type NativeScreenSource = { id: number; kind: "monitor" | "window"; title: string; monitor_id?: string };
+type Source = NativeScreenSource;
 type Frame = { sequence: number; width: number; height: number; data: string; error: string | null };
 export const NATIVE_SCREEN_SIZE = "coruby:native-screen-size";
 export const nativeShares = new WeakMap<MediaStreamTrack, Source & { error?: string; dimensions?: { width: number; height: number }; setQuality?: (height: number) => Promise<void> }>();
 const cancelled = () => new DOMException("Share cancelled", "AbortError");
 
-function choose(sources: Source[], signal?: AbortSignal): Promise<Source> {
+type SourceKind = Source["kind"];
+const sourceKey = (source: Source) => source.kind + "-" + source.id;
+const groups = [["window", "Windows"], ["monitor", "Displays"]] as const;
+
+/** One thumbnail queue belongs to the open picker. Paused or hidden tiles do not request frames. */
+function usePreviews(sources: Source[] | null, selected: Source | null, viewport: RefObject<HTMLDivElement | null>) {
+  const [previews, setPreviews] = useState<Record<string, string | null>>({});
+  const latestSources = useRef(sources);
+  const sourceIds = sources?.map(sourceKey).join("|") ?? "";
+  useEffect(() => { latestSources.current = sources; }, [sources]);
+  const priority = useRef<string | null>(null);
+  useEffect(() => { priority.current = selected ? sourceKey(selected) : null; }, [selected]);
+  useEffect(() => {
+    const root = viewport.current;
+    const items = latestSources.current;
+    if (!root || !items?.length) return;
+    setPreviews({});
+    let active = true;
+    const visible = new Set<string>();
+    const pending = new Set<string>();
+    const attempted = new Map<string, number>();
+    const urls = new Map<string, string>();
+    const byKey = new Map(items.map(source => [sourceKey(source), source]));
+    const tiles = Array.from(root.querySelectorAll<HTMLElement>("[data-source]"));
+    function forget(key: string) {
+      const url = urls.get(key);
+      if (url) { URL.revokeObjectURL(url); urls.delete(key); }
+      attempted.delete(key);
+      setPreviews(old => {
+        if (!(key in old)) return old;
+        const next = { ...old }; delete next[key]; return next;
+      });
+    }
+    async function read(key: string) {
+      const source = byKey.get(key)!;
+      pending.add(key);
+      attempted.set(key, Date.now());
+      try {
+        const bytes = await invoke<ArrayBuffer>("native_screen_thumbnail", { id: source.id, kind: source.kind });
+        if (!active || !visible.has(key)) return;
+        if (!bytes?.byteLength) throw new Error();
+        const url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+        const old = urls.get(key);
+        urls.set(key, url);
+        setPreviews(current => ({ ...current, [key]: url }));
+        if (old) URL.revokeObjectURL(old);
+      } catch {
+        if (active && visible.has(key) && !urls.has(key)) setPreviews(current => ({ ...current, [key]: null }));
+      } finally {
+        pending.delete(key);
+        pump();
+      }
+    }
+    function pump() {
+      if (!active || document.hidden) return;
+      const now = Date.now();
+      const ready = [...visible].filter(key => !pending.has(key) && now - (attempted.get(key) ?? 0) >= (key === priority.current ? 5000 : 12000));
+      ready.sort((a, b) => Number(b === priority.current) - Number(a === priority.current) || (attempted.get(a) ?? 0) - (attempted.get(b) ?? 0));
+      for (const key of ready.slice(0, 2 - pending.size)) void read(key);
+    }
+    function update(key: string, inView: boolean) {
+      if (inView) visible.add(key);
+      else if (visible.delete(key)) forget(key);
+    }
+    let stopWatching: () => void;
+    if (typeof IntersectionObserver !== "undefined") {
+      const observer = new IntersectionObserver(entries => {
+        if (!active) return;
+        for (const entry of entries) update((entry.target as HTMLElement).dataset.source!, entry.isIntersecting);
+        pump();
+      }, { root });
+      tiles.forEach(tile => observer.observe(tile));
+      stopWatching = () => observer.disconnect();
+    } else {
+      const scan = () => {
+        if (!active) return;
+        const bounds = root!.getBoundingClientRect();
+        for (const tile of tiles) {
+          const box = tile.getBoundingClientRect();
+          update(tile.dataset.source!, !tile.closest("[hidden]") && box.bottom >= bounds.top && box.top <= bounds.bottom);
+        }
+        pump();
+      };
+      const observer = new MutationObserver(scan);
+      observer.observe(root, { subtree: true, attributes: true, attributeFilter: ["hidden"] });
+      root.addEventListener("scroll", scan); window.addEventListener("resize", scan); scan();
+      stopWatching = () => { observer.disconnect(); root.removeEventListener("scroll", scan); window.removeEventListener("resize", scan); };
+    }
+    const timer = window.setInterval(pump, 1500);
+    document.addEventListener("visibilitychange", pump);
+    return () => {
+      active = false; stopWatching(); window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", pump);
+      urls.forEach(url => URL.revokeObjectURL(url));
+    };
+  }, [sourceIds, viewport]);
+  return previews;
+}
+
+interface SourceTileProps {
+  sources: NativeScreenSource[];
+  selected: NativeScreenSource | null;
+  onSelect: (source: NativeScreenSource) => void;
+  label?: string;
+}
+
+function SourceTiles({ sources, selected, onSelect, label = "Capture sources", previews }: SourceTileProps & { previews: Record<string, string | null> }) {
+  const radioName = useId();
+  return <div className="capture-tiles" role="radiogroup" aria-label={label}>
+    {sources.map(source => {
+      const key = sourceKey(source);
+      const preview = previews[key];
+      const checked = selected !== null && sourceKey(selected) === key;
+      return <label key={key} data-source={key} className="capture-tile" title={source.title}>
+        <input className="ui-visually-hidden" type="radio" name={radioName} aria-label={source.title}
+          value={key} checked={checked} onChange={() => onSelect(source)} onClick={() => { if (checked) onSelect(source); }} />
+        <span className="capture-thumbnail" aria-hidden="true">
+          {preview ? <img src={preview} alt="" /> : <span className="capture-placeholder">
+            <Icon name={source.kind === "monitor" ? "monitor" : "square"} size={24} />
+            {preview === null && <small>Preview unavailable</small>}
+          </span>}
+        </span>
+        <span className="capture-caption"><span>{source.title}</span>
+          {checked && <span className="capture-check"><Icon name="check" size={13} /></span>}
+        </span>
+      </label>;
+    })}
+  </div>;
+}
+
+/** Inline window or display selection; clicking a source never opens a second picker. */
+export function NativeSourceTiles({ sources, selected, onSelect, label }: SourceTileProps) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const previews = usePreviews(sources, selected, viewport);
+  return <div className="capture-scroll capture-inline-grid" ref={viewport}>
+    {sources.length ? <SourceTiles sources={sources} selected={selected} onSelect={onSelect} label={label} previews={previews} />
+      : <p className="capture-message">No sources are available.</p>}
+  </div>;
+}
+
+function SourcePicker({ finish }: { finish: (source?: Source) => void }) {
+  const [sources, setSources] = useState<Source[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [kind, setKind] = useState<SourceKind>("window");
+  const [selected, setSelected] = useState<Source | null>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const previews = usePreviews(sources, selected, viewport);
+  useEffect(() => {
+    let active = true;
+    void invoke<Source[]>("native_screen_sources").then(items => {
+      if (!active) return;
+      setKind(items.some(source => source.kind === "window") ? "window" : "monitor");
+      setSources(items);
+    }).catch(error => { if (active) setLoadError(error instanceof Error ? error.message : String(error)); });
+    return () => { active = false; };
+  }, [attempt]);
+  return <Dialog open size="lg" onOpenChange={open => { if (!open) finish(); }} title="Choose what to share"
+    footer={<><Button onClick={() => finish()}>Cancel</Button><Button variant="primary" disabled={!selected} onClick={() => { if (selected) finish(selected); }}>Share</Button></>}>
+    <Tabs.Root className="capture-picker" value={kind} onValueChange={value => { setSelected(null); setKind(value as SourceKind); }}>
+      {sources && sources.length > 0 && <Tabs.List className="capture-tabs ui-tablist ui-tablist-underline" aria-label="Capture source type">
+        {groups.map(([value, label]) => <Tabs.Trigger key={value} value={value} className="ui-tab">{label}</Tabs.Trigger>)}
+      </Tabs.List>}
+      <div className="capture-scroll" ref={viewport}>
+        {loadError ? <div className="capture-message"><p role="alert">{loadError}</p><Button size="sm" onClick={() => { setLoadError(""); setAttempt(value => value + 1); }}>Try again</Button></div>
+          : !sources ? <p className="capture-message" role="status">Finding windows and displays…</p>
+          : !sources.length ? <p className="capture-message">No windows or displays are available.</p>
+          : groups.map(([value, label]) => {
+            const items = sources.filter(source => source.kind === value);
+            return <Tabs.Content value={value} key={value} forceMount hidden={kind !== value} className="capture-panel">
+              {items.length ? <SourceTiles sources={items} selected={selected} onSelect={setSelected} previews={previews} label={label} /> : <p className="capture-message">{value === "monitor" ? "No displays are available." : "No windows are available."}</p>}
+            </Tabs.Content>;
+          })}
+      </div>
+      {sources && sources.length > 0 && <p className="capture-access">{kind === "monitor" ? "Displays can be shared for viewing and remote control." : "Your assistant can view the selected window."}</p>}
+    </Tabs.Root>
+  </Dialog>;
+}
+
+function choose(signal?: AbortSignal): Promise<Source> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(cancelled()); return; }
     const host = document.createElement("div");
@@ -22,33 +204,56 @@ function choose(sources: Source[], signal?: AbortSignal): Promise<Source> {
     const finish = (source?: Source) => {
       if (finished) return;
       finished = true;
+      window.removeEventListener("pagehide", abort);
       signal?.removeEventListener("abort", abort);
       root.unmount(); host.remove();
       if (source) resolve(source); else reject(cancelled());
     };
     signal?.addEventListener("abort", abort, { once: true });
-    root.render(<Dialog open onOpenChange={(open) => { if (!open) finish(); }} title="Choose what to share"
-      description="Share a display for mouse and keyboard control, or a single window for viewing."
-      footer={<Button onClick={() => finish()}>Cancel</Button>}>
-      <div className="capture-sources">
-        {sources.map((source) => <Button className="capture-source" key={`${source.kind}-${source.id}`} onClick={() => finish(source)}>
-          <Icon name={source.kind === "monitor" ? "monitor" : "document"} size={22} /><span><strong>{source.title}</strong><small>{source.kind === "monitor" ? "View and remote control" : "View only"}</small></span>
-        </Button>)}
-        {!sources.length && <p>No screens or windows are available.</p>}
-      </div>
-    </Dialog>);
+    window.addEventListener("pagehide", abort, { once: true });
+    root.render(<SourcePicker finish={finish} />);
   });
+}
+
+const RECORDING_FPS = 24;
+
+async function decodeRecordingFrame(reply: ArrayBuffer | number[]) {
+  // Tauri's normal IPC fetch returns ArrayBuffer. Its postMessage fallback serializes bytes.
+  const packet = Array.isArray(reply) ? Uint8Array.from(reply).buffer : reply;
+  if (packet.byteLength === 0) return null;
+  if (packet.byteLength <= 16) throw new Error("The recording source returned an incomplete frame.");
+  const header = new DataView(packet);
+  const sequence = header.getUint32(0, true) + header.getUint32(4, true) * 0x100000000;
+  const width = header.getUint32(8, true);
+  const height = header.getUint32(12, true);
+  if (!width || !height || Math.max(width, height) > 3840 || Math.min(width, height) > 2160) {
+    throw new Error("The recording source returned invalid frame dimensions.");
+  }
+  const blob = new Blob([new Uint8Array(packet, 16)], { type: "image/jpeg" });
+  if (typeof createImageBitmap === "function") {
+    const image = await createImageBitmap(blob);
+    return { sequence, width, height, image, release: () => image.close() };
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    return { sequence, width, height, image, release: () => URL.revokeObjectURL(url) };
+  } catch (error) { URL.revokeObjectURL(url); throw error; }
 }
 
 /** Native capture provides one app-owned picker and stop control on Windows and macOS. Latest-frame polling
  * provides backpressure: a slow renderer never accumulates old video or delays remote input. */
-export async function captureNativeScreen(signal?: AbortSignal): Promise<LocalVideoTrack[]> {
+export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharing" | "recording" = "sharing", chosen?: NativeScreenSource): Promise<LocalVideoTrack[]> {
   if (signal?.aborted) throw cancelled();
   const canvas = document.createElement("canvas");
   if (typeof canvas.captureStream !== "function") throw new Error("This webview cannot publish screen video. Update the app and its webview runtime.");
-  const source = await choose(await invoke<Source[]>("native_screen_sources"), signal);
+  if (purpose === "recording" && !chosen) throw new Error("Choose a display or window to record.");
+  const source = chosen ?? await choose(signal);
   if (signal?.aborted) throw cancelled();
-  const token = await invoke<number>("native_screen_start", { id: source.id, kind: source.kind });
+  const recording = purpose === "recording";
+  const token = await invoke<number>("native_screen_start", { id: source.id, kind: source.kind, ...(recording && { purpose }) });
   let stopped = false;
   let sequence = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -66,7 +271,34 @@ export async function captureNativeScreen(signal?: AbortSignal): Promise<LocalVi
   window.addEventListener("pagehide", abort, { once: true });
   signal?.addEventListener("abort", abort, { once: true });
   const context = canvas.getContext("2d", { alpha: false });
+  let lastPaint = 0;
   async function draw(): Promise<boolean> {
+    if (recording) {
+      const packet = await invoke<ArrayBuffer | number[]>("native_recording_frame", { token, after: sequence });
+      if (stopped) return false;
+      const frame = await decodeRecordingFrame(packet);
+      if (!frame) return false;
+      try {
+        if (stopped) return false;
+        if (sequence === 0) {
+          canvas.width = frame.width;
+          canvas.height = frame.height;
+        }
+        // MediaRecorder keeps the track geometry from its first frame. Fit a resized window
+        // inside that exact surface so its screen text never stretches or gets clipped.
+        const scale = Math.min(1, canvas.width / frame.width, canvas.height / frame.height);
+        const width = Math.round(frame.width * scale);
+        const height = Math.round(frame.height * scale);
+        if (canvas.width !== width || canvas.height !== height) {
+          context!.fillStyle = "black";
+          context!.fillRect(0, 0, canvas.width, canvas.height);
+        }
+        context!.drawImage(frame.image, Math.floor((canvas.width - width) / 2), Math.floor((canvas.height - height) / 2), width, height);
+        sequence = frame.sequence;
+        lastPaint = performance.now();
+        return true;
+      } finally { frame.release(); }
+    }
     const frame = await invoke<Frame | null>("native_screen_frame", { token, after: sequence });
     if (stopped || !frame) return false;
     if (frame.error) throw new Error(frame.error);
@@ -90,6 +322,13 @@ export async function captureNativeScreen(signal?: AbortSignal): Promise<LocalVi
     }
     return true;
   }
+  function repeatStillFrame() {
+    // A canvas track only emits after a paint. Keep the endpoints of a completely static clip
+    // timestamped, including WebKit without requestFrame().
+    context!.drawImage(canvas, 0, 0, 1, 1, 0, 0, 1, 1);
+    (video as CanvasCaptureMediaStreamTrack | undefined)?.requestFrame?.();
+    lastPaint = performance.now();
+  }
   try {
     // Cancellation may arrive while native_screen_start is still in flight. Its
     // returned token must be released before rejecting; never lose that lease.
@@ -101,13 +340,14 @@ export async function captureNativeScreen(signal?: AbortSignal): Promise<LocalVi
       if (Date.now() >= deadline) throw new Error("No screen frames arrived. Make sure the display or window is available and screen capture is allowed, then try again.");
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
-    video = canvas.captureStream(30).getVideoTracks()[0];
+    video = canvas.captureStream(recording ? RECORDING_FPS : 30).getVideoTracks()[0];
     if (!video) throw new Error("Could not create the screen video track.");
     video.contentHint = "detail";
-    nativeShares.set(video, { ...source, dimensions: { width: canvas.width, height: canvas.height }, setQuality: (height) => {
+    nativeShares.set(video, { ...source, dimensions: { width: canvas.width, height: canvas.height }, ...(recording ? {} : { setQuality: (height: number) => {
       if (stopped) return Promise.reject(new Error("Screen sharing has stopped."));
       return invoke<void>("native_screen_quality", { token, height });
-    } });
+    } }) });
+    if (recording) repeatStillFrame();
     local = new LocalVideoTrack(video, undefined, true);
     local.source = Track.Source.ScreenShare;
     const originalStop = local.stop.bind(local);
@@ -117,13 +357,17 @@ export async function captureNativeScreen(signal?: AbortSignal): Promise<LocalVi
       if (!trackStopped) { trackStopped = true; originalStop(); }
     };
     const pump = async () => {
-      try { await draw(); }
+      const started = performance.now();
+      try {
+        const painted = await draw();
+        if (recording && !painted && !stopped && performance.now() - lastPaint >= 1000) repeatStillFrame();
+      }
       catch (error) {
         if (stopped) return;
         nativeShares.set(video!, { ...source, error: error instanceof Error ? error.message : String(error) });
         local!.stop(); video!.dispatchEvent(new Event("ended"));
       }
-      if (!stopped) timer = setTimeout(() => void pump(), 16);
+      if (!stopped) timer = setTimeout(() => void pump(), recording ? Math.max(0, 1000 / RECORDING_FPS - (performance.now() - started)) : 16);
     };
     void pump();
     return [local];

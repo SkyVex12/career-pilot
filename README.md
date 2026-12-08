@@ -293,8 +293,8 @@ from the command line.
 
 Your own words are transcribed live, like the other side's: the app sends your microphone's
 speech (after echo cancellation, silence never sent) to the gateway, which shows them in the
-overlay as "You said" lines and gives them to the answers. No audio is recorded or uploaded;
-with transcript consent the words are stored with the transcript, without it they are not.
+overlay as "You said" lines and uses them in answers. The transcript setting controls whether those words are saved.
+To keep a playable file, choose **Record session** beside the overlay question box. The camera menu defaults to the display containing the overlay. You can choose another display or window, then select **Start recording** to capture it with microphone and call audio. The desktop saves these recordings on the host device. Open the session in **History → Recordings** to play a file, show it in its folder, or delete it.
 A version before this one kept a recording in `%LOCALAPPDATA%\com.copilot.desktop\me-audio`;
 the app deletes that folder at its next start.
 
@@ -330,14 +330,18 @@ Markdown or text file.
    dev token from `.env`, your microphone, and the output device the call plays on. If you
    have no headphones, keep echo cancellation on. Save. History is empty after `down -v`: the
    database is new.
-5. **Add the base resume** under Resumes (upload or paste). Expect Reading, then Ready with
+5. **Add the base resume** in Session under General interview (upload or paste). Expect Reading, then Ready with
    its digest's facts within about 1 to 2 minutes (Opus, or the OpenAI extract model, reads
    the resume; the worker logs `resume.extract`, then `digest.rebuild`).
-6. **Add the application** under Applications: company, role and the job description (or
-   pull it from Career-OS, once connected under Settings), and a tailored resume if you have
-   one. Expect "Pack ready (N answers)" a minute later (`pack.build`), built from that
-   application's resume only.
-7. **Schedule the interview** under Applications: the application, the round you will play
+6. **Open Tracker.** Linked HubRuby applications appear alongside roles you add in CoRuby.
+   The board shows the linked layout’s lists in order, including empty ones. Each panel has
+   its full application count, its own card list, and an **Add application** button. Use **Scroll**
+   in a panel or scroll its cards directly. The footer shows **Loading…** while another page is
+   on its way. Drag a card to another panel to update its CoRuby status, or click it to open the
+   application. Collapse panels from their headers and use the bottom scrollbar to reach others.
+   Open a role to load its job description and résumé, or choose **Add application** to enter your own.
+   Its interview pack uses the paired résumé. Check the application for the pack’s status.
+7. **Schedule the interview** from the application in Tracker. Choose the round you will play
    (technical or system design works best), and a start time about 15 minutes out. Expect
    "Pack ready" in the Interviews list within about a minute.
 8. **Join the call** with your teammate, on the output device you picked. Under Session: mode

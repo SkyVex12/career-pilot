@@ -60,7 +60,7 @@ function app(
     created_at: iso(-60 * 24 * 5),
     updated_at: iso(-60 * 24),
     resume: { version_id: `r-${id}`, kind, label, status: "extracted", manual: false },
-    career_os: id === "a1" ? { application_id: "co-1", pulled_at: iso(-60 * 30), content_hash: null } : null,
+    career_os: id === "a1" || id === "a2" ? { application_id: id === "a1" ? "co-1" : "co-3", pulled_at: iso(-60 * 30), content_hash: null } : null,
     pack: p,
   };
 }
@@ -246,24 +246,35 @@ export function memory(long: boolean): MemoryItem[] {
   return long ? [...list, ...Array.from({ length: 30 }, (_, i) => m(`fl${i}`, "term", `Term ${i}`, LONG))] : list;
 }
 
-export function careerOsItems(): CareerOsItem[] {
-  const c = (id: string, company: string, role: string, pulled: CareerOsItem["pulled"]): CareerOsItem => ({
-    id,
-    company,
-    role,
-    stage: "applied",
-    source_site: "LinkedIn",
-    url: null,
-    created_at: iso(-60 * 24 * 7),
-    updated_at: iso(-60 * 24),
-    user: { id: "u1", name: "Alex Rivera" },
-    profile_id: "me",
+export function careerOsItems(long: boolean): CareerOsItem[] {
+  const c = (id: string, company: string, role: string, stage: ApplicationItem["stage"], pulled: CareerOsItem["pulled"], managed = false): CareerOsItem => ({
+    id, company, role, stage, pulled,
+    source_site: "LinkedIn", url: null,
+    created_at: iso(-60 * 24 * 7), updated_at: iso(-60 * 24),
+    user: managed ? { id: "u2", name: "Jordan Lee" } : { id: "u1", name: "Alex Rivera" },
+    profile_id: managed ? "p2" : "me",
     resume: "tailored",
-    pulled,
   });
   return [
-    c("co-1", "Northwind Freight", "Senior Backend Engineer", { application_id: "a1", pulled_at: iso(-60 * 30), changed: true }),
-    c("co-2", "Cedar Systems", "Backend Engineer", null),
-    c("co-3", "Lumen Health", "Staff Engineer, Payments", { application_id: "a2", pulled_at: iso(-60 * 30), changed: false }),
+    c("co-1", "Northwind Freight", "Senior Backend Engineer", "interview", { application_id: "a1", pulled_at: iso(-60 * 30), changed: true }),
+    c("co-2", "Cedar Systems", "Backend Engineer", "interview", null),
+    c("co-3", "Lumen Health", "Staff Engineer, Payments", "applied", { application_id: "a2", pulled_at: iso(-60 * 30), changed: false }),
+    c("co-4", "Alder Robotics", "Product Engineer", "offer", null, true),
+    ...(long ? Array.from({ length: 55 }, (_, index) =>
+      c("co-extra-" + index, "Suncrest Partners " + (index + 1), "Software Engineer", "applied", null)) : []),
   ];
+}
+
+export function openCareerOsItem(item: CareerOsItem): ApplicationDetail {
+  const id = "opened-" + item.id;
+  const resumeId = "resume-" + item.id;
+  return {
+    id, company: item.company, role: item.role, url: item.url, source_site: item.source_site,
+    stage: item.stage as ApplicationItem["stage"], note: null, pack: null,
+    created_at: item.created_at, updated_at: item.updated_at,
+    jd_text: "Join " + item.company + " as a " + item.role + " to design reliable services alongside the product team.",
+    career_os: { application_id: item.id, pulled_at: iso(0), content_hash: "fixture-" + item.id },
+    resume: { version_id: resumeId, kind: "tailored", label: item.company + " résumé", status: "extracted", manual: false },
+    versions: [{ id: resumeId, kind: "tailored", label: item.company + " résumé", status: "extracted" }],
+  };
 }

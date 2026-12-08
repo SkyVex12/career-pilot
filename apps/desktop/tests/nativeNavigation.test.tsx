@@ -2,10 +2,11 @@ import { emit } from "@tauri-apps/api/event";
 import { mockWindows } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import { getTourSteps } from "../src/tourSteps";
 import App from "../src/App";
-import type { CreditHistoryItem, UsageTotals } from "../src/api";
-import { app, detail, settingsView } from "./fixtures";
+import type { CreditHistoryItem, Profile, UsageTotals } from "../src/api";
+import { app, detail, resume, settingsView } from "./fixtures";
 import { ipc } from "./ipc";
 
 // Load the real lazy screen before interaction deadlines, outside cold CI transforms.
@@ -13,7 +14,7 @@ beforeAll(async () => {
   await Promise.all([import("../src/SettingsScreen"), import("../src/Debug"), import("../src/Credits")]);
 });
 
-async function setup(applications: ReturnType<typeof app>[] = [], getSettings = () => settingsView()) {
+async function setup(applications: ReturnType<typeof app>[] = [], getSettings = () => settingsView(), getPrimaryId = () => "account", managed: Profile[] = []) {
   mockWindows("main");
   ipc.handle("get_settings", getSettings);
   ipc.handle("snapshot", () => [[], false, 0]);
@@ -29,8 +30,9 @@ async function setup(applications: ReturnType<typeof app>[] = [], getSettings = 
   ipc.handle("plugin:window|is_minimized", () => false);
   ipc.handle("plugin:window|is_resizable", () => true);
   ipc.handle("set_compact_window_shape", () => true);
-  ipc.api("GET", /^\/profiles$/, () => ({ items: [{ id: "account", name: "Dana", me: true, career_os_user_id: null }] }));
-  ipc.api("GET", /^\/career-os\/connection$/, () => ({ connected: true, available: true }));
+  ipc.api("GET", /^\/profiles$/, () => ({ items: [{ id: getPrimaryId(), name: "Dana", me: true, career_os_user_id: null }, ...managed] }));
+  ipc.api("GET", /^\/career-os\/connection$/, () => ({ connected: true, available: true, account_type: managed.length ? "admin" : "user" }));
+  ipc.api("GET", /^\/career-os\/applications$/, () => ({ items: [], next_cursor: null }));
   ipc.api("GET", /^\/applications$/, () => ({ applications }));
   ipc.api("GET", /^\/applications\/[^/]+$/, path => detail(applications.find(a => path.endsWith(a.id))!));
   ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
@@ -40,6 +42,186 @@ async function setup(applications: ReturnType<typeof app>[] = [], getSettings = 
   // Settle settings and profile bootstrap before polling the interactive controls.
   await act(async () => { render(<App />); });
 }
+
+function measureTourControls() {
+  const real = Element.prototype.getBoundingClientRect;
+  const rect = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    if (this.closest("[hidden]")) return real.call(this);
+    const closed = this.closest("details:not([open])");
+    if (closed && this.closest("summary")?.parentElement !== closed) return real.call(this);
+    if (this.matches('[role="dialog"]')) return new DOMRect(0, 0, 320, 180);
+    if (this.matches(".ss-essentials, .ss-launcher, .desktop-workspace, .workspace-card-body")) return new DOMRect(0, 0, 640, 480);
+    if (this.matches("[data-tour], [data-tour-replay]")) return new DOMRect(40, 85, 145, 32);
+    return real.call(this);
+  });
+  onTestFinished(() => rect.mockRestore());
+}
+
+const tourReceipt = (id: string) => "coruby.sessionTutorial.v1." + JSON.stringify(["cloud", settingsView().settings.cloud_api_url, id]);
+
+async function tourStep(title: string) {
+  const dialog = await screen.findByRole("dialog", { name: title });
+  await waitFor(() => expect(dialog.closest(".guided-tour")).toHaveAttribute("data-ready"));
+  return within(dialog);
+}
+
+it("skips and replays the guided tour through the real pages, then restores focus to Settings", async () => {
+  measureTourControls();
+  const user = userEvent.setup();
+  const account = "tour-owner", receipt = tourReceipt(account);
+  const steps = getTourSteps({ hasUsage: true, showDebug: false });
+  ipc.api("GET", /^\/calendars(?:\/events)?$/, () => ({ items: [] }));
+  ipc.api("GET", /^\/sessions$/, () => ({ sessions: [], next_before: null }));
+  ipc.api("GET", /^\/usage\/wallet$/, () => ({ mode: "paid", available_rubies: 30, estimated_minutes: 90, rubies_per_hour: 20 }));
+  ipc.api("GET", /^\/usage\/history$/, () => ({ items: [], next_cursor: null }));
+  ipc.api("GET", /^\/oauth\/connections$/, () => ({ connections: [] }));
+  await setup([], () => settingsView({ account_scope: "8", signed_in_as: "dana@example.org" }), () => account);
+
+  const welcome = await tourStep(steps[0].title);
+  expect(welcome.queryByRole("button", { name: "Back" })).toBeNull();
+  await user.click(welcome.getByRole("button", { name: "Skip tour" }));
+  await waitFor(() => expect(document.querySelector(".guided-tour")).toBeNull());
+  expect(localStorage.getItem(receipt)).toBe("skipped");
+  expect(document.querySelector(".desktop-workspace")?.closest("[inert]")).toBeNull();
+
+  const navigation = screen.queryByLabelText(/^Workspace navigation, current page:/);
+  if (navigation) await user.click(navigation);
+  await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Settings" }));
+  await user.click(await screen.findByRole("button", { name: "Replay tour" }));
+  await tourStep(steps[0].title);
+  await user.keyboard("{ArrowRight}");
+  await tourStep(steps[1].title);
+  await user.keyboard("{ArrowLeft}");
+  const pages: string[] = [];
+  for (const [index, step] of steps.entries()) {
+    let card = await tourStep(step.title);
+    expect(card.getByText(new RegExp(`${index + 1} of ${steps.length}$`))).toBeVisible();
+    const page = document.querySelector(".desktop-workspace")?.getAttribute("data-page");
+    expect(page).toBe(step.tab);
+    if (page && page !== pages[pages.length - 1]) pages.push(page);
+    if (step.tab === "calendar") {
+      await user.click(card.getByRole("button", { name: "Back" }));
+      const back = await tourStep(steps[index - 1].title);
+      expect(document.querySelector(".desktop-workspace")).toHaveAttribute("data-page", "start");
+      await user.click(back.getByRole("button", { name: "Next" }));
+      card = await tourStep(step.title);
+    }
+    await user.click(card.getByRole("button", { name: index === steps.length - 1 ? "Finish" : "Next" }));
+  }
+  expect(pages).toEqual(["start", "calendar", "applications", "work", "agents", "history", "credits", "settings"]);
+  await waitFor(() => expect(document.querySelector(".guided-tour")).toBeNull());
+  expect(localStorage.getItem(receipt)).toBe("completed");
+  expect(document.querySelector(".desktop-workspace")?.closest("[inert]")).toBeNull();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Replay tour" })).toHaveFocus());
+  expect(ipc.apiCalls().filter(call => call.method !== "GET")).toEqual([]);
+  expect(ipc.calls.filter(call => ["start_session", "open_session", "recording_begin"].includes(call.cmd))).toEqual([]);
+}, 20_000);
+
+it("follows ordinary workspace navigation, yields to a real dialog, and keeps keyboard editing inside the page", async () => {
+  measureTourControls();
+  const user = userEvent.setup();
+  await setup([], () => settingsView({ account_scope: "19", signed_in_as: "casey@example.org" }), () => "tour-browser");
+  await tourStep("Welcome to CoRuby");
+  const sessionType = screen.getByRole("radio", { name: "Work" });
+  await user.click(sessionType);
+  await tourStep("Choose the session type");
+  expect(sessionType).toBeChecked();
+  expect(sessionType).toHaveFocus();
+  const start = screen.getByRole("button", { name: "Start session" });
+  await act(() => start.focus());
+  await tourStep("Review and start");
+  expect(start).toHaveFocus();
+  const materials = document.querySelector<HTMLElement>('[data-tour="session-context"] [role=combobox]')!;
+  await act(() => materials.focus());
+  await tourStep("Choose your materials");
+  expect(materials).toHaveFocus();
+  expect(ipc.calls.filter(call => call.cmd === "start_session")).toEqual([]);
+  const jump = screen.queryByLabelText(/^Workspace navigation, current page:/);
+  if (jump) await user.click(jump);
+  const tracker = within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Tracker" });
+  await user.click(tracker);
+  const card = await tourStep("Track each application");
+  expect(jump ?? tracker).toHaveFocus();
+  const search = screen.getByRole("searchbox", { name: "Search company or role" });
+  await user.type(search, "Cedr");
+  await user.keyboard("{ArrowLeft}a");
+  expect(search).toHaveValue("Cedar");
+  expect(search).toHaveFocus();
+  await user.click(within(screen.getByRole("radiogroup", { name: "Tracker view" })).getByRole("radio", { name: "List" }));
+  expect(screen.getByRole("radio", { name: "List" })).toBeChecked();
+  await user.click(card.getByRole("button", { name: "Minimize tour" }));
+  await user.click(screen.getAllByRole("button", { name: "Add application" })[0]);
+  expect(await screen.findByRole("dialog", { name: "Add application" })).toBeVisible();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Expand tour" })).toBeNull());
+  await user.keyboard("{Escape}");
+  await user.click(await screen.findByRole("button", { name: "Expand tour" }));
+  const resumed = await tourStep("Track each application");
+  await user.click(resumed.getByRole("button", { name: "Skip tour" }));
+  expect(document.querySelector(".desktop-workspace")).toHaveAttribute("data-page", "applications");
+  expect(localStorage.getItem(tourReceipt("tour-browser"))).toBe("skipped");
+});
+
+it("honors a saved tour skip across login revisions and offers it to another account with the same revision", async () => {
+  measureTourControls();
+  const user = userEvent.setup();
+  let scope = "1", primaryId = "existing-owner";
+  localStorage.setItem(tourReceipt(primaryId), "skipped");
+  await setup([], () => settingsView({ account_scope: scope, signed_in_as: primaryId + "@example.org" }), () => primaryId);
+  const profileReads = () => ipc.apiCalls("GET").filter(call => call.path === "/profiles").length;
+  await waitFor(() => expect(profileReads()).toBeGreaterThan(0));
+  expect(screen.queryByRole("dialog", { name: "Welcome to CoRuby" })).toBeNull();
+  const first = profileReads();
+  scope = "2";
+  await act(() => emit("copilot://settings", scope));
+  await waitFor(() => expect(profileReads()).toBeGreaterThan(first));
+  expect(localStorage.getItem(tourReceipt(primaryId))).toBe("skipped");
+  expect(screen.queryByRole("dialog", { name: "Welcome to CoRuby" })).toBeNull();
+
+  primaryId = "new-owner";
+  await act(() => emit("copilot://settings", scope));
+  await tourStep("Welcome to CoRuby");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(localStorage.getItem(tourReceipt("new-owner"))).toBe("skipped"));
+  expect(localStorage.getItem(tourReceipt("existing-owner"))).toBe("skipped");
+  expect(document.querySelector(".desktop-workspace")?.closest("[inert]")).toBeNull();
+});
+
+it("opens a managed HubRuby card in its owner’s profile after the native switch finishes", async () => {
+  const user = userEvent.setup();
+  const managed = { id: "jordan-profile", name: "Jordan Lee", me: false, career_os_user_id: "jordan" };
+  const saved = app("local-cedar", "Cedar Systems", "Lead Engineer");
+  let profile: string | null = null;
+  let finishSwitch: (() => void) | undefined;
+  const readScopes: Array<string | null> = [];
+  await setup([], () => settingsView({ account_scope: "13", settings: { ...settingsView().settings, profile } }),
+    () => "alex-account", [managed]);
+  ipc.api("GET", /^\/career-os\/applications$/, () => ({ items: [{
+    id: "hub-cedar", company: saved.company, role: saved.role, stage: "interview", source_site: null,
+    created_at: saved.created_at, updated_at: saved.updated_at, url: null, resume: "tailored", pulled: null,
+    user: { id: "jordan", name: managed.name }, profile_id: managed.id,
+  }], next_cursor: null }));
+  ipc.api("POST", /^\/career-os\/applications\/hub-cedar\/open$/, (_path, body) => {
+    expect(body).toEqual({ user_id: "jordan" });
+    return { ...detail(saved), profile_id: managed.id };
+  });
+  ipc.handle("set_profile", args => new Promise<void>(resolve => {
+    finishSwitch = () => { profile = args.profile as string; resolve(); };
+  }));
+  ipc.api("GET", /^\/applications\/local-cedar$/, () => {
+    readScopes.push(profile);
+    return detail(saved);
+  });
+  await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Tracker" }));
+  await user.click(await screen.findByRole("button", { name: /Cedar Systems.*Lead Engineer/i }));
+  await waitFor(() => expect(finishSwitch).toBeDefined());
+  expect(readScopes).toEqual([]);
+  await act(async () => { finishSwitch!(); });
+  expect(await screen.findByRole("heading", { name: saved.role })).toBeVisible();
+  expect(readScopes.length).toBeGreaterThan(0);
+  expect(readScopes.every(id => id === managed.id)).toBe(true);
+  expect(ipc.apiCalls("POST").filter(call => call.path.includes("/career-os/")).map(call => call.path))
+    .toEqual(["/career-os/applications/hub-cedar/open"]);
+});
 
 it("opens the same work laptop setup from the new Work and MCP screens and the Settings index", async () => {
   await Promise.all([import("../src/Work"), import("../src/PersonalAI")]);
@@ -392,15 +574,33 @@ it.each(["Cancel", "Save setup"])("keeps the ordinary Call draft and retires its
   });
 });
 
-it("opens the shared resume editor within Interview prep from an unpaired general call", async () => {
+it("adds and renames the base resume in the current Session draft", async () => {
   await setup();
   await userEvent.click(await screen.findByRole("button", { name: "Add resume" }));
   const dialog = await screen.findByRole("dialog", { name: "Add your base resume" });
   expect(within(dialog).getByLabelText("Resume text")).toBeVisible();
   await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-  expect(screen.getByRole("heading", { name: "Interview prep" })).toHaveClass("ui-visually-hidden");
-  expect(screen.getByRole("heading", { name: "Default resume" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Add resume" })).toBeVisible();
+  expect(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Session" })).toHaveAttribute("aria-current", "page");
   expect(screen.queryByRole("heading", { name: "Resumes" })).not.toBeInTheDocument();
+
+  let base: ReturnType<typeof resume> | null = null;
+  ipc.api("GET", /^\/resumes$/, () => ({ base, versions: [] }));
+  ipc.api("POST", /^\/resumes$/, () => (base = resume("base", "base", "General resume")));
+  ipc.api("PATCH", /^\/resumes\/base$/, (_path, body) => (base = resume("base", "base", (body as { label: string }).label)));
+
+  await userEvent.click(screen.getByRole("button", { name: "Add resume" }));
+  const add = await screen.findByRole("dialog", { name: "Add your base resume" });
+  await userEvent.type(within(add).getByLabelText("Resume text"), "Experience leading a design team.");
+  await userEvent.click(within(add).getByRole("button", { name: "Save pasted text" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Manage resume" }));
+  const manage = screen.getByRole("dialog", { name: "Manage base resume" });
+  await userEvent.click(await within(manage).findByRole("button", { name: "Rename" }));
+  const rename = await screen.findByRole("dialog", { name: "Rename resume" });
+  await userEvent.clear(within(rename).getByLabelText("Name"));
+  await userEvent.type(within(rename).getByLabelText("Name"), "Design leadership");
+  await userEvent.click(within(rename).getByRole("button", { name: "Save" }));
+  expect(await screen.findByText(/Resume · Design leadership/)).toBeVisible();
 });
 
 it("opens Ask inside Work and practice inside Interview prep without adding main tabs", async () => {
@@ -420,7 +620,7 @@ it("opens Ask inside Work and practice inside Interview prep without adding main
   expect(screen.getByLabelText("Ask a question")).toHaveValue("Keep this thought");
   await act(async () => { window.dispatchEvent(new CustomEvent("copilot:open-practice", { detail: { topic: "A saved interview question" } })); });
   expect(await screen.findByLabelText("Role or topic")).toHaveValue("A saved interview question");
-  expect(within(main).getByRole("button", { name: "Applications" })).toHaveAttribute("aria-current", "page");
+  expect(within(main).getByRole("button", { name: "Tracker" })).toHaveAttribute("aria-current", "page");
   expect(within(main).queryByRole("button", { name: /^Ask$/ })).toBeNull();
   expect(within(main).queryByRole("button", { name: /^Practice$/ })).toBeNull();
   expect(ipc.calls.some(call => ["start_session", "open_session"].includes(call.cmd))).toBe(false);

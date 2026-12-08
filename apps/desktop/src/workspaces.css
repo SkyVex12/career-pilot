@@ -37,15 +37,13 @@
 
 #root .desktop-workspace[data-design="workspace"][data-page="applications"] {
   & .prep-sidebar { min-width: 0; background: var(--ws-tint); border: 1px solid var(--ws-line); border-radius: var(--ws-radius); padding: 14px; }
-  & .prep-sidebar-heading, & .prep-base-heading h2 { margin: 0; color: var(--text); font-size: var(--text-md); font-weight: 640; }
+  & .prep-sidebar-heading { margin: 0; color: var(--text); font-size: var(--text-md); font-weight: 640; }
   & .prep-sidebar-heading span { color: var(--ws-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
   & .prep-sidebar .ui-list { background: transparent; border: 0; padding: 0; box-shadow: none; }
   & .prep-sidebar .ui-row { border-radius: 7px; }
   & .prep-sidebar :is([aria-current="true"], [aria-current="page"], [aria-selected="true"], .is-selected) {
     background-color: var(--ws-selected); box-shadow: inset 3px 0 var(--accent);
   }
-  & .prep-base { background: var(--surface); border: 1px solid var(--ws-line); border-radius: 8px; margin-block-start: 12px; padding: 12px; }
-  & .prep-base-name { font-weight: 600; color: var(--text-2); }
   & .prep-detail { min-width: 0; }
   & .prep-document-head { padding: 0 0 14px; margin: 0 0 3px; border-bottom: 1px solid var(--ws-line); gap: 10px; align-items: flex-start; }
   & .app-view-title h2 { font-weight: 640; color: var(--text); letter-spacing: -.03em; }

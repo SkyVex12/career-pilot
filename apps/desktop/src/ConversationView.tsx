@@ -362,7 +362,7 @@ const QuestionCard = memo(function QuestionCard({
           </button>
         )}
       </div>
-      {screen && <ShotStrip questionId={q.id} />}
+      {(screen || q.type === "coding") && <ShotStrip questionId={q.id} />}
       {q.screen && <ScreenTasks reading={q.screen} />}
 
       {adaptive ? <AdaptiveAnswer q={q} onExpand={requestExpansion} canExpand={!past && !readOnly} compact={compact} /> : <>

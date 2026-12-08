@@ -1,0 +1,16 @@
+.sd-recordings h2 { font-size: 1rem; margin: 0 0 12px; }
+.sd-recordings ul { list-style: none; padding: 0; margin: 0; }
+.sd-recordings li { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.sd-record-details { display: grid; gap: 3px; flex: 1 1 140px; }
+.sd-record-details span { color: var(--text-2); font-size: 12px; }
+.sd-record-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.sd-record-player, .sd-record-player-error { flex: 1 0 100%; min-width: 0; margin: 0; }
+.sd-record-player video, .sd-record-player audio { display: block; width: 100%; }
+.sd-record-player video {
+  max-height: 56vh;
+  border-radius: 8px;
+  background: #111;
+  object-fit: contain;
+}
+.sd-record-player video:fullscreen { max-height: none; height: 100%; }
+.sd-record-player figcaption { margin-top: 5px; color: var(--text-2); font-size: 12px; text-align: end; }

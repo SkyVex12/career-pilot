@@ -1,5 +1,6 @@
 // History, the reference screen: its list states, filters, a call's detail, and deleting one.
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { mockConvertFileSrc } from "@tauri-apps/api/mocks";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { HistorySession, SessionDetail as Detail, SessionItem } from "../src/api";
@@ -698,6 +699,61 @@ describe("A call's detail", () => {
     notes: "",
     outputs: { summary: "Summary text.", follow_up_email: "Hi Jordan," },
     ...over,
+  });
+
+  it("plays a device recording before the transcript or summary is available", async () => {
+    mockConvertFileSrc("windows");
+    ipc.api("GET", /^\/sessions\/s1$/, () => pending());
+    const clip = { id: "clip-1", session_id: "s1", mode: "screen", started_at_ms: Date.now(), duration_ms: 65000, size_bytes: 45000 };
+    ipc.handle("recording_list", () => [clip]);
+    render(<ToastProvider><SessionDetail sessionId="s1" /></ToastProvider>);
+    await userEvent.click(screen.getByRole("tab", { name: "Recordings" }));
+    expect(await screen.findByText("Screen and audio")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Play" }));
+    const player = screen.getByLabelText("Session recording");
+    expect(player.tagName).toBe("VIDEO");
+    expect(player).toHaveAttribute("src", "http://recording.localhost/s1/clip-1");
+    expect(player).toHaveAttribute("controls");
+    expect(ipc.calls.some(c => c.cmd === "recording_open")).toBe(false);
+    await userEvent.click(screen.getByRole("button", { name: "Close player" }));
+    expect(screen.queryByLabelText("Session recording")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Play" }));
+    fireEvent.error(screen.getByLabelText("Session recording"));
+    await userEvent.click(screen.getByRole("button", { name: "Open in system player" }));
+    expect(ipc.calls).toContainEqual({ cmd: "recording_open", args: { sessionId: "s1", id: clip.id } });
+    await userEvent.click(screen.getByRole("button", { name: "Show in folder" }));
+    expect(ipc.calls).toContainEqual({ cmd: "recording_reveal", args: { sessionId: "s1", id: clip.id } });
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete recording" }));
+    expect(await screen.findByText("No recordings on this device")).toBeVisible();
+    expect(ipc.apiCalls("DELETE")).toHaveLength(0);
+  });
+
+  it("switches the inline player between an older audio clip and a screen recording", async () => {
+    mockConvertFileSrc("windows");
+    ipc.api("GET", /^\/sessions\/s1$/, () => ready());
+    const base = { session_id: "s1", started_at_ms: Date.now(), duration_ms: 65000, size_bytes: 45000 };
+    ipc.handle("recording_list", () => [{ ...base, id: "audio", mode: "audio" }, { ...base, id: "video", mode: "screen" }]);
+    render(<ToastProvider><SessionDetail sessionId="s1" /></ToastProvider>);
+    await userEvent.click(screen.getByRole("tab", { name: "Recordings" }));
+    const row = (label: string) => within(screen.getByText(label).closest("li")!);
+    await screen.findByText("Audio recording");
+    await userEvent.click(row("Audio recording").getByRole("button", { name: "Play" }));
+    expect(screen.getByLabelText("Session recording").tagName).toBe("AUDIO");
+    await userEvent.click(row("Screen and audio").getByRole("button", { name: "Play" }));
+    expect(screen.getAllByLabelText("Session recording")).toHaveLength(1);
+    expect(screen.getByLabelText("Session recording").tagName).toBe("VIDEO");
+  });
+
+  it("loads recordings for a session with transcript retention off", async () => {
+    ipc.api("GET", /^\/sessions\/s1$/, () => ready({ store_transcript: false }));
+    ipc.handle("recording_list", () => []);
+    render(<ToastProvider><SessionDetail sessionId="s1" /></ToastProvider>);
+    await screen.findByText("Summary text.");
+    expect(screen.queryByRole("tab", { name: "Transcript" })).toBeNull();
+    await userEvent.click(screen.getByRole("tab", { name: "Recordings" }));
+    expect(await screen.findByText("No recordings on this device")).toBeVisible();
+    expect(ipc.apiCalls().some(c => c.path.endsWith("/replay"))).toBe(false);
   });
 
   it("waiting: says what it waits for", () => {

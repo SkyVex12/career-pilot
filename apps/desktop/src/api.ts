@@ -79,7 +79,7 @@ export interface Settings {
   click_through_off_hotkey: string;
   opacity_up_hotkey: string;
   opacity_down_hotkey: string;
-  /** Coding mode: a shot of the window in front into the tray, and the tray sent to be solved. */
+  /** Add a screenshot to the tray, then send its images as one question. */
   add_shot_hotkey: string;
   solve_hotkey: string;
   /** Coding mode's answer mode and the language picked for the code ("" lets the screen decide);
@@ -153,7 +153,8 @@ export interface ShotView {
   height: number;
   title: string | null;
   bytes: number;
-  source: "window" | "monitor";
+  source: "window" | "monitor" | "attachment";
+  attachment_session?: string | null;
   capture_ms: number;
   encode_ms: number;
 }
@@ -337,6 +338,7 @@ export function onUpdate(handler: (u: UpdateState) => void): Promise<UnlistenFn>
 }
 
 export const api = {
+  openRecordingsFolder: () => invoke<void>("recording_open_folder"),
   getSettings: () => invoke<SettingsView>("get_settings"),
   wakeServer: () => invoke<void>("wake_server"),
   updateStatus: () => invoke<UpdateState>("update_status"),
@@ -386,7 +388,7 @@ export const api = {
         headers: { "x-api-path": encodeURIComponent(path), "x-file-name": encodeURIComponent(file.name) },
       }),
     ),
-  deleteAccount: () => invoke<{ status: string }>("delete_account"),
+  deleteAccount: () => invoke<{ status: string; sign_out_error?: string }>("delete_account"),
   startSession: (request: StartRequest) => invoke<void>("start_session", { request }),
   /** `summarize: false` keeps the transcript only, with no post-call outputs. */
   endSession: (summarize = true) => invoke<void>("end_session", { summarize }),
@@ -407,10 +409,16 @@ export const api = {
   /** End the profile's running call wherever it runs; `profile` is the app's (null: "Me"). */
   endLiveSession: (sessionId: string, profile: string | null) => invoke<string>("end_live_session", { sessionId, profile }),
   forceQuestion: (text: string | null) => invoke<void>("force_question", { text }),
-  /** Coding mode: a shot of the window in front into the tray; Solve sends the tray (or one new
-   * shot) as one problem; the tray's shots; take one out; the answer mode and language. */
-  codingAddShot: () => invoke<void>("coding_add_shot"),
-  codingSolve: () => invoke<void>("coding_solve"),
+  /** Capture a screenshot or import an image into the current session's tray. */
+  codingAddShot: (windowOnly: boolean, sessionId: string | null) => invoke<void>("coding_add_shot", { windowOnly, sessionId }),
+  codingAttachImage: async (file: File, sessionId: string) => {
+    if (file.size > 16 * 1024 * 1024) throw new Error("Choose an image of 16 MB or less.");
+    await invoke<void>("coding_attach_image", new Uint8Array(await file.arrayBuffer()), {
+      headers: { "x-session-id": sessionId, "x-file-name": encodeURIComponent(file.name || "Pasted image") },
+    });
+  },
+  codingSolve: (question: string | null, shotIds: number[], sessionId: string | null) =>
+    invoke<void>("coding_solve", { question, shotIds, sessionId }),
   codingShots: () => invoke<ShotView[]>("coding_shots"),
   /** The shots of the last problems sent, by question, for their cards. */
   codingSentShots: () => invoke<SentShots[]>("coding_sent_shots"),
@@ -534,6 +542,27 @@ export interface UploadTarget {
 
 export type Stage = "applied" | "interview" | "offer" | "rejected";
 
+export interface TrackerPlacement {
+  board_id: string;
+  list_id: string;
+}
+
+export interface TrackerPanel {
+  id: string;
+  title: string;
+  color: string;
+  position: number;
+  locked: boolean;
+  on_enter_stage: Stage | null;
+  default_for_stages: Stage[];
+}
+
+export interface TrackerLayout {
+  id: string;
+  version: number;
+  lists: TrackerPanel[];
+}
+
 export interface PairedResume {
   version_id: string;
   kind: "base" | "tailored";
@@ -546,6 +575,7 @@ export interface PairedResume {
 
 export interface ApplicationItem {
   id: string;
+  tracker_placement?: TrackerPlacement | null;
   company: string;
   role: string;
   url: string | null;
@@ -560,6 +590,8 @@ export interface ApplicationItem {
 }
 
 export interface ApplicationDetail extends ApplicationItem {
+  /** The scoped source summary is current; its full materials still need to be fetched. */
+  source_detail_pending?: boolean;
   jd_text: string;
   /** The versions it may pair with: the base and its own tailored versions. */
   versions: { id: string; kind: "base" | "tailored"; label: string; source?: ResumeVersion["source"]; status: ResumeStatus }[];
@@ -627,6 +659,7 @@ export interface CareerOsUser {
 
 export interface CareerOsItem {
   id: string;
+  board_list_id?: string | null;
   company: string;
   role: string;
   stage: string;
@@ -638,10 +671,31 @@ export interface CareerOsItem {
   user: CareerOsUser | null;
   profile_id: string | null;
   resume: "tailored" | "base" | "none";
-  pulled: { application_id: string; pulled_at: string; changed: boolean } | null;
+  pulled: { application_id: string; pulled_at: string; changed: boolean; tracker?: { company: string; role: string; stage: Stage; tracker_placement?: TrackerPlacement | null } } | null;
+}
+
+export interface CareerOsPage {
+  items: CareerOsItem[];
+  next_cursor: string | null;
+  board?: TrackerLayout | null;
+}
+
+export interface TrackerSourcePanel {
+  items: CareerOsItem[];
+  total: number;
+  next_cursor: string | null;
+}
+
+export interface TrackerBoardPage {
+  board: TrackerLayout | null;
+  panels: Record<string, TrackerSourcePanel>;
+  linked_local_ids?: string[];
 }
 
 export interface CareerOsQuery {
+  include_board?: boolean;
+  cursor?: string | null;
+  limit?: number;
   q?: string;
   stage?: Stage | "";
 }
@@ -1060,7 +1114,7 @@ export function queryString(query: object): string {
 export const rest = {
   wallet: (accountScope: string, policy?: ReadPolicy) =>
     call<AccountWallet>("GET", "/usage/wallet", undefined, { ...policy, accountScope, refresh: true }),
-  me: () => call<Me>("GET", "/me"),
+  me: (accountScope?: string) => call<Me>("GET", "/me", undefined, accountScope ? { accountScope } : undefined),
   creditHistory: (accountScope: string, cursor?: string | null) =>
     call<{ items: CreditHistoryItem[]; next_cursor: string | null }>("GET",
       `/usage/history${queryString({ limit: 20, cursor })}`, undefined, { accountScope }),
@@ -1088,11 +1142,31 @@ export const rest = {
     resumes: { id: string; status: ResumeStatus }[];
     documents: { id: string; status: string }[];
   }>("GET", "/applications/status", undefined, POLL_READ),
-  application: (id: string, policy?: ReadPolicy) => call<ApplicationDetail>("GET", `/applications/${id}`, undefined, policy).then(applicationResumeLabels),
-  createApplication: (fields: ApplicationFields & { resume_text?: string | null; resume_label?: string | null }) =>
-    call<ApplicationDetail>("POST", "/applications", fields).then(applicationResumeLabels),
-  updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string }) =>
-    call<ApplicationDetail>("PATCH", `/applications/${id}`, fields).then(applicationResumeLabels),
+  application: (id: string, policy?: ReadPolicy & { workspaceScope?: WorkspaceRequestScope }) =>
+    call<ApplicationDetail>("GET", `/applications/${encodeURIComponent(id)}`, undefined, policy).then(applicationResumeLabels),
+  savedHubRubyApplication: async (localId: string, sourceId: string, workspaceScope: WorkspaceRequestScope) => {
+    const app = await rest.application(localId, { workspaceScope });
+    if (app.id !== localId || app.career_os?.application_id !== sourceId) {
+      throw new Error("The saved application no longer matches this HubRuby card (HTTP 404).");
+    }
+    return app;
+  },
+  hubRubyApplicationUrl: async (sourceId: string, workspaceScope: WorkspaceRequestScope) => {
+    const config = await call<{ career_os?: { authorize_url?: string } }>("GET", "/auth/config", undefined, { workspaceScope });
+    try {
+      const auth = new URL(config.career_os?.authorize_url ?? "");
+      if (auth.protocol !== "https:" || auth.username || auth.password) return null;
+      const dest = new URL("/applications", auth.origin);
+      dest.searchParams.set("application_id", sourceId);
+      dest.searchParams.set("detail_readonly", "1");
+      return dest.href;
+    } catch { return null; }
+  },
+  createApplication: (fields: ApplicationFields & { resume_text?: string | null; resume_label?: string | null; tracker_placement?: TrackerPlacement },
+    workspaceScope?: WorkspaceRequestScope) =>
+    call<ApplicationDetail>("POST", "/applications", fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
+  updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string; tracker_placement?: TrackerPlacement | null }, workspaceScope?: WorkspaceRequestScope) =>
+    call<ApplicationDetail>("PATCH", `/applications/${id}`, fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
   deleteApplication: (id: string) => call<null>("DELETE", `/applications/${id}`),
   resumes: async (policy?: ReadPolicy) => {
     const { base, versions } = await call<{ base: ResumeVersion | null; versions: ResumeVersion[] }>("GET", "/resumes", undefined, policy);
@@ -1108,10 +1182,22 @@ export const rest = {
   disconnectCareerOs: () => call<null>("DELETE", "/career-os/connection"),
   careerOsUsers: () => call<{ items: CareerOsUser[] }>("GET", "/career-os/users"),
   profiles: () => call<{ items: Profile[]; career_os: "user" | "admin" | "super_admin" | null }>("GET", "/profiles"),
-  searchCareerOs: (query: CareerOsQuery) =>
-    call<{ items: CareerOsItem[]; next_cursor: string | null }>("GET", `/career-os/applications${queryString(query)}`),
-  pullCareerOs: (id: string) =>
-    call<ApplicationDetail & { profile_id: string }>("POST", `/career-os/applications/${encodeURIComponent(id)}/pull`).then(applicationResumeLabels),
+  trackerBoard: (query: { q?: string; list_id?: string; cursor?: string | null; limit: number }, scope: WorkspaceRequestScope, refresh = false) =>
+    call<TrackerBoardPage | CareerOsPage>("GET", `/career-os/applications${queryString({ ...query, view: "board", include_board: true })}`, undefined, { workspaceScope: scope, refresh }),
+  searchCareerOs: (query: CareerOsQuery, workspaceScope: WorkspaceRequestScope, refresh = false) =>
+    call<CareerOsPage>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),
+  openCareerOs: async (id: string, userId: string, workspaceScope: WorkspaceRequestScope, includeMaterials = true, companyHint?: string) => {
+    const path = `/career-os/applications/${encodeURIComponent(id)}/open`;
+    const hint = companyHint?.trim().slice(0, 200);
+    const open = (lightweight: boolean, company?: string) => call<ApplicationDetail & { profile_id: string }>("POST", path,
+      { user_id: userId, ...(lightweight ? { include_materials: false } : {}), ...(company ? { company_hint: company } : {}) }, { workspaceScope }).then(applicationResumeLabels);
+    try { return await open(!includeMaterials, hint); }
+    catch (error) {
+      // Validation rejects before performing the operation on earlier servers.
+      if (/HTTP 422\b/.test(String(error)) && ((!includeMaterials && !hint) || (hint && /company_hint|extra inputs are not permitted|extra_forbidden/i.test(String(error))))) return open(false);
+      throw error;
+    }
+  },
   scheduleInterview: (jobId: string, round: Round, startsAt: string) =>
     call<InterviewItem>("POST", "/interviews", { job_id: jobId, round, starts_at: startsAt }),
   sessions: (before?: string | null, policy?: ReadPolicy, cursor?: string | null, options: HistoryOptions = {}) =>

@@ -52,7 +52,7 @@ export function DebugPanel({ session }: { session: SessionView }) {
       </Card>
       <Card title="Latency per question (ms)">
         <div className="debug-scroll">
-          <table className="debug-table">
+          <table className="debug-table" data-tour="debug-latency">
             <thead>
               <tr>
                 <th>Question</th>

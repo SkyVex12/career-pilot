@@ -10,7 +10,8 @@
   `GET /applications/{id}` (with its JD and resume as text), `GET /applications/{id}/resume-file`,
   and `DELETE /link` (revoke).
 
-Nothing is fetched unless the user asks: no sync runs on its own.
+Opening the desktop Tracker reads application summaries. Details and résumé files are fetched
+when the user acts on an application.
 
 Sign-in ("Career-OS sign-in" in ARCHITECTURE.md) adds two calls with no token:
 `POST /oauth/token` exchanges the authorization code the desktop app got in the browser (with
@@ -198,8 +199,24 @@ class CareerOsClient:
         `params` narrows to one of its users. Each item names its `user`."""
         return await self._json("GET", "/applications", token, params=params)
 
+    async def board(self, token: str, params: dict[str, str]) -> dict[str, Any]:
+        """Independent application panels, each with its own total and page cursor."""
+        return await self.search(token, {**params, "board_view": "panels", "include_board": "true"})
+
+    async def board_lookup(
+        self, token: str, ids: list[str], owner: str | None, q: str | None
+    ) -> dict[str, Any]:
+        params: list[tuple[str, str]] = [("board_view", "lookup"), *(("source_id", i) for i in ids)]
+        if owner:
+            params.append(("user_id", owner))
+        if q:
+            params.append(("q", q))
+        return await self._json("GET", "/applications", token, params=params)
+
     async def application(self, token: str, application_id: str) -> dict[str, Any]:
-        return await self._json("GET", f"/applications/{application_id}", token)
+        return await self._json(
+            "GET", f"/applications/{application_id}", token, params={"include_file_text": "false"}
+        )
 
     async def resume_file(self, token: str, application_id: str) -> ResumeFile | None:
         try:

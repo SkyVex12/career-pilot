@@ -125,6 +125,7 @@ export interface CallProps {
   onSettingsSaved: () => void;
   onSettings: () => void;
   onResumes: () => void;
+  resumeRevision?: number;
   onApplications?: (applicationId?: string) => void;
   onWork?: () => void;
   onMcpContextChange?: (context: SessionMcpContext) => void;
@@ -194,8 +195,8 @@ export function CallScreen(props: CallProps) {
 
 // --- Setup ---------------------------------------------------------------------------------
 
-function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs, locked, onCareerOsChanged, onSettingsSaved, onSettings, onResumes, active = true }: CallProps) {
-  const hasResume = useHasResume(tokenSet, useShowCount(active));
+function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs, locked, onCareerOsChanged, onSettingsSaved, onSettings, onResumes, resumeRevision = 0, active = true }: CallProps) {
+  const hasResume = useHasResume(tokenSet, useShowCount(active), resumeRevision);
   const browserSignIn = release || environment === "cloud";
   const linkNeeded = careerOs?.available && (careerOs.required || !careerOs.connected);
   const showLink = Boolean(linkNeeded || locked || careerOs?.connected);
@@ -287,7 +288,7 @@ function Step({ n, done, title, doneText, disabled, children }: { n: number; don
 
 // --- Ready and live -----------------------------------------------------------------------------
 
-function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings, onSettingsSaved, onSettings, onResumes, onWork, onMcpContextChange, onOpenLive, preset, claimCalendarStart, onCalendarEditDone, calendarWorkspace, newAppointmentDraft, onAppointmentDraft, active = true }: CallProps) {
+function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings, onSettingsSaved, onSettings, onResumes, resumeRevision = 0, onWork, onMcpContextChange, onOpenLive, preset, claimCalendarStart, onCalendarEditDone, calendarWorkspace, newAppointmentDraft, onAppointmentDraft, active = true }: CallProps) {
   const editor = preset?.calendarEdit;
   const local = editor?.provider === "coruby";
   const creating = Boolean(local && editor?.creating);
@@ -359,7 +360,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const interviewBlocked = !atWork && minutesExhausted;
   const launchState = useRef({ calendarActive: false, minutesExhausted });
   launchState.current = { calendarActive: active && !running && !editor, minutesExhausted };
-  const baseResume = useBaseResume(tokenSet && dataActive, shown);
+  const baseResume = useBaseResume(tokenSet && dataActive, shown, resumeRevision);
   const companyChosen = useRef(Boolean(initialContext));
   useEffect(() => {
     if (!employerId && work.employers && !companyChosen.current) setEmployerId(defaultEmployer(work.employers, read(LAST_COMPANY)));
@@ -521,7 +522,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const formatName = answerStyle === "bullets" ? "Bullets" : "Paragraphs";
   const preferenceSummary = [languageName, formatName, guests.length > 0 ? `${guests.length} assistant${guests.length === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ");
   const full = Boolean(editor) || mini.mode === "full";
-  const startButton = <Button className="session-start" variant="primary" loading={busy}
+  const startButton = <Button className="session-start" data-tour="session-start" variant="primary" loading={busy}
     disabled={interviewBlocked || joining || documentsPending || addingApplication} onClick={startFromButton}>
     {interviewBlocked ? "No minutes left" : "Start session"}<Icon name="arrow" size={full ? 17 : 16} />
   </Button>;
@@ -534,7 +535,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   </div>;
   const selection = <div className="call-context-top">
     <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
-    <div className="call-context-selection">
+    <div className="call-context-selection" data-tour="session-context">
       {atWork ? <>
         <div className="call-row call-company-row">
           <label className="call-row-label" htmlFor={fieldId("company")}>Company</label>
@@ -565,7 +566,14 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
               <option value="">General interview · Base resume</option>
               {catalog.applications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}
             </Select>
-            {!addingApplication && <div className="call-application-resume" id={fieldId("application-resume")}><Icon name="resume" size={13} /><span>{resumeSummary}</span>{!application && baseResume.resume === null && <Button variant="link" size="sm" disabled={disabled} onClick={onResumes}>Add resume</Button>}</div>}
+            {!addingApplication && <div className="call-application-resume" id={fieldId("application-resume")}>
+              <Icon name="resume" size={13} /><span>{resumeSummary}</span>
+              {!application && (baseResume.resume !== undefined || baseResume.error) && (
+                <Button variant="link" size="sm" disabled={disabled} onClick={onResumes}>
+                  {baseResume.resume === null ? "Add resume" : "Manage resume"}
+                </Button>
+              )}
+            </div>}
           </div>
         </div>
         <MotionDisclosure open={addingApplication}>
@@ -930,7 +938,7 @@ function useElapsed(s: SessionView): string {
 // --- Companies and their material (standups and meetings) -------------------------------------
 
 /** Whether the user has any resume yet; asked again each time `shown` changes. */
-function useHasResume(ready: boolean, shown: number): boolean | null {
+function useHasResume(ready: boolean, shown: number, revision: number): boolean | null {
   const [hasResume, setHasResume] = useState<boolean | null>(null);
   useEffect(() => {
     if (!ready) return;
@@ -942,12 +950,12 @@ function useHasResume(ready: boolean, shown: number): boolean | null {
     return () => {
       cancelled = true;
     };
-  }, [ready, shown]);
+  }, [ready, shown, revision]);
   return hasResume;
 }
 
 /** The general interview uses the base resume, never another application's tailored version. */
-function useBaseResume(ready: boolean, shown: number) {
+function useBaseResume(ready: boolean, shown: number, revision: number) {
   const [state, setState] = useState<{ resume: ResumeVersion | null | undefined; error: boolean }>({ resume: undefined, error: false });
   useEffect(() => {
     if (!ready) return;
@@ -957,7 +965,7 @@ function useBaseResume(ready: boolean, shown: number) {
       () => { if (!cancelled) setState({ resume: undefined, error: true }); },
     );
     return () => { cancelled = true; };
-  }, [ready, shown]);
+  }, [ready, shown, revision]);
   return state;
 }
 

@@ -19,6 +19,34 @@ const screenProps = {
   check: { busy: false, error: null, start: () => {} },
 };
 
+it("shows a funded account's identity and restores workspace choices after discovery recovers", async () => {
+  mockWindows("main");
+  const view = settingsView({ settings, ready: true, signed_in_as: "", signed_in_with: "browser", account_scope: "17" });
+  localStorage.setItem("coruby.sessionTutorial.v1." + JSON.stringify(["cloud", settings.cloud_api_url, "case-account"]), "skipped");
+  ipc.handle("get_settings", () => view);
+  ipc.handle("snapshot", () => [[], false, 0]);
+  ipc.handle("update_status", () => ({ state: "none" }));
+  ipc.handle("list_devices", () => ({ inputs: [], outputs: [] }));
+  ipc.api("GET", /.*/, () => pending());
+  ipc.api("GET", /^\/usage\/wallet$/, () => ({ mode: "paid", available_rubies: 30, estimated_minutes: 90, rubies_per_hour: 20 }));
+  ipc.api("GET", /^\/me$/, () => ({ id: "case-account", display_name: "Dana Wells", email: "dana@example.org" }));
+  ipc.api("GET", /^\/profiles$/, () => { throw new Error("Profile discovery unavailable (HTTP 503)"); });
+  await act(async () => { render(<App />); });
+  expect(await screen.findByRole("button", { name: "Session credits, 90 min left" })).toBeVisible();
+  await userEvent.click(screen.getByLabelText(/^Workspace navigation, current page:/));
+  const account = await screen.findByRole("button", { name: "Account: Dana Wells" });
+  await userEvent.click(account);
+  expect(screen.getByRole("menuitem", { name: "Signed in as Dana Wells" })).toBeVisible();
+  expect(screen.getByRole("menuitem", { name: "Sign out" })).toBeEnabled();
+  ipc.api("GET", /^\/profiles$/, () => ({ items: [
+    { id: "case-account", name: "Dana Wells", me: true }, { id: "alex", name: "Alex Doe", me: false },
+  ] }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Retry loading profiles" }));
+  await userEvent.click(account);
+  expect(await screen.findByRole("menuitem", { name: "Alex Doe" })).toBeVisible();
+  expect(screen.getByRole("menuitem", { name: /Me \(Dana Wells\)/ })).toBeVisible();
+});
+
 describe("HubRuby sign-in intent", () => {
   it("opens shared HubRuby accounts and keeps existing account recovery separate", async () => {
     const signedIn = vi.fn();

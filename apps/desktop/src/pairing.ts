@@ -1,5 +1,5 @@
 // What the applications screens decide, apart from rendering (tested in tests/pairing.test.ts).
-import type { ApplicationDetail, ApplicationItem, CareerOsItem, ResumeStatus, Stage } from "./api";
+import type { ApplicationDetail, ApplicationItem, CareerOsConnection, CareerOsItem, ResumeStatus, Stage, TrackerLayout, TrackerPanel } from "./api";
 
 export const STAGES: [Stage, string][] = [
   ["applied", "Applied"],
@@ -36,13 +36,6 @@ export function resumeStatusLabel(status: ResumeStatus): string {
   return { saved: "Saved", extracting: "Reading", extracted: "Ready", failed: "Could not read it" }[status];
 }
 
-/** A Career-OS search result as the pull dialog shows it. */
-export function pullState(item: Pick<CareerOsItem, "pulled">): { label: string; action: "Pull" | "Pull again" | null } {
-  if (!item.pulled) return { label: "", action: "Pull" };
-  if (item.pulled.changed) return { label: "Changed in HubRuby since the pull", action: "Pull again" };
-  return { label: "Pulled", action: null };
-}
-
 /** The start screen's line for an application. */
 export function applicationOption(app: Pick<ApplicationItem, "company" | "role" | "resume">): string {
   return [app.company, app.role, resumeLabel(app)].join(" · ");
@@ -51,4 +44,86 @@ export function applicationOption(app: Pick<ApplicationItem, "company" | "role" 
 /** Files read in the app as pasted text; a PDF goes up as a file instead. */
 export function isTextFile(name: string): boolean {
   return /\.(txt|md|markdown)$/i.test(name);
+}
+
+export interface TrackerItem {
+  id: string;
+  company: string;
+  role: string;
+  stage: Stage;
+  resumeLabel: string;
+  ownerName?: string;
+  local?: ApplicationItem;
+  remote?: CareerOsItem;
+  otherProfile: boolean;
+}
+
+export const defaultTrackerPanels: TrackerPanel[] = STAGES.map(([stage, label], position) => ({
+  id: stage, title: stage === "interview" ? "Interview" : label,
+  color: ({ applied: "indigo", interview: "amber", offer: "emerald", rejected: "slate" })[stage],
+  position, locked: stage === "applied", on_enter_stage: stage, default_for_stages: [stage],
+}));
+
+export function panelForApplication(row: TrackerItem, board: TrackerLayout | null): string {
+  if (!board?.lists.length) return row.stage;
+  const remotePlacement = row.remote?.pulled?.tracker?.tracker_placement;
+  const saved = remotePlacement === undefined ? row.local?.tracker_placement : remotePlacement;
+  if (saved?.board_id === board.id && board.lists.some(list => list.id === saved.list_id)) return saved.list_id;
+  const source = row.remote;
+  if (source?.board_list_id && row.stage === source.stage && board.lists.some(list => list.id === source.board_list_id)) {
+    return source.board_list_id;
+  }
+  return (board.lists.find(list => list.default_for_stages.includes(row.stage))
+    ?? board.lists.find(list => list.on_enter_stage === row.stage)
+    ?? board.lists[0]).id;
+}
+
+/** Resolve source rows with the same local identities and overrides for both display and counts. */
+export function trackerRowMapper(local: ApplicationItem[], here: string | null,
+  connection: CareerOsConnection | null | undefined, currentProfile: string | null) {
+  const localById = new Map(local.map(app => [app.id, app]));
+  const localByExternal = new Map(local.filter(app => app.career_os).map(app => [app.career_os!.application_id, app]));
+  const admin = connection?.account_type === "admin" || connection?.account_type === "super_admin";
+  return (item: CareerOsItem): TrackerItem => {
+    const owner = item.user?.id ?? connection?.user?.id ?? "";
+    const otherProfile = !!(item.profile_id ? item.profile_id !== here :
+      admin && !currentProfile && owner !== connection?.user?.id);
+    const known = otherProfile ? undefined : (item.pulled && localById.get(item.pulled.application_id)) || localByExternal.get(item.id);
+    const id = known?.id ?? "hubruby-" + encodeURIComponent(JSON.stringify([owner, item.id]));
+    const summary = item.pulled?.tracker ?? known ?? item;
+    const stage = STAGES.some(([value]) => value === summary.stage) ? summary.stage as Stage : "applied";
+    return { id, company: summary.company, role: summary.role, stage, local: known, remote: item, otherProfile,
+      ownerName: admin && !currentProfile && item.user ? item.user.name || owner : undefined,
+      resumeLabel: known?.resume?.label ?? (item.resume === "tailored" ? "HubRuby tailored resume" :
+        item.resume === "base" ? "HubRuby base resume" : "No resume attached") };
+  };
+}
+
+export function localTrackerItem(app: ApplicationItem): TrackerItem {
+  return { id: app.id, company: app.company, role: app.role, stage: app.stage, local: app,
+    resumeLabel: app.resume?.label ?? "No resume attached", otherProfile: false };
+}
+
+export function trackerItems(local: ApplicationItem[], remote: CareerOsItem[], here: string | null,
+  connection: CareerOsConnection | null | undefined, currentProfile: string | null): TrackerItem[] {
+  const rows = new Map(local.map(app => [app.id, localTrackerItem(app)]));
+  const map = trackerRowMapper(local, here, connection, currentProfile);
+  for (const source of remote) {
+    const row = map(source);
+    rows.set(row.id, row);
+  }
+  return Array.from(rows.values());
+}
+
+/** The same word-wise company/role filter is used for the list, its panels and legacy counts. */
+export function applicationMatches(q: string) {
+  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return (row: Pick<ApplicationItem, "company" | "role">) => {
+    const text = (row.company + " " + row.role).toLowerCase();
+    return words.every(word => text.includes(word));
+  };
+}
+
+export function filterApplications<T extends Pick<ApplicationItem, "company" | "role">>(list: T[], q: string): T[] {
+  return list.filter(applicationMatches(q));
 }

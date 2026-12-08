@@ -109,6 +109,35 @@ async def test_a_screen_is_read_answered_and_its_code_written(env) -> None:
     assert [e["type"] for e in log if e["kind"] == "question"] == ["coding"]
 
 
+async def test_typed_image_question_reaches_both_vision_passes(env) -> None:
+    qid = str(uuid7())
+    prompt = "What changes between the two images?"
+    provider = env.providers[0]
+    async with GatewayServer(env.services(env.settings(screen_code_start="after_read"))) as gw:
+        client = ProtocolClient(gw.url)
+        await client.start()
+        await client.send(
+            {
+                "type": "screenshot",
+                "question_id": qid,
+                "question": prompt,
+                "images": [image(title="before.png"), image(title="after.png")],
+            }
+        )
+        await client.wait_type("answer.done", question_id=qid, pass_="deep")
+        await client.send({"type": "session.end"})
+        await client.closed()
+    questions = [event for event in client.messages if event["type"] == "question.detected"]
+    assert questions
+    assert {event["text"] for event in questions} == {prompt}
+    assert {event["question_id"] for event in questions} == {qid}
+    for job in ("screen_fast", "screen_code"):
+        [request] = requests_for(provider, job)
+        content = blocks(request)
+        assert sum(block.get("type") == "image" for block in content) == 2
+        assert prompt in content[-1]["text"]
+
+
 async def test_an_assessment_has_no_call_and_a_screen_without_code_gets_no_code_pass(env) -> None:
     reading = {"tasks": [{"n": 1, "kind": "choice", "title": "Hash maps"}]}
 

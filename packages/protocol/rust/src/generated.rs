@@ -883,6 +883,9 @@ impl Validate for ScreenImage {
 /// answer.delta and answer.done.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Screenshot {
+    /// The user’s question about the attached images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     pub images: Vec<ScreenImage>,
     /// Made by the client so it can match the answer; absent, the gateway makes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -902,6 +905,10 @@ pub struct Screenshot {
 
 impl Validate for Screenshot {
     fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(v) = &self.question {
+            check::min_len("question", v, 1)?;
+            check::max_len("question", v, 4000)?;
+        }
         {
             let v = &self.images;
             check::min_items("images", v.len(), 1)?;
