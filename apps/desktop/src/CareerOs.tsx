@@ -1,7 +1,8 @@
 // Settings and setup share this account-level HubRuby connection.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { rest, accessRejected, type CareerOsConnection, type ApplicationItem, type CareerOsItem, type TrackerLayout, type WorkspaceRequestScope } from "./api";
 import { searchRetryDelay, useTrackerBoardInventory, type TrackerCatalog } from "./trackerBoardInventory";
+import { trackerRowMapper } from "./pairing";
 import { useDataActivity } from "./usePolling";
 import { when } from "./shared";
 import { Badge, Banner, Button, ConfirmDialog, Field, Input, Spinner, useToast } from "./ui";
@@ -235,7 +236,7 @@ function useTrackerList(active: boolean, connection: CareerOsConnection | null |
     };
     updateItem.current = (source, local, refreshed) => {
       items = items.map(row => row.id === source.id && row.user?.id === source.user?.id ? { ...row,
-        pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? local.updated_at, changed: !refreshed && !!row.pulled?.changed,
+        pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? row.pulled?.pulled_at ?? null, changed: !refreshed && !!row.pulled?.changed,
           tracker: { company: local.company, role: local.role, stage: local.stage, tracker_placement: local.tracker_placement } } } : row);
       setPage(previous => previous?.key === key ? { ...previous, items } : previous);
     };
@@ -249,6 +250,8 @@ function useTrackerList(active: boolean, connection: CareerOsConnection | null |
   const current = connection?.connected && page?.key === key ? page : null;
   return { items: current?.items ?? [], board: connection?.connected && page?.scopeKey === scopeKey ? page.board : null,
     cursor: current?.cursor, error: current?.error,
+    awaitingSourcePages: !!connection?.connected && accountScope !== undefined && !current?.error &&
+      (!current || current.loading || current.cursor !== null),
     key, loading: enabled && (current?.loading ?? true), more, retry,
     accessFailure: (error: unknown) => lostAccess.current(error),
     saved: (source: CareerOsItem, local: ApplicationItem, refreshed: boolean) => updateItem.current(source, local, refreshed) };
@@ -267,9 +270,22 @@ export function useTrackerHubApplications(active: boolean, connection: CareerOsC
   const board = useTrackerBoardInventory(active && view === "board", connection, scope, query, recheck, catalog);
   const list = useTrackerList(active && view === "list", connection, scope, query, onConnectionInvalid);
   const readingBoard = view === "board";
+  const listLinkedIds = useMemo(() => {
+    if (readingBoard || !list.awaitingSourcePages || !catalog?.local) return noLinkedRows;
+    // A saved copy can belong to a later source page. It takes that page's position when
+    // it arrives. A complete search or unavailable source can still show unmatched local copies.
+    const linked = new Set(catalog.local.filter(app => app.career_os).map(app => app.id));
+    if (!linked.size) return noLinkedRows;
+    const match = trackerRowMapper(catalog.local, catalog.here, connection, scope?.profile ?? null);
+    for (const item of list.items) {
+      const local = match(item).local;
+      if (local) linked.delete(local.id);
+    }
+    return linked;
+  }, [readingBoard, list.awaitingSourcePages, list.items, catalog?.local, catalog?.here, connection, scope?.profile]);
   return { key: list.key, items: readingBoard ? board.items : list.items, board: readingBoard ? board.board : list.board,
     panels: board.panels, cursor: readingBoard ? null : list.cursor, loading: readingBoard ? board.loading : list.loading,
-    error: readingBoard ? board.error : list.error, linkedLocalIds: readingBoard ? board.linkedLocalIds : noLinkedRows,
+    error: readingBoard ? board.error : list.error, linkedLocalIds: readingBoard ? board.linkedLocalIds : listLinkedIds,
     more: (panelId?: string) => { if (readingBoard) board.more(panelId); else list.more(); },
     retry: (panelId?: string) => { if (readingBoard) board.retry(panelId); else list.retry(); },
     adjustPanelCounts: board.adjustPanelCounts, refreshBoard: board.refreshBoard,

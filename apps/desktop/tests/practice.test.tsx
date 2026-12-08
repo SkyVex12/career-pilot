@@ -67,7 +67,9 @@ it("retries a one-click launch using the same request and skips setup reads", as
 it("requires transcript consent and keeps text practice usable without voice", async () => {
   setup(); ipc.api("POST", /^\/practice\/sessions$/, () => fixture());
   render(<Practice active running={false} />);
-  expect(screen.getByRole("button", { name: "Start mock interview" })).toBeDisabled();
+  const startMock = screen.getByRole("button", { name: "Start mock interview" });
+  expect(startMock).toBeDisabled();
+  expect(startMock.querySelector("svg")).toHaveAttribute("data-icon", "speechPractice");
   fireEvent.click(screen.getByRole("checkbox", { name: /Save mock interview transcripts/ })); fireEvent.click(screen.getByRole("button", { name: "Start mock interview" }));
   expect(await screen.findByText("Describe a tradeoff.", { selector: "h2" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Answer with microphone" })).not.toBeInTheDocument();
@@ -104,7 +106,9 @@ it("updates voice actions after a response disables them and supports bidirectio
   expect(question).toHaveAttribute("dir", "auto"); expect(question).toHaveAttribute("lang", "ar");
   fireEvent.click(screen.getByRole("button", { name: "Type an answer" }));
   expect(screen.getByLabelText(/Your answer/)).toHaveAttribute("dir", "auto");
-  expect(screen.getByRole("button", { name: "Answer with microphone" })).toBeEnabled();
+  const microphone = screen.getByRole("button", { name: "Answer with microphone" });
+  expect(microphone).toBeEnabled();
+  expect(microphone.querySelector("svg")).toHaveAttribute("data-icon", "mic");
   expect(screen.queryByRole("button", { name: "Repeat question" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Save question" }));
   await waitFor(() => expect(screen.queryByRole("button", { name: "Answer with microphone" })).not.toBeInTheDocument());

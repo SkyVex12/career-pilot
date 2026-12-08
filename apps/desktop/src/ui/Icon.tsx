@@ -8,6 +8,10 @@ const paths = {
   upload: <path d="M12 15V3m-4.5 4.5L12 3l4.5 4.5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />,
   paperclip: <path d="m8.5 13.5 7-7a2.1 2.1 0 0 1 3 3l-9.2 9.2a4 4 0 0 1-5.7-5.7l9.2-9.2a5.6 5.6 0 0 1 7.9 7.9L12 20.4" />,
   user: <><circle cx="12" cy="8" r="3.6" /><path d="M4.5 20v-1a6 6 0 0 1 6-6h3a6 6 0 0 1 6 6v1" /></>,
+  speechPractice: <>
+    <circle cx="6.5" cy="10" r="3" />
+    <path d="M1.5 20v-1a5 5 0 0 1 10 0v1M14.5 3H20a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-3l-4.5 3V5a2 2 0 0 1 2-2Z" />
+  </>,
   bot: <>
     <rect x="4" y="7" width="16" height="13" rx="4" />
     <path d="M12 3v4M2 12v3m20-3v3M9 12v1m6-1v1m-5 3h4" />
@@ -76,5 +80,5 @@ export type IconName = keyof typeof paths;
 
 /** A single stroke and grid for product navigation and controls. Labels belong to the control. */
 export function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
-  return <svg className="ui-symbol" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">{paths[name]}</svg>;
+  return <svg className="ui-symbol" data-icon={name} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">{paths[name]}</svg>;
 }

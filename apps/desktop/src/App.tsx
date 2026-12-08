@@ -210,6 +210,9 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     const { entry } = linkedSelection;
     if (entry.action === "mock") {
       setPracticeEntry({ owner, n: Date.now(), launch: true, application_id: entry.id, topic: `Interview for ${entry.role}` });
+    } else if (entry.action === "ask") {
+      setAskEntry({ owner, n: Date.now(), scope: { kind: "application", id: entry.id } });
+      setTab("work");
     } else {
       setFocusApp({ id: entry.id, n: Date.now(), sourceId: entry.sourceId, ...(entry.action === "interview" && { action: "interview" as const }) });
     }
@@ -478,7 +481,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           {page(
             "start",
             <>
-              <Activity mode={editor ? "hidden" : "visible"}>{callScreen(preset, tab === "start")}</Activity>
+              <Activity mode={editor ? "hidden" : "visible"}>{callScreen(preset?.preparedOwner && preset.preparedOwner !== owner ? null : preset, tab === "start")}</Activity>
               {editor && <ProfileCalendarEditor key={editor.n} event={editor.reference} n={editor.n}
                 initial={editor.initial?.owner === owner ? editor.initial.event : null}
                 accountScope={view?.account_scope} profile={profiles.state.current} switching={!!profiles.state.switching}
@@ -515,7 +518,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
                   setFocusApp(null);
                   setPracticeEntry(null);
                   setCalendarEditor(null);
-                  setPreset({ mode: "interview", target: `job:${application.id}`, preparedApplication: application, n: Date.now() });
+                  setPreset({ mode: "interview", target: `job:${application.id}`, preparedApplication: application, preparedOwner: owner, n: Date.now() });
                   setTab("start");
                 }}
                 onHubRubyOpen={(profileId, entry) => {

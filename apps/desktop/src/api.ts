@@ -591,10 +591,10 @@ export interface ApplicationItem {
   source_site: string | null;
   stage: Stage;
   note: string | null;
-  created_at: string;
-  updated_at: string;
+  created_at: string | null;
+  updated_at: string | null;
   resume: PairedResume | null;
-  career_os: { application_id: string; pulled_at: string; content_hash: string | null } | null;
+  career_os: { application_id: string; pulled_at: string | null; content_hash: string | null } | null;
   pack: PackInfo | null;
 }
 
@@ -675,13 +675,13 @@ export interface CareerOsItem {
   stage: string;
   source_site: string | null;
   url: string | null;
-  created_at: string;
-  updated_at: string;
+  created_at: string | null;
+  updated_at: string | null;
   /** Whose application it is in Career-OS, and the profile it is (or would be) pulled into. */
   user: CareerOsUser | null;
   profile_id: string | null;
   resume: "tailored" | "base" | "none";
-  pulled: { application_id: string; pulled_at: string; changed: boolean; tracker?: { company: string; role: string; stage: Stage; tracker_placement?: TrackerPlacement | null } } | null;
+  pulled: { application_id: string; pulled_at: string | null; changed: boolean; tracker?: { company: string; role: string; stage: Stage; tracker_placement?: TrackerPlacement | null } } | null;
 }
 
 export interface CareerOsPage {
@@ -1182,7 +1182,7 @@ export const rest = {
   prepareSessionApplication: (id: string, workspaceScope?: WorkspaceRequestScope, context: "real" | "mock" = "real") =>
     call<ApplicationDetail>("PATCH", `/applications/${encodeURIComponent(id)}`, {
       prepare_for_session: true,
-      ...(context === "mock" && { preparation_context: "mock" }),
+      preparation_context: context,
     }, workspaceScope ? { workspaceScope } : undefined),
   deleteApplication: (id: string) => call<null>("DELETE", `/applications/${id}`),
   resumes: async (policy?: ReadPolicy) => {

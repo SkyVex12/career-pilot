@@ -929,7 +929,7 @@ describe("Call", () => {
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
     expect(ipc.apiCalls("PATCH")).toEqual([]);
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
-    expect(ipc.apiCalls("PATCH")).toEqual([{ method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true } }]);
+    expect(ipc.apiCalls("PATCH")).toEqual([{ method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true, preparation_context: "real" } }]);
     const start = ipc.calls.find((c) => c.cmd === "start_session");
     expect(start?.args.request).toMatchObject({ mode: "interview", interview_id: null, job_id: "a1", store_transcript: true });
   });

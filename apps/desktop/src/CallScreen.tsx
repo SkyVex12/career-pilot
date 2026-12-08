@@ -108,7 +108,7 @@ function write(key: string, value: string) {
 const atWorkMode = (mode: Mode) => mode === "standup" || mode === "meeting";
 const NEW_APPLICATION = "new-application";
 
-export type CallPreset = { target: string; n: number; preparedApplication?: ApplicationItem; meetingTitle?: string; mode?: Mode; calendarContext?: CalendarCallContext; calendarEdit?: CalendarEditTarget };
+export type CallPreset = { target: string; n: number; preparedApplication?: ApplicationItem; preparedOwner?: string; meetingTitle?: string; mode?: Mode; calendarContext?: CalendarCallContext; calendarEdit?: CalendarEditTarget };
 
 export interface CallProps {
   session: SessionView;
@@ -380,9 +380,17 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const interviews = upcoming(catalog.interviews ?? []);
   const calendarContext = initialContext ?? preset?.calendarContext;
   const calendarJob = calendarContext?.mode === "interview" ? calendarContext.application_id : null;
-  const setupApplications = useMemo(() => catalog.applications?.filter(app =>
-    (app.session_setup_eligible ?? !app.career_os) || app.id === calendarJob
-  ) ?? null, [catalog.applications, calendarJob]);
+  const prepared = preset?.preparedApplication;
+  const setupApplications = useMemo(() => {
+    const eligible = catalog.applications?.filter(app =>
+      (app.session_setup_eligible ?? !app.career_os) || app.id === calendarJob
+    );
+    // A late catalog refresh can still predate the successful selection from Tracker.
+    if (prepared && target === `job:${prepared.id}` && !eligible?.some(app => app.id === prepared.id)) {
+      return [prepared, ...(eligible ?? [])];
+    }
+    return eligible ?? null;
+  }, [catalog.applications, calendarJob, prepared, target]);
   useEffect(() => {
     if (!target || !setupApplications || !catalog.interviews) return;
     if (target.startsWith("job:") && !setupApplications.some(app => `job:${app.id}` === target)) setTarget("");

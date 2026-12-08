@@ -77,7 +77,7 @@ describe("the Call setup design", () => {
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(screen.getByRole("option", { name: "Lumen · Design" }));
     await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
-      { method: "PATCH", path: "/applications/a2", body: { prepare_for_session: true } },
+      { method: "PATCH", path: "/applications/a2", body: { prepare_for_session: true, preparation_context: "real" } },
     ]));
     expect(ipc.calls.find(call => call.args.method === "PATCH")?.args.workspaceScope).toEqual(workspace);
     expect(screen.queryByText(/Background preparation unavailable/)).toBeNull();
@@ -93,7 +93,7 @@ describe("the Call setup design", () => {
     expect(ipc.apiCalls("PATCH")).toEqual([]);
     view.rerender(tree({ active: true, preset }));
     await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
-      { method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true } },
+      { method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true, preparation_context: "real" } },
     ]));
     view.rerender(tree({ active: false, preset }));
     view.rerender(tree({ active: true, preset }));

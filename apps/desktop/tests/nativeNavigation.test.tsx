@@ -191,9 +191,8 @@ it("opens real interview setup from Tracker and keeps the chosen role separate f
   const other = { ...app("viewed-ash", "Ash", "Designer"), session_setup_eligible: false };
   await setup([saved, other], () => settingsView({ account_scope: "12" }));
   ipc.api("PATCH", /^\/applications\/saved-pine$/, (_path, body) => {
-    expect(body).toEqual({ prepare_for_session: true });
-    saved.session_setup_eligible = true;
-    return detail(saved);
+    expect(body).toEqual({ prepare_for_session: true, preparation_context: "real" });
+    return { ...detail(saved), session_setup_eligible: true };
   });
   const navigation = within(screen.getByRole("navigation", { name: "Main" }));
   const user = userEvent.setup();
@@ -201,6 +200,11 @@ it("opens real interview setup from Tracker and keeps the chosen role separate f
   await user.click(await screen.findByRole("button", { name: /^Start interview.*Pine/i }));
   const picker = await screen.findByRole("combobox", { name: "Application" });
   await waitFor(() => expect(picker).toHaveValue("Pine · Analyst"));
+  const reads = () => ipc.apiCalls("GET").filter(call => call.path === "/applications").length;
+  const beforeRefresh = reads();
+  await act(() => emit("copilot://data-changed", "/applications/saved-pine"));
+  await waitFor(() => expect(reads()).toBeGreaterThan(beforeRefresh));
+  expect(picker).toHaveValue("Pine · Analyst");
   await user.click(picker);
   expect(screen.getByRole("option", { name: /Pine.*Analyst/ })).toBeVisible();
   expect(screen.queryByRole("option", { name: /Ash/ })).toBeNull();
@@ -208,7 +212,7 @@ it("opens real interview setup from Tracker and keeps the chosen role separate f
   expect(ipc.apiCalls("PATCH")).toHaveLength(1);
 });
 
-it.each(["detail", "interview"] as const)("opens a managed HubRuby %s in its owner’s profile after the native switch finishes", async action => {
+it.each(["detail", "interview", "ask"] as const)("opens a managed HubRuby %s in its owner’s profile after the native switch finishes", async action => {
   const user = userEvent.setup();
   const managed = { id: "jordan-profile", name: "Jordan Lee", me: false, career_os_user_id: "jordan" };
   const saved = app("local-cedar", "Cedar Systems", "Lead Engineer");
@@ -223,7 +227,16 @@ it.each(["detail", "interview"] as const)("opens a managed HubRuby %s in its own
     created_at: saved.created_at, updated_at: saved.updated_at, url: null, resume: "tailored", pulled: null,
     user: { id: "jordan", name: managed.name }, profile_id: managed.id,
   }], next_cursor: null }));
-  ipc.api("POST", /^\/career-os\/applications\/hub-cedar\/open$/, (_path, body) => {
+  let releasePreview!: () => void;
+  const previewReady = new Promise<void>(resolve => { releasePreview = resolve; });
+  ipc.api("GET", /^\/ask\/conversations$/, () => ({ conversations: [] }));
+  ipc.api("GET", /^\/ask\/context-options$/, path => {
+    expect(path).toContain("kind=application");
+    expect(profile).toBe(managed.id);
+    return { options: [{ id: saved.id, label: "Cedar · Lead Engineer" }] };
+  });
+  ipc.api("POST", /^\/career-os\/applications\/hub-cedar\/open$/, async (_path, body) => {
+    if (action === "ask") await previewReady;
     expect(body).toMatchObject({ user_id: "jordan" });
     if (action === "detail") expect(body).toMatchObject({ preview_only: true, company_hint: saved.company });
     return { ...detail(saved), profile_id: managed.id };
@@ -238,12 +251,16 @@ it.each(["detail", "interview"] as const)("opens a managed HubRuby %s in its own
   await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Tracker" }));
   ipc.api("PATCH", /^\/applications\/local-cedar$/, (_path, body) => {
     expect(profile).toBe(managed.id);
-    expect(body).toEqual({ prepare_for_session: true });
+    expect(body).toEqual({ prepare_for_session: true, preparation_context: "real" });
     selected = true;
     return { ...detail(saved), session_setup_eligible: true };
   });
   ipc.api("GET", /^\/applications$/, () => ({ applications: selected ? [{ ...saved, session_setup_eligible: true }] : [] }));
-  await user.click(await screen.findByRole("button", { name: action === "detail" ? /^Cedar Systems.*Lead Engineer$/i : /^Start interview.*Cedar Systems/i }));
+  await user.click(await screen.findByRole("button", { name: action === "interview" ? /^Start interview.*Cedar Systems/i : /^Cedar Systems.*Lead Engineer$/i }));
+  if (action === "ask") {
+    await user.click(await screen.findByRole("button", { name: "Ask about this role" }));
+    await act(async () => { releasePreview(); });
+  }
   await waitFor(() => expect(finishSwitch).toBeDefined());
   expect(selected).toBe(false);
   expect(readScopes).toEqual([]);
@@ -252,6 +269,10 @@ it.each(["detail", "interview"] as const)("opens a managed HubRuby %s in its own
     expect(await screen.findByRole("heading", { name: saved.role })).toBeVisible();
     expect(readScopes.length).toBeGreaterThan(0);
     expect(selected).toBe(false);
+  } else if (action === "ask") {
+    expect(await screen.findByRole("button", { name: "Choose context: Cedar · Lead Engineer" })).toBeVisible();
+    expect(ipc.apiCalls("PATCH")).toEqual([]);
+    expect(ipc.apiCalls("POST").filter(call => call.path.startsWith("/ask"))).toEqual([]);
   } else {
     const picker = await screen.findByRole("combobox", { name: "Application" });
     await waitFor(() => expect(picker).toHaveValue("Cedar Systems · Lead Engineer"));
@@ -260,8 +281,9 @@ it.each(["detail", "interview"] as const)("opens a managed HubRuby %s in its own
     expect(ipc.calls.find(call => call.args.method === "PATCH")?.args.workspaceScope).toEqual({ accountScope: "13", profile: managed.id });
   }
   expect(readScopes.every(id => id === managed.id)).toBe(true);
-  expect(ipc.apiCalls("POST").filter(call => call.path.includes("/career-os/")).map(call => call.path))
-    .toEqual(["/career-os/applications/hub-cedar/open"]);
+  const opened = ipc.apiCalls("POST").filter(call => call.path.includes("/career-os/")).map(call => call.path);
+  expect(new Set(opened)).toEqual(new Set(["/career-os/applications/hub-cedar/open"]));
+  if (action !== "ask") expect(opened).toHaveLength(1);
 });
 
 it("opens the same work laptop setup from the new Work and MCP screens and the Settings index", async () => {

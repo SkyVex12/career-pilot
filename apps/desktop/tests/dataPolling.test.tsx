@@ -1,9 +1,10 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { emit } from "@tauri-apps/api/event";
 import { afterEach, expect, it, vi } from "vitest";
 import { CatalogProvider, useCatalog } from "../src/Applications";
 import { DataActivity, usePolling } from "../src/usePolling";
 import { ipc } from "./ipc";
+import { app, interview } from "./fixtures";
 
 afterEach(() => vi.useRealTimers());
 
@@ -42,6 +43,30 @@ it("stops a hidden screen, backs off failures, and honors a deadline despite rer
   expect(read).toHaveBeenCalledTimes(1);
   await act(async () => vi.advanceTimersByTimeAsync(10_000));
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("merges a prepared application into a slow first read without moving it or losing other roles and interviews", async () => {
+  const older = app("older", "Birch", "Writer");
+  const chosen = app("chosen", "Alder", "Engineer");
+  const prepared = { ...chosen, role: "Prepared engineer", session_setup_eligible: true };
+  const scheduled = interview("interview", older.id, older.company, 60);
+  let finish!: (result: { applications: typeof chosen[] }) => void;
+  ipc.api("GET", /^\/applications$/, () => new Promise(resolve => { finish = resolve; }));
+  ipc.api("GET", /^\/interviews$/, () => ({ interviews: [scheduled] }));
+  function Setup() {
+    const catalog = useCatalog();
+    return <><button onClick={() => catalog.includeApplication(prepared)}>Include selected role</button>
+      <output aria-label="roles">{catalog.applications?.map(item => item.role).join(",")}</output>
+      <output aria-label="interviews">{catalog.interviews?.map(item => item.id).join(",")}</output></>;
+  }
+  render(<CatalogProvider enabled><Setup /></CatalogProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "Include selected role" }));
+  expect(screen.getByLabelText("roles")).toHaveTextContent("Prepared engineer");
+  await act(async () => finish({ applications: [older, chosen] }));
+  expect(screen.getByLabelText("roles")).toHaveTextContent("Writer,Prepared engineer");
+  expect(screen.getByLabelText("interviews")).toHaveTextContent(scheduled.id);
+  fireEvent.click(screen.getByRole("button", { name: "Include selected role" }));
+  expect(screen.getByLabelText("roles")).toHaveTextContent("Writer,Prepared engineer");
 });
 
 function CatalogReader({ label }: { label: string }) {

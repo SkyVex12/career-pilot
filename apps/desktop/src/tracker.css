@@ -24,7 +24,7 @@
   .tracker-scrollbar::before { border:1px solid CanvasText; }
   .tracker-scrollbar-thumb { background:ButtonText; forced-color-adjust:none; }
 }
-.tracker-board:focus-visible, .tracker-panel-toggle:focus-visible, .tracker-grip:focus-visible, .tracker-cards:focus-visible,
+.tracker-board:focus-visible, .tracker-panel-toggle:focus-visible, .tracker-cards:focus-visible,
 .tracker-panel-footer button:focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
 .tracker-lane {
   display:flex; flex-direction:column; box-sizing:border-box; inline-size:var(--tracker-panel-size); min-inline-size:0; min-block-size:0;
@@ -150,14 +150,10 @@
 }
 
 .tracker-card-tools { display: flex; align-items: center; gap: 0; }
-.tracker-card-tools .prep-row-mock { width: 26px; height: 28px; }
-.tracker-grip {
-  display: grid; place-items: center; width: 19px; height: 28px; flex: none;
-  padding: 0; border: 0; border-radius: 2px; background: transparent;
-  cursor: grab; touch-action: none; color: var(--text-3);
-}
-.tracker-grip::before { content: ""; width: 7px; height: 12px; background: radial-gradient(currentColor 1px, transparent 1.3px) 0 0 / 4px 4px; }
-.tracker-grip:active { cursor: grabbing; }
+.tracker-card-tools .prep-row-action { width: 26px; height: 28px; }
+.tracker-open[aria-keyshortcuts] { cursor: grab; touch-action: pan-y pinch-zoom; }
+.tracker-open[aria-keyshortcuts]:active { cursor: grabbing; }
+.prep-row-interview { color: var(--accent); }
 @media (pointer: coarse) {
-  .tracker-grip, .tracker-card-tools .prep-row-mock { width: 36px; height: 40px; }
+  .tracker-card-tools .prep-row-action { width: 36px; height: 40px; }
 }

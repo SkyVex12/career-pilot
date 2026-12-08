@@ -605,7 +605,7 @@ class BoardInventory {
     this.unconfirmedCopies.delete(key);
     this.knownCopies.set(local.id, { key, sourceId: row.id, originalStage: row.stage, company: local.company, role: local.role, stage: local.stage, localSignature: JSON.stringify([local.company, local.role, local.stage]) });
     this.rowChanges.set(key, ++this.change);
-    this.rows.set(key, { ...row, pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? local.updated_at,
+    this.rows.set(key, { ...row, pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? row.pulled?.pulled_at ?? null,
       changed: !refreshed && !!row.pulled?.changed, tracker: { company: local.company, role: local.role, stage: local.stage,
         tracker_placement: local.tracker_placement } } });
     this.projection?.source(this.rows.get(key)!);

@@ -14,7 +14,7 @@ import "./feature-pages.css";
 
 export { MODE_LABEL, minutes, sessionLabels } from "./calls";
 
-const HISTORY_ICONS = { interview: "briefcase", mock_interview: "mic", meeting: "work", standup: "users" } as const;
+const HISTORY_ICONS = { interview: "video", mock_interview: "speechPractice", meeting: "work", standup: "users" } as const;
 
 const STATES = [
   ["all", "All"],
@@ -290,7 +290,7 @@ export function History({
             <span><strong>{activeCount.toLocaleString()}</strong> active</span>
           </>}
         </div>
-        {workspaceScope && <Button size="sm" variant="ghost" icon={<Icon name="bot" size={15} />} onClick={() => setLocalChats(true)}>Project AI chats</Button>}
+        {workspaceScope && <Button size="sm" variant="ghost" icon={<Icon name="code" size={15} />} onClick={() => setLocalChats(true)}>Project AI chats</Button>}
         <Button size="sm" variant="ghost" icon={<Icon name="refresh" size={15} />} loading={refreshing} disabled={loadingMore} onClick={() => void read({ refresh: true })}>Refresh</Button>
       </div>
       <div className="history-controls">

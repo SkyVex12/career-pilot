@@ -93,6 +93,7 @@ describe("History list", () => {
     expect(within(mock).getByText("Northwind", { exact: true })).toBeVisible();
     expect(mock).toHaveTextContent("Northwind · Team leadership");
     expect(mock).toHaveAccessibleName(/Mock interview/);
+    expect(mock.querySelector(".history-session-icon svg")).toHaveAttribute("data-icon", "speechPractice");
     expect(mock).toHaveTextContent("2 min");
     expect(within(list).queryByText(/^(Ready|Completed)$/)).toBeNull();
     expectSessionTime(mock);
@@ -134,7 +135,9 @@ describe("History list", () => {
     window.addEventListener("copilot:open-practice", resume);
     try {
       const mount = view({ focusMock: { id: mockRow.id, n: 1 } });
-      await userEvent.click(await screen.findByRole("button", { name: "Resume interview" }));
+      const resumeButton = await screen.findByRole("button", { name: "Resume mock interview" });
+      expect(resumeButton.querySelector("svg")).toHaveAttribute("data-icon", "speechPractice");
+      await userEvent.click(resumeButton);
       expect(resume.mock.calls[0][0].detail).toEqual({ session_id: mockRow.id });
       await userEvent.click(screen.getByRole("button", { name: "Retry question" }));
       expect(resume.mock.calls[1][0].detail).toEqual({ session_id: mockRow.id, question_id: "q1" });
@@ -283,6 +286,7 @@ describe("History list", () => {
     view();
     const list = within(await screen.findByRole("list", { name: "Session history" }));
     const live = list.getByRole("button", { name: /General interview Live job interview/ });
+    expect(live.querySelector(".history-session-icon svg")).toHaveAttribute("data-icon", "video");
     expect(within(live).getByText("Live", { exact: true })).toBeVisible();
     expect(within(live).getByText("In progress")).toBeVisible();
     const work = within(list.getByRole("button", { name: /Planning Work/ }));

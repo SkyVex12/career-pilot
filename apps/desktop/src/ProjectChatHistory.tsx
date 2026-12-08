@@ -76,7 +76,7 @@ function ProjectChatRecording({ workspaceScope, sessionId, destination, standalo
     </div>
     {error && <div role="alert" className="saved-chat-error">Couldn’t read this chat. <Button size="sm" onClick={reload}>Try again</Button></div>}
     {!value && !error && <SkeletonList label="Loading chat" rows={2} />}
-    {value?.length === 0 && <EmptyState icon={<Icon name="bot" size={25} />} title={"No Project AI questions saved " + where} />}
+    {value?.length === 0 && <EmptyState icon={<Icon name="code" size={25} />} title={"No Project AI questions saved " + where} />}
     {!!value?.length && <ol className="saved-chat-turns">
       {value.map(turn => <li key={turn.connectorId + "/" + turn.turnId}>
         <div className="saved-chat-meta"><strong>{turn.source === "meeting" ? "Meeting question" : "You"}</strong>{stamp(turn.startedAt)}</div>
@@ -131,10 +131,10 @@ function ChatLibrarySource({ workspaceScope, destination, setDestination, onClos
       </div>
       {error && <div role="alert" className="saved-chat-error">Couldn’t read these chats. <Button size="sm" onClick={reload}>Try again</Button></div>}
       {!value && !error && <SkeletonList label="Loading chats" rows={3} />}
-      {value?.length === 0 && <EmptyState icon={<Icon name="bot" size={25} />} title={destination === "server" ? "No server Project AI chats yet" : "No local Project AI chats yet"} />}
+      {value?.length === 0 && <EmptyState icon={<Icon name="code" size={25} />} title={destination === "server" ? "No server Project AI chats yet" : "No local Project AI chats yet"} />}
       {!!value?.length && <ul className="saved-chat-groups">{value.map(group => <li key={group.sessionId}>
         <button onClick={() => setOpen(group)} type="button">
-          <Icon name={group.standalone ? "bot" : "call"} size={20} />
+          <Icon name={group.standalone ? "code" : "call"} size={20} />
           <span><strong>{group.question}</strong><small>{group.project} · {group.standalone ? "Standalone chat" : "Meeting chat"} · {group.count} {group.count === 1 ? "question" : "questions"}</small></span>
           {stamp(group.updatedAt)}<Icon name="chevronRight" size={14} />
         </button></li>)}</ul>}

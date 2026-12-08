@@ -19,10 +19,10 @@ interface BoardProps {
   query?: string;
   onRetry?: (panelId: string) => void;
   onApproachEnd?: (panelId: string) => void;
-  pending: ReadonlySet<string>;
+  pending: Pick<ReadonlySet<string>, "has">;
   onOpen: (app: TrackerItem, button: HTMLButtonElement) => void;
   onMove: (app: TrackerItem, panel: TrackerPanel) => void | Promise<void>;
-  mockAction: (app: TrackerItem) => ReactNode;
+  actions: (app: TrackerItem) => ReactNode;
 }
 
 // A linked row receives its local UUID on first use. Keep keyboard focus on the same application.
@@ -46,7 +46,7 @@ export function TrackerBoard(props: BoardProps) {
   return <BoardContent key={id} {...props} storageKey={storageKey} />;
 }
 
-function BoardContent({ applications, board, feeds, initializing = false, query = "", unavailable = false, onRetry, onApproachEnd, pending, onOpen, onMove, onAdd, mockAction, storageKey }: BoardProps & { storageKey: string | null }) {
+function BoardContent({ applications, board, feeds, initializing = false, query = "", unavailable = false, onRetry, onApproachEnd, pending, onOpen, onMove, onAdd, actions, storageKey }: BoardProps & { storageKey: string | null }) {
   const panels = board?.lists.length ? board.lists : defaultTrackerPanels;
   const [moving, setMoving] = useState<ReadonlyMap<string, string>>(new Map());
   const columns = new Map(panels.map(panel => [panel.id, [] as TrackerItem[]]));
@@ -92,9 +92,9 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
       return;
     }
     const lane = Array.from(strip.current?.children ?? []).find(el => (el as HTMLElement).dataset.trackerPanel === destination.panel);
-    const grip = Array.from(lane?.querySelectorAll<HTMLButtonElement>(".tracker-grip") ?? []).find(el => el.dataset.card === destination.key);
-    grip?.focus({ preventScroll: true });
-    grip?.scrollIntoView({ behavior: "instant", block: "nearest", inline: "nearest" });
+    const card = Array.from(lane?.querySelectorAll<HTMLButtonElement>(".tracker-open") ?? []).find(el => el.dataset.card === destination.key);
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView({ behavior: "instant", block: "nearest", inline: "nearest" });
     keyboardDestination.current = null;
   }, [applications, board, collapsed, pending]);
 
@@ -167,9 +167,10 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
     });
   }
   function keyboardDrag(event: KeyboardEvent<HTMLButtonElement>, app: TrackerItem, panel: TrackerPanel) {
-    if (pending.has(app.id)) return;
-    if (event.key === " " || event.key === "Enter") {
+    if (app.otherProfile || pending.has(app.id)) return;
+    if (event.key === " " || (event.key === "Enter" && lifted === app.id)) {
       event.preventDefault();
+      if (event.repeat) return;
       if (lifted === app.id) {
         if (over && over !== panel.id) keyboardDestination.current = { key: focusKey(app), requestId: app.id, panel: over };
         drop(app, over);
@@ -199,7 +200,9 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
     drag.x = event.clientX; drag.y = event.clientY;
     if (!drag.dragging) {
       if (!(event.buttons & 1)) { resetDrag(); return; }
-      if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 8) return;
+      const dx = drag.x - drag.startX, dy = drag.y - drag.startY;
+      if (Math.hypot(dx, dy) < 8) return;
+      if (event.pointerType === "touch" && Math.abs(dy) > Math.abs(dx)) { resetDrag(); return; }
       drag.target.setPointerCapture(event.pointerId);
       drag.dragging = true;
       suppressClick.current = focusKey(drag.app);
@@ -212,10 +215,9 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
   function startPointer(event: PointerEvent<HTMLLIElement>, app: TrackerItem) {
     if (event.button !== 0 || !event.isPrimary || pending.has(app.id) || app.otherProfile) return;
     const target = (event.target as Element).closest<HTMLButtonElement>("button");
-    if (!target || !target.matches(".tracker-open, .tracker-grip")) return;
+    if (!target || !target.matches(".tracker-open")) return;
     const rect = event.currentTarget.getBoundingClientRect();
     suppressClick.current = null;
-    if (event.pointerType === "touch" && !target.matches(".tracker-grip")) return;
     pointer.current = { app, target, id: event.pointerId, x: event.clientX, y: event.clientY,
       startX: event.clientX, startY: event.clientY, offsetX: event.clientX - rect.left,
       offsetY: event.clientY - rect.top, width: rect.width, dragging: false };
@@ -226,7 +228,7 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
       style={{ width: pointer.current.width, transform: `translate3d(${pointer.current.x - pointer.current.offsetX}px, ${pointer.current.y - pointer.current.offsetY}px, 0)` }}>
       <strong>{dragCard.company}</strong><span>{dragCard.role}</span>
     </div>, document.body)}
-    <span className="ui-visually-hidden" id={helpId}>Press Space to pick up. Use the arrow keys to choose a panel and Space to drop. Escape cancels.</span>
+    <span className="ui-visually-hidden" id={helpId}>Press Enter to open the application. Press Space to pick it up, use the left and right arrow keys to choose a panel, then press Space to drop. Escape cancels.</span>
     <span className="ui-visually-hidden" role="status">{message}</span>
     <div ref={strip} id={helpId + "-strip"} className="tracker-board" data-scroll-cues="off" role="group" aria-label="Application board" tabIndex={overflow ? 0 : -1}
       style={{ "--tracker-visible-panels": Math.min(2.85, panels.length) } as CSSProperties}
@@ -285,7 +287,9 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
           <ul aria-label={panel.title + " applications"}>{cards.map(app => <li className="tracker-card" key={focusKey(app)}
             data-dragging={dragCard && focusKey(dragCard) === focusKey(app) ? true : undefined}
             data-settling={moving.has(focusKey(app)) || undefined} onPointerDown={event => startPointer(event, app)}>
-            <button type="button" className="tracker-open" disabled={pending.has(app.id)}
+            <button type="button" className="tracker-open" data-card={focusKey(app)} disabled={pending.has(app.id)}
+              aria-describedby={app.otherProfile ? undefined : helpId} aria-keyshortcuts={app.otherProfile ? undefined : "Enter Space"}
+              onKeyDown={event => keyboardDrag(event, app, panel)} onBlur={() => { if (lifted === app.id) resetDrag(); }}
               aria-label={app.company + " " + app.role} aria-description={app.ownerName ? "Owner: " + app.ownerName : undefined}
               title={[app.company, app.role, app.ownerName].filter(Boolean).join(" · ")} onClick={event => {
                 if (event.detail && suppressClick.current === focusKey(app)) { suppressClick.current = null; return; }
@@ -296,10 +300,7 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
               </span>
             </button>
             <div className="tracker-card-tools">
-              {!app.otherProfile && <button type="button" className="tracker-grip" data-card={focusKey(app)} disabled={pending.has(app.id)}
-                aria-label={"Drag " + app.company + " between panels"} aria-describedby={helpId} title="Drag between panels"
-                onKeyDown={event => keyboardDrag(event, app, panel)} onBlur={() => { if (lifted === app.id) resetDrag(); }} />}
-              {mockAction(app)}
+              {actions(app)}
             </div>
           </li>)}</ul>
           </TrackerPanelCards>
