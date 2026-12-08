@@ -27,6 +27,8 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -228,6 +230,41 @@ def plan(git: Git, sha: str, tag: str | None = None, published_version: str | No
     return Plan(True, reason, head, version, base or "", create_tag=True, notes=notes)
 
 
+def preview_generation(git: Git, current: dict, source: str, version: str) -> str:
+    """Return the generation to replace, or skip when this public alias is ahead."""
+    if not re.fullmatch(r"[0-9a-f]{40}", source) or parse_version(version) is None:
+        raise ValueError("Invalid Mac preview source or version")
+    generation = str(current["generation"])
+    if not generation.isdecimal():
+        raise ValueError("Invalid published GCS object generation")
+    metadata = current.get("metadata") or {}
+    prior = metadata.get("source-sha")
+    if prior:
+        if not re.fullmatch(r"[0-9a-f]{40}", prior):
+            raise ValueError("Invalid published Mac preview source")
+        if not git.ok("merge-base", "--is-ancestor", prior, source):
+            return "skip"
+        if newer(metadata.get("preview-version", "0.0.0-ci"), version):
+            return "skip"
+    return generation
+
+
+def live_preview(bucket: str, name: str) -> dict:
+    if name not in ("Copilot-universal.dmg", "Copilot-aarch64.dmg", "Copilot-x86_64.dmg"):
+        raise ValueError("Invalid Mac preview alias")
+    key = urllib.parse.quote("desktop/previews/" + name, safe="")
+    url = (
+        f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket, safe='')}/o/{key}"
+    )
+    try:
+        with urllib.request.urlopen(url + "?fields=generation,metadata", timeout=20) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return {"generation": "0"}
+        raise
+
+
 def published(release_json: Path) -> str | None:
     """The version in the published latest.json, or None if it cannot be read."""
     try:
@@ -262,8 +299,20 @@ def main(argv: list[str] | None = None) -> int:
     n = sub.add_parser("newer")
     n.add_argument("a")
     n.add_argument("b")
+    a = sub.add_parser("preview-generation")
+    a.add_argument("--bucket", required=True)
+    a.add_argument("--alias", required=True)
+    a.add_argument("--sha", required=True)
+    a.add_argument("--version", required=True)
     args = parser.parse_args(argv)
 
+    if args.command == "preview-generation":
+        print(
+            preview_generation(
+                Git(ROOT), live_preview(args.bucket, args.alias), args.sha, args.version
+            )
+        )
+        return 0
     if args.command == "newer":
         return 0 if newer(args.a, args.b) else 1
 

@@ -54,7 +54,7 @@ function fixture(t) {
   const app = join(dir, "Copilot Desktop.app");
   mkdirSync(join(app, "Contents/MacOS"), { recursive: true });
   writeFileSync(join(app, "Contents/MacOS/copilot-desktop"), universal());
-  const info = { LSMinimumSystemVersion: "13.0", CFBundleExecutable: "copilot-desktop" };
+  const info = { LSMinimumSystemVersion: "13.0", CFBundleExecutable: "copilot-desktop", CFBundleShortVersionString: "1.2.3" };
   const dmg = join(dir, "Copilot Desktop_1.2.3_universal.dmg");
   writeFileSync(dmg, "verified Universal disk image");
   return { dir, app, info, dmg };
@@ -93,6 +93,8 @@ test("verifies all bundled native images and rejects a newer or single-architect
 test("requires macOS 13 metadata and the declared Universal executable", t => {
   const { app, info } = fixture(t);
   assert.throws(() => verifyApp(app, { ...info, LSMinimumSystemVersion: "15.4" }), /must require macOS 13.0/);
+  assert.equal(verifyApp(app, info, "1.2.3").version, "1.2.3");
+  assert.throws(() => verifyApp(app, info, "4.5.6"), /differs from the planned version/);
   assert.throws(() => verifyApp(app, { ...info, CFBundleExecutable: "missing" }), /executable is not/);
   assert.throws(() => verifyApp(app, { ...info, CFBundleExecutable: "../other" }), /Invalid app executable/);
 });
@@ -115,8 +117,9 @@ test("preview staging produces one Universal download and identical compatibilit
   writeFileSync(join(dir, "verification.json"), JSON.stringify(makeReceipt(dmg, sha, verifyApp(app, info))));
   const script = fileURLToPath(new URL("./macos-bundle.mjs", import.meta.url));
   const out = join(dir, "publish");
-  const run = () => spawnSync(process.execPath, [script, "preview", "--artifacts", dir, "--sha", sha, "--out", out], { encoding: "utf8" });
-  const result = run();
+  const run = (...args) => spawnSync(process.execPath, [script, "preview", "--artifacts", dir, "--sha", sha, "--out", out, ...args], { encoding: "utf8" });
+  assert.match(run("--version", "4.5.6").stderr, /differs from the planned version/);
+  const result = run("--version", "1.2.3");
   assert.equal(result.status, 0, result.stderr);
   for (const alias of ["universal", "aarch64", "x86_64"]) {
     assert.deepEqual(readFileSync(join(out, `Copilot-${alias}.dmg`)), readFileSync(dmg));
