@@ -206,6 +206,8 @@ class ApplicationMemory:
     pack: SessionPack | None
     resume_version_id: UUID | None
     is_base: bool
+    deferred_application: UUID | None = None
+    source_unresolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -3250,6 +3252,7 @@ class SessionManager:
     def __init__(self, svc: Services) -> None:
         self.svc = svc
         self.sessions: dict[UUID, Session] = {}
+        self._preparing: dict[tuple[UUID, UUID, UUID], asyncio.Task[None]] = {}
 
     def forget(self, session: Session) -> None:
         if self.sessions.get(session.sid) is session:
@@ -3357,6 +3360,31 @@ class SessionManager:
                 await svc.store.put_session_pack(uid, pack, s.state_ttl_s)
         return pack
 
+    def prepare_selected_materials(
+        self, actor: UUID, uid: UUID, application: UUID, token: str
+    ) -> None:
+        """Use the same authenticated API as calendar context, without delaying the handshake."""
+        key = (actor, uid, application)
+        if key in self._preparing:
+            return
+
+        async def prepare() -> None:
+            try:
+                url = self.svc.settings.calendar_api_url.rstrip("/")
+                async with httpx2.AsyncClient(timeout=30, trust_env=False) as client:
+                    response = await client.patch(
+                        f"{url}/v1/applications/{application}",
+                        json={"prepare_for_session": True},
+                        headers={"Authorization": "Bearer " + token, "x-copilot-profile": str(uid)},
+                    )
+                    response.raise_for_status()
+            except httpx2.HTTPError as exc:
+                log.warning("Could not prepare selected call materials (%s)", type(exc).__name__)
+            finally:
+                self._preparing.pop(key, None)
+
+        self._preparing[key] = asyncio.create_task(prepare())
+
     async def application_memory(
         self, uid: UUID, job_id: UUID | None, interview_id: UUID | None
     ) -> ApplicationMemory:
@@ -3402,9 +3430,18 @@ class SessionManager:
         ):
             log.info("pack %s is another resume version's; not used", pack.pack_id)
             pack = None
-        if pack is None or pack.pairing != resumes.pairing_tag(paired):
+        if not paired.preparation_deferred and (
+            pack is None or pack.pairing != resumes.pairing_tag(paired)
+        ):
             await self.request_application_packs(uid, job_id, interview_id, None)
-        return ApplicationMemory(digest, pack, version, paired.is_base)
+        return ApplicationMemory(
+            digest,
+            pack,
+            version,
+            paired.is_base,
+            paired.application_id if paired.preparation_deferred else None,
+            paired.source_unresolved,
+        )
 
     @staticmethod
     async def _application_of(
@@ -3473,6 +3510,8 @@ class SessionManager:
                 if job_id is not None or interview_id is not None:
                     application = await self._application_of(conn, job_id, interview_id)
                     paired = await resumes.pairing(conn, application) if application else None
+                    if paired and paired.preparation_deferred:
+                        return  # Session selection hydrates the actual source before digest work.
                     version = paired.resume_version_id if paired else None
                 else:
                     version = await resumes.base_version(conn, uid)
@@ -3754,6 +3793,25 @@ class SessionManager:
         try:
             if for_application:
                 memory = await self.application_memory(uid, msg.job_id, msg.interview_id)
+                if memory.deferred_application and account_token:
+                    self.prepare_selected_materials(
+                        (account or principal).user_id,
+                        uid,
+                        memory.deferred_application,
+                        account_token,
+                    )
+                if memory.source_unresolved:
+                    # The durable session freezes its resume at admission. Wait for this
+                    # selected attachment, rather than permanently pinning an unrelated base.
+                    await store.release_active(uid, sid)
+                    await self.reject(
+                        ws,
+                        CLOSE_RATE_LIMITED,
+                        "memory_not_ready",
+                        "The selected interview attachment is being prepared.",
+                        retry_after_ms=2000,
+                    )
+                    return
                 digest, pack = memory.digest, memory.pack
                 resume_version_id, resume_is_base = memory.resume_version_id, memory.is_base
             else:
@@ -4143,6 +4201,10 @@ class SessionManager:
 
     async def shutdown(self) -> None:
         """Deploy or scale-in: close every socket with 1001; sessions stay resumable."""
+        preparation = list(self._preparing.values())
+        for task in preparation:
+            task.cancel()
+        await asyncio.gather(*preparation, return_exceptions=True)
         await asyncio.gather(
             *(
                 s.abandon(CLOSE_GOING_AWAY, "server going away")

@@ -8,9 +8,11 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
+from copilot_api.routes import practice
 from copilot_api.testing import Api, FakeCareerOs
 from copilot_api.tracker_pages import lookup_batches
 from copilot_core.careeros import CareerOsError
@@ -466,8 +468,10 @@ async def test_tracker_open_merges_source_changes_and_preserves_local_notes_pair
     assert first.status_code == 200, first.text
     row = first.json()
     application_id, resume_id = row["id"], row["resume"]["version_id"]
-    assert len(api.take("resume.extract")) == 1
-    assert len(api.take("pack.build")) == 1
+    assert api.jobs.sent == []
+    assert row["resume"]["status"] == "saved"
+    assert row["source_resume"]["filename"] == "resume.pdf"
+    assert not any(call.endswith("/resume-file") for call in fake.calls)
     files = fake.calls.count("GET /applications/app_acme_1/resume-file")
     again = await api.client.post(route, headers=h, json=owner)
     assert again.json()["id"] == application_id
@@ -744,10 +748,19 @@ async def test_simultaneous_tracker_opens_share_one_local_application_and_one_se
         await api.admin.fetchval("select count(*) from app.resume_versions where user_id=$1", uid)
         == 1
     )
+    assert not await api.admin.fetchval("select count(*) from app.operations where user_id=$1", uid)
+    assert not any(call.endswith("/resume-file") for call in fake.calls)
+    local = "/v1/applications/" + results[0].json()["id"]
+    selections = await asyncio.gather(
+        *(api.client.patch(local, headers=h, json={"prepare_for_session": True}) for _ in range(4))
+    )
+    assert [r.status_code for r in selections] == [200] * 4
+    assert selections[0].json()["resume"]["status"] == "extracting"
+    assert sum(call.endswith("/resume-file") for call in fake.calls) == 1
     jobs = await api.admin.fetch(
         "select job_type from app.operations where user_id=$1 order by job_type", uid
     )
-    assert [row["job_type"] for row in jobs] == ["pack.build", "resume.extract"]
+    assert [row["job_type"] for row in jobs] == ["resume.extract"]
 
 
 def board_for(fake: FakeCareerOs, actor: str) -> dict[str, Any]:
@@ -1225,9 +1238,13 @@ async def test_open_saves_role_and_retries_optional_file_after_stage_edit(
     assert role["resume"] is None
     local = "/v1/applications/" + role["id"]
     assert (await api.client.patch(local, headers=h, json={"stage": "offer"})).status_code == 200
+    assert role["source_resume"]["filename"] == "resume.pdf"
+    unsuccessful = await api.client.patch(local, headers=h, json={"prepare_for_session": True})
+    assert unsuccessful.status_code == 200
+    assert unsuccessful.json()["resume"] is None
     assert (await board_page(api, h))["items"][0]["pulled"]["changed"] is True
     monkeypatch.setattr(client, "resume_file", original)
-    retried = await api.client.post(path, headers=h, json={"user_id": "u1"})
+    retried = await api.client.patch(local, headers=h, json={"prepare_for_session": True})
     assert retried.status_code == 200, retried.text
     assert retried.json()["id"] == role["id"]
     assert retried.json()["stage"] == "offer"
@@ -1260,8 +1277,13 @@ async def test_open_enforces_authority_even_on_optional_file_failure(
     response = await api.client.post(
         "/v1/career-os/applications/app_acme_1/open", headers=h, json={"user_id": "u1"}
     )
+    assert response.status_code == 200
+    saved = response.json()
+    response = await api.client.patch(
+        "/v1/applications/" + saved["id"], headers=h, json={"prepare_for_session": True}
+    )
     assert response.status_code == expected
-    assert (await api.client.get("/v1/applications", headers=h)).json()["applications"] == []
+    assert api.jobs.sent == []
 
 
 async def test_metadata_only_open_moves_without_receiving_materials_until_detail(
@@ -1295,6 +1317,11 @@ async def test_metadata_only_open_moves_without_receiving_materials_until_detail
     assert opened.json()["id"] == role["id"]
     assert opened.json()["stage"] == "offer"
     assert opened.json()["resume"]["version_id"]
+    assert not any(call.endswith("/resume-file") for call in fake.calls)
+    selected_app = await api.client.patch(
+        local, headers=selected, json={"prepare_for_session": True}
+    )
+    assert selected_app.status_code == 200, selected_app.text
     assert sum(call.endswith("/resume-file") for call in fake.calls) == 1
 
 
@@ -1303,6 +1330,7 @@ async def test_temporarily_unavailable_store_preserves_the_role(
 ) -> None:
     _, h = api.user()
     await connect(api, fake, h)
+    fake.apps["u1"]["app_acme_1"]["resume_version"]["text"] = ""
     put = api.svc.store.put
 
     async def unavailable(_key: str, _body: bytes, _content_type: str) -> None:
@@ -1313,8 +1341,12 @@ async def test_temporarily_unavailable_store_preserves_the_role(
     opened = await api.client.post(path, headers=h, json={"user_id": "u1"})
     assert opened.status_code == 200, opened.text
     assert opened.json()["resume"] is None
+    local = "/v1/applications/" + opened.json()["id"]
+    selected = await api.client.patch(local, headers=h, json={"prepare_for_session": True})
+    assert selected.status_code == 200
+    assert selected.json()["resume"] is None
     monkeypatch.setattr(api.svc.store, "put", put)
-    repaired = await api.client.post(path, headers=h, json={"user_id": "u1"})
+    repaired = await api.client.patch(local, headers=h, json={"prepare_for_session": True})
     assert repaired.status_code == 200
     assert repaired.json()["resume"]["version_id"]
 
@@ -1406,9 +1438,16 @@ async def test_advertised_file_disappearing_rechecks_the_candidate_grant(
     response = await api.client.post(
         "/v1/career-os/applications/app_acme_1/open", headers=h, json={"user_id": "u1"}
     )
+    assert response.status_code == 200
+    selected = {**h, "x-copilot-profile": response.json()["profile_id"]}
+    response = await api.client.patch(
+        "/v1/applications/" + response.json()["id"],
+        headers=selected,
+        json={"prepare_for_session": True},
+    )
     if revoke:
         assert response.status_code == 404
-        assert await api.admin.fetchval(count_sql, "app_acme_1") == before
+        assert await api.admin.fetchval(count_sql, "app_acme_1") == before + 1
     else:
         assert response.status_code == 200, response.text
         assert response.json()["company"] == "Acme Payments"
@@ -1589,8 +1628,13 @@ async def test_summary_open_needs_current_owner_access_and_never_lists_further_p
     monkeypatch.setattr(client, "application", denied)
     fake.calls.clear()
     result = await api.client.post(path, headers=h, json={"user_id": "u1", "company_hint": "Acme"})
+    assert result.status_code == 200, result.text
+    assert result.json()["source_detail_pending"] is True
+    assert fake.calls == ["GET /applications"]
+    assert api.jobs.sent == []
+    fake.supports_board_pages = True
+    result = await api.client.post(path, headers=h, json={"user_id": "u1", "company_hint": "Acme"})
     assert result.status_code == 403
-    assert "GET /applications" not in fake.calls
 
     async def failing(_token: str, _id: str) -> dict[str, Any]:
         raise CareerOsError(502, "document read timed out")
@@ -1707,3 +1751,158 @@ async def test_legacy_count_hints_revalidate_each_stage_and_are_scoped_to_live_a
     )
     assert refused.status_code == 409
     assert "panels" not in refused.json()
+
+
+async def test_legacy_preview_stays_passive_until_direct_mock_start(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uid, h = api.user()
+    await connect(api, fake, h)
+    fake.supports_board_pages = False
+    api.process_accepted_work = False
+    monkeypatch.setattr(practice, "practice_sources", AsyncMock(return_value=[]))
+    path = "/v1/career-os/applications/app_acme_1/open"
+    peek = await api.client.post(path, headers=h, json={"user_id": "u1", "preview_only": True})
+    assert peek.status_code == 200, peek.text
+    role = peek.json()
+    assert role["source_detail_pending"]
+    assert role["source_resume"]["kind"] == "tailored"
+    assert role["jd_text"] == ""
+    assert role["resume"] is None
+    local = "/v1/applications/" + role["id"]
+    assert (await api.client.get(local, headers=h)).status_code == 200
+    assert (
+        await api.client.get(
+            "/v1/practice/context", headers=h, params={"application_id": role["id"]}
+        )
+    ).status_code == 200
+    assert not any(c.startswith("GET /applications/") for c in fake.calls)
+    assert not await api.admin.fetchval("select count(*) from app.operations where user_id=$1", uid)
+    bad = await api.client.post(
+        "/v1/practice/sessions",
+        headers=h,
+        json={
+            "request_id": str(uuid.uuid4()),
+            "application_id": role["id"],
+            "spoken_language": "no-such-language",
+        },
+    )
+    assert bad.status_code == 422
+    assert not any(c.startswith("GET /applications/") for c in fake.calls)
+    body = {"request_id": str(uuid.uuid4()), "application_id": role["id"]}
+    for _ in range(2):
+        mock = await api.client.post("/v1/practice/sessions", headers=h, json=body)
+        assert mock.status_code == 202, mock.text
+    hydrated = (await api.client.get(local, headers=h)).json()
+    assert hydrated["jd_text"] == fake.apps["u1"]["app_acme_1"]["job_description"]["text"]
+    assert hydrated["resume"]["status"] == "extracting"
+    assert sum(c.endswith("/resume-file") for c in fake.calls) == 1
+    assert (
+        await api.admin.fetchval(
+            "select count(*) from app.operations where user_id=$1 and job_type='resume.extract'",
+            uid,
+        )
+        == 1
+    )
+
+
+async def test_deferred_role_pairing_and_scheduling_only_build_on_selection(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    uid, h = api.user()
+    await connect(api, fake, h)
+    api.process_accepted_work = False
+    route = "/v1/career-os/applications/app_acme_1/open"
+    role = (
+        await api.client.post(route, headers=h, json={"user_id": "u1", "preview_only": True})
+    ).json()
+    local = "/v1/applications/" + role["id"]
+    version = role["resume"]["version_id"]
+    for choice in (version, "auto", version):
+        assert (
+            await api.client.patch(local, headers=h, json={"resume_version_id": choice})
+        ).status_code == 200
+        assert (await api.client.get(local, headers=h)).json()["id"] == role["id"]
+    interview = await api.client.post(
+        "/v1/interviews",
+        headers=h,
+        json={
+            "job_id": role["id"],
+            "starts_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+            "round": "technical",
+        },
+    )
+    assert interview.status_code == 201
+    assert not await api.admin.fetchval("select count(*) from app.operations where user_id=$1", uid)
+    selected = await api.client.patch(local, headers=h, json={"prepare_for_session": True})
+    assert selected.status_code == 200
+    assert selected.json()["resume"]["status"] == "extracting"
+    assert sum(c.endswith("/resume-file") for c in fake.calls) == 0
+    # Once extraction has finished, the selected digest fans out to the role and its interview.
+    await api.admin.execute(
+        "update app.resume_versions set status='extracted' where id=$1", uuid.UUID(version)
+    )
+    await asyncio.gather(
+        *(api.client.patch(local, headers=h, json={"prepare_for_session": True}) for _ in range(3))
+    )
+    packs = await api.admin.fetch(
+        "select envelope->'payload'->>'context' as context from app.operations"
+        " where user_id=$1 and job_type='pack.build'",
+        uid,
+    )
+    assert {p["context"] for p in packs} == {
+        "job:" + role["id"],
+        "interview:" + interview.json()["id"],
+    }
+
+
+async def test_incomplete_old_provider_lookup_preserves_the_known_card(
+    api: Api,
+    fake: FakeCareerOs,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    fake.supports_board_pages = False
+    client = api.svc.career_os
+    assert client is not None
+    monkeypatch.setattr(
+        client, "board_lookup", AsyncMock(return_value={"items": [], "next_cursor": "25"})
+    )
+    query = await api.client.post(
+        "/v1/career-os/applications/app_acme_1/open",
+        headers=h,
+        json={"user_id": "u1", "company_hint": "Acme", "preview_only": True},
+    )
+    assert query.status_code == 502
+    assert not any(c.startswith("GET /applications/") for c in fake.calls)
+    assert api.jobs.sent == []
+
+
+async def test_automatic_local_tailored_resume_wins_over_pending_remote_file(
+    api: Api,
+    fake: FakeCareerOs,
+) -> None:
+    _, h = api.user()
+    await connect(api, fake, h)
+    fake.apps["u1"]["app_acme_1"]["resume_version"]["text"] = ""
+    route = "/v1/career-os/applications/app_acme_1/open"
+    role = (await api.client.post(route, headers=h, json={"user_id": "u1"})).json()
+    saved = await api.client.post(
+        "/v1/resumes",
+        headers=h,
+        json={
+            "text": "My selected application-specific résumé.",
+            "label": "My edited copy",
+            "application_id": role["id"],
+            "kind": "tailored",
+        },
+    )
+    assert saved.status_code == 201, saved.text
+    selected = await api.client.patch(
+        "/v1/applications/" + role["id"], headers=h, json={"prepare_for_session": True}
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["resume"]["label"] == "My edited copy"
+    assert not any(c.endswith("/resume-file") for c in fake.calls)

@@ -10,8 +10,11 @@ current pairing, so the session pack is ready by the time the user starts the ca
 until migration 0009.
 """
 
+import asyncio
+import logging
 from typing import Any, Literal
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 import asyncpg
 from fastapi import APIRouter, HTTPException, Response
@@ -20,6 +23,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.tracker_board import Stage, TrackerPlacement, stored_placement
 from copilot_core import jobs, keys, pack_operations, resumes
+from copilot_core.auth import Principal
 from copilot_core.db import Conn
 from copilot_core.ids import uuid7
 from copilot_core.packs import SessionPack
@@ -49,6 +53,7 @@ class ApplicationIn(BaseModel):
 
 class ApplicationPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    prepare_for_session: Literal[True] | None = None
     company: str | None = Field(default=None, min_length=1, max_length=200)
     role: str | None = Field(default=None, min_length=1, max_length=200)
     url: str | None = Field(default=None, max_length=2000)
@@ -149,6 +154,7 @@ APPLICATION_SQL = """
 select a.id, a.company, a.role, a.url, a.source_site, a.stage, a.note, a.created_at,
        a.updated_at, a.resume_version_id as manual_version, a.career_os_application_id,
        a.pulled_at, a.career_os_hash, a.career_os_baseline->>'detail_pending' as detail_pending,
+       a.career_os_baseline->'source_resume' as source_resume,
        tp.board_id as tracker_board_id, tp.list_id as tracker_list_id,
        p.rv, v.kind as rv_kind, v.label as rv_label,
        v.status as rv_status, v.source as rv_source, v.application_id as rv_application_id
@@ -210,6 +216,8 @@ async def application_out(
         operation_state=states.get(f"job:{application_id}"),
     )
     if detail:
+        if row["source_resume"]:
+            out["source_resume"] = row["source_resume"]
         if row["detail_pending"]:
             out["source_detail_pending"] = True
         out["jd_text"] = await conn.fetchval(
@@ -409,11 +417,99 @@ async def get_application(application_id: UUID, svc: SvcDep, user: UserDep) -> d
     return out
 
 
+# Selections from one client/process share remote reads. Database locks and durable
+# revision-specific keys also protect the processing work across API replicas.
+_preparing: WeakValueDictionary[tuple[UUID, UUID, UUID], asyncio.Lock] = WeakValueDictionary()
+
+
+async def prepare_selected_application(
+    svc: Services,
+    account: Principal,
+    user: Principal,
+    application_id: UUID,
+) -> dict[str, Any]:
+    async with _preparing.setdefault(
+        (account.user_id, user.user_id, application_id), asyncio.Lock()
+    ):
+        async with svc.tx(user) as conn:
+            row = await conn.fetchrow(
+                "select company,career_os_application_id as source,career_os_baseline as baseline,"
+                " resume_version_id from app.applications"
+                " where id=$1 and app.has_workspace_write(user_id)",
+                application_id,
+            )
+            if row is None:
+                raise HTTPException(404, "no such application")
+            local_choice = row["resume_version_id"] or await resumes.local_tailored_choice(
+                conn, application_id
+            )
+        source = row["source"]
+        baseline: dict[str, Any] = row["baseline"] or {}
+        if source and (
+            baseline.get("detail_pending")
+            or (
+                not local_choice
+                and (baseline.get("resume_pending") or baseline.get("file_on_setup"))
+            )
+        ):
+            from copilot_api.routes.career_os import Homes, materialize_application
+
+            owner = baseline.get("owner_id")
+            if not owner:
+                homes = await Homes.load(svc, account, user)
+                owner = homes.cos_of.get(user.user_id)
+            if not owner:
+                raise HTTPException(404, "HubRuby application not found for this owner")
+            await materialize_application(
+                source,
+                svc,
+                account,
+                selected=user,
+                expected_owner=owner,
+                company_hint=row["company"],
+                prepare=True,
+                expected_local_id=application_id,
+                skip_attachment=bool(local_choice),
+            )
+        async with svc.tx(user) as conn:
+            await resumes.prepare_application(
+                conn,
+                svc.valkey,
+                user.user_id,
+                application_id,
+                svc.settings.embedding_model_id,
+                account.user_id,
+            )
+            detail = await application_out(svc, conn, user.user_id, application_id, detail=True)
+            if detail is None:
+                raise HTTPException(404, "no such application")
+            return detail
+
+
+async def prepare_started_application(
+    svc: Services,
+    account: Principal,
+    user: Principal,
+    application_id: UUID,
+) -> None:
+    """Direct role-backed practice can start while its materials catch up."""
+    try:
+        await prepare_selected_application(svc, account, user, application_id)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Could not prepare materials for a started practice session", exc_info=True
+        )
+
+
 @router.patch("/applications/{application_id}")
 async def update_application(
     application_id: UUID, body: ApplicationPatch, svc: SvcDep, account: AccountDep, user: UserDep
 ) -> dict[str, Any]:
     uid = user.user_id
+    if "prepare_for_session" in body.model_fields_set:
+        if not body.prepare_for_session or body.model_fields_set != {"prepare_for_session"}:
+            raise HTTPException(422, "Select session preparation separately from application edits")
+        return await prepare_selected_application(svc, account, user, application_id)
     changes = body.model_dump(exclude_unset=True)
     placement = body.tracker_placement
     link = None
@@ -600,21 +696,22 @@ async def create_interview(body: InterviewIn, svc: SvcDep, user: UserDep) -> dic
         )  # fmt: skip
         paired = await resumes.pairing(conn, body.job_id)
         assert paired is not None
-        digest = await resumes.version_digest(
-            svc.valkey, user.user_id, paired.resume_version_id, paired.is_base
-        )
-        await svc.accept(
-            conn,
-            jobs.pack_build(
-                user.user_id,
-                "interview",
-                f"interview:{interview_id}",
-                body.starts_at,
-                digest.version if digest else None,
-                svc.settings.embedding_model_id,
-                resumes.pairing_tag(paired),
-            ),
-        )
+        if not paired.preparation_deferred:
+            digest = await resumes.version_digest(
+                svc.valkey, user.user_id, paired.resume_version_id, paired.is_base
+            )
+            await svc.accept(
+                conn,
+                jobs.pack_build(
+                    user.user_id,
+                    "interview",
+                    f"interview:{interview_id}",
+                    body.starts_at,
+                    digest.version if digest else None,
+                    svc.settings.embedding_model_id,
+                    resumes.pairing_tag(paired),
+                ),
+            )
     return _interview(row)
 
 

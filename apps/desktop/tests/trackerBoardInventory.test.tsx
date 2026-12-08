@@ -29,6 +29,56 @@ const board = (panels: Record<string, TrackerSourcePanel>, ids: string[] = []) =
 const local = [app("native", "Native", "Designer")];
 const catalog = { local, here: "me" };
 
+it("keeps same-workspace matches visible and recovers a turn search through the scoped list after HTTP 502", async () => {
+  vi.useFakeTimers();
+  let finish!: (value: unknown) => void;
+  const searches: URLSearchParams[] = [];
+  ipc.api("GET", path, url => {
+    const params = lookup(url);
+    if (!params.get("q")) return board({ interview: batch([row("Turnstone", "interview"), row("Elsewhere", "interview")]) });
+    searches.push(params);
+    if (params.has("view")) throw "HubRuby is temporarily unavailable (HTTP 502)";
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const hook = renderHook(({ query }) => useTrackerBoardInventory(true, connection, scope, query, noChange, catalog),
+    { initialProps: { query: "" } });
+  await tick(60);
+  hook.rerender({ query: "turn" });
+  expect(hook.result.current.items.map(item => item.id)).toEqual(["Turnstone"]);
+  expect(hook.result.current.panels.interview).toMatchObject({ loading: true, total: null });
+  await tick(250);
+  expect(searches.map(params => params.get("q"))).toEqual(["turn", "turn"]);
+  expect(hook.result.current.error).toBeNull();
+  await act(async () => { finish({ items: [row("Return", "offer")], next_cursor: null }); });
+  expect(hook.result.current.items.map(item => item.id)).toEqual(["Return"]);
+  expect(hook.result.current.panels.offer.total).toBe(1);
+  expect(hook.result.current.panels.interview.total).toBe(0);
+});
+
+it("shows lane loading through brief board and list outages, exposes inline retries after persistent failure, and recovers", async () => {
+  vi.useFakeTimers();
+  let available = false, reads = 0;
+  ipc.api("GET", path, () => {
+    ++reads;
+    if (!available) throw "Temporarily unavailable (HTTP 502)";
+    return board({});
+  });
+  const { result } = renderHook(() => useTrackerBoardInventory(true, connection, scope, "turn", noChange, catalog));
+  await tick(250);
+  expect(result.current.panels.offer.loading).toBe(true);
+  expect(result.current.error).toBeNull();
+  await tick(3000);
+  expect(result.current.panels.offer).toMatchObject({ loading: false, total: null, error: expect.stringContaining("502") });
+  const attempts = reads;
+  await tick(10000);
+  expect(reads).toBe(attempts);
+  available = true;
+  act(() => result.current.retry("offer"));
+  await tick(10);
+  expect(result.current.error).toBeNull();
+  expect(result.current.panels.offer.total).toBe(0);
+});
+
 it("requests all panels together and independently appends one panel without changing its siblings or confirmed count", async () => {
   let finish!: (value: unknown) => void;
   const calls: URLSearchParams[] = [];

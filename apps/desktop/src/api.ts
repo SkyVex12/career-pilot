@@ -590,6 +590,7 @@ export interface ApplicationItem {
 }
 
 export interface ApplicationDetail extends ApplicationItem {
+  source_resume?: { kind: "base" | "tailored"; label: string; filename?: string | null } | null;
   /** The scoped source summary is current; its full materials still need to be fetched. */
   source_detail_pending?: boolean;
   jd_text: string;
@@ -1167,16 +1168,20 @@ export const rest = {
     call<ApplicationDetail>("POST", "/applications", fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
   updateApplication: (id: string, fields: Partial<ApplicationFields> & { resume_version_id?: string; tracker_placement?: TrackerPlacement | null }, workspaceScope?: WorkspaceRequestScope) =>
     call<ApplicationDetail>("PATCH", `/applications/${id}`, fields, workspaceScope ? { workspaceScope } : undefined).then(applicationResumeLabels),
+  prepareSessionApplication: (id: string, workspaceScope?: WorkspaceRequestScope) =>
+    call<ApplicationDetail>("PATCH", `/applications/${encodeURIComponent(id)}`, { prepare_for_session: true }, workspaceScope ? { workspaceScope } : undefined),
   deleteApplication: (id: string) => call<null>("DELETE", `/applications/${id}`),
   resumes: async (policy?: ReadPolicy) => {
     const { base, versions } = await call<{ base: ResumeVersion | null; versions: ResumeVersion[] }>("GET", "/resumes", undefined, policy);
     return { base: base && importedResumeLabel(base), versions: versions.map(importedResumeLabel) };
   },
   resume: (id: string) => call<ResumeVersion>("GET", `/resumes/${id}`).then(importedResumeLabel),
-  createResume: (body: { kind: "base" | "tailored"; application_id?: string | null; label?: string | null; text: string }) =>
-    call<ResumeVersion>("POST", "/resumes", body).then(importedResumeLabel),
-  updateResume: (id: string, body: { label?: string; text?: string }) => call<ResumeVersion>("PATCH", `/resumes/${id}`, body).then(importedResumeLabel),
-  deleteResume: (id: string) => call<null>("DELETE", `/resumes/${id}`),
+  createResume: (body: { kind: "base" | "tailored"; application_id?: string | null; label?: string | null; text: string }, workspaceScope?: WorkspaceRequestScope) =>
+    call<ResumeVersion>("POST", "/resumes", body, workspaceScope ? { workspaceScope } : undefined).then(importedResumeLabel),
+  updateResume: (id: string, body: { label?: string; text?: string }, workspaceScope?: WorkspaceRequestScope) =>
+    call<ResumeVersion>("PATCH", `/resumes/${encodeURIComponent(id)}`, body, workspaceScope ? { workspaceScope } : undefined).then(importedResumeLabel),
+  deleteResume: (id: string, workspaceScope?: WorkspaceRequestScope) =>
+    call<null>("DELETE", `/resumes/${encodeURIComponent(id)}`, undefined, workspaceScope ? { workspaceScope } : undefined),
   careerOs: () => call<CareerOsConnection>("GET", "/career-os/connection"),
   connectCareerOs: (code: string) => call<CareerOsConnection>("POST", "/career-os/connect", { code }),
   disconnectCareerOs: () => call<null>("DELETE", "/career-os/connection"),
@@ -1189,12 +1194,13 @@ export const rest = {
   openCareerOs: async (id: string, userId: string, workspaceScope: WorkspaceRequestScope, includeMaterials = true, companyHint?: string) => {
     const path = `/career-os/applications/${encodeURIComponent(id)}/open`;
     const hint = companyHint?.trim().slice(0, 200);
-    const open = (lightweight: boolean, company?: string) => call<ApplicationDetail & { profile_id: string }>("POST", path,
-      { user_id: userId, ...(lightweight ? { include_materials: false } : {}), ...(company ? { company_hint: company } : {}) }, { workspaceScope }).then(applicationResumeLabels);
-    try { return await open(!includeMaterials, hint); }
+    const intent = includeMaterials ? { preview_only: true } : { include_materials: false };
+    const open = (company?: string) => call<ApplicationDetail & { profile_id: string }>("POST", path,
+      { user_id: userId, ...intent, ...(company ? { company_hint: company } : {}) }, { workspaceScope }).then(applicationResumeLabels);
+    try { return await open(hint); }
     catch (error) {
-      // Validation rejects before performing the operation on earlier servers.
-      if (/HTTP 422\b/.test(String(error)) && ((!includeMaterials && !hint) || (hint && /company_hint|extra inputs are not permitted|extra_forbidden/i.test(String(error))))) return open(false);
+      // The display hint is optional. Keep the passive intent on every attempt.
+      if (hint && /HTTP 422\b/.test(String(error)) && /company_hint/i.test(String(error))) return open();
       throw error;
     }
   },

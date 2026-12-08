@@ -180,6 +180,16 @@ async def ingest(document_id: UUID, svc: SvcDep, user: UserDep) -> dict[str, Any
     if int(head.get("ContentLength", 0)) > limit:
         raise HTTPException(413, "the uploaded document is too large")
     async with svc.tx(user) as conn:
+        deferred = False
+        if row["kind"] == "resume":
+            application_id = row["application_id"]
+            if application_id is None and row["resume_version_id"] is not None:
+                application_id = await conn.fetchval(
+                    "select application_id from app.resume_versions where id=$1",
+                    row["resume_version_id"],
+                )
+            if application_id is not None:
+                deferred = bool(await resumes.application_defers_extraction(conn, application_id))
         updated = await conn.execute(
             "update app.documents set status = 'ingesting' where id = $1 and status = 'uploaded'",
             document_id,
@@ -189,9 +199,10 @@ async def ingest(document_id: UUID, svc: SvcDep, user: UserDep) -> dict[str, Any
             # The file becomes its version's content; resume.extract reads it from there.
             version = await resumes.attach_document(
                 conn, user.user_id, document_id, row["sha256"], row["application_id"],
-                row["resume_version_id"], row["label"],
+                row["resume_version_id"], row["label"], defer_extraction=deferred,
             )  # fmt: skip
-            await svc.extract_resume(conn, user.user_id, version, row["sha256"])
+            if not deferred:
+                await svc.extract_resume(conn, user.user_id, version, row["sha256"])
         elif row["kind"] != "resume" and updated == "UPDATE 1":
             key = f"memory.extract:{user.user_id}:{document_id}:{row['sha256']}"
             await svc.enqueue(

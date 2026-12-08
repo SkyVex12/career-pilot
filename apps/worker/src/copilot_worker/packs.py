@@ -304,6 +304,8 @@ async def build_interview_pack(
             return None
         paired = await resumes.pairing(conn, row["job_id"])
         assert paired is not None
+        if paired.preparation_deferred:
+            return None
         source = None
         if paired.resume_version_id is not None:
             source = await conn.fetchrow(

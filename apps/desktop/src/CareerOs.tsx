@@ -1,7 +1,7 @@
 // Settings and setup share this account-level HubRuby connection.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { rest, accessRejected, type CareerOsConnection, type ApplicationItem, type CareerOsItem, type TrackerLayout, type WorkspaceRequestScope } from "./api";
-import { useTrackerBoardInventory, type TrackerCatalog } from "./trackerBoardInventory";
+import { searchRetryDelay, useTrackerBoardInventory, type TrackerCatalog } from "./trackerBoardInventory";
 import { useDataActivity } from "./usePolling";
 import { when } from "./shared";
 import { Badge, Banner, Button, ConfirmDialog, Field, Input, Spinner, useToast } from "./ui";
@@ -172,6 +172,7 @@ function useTrackerList(active: boolean, connection: CareerOsConnection | null |
     if (!connection?.connected || accountScope === undefined) { setPage(null); return; }
     if (!enabled) return;
     let live = true, busy = false, failed = false, sequence = 0, recheckingConnection = false;
+    let retryCount = 0, retryTimer: ReturnType<typeof setTimeout> | undefined;
     const checkConnection = (failure: unknown) => {
       if (recheckingConnection || !/revoked|no longer accepts (this |the )?link|not[ _-]?(linked|connected)/i.test(String(failure))) return;
       recheckingConnection = true;
@@ -183,6 +184,7 @@ function useTrackerList(active: boolean, connection: CareerOsConnection | null |
     const sources = new Set<string>();
     const load = async (refresh = false): Promise<void> => {
       if (!live || busy) return;
+      clearTimeout(retryTimer);
       busy = true;
       failed = false;
       const ticket = ++sequence;
@@ -205,13 +207,20 @@ function useTrackerList(active: boolean, connection: CareerOsConnection | null |
           sources.add(id);
           return true;
         });
+        retryCount = 0;
         items = [...items, ...added];
         cursor = batch.next_cursor ?? null;
         setPage({ key, scopeKey, board, items, cursor, loading: false, error: null });
       } catch (failure) {
         if (!live || ticket !== sequence) return;
-        failed = true;
         const revoked = sourceAccessLost(failure);
+        const delay = searchRetryDelay(text, failure, retryCount);
+        if (!revoked && delay !== undefined) {
+          ++retryCount;
+          retryTimer = setTimeout(() => void load(true), delay);
+          return;
+        }
+        failed = true;
         if (revoked) { items = []; cursor = null; board = null; seen.clear(); sources.clear(); checkConnection(failure); }
         setPage(previous => ({ key, scopeKey, board: !revoked && previous?.scopeKey === scopeKey ? previous.board : board,
           items, cursor, loading: false, error: String(failure) }));
@@ -231,10 +240,11 @@ function useTrackerList(active: boolean, connection: CareerOsConnection | null |
       setPage(previous => previous?.key === key ? { ...previous, items } : previous);
     };
     fetchPage.current = refresh => {
+      if (refresh) retryCount = 0;
       if (refresh || (cursor && !failed)) void load(refresh);
     };
     const timer = text ? setTimeout(() => void load(), 250) : (void load(), undefined);
-    return () => { live = false; clearTimeout(timer); fetchPage.current = () => {}; updateItem.current = () => {}; lostAccess.current = () => {}; };
+    return () => { live = false; clearTimeout(timer); clearTimeout(retryTimer); fetchPage.current = () => {}; updateItem.current = () => {}; lostAccess.current = () => {}; };
   }, [enabled, accountScope, profile, key, scopeKey, text, connection?.connected]);
   const current = connection?.connected && page?.key === key ? page : null;
   return { items: current?.items ?? [], board: connection?.connected && page?.scopeKey === scopeKey ? page.board : null,

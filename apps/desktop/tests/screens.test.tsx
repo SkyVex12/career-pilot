@@ -62,13 +62,14 @@ function appRoutes(apps = [app("a1", "Northwind", "Backend", "interview"), app("
 }
 
 describe("Applications", () => {
-  it("the open view's stamp changes when its pack is built, it is pulled again, or its resume changes", () => {
+  it("refreshes an open role after source or résumé changes and ignores background processing", () => {
     const a = app("a1", "Northwind", "Backend");
     const building = { ...a, pack: null };
     expect(listStamp(undefined)).toBe("");
-    expect(listStamp(building)).not.toBe(listStamp(a));
+    expect(listStamp(building)).toBe(listStamp(a));
     expect(listStamp({ ...a, career_os: { application_id: "c1", pulled_at: "2026-11-17T10:00:00Z", content_hash: null } })).not.toBe(listStamp(a));
-    expect(listStamp({ ...a, resume: { ...a.resume!, status: "extracting" } })).not.toBe(listStamp(a));
+    expect(listStamp({ ...a, resume: { ...a.resume!, status: "extracting" } })).toBe(listStamp(a));
+    expect(listStamp({ ...a, resume: { ...a.resume!, version_id: "new-version" } })).not.toBe(listStamp(a));
     expect(listStamp({ ...a, resume: { ...a.resume!, label: "Renamed default resume" } })).not.toBe(listStamp(a));
     expect(listStamp({ ...a, note: "only in the view's form" })).toBe(listStamp(a));
   });
@@ -899,10 +900,13 @@ describe("Call", () => {
 
   it("ready: the next application is chosen without silently selecting a scheduled round", async () => {
     callRoutes();
+    ipc.api("PATCH", /^\/applications\/a1$/, () => ({}));
     wrap(<CallScreen {...callProps()} />);
     expect(await screen.findByRole("option", { name: /Northwind · Backend/, hidden: true })).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
+    expect(ipc.apiCalls("PATCH")).toEqual([]);
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+    expect(ipc.apiCalls("PATCH")).toEqual([{ method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true } }]);
     const start = ipc.calls.find((c) => c.cmd === "start_session");
     expect(start?.args.request).toMatchObject({ mode: "interview", interview_id: null, job_id: "a1", store_transcript: true });
   });

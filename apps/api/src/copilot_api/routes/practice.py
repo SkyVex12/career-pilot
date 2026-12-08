@@ -8,11 +8,12 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep, interactive_router, require_link
 from copilot_api.routes import ask
+from copilot_api.routes.applications import prepare_started_application
 from copilot_core import jobs, operations, practice
 from copilot_core.ask import Scope, semantic_window
 from copilot_core.auth import Principal
@@ -180,6 +181,7 @@ async def list_sessions(svc: SvcDep, user: UserDep, account: AccountDep) -> dict
 @router.post("/sessions", status_code=202)
 async def create_session(
     body: practice.Setup,
+    background_tasks: BackgroundTasks,
     svc: SvcDep,
     user: UserDep,
     account: AccountDep,
@@ -266,6 +268,10 @@ async def create_session(
             hashed,
         )
         await queue_generation(conn, account, user, sid, operation)
+    if body.application_id:
+        background_tasks.add_task(
+            prepare_started_application, svc, account, user, body.application_id
+        )
     return public(sid, state, svc)
 
 

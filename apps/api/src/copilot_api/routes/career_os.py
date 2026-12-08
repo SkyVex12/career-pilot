@@ -62,6 +62,7 @@ class OpenApplication(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user_id: str = Field(pattern=OWNER_ID)
     include_materials: bool = True
+    preview_only: Literal[True] = True  # Old servers reject this field instead of starting AI work.
     company_hint: str | None = Field(default=None, max_length=200)
 
 
@@ -551,14 +552,20 @@ async def status(cos_id: str, svc: SvcDep, account: AccountDep, user: UserDep) -
         token = await token_of(svc, conn, account.user_id)
     async with svc.tx(user) as conn:
         row = await conn.fetchrow(
-            "select career_os_hash, pulled_at from app.applications"
+            "select career_os_hash,pulled_at,company,career_os_baseline from app.applications"
             " where career_os_application_id = $1",
             cos_id,
         )
     if row is None:
         raise HTTPException(404, "that application was not pulled")
+    homes = await Homes.load(svc, account, user)
+    owner = obj(row["career_os_baseline"]).get("owner_id") or homes.cos_of.get(user.user_id)
+    if not owner:
+        raise HTTPException(404, "HubRuby application not found for this owner")
     try:
-        detail = await client.application(token, cos_id)
+        detail = await verified_summary(client, token, cos_id, owner, row["company"])
+        if detail is None:
+            raise CareerOsError(404, "HubRuby application not found for this owner")
     except CareerOsError as e:
         raise await remote_failed(svc, account, e, token) from e
     return {
@@ -588,8 +595,8 @@ async def open_application(
     account: AccountDep,
     user: UserDep,
 ) -> dict[str, Any]:
-    """Prepare a live tracker row in its owner's local workspace, retaining local edits."""
-    return await _materialize(
+    """Read an editable tracker row and its stored metadata without starting preparation."""
+    return await materialize_application(
         cos_id,
         svc,
         account,
@@ -603,7 +610,7 @@ async def open_application(
 @router.post("/career-os/applications/{cos_id}/pull")
 async def pull(cos_id: str, svc: SvcDep, account: AccountDep) -> dict[str, Any]:
     """Older clients explicitly replace the copy with the provider's current fields."""
-    return await _materialize(cos_id, svc, account)
+    return await materialize_application(cos_id, svc, account)
 
 
 def _fingerprint(value: object) -> str:
@@ -635,6 +642,7 @@ async def verified_summary(
     rows = result.get("items")
     if not isinstance(rows, list):
         raise CareerOsError(502, "HubRuby returned an invalid application lookup")
+    exact = "board" in result and "next_cursor" not in result
     for value in cast(list[Any], rows):
         row = obj(value)
         if row.get("id") != source:
@@ -642,7 +650,18 @@ async def verified_summary(
         if obj(row.get("user")).get("id") != owner:
             raise CareerOsError(404, "HubRuby application not found for this owner")
         if row.get("content_hash"):
-            return {"application": row, "user": row["user"], "content_hash": row["content_hash"]}
+            return {
+                "application": row,
+                "user": row["user"],
+                "content_hash": row["content_hash"],
+                # Exact board lookup and the file-text opt-out shipped together. A legacy
+                # provider ignores both parameters and may parse the PDF on its detail route.
+                "stored_detail_read": exact and isinstance(row.get("matches_query"), bool),
+            }
+    if not exact and (result.get("next_cursor") is not None or hint):
+        # An old provider ignores the exact-id argument. A partial page or a stale company
+        # hint cannot prove revocation. The desktop can retain its authorized board summary.
+        raise CareerOsError(503, "HubRuby could not confirm this application on its summary page")
     return None
 
 
@@ -653,16 +672,20 @@ async def read_application(
     owner: str | None,
     include_materials: bool,
     hint: str | None,
+    passive: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    if owner and not include_materials:
+    summary = None
+    if owner and (passive or not include_materials):
         try:
             summary = await verified_summary(client, token, source, owner, hint)
         except CareerOsError as exc:
-            if exc.status < 500:
+            if exc.status < 500 or passive:
                 raise
         else:
-            if summary:
+            if summary and (not include_materials or not summary["stored_detail_read"]):
                 return summary, True
+            if passive and summary is None:
+                raise CareerOsError(404, "HubRuby application not found for this owner")
     try:
         return await client.application(token, source), False
     except CareerOsError as exc:
@@ -670,13 +693,13 @@ async def read_application(
             raise
         # Older providers may fail while reading optional document text inside the full-detail
         # request. A separately authorized source summary still lets the role open.
-        summary = await verified_summary(client, token, source, owner, hint)
+        summary = summary or await verified_summary(client, token, source, owner, hint)
         if summary is None:
             raise
         return summary, True
 
 
-async def _materialize(
+async def materialize_application(
     cos_id: str,
     svc: Services,
     account: Principal,
@@ -685,12 +708,16 @@ async def _materialize(
     expected_owner: str | None = None,
     include_materials: bool = True,
     company_hint: str | None = None,
+    prepare: bool = False,
+    expected_local_id: UUID | None = None,
+    skip_attachment: bool = False,
 ) -> dict[str, Any]:
     _check_id(cos_id)
     client = client_of(svc)
     async with svc.tx(account) as conn:
         token = await token_of(svc, conn, account.user_id)
     homes = await Homes.load(svc, account, selected, expected_owner)
+    passive = selected is not None and not prepare
     observed = None
     pending = False
     if selected is not None:
@@ -705,11 +732,14 @@ async def _materialize(
                 )
                 if previous:
                     observed = previous["career_os_hash"]
-                    pending = bool(obj(previous["career_os_baseline"]).get("resume_pending"))
+                    saved = obj(previous["career_os_baseline"])
+                    pending = bool(
+                        saved.get("resume_pending") or (prepare and saved.get("file_on_setup"))
+                    )
     # Every path rechecks the live owner's grant before using a saved row.
     try:
         detail, summary_only = await read_application(
-            client, token, cos_id, expected_owner, include_materials, company_hint
+            client, token, cos_id, expected_owner, include_materials, company_hint, passive
         )
         app = PulledApplication.model_validate(bounded_application(obj(detail.get("application"))))
     except ValidationError as e:
@@ -729,8 +759,11 @@ async def _materialize(
     file: ResumeFile | None = None
     include_materials = include_materials and not summary_only
     file_pending = not include_materials
+    deferred_file = bool((passive or skip_attachment) and include_materials and version.get("file"))
     if (
-        include_materials
+        not passive
+        and not skip_attachment
+        and include_materials
         and version.get("file")
         and (selected is None or observed != content_hash or pending)
     ):
@@ -776,7 +809,33 @@ async def _materialize(
         if version
         else _label("HubRuby base resume", base.get("updated_at"))
     )
-    baseline = {k: _fingerprint(v) for k, v in fields.items()}
+    baseline: dict[str, Any] = {k: _fingerprint(v) for k, v in fields.items()}
+    baseline["owner_id"] = str(owner["id"])
+    if selected is not None:
+        baseline["prepare_deferred"] = "1"
+    source_kind = (
+        "tailored" if version else "base" if base else obj(detail.get("application")).get("resume")
+    )
+    if source_kind in ("tailored", "base"):
+        label = (
+            source_label
+            if version or base
+            else "HubRuby resume"
+            if source_kind == "tailored"
+            else "HubRuby base resume"
+        )
+        baseline["source_resume"] = {"kind": source_kind, "label": label}
+    if deferred_file:
+        baseline["file_on_setup"] = "1"
+
+    def with_source_file(out: dict[str, Any]) -> dict[str, Any]:
+        # Keep the upstream filename out of plaintext application metadata. The full stored
+        # file and its name are encrypted only when it is selected for a session.
+        filename = obj(version.get("file")).get("filename")
+        if isinstance(filename, str) and filename.strip() and out.get("source_resume"):
+            out["source_resume"] = {**out["source_resume"], "filename": filename.strip()[:200]}
+        return out
+
     baseline["resume_label"] = _fingerprint(source_label)
     async with svc.tx(user) as conn:
         # Protect the first INSERT as well as an existing row. Shared user/admin
@@ -791,6 +850,10 @@ async def _materialize(
             " where career_os_application_id=$1 for update",
             cos_id,
         )
+        if expected_local_id is not None and (
+            existing is None or existing["id"] != expected_local_id
+        ):
+            raise HTTPException(404, "The selected application is no longer available")
         if (
             selected is not None
             and existing is not None
@@ -798,7 +861,11 @@ async def _materialize(
                 (
                     existing["career_os_hash"] == content_hash
                     and (
-                        not include_materials or not obj(existing["baseline"]).get("resume_pending")
+                        not include_materials
+                        or not (
+                            obj(existing["baseline"]).get("resume_pending")
+                            or (prepare and obj(existing["baseline"]).get("file_on_setup"))
+                        )
                     )
                 )
                 or (
@@ -809,7 +876,11 @@ async def _materialize(
         ):
             # A newer concurrent open wins. Repeated opens do not enqueue work, fetch
             # another résumé file, or replace a field the person edited in CoRuby.
-            if existing["baseline"] is None and existing["career_os_hash"] == content_hash:
+            if (
+                not passive
+                and existing["baseline"] is None
+                and existing["career_os_hash"] == content_hash
+            ):
                 await conn.execute(
                     "update app.applications set career_os_baseline=$2::jsonb where id=$1",
                     existing["id"],
@@ -817,7 +888,7 @@ async def _materialize(
                 )
             out = await application_out(svc, conn, uid, existing["id"], detail=True)
             assert out is not None
-            return {**out, "profile_id": str(uid)}
+            return {**with_source_file(out), "profile_id": str(uid)}
         if selected is not None and existing is None and observed is not None:
             raise HTTPException(409, "The local application changed. Open it again.")
         prior: dict[str, str] | None = None
@@ -839,6 +910,10 @@ async def _materialize(
                 # A summary cannot withdraw a richer document or note. Keep both their values
                 # and original fingerprints so a later full read can still merge local edits.
                 previous_baseline = obj(existing["baseline"])
+                if previous_baseline.get("source_resume") and obj(
+                    previous_baseline["source_resume"]
+                ).get("kind") == obj(baseline.get("source_resume")).get("kind"):
+                    baseline["source_resume"] = previous_baseline["source_resume"]
                 for name in ("note", "jd_text", "resume_label"):
                     if name in fields:
                         fields[name] = existing[name]
@@ -864,11 +939,23 @@ async def _materialize(
         if include_materials and not (file_pending and old_resume):
             try:
                 resume = await _sync_application_resume(
-                    svc, conn, uid, app_id, version, base, file, source_label, prior
+                    svc,
+                    conn,
+                    uid,
+                    app_id,
+                    version,
+                    base,
+                    file,
+                    source_label,
+                    prior,
+                    selected is not None,
+                    deferred_file,
                 )
             except ResumeStorageUnavailable:
                 file_pending = True
-        baseline["resume_id"] = str(resume[0]) if resume else old_resume if file_pending else ""
+        baseline["resume_id"] = (
+            str(resume[0]) if resume else old_resume if file_pending or deferred_file else ""
+        )
         if file_pending:
             baseline["resume_pending"] = "1"
         if summary_only:
@@ -876,9 +963,9 @@ async def _materialize(
         await conn.execute(
             "update app.applications set career_os_baseline=$2::jsonb where id=$1", app_id, baseline
         )
-        if include_materials:
+        if selected is None and include_materials:  # Explicit legacy pull requested preparation.
             await enqueue_packs(svc, conn, uid, app_id)
-        if resume and resume[1]:
+        if selected is None and resume and resume[1]:
             await svc.extract_resume(conn, uid, resume[0], resume[1])
         out = await application_out(svc, conn, uid, app_id, detail=True)
     async with svc.tx(account) as conn:
@@ -886,7 +973,11 @@ async def _materialize(
             "update app.integrations set last_sync_at=now() where provider=$1", PROVIDER
         )
     assert out is not None
-    return {**out, "pulled": "new" if existing is None else "again", "profile_id": str(uid)}
+    return {
+        **with_source_file(out),
+        "pulled": "new" if existing is None else "again",
+        "profile_id": str(uid),
+    }
 
 
 def _label(prefix: str, when: object) -> str:
@@ -897,8 +988,12 @@ def _label(prefix: str, when: object) -> str:
 async def _sync_application_resume(
     svc: Services, conn: Conn, uid: UUID, app_id: UUID, version: dict[str, Any],
     base: dict[str, Any], file: ResumeFile | None, label: str, prior: dict[str, str] | None,
+    passive: bool, deferred_file: bool,
 ) -> tuple[UUID, str | None] | None:  # fmt: skip
     if prior is not None:
+        local_choice = await resumes.local_tailored_choice(conn, app_id)
+        if local_choice:
+            return local_choice, None
         # Editing an imported document converts its existing version to a local source.
         # Keep that document even if HubRuby now offers another version or falls back to its base.
         if "resume_id" in prior:
@@ -930,6 +1025,8 @@ async def _sync_application_resume(
             str(version.get("text") or ""),
             file,
             old_label,
+            passive=passive,
+            deferred_file=deferred_file,
         )
     if not str(base.get("text") or "").strip():
         return None
@@ -937,13 +1034,24 @@ async def _sync_application_resume(
     ref = "base:career-os"
     kind = "base" if mine is None or mine["career_os_ref"] == ref else "tailored"
     return await _pull_resume(
-        svc, conn, uid, app_id, kind, ref, label, str(base["text"]), None, old_label
+        svc,
+        conn,
+        uid,
+        app_id,
+        kind,
+        ref,
+        label,
+        str(base["text"]),
+        None,
+        old_label,
+        passive=passive,
     )
 
 
 async def _pull_resume(
     svc: Services, conn: Conn, uid: UUID, app_id: UUID, kind: str, ref: str, label: str,
     text: str, file: ResumeFile | None, old_label_hash: str | None = None,
+    *, passive: bool = False, deferred_file: bool = False,
 ) -> tuple[UUID, str | None] | None:  # fmt: skip
     """Return the selected local ID and the content hash that needs extraction, if any."""
     if not text.strip() and file is None:
@@ -974,7 +1082,7 @@ async def _pull_resume(
         current is not None
         and current["source"] == "career_os"
         and current["content_sha256"] == sha
-        and current["file_sha256"] == file_sha
+        and (deferred_file or current["file_sha256"] == file_sha)
     ):
         await conn.execute(
             "update app.resume_versions set label=$2,career_os_ref=$3,pulled_at=now() where id=$1",
@@ -1001,24 +1109,25 @@ async def _pull_resume(
             # Only the optional object write can degrade. Database and crypto failures propagate.
             raise ResumeStorageUnavailable from exc
     now = datetime.now(UTC)
+    status = "saved" if passive else "extracting"
     if current is None:
         await conn.execute(
             "insert into app.resume_versions (id, user_id, kind, application_id, label, source,"
             " text_enc, key_version, file_s3_key, file_name_enc, file_content_type,"
             " content_sha256, status, career_os_ref, pulled_at, file_sha256)"
-            " values ($1, $2, $3, $4, $5, 'career_os', $6, $7, $8, $9, $10, $11, 'extracting',"
+            " values ($1, $2, $3, $4, $5, 'career_os', $6, $7, $8, $9, $10, $11, $15,"
             " $12, $13, $14)",
             version, uid, kind, app_id if kind == "tailored" else None, label, sealed,
-            key_version, file_key, name_enc, file_type, sha, ref, now, file_sha,
+            key_version, file_key, name_enc, file_type, sha, ref, now, file_sha, status,
         )  # fmt: skip
     else:
         await conn.execute(
             "update app.resume_versions set source = 'career_os', label = $2, text_enc = $3,"
             " key_version = $4, document_id = null, file_s3_key = $5, file_name_enc = $6,"
             " file_content_type = $7, content_sha256 = $8, career_os_ref = $9, pulled_at = $10,"
-            " status = 'extracting', file_sha256=$11,"
+            " status = $12, file_sha256=$11,"
             " updated_at = now() where id = $1",
             version, label, sealed, key_version, file_key, name_enc, file_type, sha, ref, now,
-            file_sha,
+            file_sha, status,
         )  # fmt: skip
     return version, sha

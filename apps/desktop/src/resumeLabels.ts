@@ -11,6 +11,13 @@ export function importedResumeLabel<T extends ResumeLabel>(resume: T): T {
   return label === resume.label ? resume : { ...resume, label };
 }
 
+export function displayApplicationResume(app: ApplicationItem & Pick<ApplicationDetail, "source_resume">) {
+  const paired = app.resume;
+  const source = app.source_resume;
+  if (source && (!paired || (!paired.manual && paired.kind === "base" && source.kind === "tailored"))) return source;
+  return paired;
+}
+
 export function applicationResumeLabels<T extends ApplicationItem & { versions?: ApplicationDetail["versions"] }>(app: T): T {
   const display = <V extends ResumeLabel>(version: V) =>
     version.source || app.career_os ? importedResumeLabel(version) : version;

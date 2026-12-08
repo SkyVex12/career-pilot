@@ -114,13 +114,10 @@ async def create_resume(body: ResumeIn, svc: SvcDep, user: UserDep) -> dict[str,
     if (body.kind == "tailored") != (body.application_id is not None):
         raise HTTPException(422, "a tailored resume names its application; the base names none")
     async with svc.tx(user) as conn:
+        deferred = False
         if body.application_id is not None:
-            if (
-                await conn.fetchval(
-                    "select 1 from app.applications where id = $1", body.application_id
-                )
-                is None
-            ):
+            deferred = await resumes.application_defers_extraction(conn, body.application_id)
+            if deferred is None:
                 raise HTTPException(404, "no such application")
             version = uuid7()
             sealed, key_version = await svc.crypto.encrypt(
@@ -130,9 +127,9 @@ async def create_resume(body: ResumeIn, svc: SvcDep, user: UserDep) -> dict[str,
             await conn.execute(
                 "insert into app.resume_versions (id, user_id, kind, application_id, label,"
                 " source, text_enc, key_version, content_sha256, status)"
-                " values ($1, $2, 'tailored', $3, $4, 'text', $5, $6, $7, 'extracting')",
+                " values ($1, $2, 'tailored', $3, $4, 'text', $5, $6, $7, $8)",
                 version, uid, body.application_id, body.label or "Tailored resume", sealed,
-                key_version, sha,
+                key_version, sha, "saved" if deferred else "extracting",
             )  # fmt: skip
         else:
             existing = await resumes.base_version(conn, uid)
@@ -158,7 +155,8 @@ async def create_resume(body: ResumeIn, svc: SvcDep, user: UserDep) -> dict[str,
                 )  # fmt: skip
         row = await conn.fetchrow(VERSION_SQL + " where v.id = $1", version)
         out = await version_out(svc, conn, uid, row)
-        await svc.extract_resume(conn, uid, version, sha)
+        if not deferred:
+            await svc.extract_resume(conn, uid, version, sha)
     return out
 
 

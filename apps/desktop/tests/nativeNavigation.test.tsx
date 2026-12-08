@@ -201,7 +201,7 @@ it("opens a managed HubRuby card in its owner’s profile after the native switc
     user: { id: "jordan", name: managed.name }, profile_id: managed.id,
   }], next_cursor: null }));
   ipc.api("POST", /^\/career-os\/applications\/hub-cedar\/open$/, (_path, body) => {
-    expect(body).toEqual({ user_id: "jordan" });
+    expect(body).toEqual({ user_id: "jordan", preview_only: true, company_hint: saved.company });
     return { ...detail(saved), profile_id: managed.id };
   });
   ipc.handle("set_profile", args => new Promise<void>(resolve => {

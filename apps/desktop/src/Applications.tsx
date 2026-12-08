@@ -12,12 +12,12 @@ import { listen } from "@tauri-apps/api/event";
 // application workspace keeps each role, resume and interview context together.
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, rest, POLL_READ, accessRejected, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage, type TrackerPanel } from "./api";
-import { STAGES, defaultTrackerPanels, filterApplications, trackerItems, panelForApplication, type TrackerItem, isTextFile, pairingChoices, pairingValue, resumeStatusLabel, stageLabel } from "./pairing";
+import { STAGES, defaultTrackerPanels, filterApplications, trackerItems, panelForApplication, type TrackerItem, isTextFile, stageLabel } from "./pairing";
 import { upcoming } from "./catalog";
-import { RenameResume, statusTone } from "./Resumes";
+import { ApplicationResume } from "./ApplicationResume";
 import "./prep.css";
 import "./feature-pages.css";
-import { ACCEPT, PackBadge } from "./shared";
+import { ACCEPT } from "./shared";
 import { DataActivity, useDataActivity, usePolling } from "./usePolling";
 import { Icon } from "./ui/Icon";
 import {
@@ -30,8 +30,6 @@ import {
   Field,
   IconButton,
   Input,
-  List,
-  ListRow,
   ListState,
   Menu,
   SegmentedControl,
@@ -172,7 +170,8 @@ function MockInterviewButton({ running, onStart, iconLabel }: {
 }
 
 function missingOpenRoute(error: unknown) {
-  return /^(?:Error:\s*)?Not Found\s*\(HTTP 404\)\s*$/i.test(String(error));
+  return /^(?:Error:\s*)?Not Found\s*\(HTTP 404\)\s*$/i.test(String(error)) ||
+    (/HTTP 422\b/.test(String(error)) && /preview_only|extra inputs are not permitted|extra_forbidden/i.test(String(error)));
 }
 function recoverableSourceDetail(error: unknown) {
   return missingOpenRoute(error) || /HTTP (?:408|429|5\d\d)\b|network|timed? ?out|could not be reached|failed to fetch/i.test(String(error));
@@ -327,7 +326,7 @@ export function Applications({
     const key = JSON.stringify([lifetime.current, row.id, allowHandoff]);
     let pending = detailRequests.current.get(key);
     if (!pending) {
-      const request = resolveRow(row, true, companyHint, allowHandoff);
+      const request = resolveRow(row, true, companyHint ?? row.remote?.company, allowHandoff);
       detailRequests.current.set(key, request);
       void request.finally(() => detailRequests.current.delete(key)).catch(() => {});
       pending = request;
@@ -452,7 +451,7 @@ export function Applications({
       {practicing && <h1 className="ui-visually-hidden">Interview Tracker</h1>}
       {practicing && <div className="prep-return"><Button variant="ghost" onClick={closePractice}>Back to applications</Button></div>}
       {!practicing && error && (boardView || !!applications?.length) && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
-      {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry}
+      {practice && <div hidden={!practicing} className="prep-practice"><Practice active={active && practicing} running={running} entry={practice.entry} workspaceScope={workspaceScope}
         onReview={id => { closePractice(); onReviewMock?.(id); }} /></div>}
       <DataActivity.Provider value={active && !practicing}><div hidden={practicing}
         className={`prep-library-layout${pagedList ? " tracker-list-scroll" : ""}`}
@@ -475,7 +474,7 @@ export function Applications({
           </div>
           {hubRubyLinkError && <Banner tone="warning" title="Could not check the HubRuby connection" action={onRetryHubRubyLink && <Button size="sm" onClick={onRetryHubRubyLink}>Retry connection</Button>}>{hubRubyLinkError}</Banner>}
           {!boardView && checkingLink && <p role="status" className="ui-field-hint">Checking the HubRuby connection…</p>}
-          {hub.error && <Banner tone="warning" title="Could not load HubRuby applications" action={<Button size="sm" onClick={() => hub.retry()}>Retry HubRuby</Button>}>{hub.error}</Banner>}
+          {hub.error && !(linkedBoard && q.trim() && Object.values(hub.panels ?? {}).some(panel => panel.error)) && <Banner tone="warning" title="Could not load HubRuby applications" action={<Button size="sm" onClick={() => hub.retry()}>Retry HubRuby</Button>}>{hub.error}</Banner>}
           {!boardView && initialHubLoad && <p role="status" className="ui-field-hint">Loading HubRuby applications…</p>}
           {boardView ? renderBoard(filterApplications(visible, q)) : <ListState items={shown} error={error} onRetry={reload} loadingLabel="applications" empty={hub.cursor ? null : hubRubyLinkError || checkingLink || hub.error || initialHubLoad ? null : q.trim() ?
             <EmptyState icon={<Icon name="search" size={28} />} title="No applications match" action={<Button size="sm" onClick={() => setQ("")}>Clear search</Button>}>Try another company or role.</EmptyState> :
@@ -527,7 +526,7 @@ export function Applications({
           id={selected} initial={openedDetail?.id === selected && (!savedSourceId || hubRubyConnection?.connected) ? openedDetail : null}
           expectedSourceId={savedSourceId ?? undefined} summary={applications?.find(a => a.id === selected)}
           panel={selectedRow ? panels.find(p => p.id === panelForApplication(selectedRow, hub.board))?.title : undefined}
-          sourceOwner={verifiedOwner} here={here} workspaceScope={hubRubyConnection?.connected ? workspaceScope : undefined}
+          sourceOwner={verifiedOwner} here={here} resumeScope={workspaceScope} workspaceScope={hubRubyConnection?.connected ? workspaceScope : undefined}
           onAccessLost={error => { hub.accessFailure(error); backToLibrary(); void reload(); }}
           stamp={listStamp(applications?.find(a => a.id === selected))}
           running={running} onMockInterview={launchMock}
@@ -697,11 +696,10 @@ export function AddApplication({ open, inline = false, destination, workspaceSco
   </Dialog>;
 }
 
-/** What the list knows of an application that its open view also shows: when the list reloads
- * (shown again, polled while a pack builds, after a source update) and this changes, the view reloads. */
+/** Reload the open record when its visible content or resume pairing changes. */
 export function listStamp(a: ApplicationItem | undefined): string {
   if (!a) return "";
-  return JSON.stringify([a.updated_at, a.pack?.pack_id ?? null, a.pack?.available ?? null, a.resume?.version_id ?? null, a.resume?.label ?? null, a.resume?.status ?? null, a.career_os?.pulled_at ?? null]);
+  return JSON.stringify([a.updated_at, a.resume?.version_id, a.resume?.label, a.resume?.kind, a.resume?.manual, a.career_os?.pulled_at]);
 }
 
 const trackerDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
@@ -715,14 +713,14 @@ function LastActivity({ updated, created }: { updated?: string; created?: string
   return null;
 }
 
-function RecordHeading({ company, role, stage, panel, owner, source, url, updated, created, children }: {
+function RecordHeading({ company, role, stage, panel, owner, source, url, updated, created }: {
   company: string; role: string; stage: Stage; panel?: string; owner?: string;
-  source?: string | null; url?: string | null; updated?: string; created?: string; children?: ReactNode;
+  source?: string | null; url?: string | null; updated?: string; created?: string;
 }) {
   return <div className="app-view-title">
     <p className="prep-record-company">{company}</p><h2>{role}</h2>
     <div className="prep-document-status">
-      <Badge>{panel ?? stageLabel(stage)}</Badge>{children}
+      <Badge>{panel ?? stageLabel(stage)}</Badge>
       {owner && <span>Owner · {owner}</span>}
       {source && <span>{source}</span>}
       <PostingLink key={url} url={url} />
@@ -731,10 +729,10 @@ function RecordHeading({ company, role, stage, panel, owner, source, url, update
   </div>;
 }
 
-function ApplicationView({ id, initial, summary, panel, expectedSourceId, sourceOwner, here, workspaceScope, onAccessLost,
+function ApplicationView({ id, initial, summary, panel, expectedSourceId, sourceOwner, here, workspaceScope, resumeScope, onAccessLost,
   stamp, running, onMockInterview, onChanged, onDeleted }: {
   id: string; initial: ApplicationDetail | null; summary?: ApplicationItem; panel?: string;
-  expectedSourceId?: string; sourceOwner?: string; here: string | null; workspaceScope?: WorkspaceRequestScope; onAccessLost: (error: unknown) => void;
+  expectedSourceId?: string; sourceOwner?: string; here: string | null; workspaceScope?: WorkspaceRequestScope; resumeScope?: WorkspaceRequestScope; onAccessLost: (error: unknown) => void;
   stamp: string;
   running: boolean;
   onMockInterview: (app: ApplicationDetail) => void;
@@ -788,10 +786,6 @@ function ApplicationView({ id, initial, summary, panel, expectedSourceId, source
   }, [id, expectedSourceId, workspaceScope?.accountScope, workspaceScope?.profile]);
   const loadedStamp = useRef<string | null>(initial ? stamp : null);
   useEffect(() => { if (loadedStamp.current !== stamp) { loadedStamp.current = stamp; void load(); } }, [load, stamp]);
-  usePolling(async () => {
-    const status = await rest.catalogStatus();
-    if (app?.versions.some(version => status.resumes.find(item => item.id === version.id)?.status !== version.status)) return load(POLL_READ);
-  }, 3000, !!app && app.versions.some((v) => v.status === "extracting"), { key: id });
   const saved = (a: ApplicationDetail | null) => { if (a) setApp(a); onChanged(); };
   const shownPanel = summary?.stage === (app ?? summary)?.stage ? panel : undefined;
 
@@ -802,9 +796,7 @@ function ApplicationView({ id, initial, summary, panel, expectedSourceId, source
     {app ? <>
       <header className="app-view-head prep-document-head">
         <div className="application-drawer-heading">
-          <RecordHeading company={app.company} role={app.role} stage={app.stage} panel={shownPanel} source={app.source_site} url={app.url} updated={app.updated_at} created={app.created_at}>
-            <PackBadge pack={app.pack} />
-          </RecordHeading>
+          <RecordHeading company={app.company} role={app.role} stage={app.stage} panel={shownPanel} source={app.source_site} url={app.url} updated={app.updated_at} created={app.created_at} />
           <div className="application-drawer-tools">
             <Button className="application-drawer-edit" size="sm" variant="ghost" icon={<Icon name="edit" size={15} />} onClick={() => setEditing(!editing)} aria-controls={`application-editor-${app.id}`} aria-expanded={editing} aria-label="Edit application">Edit</Button>
             <Menu label="Application actions" triggerRef={actionsButton} trigger={<Icon name="menu" size={18} />} items={[
@@ -830,7 +822,7 @@ function ApplicationView({ id, initial, summary, panel, expectedSourceId, source
         <DetailsEditor app={app} onCancel={() => setEditing(false)} onSaved={a => { saved(a); setEditing(false); }} />
       </MotionDisclosure>
       <div className="prep-record-materials">
-        <ResumeSection app={app} onSaved={saved} />
+        <ApplicationResume key={JSON.stringify([app.id, resumeScope])} app={app} scope={resumeScope} onSaved={saved} />
         <ApplicationNotes app={app} onSaved={saved} />
         <JobDescription app={app} onSaved={saved} />
       </div>
@@ -944,51 +936,5 @@ function ApplicationNotes({ app, onSaved }: { app: ApplicationDetail; onSaved: (
       <div className="prep-inline-actions prep-editor-actions"><Button variant="ghost" onClick={() => setEditing(false)} disabled={busy}>Cancel</Button><Button variant="primary" onClick={save} disabled={text === (app.note ?? "")} loading={busy}>Save notes</Button></div>
     </div></MotionDisclosure>
     {app.note && <MotionDisclosure open={!editing}><p className="prep-description">{app.note}</p></MotionDisclosure>}
-  </section>;
-}
-
-function ResumeSection({ app, onSaved }: { app: ApplicationDetail; onSaved: (a: ApplicationDetail | null) => void }) {
-  const [editing, setEditing] = useState(false);
-  const [adding, setAdding] = useState(false);
-  const [text, setText] = useState("");
-  const [label, setLabel] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [renaming, setRenaming] = useState<ApplicationDetail["versions"][number] | null>(null);
-  const [deleting, setDeleting] = useState<ApplicationDetail["versions"][number] | null>(null);
-  const file = useRef<HTMLInputElement>(null);
-  const toast = useToast();
-  const run = async (what: () => Promise<unknown>, done: string) => {
-    if (busy) return; setBusy(true); setError(null);
-    try { await what(); onSaved(await rest.application(app.id)); toast({ tone: "success", text: done }); }
-    catch (e) { setError(String(e)); } finally { setBusy(false); }
-  };
-  const tailored = app.versions.filter(v => v.kind === "tailored");
-  return <section className="prep-section prep-resume" aria-labelledby={`resume-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`resume-${app.id}`}><Icon name="document" size={16} />Resume</h3><Button size="sm" onClick={() => setEditing(!editing)} aria-controls={`resume-editor-${app.id}`} aria-expanded={editing} disabled={busy}>Change resume</Button></div>
-    <div className="prep-attached-resume"><Icon name="document" size={21} /><div><strong title={app.resume?.label}>{app.resume?.label ?? "No resume attached"}</strong><span>{app.resume?.kind === "tailored" ? "Tailored for this application" : app.resume ? "Default resume" : "Add a resume for this application"}</span></div>{app.resume && <Badge tone={statusTone(app.resume.status)}>{resumeStatusLabel(app.resume.status)}</Badge>}</div>
-    <MotionDisclosure open={editing} id={`resume-editor-${app.id}`}><div className="prep-editor">
-      <Field label="Resume for this application"><Select value={pairingValue(app)} disabled={busy} onChange={e => run(() => rest.updateApplication(app.id, { resume_version_id: e.target.value }), "Application resume changed.")}>
-        {pairingChoices(app).map(c => <option key={c.value} value={c.value}>{c.value === "auto" ? "Automatic · latest tailored resume or default" : c.label.replace("Base resume:", "Default:")}</option>)}
-      </Select></Field>
-      {tailored.length > 0 && <List label="Saved resumes for this application" className="prep-version-list">{tailored.map(v => <ListRow key={v.id} title={v.label} fullTitle={v.label} meta={v.id === app.resume?.version_id ? "In use" : resumeStatusLabel(v.status)} actions={<Menu label={`Actions for ${v.label}`} trigger="⋯" items={[
-        { label: "Rename…", onSelect: () => setRenaming(v) }, "separator", { label: "Delete…", danger: true, onSelect: () => setDeleting(v) },
-      ]} />}/>)}</List>}
-      <Button size="sm" onClick={() => setAdding(!adding)} aria-controls={`resume-add-${app.id}`} aria-expanded={adding}>Add tailored resume</Button>
-      <MotionDisclosure open={adding} id={`resume-add-${app.id}`}><div className="prep-add-resume">
-        <Field label="Resume name" optional><Input value={label} onChange={e => setLabel(e.target.value)} placeholder={`${app.company} resume`} /></Field>
-        <Field label="Resume text"><Textarea rows={5} value={text} onChange={e => setText(e.target.value)} placeholder="Paste your tailored resume" /></Field>
-        <div className="prep-inline-actions prep-editor-actions">
-          <input ref={file} type="file" accept={ACCEPT} hidden onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void run(() => api.uploadDocument("resume", f, { application_id: app.id, label: label.trim() || f.name }), "Resume uploaded."); }} />
-          <Button onClick={() => file.current?.click()} disabled={busy}>Upload file…</Button><span className="ui-spacer" />
-          <Button variant="primary" disabled={!text.trim()} loading={busy} onClick={() => run(async () => { await rest.createResume({ kind: "tailored", application_id: app.id, label: label.trim() || null, text }); setText(""); setLabel(""); setAdding(false); }, "Tailored resume added.")}>Add pasted resume</Button>
-        </div>
-      </div></MotionDisclosure>
-      {error && <Banner tone="danger">{error}</Banner>}
-    </div></MotionDisclosure>
-    <RenameResume version={renaming} onClose={() => setRenaming(null)} onDone={() => { void rest.application(app.id).then(onSaved).catch(e => setError(String(e))); }} />
-    <ConfirmDialog open={deleting !== null} onOpenChange={open => { if (!open) setDeleting(null); }} title={`Delete "${deleting?.label ?? ""}"?`} confirmLabel="Delete resume" onConfirm={async () => {
-      if (!deleting) return; await rest.deleteResume(deleting.id); onSaved(await rest.application(app.id)); toast({ tone: "success", text: "Resume deleted." });
-    }}>This application will use its next available resume.</ConfirmDialog>
   </section>;
 }

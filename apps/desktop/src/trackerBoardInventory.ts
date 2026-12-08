@@ -30,6 +30,11 @@ const PAGE = 25;
 const stages: Stage[] = ["offer", "rejected", "interview", "applied"];
 const emptyState = (): BoardState => ({ board: null, items: [], panels: {}, linkedLocalIds: new Set(), loading: true, error: null });
 const unavailable = (failure: unknown) => /\bHTTP (405|501)\b/i.test(String(failure));
+const gatewayUnavailable = (failure: unknown) => /\bHTTP (502|503|504)\b/i.test(String(failure));
+const searchRetryDelays = [400, 1200];
+export function searchRetryDelay(query: string, failure: unknown, attempt: number): number | undefined {
+  return query && gatewayUnavailable(failure) ? searchRetryDelays[attempt] : undefined;
+}
 const throttled = (failure: unknown) => /\bHTTP 429\b/i.test(String(failure));
 const revoked = (failure: unknown) => accessRejected(failure) || /\bHTTP 404\b|revoked|not[ _-]?(linked|connected)|no longer accepts|HubRuby connection changed|workspace changed/i.test(String(failure));
 function advance(feed: Stream, next: string | null) {
@@ -93,6 +98,8 @@ class BoardInventory {
   private mode: "new" | "grouped" | "stages" | "scan" | "complete" = "new";
   private active = false;
   private initialBusy = false;
+  private searchRetries = 0;
+  private previewRows: CareerOsItem[] = [];
   private refreshNeeded = false;
   private epoch = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -131,8 +138,14 @@ class BoardInventory {
       this.rows.size <= (this.query ? maxCachedSearchRows : maxCachedDefaultRows);
   }
   seedFrom(source: BoardInventory) {
-    if (source.query || source.mode !== "complete" || !source.canReuse(Date.now())) return;
+    if (source.query || !source.verifiedAt || !source.canReuse(Date.now())) return;
     this.layout = source.layout;
+    if (source.mode !== "complete") {
+      const matches = applicationMatches(this.query);
+      this.previewRows = source.snapshot().items.filter(row => matches(row.pulled?.tracker ?? row));
+      this.emit();
+      return;
+    }
     this.rows = source.rows;
     this.sharedRows = true;
     this.mode = "complete";
@@ -168,12 +181,12 @@ class BoardInventory {
   private emit() {
     if (this.mode === "stages" || this.mode === "scan" || this.mode === "complete") { this.emitLegacy(); return; }
     let panels = { ...this.lanes };
-    if (this.mode === "new" && !this.failure && this.cache.knowsLayout) {
+    if (this.mode === "new" && !this.failure && (this.query || this.cache.knowsLayout)) {
       panels = Object.fromEntries(this.panelList.map(panel => [panel.id, {
         total: null, cursor: null, loading: true, counting: true, complete: false, error: null,
       }]));
     }
-    this.notify({ board: this.layout, items: Array.from(this.rows.values()), panels,
+    this.notify({ board: this.layout, items: this.mode === "new" ? this.previewRows : Array.from(this.rows.values()), panels,
       linkedLocalIds: this.linked, loading: this.initialBusy || (this.mode === "new" && !this.failure), error: this.failure });
   }
   updateCatalog(catalog?: TrackerCatalog) {
@@ -212,6 +225,7 @@ class BoardInventory {
   private clear() {
     ++this.epoch;
     clearTimeout(this.timer); this.timer = undefined;
+    this.searchRetries = 0; this.previewRows = [];
     this.rows = new Map(); this.sharedRows = false; this.projection = undefined; this.verifiedAt = 0; this.unconfirmedCopies.clear(); this.knownCopies.clear();
     this.inFlight = 0; this.checkingTotal = false; this.checkedTotal = null; this.checkedCopies.clear(); this.copyFlights = 0; this.checkedHint = false; this.globalHintConfirmed = null; this.hintKey = null; this.hints = {};
     this.rowChanges.clear(); this.totalChanges.clear(); this.lanes = {}; this.panelCursors.clear(); this.linked = new Set();
@@ -255,10 +269,14 @@ class BoardInventory {
         else throw new Error("HubRuby returned an invalid application inventory.");
       } catch (error) {
         if (epoch !== this.epoch) return;
-        if (!unavailable(error)) throw error;
-        this.cache.flatResponse();
-        this.cache.budget.note();
-        if (/count budget reached/i.test(String(error))) this.cache.budget.providerBudgetUsed();
+        if (unavailable(error)) {
+          this.cache.flatResponse();
+          this.cache.budget.note();
+          if (/count budget reached/i.test(String(error))) this.cache.budget.providerBudgetUsed();
+        } else if (!this.query || !gatewayUnavailable(error) || revoked(error)) {
+          throw error;
+        }
+        // Search through the same scoped catalog if the board is temporarily unavailable.
       }
       // Every supported legacy CoRuby version has a scoped global inventory. Its first page also identifies its layout.
       if (!legacySeed && !this.active) return;
@@ -282,7 +300,19 @@ class BoardInventory {
       if (epoch !== this.epoch) return;
       if (revoked(error)) { this.accessFailure(error); return; }
       if (throttled(error)) { this.cache.budget.throttled(error); this.schedule(this.cache.budget.delayForThrottle()); return; }
+      const retryDelay = searchRetryDelay(this.query, error, this.searchRetries);
+      if (retryDelay !== undefined) {
+        ++this.searchRetries;
+        this.refreshNeeded = true;
+        this.schedule(retryDelay);
+        return;
+      }
       this.failure = String(error);
+      if (this.query && gatewayUnavailable(error)) {
+        for (const panel of this.panelList) this.lanes[panel.id] = {
+          total: null, cursor: null, complete: false, loading: false, error: this.failure,
+        };
+      }
     } finally {
       if (epoch === this.epoch) { this.initialBusy = false; this.emit(); this.schedule(0); }
     }
