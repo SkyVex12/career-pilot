@@ -663,8 +663,15 @@ struct SettingsView {
 }
 
 #[tauri::command]
-fn get_settings(app: AppHandle, state: State<'_, AppState>) -> SettingsView {
-    state.startup_credits.with_login(|scope| settings_view(&app, &state, scope))
+async fn get_settings(app: AppHandle) -> Res<SettingsView> {
+    // Both the first workspace frame and focus changes read settings. Keychain can
+    // ask for approval while loading the stored login, so keep AppKit responsive.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.startup_credits.with_login(|scope| settings_view(&app, &state, scope))
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 fn settings_view(app: &AppHandle, state: &AppState, scope: Option<u64>) -> SettingsView {
