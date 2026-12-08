@@ -245,6 +245,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+          package-manager-cache: false
       - name: Verify and stage the numbered Universal preview
         if: needs.macos-preview.result == 'success'
         run: |
