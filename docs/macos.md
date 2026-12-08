@@ -123,7 +123,7 @@ For development, set the same variable before `pnpm --filter @copilot/desktop ta
 
 ## CI and public releases
 
-Each planned desktop release builds a Universal DMG at the same version as Windows. The Mac runner installs both Rust targets, runs the native and frontend tests, mounts the DMG, and verifies its signature, executable architectures, minimum macOS version and app version. With Apple release credentials enabled it publishes the Developer ID release. Otherwise it publishes a versioned preview. The workflow also supports manual preview builds.
+Each planned desktop release builds a Universal DMG at the same version as Windows. The Mac runner installs both Rust targets, runs the native and frontend tests, mounts the DMG, and verifies its signature, executable architectures, minimum macOS version and app version. With Apple release credentials enabled it publishes the Developer ID release. Otherwise it publishes a versioned preview. The workflow also supports manual preview builds. Select `intel_runner` to run manual checks on an Intel Mac. Set the repository variable `MACOS_BUILD_ON_INTEL=true` to use that runner for release builds when Apple Silicon runners are unavailable. Both runners produce the same Universal format.
 
 To build a preview:
 

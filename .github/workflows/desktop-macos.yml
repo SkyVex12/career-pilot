@@ -3,6 +3,10 @@ name: desktop-macos
 on:
   workflow_dispatch:
     inputs:
+      intel_runner:
+        description: Run desktop checks on a standard Intel Mac
+        type: boolean
+        default: false
       verify_public_update:
         description: Verify only that the archived 0.0.0-ci Mac app updates from the production feed (main only)
         type: boolean
@@ -57,7 +61,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.verify_public_update &&
       github.ref == 'refs/heads/main' && github.event.repository.fork == false
-    runs-on: macos-15
+    runs-on: ${{ inputs.intel_runner && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 8
     steps:
       - name: Check dispatch options
@@ -79,7 +83,7 @@ jobs:
   build:
     name: macOS (Universal)
     if: inputs.source_run_id == '' && inputs.mobile_ios != true && inputs.verify_public_update != true
-    runs-on: macos-15
+    runs-on: ${{ (inputs.intel_runner || vars.MACOS_BUILD_ON_INTEL == 'true') && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 90
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
@@ -125,8 +129,6 @@ jobs:
           path: ${{ runner.temp }}/workspace-layout
           if-no-files-found: warn
           retention-days: 14
-      - name: Frontend and packaging tests
-        run: pnpm --filter @copilot/desktop test
       - name: Check native bridge syntax and macOS 13 availability
         run: |
           sdk="$(xcrun --sdk macosx --show-sdk-path)"
@@ -162,6 +164,8 @@ jobs:
         working-directory: apps/desktop
         timeout-minutes: 25
         run: python3 scripts/macos-updater-smoke.py
+      - name: Frontend and packaging tests
+        run: pnpm --filter @copilot/desktop test
       - name: Configure bundle and updater
         working-directory: apps/desktop
         env:

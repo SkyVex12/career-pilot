@@ -42,6 +42,8 @@ def run(*args, env=None, quiet=False):
 
 @contextmanager
 def launch(executable, env):
+    if executable != executable.resolve(strict=True):
+        raise RuntimeError(f"The updater test executable has a symlink in its path: {executable}")
     # The restarted app inherits this isolated process group.
     process = subprocess.Popen([executable, "--background"], env=env, start_new_session=True)
     try:
@@ -249,7 +251,8 @@ if __name__ == "__main__":
     parser.add_argument("--public-preview", action="store_true")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="coruby-update-") as directory:
-        root = Path(directory)
+        # macOS gives TemporaryDirectory a /var path. Tauri requires a physical executable path.
+        root = Path(directory).resolve(strict=True)
         if options.public_preview:
             check_public_preview(root)
             sys.exit(0)
