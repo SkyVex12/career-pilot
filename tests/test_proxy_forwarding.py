@@ -15,6 +15,13 @@ from uuid import uuid4
 import httpx2
 import pytest
 import websockets
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, StreamingResponse
+from starlette.routing import Route
+from uvicorn import Config, Server
+
+from tests.test_gcp_cutover import stage_host_proxy_config
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("COPILOT_PROXY_TEST") != "1",
@@ -205,3 +212,116 @@ async def test_actual_nginx_forwarding_trusts_only_loopback(tmp_path):
     finally:
         if started:
             docker("stop", name)
+
+
+@pytest.mark.parametrize("host_config", [False, True], ids=["packaged", "legacy-host"])
+async def test_actual_nginx_connector_collection_and_streaming(tmp_path, host_config):
+    backend, edge = free_port(), free_port()
+    collection = "/v1/work-connectors"
+    connector = collection + "/22222222-2222-4222-8222-222222222222"
+    question = connector + "/questions/11111111-1111-4111-8111-111111111111"
+    received = asyncio.Event()
+    release = asyncio.Event()
+
+    async def upstream(request: Request):
+        if request.method == "POST":
+            body = bytearray()
+            async for chunk in request.stream():
+                if chunk:
+                    body.extend(chunk)
+                    received.set()
+            return PlainTextResponse(bytes(body), headers={"X-Request-Path": request.url.path})
+        if request.url.path == question:
+
+            async def stream():
+                yield b"leased"
+                await release.wait()
+                yield b"done"
+
+            return StreamingResponse(stream())
+        return PlainTextResponse(request.url.path + "?" + request.url.query)
+
+    api = Server(
+        Config(
+            Starlette(routes=[Route("/{path:path}", upstream, methods=["GET", "POST"])]),
+            host="127.0.0.1",
+            port=backend,
+            log_level="error",
+            lifespan="off",
+        )
+    )
+    config = (ROOT / "docker/proxy/nginx.conf").read_text(encoding="utf-8")
+    if sys.platform.startswith("linux"):
+        network = ["--network", "host"]
+        config = config.replace("listen 80 ", f"listen 127.0.0.1:{edge} ")
+        host = "127.0.0.1"
+    else:
+        network = ["--publish", f"127.0.0.1:{edge}:80"]
+        host = "host.docker.internal"
+    config = config.replace("127.0.0.1:8080", f"{host}:{backend}")
+    if host_config:
+        # Install a legacy config with a host-only rule using the actual stage helper.
+        config = config.replace("        include /etc/nginx/coruby-project-*.conf;", "")
+        config = config.replace(
+            "location / {", "location = /host-ready { return 204; }\n        location / {"
+        )
+        path = stage_host_proxy_config(tmp_path, config)
+    else:
+        path = tmp_path / "nginx.conf"
+        path.write_text(config, encoding="utf-8")
+    task = asyncio.create_task(api.serve())
+    snippet = ROOT / "docker/proxy/coruby-project-delivery.conf"
+    name = "connector-proxy-fixture-" + uuid4().hex[:12]
+    started = False
+    try:
+        docker(
+            "run",
+            "--detach",
+            "--rm",
+            "--name",
+            name,
+            *network,
+            "--mount",
+            f"type=bind,source={path.resolve().as_posix()},target=/etc/nginx/nginx.conf,readonly",
+            "--mount",
+            f"type=bind,source={snippet.as_posix()},target=/etc/nginx/{snippet.name},readonly",
+            "mirror.gcr.io/library/nginx:1.29-alpine",
+        )
+        started = True
+        async with httpx2.AsyncClient(
+            base_url=f"http://127.0.0.1:{edge}", timeout=5, follow_redirects=False
+        ) as http:
+            await wait_for_proxy(http, edge)
+            if host_config:
+                assert (await http.get("/host-ready")).status_code == 204
+            listed = await http.get(collection, params={"include_acp": "true"})
+            assert (listed.status_code, listed.text) == (200, collection + "?include_acp=true")
+            enrolled = await http.post(collection, content=b"enroll")
+            assert (enrolled.status_code, enrolled.text, enrolled.headers["X-Request-Path"]) == (
+                200,
+                "enroll",
+                collection,
+            )
+            received.clear()
+
+            async def upload():
+                yield b"part one"
+                await asyncio.wait_for(received.wait(), 4)
+                yield b" and two"
+
+            reported = await http.post(question + "/progress", content=upload())
+            assert reported.status_code == 200
+            assert reported.text == "part one and two"
+            assert reported.headers["X-Request-Path"] == question + "/progress"
+            async with http.stream("GET", question) as watching:
+                assert watching.status_code == 200
+                chunks = watching.aiter_bytes()
+                assert await asyncio.wait_for(anext(chunks), 4) == b"leased"
+                release.set()
+                assert b"".join([part async for part in chunks]) == b"done"
+    finally:
+        release.set()
+        api.should_exit = True
+        if started:
+            docker("stop", name)
+        await asyncio.wait_for(task, 10)

@@ -38,3 +38,22 @@ def test_mcp_upload_streams_to_the_api_which_owns_the_file_size_limit():
     assert "proxy_http_version 1.1;" in match[1]
     assert "client_max_body_size 0;" in match[1]
     assert "client_max_body_size 1m;" in text
+
+
+def test_work_connector_collection_and_descendants_keep_unbuffered_forwarding():
+    proxy = Path(__file__).resolve().parents[1] / "docker/proxy"
+    config = (proxy / "nginx.conf").read_text()
+    assert "include /etc/nginx/coruby-project-*.conf;" in config
+    snippet = (proxy / "coruby-project-delivery.conf").read_text()
+    location = re.search(r"location\s+~\s+(\S+)\s*\{([^}]+)\}", snippet)
+    assert location, "Use a boundary regex so nginx does not redirect the collection to a slash"
+    for route in ("/v1/work-connectors", "/v1/work-connectors/device/poll"):
+        assert re.match(location[1], route)
+    assert not re.match(location[1], "/v1/work-connectors-other")
+    for directive in (
+        "proxy_request_buffering off;",
+        "proxy_buffering off;",
+        "proxy_http_version 1.1;",
+        "proxy_pass http://api;",
+    ):
+        assert directive in location[2]
