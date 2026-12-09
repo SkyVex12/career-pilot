@@ -704,7 +704,6 @@ function MaterialTab({ employer, onDecided }: { employer: Employer; onDecided: (
 
   return (
     <div className="rd-work-files">
-      {replacement.input}
       <header className="rd-file-toolbar">
         <span className="rd-file-count">{docs ? plural(docs.length, "file") : ""}</span>
         <div className="rd-file-add">
@@ -768,7 +767,7 @@ function MaterialTab({ employer, onDecided }: { employer: Employer; onDecided: (
         onSaved={() => { setEditing(null); void load(); }} />}
       {selectedDocument && !editing && <WorkDocumentReview key={selectedDocument.id} employer={employer} document={selectedDocument} pending={pending} decide={decide}
         onEdit={() => setEditing(selectedDocument)}
-        onReplace={() => replacement.open(selectedDocument.id)}
+        replacement={replacement}
         replaceDisabled={busy || pendingReplacements.has(selectedDocument.id)}
         editDisabled={busy || pendingReplacements.has(selectedDocument.id) || (docs ?? []).some(candidate => candidate.replaces === selectedDocument.id)}
         onClose={() => setSelectedId(null)}
@@ -800,14 +799,14 @@ function documentMeta(d: CompanyDocument): string | undefined {
 }
 
 /** Review pending facts and inspect the sections and approved facts from a single file. */
-function WorkDocumentReview({ employer, document, pending, decide, onClose, onEdit, onReplace, editDisabled, replaceDisabled, onDelete, onRejectAll }: {
+function WorkDocumentReview({ employer, document, pending, decide, onClose, onEdit, replacement, editDisabled, replaceDisabled, onDelete, onRejectAll }: {
   employer: Employer;
   document: CompanyDocument;
   pending: Proposal[];
   decide: (fn: () => Promise<unknown>) => Promise<void>;
   onClose: () => void;
   onEdit: () => void;
-  onReplace: () => void;
+  replacement: ReturnType<typeof useReplacementPicker>;
   editDisabled: boolean;
   replaceDisabled: boolean;
   onDelete: () => void;
@@ -830,9 +829,10 @@ function WorkDocumentReview({ employer, document, pending, decide, onClose, onEd
     <Dialog open onOpenChange={open => !open && onClose()} size="lg"
       title={<span className="rd-file-heading"><Icon name="document" size={20} />{document.name}</span>}
       footer={<div className="rd-file-footer">
+        {replacement.input}
         <div className="rd-file-actions">
           <Button size="sm" variant="ghost" disabled={editDisabled} onClick={onEdit}>Edit text…</Button>
-          <Button size="sm" variant="ghost" disabled={replaceDisabled} onClick={onReplace}>Replace file…</Button>
+          <Button size="sm" variant="ghost" disabled={replaceDisabled} onClick={() => replacement.open(document.id)}>Replace file…</Button>
           <Button size="sm" variant="danger-ghost" onClick={onDelete} icon={<Icon name="trash" size={15} />}>Delete document</Button>
         </div>
         <Button variant="primary" onClick={onClose}>Done</Button></div>}>
