@@ -326,6 +326,12 @@ variable "livekit_url" {
   }
 }
 
+variable "enable_screen_return" {
+  type        = bool
+  default     = false
+  description = "Enable private helper screen sharing when LiveKit is configured. Apply changes and restart the API with stage.py restart api."
+}
+
 variable "livekit_api_key" {
   type        = string
   default     = ""

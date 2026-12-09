@@ -28,6 +28,7 @@ import {
   readStats,
   screenControllers,
   shareScreen,
+  setHostQualityCeiling,
   stopScreen,
   type GuestScreenState,
   type InputEvent,
@@ -153,6 +154,7 @@ export function HostScreenSection({ s }: { s: SessionView }) {
   if (!s.sessionId) return null;
   const sid = s.sessionId;
   const on = status.host === "on";
+  const starting = status.host === "starting";
   const whole = status.surface === "monitor";
   const asking = status.asking.find(a => a.identity !== status.controller?.identity);
   const action = async (run: () => Promise<void>) => {
@@ -166,15 +168,20 @@ export function HostScreenSection({ s }: { s: SessionView }) {
     <div className="rd-host-share-row">
       <span className={cx("rd-host-share-icon", on && "is-sharing")}><Icon name="monitor" size={18} /></span>
       <div className="rd-host-share-info">
-        <strong>{on ? (whole ? "Sharing entire display" : "Sharing a window") : "Screen sharing"}</strong>
+        <strong>{status.reconnecting ? "Reconnecting your screen…" : on ? (whole ? "Sharing entire display" : "Sharing a window") : "Screen sharing"}</strong>
         <span role="status" className={viewers.length ? "rd-host-share-audience" : undefined}
           title={viewers.length ? audience : undefined}>{audience}</span>
       </div>
-      <Button size="sm" variant={on ? "danger" : "secondary"} disabled={status.host === "starting" || (!on && viewers.length === 0)}
-        onClick={() => void action(on ? stopScreen : () => shareScreen(sid))}>
-        {on ? "Stop sharing" : status.host === "starting" ? "Choosing…" : "Share screen"}
+      <Button size="sm" variant={on ? "danger" : "secondary"} disabled={!on && !starting && viewers.length === 0}
+        onClick={() => void action(on || starting ? () => stopScreen(sid) : () => shareScreen(sid))}>
+        {on ? "Stop sharing" : starting ? "Cancel share" : "Share screen"}
       </Button>
     </div>
+    {on && <label className="host-screen-detail">Maximum quality <Select aria-label="Maximum host screen quality"
+      value={status.qualityCeiling ?? ""} onChange={e => void action(() => setHostQualityCeiling(sid, (e.target.value || null) as ScreenQuality | null))}>
+      <option value="">Automatic</option>
+      {Object.keys(SCREEN_QUALITIES).map(tier => <option key={tier}>{tier}</option>)}
+    </Select></label>}
     {status.controller && <div className="host-control-status"><Icon name="mouse" size={15} /><span><strong>{status.controller.name} has control</strong><small>{STOP_CONTROL_KEY} to stop anytime</small></span><Button size="sm" variant="danger" onClick={() => void action(endControl)}>Stop control</Button></div>}
     {on && controllers.length > 0 && !whole && <p className="host-screen-detail">Remote control needs an entire display. Stop sharing to choose a display.</p>}
     {asking && <div className="host-control-status"><span>{asking.name} requests control. Respond to the approval prompt.</span></div>}
@@ -311,7 +318,7 @@ function useControl(guest: GuestScreen | null, on: boolean, video: RefObject<HTM
 
 /** How fast the guest sees the screen, read once a second while watching; while controlling,
  * the input path is timed too (a ping the host sends straight back). */
-function useViewStats(guest: GuestScreen | null, track: RemoteTrack | null, controlling: boolean) {
+export function useViewStats(guest: GuestScreen | null, track: RemoteTrack | null, controlling: boolean) {
   const [stats, setStats] = useState<(ViewStats & { inputMs: number | null }) | null>(null);
   useEffect(() => {
     if (!track) {

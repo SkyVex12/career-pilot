@@ -29,6 +29,7 @@ import { useSession } from "./session";
 import { startVoice } from "./voice";
 import { startScreenHost } from "./screen";
 import { HostControlRequests } from "./screenui";
+import { HelperReturnProvider } from "./returnScreenUI";
 import { Shell, type Tab, type WorkspaceWindowActions } from "./Shell";
 import { SupportPanel } from "./SupportPanel";
 import { ProfileContext, accountOf, isLocked, useProfiles } from "./profiles";
@@ -449,6 +450,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   );
 
   return (
+    <HelperReturnProvider s={session}>
     <ToastProvider quiet={notificationQuiet} persistent={<><ServerNotification /><UpdateNotification update={update} running={session.running} /></>}>
       <QuitNotification />
       <HostControlRequests s={session} />
@@ -601,6 +603,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       {tourScope && <WorkspaceTour key={tourScope} ref={tourRef} scope={tourScope} enabled={tourEnabled} paused={tourPaused}
         tab={tab} navigate={setTab} hasUsage={view?.account_scope != null} showDebug={showDebug} />}
     </ToastProvider>
+    </HelperReturnProvider>
   );
 }
 
