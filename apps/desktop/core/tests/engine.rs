@@ -184,7 +184,7 @@ async fn microphone_only_preserves_near_speech_across_device_switch_and_gateway_
                 let Message::Binary(bytes) = message else { continue };
                 let (header, pcm) = decode_frame(&bytes).unwrap();
                 assert_eq!(header.channel, CHANNEL_ME);
-                if pcm.chunks_exact(2).any(|s| i16::from_le_bytes([s[0], s[1]]) == expected) {
+                if pcm.as_chunks::<2>().0.iter().any(|sample| i16::from_le_bytes(*sample) == expected) {
                     break;
                 }
             }
