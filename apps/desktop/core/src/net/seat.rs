@@ -315,18 +315,23 @@ mod tests {
                 seat_id: Uuid::now_v7(),
                 client_version: "test".into(),
             };
-            let (seat, task) = spawn(params, Arc::new(crate::auth::StaticTokens::one("guest")), Arc::new(|_| {}));
+            let (seat, task) =
+                spawn(params, Arc::new(crate::auth::StaticTokens::one("guest")), Arc::new(|_| {}));
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_hdr_async(socket, |request: &Request, response| {
                 assert_eq!(request.headers()["Authorization"], "Bearer guest");
                 assert!(!request.headers().contains_key(crate::screen_return::HOST_PROOF_HEADER));
                 Ok(response)
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             let join = socket.next().await.unwrap().unwrap().into_text().unwrap();
             assert_eq!(serde_json::from_str::<serde_json::Value>(&join).unwrap()["type"], "seat.join");
             seat.leave();
             assert_eq!(task.await.unwrap(), StopReason::Left);
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
