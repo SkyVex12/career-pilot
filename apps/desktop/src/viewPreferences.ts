@@ -1,11 +1,11 @@
-import { readingColor, type ReadingColor } from "../../mobile/shared/readingColors";
-export { READING_COLORS } from "../../mobile/shared/readingColors";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { AnswerStyle, ResponseLength } from "@copilot/protocol";
 import { api } from "./api";
 import { LAYOUT_KEY, TEXT_SCALE_KEY, loadLayout, loadTextScale, savePref, stepScale, type OverlayLayout } from "./transcript";
 
 export const PREFERENCE_EVENT = "copilot:preferences";
+export const READING_COLORS = [["theme", "Theme"], ["blue", "Blue"], ["green", "Green"], ["amber", "Amber"]] as const;
+type ReadingColor = typeof READING_COLORS[number][0];
 const ANSWER_STYLE_KEY = "copilot.answerStyle";
 const RESPONSE_LENGTH_KEY = "copilot.responseLength";
 const LIVE_ANSWERS_KEY = "copilot.liveAnswers";
@@ -45,7 +45,8 @@ const CONTRAST_KEY = "overlay.highContrast";
 
 function loadReadingColor(key: string): ReadingColor {
   try {
-    return readingColor(localStorage.getItem(key));
+    const saved = localStorage.getItem(key);
+    return READING_COLORS.find(([color]) => color === saved)?.[0] ?? "theme";
   } catch { return "theme"; }
 }
 const loadTextColor = () => loadReadingColor(TEXT_COLOR_KEY);
