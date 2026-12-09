@@ -36,7 +36,7 @@ import { usePrepareSessionApplication } from "./usePrepareSessionApplication";
 import { DevicePickers } from "./AudioDevices";
 import { audioPermissionDetails, AudioFailureBanner, MacAudioAccessHint } from "./MacAudioPermissions";
 import { useWindowMode } from "./windowMode";
-import { Icon, type IconName } from "./ui/Icon";
+import { Icon } from "./ui/Icon";
 import { WorkspaceQuickSettings } from "./WorkspaceQuickSettings";
 import { RubyLauncher } from "./RubyLauncher";
 import { useWorkspaceCallBusy, useWorkspaceCompactWindow } from "./Shell";
@@ -77,14 +77,13 @@ function calendarEditorSource(event: CalendarEditTarget) {
 const LAST_COMPANY = "copilot.lastCompany";
 const NO_DOCUMENT_IDS: string[] = [];
 
-function SetupGroup({ title, icon, summary, children }: {
+function SetupGroup({ title, summary, children }: {
   title: string;
-  icon: IconName;
   summary: string;
   children: React.ReactNode;
 }) {
   return <details className="rd-context-group">
-    <summary><Icon name={icon} size={16} /><strong>{title}</strong><small>{summary}</small><Icon name="chevronDown" size={15} /></summary>
+    <summary><strong>{title}</strong><small>{summary}</small><Icon name="chevronDown" size={15} /></summary>
     <div className="rd-context-group-body">{children}</div>
   </details>;
 }
@@ -161,6 +160,7 @@ export function CallScreen(props: CallProps) {
     terminalNotice.current = { scope: noticeScope, key: terminalKey };
     if (previous.scope !== noticeScope || !terminalKey || previous.key === terminalKey) return;
     const reason = session.stopped;
+    if (reason === "left" && session.seat) return;
     if (reason === "ended" && session.seat) toast({ tone: "info", text: `${session.seat.hostName}'s session ended` });
     else if (reason && ["left", "seat_removed", "seat_closed", "replaced", "outdated"].includes(reason)) toast({ tone: "info", text: STOPPED[reason] });
   }, [noticeScope, terminalKey, session.stopped, session.seat?.hostName, toast]);
@@ -242,7 +242,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
             done={Boolean(careerOs?.connected)}
             title={
               <>
-                Link HubRuby {careerOs?.required ? <Badge tone="warning">Required</Badge> : <Badge tone="neutral">Optional</Badge>}
+                Link HubRuby {careerOs?.required ? <Badge tone="warning" icon={false}>Required</Badge> : <Badge tone="neutral" icon={false}>Optional</Badge>}
               </>
             }
             doneText={careerOs?.user ? `Linked as ${careerOs.user.name || careerOs.user.id}` : "Linked"}
@@ -251,7 +251,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
             {careerOs && tokenSet ? <CareerOsConnect conn={careerOs} onConnected={onCareerOsChanged} /> : <p className="ui-text-2">After you sign in.</p>}
           </Step>
         )}
-        <Step n={num("resume")} done={hasResume === true} title={<>Add your resume <Badge tone="neutral">Recommended</Badge></>} doneText="Resume added" disabled={!tokenSet || locked}>
+        <Step n={num("resume")} done={hasResume === true} title={<>Add your resume <Badge tone="neutral" icon={false}>Recommended</Badge></>} doneText="Resume added" disabled={!tokenSet || locked}>
           <div className="ui-row-inline">
             <p className="ui-text-2">Answers draw on it. Without one they stay general.</p>
             <Button onClick={onResumes} disabled={!tokenSet || locked}>
@@ -622,18 +622,18 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     </div>
   </div>;
   const materials = addingApplication && !atWork ? null : atWork ?
-      <SetupGroup title="Agenda" icon="notebook" summary={agenda.trim() ? "Added" : "Optional"}>
+      <SetupGroup title="Agenda" summary={agenda.trim() ? "Added" : "Optional"}>
         <div className="call-row call-agenda-row">
           <Textarea id={fieldId("agenda")} aria-label="Agenda" rows={3} maxLength={2000}
             placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} />
         </div>
       </SetupGroup>
     : <>
-      {!editor && !target && <SetupGroup title="Interview details" icon="briefcase" summary={[interviewRole.trim(), interviewCompany.trim()].filter(Boolean).join(" · ") || "Optional"}><fieldset className="call-interview-identity" aria-label="Interview details" disabled={disabled}>
+      {!editor && !target && <SetupGroup title="Interview details" summary={[interviewRole.trim(), interviewCompany.trim()].filter(Boolean).join(" · ") || "Optional"}><fieldset className="call-interview-identity" aria-label="Interview details" disabled={disabled}>
         <Field label="Role"><Input maxLength={200} value={interviewRole} onChange={e => setInterviewRole(e.target.value)} /></Field>
         <Field label="Company"><Input maxLength={200} value={interviewCompany} onChange={e => setInterviewCompany(e.target.value)} /></Field>
       </fieldset></SetupGroup>}
-      {application && <SetupGroup title="Job description" icon="document" summary={detailError ? "Unavailable" : detail ? (detail.jd_text?.trim() ? "Attached" : "Add details") : "Loading…"}>
+      {application && <SetupGroup title="Job description" summary={detailError ? "Unavailable" : detail ? (detail.jd_text?.trim() ? "Attached" : "Add details") : "Loading…"}>
         <div className="call-jd-row">
           <div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview" tabIndex={0}>
             {detail?.jd_text.trim() || (detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…")}
@@ -642,7 +642,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
         </div>
         {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
       </SetupGroup>}
-      {!editor && <SetupGroup title="Documents" icon="files" summary={documentsPending ? "Preparing…" : interviewDocumentIds.length ? `${interviewDocumentIds.length} selected` : "Optional"}><InterviewDocuments key={documentScope} applicationId={application?.id ?? null}
+      {!editor && <SetupGroup title="Documents" summary={documentsPending ? "Preparing…" : interviewDocumentIds.length ? `${interviewDocumentIds.length} selected` : "Optional"}><InterviewDocuments key={documentScope} applicationId={application?.id ?? null}
         selectedIds={interviewDocumentIds} onSelectionChange={selectInterviewDocuments}
         onBusyChange={onDocumentBusy} active={active && tokenSet} disabled={disabled} /></SetupGroup>}
     </>;
@@ -695,11 +695,11 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           {notices}
           <div className="ss-essentials">
             <section className="ss-selection" aria-label="Session context">
-              <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name={atWork ? "work" : "briefcase"} size={22} /></span>Session context</h2>
+              <h2 className="ss-section-title">Session context</h2>
               {selection}
             </section>
             <section className="ss-audio" aria-label="Audio setup">
-              <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name="headphones" size={22} /></span>Audio setup</h2>
+              <h2 className="ss-section-title">Audio setup</h2>
               <MacAudioAccessHint active={active && full && !audioPermissionDetails(message ?? "").kinds.length} />
               {audio}
             </section>
@@ -707,7 +707,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           <div className="ss-details">
             {materials}
             <details ref={preferencesRef} className="rd-context-group ss-preferences">
-              <summary><Icon name="sliders" size={16} /><strong>Session preferences</strong><small>{preferenceSummary}</small><Icon name="chevronDown" size={15} /></summary>
+              <summary><strong>Session preferences</strong><small>{preferenceSummary}</small><Icon name="chevronDown" size={15} /></summary>
               <div className="rd-context-group-body">{preferences}</div>
             </details>
           </div>
@@ -815,7 +815,7 @@ function Live({
         <PageHeader
           title={
             <span className="ui-row-inline">
-              <Badge tone="success" icon="●">
+              <Badge tone="success" icon={false}>
                 Live
               </Badge>
               {MODE_LABEL[mode]} <span className="ui-num ui-text-2">{elapsed}</span>
@@ -854,7 +854,7 @@ function Live({
           <div className="live-audio-row">
             <button type="button" className="live-audio-toggle" aria-label="Audio settings" disabled={!settings}
               aria-expanded={editingAudio && !!settings} aria-controls={audioPanelId} onClick={() => setEditingAudio(open => !open)}>
-              <span className="live-audio-title"><Icon name="headphones" size={17} />Audio</span>
+              <span className="live-audio-title">Audio</span>
               <Icon name="chevronDown" size={15} />
             </button>
             <div className="live-audio-meters">

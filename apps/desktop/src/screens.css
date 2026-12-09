@@ -1046,7 +1046,9 @@
 .sd-output h3 { margin: 0 0 var(--space-2); font-size: var(--text-md); font-weight: 600; }
 .sd-output-line { margin: 0; white-space: pre-wrap; }
 .sd-output-line + .sd-output-line { margin-top: var(--space-2); }
-.sd-notes .ui-textarea { min-height: 220px; max-height: 45vh; resize: vertical; }
+.sd-summary { display: grid; min-width: 0; gap: var(--space-4); }
+.sd-notes-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
+.sd-notes-actions [role="status"] { margin-inline-end: auto; }
 .sd-transcript { width: 100%; }
 .session-detail .ov-replay { min-height: 280px; height: min(480px, 55vh); }
 .history-filters { margin-bottom: var(--space-4); }
@@ -1097,7 +1099,6 @@
   .work-company .ui-field { flex: 1 1 100%; }
   .sd-transcript-panel { padding-inline: var(--space-2); }
   .sd-transcript li { grid-template-columns: 40px 10ch minmax(0, 1fr); gap: var(--space-2); }
-  .sd-notes .sd-output-toolbar h2 { flex-basis: 100%; }
   .settings-link { padding-inline: var(--space-3); }
   .ui-hotkey { grid-template-columns: minmax(0, 1fr); }
   .ui-hotkey-control { justify-content: flex-end; }
@@ -1201,8 +1202,7 @@
 .session-detail .sd-output-toolbar > .ui-btn:last-child { margin-left: auto; }
 .session-detail .sd-transcript-panel .sd-output-toolbar { margin-bottom: var(--space-2); }
 .session-detail .sd-output { line-height: 1.65; }
-.sd-unavailable { display: flex; align-items: flex-start; gap: 16px; padding: 24px 0; }
-.sd-unavailable > svg { flex: none; margin-top: 0; color: var(--text-2); }
+.sd-unavailable { padding: 24px 0; }
 .sd-unavailable h2 { margin: 0 0 8px; font-size: var(--text-lg); font-weight: 600; }
 .sd-unavailable p { margin: 0; color: var(--text-2); max-width: 60ch; line-height: 1.6; }
 .sd-unavailable .ui-btn { margin-top: 16px; }

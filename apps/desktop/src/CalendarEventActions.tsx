@@ -89,7 +89,7 @@ function contextVersion(context: CalendarCallContext | null) {
   if (!context) return "";
   return JSON.stringify([context.mode, context.mode === "interview" ? context.application_id : context.employer_id,
     context.agenda, context.material_ids, context.answer_style, context.response_length, context.spoken_language,
-    context.store_transcript, context.guests?.map(guest => [guest.email, guest.name, guest.screen, guest.control])]);
+    context.store_transcript, context.guests?.map(guest => [guest.email, guest.name, guest.screen, guest.control, guest.control_on_share])]);
 }
 
 export function CalendarEventActions({ event, workspaceScope, onStart, onEdit, onSaved, showLabels = false, startFromReminder = false }: {

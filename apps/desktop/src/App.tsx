@@ -30,6 +30,7 @@ import { startVoice } from "./voice";
 import { startScreenHost } from "./screen";
 import { HostControlRequests } from "./screenui";
 import { Shell, type Tab, type WorkspaceWindowActions } from "./Shell";
+import { SupportPanel } from "./SupportPanel";
 import { ProfileContext, accountOf, isLocked, useProfiles } from "./profiles";
 import { Button, Dialog, EmptyState, SkeletonList, ToastProvider } from "./ui";
 import { PageHeadingActive } from "./ui/Layout";
@@ -40,6 +41,7 @@ import { type PracticeEntry } from "./Practice";
 import { Work } from "./Work";
 import { McpWorkspace, type SessionMcpContext } from "./PersonalAI";
 import { AgentsWorkspace } from "./AgentsWorkspace";
+import type { ProjectSetupRequest } from "./MyAgentList";
 
 // Screens not needed at startup load when first opened: History (with the call replay, which
 // brings the overlay's components), Settings and the debug panel.
@@ -88,17 +90,18 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   // Sharing the screen runs in the window where the host clicked (screen.ts).
   useEffect(() => (inTauri ? startScreenHost() : undefined), []);
   const [tab, setTab] = useState<Tab>("start");
-  const [settingsDestination, setSettingsDestination] = useState<"work-laptop" | "local-project">();
-  useEffect(() => {
-    if (tab !== "settings") setSettingsDestination(undefined);
-  }, [tab]);
-  const openProjectSettings = (destination: "local-project" | "work-laptop") => {
-    setSettingsDestination(destination);
-    setTab("settings");
-  };
-  const openWorkLaptop = () => openProjectSettings("work-laptop");
   const beforeCredits = useRef<Tab>("start");
   const contextKey = useRef("");
+  const [projectSetup, setProjectSetup] = useState<(ProjectSetupRequest & { owner: string })>();
+  const openProjectSetup = useCallback((destination: ProjectSetupRequest["destination"]) => {
+    const owner = contextKey.current;
+    setProjectSetup(previous => ({ owner, destination, id: (previous?.id ?? 0) + 1 }));
+    setTab("agents");
+  }, []);
+  const openWorkLaptop = () => openProjectSetup("work-laptop");
+  useEffect(() => {
+    if (tab !== "agents") setProjectSetup(undefined);
+  }, [tab]);
   const sessionMcpDraft = useRef<{ owner: string; context: SessionMcpContext } | null>(null);
   const [mcpFromWork, setMcpFromWork] = useState<{
     owner: string; context: SessionMcpContext; trigger: HTMLButtonElement;
@@ -172,6 +175,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     setCalendarEditor(current => current?.initial ? { ...current, initial: null } : current);
     setCalendarSaveRevision(0);
     setAskEntry(null);
+    setProjectSetup(undefined);
     sessionMcpDraft.current = null;
     setMcpFromWork(null);
     setPracticeEntry(null);
@@ -224,6 +228,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const workMcp = mcpFromWork?.owner === owner ? mcpFromWork : null;
   const openWorkMcp = (context: SessionMcpContext, trigger: HTMLButtonElement) => {
     if (owner !== contextKey.current || profiles.state.switching) return;
+    setProjectSetup(undefined);
     setMcpFromWork({ owner, context, trigger });
     setTab("agents");
     requestAnimationFrame(() => document.querySelector<HTMLElement>('.desktop-workspace[data-page="agents"] .workspace-card-body')?.focus());
@@ -328,21 +333,24 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     settings.start();
     let disposed = false;
     let navigating = false;
-    let destination: Tab = "start";
-    const navigate = async (next: Tab | ((current: Tab) => Tab)) => {
-      destination = typeof next === "function" ? next(navigating ? destination : tabRef.current) : next;
+    let destination: Tab | "local-project" = "start";
+    const navigate = async (next: Tab | "local-project" | ((current: Tab) => Tab)) => {
+      const activeTab = navigating ? destination : tabRef.current;
+      destination = typeof next === "function" ? next(activeTab === "local-project" ? "agents" : activeTab) : next;
       if (navigating) return;
       navigating = true;
       try {
         // Keep compact content mounted until its native bounds and input region are restored.
         // A second request during expansion updates the destination without racing the resize.
         const expanded = await (windowActions.current?.expand() ?? true);
-        if (expanded && !disposed) setTab(destination);
+        if (expanded && !disposed) {
+          if (destination === "local-project") openProjectSetup("local-project");
+          else setTab(destination);
+        }
       } catch { /* A failed expansion keeps the current usable page and its recovery controls. */ }
       finally { navigating = false; }
     };
-    // The overlay's "All settings…" opens this window on the Settings screen.
-    const offOpen = onOpenSettings(destination => { setSettingsDestination(destination); void navigate("settings"); });
+    const offOpen = onOpenSettings(target => { void navigate(target ?? "settings"); });
     const offCall = onOpenCall(() => { void navigate("start"); });
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "d") {
@@ -381,7 +389,6 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
     profiles.switchTo(id).catch((err) => setProfileError(String(err)));
   };
   const locked = link.locked;
-  const localProjectSetup = settingsDestination === "local-project" && !!view?.ready && !view.account_changing;
   const tourEnabled = sessionReady && !session.running && !locked && !view?.account_changing && !profiles.state.switching;
   const tourPaused = !!(editor || reminderStart || pendingCalendarStart.current || (tab === "start" && preset?.calendarContext));
   // A screen that needs the account: before sign-in, or while the Career-OS link is missing,
@@ -446,7 +453,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   );
 
   return (
-    <ToastProvider quiet={notificationQuiet} persistent={<><ServerNotification /><UpdateNotification update={update} running={session.running} /></>}>
+    <ToastProvider quiet={notificationQuiet} persistent={<><ServerNotification /><UpdateNotification update={update} check={check} /></>}>
       <QuitNotification />
       <HostControlRequests s={session} />
       <Shell
@@ -470,10 +477,20 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           setTab("start");
         } : undefined}
         signedInAs={signedInAs}
+        support={<SupportPanel
+          accountScope={tokenSet && !view?.account_changing ? view?.account_scope : null}
+          accountId={tokenSet && !view?.account_changing ? primaryId : null}
+          chatScope={tokenSet && !view?.account_changing && !profiles.state.switching ? calendarWorkspace : undefined}
+          onSignIn={!tokenSet ? () => setTab("start") : undefined}
+          onGuide={tourScope && tourEnabled && !tourPaused ? () => tourRef.current?.replay() : undefined}
+        />}
         version={view?.version ?? null}
+        softwareUpdates={{ update, view, check, onSettingsSaved: reload }}
         showDebug={showDebug}
       >
-        <GuestInvitationProvider key={account} enabled={tokenSet && !locked} running={session.running} suppressNotices={notificationQuiet} currentSeat={session.running ? session.seat?.seatId : undefined} onJoined={() => setTab("start")}>
+        <GuestInvitationProvider key={account} account={account} enabled={tokenSet && !locked} running={session.running}
+          suppressNotices={notificationQuiet} currentSeat={session.running ? session.seat?.seatId : undefined}
+          leftSeat={session.stopped === "left" ? session.seat?.seatId : undefined} onJoined={() => setTab("start")}>
         {/* A profile switch or another account remounts every screen, so each one loads its data. */}
         <ProfileContext.Provider value={profiles.state} key={owner}>
           <SessionNoteDrafts>
@@ -544,7 +561,10 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
             true,
           )}
           {page("work", gate(<Work active={tab === "work"} askEntry={askEntry?.owner === contextKey.current ? askEntry : null} onOpenMcp={openWorkMcp} onOpenWorkLaptop={openWorkLaptop} />), true)}
-          {tab === "agents" && page("agents", <AgentsWorkspace key={owner} workspaceScope={tokenSet && !view?.account_changing && !profiles.state.switching ? calendarWorkspace : undefined} initialTab={workMcp ? "mcp" : "agents"} onPair={openProjectSettings} mcp={gate(<McpWorkspace
+          {tab === "agents" && page("agents", <AgentsWorkspace key={owner}
+            workspaceScope={tokenSet && !view?.account_changing && !profiles.state.switching ? calendarWorkspace : undefined}
+            accountLabel={view?.signed_in_as} projectRequest={projectSetup?.owner === owner ? projectSetup : undefined}
+            initialTab={workMcp ? "mcp" : "agents"} mcp={gate(<McpWorkspace
             context={workMcp?.context ?? (sessionMcpDraft.current?.owner === owner ? sessionMcpDraft.current.context : undefined)}
             onBackToWork={workMcp ? returnToWork : undefined} onOpenWorkLaptop={openWorkLaptop} />)} />, true)}
           {page(
@@ -583,8 +603,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
         {tab === "settings" && view && (
           <div className="shell-content">
             <Suspense fallback={<SkeletonList rows={3} />}>
-              <SettingsScreen view={view} running={session.running} onSaved={reload} update={update} check={check} section={locked && !localProjectSetup ? "account" : settingsDestination ? "work-laptop" : undefined}
-                localProject={localProjectSetup} profileScope={contextKey.current}
+              <SettingsScreen view={view} running={session.running} onSaved={reload} section={locked ? "account" : undefined}
                 onReplayTour={tourScope && tourEnabled && !tourPaused ? () => tourRef.current?.replay() : undefined} />
             </Suspense>
           </div>
@@ -653,57 +672,50 @@ function useUpdate(): UpdateState {
   const [update, setUpdate] = useState<UpdateState>({ state: "none" });
   useEffect(() => {
     if (!inTauri) return;
-    let live = false;
-    const off = onUpdate((u) => {
-      live = true;
-      setUpdate(u);
+    let disposed = false;
+    let revision = 0;
+    const off = onUpdate(next => {
+      if (!disposed) { revision++; setUpdate(next); }
     });
-    // The state before this window listened; an event that came first wins.
-    api
-      .updateStatus()
-      .then((u) => {
-        if (!live) setUpdate(u);
-      })
-      .catch(() => {});
+    const snapshot = () => {
+      if (disposed || document.visibilityState === "hidden") return;
+      const ticket = ++revision;
+      void api.updateStatus().then(next => {
+        if (!disposed && ticket === revision) setUpdate(next);
+      }).catch(() => {});
+    };
+    void off.then(snapshot, snapshot);
+    window.addEventListener("focus", snapshot);
     return () => {
-      off.then((f) => f());
+      disposed = true;
+      window.removeEventListener("focus", snapshot);
+      void off.then(stop => stop()).catch(() => {});
     };
   }, []);
   return update;
 }
 
-/** "Check now": busy from the click until the check's result arrives (shown for at least a
- * moment, so a fast check is still seen), or an error if the check could not start. */
+/** A manual check may replay a known download without a separate checking event. */
 function useCheckNow(update: UpdateState) {
-  const [busy, setBusy] = useState(false);
+  const [startedFrom, setStartedFrom] = useState<UpdateState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [since, setSince] = useState(0);
-  // The result: any state after "checking" (the updater always sends both for this check).
-  const [sawChecking, setSawChecking] = useState(false);
+  const busy = update.state === "checking" || startedFrom !== null;
   useEffect(() => {
-    if (!busy) return;
-    if (update.state === "checking") {
-      setSawChecking(true);
+    if (!startedFrom) return;
+    if (update !== startedFrom && update.state !== "checking") {
+      setStartedFrom(null);
       return;
     }
-    if (!sawChecking) return;
-    const t = setTimeout(() => setBusy(false), Math.max(0, since + 700 - Date.now()));
-    return () => clearTimeout(t);
-  }, [busy, update, sawChecking, since]);
-  // Never spin forever (a check that hangs is cut off by the server's timeout anyway).
-  useEffect(() => {
-    if (!busy) return;
-    const t = setTimeout(() => setBusy(false), 60_000);
-    return () => clearTimeout(t);
-  }, [busy]);
+    const timeout = setTimeout(() => setStartedFrom(null), 60_000);
+    return () => clearTimeout(timeout);
+  }, [startedFrom, update]);
   const start = () => {
+    if (busy) return;
     setError(null);
-    setSawChecking(false);
-    setSince(Date.now());
-    setBusy(true);
-    api.checkUpdates().catch((e) => {
-      setBusy(false);
-      setError(String(e));
+    setStartedFrom(update);
+    api.checkUpdates().catch(reason => {
+      setStartedFrom(null);
+      setError(String(reason));
     });
   };
   return { busy, error, start };

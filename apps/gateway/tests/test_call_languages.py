@@ -122,12 +122,12 @@ def test_postcall_labels_and_unknown_legacy_language():
     data = {
         "summary": "Resumen [n:abcd]",
         "strengths": ["Acme"],
-        "follow_up_email": {"subject": "Gracias", "body": "Hola"},
+        "follow_up_email": {"subject": "Gracias", "body": "Hola"},  # Legacy model output.
     }
     out = render_outputs("interview", data, "es")
     assert "Fortalezas" in out["feedback"]
     assert out["summary"] == data["summary"]
-    assert out["follow_up_email"].startswith("Asunto:")
+    assert set(out) == {"summary", "feedback"}
     assert "Bản chép lời" in metadata_summary("interview", 2, [], "vi")
     legacy = worker_prompts.postcall_request("interview", [], "text", "")
     assert "selected spoken call language" not in legacy.system[0].text
@@ -192,13 +192,12 @@ def test_corpus_question_detection_and_postcall_output(case):
         {
             "summary": evidence,
             "strengths": [evidence],
-            "follow_up_email": {"subject": "Acme", "body": evidence},
         },
         language,
     )
     assert rendered["summary"] == evidence
     assert evidence in rendered["feedback"]
-    assert "[n:abcd]" in rendered["follow_up_email"]
+    assert set(rendered) == {"summary", "feedback"}
     if language != "en":
         assert "Strengths" not in rendered["feedback"]
         assert "The transcript was not stored" not in metadata_summary(

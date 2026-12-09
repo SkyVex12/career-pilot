@@ -21,7 +21,7 @@ JOBS: dict[str, Family] = {
     "extract": "opus",  # resume to career facts
     "job": "sonnet",  # job description to company, title, summary
     "pack": "sonnet",  # session pack: ranked stories and prepared answers
-    "postcall": "sonnet",  # summary, feedback, follow-up email, standup report
+    "postcall": "sonnet",  # summary, feedback, standup report
     # Company workspaces. A work log is the user's own short note: Sonnet reads it well enough
     # at half the price.
     "worklog": "sonnet",

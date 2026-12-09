@@ -1,6 +1,7 @@
 """Account-private project questions for a paired, outbound-only desktop connector."""
 
 import hashlib
+import hmac
 import json
 import secrets
 from collections.abc import AsyncGenerator
@@ -39,9 +40,46 @@ class Settings(Input):
     effort: str | None = Field(default=None, min_length=1, max_length=16)
 
 
+AgentId = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")]
+
+
+class HostAgent(Input):
+    id: AgentId
+    name: str = Field(min_length=1, max_length=80)
+    provider: Agent
+
+    @field_validator("name")
+    @classmethod
+    def printable_name(cls, name: str) -> str:
+        if not name.isprintable():
+            raise ValueError("use a single-line agent name")
+        return name
+
+
 class Capabilities(Input):
     supports_model_settings: bool = False
     supports_streaming: bool = False
+    agents: list[HostAgent] | None = Field(default=None, max_length=256)
+    default_agent_id: AgentId | None = None
+
+    @model_validator(mode="after")
+    def check_host_agents(self):
+        ids = {agent.id for agent in self.agents or []}
+        if self.agents is not None and len(ids) != len(self.agents):
+            raise ValueError("agent IDs must be unique")
+        if self.default_agent_id is not None and self.default_agent_id not in ids:
+            raise ValueError("the default agent must be in the advertised list")
+        return self
+
+    def inventory(self) -> dict[str, Any]:
+        return (
+            {}
+            if self.agents is None
+            else {
+                "agents": [agent.model_dump() for agent in self.agents],
+                "default_agent_id": self.default_agent_id,
+            }
+        )
 
 
 class Enrollment(Settings, Capabilities):
@@ -64,6 +102,7 @@ class PriorExchange(Input):
 
 
 class Question(Settings):
+    agent_id: AgentId | None = None
     # The strict body rejects this on an older server instead of silently writing to disk.
     delivery: Literal["memory"] | None = None
     history: list[PriorExchange] = Field(default_factory=list[PriorExchange], max_length=3)
@@ -144,6 +183,10 @@ class Completion(Input):
 
 def token_hash(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
+
+
+def inventory_digest(token: str, inventory: dict[str, Any]) -> bytes:
+    return hmac.digest(token.encode(), json.dumps(inventory, sort_keys=True).encode(), "sha256")
 
 
 @asynccontextmanager
@@ -239,6 +282,7 @@ async def question_view(
             )
     return {
         "id": row["id"],
+        **({"agent_id": row["agent_id"]} if row["agent_id"] is not None else {}),
         "status": status,
         "model": row["model"],
         "effort": row["effort"],
@@ -257,7 +301,8 @@ async def enroll(
     validate_options(body.agent, body.model, body.effort, supports_settings)
     connector_id = uuid4()
     token = f"wkc1.{account.user_id}.{secrets.token_urlsafe(32)}"
-    description = {"label": body.label, "project_label": body.project_label}
+    inventory = body.inventory()
+    description = {"label": body.label, "project_label": body.project_label, **inventory}
     if body.agent == "acp" and body.agent_label:
         description["agent_label"] = body.agent_label
     async with svc.tx(account) as conn:
@@ -267,8 +312,8 @@ async def enroll(
         await conn.execute(
             """insert into app.work_connectors
                (id,account_id,description_enc,key_version,agent,device_token_hash,
-                model,effort,supports_model_settings,supports_streaming)
-               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)""",
+                model,effort,supports_model_settings,supports_streaming,host_agents_digest)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)""",
             connector_id,
             account.user_id,
             encrypted,
@@ -279,6 +324,7 @@ async def enroll(
             body.effort,
             supports_settings,
             body.supports_streaming,
+            inventory_digest(token, inventory) if inventory else None,
         )
     response.headers["Cache-Control"] = "no-store"
     return {
@@ -346,7 +392,8 @@ async def list_connectors(
 
 async def locked_connector(conn: Conn, connector_id: UUID, uid: UUID) -> asyncpg.Record:
     connector = await conn.fetchrow(
-        """select agent, model, effort, supports_model_settings, supports_streaming
+        """select agent, model, effort, supports_model_settings, supports_streaming,
+                  description_enc, key_version, host_agents_digest
            from app.work_connectors where id=$1 and account_id=$2 for update""",
         connector_id,
         uid,
@@ -361,6 +408,17 @@ def selected_options(body: Settings, connector: asyncpg.Record) -> tuple[str | N
     effort = body.effort if "effort" in body.model_fields_set else connector["effort"]
     validate_options(connector["agent"], model, effort, connector["supports_model_settings"])
     return model, effort
+
+
+def question_agent(description: dict[str, Any], requested: str | None) -> tuple[str, str]:
+    agents = description.get("agents", [])
+    agent_id = (
+        requested or description.get("default_agent_id") or (agents[0]["id"] if agents else None)
+    )
+    for agent in agents:
+        if agent["id"] == agent_id:
+            return agent["id"], agent["provider"]
+    raise HTTPException(409, "The selected agent is unavailable on the project computer.")
 
 
 @router.patch("/{connector_id}", dependencies=[Depends(require_link)])
@@ -445,7 +503,12 @@ async def enqueue(
                 for field in ("model", "effort")
                 if field in body.model_fields_set
             )
-            if original != payload or changed_options or body.parent_id != existing["parent_id"]:
+            if (
+                original != payload
+                or changed_options
+                or body.parent_id != existing["parent_id"]
+                or (body.agent_id is not None and body.agent_id != existing["agent_id"])
+            ):
                 raise HTTPException(409, "this question ID is already in use")
             return await question_view(svc, conn, uid, existing)
         await conn.execute(
@@ -453,10 +516,38 @@ async def enqueue(
                and created_at < now() - interval '1 day'""",
             connector_id,
         )
-        model, effort = selected_options(body, connector)
+        agent_id = None
+        if connector["host_agents_digest"] is not None:
+            description = await unseal(
+                svc,
+                conn,
+                uid,
+                str(connector_id),
+                connector["description_enc"],
+                connector["key_version"],
+            )
+            agent_id, provider = question_agent(json.loads(description), body.agent_id)
+            inherits_defaults = agent_id == provider == connector["agent"]
+            model = (
+                connector["model"]
+                if inherits_defaults and "model" not in body.model_fields_set
+                else body.model
+            )
+            effort = (
+                connector["effort"]
+                if inherits_defaults and "effort" not in body.model_fields_set
+                else body.effort
+            )
+            validate_options(provider, model, effort, supported=True)
+        else:
+            if body.agent_id is not None:
+                raise HTTPException(409, "Enable agent switching on the project computer first.")
+            model, effort = selected_options(body, connector)
         if body.parent_id is not None:
-            supports_history = connector["supports_model_settings"] or (
-                connector["agent"] == "acp" and connector["supports_streaming"]
+            supports_history = (
+                agent_id is not None
+                or connector["supports_model_settings"]
+                or (connector["agent"] == "acp" and connector["supports_streaming"])
             )
             if not supports_history:
                 raise HTTPException(
@@ -480,8 +571,8 @@ async def enqueue(
         encrypted, version = await seal(svc, conn, uid, record_key, payload, memory=memory)
         row = await conn.fetchrow(
             """insert into app.work_connector_questions
-               (connector_id,account_id,id,question_enc,question_key_version,model,effort,parent_id)
-               values ($1,$2,$3,$4,$5,$6,$7,$8) returning *""",
+               (connector_id,account_id,id,question_enc,question_key_version,model,effort,parent_id,agent_id)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *""",
             connector_id,
             uid,
             body.id,
@@ -490,6 +581,7 @@ async def enqueue(
             model,
             effort,
             body.parent_id,
+            agent_id,
         )
         assert row is not None
         view = await question_view(svc, conn, uid, row)
@@ -626,8 +718,40 @@ async def claim(
     channel: str | None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     async with device_tx(svc, connector_id, authorization) as (conn, uid, agent):
+        if caps.agents is not None:
+            inventory = caps.inventory()
+            digest = inventory_digest(bearer_token(authorization) or "", inventory)
+            previous = await conn.fetchrow(
+                "select description_enc,key_version from app.work_connectors "
+                "where id=$1 and host_agents_digest is distinct from $2",
+                connector_id,
+                digest,
+            )
+            if previous:
+                key = str(connector_id)
+                description = json.loads(
+                    await unseal(
+                        svc, conn, uid, key, previous["description_enc"], previous["key_version"]
+                    )
+                )
+                encrypted, version = await seal(
+                    svc, conn, uid, key, json.dumps({**description, **inventory})
+                )
+                await conn.execute(
+                    """update app.work_connectors set description_enc=$2,key_version=$3,
+                       host_agents_digest=$4,rate_limits=null,rate_limits_observed_at=null
+                       where id=$1""",
+                    connector_id,
+                    encrypted,
+                    version,
+                    digest,
+                )
         supports_settings = caps.supports_model_settings and agent != "acp"
-        supports_history = supports_settings or (agent == "acp" and caps.supports_streaming)
+        supports_history = (
+            caps.agents is not None
+            or supports_settings
+            or (agent == "acp" and caps.supports_streaming)
+        )
         await conn.execute(
             """update app.work_connectors set supports_model_settings=$2,supports_streaming=$3
                where id=$1 and (supports_model_settings,supports_streaming)
@@ -636,7 +760,7 @@ async def claim(
             supports_settings,
             caps.supports_streaming,
         )
-        if agent == "acp" and not caps.supports_streaming:
+        if agent == "acp" and not caps.supports_streaming and caps.agents is None:
             return None, None
         # Only an authenticated device may block on this channel. Read the cursor before
         # looking for work under the same lock used by enqueue, closing the missed-wake race.
@@ -650,16 +774,18 @@ async def claim(
                    select id from app.work_connector_questions where connector_id=$1
                       and expires_at>now()
                       and ($3 or (model is null and effort is null)) and ($4 or parent_id is null)
+                      and ($5 or agent_id is null)
                       and (status='queued' or (status='running' and lease_until<=now()))
                       and not exists(select 1 from app.work_connector_questions
                           where connector_id=$1 and status='running'
                             and lease_until>now() and expires_at>now())
                    order by created_at,id limit 1)
-               returning id,question_enc,question_key_version,model,effort,parent_id""",
+               returning id,question_enc,question_key_version,model,effort,parent_id,agent_id""",
             connector_id,
             lease,
-            supports_settings,
+            supports_settings or caps.agents is not None,
             supports_history,
+            caps.agents is not None,
         )
         if row is None:
             return None, since
@@ -679,6 +805,7 @@ async def claim(
         private = json.loads(text) if row["question_key_version"] == MEMORY_VERSION else None
         job = {
             "id": row["id"],
+            **({"agent_id": row["agent_id"]} if row["agent_id"] is not None else {}),
             "question": private["question"] if private else text,
             "lease_token": lease,
         }
@@ -711,7 +838,7 @@ async def record_usage(
     if windows is not None and windows != (previous or {}).get("rate_limits"):
         await conn.execute(
             """update app.work_connectors set rate_limits=$2::jsonb, rate_limits_observed_at=now()
-               where id=$1""",
+               where id=$1 and host_agents_digest is null""",
             connector_id,
             windows,
         )

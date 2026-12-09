@@ -307,7 +307,7 @@ Low-fi, at the default window size. `[Button]` is a button, `( )` a radio or seg
   ┌ Summary ─────────────────────────────────────────────────────┐
   │ ░░░░░░░░░░░░░░░░░░░░░░░░  Writing the summary… (up to 2 min) │
   └──────────────────────────────────────────────────────────────┘
-  ┌ Follow-up email ──────────────────────────────────── [Copy] ┐
+  ┌ Feedback ─────────────────────────────────────────── [Copy] ┐
   │ ░░░░░░░░░░░░░░░                                             │
   └─────────────────────────────────────────────────────────────┘
   [Open in History →]
@@ -409,8 +409,8 @@ Low-fi, at the default window size. `[Button]` is a button, `( )` a radio or seg
   Detail:
   ← History    Interview · Northwind technical                         ⋯ (Delete…)
   Oct 29, 7:29 PM · 52 min · 6 questions · Zoom · your side transcribed live
-  [Summary] [Replay] [Transcript]
-  Summary: Summary / Feedback / Follow-up email [Copy] cards
+  [Summary] [Feedback] [Transcript] [Replay] [Recordings] [Project AI chat]
+  Summary includes the written summary and session notes.
   Replay: the overlay's layout, themed for the main window, filling the page (no inner box)
 ```
 

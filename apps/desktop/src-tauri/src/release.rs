@@ -4,7 +4,7 @@
 //! (the Tauri updater, whose endpoint and
 //! public key are in the generated tauri.release.conf.json, from the same file).
 //!
-//! Updates (README.md, "Installing the desktop app"): the app checks at start and every four
+//! Updates (README.md, "Installing the desktop app"): the app checks at start, on foreground, and every four
 //! hours, downloads a newer version in the background and verifies its signature, and installs
 //! it only when no session is running or starting ([`schedule`]): at once if the user has not
 //! touched the app yet, else after two quiet minutes. The setting `update_mode: ask` waits for
@@ -105,6 +105,33 @@ impl UpdateState {
     }
 }
 
+/// Keep a verified package available offline while a newer version downloads.
+/// The caller holds one mutex around these decisions and their visible state changes.
+#[cfg(any(feature = "release", test))]
+struct Delivery<T> {
+    state: UpdateState,
+    ready: Option<T>,
+}
+
+#[cfg(any(feature = "release", test))]
+impl<T> Delivery<T> {
+    fn download_state(&self, candidate: &str, version: impl FnOnce(&T) -> &str) -> Option<UpdateState> {
+        if matches!(self.state, UpdateState::Installing { .. })
+            || self.ready.as_ref().is_some_and(|saved| !schedule::is_newer(candidate, version(saved)))
+        {
+            return None;
+        }
+        Some(UpdateState::Downloading { version: candidate.to_owned(), percent: None })
+    }
+
+    fn can_install(&self) -> bool {
+        self.ready.is_some() && matches!(self.state, UpdateState::Ready { .. })
+    }
+}
+
+#[cfg(any(feature = "release", test))]
+mod checks;
+
 /// When to look for, and when to install, an update. Pure functions of the app's clock (the
 /// time since it started) and what it was doing, so every rule is tested here.
 #[cfg_attr(not(feature = "release"), allow(dead_code))]
@@ -115,6 +142,8 @@ pub mod schedule {
 
     /// Between checks while the app runs.
     pub const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+    /// Only the small channel manifest has this deadline. Package downloads keep their own policy.
+    pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
     /// After a check, download or install that failed.
     pub const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
     /// A check can fail for a moment (the network is not up yet at launch, a blip reaching the
@@ -122,7 +151,7 @@ pub mod schedule {
     /// gives up and waits [`RETRY_AFTER`]. Total tries, including the first.
     pub const CHECK_ATTEMPTS: u32 = 3;
     /// Between those quick retries.
-    pub const RECHECK_DELAY: Duration = Duration::from_secs(10);
+    pub const RECHECK_DELAY: Duration = Duration::from_secs(1);
 
     /// After attempt number `attempt` (1-based) failed, how long to wait before trying the
     /// check again, or `None` when all [`CHECK_ATTEMPTS`] are used up.
@@ -143,8 +172,8 @@ pub mod schedule {
     pub enum UpdateMode {
         /// Install by itself when no session is running.
         Auto,
-        /// Download, then wait for the in-app notification's install button. The
-        /// default: the app does not restart into a new version without the user's say-so.
+        /// Download, then wait for an explicit install action in the workspace.
+        /// This is the default so the app only restarts with the user's approval.
         #[default]
         Ask,
     }
@@ -365,27 +394,47 @@ pub mod journal {
 pub mod updater {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Update, UpdaterExt};
 
     use super::UpdateState;
+    use super::checks::{CheckQueue, CheckTrigger};
     use super::journal::{Journal, now_ms};
     use super::schedule::{self, UpdateMode};
     use crate::AppState;
 
     pub const EVENT: &str = "copilot://update";
 
+    use super::Delivery;
+
+    impl Delivery<(Update, Vec<u8>)> {
+        fn publish(&mut self, app: &AppHandle, state: UpdateState) {
+            if self.state != state {
+                use crate::support_reports::{Code, Updater, recorder};
+                let failure = match (&self.state, &state) {
+                    (_, UpdateState::CheckFailed { .. }) => Some(Updater::Check),
+                    (UpdateState::Installing { .. }, UpdateState::Failed { .. }) => Some(Updater::Install),
+                    (_, UpdateState::Failed { .. }) => Some(Updater::Download),
+                    _ => None,
+                };
+                if let Some(failure) = failure {
+                    let owner = recorder();
+                    tauri::async_runtime::spawn_blocking(move || owner.code(Code::Updater(failure)));
+                }
+                self.state = state;
+                let _ = app.emit(EVENT, &self.state);
+            }
+        }
+    }
+
     pub struct Updates {
-        /// Downloaded and verified, waiting for its moment.
-        ready: Mutex<Option<(Update, Vec<u8>)>>,
-        state: Mutex<UpdateState>,
+        delivery: Mutex<Delivery<(Update, Vec<u8>)>>,
         /// The server refused this version: install as soon as no session runs.
         urgent: AtomicBool,
-        /// The user asked for this check ("Check now"): it shows "checking" and its result
-        /// whatever was showing.
-        asked: AtomicBool,
-        /// Check now (urgent, "Check now", a retry after a failed install).
+        checks: Mutex<CheckQueue>,
+        /// Wakes the one check worker. A permit is only issued when a new check is accepted.
         wake: tokio::sync::Notify,
         checked_at: Mutex<Option<u64>>,
         /// This run started right after an update to this version: the "Updated to" note,
@@ -401,10 +450,9 @@ pub mod updater {
                 None => UpdateState::None,
             };
             Self {
-                ready: Mutex::new(None),
-                state: Mutex::new(state),
+                delivery: Mutex::new(Delivery { ready: None, state }),
                 urgent: AtomicBool::new(false),
-                asked: AtomicBool::new(false),
+                checks: Mutex::new(CheckQueue::default()),
                 wake: tokio::sync::Notify::new(),
                 checked_at: Mutex::new(None),
                 updated_to,
@@ -413,7 +461,7 @@ pub mod updater {
         }
 
         pub fn state(&self) -> UpdateState {
-            self.state.lock().unwrap().clone()
+            self.delivery.lock().unwrap().state.clone()
         }
 
         pub fn checked_at(&self) -> Option<u64> {
@@ -422,24 +470,35 @@ pub mod updater {
 
         /// Sends the state to the windows only when it changed.
         pub fn set(&self, app: &AppHandle, state: UpdateState) {
-            {
-                let mut cur = self.state.lock().unwrap();
-                if *cur == state {
-                    return;
-                }
-                *cur = state.clone();
+            self.delivery.lock().unwrap().publish(app, state);
+        }
+
+        fn request(&self, trigger: CheckTrigger) {
+            if self.checks.lock().unwrap().request(trigger, Instant::now()) {
+                self.wake.notify_one();
             }
-            let _ = app.emit(EVENT, state);
         }
 
-        pub fn check_now(&self) {
-            self.wake.notify_one();
+        /// A restored window can listen after the original availability event. A manual
+        /// check reports a new result, or joins the request already in progress.
+        fn activate(&self, app: &AppHandle, trigger: CheckTrigger) {
+            let delivery = self.delivery.lock().unwrap();
+            let current = &delivery.state;
+            if !matches!(current, UpdateState::Installing { .. }) {
+                self.request(trigger);
+            }
+            if matches!(
+                current,
+                UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing { .. }
+            ) || (trigger != CheckTrigger::User
+                && matches!(current, UpdateState::Ready { .. } | UpdateState::Outdated { .. }))
+            {
+                let _ = app.emit(EVENT, current);
+            }
         }
 
-        /// "Check now": a check that reports itself.
-        pub fn ask(&self) {
-            self.asked.store(true, Ordering::SeqCst);
-            self.wake.notify_one();
+        pub fn ask(&self, app: &AppHandle) {
+            self.activate(app, CheckTrigger::User);
         }
 
         /// After a check that found nothing: the "Updated to" note if this run has one, else
@@ -456,18 +515,44 @@ pub mod updater {
         app.state::<AppState>().settings.lock().unwrap().update_mode
     }
 
-    /// At start, after the setup: the check loop and the installer.
+    pub fn foreground(app: &AppHandle) {
+        if let Some(updates) = app.try_state::<Updates>() {
+            updates.activate(app, CheckTrigger::Foreground);
+        }
+    }
+
+    /// A deliberate tray, Dock, or second-launch open always checks, even after a recent focus.
+    pub fn reopen(app: &AppHandle) {
+        if let Some(updates) = app.try_state::<Updates>() {
+            updates.activate(app, CheckTrigger::Reopen);
+        }
+    }
+
+    /// Start the manifest request as soon as managed state exists, independently of window setup.
     pub fn start(app: &AppHandle) {
+        app.state::<Updates>().request(CheckTrigger::Scheduled);
         let a = app.clone();
         tauri::async_runtime::spawn(async move {
+            let updates = a.state::<Updates>();
+            let mut wait = schedule::CHECK_EVERY;
             loop {
-                let ok = check_once(&a).await;
-                let wait = schedule::next_check(ok);
-                let updates = a.state::<Updates>();
                 tokio::select! {
-                    _ = tokio::time::sleep(wait) => {}
                     _ = updates.wake.notified() => {}
+                    _ = tokio::time::sleep(wait) => {
+                        updates.request(CheckTrigger::Scheduled);
+                        continue;
+                    }
                 }
+                let ok = check_once(&a).await;
+                {
+                    // A caller can join just after the final state was published. Complete the
+                    // request and replay under the same lock used to accept a manual check.
+                    let delivery = updates.delivery.lock().unwrap();
+                    if updates.checks.lock().unwrap().finish(Instant::now()) {
+                        let _ = a.emit(EVENT, &delivery.state);
+                    }
+                }
+                wait = schedule::next_check(ok);
             }
         });
         let a = app.clone();
@@ -500,12 +585,12 @@ pub mod updater {
     /// Re-sends "ready" if the mode, a session or the countdown changed it.
     pub fn refresh_ready(app: &AppHandle) {
         let updates = app.state::<Updates>();
-        let next = match updates.ready.lock().unwrap().as_ref() {
-            Some((update, _)) => ready_state(app, update),
-            None => return,
-        };
-        if matches!(updates.state(), UpdateState::Ready { .. }) {
-            updates.set(app, next);
+        let mut delivery = updates.delivery.lock().unwrap();
+        if matches!(delivery.state, UpdateState::Ready { .. })
+            && let Some((update, _)) = &delivery.ready
+        {
+            let next = ready_state(app, update);
+            delivery.publish(app, next);
         }
     }
 
@@ -515,11 +600,11 @@ pub mod updater {
         if !updates.urgent.swap(true, Ordering::SeqCst) {
             updates.journal.write(&format!("the server needs a newer version ({why}); updating now"));
         }
-        if updates.ready.lock().unwrap().is_some() {
+        if matches!(updates.state(), UpdateState::Ready { .. }) {
             refresh_ready(app);
             let _ = install(app, false);
         } else {
-            updates.check_now();
+            updates.request(CheckTrigger::Scheduled);
         }
     }
 
@@ -561,7 +646,11 @@ pub mod updater {
         let mut attempt = 1;
         loop {
             let result = match app.updater() {
-                Ok(u) => u.check().await,
+                Ok(u) => {
+                    tokio::time::timeout(schedule::MANIFEST_TIMEOUT, u.check()).await.unwrap_or_else(|_| {
+                        Err(tauri_plugin_updater::Error::Network("update manifest timed out".into()))
+                    })
+                }
                 Err(e) => Err(e),
             };
             let Err(e) = result else {
@@ -587,60 +676,70 @@ pub mod updater {
     async fn check_once(app: &AppHandle) -> bool {
         let updates = app.state::<Updates>();
         let running = app.package_info().version.to_string();
-        // Over a settled state only, unless the user asked: the "Updated to" note or a
-        // waiting update stays shown.
-        let asked = updates.asked.swap(false, Ordering::SeqCst);
-        if asked || updates.state().settled() {
-            updates.set(app, UpdateState::Checking);
+        {
+            let mut delivery = updates.delivery.lock().unwrap();
+            if matches!(delivery.state, UpdateState::Installing { .. }) {
+                return true;
+            }
+            if delivery.state.settled()
+                || (updates.checks.lock().unwrap().by_user
+                    && matches!(delivery.state, UpdateState::Updated { .. } | UpdateState::Outdated { .. }))
+            {
+                delivery.publish(app, UpdateState::Checking);
+            }
         }
         let found = check_updater(app).await;
         let checked_at = now_ms();
         *updates.checked_at.lock().unwrap() = Some(checked_at);
         let urgent = updates.urgent.load(Ordering::SeqCst);
-        let was_checking = updates.state() == UpdateState::Checking;
-        let update = match found {
-            Ok(Some(update)) => update,
-            Ok(None) => {
-                updates.journal.write(&format!("checked: {running} is the newest"));
-                if urgent {
-                    updates.set(app, UpdateState::Outdated {
-                        message: format!(
-                            "This version ({running}) is older than the server supports, and no newer one is published \
-                             yet. Download the installer again, or wait for the next release."
-                        ),
-                    });
-                } else if asked {
-                    updates.set(app, UpdateState::UpToDate { version: running, checked_at });
-                } else if was_checking {
-                    updates.set(app, updates.nothing_new(running, checked_at));
-                }
+        let asked = updates.checks.lock().unwrap().by_user;
+        let update = {
+            let mut delivery = updates.delivery.lock().unwrap();
+            if matches!(delivery.state, UpdateState::Installing { .. }) {
                 return true;
             }
-            Err(e) => {
-                updates.journal.write(&format!("check failed: {e}; retrying in 30 minutes"));
-                let waiting = updates.ready.lock().unwrap().as_ref().map(|(u, _)| ready_state(app, u));
-                if let Some(state) = waiting.filter(|_| was_checking) {
-                    // A downloaded update still waits: show it again.
-                    updates.set(app, state);
-                } else if was_checking {
-                    updates.set(
-                        app,
-                        UpdateState::CheckFailed { message: check_failure_message(&e), checked_at },
-                    );
+            match found {
+                Ok(Some(update)) => {
+                    let Some(next) = delivery.download_state(&update.version, |(saved, _)| &saved.version)
+                    else {
+                        return true;
+                    };
+                    delivery.publish(app, next);
+                    update
                 }
-                return false;
+                Ok(None) => {
+                    updates.journal.write(&format!("checked: {running} is the newest on the feed"));
+                    if delivery.ready.is_none() {
+                        let next = if urgent {
+                            UpdateState::Outdated {
+                                message: format!(
+                                    "This version ({running}) is older than the server supports, and no newer one is published yet. Download the installer again, or wait for the next release."
+                                ),
+                            }
+                        } else if asked {
+                            UpdateState::UpToDate { version: running, checked_at }
+                        } else {
+                            updates.nothing_new(running, checked_at)
+                        };
+                        delivery.publish(app, next);
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    updates.journal.write(&format!("check failed: {e}; retrying in 30 minutes"));
+                    if delivery.ready.is_none() && (asked || matches!(delivery.state, UpdateState::Checking))
+                    {
+                        delivery.publish(
+                            app,
+                            UpdateState::CheckFailed { message: check_failure_message(&e), checked_at },
+                        );
+                    }
+                    return false;
+                }
             }
         };
-        let have = updates.ready.lock().unwrap().as_ref().map(|(u, _)| u.version.clone());
-        if have.as_deref() == Some(update.version.as_str()) {
-            if updates.state() == UpdateState::Checking {
-                updates.set(app, ready_state(app, &update));
-            }
-            return true;
-        }
         let version = update.version.clone();
         updates.journal.write(&format!("found {version} (running {running}); downloading"));
-        updates.set(app, UpdateState::Downloading { version: version.clone(), percent: None });
         // download() verifies the signature (and the signed version) before it returns.
         let progress = {
             let app = app.clone();
@@ -658,18 +757,22 @@ pub mod updater {
             Ok(bytes) => {
                 updates.journal.write(&format!("{version} downloaded and verified"));
                 let state = ready_state(app, &update);
-                *updates.ready.lock().unwrap() = Some((update, bytes));
-                updates.set(app, state);
+                {
+                    let mut delivery = updates.delivery.lock().unwrap();
+                    delivery.ready = Some((update, bytes));
+                    delivery.publish(app, state);
+                }
                 // At once if this is a good moment (or the server insists), not a tick later.
-                // Ask mode waits for the existing in-app notification's install button.
+                // Ask mode waits for an explicit install action in the workspace.
                 let _ = install(app, false);
                 true
             }
             Err(e) => {
                 updates.journal.write(&format!("download of {version} failed: {e}; retrying in 30 minutes"));
-                let older = updates.ready.lock().unwrap().as_ref().map(|(u, _)| ready_state(app, u));
-                // An older download still waits: show that one instead.
-                updates.set(
+                let mut delivery = updates.delivery.lock().unwrap();
+                let older = delivery.ready.as_ref().map(|(u, _)| ready_state(app, u));
+                // Restore the previously verified package when the newer download fails.
+                delivery.publish(
                     app,
                     older.unwrap_or(UpdateState::Failed {
                         message: format!(
@@ -689,21 +792,24 @@ pub mod updater {
     pub fn install(app: &AppHandle, by_user: bool) -> Result<(), String> {
         let state = app.state::<AppState>();
         let updates = app.state::<Updates>();
-        if updates.ready.lock().unwrap().is_none() {
-            return Err("no update downloaded".into());
-        }
         let urgent = updates.urgent.load(Ordering::SeqCst);
         let mode = mode(app);
         if !by_user && !schedule::may_install(state.clock(), &state.activity(), mode, urgent) {
             return Err("not now".into());
         }
-        // Claim the moment: no session may start from here on (start_session checks).
-        if !state.claim_for_install() {
-            return Err("End the session first; the app restarts to update.".into());
-        }
-        let Some((update, bytes)) = updates.ready.lock().unwrap().take() else {
-            state.gate.install_failed();
-            return Err("no update downloaded".into());
+        let (update, bytes) = {
+            let mut delivery = updates.delivery.lock().unwrap();
+            if !delivery.can_install() {
+                return Err("no update ready to install".into());
+            }
+            // This gate excludes a pending or active session; the delivery lock excludes a
+            // newer download taking over between claiming the gate and taking the bytes.
+            if !state.claim_for_install() {
+                return Err("End the session first; the app restarts to update.".into());
+            }
+            let package = delivery.ready.take().expect("verified package checked above");
+            delivery.publish(app, UpdateState::Installing { version: package.0.version.clone() });
+            package
         };
         let version = update.version.clone();
         updates.journal.write(&format!(
@@ -716,7 +822,6 @@ pub mod updater {
                 "no session running"
             }
         ));
-        updates.set(app, UpdateState::Installing { version: version.clone() });
         state.update_settings(|s| s.pending_update = Some(version.clone()));
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -740,7 +845,7 @@ pub mod updater {
                         ),
                     });
                     tokio::time::sleep(schedule::RETRY_AFTER).await;
-                    updates.check_now();
+                    updates.request(CheckTrigger::Scheduled);
                 }
             }
         });
@@ -777,6 +882,32 @@ mod tests {
 
     fn idle() -> Activity {
         Activity::default()
+    }
+
+    #[test]
+    fn replacing_a_verified_package_never_installs_the_older_transfer_in_its_place() {
+        use super::{Delivery, UpdateState};
+        let ready = |version: &str| UpdateState::Ready {
+            version: version.into(),
+            notes: None,
+            auto: true,
+            install_in_s: Some(0),
+        };
+        let mut delivery = Delivery { state: ready("1.1.0"), ready: Some("1.1.0") };
+        assert!(delivery.download_state("1.1.0", |v| v).is_none());
+        assert!(delivery.download_state("1.0.9", |v| v).is_none());
+        assert!(delivery.can_install());
+        delivery.state = delivery.download_state("1.2.0", |v| v).unwrap();
+        assert_eq!(delivery.ready, Some("1.1.0"));
+        assert!(!delivery.can_install());
+        // A failed new transfer restores the known, already verified package.
+        delivery.state = ready("1.1.0");
+        assert!(delivery.can_install());
+        // If install had won the lock first, the new offer cannot replace its status.
+        delivery.ready = None;
+        delivery.state = UpdateState::Installing { version: "1.1.0".into() };
+        assert!(delivery.download_state("1.2.0", |v| v).is_none());
+        assert!(!delivery.can_install());
     }
 
     #[test]

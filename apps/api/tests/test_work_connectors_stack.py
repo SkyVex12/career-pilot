@@ -752,6 +752,75 @@ async def test_acp_profiles_keep_local_settings_and_support_private_followups(ap
     ] is False
 
 
+async def test_host_advertised_agents_switch_within_one_project_and_legacy_clients_keep_their_scope(
+    api: Api,
+):
+    _, owner = api.user("chat-agent-owner")
+    _, stranger = api.user("chat-agent-stranger")
+    roster = [
+        {"id": "codex", "name": "Codex", "provider": "codex"},
+        {"id": "team", "name": "Team Reviewer", "provider": "acp"},
+    ]
+    caps = {**CAPABILITIES, "agents": roster, "default_agent_id": "codex"}
+    path, device = await enroll(api, owner, "Office", **caps, model="gpt-6.2-sol", effort="low")
+    legacy, legacy_device = await enroll(api, owner, "Old laptop", **CAPABILITIES)
+    queue = path + "/questions"
+    first = {"id": str(uuid4()), "question": "Where are approvals stored?", "agent_id": "codex"}
+    assert (
+        await api.client.post(legacy + "/questions", headers=owner, json=first)
+    ).status_code == 409
+    assert (await api.client.post(queue, headers=stranger, json=first)).status_code == 404
+    for invalid in ["missing", "run/program"]:
+        response = await api.client.post(queue, headers=owner, json={**first, "agent_id": invalid})
+        assert response.status_code == (409 if invalid == "missing" else 422)
+    result = await api.client.post(queue, headers=owner, json=first)
+    assert result.status_code == 202
+    assert result.json()["agent_id"] == "codex"
+    assert (
+        await api.client.post(queue, headers=owner, json={**first, "agent_id": "team"})
+    ).status_code == 409
+    assert (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()[
+        "job"
+    ] is None
+    job = (await api.client.post(path + "/poll", headers=device, json=caps)).json()["job"]
+    assert (job["agent_id"], job["model"], job["effort"]) == ("codex", "gpt-6.2-sol", "low")
+    answer = {"lease_token": job["lease_token"], "answer": "In the ledger."}
+    assert (
+        await api.client.post(queue + "/" + first["id"] + "/complete", headers=device, json=answer)
+    ).status_code == 204
+    second = {
+        "id": str(uuid4()),
+        "question": "Review that answer.",
+        "parent_id": first["id"],
+        "agent_id": "team",
+    }
+    assert (
+        await api.client.post(queue, headers=owner, json={**second, "effort": "high"})
+    ).status_code == 422
+    assert (await api.client.post(queue, headers=owner, json=second)).status_code == 202
+    job = (await api.client.post(path + "/poll", headers=device, json=caps)).json()["job"]
+    assert (job["agent_id"], job["history"]) == (
+        "team",
+        [{"question": first["question"], "answer": answer["answer"]}],
+    )
+    assert (job["model"], job["effort"]) == (None, None)
+    changed = {**caps, "agents": roster[:1]}
+    assert (
+        await api.client.post(path + "/poll", headers=legacy_device, json=changed)
+    ).status_code == 401
+    await api.client.post(path + "/poll", headers=device, json=changed)
+    listed = (await api.client.get(BASE, headers=owner)).json()["connectors"]
+    folder = next(row for row in listed if row["id"] == path.split("/")[-1])
+    assert (folder["agents"], folder["default_agent_id"]) == (roster[:1], "codex")
+    assert (
+        await api.client.post(queue, headers=owner, json={**second, "id": str(uuid4())})
+    ).status_code == 409
+    executable = {"agents": [roster[0] | {"program": "/bin/untrusted"}]}
+    assert (
+        await api.client.post(path + "/poll", headers=device, json=executable)
+    ).status_code == 422
+
+
 @pytest.mark.parametrize("revoke", [False, True])
 async def test_idle_worker_wakes_on_committed_question_or_revoke(api: Api, monkeypatch, revoke):
     from copilot_api import work_connector_wake as wake

@@ -1,3 +1,4 @@
+import { recordUiFailure } from "./diagnosticEvents";
 import type { ChatDestination } from "./ProjectChatStorage";
 import type { ProjectAIOptions, WorkConnector, WorkQuestion, WorkQuestionOptions } from "./workConnector";
 
@@ -25,6 +26,7 @@ export interface ChatTurn extends Version {
 
 interface Preferences extends Version {
   project: string;
+  agents?: Record<string, string>;
   projectLocal?: boolean;
   automatic: boolean;
   automaticOwner: string;
@@ -165,7 +167,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       listeners.add(notify);
       return () => { listeners.delete(notify); };
     },
-    setPreferences(changes: Partial<Pick<Preferences, "project" | "projectLocal" | "options" | "automatic">>) {
+    setPreferences(changes: Partial<Pick<Preferences, "project" | "projectLocal" | "agents" | "options" | "automatic">>) {
       const previous = snapshot.preferences;
       const automaticOwner = changes.automatic === undefined ? previous.automaticOwner : changes.automatic ? peer : "";
       publish({ preferences: { ...previous, ...changes, automaticOwner, ...stamp() } });
@@ -182,6 +184,8 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       if (prev && prev.status === response.status && prev.revision === response.revision && prev.partial_answer === response.partial_answer
           && prev.answer === response.answer && prev.error === response.error && prev.model === response.model && prev.effort === response.effort
           && JSON.stringify(prev.usage) === JSON.stringify(response.usage)) return;
+      if (!turn.connector.local && response.status !== prev?.status &&
+          (response.status === "failed" || response.status === "expired")) recordUiFailure("agent_error");
       const rateLimitsObservedAt = response.usage?.rate_limits?.length
         && JSON.stringify(prev?.usage?.rate_limits) !== JSON.stringify(response.usage.rate_limits)
         ? Date.now() : turn.rateLimitsObservedAt;
@@ -189,7 +193,9 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
     },
     failed(key: string, jobId: string, error: string) {
       const turn = snapshot.turns.find(t => t.key === key);
-      if (turn?.owner === peer && turn.jobId === jobId) changeTurn(key, { error });
+      if (turn?.owner !== peer || turn.jobId !== jobId) return;
+      if (!turn.connector.local && !turn.error) recordUiFailure("agent_error");
+      changeTurn(key, { error });
     },
     retry(turn: ChatTurn) {
       const terminal = turn.response?.status === "expired" || turn.response?.status === "failed";

@@ -98,6 +98,8 @@ pub(crate) fn open(app: &AppHandle) -> Result<(), String> {
     if crate::shutdown::busy(app) {
         return Ok(());
     }
+    #[cfg(feature = "release")]
+    crate::release::updater::reopen(app);
     // AppKit can hide the entire application independently of its individual windows.
     #[cfg(target_os = "macos")]
     app.show().map_err(|error| error.to_string())?;

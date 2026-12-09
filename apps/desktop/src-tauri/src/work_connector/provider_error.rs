@@ -59,6 +59,29 @@ impl Cause {
     }
 }
 
+pub(super) fn diagnostic_code(guidance: &str) -> crate::support_reports::Agent {
+    use crate::support_reports::Agent;
+    if guidance == Cause::Region.guidance() {
+        return Agent::RegionRestricted;
+    }
+    if [Cause::Quota, Cause::Billing, Cause::Rate].iter().any(|c| c.guidance() == guidance) {
+        return Agent::UsageLimit;
+    }
+    if [Cause::Auth, Cause::Permission].iter().any(|c| c.guidance() == guidance) {
+        return Agent::AuthenticationFailed;
+    }
+    if [Cause::Unavailable, Cause::Network, Cause::CliVersion, Cause::NodeRuntime, Cause::Model]
+        .iter()
+        .any(|c| c.guidance() == guidance)
+    {
+        return Agent::Unavailable;
+    }
+    if guidance.ends_with("closed the stream before finishing its answer.") {
+        return Agent::Interrupted;
+    }
+    Agent::RequestFailed
+}
+
 fn status(code: u64) -> Option<Cause> {
     match code {
         401 => Some(Cause::Auth),

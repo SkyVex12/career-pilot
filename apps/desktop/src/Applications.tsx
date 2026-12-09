@@ -988,7 +988,7 @@ function JobDescription({ app, onSaved }: { app: ApplicationDetail; onSaved: (a:
     } catch (e) { setError(`${f.name}: ${e}`); } finally { setBusy(false); }
   };
   return <section className="prep-section" aria-labelledby={`jd-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`jd-${app.id}`}><Icon name="briefcase" size={16} />Job description</h3><Button size="sm" onClick={() => { setText(app.jd_text); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`jd-editor-${app.id}`} aria-expanded={editing}>Edit job description</Button></div>
+    <div className="prep-section-head"><h3 id={`jd-${app.id}`}>Job description</h3><Button size="sm" onClick={() => { setText(app.jd_text); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`jd-editor-${app.id}`} aria-expanded={editing}>Edit job description</Button></div>
     <MotionDisclosure open={editing} id={`jd-editor-${app.id}`}><div className="prep-editor">
       <Field label="Job description" error={error}><Textarea autoFocus rows={7} value={text} onChange={e => setText(e.target.value)} /></Field>
       <div className="prep-inline-actions prep-editor-actions">
@@ -1016,7 +1016,7 @@ function ApplicationNotes({ app, onSaved }: { app: ApplicationDetail; onSaved: (
     catch (e) { setError(String(e)); } finally { setBusy(false); }
   };
   return <section className="prep-section" aria-labelledby={`notes-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`notes-${app.id}`}><Icon name="notebook" size={16} />Session notes</h3><Button size="sm" onClick={() => { setText(app.note ?? ""); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`notes-editor-${app.id}`} aria-expanded={editing}>{app.note ? "Edit notes" : "Add notes"}</Button></div>
+    <div className="prep-section-head"><h3 id={`notes-${app.id}`}>Session notes</h3><Button size="sm" onClick={() => { setText(app.note ?? ""); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`notes-editor-${app.id}`} aria-expanded={editing}>{app.note ? "Edit notes" : "Add notes"}</Button></div>
     <MotionDisclosure open={editing} id={`notes-editor-${app.id}`}><div className="prep-editor">
       <Field label="Session notes" error={error}><Textarea rows={3} autoFocus value={text} onChange={e => setText(e.target.value)} /></Field>
       <div className="prep-inline-actions prep-editor-actions"><Button variant="ghost" onClick={() => setEditing(false)} disabled={busy}>Cancel</Button><Button variant="primary" onClick={save} disabled={text === (app.note ?? "")} loading={busy}>Save notes</Button></div>

@@ -16,8 +16,7 @@
   flex: none; display: flex; align-items: center; justify-content: space-between;
   gap: 12px; min-height: 52px; padding: 8px clamp(14px, 3vw, 26px); box-sizing: border-box; border-block-end: 1px solid var(--border);
 }
-.application-drawer-title { display: inline-flex; align-items: center; gap: 9px; color: var(--text-2); }
-.application-drawer-title h2 { margin: 0; color: var(--text-2); font-size: var(--text-sm); font-weight: 600; }
+.application-drawer-title { margin: 0; color: var(--text-2); font-size: var(--text-sm); font-weight: 600; }
 .application-drawer-scroll {
   flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain;
   padding: clamp(16px, 3vw, 28px); overflow-wrap: anywhere; scrollbar-gutter: stable;
@@ -43,7 +42,6 @@
 .application-drawer .prep-section { margin: 0; padding: 15px 0; border: 0; border-bottom: 1px solid var(--border); }
 .application-drawer .prep-section:last-child { border-bottom: 0; }
 .application-drawer .prep-section-head { gap: 8px; align-items: center; flex-wrap: wrap; }
-.application-drawer .prep-section-head h3 { display: inline-flex; align-items: center; gap: 8px; }
 .application-drawer .prep-attached-resume { padding: 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
 .application-drawer .prep-description { overflow-wrap: anywhere; }
 .application-drawer .prep-jd-preview .prep-description.is-collapsed { display: block; max-height: 5lh; overflow: hidden; }

@@ -1,34 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Button, ConfirmDialog, Dialog, Field, IconButton, Input, Tabs, Textarea } from "./ui";
+import { Button, ConfirmDialog, Dialog, Field, IconButton, Input, Tabs, Textarea, Tooltip } from "./ui";
 import { Icon, type IconName } from "./ui/Icon";
 import { AgentMcpServers } from "./AgentMcpServers";
-import { AgentIcon } from "./AgentIcon";
+import { MyAgentList, type ProjectSetupRequest } from "./MyAgentList";
+import { AgentCatalog } from "./AgentCatalog";
+import type { AgentProfile as Profile, CatalogEntry as Entry } from "./agentProviders";
 import type { WorkspaceRequestScope } from "./api";
 import { ProjectChatStorageSetting } from "./ProjectChatStorage";
 import "./agents.css";
 
 type HubTab = "agents" | "catalog" | "behavior" | "mcp";
-interface Profile {
-  id: string;
-  name: string;
-  provider: "codex" | "claude" | "acp";
-  available: boolean;
-  program: string | null;
-  args: string[];
-  catalog_id: string | null;
-}
 interface Hub {
   profiles: Profile[];
   default_id: string;
   behavior: string;
-}
-interface Entry {
-  id: string;
-  name: string;
-  version: string;
-  source: string;
-  method: "binary" | "npm" | "manual";
 }
 const tabLabel = (icon: IconName, text: string) => (
   <span className="agents-tab-label">
@@ -40,16 +26,19 @@ const tabLabel = (icon: IconName, text: string) => (
 export function AgentsWorkspace({
   initialTab = "agents",
   workspaceScope,
+  accountLabel,
+  projectRequest,
   mcp,
-  onPair,
 }: {
   initialTab?: HubTab;
   workspaceScope?: WorkspaceRequestScope;
+  accountLabel?: string | null;
+  projectRequest?: ProjectSetupRequest;
   mcp: ReactNode;
-  onPair: (destination: "local-project" | "work-laptop") => void;
 }) {
-  const [tab, setTab] = useState<HubTab>(initialTab);
-  const [hub, setHub] = useState<Hub | null>(null);
+  const [tab, setTab] = useState<HubTab>(projectRequest ? "agents" : initialTab);
+  const [hub, setHub] = useState<Hub | null>();
+  const [handledProjectRequest, setHandledProjectRequest] = useState<ProjectSetupRequest>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [catalog, setCatalog] = useState<Entry[] | null>(null);
@@ -62,6 +51,8 @@ export function AgentsWorkspace({
   const [reload, setReload] = useState(0);
   const mounted = useRef(false);
   const lock = useRef(false);
+  const workspace = useRef<HTMLElement>(null);
+  const catalogFocus = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -69,8 +60,8 @@ export function AgentsWorkspace({
     };
   }, []);
   useEffect(() => {
-    setTab(initialTab);
-  }, [initialTab]);
+    setTab(projectRequest ? "agents" : initialTab);
+  }, [initialTab, projectRequest]);
   useEffect(() => {
     let active = true;
     void invoke<Hub>("agent_hub_state")
@@ -79,7 +70,10 @@ export function AgentsWorkspace({
         if (active) setHub(r);
       })
       .catch((err) => {
-        if (active) setError(String(err));
+        if (active) {
+          setHub(previous => previous ?? null);
+          setError(String(err));
+        }
       });
     return () => {
       active = false;
@@ -130,192 +124,54 @@ export function AgentsWorkspace({
     setError("");
     setReload((r) => r + 1);
   }
-  const rows =
-    catalog?.filter((item) =>
-      [item.name, item.id].some((s) => s.toLowerCase().includes(search.trim().toLowerCase())),
-    ) ?? [];
-  const count = hub?.profiles.filter((p) => p.available).length;
-  const installed = new Set(hub?.profiles.filter((p) => p.available && p.catalog_id).map((p) => p.catalog_id));
+  function browseCatalog() {
+    setTab("catalog");
+    requestAnimationFrame(() => workspace.current?.querySelector<HTMLInputElement>(".agent-search input")?.focus());
+  }
   const local = (
     <>
-      <div className="agents-section-head">
-        <div>
-          <h2>On this computer</h2>
-          <p>
-            {count === undefined
-              ? "Local agent profiles"
-              : count === 1
-                ? "1 agent available"
-                : count + " agents available"}
-          </p>
-        </div>
-        <div className="agents-actions">
+      {hub === undefined && <p className="work-connector-note" role="status">Checking available agents…</p>}
+      <MyAgentList key={projectRequest?.id ?? 0} profiles={hub?.profiles} defaultId={hub?.default_id}
+        workspaceScope={workspaceScope} accountLabel={accountLabel} refreshKey={reload}
+        request={projectRequest === handledProjectRequest ? undefined : projectRequest}
+        onRequestHandled={setHandledProjectRequest} onBrowseCatalog={browseCatalog}
+        toolbar={<div className="agents-actions">
           <IconButton
             label="Refresh agents"
             disabled={!!busy}
             icon={<Icon name="refresh" size={15} />}
             onClick={refresh}
           />
-          <Button size="sm" disabled={!!busy} onClick={() => setEdit({})}>
-            Add custom agent
-          </Button>
-        </div>
-      </div>
-      {hub && (
-        <ul className="agents-list">
-          {hub.profiles.map((profile) => (
-            <li key={profile.id}>
-              <span className={"agent-mark agent-" + profile.provider}>
-                <AgentIcon id={profile.catalog_id ?? profile.provider} />
-              </span>
-              <div className="agent-row-text">
-                <div>
-                  <strong>{profile.name}</strong>
-                  {profile.id === hub.default_id && <span className="agent-default">Default</span>}
-                </div>
-                <small>
-                  {profile.available
-                    ? profile.provider === "acp"
-                      ? "Custom ACP agent"
-                      : "Detected on this computer"
-                    : "Executable not found"}
-                </small>
-              </div>
-              <div className="agents-actions">
-                {profile.available && profile.id !== hub.default_id && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={!!busy}
-                    aria-label={"Set " + profile.name + " as default"}
-                    onClick={() => void perform(profile.id, "agent_hub_default", { id: profile.id })}
-                  >
-                    Make default
-                  </Button>
-                )}
-                {profile.provider === "acp" ? (
-                  <>
-                    <IconButton
-                      label={"Edit " + profile.name}
-                      disabled={!!busy}
-                      icon={<Icon name="edit" size={14} />}
-                      onClick={() => setEdit({ profile })}
-                    />
-                    <IconButton
-                      label={"Remove " + profile.name}
-                      disabled={!!busy}
-                      icon={<Icon name="close" size={14} />}
-                      onClick={() => setRemoving(profile)}
-                    />
-                  </>
-                ) : (
-                  <IconButton
-                    label={"Open " + profile.name + " setup guide"}
-                    disabled={!!busy}
-                    icon={<Icon name="externalLink" size={14} />}
-                    onClick={() => openGuide(profile.id)}
-                  />
-                )}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="agents-pair">
-        <span className="agent-mark">
-          <Icon name="monitor" size={18} />
-        </span>
-        <div>
-          <h3>Meeting project</h3>
-          <p>Choose the folder your agent can read during a meeting.</p>
-        </div>
-        <Button size="sm" onClick={() => onPair("local-project")}>Choose project folder</Button>
-        <Button size="sm" onClick={() => onPair("work-laptop")}>
-          Connect a work laptop
-        </Button>
-      </div>
+          <Tooltip content="Add custom agent">
+            <IconButton label="Add custom agent" title="" icon={<Icon name="plus" size={17} />}
+              disabled={!!busy} onClick={() => setEdit({})} />
+          </Tooltip>
+        </div>}
+        actions={profile => <>
+          {profile.id !== hub?.default_id && <AgentCardAction icon="star" hint="Make default" label={"Set " + profile.name + " as default"}
+            disabled={!!busy} onClick={() => void perform(profile.id, "agent_hub_default", { id: profile.id })} />}
+          {profile.provider === "acp" ? <>
+            <AgentCardAction icon="edit" hint="Edit agent" label={"Edit " + profile.name} disabled={!!busy} onClick={() => setEdit({ profile })} />
+            <AgentCardAction icon="trash" hint="Remove agent" label={"Remove " + profile.name} disabled={!!busy} onClick={() => setRemoving(profile)} />
+          </> : <AgentCardAction icon="externalLink" hint="Setup guide" label={"Open " + profile.name + " setup guide"}
+            disabled={!!busy} onClick={() => openGuide(profile.id)} />}
+        </>} />
     </>
   );
-  const catalogPage = (
-    <>
-      <div className="agents-section-head">
-        <div>
-          <h2>Agent catalog</h2>
-          <p>Install a compatible agent on this computer or open its provider’s setup guide.</p>
-        </div>
-      </div>
-      <label className="agent-search">
-        <Icon name="search" size={16} />
-        <input
-          type="search"
-          aria-label="Find an agent"
-          placeholder="Find an agent"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
-      </label>
-      {!catalog && !error && <p role="status">Loading catalog…</p>}
-      {catalog && !rows.length && <p role="status">No agents match your search.</p>}
-      <ul className="agents-list catalog-list">
-        {rows.map((item) => (
-          <li key={item.id}>
-            <span className="agent-mark">
-              <AgentIcon id={item.id} />
-            </span>
-            <div className="agent-row-text">
-              <strong>{item.name}</strong>
-              <small>
-                {item.version} ·{" "}
-                {item.method === "binary"
-                  ? "Verified download"
-                  : item.method === "npm"
-                    ? "Requires Node.js"
-                    : "Provider setup"}
-              </small>
-            </div>
-            <div className="agents-actions">
-              <IconButton
-                label={"Open " + item.name + " provider guide"}
-                disabled={!!busy}
-                icon={<Icon name="externalLink" size={14} />}
-                onClick={() => openGuide(item.id)}
-              />
-              {installed.has(item.id) ? (
-                <span className="agent-installed">
-                  <Icon name="check" size={14} />
-                  Configured
-                </span>
-              ) : item.method !== "manual" ? (
-                <Button
-                  size="sm"
-                  loading={busy === item.id}
-                  disabled={!!busy}
-                  aria-label={"Install " + item.name}
-                  onClick={() => setInstalling(item)}
-                >
-                  Install
-                </Button>
-              ) : (
-                <Button size="sm" disabled={!!busy} onClick={() => setEdit({
-                  profile: hub?.profiles.find((profile) => profile.catalog_id === item.id),
-                  catalog: item,
-                })}>
-                  Add installed agent
-                </Button>
-              )}
-            </div>
-          </li>
-        ))}
-      </ul>
-    </>
-  );
+  const catalogPage = <AgentCatalog entries={catalog} profiles={hub?.profiles} defaultId={hub?.default_id}
+    returnFocus={catalogFocus} busy={Boolean(busy)} error={error} search={search} setSearch={setSearch} guide={openGuide}
+    makeDefault={profile => void perform(profile.id, "agent_hub_default", { id: profile.id })}
+    edit={profile => setEdit({ profile })} remove={setRemoving}
+    install={(entry, existing) => {
+      if (entry.method === "manual") setEdit({ profile: existing, catalog: entry });
+      else setInstalling(entry);
+    }} />;
   const instructions = note ?? hub?.behavior ?? "";
   const behaviorPage = (
     <section className="agents-behavior">
       <h2>Meeting instructions</h2>
       <p>
-        Tell your work laptop’s agent how to answer. CoRuby includes these instructions with the next project
-        question.
+        These instructions apply when an agent on this computer answers a project question.
       </p>
       <Field label="Instructions for project answers">
         <Textarea
@@ -352,15 +208,10 @@ export function AgentsWorkspace({
     </section>
   );
   return (
-    <section className="agents-workspace" aria-label="Agent settings">
+    <section ref={workspace} className="agents-workspace" aria-label="Agent settings">
       <header className="agents-header">
-        <span className="agents-title-mark">
-          <Icon name="bot" size={22} />
-        </span>
-        <div>
-          <h1>Agents</h1>
-          <p>Local agents and MCP connections</p>
-        </div>
+        <h1>Agents</h1>
+        <p>Local agents and MCP connections</p>
       </header>
       {error && (
         <div className="agents-error" role="alert">
@@ -373,6 +224,7 @@ export function AgentsWorkspace({
       <Tabs
         value={tab}
         onChange={(v) => {
+          if (projectRequest) setHandledProjectRequest(projectRequest);
           setTab(v as HubTab);
           setError("");
         }}
@@ -398,6 +250,7 @@ export function AgentsWorkspace({
           key={edit.profile?.id ?? edit.catalog?.id ?? "new"}
           profile={edit.profile}
           catalog={edit.catalog}
+          returnFocusRef={tab === "catalog" ? catalogFocus : undefined}
           onClose={() => setEdit(null)}
           onSaved={setHub}
         />
@@ -408,6 +261,8 @@ export function AgentsWorkspace({
           title={"Install " + installing.name + "?"}
           danger={false}
           confirmLabel="Install agent"
+          returnFocusRef={catalogFocus}
+          secondaryAction={{ label: "Provider guide", onConfirm: () => invoke("agent_hub_open_guide", { id: installing.id }) }}
           onOpenChange={(open) => {
             if (!open) setInstalling(null);
           }}
@@ -418,7 +273,7 @@ export function AgentsWorkspace({
           }}
         >
           CoRuby will install version {installing.version} in its private applications folder on this computer.
-          The agent runs with your user permissions. Sign in with the provider before pairing it with a project.
+          The agent runs with your user permissions. Sign in with the provider to use it in Project AI.
         </ConfirmDialog>
       )}
       {removing && (
@@ -435,21 +290,31 @@ export function AgentsWorkspace({
             setRemoving(null);
           }}
         >
-          Projects paired with this profile will need another agent.
+          This removes the agent from this computer’s choices in Project AI.
         </ConfirmDialog>
       )}
     </section>
   );
 }
 
+function AgentCardAction({ icon, hint, label, disabled, onClick }: {
+  icon: IconName; hint: string; label: string; disabled: boolean; onClick: () => void;
+}) {
+  return <Tooltip content={hint}>
+    <IconButton icon={<Icon name={icon} size={15} />} label={label} title="" disabled={disabled} size="sm" onClick={onClick} />
+  </Tooltip>;
+}
+
 function ProfileEditor({
   profile,
   catalog,
+  returnFocusRef,
   onClose,
   onSaved,
 }: {
   profile?: Profile;
   catalog?: Entry;
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
   onClose: () => void;
   onSaved: (state: Hub) => void;
 }) {
@@ -458,6 +323,18 @@ function ProfileEditor({
   const [args, setArgs] = useState(profile?.args.join("\n") ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  async function guide() {
+    if (!catalog) return;
+    setBusy(true);
+    setError("");
+    try {
+      await invoke("agent_hub_open_guide", { id: catalog.id });
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
   async function choose() {
     setBusy(true);
     setError("");
@@ -493,11 +370,13 @@ function ProfileEditor({
   return (
     <Dialog
       open
+      returnFocusRef={returnFocusRef}
       onOpenChange={(open) => {
         if (!open && !busy) onClose();
       }}
-      title={profile ? "Edit agent" : "Add custom agent"}
-      description="Choose a trusted agent that supports the Agent Client Protocol over stdio. It runs with your local user permissions."
+      title={catalog ? "Install " + catalog.name : profile ? "Edit agent" : "Add custom agent"}
+      description={catalog ? "Install the agent using the provider’s guide, then choose its local ACP executable to use it in CoRuby."
+        : "Choose a trusted agent that supports the Agent Client Protocol over stdio. It runs with your local user permissions."}
       footer={
         <>
           <Button disabled={busy} onClick={onClose}>
@@ -509,12 +388,15 @@ function ProfileEditor({
             disabled={!program || !name.trim() || busy}
             onClick={() => void save()}
           >
-            Save agent
+            {catalog ? "Add to My agents" : "Save agent"}
           </Button>
         </>
       }
     >
       <div className="agents-editor">
+        {catalog && <div><Button size="sm" icon={<Icon name="externalLink" size={14} />} disabled={busy} onClick={() => void guide()}>
+          Open installation guide
+        </Button></div>}
         <Field label="Agent name">
           <Input value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />
         </Field>
@@ -532,7 +414,7 @@ function ProfileEditor({
         </Field>
         {profile && (
           <p className="ui-field-hint">
-            Pair the project again to use a different executable or launch arguments.
+            Saving approves this executable and its launch arguments for use on this computer.
           </p>
         )}
         {error && (

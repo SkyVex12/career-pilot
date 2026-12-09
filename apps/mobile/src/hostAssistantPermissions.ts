@@ -8,11 +8,12 @@ export async function updateAssistantPermissions(
   previous: readonly string[],
   next: readonly string[],
   onConflict: () => void,
+  controlOnShare?: boolean,
 ): Promise<unknown> {
   try {
     return await api.request(
       `/sessions/${encodeURIComponent(sessionId)}/seats/${encodeURIComponent(seatId)}`,
-      { capabilities: [...next], expected_capabilities: [...previous] },
+      { capabilities: [...next], expected_capabilities: [...previous], ...(controlOnShare !== undefined && { control_on_share: controlOnShare }) },
       "PATCH",
     );
   } catch (error) {

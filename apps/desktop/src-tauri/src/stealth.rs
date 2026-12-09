@@ -340,7 +340,12 @@ pub(crate) fn show(window: &WebviewWindow) -> Result<(), String> {
             let _ = sender.send(visible_window.show().map_err(|error| error.to_string()));
         })
         .map_err(|error| error.to_string())?;
-    receiver.recv().map_err(|_| "The window show operation was interrupted.".to_string())?
+    receiver.recv().map_err(|_| "The window show operation was interrupted.".to_string())??;
+    #[cfg(feature = "release")]
+    if matches!(window.label(), "main" | "overlay") {
+        crate::release::updater::foreground(window.app_handle());
+    }
+    Ok(())
 }
 
 /// A bounded screenshot temporarily excludes the overlay from its own capture. Once it

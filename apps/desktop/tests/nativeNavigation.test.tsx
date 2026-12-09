@@ -43,6 +43,30 @@ async function setup(applications: ReturnType<typeof app>[] = [], getSettings = 
   await act(async () => { render(<App />); });
 }
 
+it("keeps a newer release event over an older foreground snapshot and checks through Quick settings", async () => {
+  await setup();
+  await waitFor(() => expect(ipc.calls.some(call => call.cmd === "update_status")).toBe(true));
+  expect(screen.queryByRole("button", { name: "Upgrade CoRuby" })).not.toBeInTheDocument();
+  const gear = screen.getByRole("button", { name: "Quick settings" });
+  fireEvent.click(gear);
+  fireEvent.click(await screen.findByRole("button", { name: "Software updates…" }));
+  const panel = within(await screen.findByRole("dialog", { name: "Software updates" }));
+  ipc.handle("check_updates", () => null);
+  fireEvent.click(panel.getByRole("button", { name: "Check for updates" }));
+  expect(panel.getByRole("status")).toHaveTextContent("Checking for updates");
+  let older!: (value: unknown) => void;
+  ipc.handle("update_status", () => new Promise(resolve => { older = resolve; }));
+  fireEvent.focus(window);
+  await waitFor(() => expect(older).toBeDefined());
+  await act(async () => { await emit("copilot://update", { state: "ready", version: "1.2.3", auto: false, notes: null, install_in_s: null }); });
+  await act(async () => older({ state: "up_to_date", version: "1.2.2", checked_at: 1 }));
+  expect(screen.getByRole("button", { name: "Upgrade CoRuby" }).closest(".desktop-titlebar")).toBeVisible();
+  expect(panel.getByRole("status")).toHaveTextContent("Version 1.2.3 is ready");
+  expect(panel.getByRole("button", { name: "Update and restart" })).toBeEnabled();
+  fireEvent.click(panel.getByRole("button", { name: "Close software updates" }));
+  expect(gear).toHaveFocus();
+});
+
 function measureTourControls() {
   const real = Element.prototype.getBoundingClientRect;
   const rect = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
@@ -286,23 +310,68 @@ it.each(["detail", "interview", "ask"] as const)("opens a managed HubRuby %s in 
   if (action !== "ask") expect(opened).toHaveLength(1);
 });
 
-it("opens the same work laptop setup from the new Work and MCP screens and the Settings index", async () => {
+function projectSetupRoutes() {
+  const codex = { id: "codex", provider: "codex", name: "Codex", available: true, program: "/bin/codex", args: [], catalog_id: null };
+  const opencode = { id: "personal-open", provider: "acp", name: "OpenCode", available: true, program: "/bin/opencode", args: ["acp"], catalog_id: "opencode" };
+  ipc.handle("agent_hub_state", () => ({ profiles: [opencode, codex], default_id: codex.id, behavior: "" }));
+  ipc.handle("agent_mcp_list", () => []);
+  ipc.handle("work_connector_statuses", () => []);
+  ipc.handle("work_connector_choose_project", () => "/work/orders");
+}
+
+async function focusedProjects(signedIn = true) {
+  const panel = within(await screen.findByRole("tabpanel", { name: "My agents" }));
+  const project = within(await panel.findByRole("region", { name: "Projects on this computer" }));
+  const target = signedIn ? await project.findByRole("button", { name: "Add project" }) : project.getByRole("status");
+  await waitFor(() => expect(target).toHaveFocus());
+  const main = within(screen.getByRole("navigation", { name: "Main" }));
+  expect(main.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-current", "page");
+  return project;
+}
+
+it.each(["Work", "MCP", "MCP opened from Work"])("opens shared project setup in My agents from %s", async entry => {
   await Promise.all([import("../src/Work"), import("../src/PersonalAI")]);
-  const projectFolderButton = () => screen.findByRole("button", { name: "Choose project folder" }, { timeout: 4000 });
-  ipc.handle("work_connector_status", () => ({ enabled: false, connectorId: null, label: null, provider: null, projectPath: null, lastError: null }));
+  const user = userEvent.setup();
+  projectSetupRoutes();
   ipc.api("GET", /^\/personal-ai\/oauth\/connections$/, () => ({ connections: [] }));
   await setup([], () => settingsView({ account_scope: "scope-a" }));
-  await userEvent.click(await screen.findByRole("button", { name: "Work" }));
-  await userEvent.click(await screen.findByText("Context from my AI", { selector: "summary" }));
-  await userEvent.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
-  expect(await projectFolderButton()).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Agents" }));
-  await userEvent.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
-  expect(await projectFolderButton()).toBeVisible();
-  const nav = within(screen.getByRole("navigation", { name: "Settings sections" }));
-  await userEvent.click(nav.getByRole("button", { name: "General" }));
-  await userEvent.click(nav.getByRole("button", { name: "Work laptop" }));
-  expect(await projectFolderButton()).toBeVisible();
+  if (entry === "MCP") {
+    await user.click(screen.getByRole("button", { name: "Agents" }));
+    await user.click(await screen.findByRole("tab", { name: "MCP" }));
+  } else {
+    await user.click(screen.getByRole("button", { name: "Work" }));
+    await user.click(await screen.findByText("Context from my AI", { selector: "summary" }));
+    if (entry === "MCP opened from Work") {
+      await user.click(await screen.findByRole("button", { name: "Connect MCP" }));
+      expect(await screen.findByRole("button", { name: "Back to Work" })).toBeVisible();
+    }
+  }
+  await user.click(await screen.findByRole("button", { name: "Connect a work laptop" }));
+  const panel = await focusedProjects();
+  expect(ipc.calls.some(call => call.cmd === "work_connector_choose_project")).toBe(false);
+  await user.click(await panel.findByRole("button", { name: "Add project" }));
+  expect(await panel.findByRole("checkbox", { name: "Also allow my other computers" })).toBeChecked();
+  expect(ipc.calls.some(call => call.cmd === "work_connector_enable")).toBe(false);
+}, 15000);
+
+it("keeps project setup out of both Settings indexes and opens My agents with sharing off from the sidebar", async () => {
+  const user = userEvent.setup();
+  projectSetupRoutes();
+  await setup([], () => settingsView({ account_scope: "scope-a" }));
+  await act(() => emit("copilot://open-settings"));
+  const nav = within(await screen.findByRole("navigation", { name: "Settings sections" }));
+  expect(nav.getByRole("button", { name: "General" })).toHaveAttribute("aria-current", "true");
+  expect(nav.queryByRole("button", { name: /work laptop|project access/i })).not.toBeInTheDocument();
+  await user.click(nav.getByRole("combobox", { name: "Settings section" }));
+  const options = within(await screen.findByRole("listbox", { name: "Settings section" }));
+  expect(options.getByRole("option", { name: "General" })).toBeVisible();
+  expect(options.queryByRole("option", { name: /work laptop|project access/i })).not.toBeInTheDocument();
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Agents" }));
+  const agents = within(await screen.findByRole("tabpanel", { name: "My agents" }));
+  expect(await agents.findByRole("listitem", { name: "Codex" })).toBeVisible();
+  await user.click(await agents.findByRole("button", { name: "Add project" }));
+  expect(await agents.findByRole("checkbox", { name: "Also allow my other computers" })).not.toBeChecked();
 }, 15000);
 
 function totals(remaining: number): UsageTotals {
@@ -425,13 +494,83 @@ function holdRestore() {
   };
 }
 
-it("opens local folder setup in the main window with remote sharing off when requested from Project AI", async () => {
-  ipc.handle("work_connector_status", () => ({ enabled: false, connectorId: null, lastError: null }));
+it("restores the compact window for Project AI and resets the local-only draft on each request", async () => {
+  const user = userEvent.setup();
+  projectSetupRoutes();
+  ipc.handle("work_connector_choose_project", () => "/work/unconfirmed");
   await setup([], () => settingsView({ ready: true, account_scope: "19" }));
+  const surface = await compact("toolbar");
+  const restore = holdRestore();
   await act(() => emit("copilot://open-settings", "local-project"));
-  expect(await screen.findByRole("checkbox", { name: "Also allow my other computers" })).not.toBeChecked();
-  expect(screen.getByRole("button", { name: "Use this project on this computer" })).toBeDisabled();
-  expect(ipc.apiCalls("POST").filter(call => call.path.includes("work-connectors"))).toHaveLength(0);
+  await restore.wait();
+  expect(surface).toHaveAttribute("data-mini", "toolbar");
+  expect(screen.queryByRole("tabpanel", { name: "My agents" })).not.toBeInTheDocument();
+  await restore.finish();
+  const first = await focusedProjects();
+  expect(surface).toHaveAttribute("data-mini", "full");
+  expect(ipc.calls.some(call => call.cmd === "work_connector_choose_project")).toBe(false);
+  await user.click(await first.findByRole("button", { name: "Add project" }));
+  const sharing = await first.findByRole("checkbox", { name: "Also allow my other computers" });
+  expect(sharing).not.toBeChecked();
+  await user.click(sharing);
+  expect(await first.findByText("/work/unconfirmed")).toBeVisible();
+  expect(first.getByRole("button", { name: "Connect project" })).toBeEnabled();
+  await act(() => emit("copilot://open-settings", "local-project"));
+  const next = await focusedProjects();
+  const choose = await next.findByRole("button", { name: "Add project" });
+  expect(next.queryByText("/work/unconfirmed")).not.toBeInTheDocument();
+  expect(next.queryByRole("button", { name: "Connect project" })).not.toBeInTheDocument();
+  await user.click(choose);
+  expect(await next.findByRole("checkbox", { name: "Also allow my other computers" })).not.toBeChecked();
+  expect(ipc.calls.some(call => call.cmd === "work_connector_enable")).toBe(false);
+});
+
+it("opens the computer’s existing project from Project AI regardless of the installed default agent", async () => {
+  projectSetupRoutes();
+  const connectorId = crypto.randomUUID();
+  ipc.handle("work_connector_statuses", () => [{
+    enabled: true, connectorId, projectPath: "/work/orders", localOnly: true,
+    agentProfileId: "personal-open", provider: "acp", agentLabel: "OpenCode", label: "This computer", lastError: null,
+  }]);
+  await setup([], () => settingsView({ account_scope: "scope-a" }));
+  await act(() => emit("copilot://open-settings", "local-project"));
+  const active = await focusedProjects();
+  expect(await active.findByText("/work/orders")).toBeVisible();
+  expect(screen.getByRole("listitem", { name: "Codex" })).toBeVisible();
+  expect(ipc.calls.some(call => call.cmd === "work_connector_choose_project")).toBe(false);
+  await userEvent.click(active.getByRole("button", { name: "Open orders" }));
+  expect(ipc.calls.filter(call => call.cmd === "work_connector_open_project_folder").map(call => call.args))
+    .toEqual([{ accountScope: "scope-a", connectorId }]);
+});
+
+it("requires sign-in for project access and keeps local setup reachable when the HubRuby link is required", async () => {
+  let view = settingsView({ ready: false, signed_in_as: null, account_scope: null });
+  projectSetupRoutes();
+  await setup([], () => view);
+  await act(() => emit("copilot://open-settings", "local-project"));
+  const signedOut = await focusedProjects(false);
+  expect(signedOut.getByText(/sign in/i)).toBeVisible();
+  expect(signedOut.queryByRole("button", { name: "Add project" })).not.toBeInTheDocument();
+  expect(ipc.calls.some(call => call.cmd === "work_connector_statuses")).toBe(false);
+
+  ipc.api("GET", /^\/career-os\/connection$/, () => ({ connected: false, available: true, required: true }));
+  view = settingsView({ account_scope: "locked-account" });
+  await act(() => emit("copilot://settings", view.account_scope));
+  await act(() => emit("copilot://open-settings"));
+  const nav = within(await screen.findByRole("navigation", { name: "Settings sections" }));
+  await waitFor(() => expect(nav.getByRole("button", { name: "Account" })).toHaveAttribute("aria-current", "true"));
+  await act(() => emit("copilot://open-settings", "local-project"));
+  const local = await focusedProjects();
+  expect(await local.findByRole("button", { name: "Add project" })).toBeEnabled();
+  await userEvent.click(local.getByRole("button", { name: "Add project" }));
+  expect(await local.findByRole("checkbox", { name: "Also allow my other computers" })).not.toBeChecked();
+  expect(ipc.calls.filter(call => call.cmd === "work_connector_statuses").map(call => call.args.accountScope))
+    .toContain("locked-account");
+  view = settingsView({ ready: false, account_changing: true, account_scope: null, signed_in_as: null });
+  await act(() => emit("copilot://settings", view.account_scope));
+  await waitFor(() => expect(screen.queryByText("/work/orders")).not.toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Connect project" })).not.toBeInTheDocument();
+  expect(ipc.calls.filter(call => call.cmd === "work_connector_statuses").every(call => call.args.accountScope === "locked-account")).toBe(true);
 });
 
 it.each(["toolbar", "dot"] as const)("restores %s bounds before opening native Settings", async mode => {
@@ -680,6 +819,48 @@ it("adds and renames the base resume in the current Session draft", async () => 
   fireEvent.change(within(rename).getByLabelText("Name"), { target: { value: "Design leadership" } });
   await userEvent.click(within(rename).getByRole("button", { name: "Save" }));
   expect(await screen.findByText(/Resume · Design leadership/)).toBeVisible();
+});
+
+it("shares one footer Support entry across sign-in states and clears chat on account or profile changes", async () => {
+  let scope = "support-first";
+  let profile: string | null = null;
+  let ready = true;
+  const managed = { id: "managed-profile", name: "Jordan", me: false, career_os_user_id: "jordan" };
+  await setup([], () => settingsView({ account_scope: scope, ready, settings: { ...settingsView().settings, profile } }),
+    () => "owner", [managed]);
+  const help = () => screen.getByRole("button", { name: "Open Support" });
+  expect(help().closest("footer")).toHaveClass("workspace-version");
+  fireEvent.click(help());
+  const question = () => within(screen.getByRole("dialog", { name: "Support" })).getByRole("textbox", { name: "Your question" });
+  expect(screen.getByRole("tab", { name: "Ask XRuby" })).toHaveAttribute("aria-selected", "true");
+  fireEvent.change(question(), { target: { value: "A question from the first account" } });
+  fireEvent.click(screen.getByRole("button", { name: "Close Support" }));
+
+  await act(() => emit("copilot://open-settings"));
+  await screen.findByRole("heading", { name: "Settings" });
+  fireEvent.click(help());
+  expect(question()).toHaveValue("A question from the first account");
+
+  scope = "support-second";
+  await act(() => emit("copilot://settings", scope));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Support" })).not.toBeInTheDocument());
+  fireEvent.click(help());
+  expect(question()).toHaveValue("");
+  fireEvent.change(question(), { target: { value: "A question for my own profile" } });
+  profile = managed.id;
+  await act(() => emit("copilot://settings", scope));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Support" })).not.toBeInTheDocument());
+  fireEvent.click(help());
+  expect(question()).toHaveValue("");
+
+  ready = false;
+  await act(() => emit("copilot://settings", scope));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Support" })).not.toBeInTheDocument());
+  fireEvent.click(help());
+  const signedOut = within(screen.getByRole("dialog", { name: "Support" }));
+  expect(signedOut.getByRole("link", { name: "Help center" })).toBeVisible();
+  expect(signedOut.getByRole("button", { name: "Go to sign in" })).toBeVisible();
+  expect(signedOut.queryByRole("tab", { name: "Ask XRuby" })).not.toBeInTheDocument();
 });
 
 it("opens Ask inside Work and practice inside Interview prep without adding main tabs", async () => {

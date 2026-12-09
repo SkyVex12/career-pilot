@@ -110,6 +110,24 @@ impl Encoder {
         Ok((bytes, width, height))
     }
 
+    pub(super) fn encode_share(
+        &self,
+        image: &RgbaImage,
+        max_height: u32,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        let (w, h) = image.dimensions();
+        if w == 0 || h == 0 {
+            return Err("The capture source has no pixels.".into());
+        }
+        let scale = 1.0_f64
+            .min(f64::from(max_height * 16 / 9) / f64::from(w))
+            .min(f64::from(max_height) / f64::from(h));
+        let width = ((f64::from(w) * scale).round() as u32).max(1);
+        let height = ((f64::from(h) * scale).round() as u32).max(1);
+        let bytes = self.jpeg(image, width, height).map_err(|e| e.to_string())?;
+        Ok((bytes, width, height))
+    }
+
     fn jpeg(&self, image: &RgbaImage, width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
         // The image owns the source buffer for the entire synchronous WIC conversion.
         unsafe {

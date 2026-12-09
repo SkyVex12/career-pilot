@@ -18,8 +18,7 @@ it("preserves a stale notes draft, reloads the conflicting version, and uses the
     return { notes: saved, revision };
   });
   render(<SessionDetail sessionId="s1" />);
-  await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
-  fireEvent.change(screen.getByLabelText("Session notes"), { target: { value: "My unsaved draft" } });
+  fireEvent.change(await screen.findByRole("textbox", { name: "Session notes" }), { target: { value: "My unsaved draft" } });
   saved = "Notes from another device"; revision = 20;
   await userEvent.click(screen.getByRole("button", { name: "Save notes" }));
   expect(ipc.apiCalls("PUT")[0].body).toEqual({ text: "My unsaved draft", expected_revision: 10 });

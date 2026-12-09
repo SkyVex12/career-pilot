@@ -11,7 +11,6 @@
 .screen-view.remote-desktop { display:flex; flex:1; min-width:0; min-height:220px; flex-direction:column; gap:0; overflow:hidden; border:1px solid var(--border); border-radius:5px; background:var(--surface); }
 .remote-toolbar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 12px; flex:none; min-height:40px; background:var(--surface-2); border-bottom:1px solid var(--border); }
 .remote-title { display:flex; align-items:center; gap:8px; min-width:0; flex-wrap:wrap; }
-.remote-title > svg { color:var(--text-3); flex:none; }
 .remote-title strong { font-size:12px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:34ch; }
 .remote-status { color:var(--text-3); font-size:11px; white-space:nowrap; }
 .remote-status.is-live { color:var(--success,#77c5a2); }

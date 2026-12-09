@@ -95,7 +95,7 @@ export function ProjectChatTurn({ turn, onReply, onRetry, onEdit, onRefresh, has
         {!failure && <div className={complete ? "project-chat-sr" : "project-chat-phase"} role="status">{phase}</div>}
         {copyState === "failed" && <small role="status">Couldn’t copy. Select the answer to copy it.</small>}
         {references.length > 0 && <details className="project-chat-sources">
-          <summary><Icon name="files" size={13} />{references.length === 1 ? "1 source reference" : references.length + " source references"}</summary>
+          <summary>{references.length === 1 ? "1 source reference" : references.length + " source references"}</summary>
           <ul>{references.map(ref => <li key={ref}><code>{ref}</code></li>)}</ul>
         </details>}
         {complete && supportsProjectAIFollowups(turn.connector) && <div className="project-chat-turn-actions">

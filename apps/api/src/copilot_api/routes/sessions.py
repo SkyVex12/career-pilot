@@ -466,7 +466,8 @@ async def get_session(
         outputs: dict[str, str] = {}
         for o in await conn.fetch(
             "select id, kind, content_enc, key_version from app.session_outputs"
-            " where session_id = $1 order by kind",
+            " where session_id = $1"
+            " and kind in ('summary','feedback','standup_report') order by kind",
             session_id,
         ):
             outputs[o["kind"]] = await svc.crypto.decrypt(

@@ -819,6 +819,7 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
     aliases = {"workspaces": "users", "account_identities": "identities"}
     dedicated = {
         "accounts",
+        "desktop_support_reports",  # exercised across accounts in test_support_reports
         "account_keys",
         "work_connectors",  # account and device access covered in test_work_connectors_stack
         "work_connector_questions",

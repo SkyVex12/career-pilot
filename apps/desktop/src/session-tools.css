@@ -252,7 +252,7 @@
 #root .desktop-workspace .live-audio-toggle:enabled:hover { background: var(--surface-2); }
 #root .desktop-workspace .live-audio-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 #root .desktop-workspace .live-audio-toggle:disabled { cursor: default; }
-.live-audio-title { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.live-audio-title { font-weight: 600; }
 .live-audio-toggle > .ui-symbol { color: var(--text-2); }
 .live-audio-toggle[aria-expanded="true"] > .ui-symbol { transform: rotate(180deg); }
 .live-audio-toggle:disabled > .ui-symbol { visibility: hidden; }
@@ -444,12 +444,12 @@ html[data-window="overlay"] .ov .card .question {
   margin-bottom: 8px;
   border-bottom: 0;
   padding-bottom: 0;
-  font-weight: 600;
+  font-weight: var(--weight-heading);
 }
 html[data-window="overlay"] .ov .ov-pane-head {
   padding-block: 9px 6px;
   color: var(--ov-text-3);
-  font-weight: 600;
+  font-weight: var(--weight-label);
 }
 html[data-window="overlay"] .ov .ov-pane-transcript .line + .line {
   margin-block-start: 2px;

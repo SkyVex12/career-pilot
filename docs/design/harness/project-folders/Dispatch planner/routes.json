@@ -1,0 +1,3 @@
+{
+  "routes": [{"name": "Central loop", "stops": ["Packing", "Dispatch", "Northwind Central"]}]
+}

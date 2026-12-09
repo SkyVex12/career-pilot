@@ -14,7 +14,7 @@ vi.mock("livekit-client", () => ({
   },
 }));
 const source = { id: 7, kind: "monitor", title: "Main display" } as const;
-const frame = { sequence: 1, width: 1920, height: 1080, data: "jpeg", error: null };
+const frame = packet(1, 1920, 1080);
 function packet(sequence: number, width: number, height: number) {
   const buffer = new ArrayBuffer(18);
   const header = new DataView(buffer);
@@ -35,7 +35,7 @@ beforeEach(() => {
     if (command === "native_screen_sources") return [source];
     if (command === "native_screen_start") return 42;
     if (command === "native_recording_frame") return (args as { after: number }).after === 0 ? packet(1, 2560, 1440) : new ArrayBuffer(0);
-    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? frame : null;
+    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? frame : new ArrayBuffer(0);
     return undefined;
   });
 });
@@ -46,6 +46,28 @@ async function confirmDisplay() {
   fireEvent.click(screen.getByRole("button", { name: "Share" }));
 }
 
+it("offers only explicitly selected displays for a remote-control share, including with an older native source list", async () => {
+  const windowSource = { id: 18, kind: "window", title: "Private notes" };
+  vi.mocked(invoke).mockImplementation(async command => command === "native_screen_sources" ? [windowSource, source] : undefined);
+  const share = captureNativeScreen(undefined, "control");
+  const cancellation = expect(share).rejects.toMatchObject({ name: "AbortError" });
+  expect(await screen.findByRole("dialog", { name: "Choose a display to share" })).toBeVisible();
+  expect(await screen.findByRole("radio", { name: source.title })).toBeVisible();
+  expect(screen.queryByRole("tab", { name: "Windows" })).toBeNull();
+  expect(screen.queryByText(windowSource.title)).toBeNull();
+  expect(invoke).toHaveBeenCalledWith("native_screen_sources", { displaysOnly: true });
+  expect(invoke).not.toHaveBeenCalledWith("native_screen_thumbnail", { kind: "window", id: 18 });
+  expect(screen.getByRole("button", { name: "Share" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await cancellation;
+  expect(invoke).not.toHaveBeenCalledWith("native_screen_start", expect.anything());
+});
+
+it("rejects a window passed directly as a controllable source", async () => {
+  await expect(captureNativeScreen(undefined, "control", { id: 18, kind: "window", title: "Notes" })).rejects.toThrow("entire display");
+  expect(invoke).not.toHaveBeenCalledWith("native_screen_start", expect.anything());
+});
+
 it("previews application windows first and shares only the explicitly confirmed source", async () => {
   const app = { id: 9, kind: "window", title: "Project notes" } as const;
   const noPreview = { id: 10, kind: "window", title: "Private workspace" } as const;
@@ -54,7 +76,7 @@ it("previews application windows first and shares only the explicitly confirmed 
     if (command === "native_screen_sources") return [source, app, noPreview];
     if (command === "native_screen_thumbnail") return args && "id" in args && args.id === app.id ? bytes : new ArrayBuffer(0);
     if (command === "native_screen_start") return 42;
-    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? frame : null;
+    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? frame : new ArrayBuffer(0);
     return undefined;
   });
   const createUrl = vi.fn(() => "blob:project-notes");
@@ -234,7 +256,10 @@ it("stops the video track on a later native frame failure even without an ended 
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "native_screen_sources") return [source];
     if (command === "native_screen_start") return 42;
-    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? frame : { ...frame, error: "Display disconnected" };
+    if (command === "native_screen_frame") {
+      if ((args as { after: number }).after === 0) return frame;
+      throw new Error("Display disconnected");
+    }
     return undefined;
   });
   const capture = captureNativeScreen();
@@ -246,11 +271,12 @@ it("stops the video track on a later native frame failure even without an ended 
 });
 
 it("publishes dimensions only after the resized native frame has been decoded and drawn", async () => {
-  let latest = frame;
+  let latest = { sequence: 1, width: 1920, height: 1080 };
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "native_screen_sources") return [source];
     if (command === "native_screen_start") return 42;
-    if (command === "native_screen_frame") return (args as { after: number }).after < latest.sequence ? latest : null;
+    if (command === "native_screen_frame") return (args as { after: number }).after < latest.sequence
+      ? packet(latest.sequence, latest.width, latest.height) : new ArrayBuffer(0);
     return undefined;
   });
   const capture = captureNativeScreen();
@@ -262,7 +288,7 @@ it("publishes dimensions only after the resized native frame has been decoded an
     await nativeShares.get(track)?.setQuality?.(2160);
     expect(resize).not.toHaveBeenCalled();
     expect(nativeShares.get(track)?.dimensions).toEqual({ width: 1920, height: 1080 });
-    latest = { ...frame, sequence: 2, width: 3840, height: 2160 };
+    latest = { sequence: 2, width: 3840, height: 2160 };
     await waitFor(() => expect(resize).toHaveBeenCalledTimes(1));
     expect(nativeShares.get(track)?.dimensions).toEqual({ width: 3840, height: 2160 });
     latest = { ...latest, sequence: 3 };

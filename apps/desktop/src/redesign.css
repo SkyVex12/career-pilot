@@ -19,8 +19,8 @@
 @import "./schedule-datetime.css";
 
 /* The release theme, contrast, text scaling, opacity and native-window rules remain authoritative. */
-#root .desktop-workspace[data-design] {--rd-rail:color-mix(in srgb,var(--bg) 74%,var(--surface));--rd-soft:color-mix(in srgb,var(--surface-2) 76%,var(--surface));border-radius:8px}
-#root .desktop-workspace[data-design]>.workspace-card-header {position:relative;z-index:12;background:var(--rd-rail);border-bottom:1px solid var(--border)}
+#root .desktop-workspace[data-design] {border-radius:8px}
+#root .desktop-workspace[data-design]>.workspace-card-header {position:relative;z-index:12;background:var(--titlebar);border-bottom:1px solid var(--divider)}
 #root .desktop-workspace[data-design] .desktop-titlebar {height:42px;padding-left:16px;gap:13px}
 #root .desktop-workspace[data-design] .desktop-brand {font-size:15px;gap:7px}
 #root .desktop-workspace[data-design] .desktop-brand :is(img,svg) {width:20px;height:20px}
@@ -67,8 +67,8 @@
 #root :is(.rd-sidebar,.rd-page-jump) .shell-link:hover {background:var(--surface-2);color:var(--text)}
 #root :is(.rd-sidebar,.rd-page-jump) .shell-link[aria-current="page"] {
   color:var(--text);
-  background:color-mix(in srgb, var(--accent) 19%, var(--surface));
-  font-weight:650;
+  background:var(--nav-selected);
+  font-weight:var(--weight-heading);
 }
 #root :is(.rd-sidebar,.rd-page-jump) .shell-link[aria-current="page"]::before {content:none}
 #root :is(.rd-sidebar,.rd-page-jump) .shell-link[aria-current="page"] .shell-link-icon svg {color:var(--accent);stroke-width:2.1}
@@ -85,11 +85,11 @@
 .ui-menu:has(.rd-account-signout,.rd-account-item) .ui-menu-item > span:first-child { width:100%; min-width:0; }
 #root .rd-account-identity { display:flex; align-items:center; gap:8px; min-width:0; }
 #root .rd-account .desktop-profile-initials { flex:none; width:28px; height:28px; border-color:var(--border); background:var(--surface-2); color:var(--text); font-size:11px; }
-#root .rd-account-name { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--text-sm); font-weight:600; }
+#root .rd-account-name { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--text-sm); font-weight:var(--weight-heading); }
 #root .rd-account-identity > svg { flex:none; color:var(--text-3); }
 #root .rd-account-caption { display:none; }
 #root .desktop-workspace[data-design]>.workspace-card-body {min-width:0}
-#root .desktop-workspace[data-design]>.workspace-version {min-height:21px;padding:2px 16px;border-top:1px solid var(--border);background:var(--surface)}
+#root .desktop-workspace[data-design]>.workspace-version {min-height:21px;padding:2px 16px;border-top:1px solid var(--divider);background:var(--bg)}
 #root .desktop-workspace[data-design]:has(.shell-content:not([hidden]) .rd-setup)>.workspace-version {position:static;inset:auto;pointer-events:auto}
 
 @media(min-width:720px) {
@@ -103,7 +103,7 @@
     & > .rd-sidebar {
       grid-area:navigation; display:grid; grid-template-rows:subgrid; grid-template-columns:minmax(0,1fr);
       /* Older WebKit drops inherited subgrid tracks when the subgrid is a scroll container. */
-      min-width:0; min-height:0; overflow:clip; border-right:1px solid var(--border); background:var(--rd-rail);
+      min-width:0; min-height:0; overflow:clip; border-right:1px solid var(--sidebar-border); background:var(--sidebar);
     }
     & > .rd-sidebar > .shell-side { grid-row:notices / actions; padding:var(--sidebar-top) var(--sidebar-gutter) 4px; }
     & > .rd-sidebar > .rd-account {
@@ -129,7 +129,7 @@
   #root .desktop-workspace[data-design] .rd-page-jump {min-width:0;max-width:40%}
   #root .desktop-workspace[data-design] .rd-page-jump>summary {
     gap:4px; min-height:32px; padding:2px 5px; border-color:transparent;
-    background:transparent; font-size:var(--text-md); font-weight:650;
+    background:transparent; font-size:var(--text-md); font-weight:var(--weight-heading);
   }
   #root .desktop-workspace[data-design] .rd-page-jump>summary:is(:hover,:focus-visible),
   #root .desktop-workspace[data-design] .rd-page-jump[open]>summary {background:var(--surface-2)}
@@ -186,9 +186,8 @@
 #root .desktop-workspace :is(.ss-selection,.ss-calendar-context) .call-application-field { gap:5px; }
 #root .desktop-workspace :is(.ss-selection,.ss-calendar-context) .call-application-resume { flex-wrap:nowrap; gap:5px; line-height:17px; }
 .call-application-resume>.ui-symbol { flex:0 0 auto; }
-.ss-audio { min-width:0; border:1px solid var(--border); border-radius:9px; padding:12px 14px 13px; background:var(--rd-rail); }
-.ss-audio h2 { display:flex; align-items:center; gap:8px; margin:0 0 9px; font-size:var(--text-sm,14px); line-height:20px; font-weight:640; letter-spacing:-.012em; }
-.ss-audio h2 .ui-symbol { color:var(--text-2); }
+.ss-audio { min-width:0; border:1px solid var(--border); border-radius:9px; padding:12px 14px 13px; background:var(--panel); }
+.ss-audio h2 { margin:0 0 9px; font-size:var(--text-sm,14px); line-height:20px; font-weight:var(--weight-heading); letter-spacing:-.012em; }
 #root .desktop-workspace .ss-devices .devices-inline { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; width:100%; }
 #root .desktop-workspace .ss-devices .devices-inline>.ui-field { display:flex; flex-direction:column; align-items:stretch; gap:4px; }
 #root .desktop-workspace .ss-devices .devices-inline .ui-field-label { color:var(--text-2); font-size:var(--text-xs); }
@@ -209,7 +208,7 @@
 .rd-context-group>:is(summary,button):hover>.ui-symbol:last-child,
 .rd-cal-fold>summary:hover>.ui-symbol:last-child { color:var(--accent); }
 .rd-context-group>:is(summary,button):focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
-.rd-context-group-body { padding:2px 3px 14px 27px; }
+.rd-context-group-body { padding:2px 3px 14px; }
 .rd-context-group-body .call-jd-action { justify-self:end; margin-inline-start:auto; }
 .rd-context-group-body .interview-documents > .call-application-row > label.call-row-label {
   position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap;

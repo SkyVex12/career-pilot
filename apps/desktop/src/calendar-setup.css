@@ -48,15 +48,11 @@
   border-top: 1px solid var(--border);
 }
 .rd-booking-context > h2 {
-  display: flex;
-  align-items: center;
-  gap: 9px;
   margin: 0;
   font-size: var(--text-md, 15px);
   font-weight: 620;
   color: var(--text);
 }
-.rd-booking-context > h2 .ui-symbol { color: var(--accent); }
 #root .desktop-workspace .rd-booking-context .ss-calendar-context {
   & .call-type-picker > legend, & .call-context-selection .call-row-label { margin:0 0 5px; padding:0; }
   & .call-type-options { display:inline-flex; align-items:center; gap:3px; width:max-content; max-width:100%; padding:3px; border-radius:8px; background:var(--surface-sunken); }
@@ -140,17 +136,6 @@
   padding: 19px var(--rd-cal-gutter) 16px;
   border-bottom: 1px solid var(--border);
 }
-.rd-cal-calendar-icon {
-  display: grid;
-  width: 38px;
-  height: 38px;
-  flex: none;
-  place-items: center;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface-2);
-  color: var(--accent);
-}
 .rd-cal-heading { min-width: 0; }
 .rd-cal-heading p { margin: 0 0 2px; font-size: var(--text-xs); color: var(--text-2); }
 .rd-cal-heading h1 { margin: 0; font-size: var(--text-xl, 21px); line-height: 1.24; font-weight: 650; overflow-wrap: anywhere; }
@@ -174,7 +159,7 @@
 .rd-cal-fold:last-child { border-block-end: 1px solid var(--border); }
 .rd-cal-fold > summary {
   display: grid;
-  grid-template-columns: 19px minmax(0, auto) minmax(0, 1fr) 16px;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) 16px;
   align-items: center;
   gap: 9px;
   min-height: 44px;
@@ -198,14 +183,11 @@
   font-size: var(--text-xs);
 }
 .rd-cal-fold > summary > svg { color: var(--text-2); flex: none; }
-.rd-cal-fold > summary > :last-child { grid-column: 4; }
+.rd-cal-fold > summary > :last-child { grid-column: -2; }
 .rd-cal-fold[open] > summary > :last-child { transform: rotate(180deg); }
 .rd-cal-fold-body { padding: 7px 5px 14px; }
 .rd-cal-event-context { padding: 0 0 16px; }
 .rd-cal-event-context h2 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   margin: 0 0 13px;
   font-size: var(--text-md, 15px);
   font-weight: 620;
@@ -255,7 +237,6 @@
 }
 @container calendar-setup (max-width: 460px) {
   .rd-cal-header { padding-block: 12px; gap: 9px; }
-  .rd-cal-calendar-icon { width: 32px; height: 32px; }
   .rd-cal-scroll { padding-block: 12px 16px; }
   .rd-cal-schedule .calendar-appointment-times { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .rd-cal-actions .ui-btn { padding-inline: 9px; }

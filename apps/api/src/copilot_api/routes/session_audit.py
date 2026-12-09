@@ -95,6 +95,16 @@ def _summary(row: Any) -> dict[str, Any]:
     }
 
 
+@router.get("/admin/session-audit/support-reports/{report_id}")
+async def desktop_support_report(report_id: UUID, svc: SvcDep) -> dict[str, Any]:
+    async with svc.pool.acquire() as conn, conn.transaction(readonly=True):
+        await _enable(conn)
+        report = await conn.fetchval("select app.staff_desktop_support_report($1)", report_id)
+    if report is None:
+        raise HTTPException(404, "No retained diagnostic report with that ID.")
+    return report
+
+
 @router.get("/admin/session-audit")
 async def list_sessions(
     svc: SvcDep,

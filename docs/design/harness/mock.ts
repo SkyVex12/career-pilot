@@ -1,5 +1,11 @@
 import { featureRest } from "./features";
+import { fixtureChat } from "./supportChatFixture";
+import supportGuides from "../../../apps/api/src/copilot_api/support_articles.json";
+import { supportResources } from "../../../apps/desktop/src/supportReports";
 import { productionCommand } from "./production";
+import { previewProjectsRequest, projectAccessCommand } from "./projectAccess";
+import { projectChatFixture, projectChatRequest } from "./projectChatFixture";
+import type { SavedProjectTurn } from "../../../apps/desktop/src/localProjectChat";
 // The Rust core's commands and events, faked for the design harness (README.md). The URL picks
 // the state, for example /?data=empty, /?call=midcall&compact=1#overlay:
 //
@@ -7,6 +13,7 @@ import { productionCommand } from "./production";
 //   data     full (default) | empty | loading | error | long | locked | signedout
 //   call     none (default) | midcall | stream | ended | degraded | reconnecting | session_active
 //   update   none (default) | downloading | ready
+//   preview=support sends submitted questions to the local API; add support=fixture for offline tests.
 //   wallet   legacy (default) | paid
 //   opacity  shared window opacity, 0.1 to 1        compact=1   click-through: ct=1
 //   layout   split (default) | stacked              scale       text size, e.g. 1.3
@@ -37,6 +44,7 @@ let accountRevision = 0;
 const profileKey = () => "harness.profile." + signedIn;
 const individualHubLink = q.get("hubruby") === "user";
 const currentProfile = () => individualHubLink ? null : sessionStorage.getItem(profileKey());
+const projectChatStore = () => ({ account: signedIn, profile: currentProfile(), scenario: data });
 const applicationKey = (profile: string) => ["harness.applications", data, signedIn, profile].join(".");
 function savedApplications(profile: string): ApplicationDetail[] {
   return JSON.parse(sessionStorage.getItem(applicationKey(profile)) ?? "[]");
@@ -225,9 +233,13 @@ function snapshot(): [Numbered[], boolean, number] {
     const events = midcall();
     return [events, true, n];
   }
-  if (call === "assisting") {
+  if (call === "assisting" || call === "assistance-left") {
     const events = midcall();
     events.push(srv({ type: "seat.ready", session_id: "live-1", seat_id: "seat-fixture", host_name: "James Porter", mode: "interview", title: "Product engineer", capabilities: q.get("screen") === "denied" ? ["session.view", "voice", "note"] : ["session.view", "voice", "note", "device.view", "device.control"], host_connected: true, sharing: true } as never));
+    if (call === "assistance-left") {
+      events.push(ev({ kind: "stopped", reason: "left" }));
+      return [events, false, n];
+    }
     return [events, true, n];
   }
   if (call === "ended") {
@@ -264,7 +276,7 @@ async function play(wordMs = 45): Promise<void> {
   },
   end: () => emit("copilot://event", ev({ kind: "stopped", reason: "ended" })),
   server: (state: ServerState) => emit("copilot://server", state),
-  update: (state: UpdateState) => emit("copilot://update", state),
+  update: (state: UpdateState) => setPreviewUpdate(state),
 };
 
 // --- Settings and the REST API -----------------------------------------------------------------
@@ -300,11 +312,11 @@ function settingsView(): SettingsView {
       show_debug: false,
       last_session_id: null,
       profile: currentProfile(),
-      update_mode: "auto",
+      update_mode: previewUpdateMode,
       last_version: null,
       pending_update: null,
     },
-    version: "0.1.16",
+    version: previewVersion,
     release: dev ? null : { stage: "stage0", api_url: "http://stage.example.com/v1" },
     dev_token_set: dev,
     account_scope: String(accountRevision),
@@ -396,14 +408,90 @@ function sessionHistory(path: string) {
   };
 }
 
-function rest(method: string, path: string, body?: unknown): unknown {
+type ChatProgress = { onmessage: (event: { type: "status" | "delta"; text: string }) => void };
+
+async function readPreviewTurn(response: Response, progress?: ChatProgress) {
+  if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("application/x-ndjson")) {
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Local support is unavailable.");
+    return result;
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      const lines = (buffer + (value ?? "")).split("\n");
+      buffer = done ? "" : lines.pop()!;
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const frame = JSON.parse(line);
+        if (frame.type === "done") return frame;
+        if (frame.type === "error") throw new Error(frame.error || "The reply was interrupted.");
+        if ((frame.type === "status" || frame.type === "delta") && typeof frame.text === "string") {
+          progress?.onmessage({ type: frame.type, text: frame.text });
+        }
+      }
+      if (done) throw new Error("The reply was interrupted.");
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function rest(method: string, path: string, body?: unknown, progress?: ChatProgress): unknown {
+  if (/^\/support\/(?:session|greeting|conversations|messages|typing|image)(?:\?|$)/.test(path)) {
+    if (q.get("preview") === "support" && q.get("support") !== "fixture") {
+      return fetch("/__preview/support/chat", {
+        method: "POST", headers: { "Content-Type": "application/json", Accept: progress ? "application/x-ndjson" : "application/json" },
+        body: JSON.stringify({ method, path, body }),
+      }).then(response => readPreviewTurn(response, progress));
+    }
+    if (data === "loading") return never();
+    if (data === "error") throw new Error("Support is unavailable");
+    return fixtureChat(method, path, body, [signedIn, currentProfile()].join("."));
+  }
+  if (method === "POST" && path === "/support/ask" && q.get("preview") === "support" && q.get("support") !== "fixture") {
+    return fetch("/__preview/support/ask", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    }).then(async response => {
+      const result = await response.json();
+      if (!response.ok) throw new Error(`Local support preview (HTTP ${response.status}). ${result.detail}`);
+      return result;
+    });
+  }
   if (data === "loading") return never();
   if (data === "error" && method === "GET" && !path.startsWith("/career-os/connection") && !path.startsWith("/profiles")) {
     throw "The API did not answer: connection refused (HTTP 502)";
   }
+  if (method === "POST" && path === "/support/ask") {
+    if (data === "error") throw new Error("Support is unavailable");
+    const question = String((body as { question: string }).question).trim().toLowerCase();
+    const starters: Record<string, string> = {
+      "how do i start a session?": "start-session",
+      "which session mode should i use?": "session-types",
+      "how do credits work?": "credits",
+    };
+    // The design harness can show real help articles without calling a model.
+    const topic = supportGuides.find(g => g.slug === starters[question])
+      ?? supportGuides.find(g => g.title.toLowerCase().split(/\W+/).some(term => term.length > 4 && question.includes(term)));
+    return topic ? { answer: topic.body, sources: [topic.title] }
+      : { answer: "Choose a starter question to try a CoRuby guide in this local preview.", sources: [] };
+  }
   const feature = featureRest(method, path, body);
   if (feature !== undefined) return feature;
   const [p] = path.split("?");
+  const chatHistory = projectChatRequest(projectChatStore(), method, p, body);
+  if (chatHistory !== undefined) return chatHistory;
+  if (p === "/personal-ai/oauth/connections" && method === "GET") return { connections: [] };
+  const projects = previewProjectsRequest(method, p, body, signedIn);
+  if (projects !== undefined) return projects;
+  if (p === "/seats" && (call === "assisting" || call === "assistance-left")) {
+    return { seats: q.get("seat") === "ended" ? [] : [{ seat_id: "seat-fixture", session_id: "live-1",
+      host_name: "James Porter", title: "Product engineer", mode: "interview", status: "admitted",
+      capabilities: ["session.view", "note", "voice", "device.view", "device.control"], expires_at: null }] };
+  }
   const m = (re: RegExp) => re.exec(p);
   if (p === "/seats" || m(/^\/sessions\/[^/]+\/seats$/)) return { seats: q.get("assistants") === "1" ? [{ seat_id: "seat-fixture", name: "Thomas Hill", email: "thomas@example.com", status: "invited", capabilities: ["session.view", "voice", "note", "device.view", "device.control"] }] : [], voice: false, screen: true };
   if (method === "PUT" && m(/^\/sessions\/([^/]+)\/notes$/)) {
@@ -502,37 +590,94 @@ function rest(method: string, path: string, body?: unknown): unknown {
   return {};
 }
 
-const update = q.get("update");
+let previewVersion = "0.1.16";
+let previewUpdateMode: SettingsView["settings"]["update_mode"] = "auto";
+let previewUpdate: UpdateState = q.get("update") === "ready"
+  ? { state: "ready", version: "0.1.17", notes: null, auto: true, install_in_s: 110 }
+  : q.get("update") === "downloading" ? { state: "downloading", version: "0.1.17", percent: 42 } : { state: "none" };
+function setPreviewUpdate(state: UpdateState) {
+  previewUpdate = state;
+  return emit("copilot://update", state);
+}
 
 mockIPC(
   (cmd, args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    if (cmd.startsWith("work_connector_")) return projectAccessCommand(cmd, a, signedIn, String(accountRevision));
     const production = productionCommand(cmd, a);
     if (production !== undefined) return production;
     switch (cmd) {
+      case "project_chat_groups":
+      case "project_chat_list":
+      case "project_chat_delete":
+      case "project_chat_save": {
+        const scope = a.workspaceScope as { accountScope: string; profile: string | null } | undefined;
+        if (!scope || scope.accountScope !== String(accountRevision) || scope.profile !== currentProfile()) throw new Error("Workspace changed");
+        const action = cmd.slice("project_chat_".length) as "groups" | "list" | "delete" | "save";
+        const sessionId = String(a.sessionId ?? "");
+        const result = projectChatFixture(projectChatStore(), "local", action, sessionId, a.turn as SavedProjectTurn, Boolean(a.standalone));
+        if (action === "save" || action === "delete") void emit("local-project-chat-changed", sessionId);
+        return result;
+      }
+      case "plugin:opener|open_url":
+        if (!Object.values(supportResources).some(url => url === a.url)) throw new Error("Unknown support link.");
+        window.open(String(a.url), "_blank", "noopener,noreferrer");
+        return null;
+      case "send_support_report":
+        throw new Error("Open the CoRuby desktop app to send error logs from this device.");
       case "plugin:window|inner_size": return { width: 1080, height: 780 };
       case "plugin:window|is_decorated": return true;
       case "plugin:window|set_size":
       case "plugin:window|set_min_size":
       case "plugin:window|set_decorations": return null;
       case "open_main_settings":
-        return emit("copilot://open-settings");
+        return emit("copilot://open-settings", a.destination === "local-project" ? a.destination : null);
       case "set_profile":
         if (typeof a.profile === "string") sessionStorage.setItem(profileKey(), a.profile);
         else sessionStorage.removeItem(profileKey());
         return null;
       case "get_settings":
         return settingsView();
+      case "seat_leave":
+      case "seat_join": {
+        if (call !== "assisting" && call !== "assistance-left") return null;
+        const address = new URL(location.href);
+        address.searchParams.set("call", cmd === "seat_leave" ? "assistance-left" : "assisting");
+        address.hash = cmd === "seat_leave" ? "" : "overlay";
+        location.assign(address.href);
+        return null;
+      }
       case "set_audio_preference": {
         const preference = a.preference as AudioPreference;
         if (preference.key === "echo_cancellation") audioSettings.echo_cancellation = preference.value;
         else audioSettings[preference.key] = preference.value;
         return emit("copilot://settings");
       }
-      case "update_status":
-        if (update === "downloading") return { state: "downloading", version: "0.1.17", percent: 42 };
-        if (update === "ready") return { state: "ready", version: "0.1.17", notes: null, auto: true, install_in_s: 110 };
-        return { state: "none" };
+      case "update_status": return previewUpdate;
+      case "check_updates":
+        if (["downloading", "ready", "installing"].includes(previewUpdate.state)) return setPreviewUpdate(previewUpdate);
+        void setPreviewUpdate({ state: "checking" });
+        setTimeout(() => { if (previewUpdate.state === "checking") void setPreviewUpdate({ state: "up_to_date", version: previewVersion, checked_at: Date.now() }); }, 400);
+        return null;
+      case "install_update": {
+        if (previewUpdate.state !== "ready") return null;
+        const version = previewUpdate.version;
+        void setPreviewUpdate({ state: "installing", version });
+        setTimeout(() => {
+          previewVersion = version;
+          void setPreviewUpdate({ state: "updated", version });
+          void emit("copilot://settings");
+        }, 900);
+        return null;
+      }
+      case "save_settings": {
+        const mode = (a.settings as SettingsView["settings"]).update_mode;
+        if (mode === "auto" || mode === "ask") {
+          previewUpdateMode = mode;
+          if (previewUpdate.state === "ready") void setPreviewUpdate({ ...previewUpdate, auto: mode === "auto", install_in_s: mode === "auto" ? 110 : null });
+        }
+        return emit("copilot://settings");
+      }
       case "native_screen_sources": return [{ id: 1, kind: "monitor", title: "Main display · 1920 × 1080", monitor_id: "\\\\.\\DISPLAY1" }, { id: 2, kind: "window", title: "Project plan — Notepad" }];
       case "list_devices":
         return {
@@ -560,13 +705,14 @@ mockIPC(
       case "api_call": {
         const scope = a.workspaceScope as { accountScope: string; profile: string | null } | undefined;
         if (scope && (scope.accountScope !== String(accountRevision) || scope.profile !== currentProfile())) throw "Workspace changed (HTTP 409)";
+        if (String(a.path).startsWith("/work-connectors") && a.accountScope !== undefined && a.accountScope !== String(accountRevision)) throw "Account changed (HTTP 409)";
         if (/^\/me\/overlay-notes(?:[/?]|$)/.test(String(a.path))) {
           if (a.accountScope !== String(accountRevision)) throw "Account changed";
           if (data === "loading") return never();
           if (data === "error") throw "The API did not answer (HTTP 502)";
           return overlayNotes(String(a.method), String(a.path), a.body);
         }
-        return rest(String(a.method), String(a.path), a.body);
+        return rest(String(a.method), String(a.path), a.body, a.supportProgress as ChatProgress | undefined);
       }
       default:
         // Every other command (start, end, hotkeys, feedback…) succeeds and does nothing.
@@ -580,5 +726,71 @@ if (call === "assisting") {
   const { installAssistanceFixture } = await import("./assistance");
   await installAssistanceFixture(q.get("screen") ?? "waiting");
 }
+// Open a local design review directly on the requested production screen.
+const preview = q.get("preview");
+const destinations = { support: "start", agents: "agents", catalog: "agents", appearance: "settings", tracker: "applications", calendar: "calendar", history: "history", summary: "history" } as const;
+if ((signedIn || preview === "support" || preview === "agents") && preview && Object.hasOwn(destinations, preview)) {
+  const destination = destinations[preview as keyof typeof destinations];
+  const theme = q.get("theme");
+  if (theme === "light" || theme === "dark") {
+    localStorage.setItem("copilot.theme", theme);
+    const address = new URL(location.href);
+    address.searchParams.delete("theme");
+    history.replaceState(null, "", address);
+  }
+  const { settings } = settingsView();
+  const origin = settings.environment === "cloud" ? settings.cloud_api_url : settings.api_url;
+  const scope = JSON.stringify([settings.environment, origin?.replace(/\/+$/, ""), "me"]);
+  localStorage.setItem("coruby.sessionTutorial.v1." + scope, "skipped");
+  const pageTitles = { start: "Ask XRuby", agents: "Agent catalog", settings: "Appearance", applications: "Tracker", calendar: "Calendar", history: "Session history" };
+  document.title = "CoRuby · " + (preview === "agents" ? "My agents" : preview === "summary" ? "Session summary" : pageTitles[destination]);
+  let reachedDestination = false;
+  const openPreview = new MutationObserver(() => {
+    const link = document.querySelector<HTMLButtonElement>(`button[data-destination="${destination}"]`);
+    if (!link) return;
+    if (link.getAttribute("aria-current") !== "page") {
+      if (reachedDestination) openPreview.disconnect();
+      else link.click();
+      return;
+    }
+    reachedDestination = true;
+    if (preview === "support") {
+      const panel = document.querySelector(".support-panel");
+      if (panel) {
+        if (!signedIn || panel.querySelector(".xruby-composer")) openPreview.disconnect();
+        return;
+      }
+      const footer = document.querySelector(".workspace-version");
+      const launcher = footer?.querySelector<HTMLButtonElement>(".support-launcher");
+      if (!launcher || !footer?.querySelector(".workspace-version-number")) return;
+      if (signedIn && individualHubLink && !document.querySelector(".shell-content:not([hidden]) .rd-setup")) return;
+      if (launcher.getAttribute("aria-expanded") === "true") return;
+      launcher.click();
+      return;
+    }
+    if (preview === "summary") {
+      const review = document.querySelector<HTMLButtonElement>('.history-open-review[aria-label*="Northwind technical"]');
+      if (!review) return;
+      openPreview.disconnect();
+      review.click();
+      return;
+    }
+    if (preview === "catalog") {
+      const catalog = [...document.querySelectorAll<HTMLButtonElement>('.agents-workspace [role="tab"]')]
+        .find(tab => tab.textContent?.trim() === "Catalog");
+      if (!catalog) return;
+      catalog.focus();
+      catalog.blur();
+    }
+    openPreview.disconnect();
+  });
+  if (preview === "support") {
+    // Support is portalled to the body and can remount as the authenticated workspace resolves.
+    openPreview.observe(document.body, { childList: true, subtree: true, attributeFilter: ["aria-current", "data-state", "hidden"] });
+  } else {
+    openPreview.observe(document.getElementById("root")!, { childList: true, subtree: true });
+  }
+}
+
 // The app's own entry, once the fake IPC is in place.
 await import("../../../apps/desktop/src/main.tsx");

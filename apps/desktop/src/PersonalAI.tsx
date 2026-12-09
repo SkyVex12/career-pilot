@@ -376,7 +376,7 @@ export function McpWorkspace({ context = profileContext, onBackToWork, onOpenWor
 function McpClientSetup({ clientId, endpoint }: { clientId: string; endpoint: string }) {
   const provider = mcpProviders.find(value => value.id === clientId);
   return <div className="mcp-guide">
-    <div className="mcp-guide-step"><span className="mcp-step-mark"><Icon name="plug" size={16}/></span><div>
+    <div className="mcp-guide-step">
       <h3>{provider ? "Add CoRuby to " + provider.name : "Add the CoRuby server"}</h3>
       <p>{provider?.instructions ?? (clientId === "codex-desktop" ? "Use codex mcp add with the server URL and --oauth-client-id." : "Add the server using Streamable HTTP and OAuth.")}</p>
       {provider && <a href={provider.url} target="_blank" rel="noopener noreferrer">Open {provider.name} <Icon name="externalLink" size={13}/></a>}
@@ -384,11 +384,11 @@ function McpClientSetup({ clientId, endpoint }: { clientId: string; endpoint: st
         <McpCopyField label="MCP server URL" copyLabel="Copy server URL" value={endpoint}/>
         {clientId && <McpCopyField label="Client ID" copyLabel="Copy client ID" value={clientId}/>}
       </div>
-    </div></div>
-    <div className="mcp-guide-step"><span className="mcp-step-mark"><Icon name="shield" size={16}/></span><div>
+    </div>
+    <div className="mcp-guide-step">
       <h3>Approve access</h3>
       <p>Sign in to CoRuby and review the requested permissions.</p>
-    </div></div>
+    </div>
   </div>;
 }
 

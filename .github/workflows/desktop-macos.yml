@@ -144,7 +144,7 @@ jobs:
         run: |
           xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 apps/desktop/core/native/audio-checks.m \
             -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio \
-            -framework CoreMedia -framework CoreGraphics -framework ScreenCaptureKit -o "$RUNNER_TEMP/audio-checks"
+            -framework CoreMedia -framework CoreGraphics -framework ScreenCaptureKit -framework Security -o "$RUNNER_TEMP/audio-checks"
           "$RUNNER_TEMP/audio-checks"
       - name: Native Rust tests (also compiles the Apple bridges)
         run: cargo test -p copilot-client -p copilot-desktop --lib --locked

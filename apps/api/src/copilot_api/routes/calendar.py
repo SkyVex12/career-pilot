@@ -11,7 +11,15 @@ from uuid import UUID
 import httpx2
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Response
 from fastapi.responses import HTMLResponse
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 from copilot_api.application_setup import select_calendar_target
 from copilot_api.calendar_page import calendar_connected_page, calendar_error_page
@@ -1354,11 +1362,14 @@ class PlannedGuest(BaseModel):
     name: str = Field(default="", max_length=320)
     screen: bool
     control: bool
+    control_on_share: StrictBool = False
 
     @model_validator(mode="after")
     def control_requires_screen(self) -> Self:
         if self.control and not self.screen:
             raise ValueError("Guest control requires screen sharing")
+        if self.control_on_share and not self.control:
+            raise ValueError("Invited control requires control permission")
         return self
 
 

@@ -26,7 +26,15 @@ export function GuestPicker({ scope, selected, onChange, disabled }: { scope: st
   for (const guest of selected) if (!people.some(p => p.email === guest.email) && `${guest.name ?? ""} ${guest.email}`.toLowerCase().includes(query)) people.push(guest);
   if (validGuestEmail(query) && !people.some(p => p.email === query)) people.push({ email: normalizeGuestEmail(query) });
   const toggle = (person: GuestPerson, checked: boolean) => onChange(checked ? [...selected, { ...person, screen: false, control: false }].slice(0, 2) : selected.filter(p => p.email !== person.email));
-  const permission = (email: string, kind: "screen" | "control", checked: boolean) => onChange(selected.map(p => p.email !== email ? p : { ...p, [kind]: checked, ...(kind === "control" && checked ? { screen: true } : {}), ...(kind === "screen" && !checked ? { control: false } : {}) }));
+  const permission = (email: string, kind: "screen" | "control", checked: boolean) => {
+    onChange(selected.map(guest => {
+      if (guest.email !== email) return guest;
+      if (kind === "control") {
+        return { ...guest, control: checked, control_on_share: checked, screen: checked || guest.screen };
+      }
+      return checked ? { ...guest, screen: true } : { ...guest, screen: false, control: false, control_on_share: false };
+    }));
+  };
   return <div className="call-guests">
     <div className="call-row"><span className="call-row-label">Assistants<HelpTip label="Assistants">Invite up to two assistants to send notes and talk to you. Invitations are sent when your session starts.</HelpTip></span><div className="call-guest-selection">
       <Button ref={button} size="sm" disabled={disabled} aria-expanded={open} aria-haspopup="dialog" aria-label={selected.length ? `Change assistants, ${selected.length} selected` : undefined} title={selected.length ? selected.map(p => p.name || p.email).join(", ") : undefined} onClick={() => setOpen(o => !o)}>{selected.length ? `${selected.length} assistant${selected.length === 1 ? "" : "s"}` : "Add assistants"}<Icon name="chevronDown" size={16} /></Button>
@@ -39,8 +47,9 @@ export function GuestPicker({ scope, selected, onChange, disabled }: { scope: st
           {chosen && <div className="guest-permissions">
             <Checkbox checked={chosen.screen} onChange={on => permission(p.email, "screen", on)}
               label={<span className="ha-menu-label"><Icon name="monitor" size={16} />View my shared screen</span>} />
-            <Checkbox checked={chosen.control} onChange={on => permission(p.email, "control", on)}
-              label={<span className="ha-menu-label"><Icon name="mouse" size={16} />Control my mouse and keyboard</span>} />
+            <Checkbox checked={chosen.control && chosen.control_on_share === true} onChange={on => permission(p.email, "control", on)}
+              label={<span className="ha-menu-label"><Icon name="mouse" size={16} />Control my mouse and keyboard while I share a display this session</span>} />
+            {chosen.control && !chosen.control_on_share && <small className="ui-muted">This saved invitation allows control after you approve a request.</small>}
           </div>}
         </div>;
       }) : query ? <p className="ui-muted">Enter a complete email address.</p> : null}</div>

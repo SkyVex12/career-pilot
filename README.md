@@ -284,8 +284,8 @@ One terminal per long-running step.
    shows the debug panel: partial transcripts, detected questions, and latency per question
    (end of speech to first answer word, on the client, next to the gateway's `latency_ms`).
 9. **After the call:** End session. The post-call screen follows the upload of your own audio
-   and polls the API until the summary, feedback, follow-up email (or standup report) and the
-   transcript are ready, for up to 5 minutes. History lists past sessions, this month's live
+   and polls the API for up to 5 minutes for the transcript and post-call outputs. Interviews
+   produce a summary and feedback. Standups produce a report. History lists past sessions, this month's live
    minutes, and account deletion.
 
 `scripts/dev_profile.py --resume resume.pdf --job job.md --round technical` does steps 6 and 7
@@ -356,8 +356,8 @@ Markdown or text file.
    a question the overlay missed, and type one question into the overlay. Open the debug
    panel (Ctrl+Shift+D) to see the latency per question.
 10. **End the session.** The post-call screen shows "Writing the summary…", then the
-    summary, feedback and follow-up email (Copy puts it on the clipboard), and the transcript
-    with both sides. Expect this within about 2 minutes.
+    summary, feedback, and transcript with both sides. Use Copy on a summary or feedback tab
+    to copy its text. Expect these outputs within about 2 minutes.
 11. **History.** The session is listed with its minutes; opening it shows the same outputs.
     The live minutes at the top include it.
 12. **Optional checks.** A short session without transcript consent: the transcript is empty

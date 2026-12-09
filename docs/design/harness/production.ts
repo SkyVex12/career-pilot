@@ -1,6 +1,9 @@
 // Fictional native status fixtures. No ADB process, screen, microphone, or live API is used.
+import { agentCatalogCommand } from "./agentCatalog";
+import type { McpProfile } from "../../../apps/desktop/src/agentMcpProfiles";
 import type { BackgroundStatus, DetectionStatus } from "../../../apps/desktop/src/BackgroundSettings";
 
+let mcpProfiles: McpProfile[] = [];
 const preferences: BackgroundStatus["preferences"] = {
   launch_at_login: false, keep_running: true, suggestions_paused: false,
   call_suggestions: true,
@@ -17,6 +20,15 @@ export function backgroundFixture(): BackgroundStatus {
 }
 
 export function productionCommand(command: string, args: Record<string, unknown>): unknown {
+  if (command.startsWith("agent_hub_")) return agentCatalogCommand(command, args);
+  if (command === "agent_mcp_list") return mcpProfiles;
+  if (command === "agent_mcp_save") {
+    if (!Array.isArray(args.profiles) || JSON.stringify(args.expected) !== JSON.stringify(mcpProfiles)) {
+      throw new Error("Saved servers changed. Reload servers and try again.");
+    }
+    mcpProfiles = args.profiles as McpProfile[];
+    return null;
+  }
   if (command === "background_status") return backgroundFixture();
   if (command === "background_set_preferences") {
     Object.assign(preferences, args.preferences);

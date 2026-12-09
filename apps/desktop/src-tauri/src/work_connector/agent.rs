@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Provider {
+pub(crate) enum Provider {
     Codex,
     Claude,
     Acp,
@@ -240,6 +240,8 @@ pub(super) async fn answer(
     launch: Option<crate::agent_hub::AgentLaunch>,
     behavior: String,
 ) -> Result<String, String> {
+    let diagnostics = crate::support_reports::recorder();
+    let attempt = async {
     request.settings.validate(provider)?;
     let settings = request.settings;
     let prompt = tokio::task::spawn_blocking(move || {
@@ -287,6 +289,11 @@ pub(super) async fn answer(
             super::stream::claude(&executable(provider)?, scratch.path(), prompt, &settings, &partial).await
         }
     }
+    }.await;
+    if let Err(error) = &attempt {
+        diagnostics.code(crate::support_reports::Code::Agent(super::provider_error::diagnostic_code(error)));
+    }
+    attempt
 }
 
 #[cfg(any(test, target_os = "macos"))]

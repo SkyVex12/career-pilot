@@ -1,67 +1,112 @@
-// The colour theme: the OS setting, or the user's override (Settings, General). The choice is kept
-// per computer in localStorage, which both windows share, so a change in one shows in the other
-// (the storage event). The resolved theme is set on <html data-theme> before the first paint.
-import { useEffect, useState } from "react";
+// All desktop windows share appearance preferences through their origin's localStorage.
+import { useSyncExternalStore } from "react";
+import { accentPalette, DEFAULT_ACCENT, normalizeAccent } from "./accent";
 
 export type ThemeChoice = "system" | "light" | "dark";
 export const THEME_KEY = "copilot.theme";
+export const ACCENT_KEY = "copilot.accent";
+const APPEARANCE_CHANGED = "copilot:appearance";
+
+function safeStorage(): Storage | null {
+  try { return window.localStorage; }
+  catch { return null; }
+}
 
 export function loadTheme(store: Pick<Storage, "getItem"> | null = safeStorage()): ThemeChoice {
   try {
-    const v = store?.getItem(THEME_KEY);
-    return v === "light" || v === "dark" ? v : "system";
-  } catch {
-    return "system";
-  }
+    const value = store?.getItem(THEME_KEY);
+    return value === "dark" || value === "light" ? value : "system";
+  } catch { return "system"; }
+}
+
+export function loadAccent(store: Pick<Storage, "getItem"> | null = safeStorage()): string {
+  try { return normalizeAccent(store?.getItem(ACCENT_KEY)) ?? DEFAULT_ACCENT; }
+  catch { return DEFAULT_ACCENT; }
 }
 
 export function resolveTheme(choice: ThemeChoice, systemDark: boolean): "light" | "dark" {
   return choice === "system" ? (systemDark ? "dark" : "light") : choice;
 }
 
-function safeStorage(): Storage | null {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
+// Retain the choice for this window when a private profile blocks browser storage.
+let transientTheme: ThemeChoice | undefined;
+let transientAccent: string | undefined;
+const currentTheme = () => transientTheme ?? loadTheme();
+const currentAccent = () => transientAccent ?? loadAccent();
+
+export function applyTheme(choice: ThemeChoice = currentTheme()): void {
+  const root = document.documentElement;
+  const resolved = resolveTheme(choice, window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false);
+  root.dataset.theme = resolved;
+  const accent = currentAccent();
+  const palette = accentPalette(accent, resolved);
+  for (const [key, color] of Object.entries(palette)) {
+    if (accent === DEFAULT_ACCENT) root.style.removeProperty(key);
+    else root.style.setProperty(key, color);
   }
 }
 
-function systemDark(): boolean {
-  return typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)").matches;
+function onStoredAppearance(event: StorageEvent) {
+  if (event.key !== null && event.key !== THEME_KEY && event.key !== ACCENT_KEY) return false;
+  if (event.storageArea && event.storageArea !== safeStorage()) return false;
+  if (event.key === null || event.key === THEME_KEY) transientTheme = undefined;
+  if (event.key === null || event.key === ACCENT_KEY) transientAccent = undefined;
+  return true;
 }
 
-export function applyTheme(choice: ThemeChoice = loadTheme()): void {
-  document.documentElement.dataset.theme = resolveTheme(choice, systemDark());
-}
-
-/** Applies the theme now and keeps it applied: OS changes, and changes made in the other window. */
-export function startTheme(): void {
+/** Apply before React renders, and follow the OS, other windows, or a cleared preference. */
+export function startTheme(): () => void {
   applyTheme();
-  window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", () => applyTheme());
-  window.addEventListener("storage", (e) => {
-    if (e.key === THEME_KEY) applyTheme();
-  });
+  const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+  const update = () => applyTheme();
+  const onStorage = (event: StorageEvent) => { if (onStoredAppearance(event)) update(); };
+  media?.addEventListener?.("change", update);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    media?.removeEventListener?.("change", update);
+    window.removeEventListener("storage", onStorage);
+  };
 }
 
-export function useTheme(): [ThemeChoice, (c: ThemeChoice) => void] {
-  const [choice, setChoice] = useState<ThemeChoice>(() => loadTheme());
-  useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === THEME_KEY) setChoice(loadTheme());
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
-  const set = (c: ThemeChoice) => {
-    setChoice(c);
-    try {
-      if (c === "system") window.localStorage.removeItem(THEME_KEY);
-      else window.localStorage.setItem(THEME_KEY, c);
-    } catch {
-      // a convenience only
-    }
-    applyTheme(c);
+function subscribe(listener: () => void) {
+  const onStorage = (event: StorageEvent) => { if (onStoredAppearance(event)) listener(); };
+  window.addEventListener("storage", onStorage);
+  window.addEventListener(APPEARANCE_CHANGED, listener);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener(APPEARANCE_CHANGED, listener);
   };
-  return [choice, set];
+}
+
+function changed() {
+  applyTheme();
+  window.dispatchEvent(new Event(APPEARANCE_CHANGED));
+}
+
+function setTheme(choice: ThemeChoice) {
+  try {
+    if (choice === "system") window.localStorage.removeItem(THEME_KEY);
+    else window.localStorage.setItem(THEME_KEY, choice);
+    transientTheme = undefined;
+  } catch { transientTheme = choice; }
+  changed();
+}
+
+export function setAccent(input: string): void {
+  const color = normalizeAccent(input);
+  if (!color) return;
+  try {
+    if (color === DEFAULT_ACCENT) window.localStorage.removeItem(ACCENT_KEY);
+    else window.localStorage.setItem(ACCENT_KEY, color);
+    transientAccent = undefined;
+  } catch { transientAccent = color; }
+  changed();
+}
+
+export function useTheme(): [ThemeChoice, (next: ThemeChoice) => void] {
+  return [useSyncExternalStore(subscribe, currentTheme, currentTheme), setTheme];
+}
+
+export function useAccent(): [string, (next: string) => void] {
+  return [useSyncExternalStore(subscribe, currentAccent, currentAccent), setAccent];
 }

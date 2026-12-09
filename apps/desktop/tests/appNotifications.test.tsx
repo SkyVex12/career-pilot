@@ -101,28 +101,19 @@ it("ignores a retry rejection after a newer ready event", async () => {
   expect(screen.queryByRole("region", { name: "Server unavailable" })).not.toBeInTheDocument();
 });
 
-it("does not reopen dismissed download notices for each progress tick, and blocks restart during calls", async () => {
-  const { rerender } = render(<UpdateNotification update={{ state: "downloading", version: "1.2.3", percent: 5 }} running={false} />);
-  fireEvent.click(screen.getByRole("button", { name: "Dismiss app update notification" }));
-  rerender(<UpdateNotification update={{ state: "downloading", version: "1.2.3", percent: 60 }} running={false} />);
+it("keeps active releases in the title bar and reports completed or failed updates once", async () => {
+  const retry = vi.fn();
+  const check = { busy: false, error: null, start: retry };
+  const { rerender } = render(<UpdateNotification update={{ state: "downloading", version: "1.2.3", percent: 5 }} check={check} />);
   expect(screen.queryByRole("region", { name: "App update" })).not.toBeInTheDocument();
-  const ready = { state: "ready", version: "1.2.3", notes: null, auto: false, install_in_s: null } as const;
-  rerender(<UpdateNotification update={ready} running />);
-  expect(await screen.findByRole("button", { name: "Update and restart" })).toBeDisabled();
-  rerender(<UpdateNotification update={ready} running={false} />);
-  ipc.handle("install_update", () => { throw "Installer unavailable"; });
-  fireEvent.click(screen.getByRole("button", { name: "Update and restart" }));
-  expect(await screen.findByText("Installer unavailable")).toBeVisible();
-  expect(ipc.calls.filter(c => c.cmd === "install_update")).toHaveLength(1);
-});
-
-it("shows CoRuby progress again when a dismissed download starts installing", async () => {
-  const { rerender } = render(<UpdateNotification update={{ state: "downloading", version: "1.2.3", percent: 90 }} running={false} />);
+  rerender(<UpdateNotification update={{ state: "updated", version: "1.2.3" }} check={check} />);
+  expect(await screen.findByRole("status")).toHaveTextContent("Updated to version 1.2.3.");
   fireEvent.click(screen.getByRole("button", { name: "Dismiss app update notification" }));
-  rerender(<UpdateNotification update={{ state: "installing", version: "1.2.3" }} running={false} />);
-  expect(await screen.findByRole("region", { name: "App update" })).toHaveTextContent("Updating to 1.2.3… CoRuby will restart shortly.");
-  expect(screen.getByRole("progressbar", { name: "App update progress" })).not.toHaveAttribute("aria-valuenow");
-  expect(screen.queryByRole("button", { name: /restart/i })).not.toBeInTheDocument();
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  rerender(<UpdateNotification update={{ state: "failed", message: "Download failed" }} check={check} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Download failed");
+  fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+  expect(retry).toHaveBeenCalledOnce();
 });
 
 it("keeps an explicit Exit failure actionable in the foreground while notifications are quiet", async () => {

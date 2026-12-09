@@ -1,4 +1,6 @@
 import React from "react";
+import { installUiDiagnostics, recordUiFailure } from "./diagnosticEvents";
+import { WindowErrorBoundary, WindowRecovery } from "./WindowRecovery";
 import { installWindowDragging } from "./windowDrag";
 import { installClickThroughRegions } from "./clickThroughRegions";
 import ReactDOM from "react-dom/client";
@@ -19,7 +21,12 @@ import "./redesign.css";
 const isSuggestion = new URLSearchParams(window.location.search).has("call-suggestion");
 const isOverlay = window.location.hash === "#overlay";
 document.documentElement.dataset.window = isSuggestion ? "suggestion" : isOverlay ? "overlay" : "main";
-startTheme();
+if (inTauri) {
+  const uninstall = installUiDiagnostics();
+  if (import.meta.hot) import.meta.hot.dispose(uninstall);
+}
+const stopTheme = startTheme();
+if (import.meta.hot) import.meta.hot.dispose(stopTheme);
 const stopScrollAffordances = installScrollAffordances();
 if (import.meta.hot) import.meta.hot.dispose(stopScrollAffordances);
 
@@ -68,9 +75,13 @@ async function loadWindow() {
   return <App settingsStore={settings} />;
 }
 
-const content = await loadWindow();
+const workspace = !isSuggestion && !isOverlay;
+const content = await loadWindow().catch(error => {
+  recordUiFailure("window_load_failed", error);
+  return <WindowRecovery workspace={workspace} />;
+});
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    {content}
+    <WindowErrorBoundary workspace={workspace}>{content}</WindowErrorBoundary>
   </React.StrictMode>,
 );

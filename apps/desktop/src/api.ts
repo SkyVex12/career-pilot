@@ -1,7 +1,7 @@
 // Commands and events of the Rust core (apps/desktop/src-tauri/src/lib.rs). The UI only
 // renders: audio, the gateway connection, the Copilot API client and settings storage all
 // live in Rust. `rest` below is the API (ARCHITECTURE.md, "REST API") through `api_call`.
-import { invoke } from "@tauri-apps/api/core";
+import { Channel as IpcChannel, invoke } from "@tauri-apps/api/core";
 import type { CodeSent } from "./emailCode";
 import { applicationResumeLabels, importedResumeLabel } from "./resumeLabels";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -445,7 +445,7 @@ export const api = {
   askNote: (noteId: string, text: string) => invoke<void>("ask_note", { noteId, text }),
   setSharing: (on: boolean) => invoke<void>("set_sharing", { on }),
   seatJoin: (sessionId: string, seatId: string) => invoke<void>("seat_join", { request: { session_id: sessionId, seat_id: seatId } }),
-  seatLeave: () => invoke<void>("seat_leave"),
+  seatLeave: (seatId: string) => invoke<void>("seat_leave", { seatId }),
   seatNote: (text: string) => invoke<string>("seat_note", { text }),
   // Guest seats' voice: what Windows says each output device is (the window plays voice).
   voiceDevices: () => invoke<VoiceDevice[]>("voice_devices"),
@@ -793,7 +793,7 @@ export interface SessionItem extends SessionJob {
   status: SessionStatus;
 }
 
-export type OutputKind = "summary" | "feedback" | "follow_up_email" | "standup_report";
+export type OutputKind = "summary" | "feedback" | "standup_report";
 
 export type HistorySession = SessionItem | (Omit<SessionItem, "mode"> & {
   mode: "mock_interview";
@@ -828,6 +828,7 @@ export interface HostSeat {
   email: string;
   status: "invited" | "accepted" | "admitted" | "declined" | "removed" | "expired" | "ended";
   capabilities: string[];
+  control_on_share?: boolean;
   created_at: string | null;
   accepted_at: string | null;
   admitted_at: string | null;
@@ -1123,7 +1124,71 @@ export function queryString(query: object): string {
   return parts.length ? `?${parts.join("&")}` : "";
 }
 
+export type SupportMessage = { role: "user" | "assistant"; content: string };
+export type SupportAnswer = { answer: string; sources: string[] };
+export type SupportHandoff = "bot" | "waiting" | "active";
+export type SupportImageMime = "image/jpeg" | "image/png" | "image/webp";
+export type SupportChatMessage = {
+  id: string;
+  role: "user" | "assistant" | "staff" | "system";
+  text: string;
+  createdAt?: string;
+  authorName?: string;
+  authorAvatarUrl?: string;
+  image?: { id: string; mimeType: SupportImageMime; width: number; height: number };
+  sources?: { id?: string; title: string; url?: string; kind?: "action" }[];
+};
+export type SupportTicket = { id: string; subject: string };
+export type SupportHistory = {
+  conversationId: string | null;
+  messages: SupportChatMessage[];
+  handoff?: SupportHandoff;
+  staffTyping?: string | null;
+  updatedAt?: string | null;
+  tickets: SupportTicket[];
+  nextCursor: string | null;
+};
+export type SupportConversation = { id: string; title: string; preview?: string; updatedAt: string; isDefault?: boolean };
+export type SupportConversationPage = { conversations: SupportConversation[]; nextCursor: string | null };
+export type SupportPresence = { handoff: SupportHandoff; staffTyping: string | null; updatedAt: string | null };
+export type SupportChatTurn = {
+  text: string;
+  requestId: string;
+  conversationId?: string;
+  replyTo?: string;
+  image?: { data: string; mimeType: SupportImageMime };
+};
+export type SupportChatReply = {
+  conversationId: string;
+  messages: SupportChatMessage[];
+  handoff?: SupportHandoff;
+  ticket?: SupportTicket;
+  tickets?: SupportTicket[];
+};
+export type SupportProgress = { type: "status" | "delta"; text: string };
+
 export const rest = {
+  askSupport: (question: string, history: SupportMessage[], workspaceScope: WorkspaceRequestScope) =>
+    call<SupportAnswer>("POST", "/support/ask", { question, history }, { workspaceScope }),
+  supportSession: (workspaceScope: WorkspaceRequestScope, conversationId?: string | null, cursor?: string | null) =>
+    call<SupportHistory>("GET", "/support/session" + queryString({ conversationId, cursor }), undefined, { workspaceScope, refresh: true }),
+  supportConversations: (workspaceScope: WorkspaceRequestScope, cursor?: string | null) =>
+    call<SupportConversationPage>("GET", "/support/conversations" + queryString({ cursor }), undefined, { workspaceScope, refresh: true }),
+  createSupportConversation: (workspaceScope: WorkspaceRequestScope, conversationId: string) =>
+    call<SupportHistory>("POST", "/support/conversations", { conversationId }, { workspaceScope }),
+  sendSupportMessage: (workspaceScope: WorkspaceRequestScope, body: SupportChatTurn, onProgress?: (event: SupportProgress) => void) => {
+    if (!onProgress) return call<SupportChatReply>("POST", "/support/messages", body, { workspaceScope });
+    const supportProgress = new IpcChannel<SupportProgress>(onProgress);
+    return invoke<SupportChatReply>("api_call", { method: "POST", path: "/support/messages", body, workspaceScope, supportProgress });
+  },
+  supportTyping: (workspaceScope: WorkspaceRequestScope, conversationId: string, typing: boolean) =>
+    call<{ ok: true }>("POST", "/support/typing", { conversationId, typing }, { workspaceScope, wake: false }),
+  supportPresence: (workspaceScope: WorkspaceRequestScope, conversationId: string) =>
+    call<SupportPresence>("GET", "/support/typing" + queryString({ conversationId }), undefined, { workspaceScope, ...POLL_READ }),
+  supportImage: (workspaceScope: WorkspaceRequestScope, id: string) =>
+    call<{ dataUrl: string }>("GET", "/support/image" + queryString({ id }), undefined, { workspaceScope, refresh: true }),
+  supportGreeting: (workspaceScope: WorkspaceRequestScope) =>
+    call<{ hasChatted: boolean }>("GET", "/support/greeting", undefined, { workspaceScope, ...POLL_READ }),
   wallet: (accountScope: string, policy?: ReadPolicy) =>
     call<AccountWallet>("GET", "/usage/wallet", undefined, { ...policy, accountScope, refresh: true }),
   me: (accountScope?: string) => call<Me>("GET", "/me", undefined, accountScope ? { accountScope } : undefined),
@@ -1244,18 +1309,20 @@ export const rest = {
   replay: (id: string, policy?: ReadPolicy) => call<Replay>("GET", `/sessions/${id}/replay`, undefined, policy),
   deleteSession: (id: string) => call<null>("DELETE", `/sessions/${id}`),
   /** Invite with what the guest may do besides watching (`view` is always included). */
-  inviteGuest: (sessionId: string, email: string, capabilities: string[]) =>
-    call<{ status: string }>("POST", `/sessions/${sessionId}/seats`, { email, capabilities: ["view", ...capabilities.filter((c) => c !== "view")] }),
+  inviteGuest: (sessionId: string, email: string, capabilities: string[], controlOnShare = false) =>
+    call<{ status: string }>("POST", `/sessions/${sessionId}/seats`, { email, capabilities: ["view", ...capabilities.filter((c) => c !== "view")], ...(controlOnShare && capabilities.includes("device.control") && { control_on_share: true }) }),
+  checkInvitedControl: (sessionId: string, seatId: string) =>
+    call<{ valid_for_ms: number }>("POST", `/sessions/${sessionId}/seats/${seatId}/control-check`),
   /** The call's seats, and whether this server can carry guests' voice and the host's screen. */
   seatsOf: (sessionId: string) => call<{ seats: HostSeat[]; voice?: boolean; screen?: boolean }>("GET", `/sessions/${sessionId}/seats`),
   admitGuest: (sessionId: string, seatId: string) => call<HostSeat>("PATCH", `/sessions/${sessionId}/seats/${seatId}`, { admit: true }),
-  setGuestCapabilities: (sessionId: string, seatId: string, capabilities: string[], expectedCapabilities?: string[]) =>
-    call<HostSeat>("PATCH", `/sessions/${sessionId}/seats/${seatId}`, { capabilities, ...(expectedCapabilities ? { expected_capabilities: expectedCapabilities } : {}) }),
+  setGuestCapabilities: (sessionId: string, seatId: string, capabilities: string[], expectedCapabilities?: string[], controlOnShare?: boolean) =>
+    call<HostSeat>("PATCH", `/sessions/${sessionId}/seats/${seatId}`, { capabilities, ...(expectedCapabilities ? { expected_capabilities: expectedCapabilities } : {}), ...(controlOnShare !== undefined && { control_on_share: controlOnShare }) }),
   removeGuest: (sessionId: string, seatId: string) => call<null>("DELETE", `/sessions/${sessionId}/seats/${seatId}`),
   hostVoice: (sessionId: string) => call<{ url: string; token: string }>("POST", `/sessions/${sessionId}/voice`),
   guestVoice: (seatId: string) => call<{ url: string; token: string }>("POST", `/seats/${seatId}/voice`),
   hostScreen: (sessionId: string) => call<{ url: string; token: string }>("POST", `/sessions/${sessionId}/screen`),
-  guestScreen: (seatId: string) => call<{ url: string; token: string; control: boolean }>("POST", `/seats/${seatId}/screen`),
+  guestScreen: (seatId: string) => call<{ url: string; token: string; control: boolean; can_request_control?: boolean; control_on_share?: boolean }>("POST", `/seats/${seatId}/screen`),
   mySeats: () => call<{ seats: MySeat[] }>("GET", "/seats", undefined, POLL_READ),
   acceptSeat: (seatId: string) => call<{ status: string }>("POST", `/seats/${seatId}/accept`),
   declineSeat: (seatId: string) => call<{ status: string }>("POST", `/seats/${seatId}/decline`),

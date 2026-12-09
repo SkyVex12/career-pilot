@@ -9,21 +9,18 @@ pub struct Source {
     #[serde(skip_serializing_if = "Option::is_none")]
     monitor_id: Option<String>,
 }
-#[derive(Serialize)]
-pub struct Frame {
-    sequence: u64,
-    width: u32,
-    height: u32,
-    data: String,
-    error: Option<String>,
-}
 
 #[tauri::command]
-pub async fn native_screen_sources() -> Result<Vec<Source>, String> {
+pub async fn native_screen_sources(displays_only: Option<bool>) -> Result<Vec<Source>, String> {
     #[cfg(any(windows, target_os = "macos"))]
-    return tauri::async_runtime::spawn_blocking(native::sources).await.map_err(|e| e.to_string())?;
+    return tauri::async_runtime::spawn_blocking(move || native::sources(displays_only.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())?;
     #[cfg(not(any(windows, target_os = "macos")))]
-    Err("Native screen capture is unavailable on this platform.".into())
+    {
+        let _ = displays_only;
+        Err("Native screen capture is unavailable on this platform.".into())
+    }
 }
 #[tauri::command]
 pub async fn native_screen_thumbnail(
@@ -73,9 +70,9 @@ pub enum CapturePurpose {
     Recording,
 }
 
-// Recording traffic stays binary through the Tauri bridge. No data URL or JSON string per frame.
+// The webview receives the newest compressed frame in a single binary IPC response.
 #[cfg(any(windows, target_os = "macos"))]
-fn recording_packet(
+fn frame_packet(
     sequence: u64,
     width: u32,
     height: u32,
@@ -140,9 +137,9 @@ pub fn native_screen_frame(
     window: tauri::WebviewWindow,
     token: u64,
     after: u64,
-) -> Result<Option<Frame>, String> {
+) -> Result<tauri::ipc::Response, String> {
     #[cfg(any(windows, target_os = "macos"))]
-    return native::frame(window.label(), token, after);
+    return native::frame(window.label(), token, after).map(tauri::ipc::Response::new);
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (window, token, after);
@@ -189,7 +186,6 @@ mod native;
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
-    use base64::Engine;
     use std::{
         ffi::{CStr, c_char, c_void},
         sync::{
@@ -292,7 +288,7 @@ mod native {
         super::mac_snapshot(id, window, true)
     }
 
-    pub fn sources() -> Result<Vec<Source>, String> {
+    pub fn sources(displays_only: bool) -> Result<Vec<Source>, String> {
         if !unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
             return Err("Allow CoRuby in System Settings > Privacy & Security > Screen Recording, then reopen the app.".into());
         }
@@ -314,6 +310,9 @@ mod native {
                 })
             })
             .collect();
+        if displays_only {
+            return Ok(sources);
+        }
         for w in xcap::Window::all().map_err(|e| e.to_string())? {
             if w.pid().ok() == Some(std::process::id()) || w.is_minimized().unwrap_or(true) {
                 continue;
@@ -376,42 +375,27 @@ mod native {
         });
         Ok(token)
     }
-    pub fn frame(owner: &str, token: u64, after: u64) -> Result<Option<Frame>, String> {
-        let mut running = RUNNING.lock().unwrap();
-        let running = running
-            .as_mut()
-            .filter(|r| r.token == token && r.owner == owner && r.purpose == CapturePurpose::Sharing)
-            .ok_or("Screen sharing has stopped.")?;
-        running.last_read = Instant::now();
-        let latest = LATEST.lock().unwrap();
-        let Some(value) = latest.as_ref().filter(|v| v.sequence > after || v.error.is_some()) else {
-            return Ok(None);
-        };
-        Ok(Some(Frame {
-            sequence: value.sequence,
-            width: value.width,
-            height: value.height,
-            data: base64::engine::general_purpose::STANDARD.encode(&value.data),
-            error: value.error.clone(),
-        }))
+    pub fn frame(owner: &str, token: u64, after: u64) -> Result<Vec<u8>, String> {
+        read_frame(owner, token, after, CapturePurpose::Sharing)
     }
     pub fn recording_frame(owner: &str, token: u64, after: u64) -> Result<Vec<u8>, String> {
+        read_frame(owner, token, after, CapturePurpose::Recording)
+    }
+    fn read_frame(owner: &str, token: u64, after: u64, purpose: CapturePurpose) -> Result<Vec<u8>, String> {
+        let ended = if purpose == CapturePurpose::Recording {
+            "Screen recording has stopped."
+        } else {
+            "Screen sharing has stopped."
+        };
         let mut active = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
         let active = active
             .as_mut()
-            .filter(|r| r.owner == owner && r.token == token && r.purpose == CapturePurpose::Recording)
-            .ok_or("Screen recording has stopped.")?;
+            .filter(|r| r.owner == owner && r.token == token && r.purpose == purpose)
+            .ok_or(ended)?;
         active.last_read = Instant::now();
         let latest = LATEST.lock().map_err(|_| "Screen frame is unavailable.")?;
-        let value = latest.as_ref().filter(|v| v.token == token).ok_or("Screen recording has stopped.")?;
-        recording_packet(
-            value.sequence,
-            value.width,
-            value.height,
-            &value.data,
-            after,
-            value.error.as_deref(),
-        )
+        let value = latest.as_ref().filter(|v| v.token == token).ok_or(ended)?;
+        frame_packet(value.sequence, value.width, value.height, &value.data, after, value.error.as_deref())
     }
     pub fn quality(owner: &str, token: u64, height: u32) -> Result<(), String> {
         let running = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
@@ -452,7 +436,7 @@ mod native {
         #[ignore = "requires a physical display and an existing macOS Screen Recording grant"]
         fn selected_display_returns_a_bounded_jpeg() {
             assert!(unsafe { CGPreflightScreenCaptureAccess() }, "Grant Screen Recording before this test");
-            let display = sources().unwrap().into_iter().find(|item| item.kind == "monitor").unwrap();
+            let display = sources(true).unwrap().into_iter().find(|item| item.kind == "monitor").unwrap();
             let data = source_preview(display.kind, display.id).unwrap();
             assert_eq!(image::guess_format(&data).unwrap(), image::ImageFormat::Jpeg);
             let preview = image::load_from_memory(&data).unwrap();
@@ -509,14 +493,14 @@ mod packet_tests {
 
     #[test]
     fn sends_only_new_recording_frames_with_little_endian_metadata() {
-        let frame = recording_packet(0x100000042, 2560, 1440, &[0xff, 0xd8], 0, None).unwrap();
+        let frame = frame_packet(0x100000042, 2560, 1440, &[0xff, 0xd8], 0, None).unwrap();
         assert_eq!(&frame[..8], &0x100000042u64.to_le_bytes());
         assert_eq!(&frame[8..12], &2560u32.to_le_bytes());
         assert_eq!(&frame[12..16], &1440u32.to_le_bytes());
         assert_eq!(&frame[16..], &[0xff, 0xd8]);
-        assert!(recording_packet(8, 2560, 1440, &[123], 8, None).unwrap().is_empty());
+        assert!(frame_packet(8, 2560, 1440, &[123], 8, None).unwrap().is_empty());
         assert_eq!(
-            recording_packet(8, 2560, 1440, &[123], 8, Some("Display disconnected")).unwrap_err(),
+            frame_packet(8, 2560, 1440, &[123], 8, Some("Display disconnected")).unwrap_err(),
             "Display disconnected"
         );
     }

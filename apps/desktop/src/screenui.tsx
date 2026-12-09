@@ -2,15 +2,16 @@
 //
 // The host's side: "Your screen" in the guest panel (Share screen, Stop sharing, Stop control),
 // and chips in the overlay's header while the screen is shared and while a guest controls it,
-// so the host always knows and is one click (or Ctrl+Alt+End) from stopping it. A guest with
-// Control permission alone never starts input: the named host prompt must be approved.
+// so the host always knows and is one click (or Ctrl+Alt+End) from stopping it. Invited
+// controllers use a scoped host grant. Other guests can request manual approval.
 // Stop releases input and removes the Control capability.
 // The guest's side: the host's screen on the Call screen while watching, full screen on a
 // click; with Control, their mouse and keys on the picture go to the host's computer, Stop
-// controlling gives it back; every later request needs fresh approval.
+// controlling gives it back until the guest asks or takes control again.
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject } from "react";
 import type { RemoteTrack } from "livekit-client";
 import { api, inTauri, rest } from "./api";
+import { isMac, isWindows } from "./platform";
 import {
   GUEST_OFF,
   CONTROL_REQUEST_MS,
@@ -28,6 +29,7 @@ import {
   readStats,
   screenControllers,
   shareScreen,
+  switchSharedDisplay,
   stopScreen,
   type GuestScreenState,
   type InputEvent,
@@ -147,7 +149,9 @@ function ControlDecision({ s, request, controller }: { s: SessionView; request: 
  * who controls, and the one thing to do about it. */
 export function HostScreenSection({ s }: { s: SessionView }) {
   const viewers = screenViewers(s);
-  const controllers = screenControllersOf(s);
+  const controlInvited = s.seats.some(seat => ["invited", "accepted", "admitted"].includes(seat.status)
+    && seat.capabilities.includes("device.control"));
+  const displaysOnly = controlInvited && (isWindows() || isMac());
   const status = useScreenStatus(s.running);
   const [error, setError] = useState<string | null>(null);
   if (!s.sessionId) return null;
@@ -171,12 +175,17 @@ export function HostScreenSection({ s }: { s: SessionView }) {
           title={viewers.length ? audience : undefined}>{audience}</span>
       </div>
       <Button size="sm" variant={on ? "danger" : "secondary"} disabled={status.host === "starting" || (!on && viewers.length === 0)}
-        onClick={() => void action(on ? stopScreen : () => shareScreen(sid))}>
-        {on ? "Stop sharing" : status.host === "starting" ? "Choosing…" : "Share screen"}
+        onClick={() => void action(on ? () => stopScreen(sid) : () => shareScreen(sid, displaysOnly))}>
+        {on ? "Stop sharing" : status.host === "starting" ? "Choosing…" : displaysOnly ? "Share display" : "Share screen"}
       </Button>
     </div>
     {status.controller && <div className="host-control-status"><Icon name="mouse" size={15} /><span><strong>{status.controller.name} has control</strong><small>{STOP_CONTROL_KEY} to stop anytime</small></span><Button size="sm" variant="danger" onClick={() => void action(endControl)}>Stop control</Button></div>}
-    {on && controllers.length > 0 && !whole && <p className="host-screen-detail">Remote control needs an entire display. Stop sharing to choose a display.</p>}
+    {displaysOnly && !on && <p className="host-screen-detail">Choose an entire display to use remote control.</p>}
+    {on && displaysOnly && !whole && <div className="host-control-status">
+      <span>This window is shared for viewing. Choose a display for remote control.</span>
+      <Button size="sm" onClick={() => void action(() => switchSharedDisplay(sid))}>Switch to display</Button>
+    </div>}
+    {controlInvited && !displaysOnly && <p className="host-screen-detail">You can share for viewing here. Remote control is available in the Windows and macOS desktop apps.</p>}
     {asking && <div className="host-control-status"><span>{asking.name} requests control. Respond to the approval prompt.</span></div>}
     {(status.error || error) && <p role="alert" className="ui-field-error">{error || status.error}</p>}
   </section>;
@@ -405,13 +414,16 @@ export function GuestScreenView({ s, active = true, window: viewerWindow = "main
     else throw new Error("Full screen is unavailable. Maximize the CoRuby window to enlarge the shared screen.");
   });
   const status = !allowed ? "No screen access" : viewer.elsewhere ? "Open in another window" : controlling ? "You have control" : watching ? "Viewing" : state.state === "off" && state.error ? "Disconnected" : state.state === "connecting" || !viewer.owns ? "Connecting" : "Waiting for screen";
+  const controlHint = state.display === false ? "Shared window · view only" : state.invitedControl
+    ? (state.asked ? "Connecting to the shared display" : "Your invitation includes remote control")
+    : (state.asked ? "Waiting for host approval" : "View only · request control when needed");
   return <section ref={desktop} className={cx("screen-view remote-desktop", controlling && "is-controlling")} aria-label={`${host}'s screen`}>
     <header className="remote-toolbar">
-      <div className="remote-title"><Icon name="monitor" size={17} /><strong>{host}’s screen</strong><span className={cx("remote-status", watching && "is-live", controlling && "is-control")}>{status}</span></div>
+      <div className="remote-title"><strong>{host}’s screen</strong><span className={cx("remote-status", watching && "is-live", controlling && "is-control")}>{status}</span></div>
       <div className="remote-actions">
         {watching && <label className="remote-resolution">Quality<Select aria-label="Screen resolution" value={state.quality ?? "1080p"} onChange={e => void action(() => guest?.setQuality(e.target.value as ScreenQuality))}>{Object.keys(SCREEN_QUALITIES).map(q => <option key={q} value={q}>{q === "2160p" ? "4K · 2160p" : q}</option>)}</Select></label>}
         {watching && <Button size="sm" variant="ghost" onClick={() => setZoom(v => v === "fit" ? "actual" : "fit")}>{zoom === "fit" ? "100% size" : "Fit screen"}</Button>}
-        {watching && state.control && !controlling && <Button size="sm" onClick={() => void action(() => state.asked ? guest?.release() : guest?.ask())}><Icon name="mouse" size={14} />{state.asked ? "Cancel request" : "Request control"}</Button>}
+        {watching && state.control && state.display !== false && !controlling && <Button size="sm" onClick={() => void action(() => state.asked ? guest?.release() : guest?.ask())}><Icon name="mouse" size={14} />{state.asked ? "Cancel" : state.invitedControl && state.display ? "Take control" : "Request control"}</Button>}
         {controlling && <Button size="sm" variant="danger" onClick={() => void action(() => guest?.release())}>Release control</Button>}
         {(watching || full) && <Button size="sm" variant="ghost" onClick={() => void fullscreen()}><Icon name={full ? "compact" : "expand"} size={14} />{full ? "Exit full screen" : "Full screen"}</Button>}
       </div>
@@ -425,7 +437,7 @@ export function GuestScreenView({ s, active = true, window: viewerWindow = "main
         {viewer.owns && state.error && <Button size="sm" onClick={() => setAttempt(value => value + 1)}>Reconnect screen</Button>}
       </div>}
     </div>
-    <footer className="remote-footer"><span>{controlling ? `Click the screen to use mouse and keyboard · ${STOP_CONTROL_KEY} releases control` : watching ? (state.asked ? "Waiting for host approval" : "View only | request control when needed") : "Your notes and voice remain available below"}</span>{watching && stats && <span className="remote-quality" title={statsLine(stats)}>{dimensions.width > 0 ? `${dimensions.width} × ${dimensions.height}` : "Connected"}{stats.fps !== null ? ` · ${stats.fps} fps` : ""}{stats.networkMs !== null ? ` · ${stats.networkMs} ms` : ""}</span>}</footer>
+    <footer className="remote-footer"><span>{controlling ? `Click the screen to use mouse and keyboard · ${STOP_CONTROL_KEY} releases control` : watching ? controlHint : "Your notes and voice remain available below"}</span>{watching && stats && <span className="remote-quality" title={statsLine(stats)}>{dimensions.width > 0 ? `${dimensions.width} × ${dimensions.height}` : "Connected"}{stats.fps !== null ? ` · ${stats.fps} fps` : ""}{stats.networkMs !== null ? ` · ${stats.networkMs} ms` : ""}</span>}</footer>
     {(error || state.error || state.qualityError) && <Banner tone="danger">{error || state.error || state.qualityError}</Banner>}
   </section>;
 }

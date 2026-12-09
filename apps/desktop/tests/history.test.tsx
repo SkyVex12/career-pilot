@@ -187,21 +187,18 @@ describe("History list", () => {
     const tree = (active: boolean, scope = "account-a") => <ToastProvider><SessionNoteDrafts key={scope}><History active={active} running={false} liveId={null} onOpenLive={async () => {}} /></SessionNoteDrafts></ToastProvider>;
     const result = render(tree(true));
     await userEvent.click(await screen.findByRole("button", { name: /^Open Northwind technical/ }));
-    await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
-    await userEvent.type(screen.getByRole("textbox", { name: "Session notes" }), "Follow up next week");
+    await userEvent.type(await screen.findByRole("textbox", { name: "Session notes" }), "Follow up next week");
     result.rerender(tree(false));
     result.rerender(tree(true));
     expect(await screen.findByRole("heading", { name: "Session history" })).toHaveClass("ui-visually-hidden");
-    expect(screen.queryByRole("tab", { name: "Notes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: "Session review" })).not.toBeInTheDocument();
     await userEvent.click(await screen.findByRole("button", { name: /^Open Northwind technical/ }));
-    await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
-    expect(screen.getByRole("textbox", { name: "Session notes" })).toHaveValue("Follow up next week");
+    expect(await screen.findByRole("textbox", { name: "Session notes" })).toHaveValue("Follow up next week");
     expect(ipc.apiCalls().some(c => c.method === "PUT")).toBe(false);
     // Drafts never cross an account/profile boundary.
     result.rerender(tree(true, "account-b"));
     await userEvent.click(await screen.findByRole("button", { name: /^Open Northwind technical/ }));
-    await userEvent.click(await screen.findByRole("tab", { name: "Notes" }));
-    expect(screen.getByRole("textbox", { name: "Session notes" })).toHaveValue("");
+    expect(await screen.findByRole("textbox", { name: "Session notes" })).toHaveValue("");
   });
 
   it("loading: a skeleton in the list's place", () => {
@@ -701,7 +698,7 @@ describe("A call's detail", () => {
     ...call("s1", "interview", "Northwind technical"),
     questions: 6,
     notes: "",
-    outputs: { summary: "Summary text.", follow_up_email: "Hi Jordan," },
+    outputs: { summary: "Summary text.", feedback: "Feedback text." },
     ...over,
   });
 
@@ -768,8 +765,9 @@ describe("A call's detail", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Ending the session…");
   });
 
-  it("ready: outputs, then Replay and Transcript tabs", async () => {
-    ipc.api("GET", /^\/sessions\/s1$/, () => ready());
+  it("shows supported review tabs for a session that includes a legacy email draft", async () => {
+    const saved = ready();
+    ipc.api("GET", /^\/sessions\/s1$/, () => ({ ...saved, outputs: { ...saved.outputs, follow_up_email: "Hi Jordan," } }));
     ipc.api("GET", /^\/sessions\/s1\/replay$/, () => ({
       session_id: "s1",
       stored: true,
@@ -785,8 +783,9 @@ describe("A call's detail", () => {
     expect(await screen.findByText("Summary text.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
     expect(screen.queryByText("Hi Jordan,")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("tab", { name: "Follow-up" }));
-    expect(screen.getByText("Hi Jordan,")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /follow.up/i })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Feedback" }));
+    expect(screen.getByText("Feedback text.")).toBeInTheDocument();
     expect(screen.queryByText("Summary text.")).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("tab", { name: "Transcript" }));
     expect(await screen.findByText("Tell me about an outage.")).toBeInTheDocument();
@@ -828,12 +827,12 @@ describe("A call's detail", () => {
     expect(within(panel).queryByRole("button", { name: "Copy" })).toBeNull();
   });
 
-  it.each(["success", "refused", "throws"])("handles clipboard fallback %s without leaving an editor or losing focus", async result => {
+  it.each(["success", "refused", "throws"])("handles clipboard fallback %s without leaving a temporary editor or losing focus", async result => {
     const user = userEvent.setup();
     const write = vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("Unavailable"));
     const previous = Object.getOwnPropertyDescriptor(document, "execCommand");
     const fallback = vi.fn(() => {
-      expect(document.querySelector("textarea")?.value).toBe("Summary text.");
+      expect(document.querySelector<HTMLTextAreaElement>("textarea[readonly]")?.value).toBe("Summary text.");
       if (result === "throws") throw new Error("Blocked");
       return result === "success";
     });
@@ -844,7 +843,8 @@ describe("A call's detail", () => {
       const copy = await screen.findByRole("button", { name: "Copy" });
       await user.click(copy);
       expect(fallback).toHaveBeenCalledWith("copy");
-      expect(document.querySelector("textarea")).toBeNull();
+      expect(document.querySelector("textarea[readonly]")).toBeNull();
+      expect(screen.getByRole("textbox", { name: "Session notes" })).toHaveValue("");
       expect(copy).toHaveFocus();
       if (result === "success") expect(await screen.findByText("Copied")).toBeVisible();
       else {
@@ -867,17 +867,19 @@ describe("A call's detail", () => {
     expect(ipc.apiCalls().some((c) => c.path.endsWith("/replay"))).toBe(false);
   });
 
-  it("notes survive tab changes, save, reload, and discard without storing a transcript", async () => {
+  it("edits notes in Summary and preserves the draft across tab changes, save, reload and discard", async () => {
     let saved = "Original note";
     ipc.api("GET", /^\/sessions\/s1$/, () => ready({ store_transcript: false, notes: saved }));
     ipc.api("PUT", /^\/sessions\/s1\/notes$/, (_path, body) => ({ notes: saved = (body as { text: string }).text }));
     const view = render(<SessionDetail sessionId="s1" />);
     await screen.findByText("Summary text.");
-    await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    expect(screen.getByLabelText("Session notes")).toHaveValue("Original note");
+    const summary = screen.getByRole("tabpanel", { name: "Summary" });
+    expect(screen.queryByRole("tab", { name: "Notes" })).not.toBeInTheDocument();
+    expect(within(summary).getByRole("textbox", { name: "Session notes" })).toHaveValue("Original note");
     await userEvent.type(screen.getByLabelText("Session notes"), " + follow up");
+    await userEvent.click(screen.getByRole("tab", { name: "Feedback" }));
+    expect(screen.queryByRole("textbox", { name: "Session notes" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("tab", { name: "Summary" }));
-    await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
     expect(screen.getByLabelText("Session notes")).toHaveValue("Original note + follow up");
     await userEvent.click(screen.getByRole("button", { name: "Save notes" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Save notes" })).toBeDisabled());
@@ -888,8 +890,15 @@ describe("A call's detail", () => {
     view.unmount();
     render(<SessionDetail sessionId="s1" />);
     await screen.findByText("Summary text.");
-    await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
     expect(screen.getByLabelText("Session notes")).toHaveValue(saved);
+  });
+
+  it.each([{}, { feedback: "A follow-up point." }])("keeps notes in Summary when no written summary was generated (%j)", async outputs => {
+    ipc.api("GET", /^\/sessions\/s1$/, () => ready({ outputs, notes: "Saved reminder" }));
+    render(<SessionDetail sessionId="s1" />);
+    await userEvent.click(await screen.findByRole("tab", { name: "Summary" }));
+    const summary = screen.getByRole("tabpanel", { name: "Summary" });
+    expect(await within(summary).findByRole("textbox", { name: "Session notes" })).toHaveValue("Saved reminder");
   });
 
   it("failed note saves preserve the draft and Retry saves it", async () => {
@@ -901,7 +910,6 @@ describe("A call's detail", () => {
     });
     render(<SessionDetail sessionId="s1" />);
     await screen.findByText("Summary text.");
-    await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
     await userEvent.type(screen.getByLabelText("Session notes"), "Keep this draft");
     await userEvent.click(screen.getByRole("button", { name: "Save notes" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Connection lost");
@@ -919,6 +927,10 @@ describe("A call's detail", () => {
     expect(screen.queryByText("Keep the update short.")).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("tab", { name: "Feedback" }));
     expect(screen.getByText("Keep the update short.")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Summary" }));
+    const summary = screen.getByRole("tabpanel", { name: "Summary" });
+    expect(within(summary).getByText("Session summary")).toBeVisible();
+    expect(within(summary).getByRole("textbox", { name: "Session notes" })).toBeVisible();
   });
 
   it("returning to past calls confirms before discarding unsaved notes", async () => {
@@ -926,7 +938,6 @@ describe("A call's detail", () => {
     ipc.api("GET", /^\/sessions\/s1$/, () => ready({ store_transcript: false, notes: "" }));
     render(<SessionDetail sessionId="s1" onClose={() => { closed = true; }} />);
     await screen.findByText("Summary text.");
-    await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
     await userEvent.type(screen.getByLabelText("Session notes"), "Unsaved follow-up");
     await userEvent.click(screen.getByRole("button", { name: "← Session history" }));
     expect(closed).toBe(false);
@@ -942,12 +953,10 @@ describe("A call's detail", () => {
     ipc.api("GET", /^\/sessions\/s2$/, () => ready({ id: "s2", store_transcript: false, notes: "Second call", outputs: { summary: "Second summary" } }));
     const view = render(<SessionDetail sessionId="s1" />);
     await screen.findByText("Summary text.");
-    await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    await userEvent.type(screen.getByLabelText("Session notes"), " extra");
+    await userEvent.type(await screen.findByLabelText("Session notes"), " extra");
     view.rerender(<SessionDetail sessionId="s2" />);
     await screen.findByText("Second summary");
-    await userEvent.click(screen.getByRole("tab", { name: "Notes" }));
-    expect(screen.getByLabelText("Session notes")).toHaveValue("Second call");
+    expect(await screen.findByLabelText("Session notes")).toHaveValue("Second call");
   });
 
   it("delete asks first, then deletes", async () => {
@@ -990,7 +999,7 @@ describe("History accessibility", () => {
       return r.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
     };
     routes([call("s1", "interview", "Northwind technical"), call("s2", "standup", null, "processing", "e1")], "cursor");
-    ipc.api("GET", /^\/sessions\/s1$/, () => ({ ...call("s1", "interview", "Northwind technical"), questions: 6, outputs: { summary: "It went well.", follow_up_email: "Hi" } }) satisfies Detail);
+    ipc.api("GET", /^\/sessions\/s1$/, () => ({ ...call("s1", "interview", "Northwind technical"), questions: 6, outputs: { summary: "It went well.", feedback: "Clear answer." } }) satisfies Detail);
     ipc.api("GET", /^\/sessions\/s1\/replay$/, () => ({ session_id: "s1", stored: true, started_at: iso, segments: [], questions: [] }));
     view();
     await screen.findByRole("list", { name: "Session history" });
@@ -1008,5 +1017,5 @@ describe("History accessibility", () => {
     expect(await screen.findByRole("heading", { name: "No conversation was captured" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Add session notes" }));
-    expect(await screen.findByLabelText("Session notes")).toBeInTheDocument();
+    expect(within(screen.getByRole("tabpanel", { name: "Summary" })).getByRole("textbox", { name: "Session notes" })).toHaveFocus();
   });

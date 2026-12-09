@@ -46,7 +46,7 @@ from copilot_gateway.config import Settings as GatewaySettings
 from copilot_gateway.metering import ConnectedLiveMeter, LivePrice
 from copilot_gateway.router import build_router as gateway_router
 from copilot_gateway.session import Services as GatewayServices
-from copilot_gateway.store import GatewayStore, make_client
+from copilot_gateway.store import GatewayStore, make_blocking_client, make_client
 from copilot_gateway.testing import (
     GatewayServer,
     ProtocolClient,
@@ -164,23 +164,27 @@ async def world() -> AsyncIterator[World]:
     gateway_pool = await create_pool(as_role(url, "app_gateway"), 1, 3)
     gw_svc = GatewayServices(
         settings=gw_settings,
-        store=GatewayStore(make_client(gw_settings), gw_settings),
+        store=GatewayStore(
+            make_client(gw_settings), gw_settings, make_blocking_client(gw_settings)
+        ),
         jobs=queue,
         router=gateway_router(gw_settings, [ScriptedProvider("anthropic")]),
         verifier=verifier,
         stt_providers=[("text", lambda _: TextSTT(control, "text"))],
         pool=gateway_pool,
     )
-    async with GatewayServer(gw_svc) as gw:
-        try:
+    try:
+        async with GatewayServer(gw_svc) as gw:
             yield World(api, gw, ctx, queue, token)
-        finally:
-            await api.aclose()
-            for pool in (api_svc.pool, ctx.pool, ctx.system_pool, gateway_pool):
-                await pool.close()
-            await api_svc.valkey.aclose()
-            await ctx.valkey.aclose()
-            await db.__aexit__(None, None, None)
+    finally:
+        await api.aclose()
+        for pool in (api_svc.pool, ctx.pool, ctx.system_pool, gateway_pool):
+            await pool.close()
+        await gw_svc.store.client.aclose()
+        await gw_svc.store.blocking.aclose()
+        await api_svc.valkey.aclose()
+        await ctx.valkey.aclose()
+        await db.__aexit__(None, None, None)
 
 
 async def upload(w: World, kind: str, path: Path) -> str:
@@ -273,7 +277,7 @@ async def test_resume_to_interview_to_summary(world: World) -> None:
     assert detail["interview_id"] == interviews[0]["id"]
     assert detail["questions"] >= 2
     assert detail["outputs"]["summary"].startswith("A technical screen with Globex")
-    assert set(detail["outputs"]) == {"summary", "feedback", "follow_up_email"}
+    assert set(detail["outputs"]) == {"summary", "feedback"}
     transcript = (await w.api.get(f"/v1/sessions/{sid}/transcript", headers=w.headers)).json()
     channels = {s["channel"] for s in transcript["segments"]}
     assert channels == {"them", "me"}
@@ -281,6 +285,81 @@ async def test_resume_to_interview_to_summary(world: World) -> None:
     assert [s["id"] for s in sessions] == [sid]
     usage = (await w.api.get("/v1/usage", headers=w.headers)).json()
     assert usage["sessions"] == 1
+
+
+async def test_assistant_can_rejoin_until_the_host_ends_the_session(world: World) -> None:
+    guest_id = uuid.uuid4()
+    guest_token = f"token-{guest_id}"
+    email = f"{guest_id.hex}@example.com"
+    verifier = world.gateway.services.verifier
+    assert isinstance(verifier, StaticVerifier)
+    verifier.principals[guest_token] = Principal(guest_id, "Guest", None, email=email)
+    guest_headers = {"Authorization": f"Bearer {guest_token}"}
+    assert (await world.api.get("/v1/me", headers=guest_headers)).status_code == 200
+    host_account = (await world.api.get("/v1/me", headers=world.headers)).json()
+    minutes = await world.api.put(
+        f"/v1/admin/accounts/{host_account['id']}/minutes",
+        headers={"Authorization": "Bearer e2e-minute-admin"},
+        json={"assigned_minutes": 10},
+    )
+    assert minutes.status_code == 200, minutes.text
+
+    host = ProtocolClient(world.gateway_url, world.token)
+    await host.start(mode="interview", consent={"store_transcript": False})
+    sid = host.session_id
+    invitation = await world.api.post(
+        f"/v1/sessions/{sid}/seats", headers=world.headers, json={"email": email}
+    )
+    assert invitation.status_code == 202, invitation.text
+
+    async def invitations() -> list[dict[str, Any]]:
+        response = await world.api.get("/v1/seats", headers=guest_headers)
+        assert response.status_code == 200, response.text
+        return response.json()["seats"]
+
+    [seat] = await invitations()
+    assert (seat["session_id"], seat["status"]) == (sid, "admitted")
+
+    async def connect() -> ProtocolClient:
+        guest = ProtocolClient(world.gateway_url.replace("/v1/session", "/v1/seat"), guest_token)
+        await guest.connect()
+        await guest.send(
+            {
+                "type": "seat.join",
+                "session_id": sid,
+                "seat_id": seat["seat_id"],
+                "last_seq": 0,
+                "client_version": "test",
+            }
+        )
+        return guest
+
+    def host_sees(message: dict[str, Any], connected: bool) -> bool:
+        return message["type"] == "seats.update" and any(
+            row["seat_id"] == seat["seat_id"] and row.get("connected") is connected
+            for row in message["seats"]
+        )
+
+    first = await connect()
+    await first.wait_type("seat.ready", host_connected=True)
+    await host.wait(lambda message: host_sees(message, True))
+    since = len(host.messages)
+    await first.close()
+    assert await first.closed() == 1000
+    await host.wait(lambda message: host_sees(message, False), start=since)
+    assert await invitations() == [seat]
+    assert host.close_code is None
+
+    rejoined = await connect()
+    await rejoined.wait_type("seat.ready", seat_id=seat["seat_id"], host_connected=True)
+    await host.wait(lambda message: host_sees(message, True), start=since)
+    await host.send({"type": "session.end"})
+    assert await host.closed() == 1000
+    assert await rejoined.closed() == 1000
+    assert await invitations() == []
+    stale = await connect()
+    await stale.wait_type("error", code="seat_closed")
+    assert await stale.closed() == 4412
 
 
 async def test_connected_usage_survives_reconnect_and_history_deletion(

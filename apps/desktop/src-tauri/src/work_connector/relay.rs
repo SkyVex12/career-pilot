@@ -12,6 +12,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 pub(super) type Notice = Arc<Mutex<Option<String>>>;
+const REVOKED: &str = "Access to this project was revoked. Disconnect it to reconnect this folder.";
 
 pub(super) fn notice(slot: &Notice, value: Option<&str>) {
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = value.map(str::to_owned);
@@ -32,6 +33,8 @@ pub(super) fn client(version: &str) -> Result<Client, String> {
 struct Job {
     id: Uuid,
     lease_token: String,
+    #[serde(default)]
+    agent_id: Option<String>,
     #[serde(flatten)]
     request: agent::AgentQuestion,
 }
@@ -69,41 +72,79 @@ pub(super) async fn work(
     grant: Grant,
     info: Notice,
     retry: Arc<tokio::sync::Notify>,
-    read_profile: impl Fn(&str, agent::Provider, Option<&str>) -> Result<super::LocalProfile, String>
-    + Send
-    + Sync,
+    computer_owned: Arc<std::sync::atomic::AtomicBool>,
+    app: tauri::AppHandle,
 ) {
-    let profile = grant.agent_profile_id.clone().unwrap_or_else(|| grant.provider.name().to_string());
-    let pin = grant.launch_pin.clone();
-    work_with(http, grant, info, retry, |provider, folder, request, updates| {
-        let profile = read_profile(&profile, provider, pin.as_deref());
+    let host = app.clone();
+    let mode = computer_owned.clone();
+    let roster = move || {
+        let enabled = mode.load(std::sync::atomic::Ordering::Acquire);
+        let app = host.clone();
         async move {
-            let (launch, behavior) = profile?;
+            if !enabled {
+                return None;
+            }
+            let roster = tokio::task::spawn_blocking(move || crate::agent_hub::project_agents(&app, false))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            Some(roster)
+        }
+    };
+    let policy = grant.clone();
+    work_with(http, grant, info, retry, roster, move |agent_id, folder, request, updates| {
+        let mut policy = policy.clone();
+        policy.computer_owned = computer_owned.load(std::sync::atomic::Ordering::Acquire);
+        let app = app.clone();
+        async move {
+            let (provider, (launch, behavior)) = tokio::task::spawn_blocking(move || {
+                super::resolve_project_agent(&app, &policy, agent_id.as_deref())
+            })
+            .await
+            .map_err(|_| "Couldn't read the project computer’s agents.")??;
             agent::answer(provider, folder, request, updates, launch, behavior).await
         }
     })
     .await;
 }
 
-pub(super) async fn work_with<F, Fut>(
+pub(super) async fn work_with<F, Fut, R>(
     http: Client,
     grant: Grant,
     info: Notice,
     retry: Arc<tokio::sync::Notify>,
+    roster: impl Fn() -> R,
     answer_question: F,
 ) where
-    F: Fn(agent::Provider, std::path::PathBuf, agent::AgentQuestion, Publisher) -> Fut,
+    R: std::future::Future<Output = Option<crate::agent_hub::ProjectAgents>>,
+    F: Fn(Option<String>, std::path::PathBuf, agent::AgentQuestion, Publisher) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     let endpoint = format!("{}/work-connectors/{}", grant.api_base, grant.id);
     let mut delay = 2;
+    let mut probe_agent_list = Instant::now();
     loop {
-        let response = http
-            .post(format!("{endpoint}/poll?wait=true"))
-            .bearer_auth(&grant.device_token)
-            .json(&json!({"supports_model_settings":!matches!(grant.provider, agent::Provider::Acp),"supports_streaming":true}))
-            .send()
-            .await;
+        let base = json!({"supports_model_settings":!matches!(grant.provider, agent::Provider::Acp),"supports_streaming":true});
+        let mut capabilities = base.clone();
+        if Instant::now() >= probe_agent_list
+            && let Some(agents) = roster().await
+        {
+            agents.advertise(&mut capabilities, true);
+        }
+        let poll_request = |payload: &serde_json::Value| {
+            http.post(format!("{endpoint}/poll?wait=true"))
+                .bearer_auth(&grant.device_token)
+                .json(payload)
+                .send()
+        };
+        let mut response = poll_request(&capabilities).await;
+        if capabilities.get("agents").is_some()
+            && response.as_ref().is_ok_and(|r| r.status() == StatusCode::UNPROCESSABLE_ENTITY)
+        {
+            probe_agent_list = Instant::now() + Duration::from_secs(300);
+            response = poll_request(&base).await;
+        }
         let poll = match response {
             Ok(r) if r.status().is_success() => r.json::<Poll>().await.ok(),
             Ok(r)
@@ -112,7 +153,7 @@ pub(super) async fn work_with<F, Fut>(
                     StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
                 ) =>
             {
-                notice(&info, Some("Access was revoked. Disconnect this laptop to pair again."));
+                notice(&info, Some(REVOKED));
                 return;
             }
             _ => None,
@@ -141,7 +182,7 @@ pub(super) async fn work_with<F, Fut>(
         {
             Err("The question is empty or too long.".into())
         } else {
-            let answer = answer_question(grant.provider, grant.project_path.clone(), job.request, publish);
+            let answer = answer_question(job.agent_id, grant.project_path.clone(), job.request, publish);
             let progress = send_progress(
                 &http,
                 &path,
@@ -156,7 +197,7 @@ pub(super) async fn work_with<F, Fut>(
                     response.unwrap_or_else(|_| Err("The local agent timed out. Try a narrower question.".into())),
                 terminal = progress => {
                     if terminal == StatusCode::UNAUTHORIZED || terminal == StatusCode::FORBIDDEN {
-                        notice(&info,Some("Access was revoked. Disconnect this laptop to pair again."));
+                        notice(&info, Some(REVOKED));
                         return;
                     }
                     continue;
@@ -189,7 +230,7 @@ pub(super) async fn work_with<F, Fut>(
                     break;
                 }
                 Ok(r) if matches!(r.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
-                    notice(&info, Some("Access was revoked. Disconnect this laptop to pair again."));
+                    notice(&info, Some(REVOKED));
                     return;
                 }
                 _ => notice(&info, Some("Waiting to deliver the answer to the meeting laptop.")),

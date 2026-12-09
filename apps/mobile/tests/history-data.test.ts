@@ -94,6 +94,26 @@ test("ordinary sessions and mock interviews share history rows and open their ow
   );
 });
 
+test("session history omits legacy follow-up email drafts and keeps other outputs in order", () => {
+  const session = {
+    id: "s1",
+    mode: "interview",
+    status: "ready",
+    started_at: "2026-12-03T02:00:00Z",
+    outputs: {
+      feedback: "Good example",
+      follow_up_email: "Old draft",
+      summary: "Technical interview",
+    },
+  };
+  const [row] = parseCalls({ sessions: [session] }).sessions;
+  const detail = parseHistoryDetail(row, session);
+  assert.deepEqual(Object.entries(detail.outputs ?? {}), [
+    ["feedback", "Good example"],
+    ["summary", "Technical interview"],
+  ]);
+});
+
 test("history shows local month, day, and time with a duration or unfinished status", () => {
   const started_at = new Date(2026, 11, 3, 8, 8).toISOString();
   const ended_at = new Date(2026, 11, 3, 8, 13).toISOString();
