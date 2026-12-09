@@ -224,7 +224,15 @@ fn an_authorized_output_continues_across_successful_and_failed_microphone_change
     assert!(RunningSource::prepare_replacement(Box::new(unsupported), true).is_err());
     assert!(unopened.try_recv().is_err());
 
-    for success in [false, true] {
+    // The selected stream and microphone retain independent clocks and FIFOs. Observe
+    // each route before supplying the other: they need not play a marker on the same tick.
+    let confirm_routes = |mic: &SyncSender<Packet>, marker: f32| {
+        chosen.send(Packet::Them(vec![marker; 8 * TICK_SAMPLES])).unwrap();
+        wait_matching(&ticks, |(_, system, _)| system == marker);
+        mic.send(Packet::Me(vec![-marker; 8 * TICK_SAMPLES])).unwrap();
+        wait_matching(&ticks, |(_, _, mic)| mic == -marker);
+    };
+    for (success, marker) in [(false, 0.125), (true, 0.25)] {
         let (proceed, ready) = channel();
         let (microphone, incoming, _) = device(Some(ready));
         let (other, unselected, _) = device(None);
@@ -234,18 +242,14 @@ fn an_authorized_output_continues_across_successful_and_failed_microphone_change
             std::thread::spawn(move || RunningSource::prepare_replacement(Box::new(candidate), keep));
         let new_mic = incoming.recv_timeout(TIMEOUT).unwrap();
         // The original routes still deliver samples while the new mic is opening.
-        chosen.send(Packet::Them(vec![0.25; 12 * TICK_SAMPLES])).unwrap();
-        mic_packets.send(Packet::Me(vec![-0.25; 12 * TICK_SAMPLES])).unwrap();
-        wait_matching(&ticks, |(_, system, mic)| (system, mic) == (0.25, -0.25));
+        confirm_routes(&mic_packets, marker);
         proceed.send(success).unwrap();
         let prepared = opening.join().unwrap();
         assert!(unselected.try_recv().is_err());
         if success {
             drop(audio.reconfigure(Some(prepared.unwrap()), None).unwrap());
             assert!(old_stopped.load(Ordering::SeqCst));
-            chosen.send(Packet::Them(vec![0.5; 12 * TICK_SAMPLES])).unwrap();
-            new_mic.send(Packet::Me(vec![-0.5; 12 * TICK_SAMPLES])).unwrap();
-            wait_matching(&ticks, |(_, system, mic)| (system, mic) == (0.5, -0.5));
+            confirm_routes(&new_mic, 0.5);
         } else {
             assert!(matches!(prepared, Err(CaptureError::Device(_))));
             assert!(!old_stopped.load(Ordering::SeqCst));
