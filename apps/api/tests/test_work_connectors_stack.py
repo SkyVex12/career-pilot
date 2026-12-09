@@ -113,6 +113,7 @@ async def test_remote_tool_approval_wakes_both_laptops_and_scopes_each_decision(
         uid,
         question_id,
     )
+    assert record is not None
     assert record["approval_key_version"] == 0
     assert len(record["approval_enc"]) == 24
 
