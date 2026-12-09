@@ -108,7 +108,7 @@ const SHOTS_EVENT: &str = "copilot://coding-shots";
 const SHOTS_ERROR_EVENT: &str = "copilot://coding-error";
 /// A problem's shots were sent: `SentShots`, for the card of its question.
 const SHOTS_SENT_EVENT: &str = "copilot://coding-sent";
-/// The overlay asked to open the main window's Settings screen ("All settingsâ€¦").
+/// The overlay asked to open the main window's Settings screen ("All settings…").
 const OPEN_SETTINGS_EVENT: &str = "copilot://open-settings";
 /// A call ended, or the idle overlay asked to return to the main Call screen.
 const OPEN_CALL_EVENT: &str = "copilot://open-call";
@@ -1591,8 +1591,7 @@ fn emit(
 }
 
 /// The server's message when the stage requires a Career-OS link (copilot_core.careeros).
-const CAREER_OS_REQUIRED: &str =
-    "Please link your HubRuby account to use this app (Settings Ã¢â€ â€™ HubRuby).";
+const CAREER_OS_REQUIRED: &str = "Please link your HubRuby account to use this app (Settings â†’ HubRuby).";
 
 #[tauri::command]
 async fn start_session(app: AppHandle, state: State<'_, AppState>, request: StartRequest) -> Res<()> {
@@ -2514,10 +2513,7 @@ fn sync_reading_hotkeys(app: &AppHandle) -> Res<()> {
     if unavailable.is_empty() {
         Ok(())
     } else {
-        Err(format!(
-            "{} is unavailable. Choose another key in Settings â†’ Shortcuts.",
-            unavailable.join(", ")
-        ))
+        Err(format!("{} is unavailable. Choose another key in Settings → Shortcuts.", unavailable.join(", ")))
     }
 }
 
@@ -2827,7 +2823,7 @@ fn set_overlay_on_top(app: AppHandle, on: bool) -> Res<()> {
     emit_window_prefs(&app);
     Ok(())
 }
-/// The overlay's "All settingsâ€¦": bring the main window forward on its Settings screen.
+/// The overlay's "All settings…": bring the main window forward on its Settings screen.
 #[tauri::command]
 fn open_main_settings(app: AppHandle, destination: Option<String>) -> Res<()> {
     let w = app.get_webview_window("main").ok_or("no main window")?;
@@ -3498,7 +3494,7 @@ mod tests {
 
     #[test]
     fn file_names_are_uri_decoded() {
-        assert_eq!(percent_decode("R%C3%A9sum%C3%A9%20Alex.pdf"), "RÃ©sumÃ© Alex.pdf");
+        assert_eq!(percent_decode("R%C3%A9sum%C3%A9%20Alex.pdf"), "Résumé Alex.pdf");
         assert_eq!(percent_decode("plain.md"), "plain.md");
         assert_eq!(percent_decode("bad%zz.txt"), "bad%zz.txt");
     }
