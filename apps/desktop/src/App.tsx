@@ -370,8 +370,12 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   // "Open" on the profile's running call (Call and History, "Live now"): take it over here.
   const openLive = async (live: LiveSession, recovery?: AudioRecoveryMode) => {
     const release = holdSessionNotifications();
-    try { await prepareForRealCall(); await api.openSession(live, recovery); setTab("start"); }
-    finally { release(); }
+    try {
+      await prepareForRealCall();
+      if (contextKey.current !== owner) return;
+      await api.openSession(live, recovery);
+      if (contextKey.current === owner) setTab("start");
+    } finally { release(); }
   };
   const switchProfile = (id: string | null) => {
     setProfileError(null);
