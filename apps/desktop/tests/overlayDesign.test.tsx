@@ -1,3 +1,4 @@
+import type { LiveAudioStatus, MeetingAudioApp } from "../src/api";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { emit, listen } from "@tauri-apps/api/event";
@@ -125,6 +126,45 @@ describe("the approved overlay interactions", () => {
     expect(question).toHaveValue("draft");
     expect(screen.queryByRole("dialog", { name: "Live audio" })).toBeNull();
     expect(ipc.calls.some(call => call.cmd === "set_audio_preference")).toBe(false);
+  });
+
+  it("keeps the selected output by default and changes only the interviewer source after an explicit app choice", async () => {
+    start();
+    const zoom = { id: "112", name: "Zoom" }, teams = { id: "257", name: "Teams" };
+    let apps = [zoom];
+    let selected: MeetingAudioApp | null = null;
+    const status = (): LiveAudioStatus => ({
+      can_select_meeting_app: true, meeting_app: selected, output_id: "earbuds",
+      isolated: !!selected, reason: selected ? null : "In Live audio, choose the meeting app under Interviewer source.",
+    });
+    ipc.handle("live_audio_status", status);
+    ipc.handle("live_meeting_apps", () => apps);
+    ipc.handle("set_live_meeting_app", ({ appId }) => { selected = apps.find(app => app.id === appId) ?? null; return status(); });
+    await userEvent.click(await screen.findByRole("button", { name: "Live audio" }));
+    const panel = within(await screen.findByRole("dialog", { name: "Live audio" }));
+    const source = await panel.findByRole("combobox", { name: "Interviewer source" });
+    expect(source).toHaveTextContent("Selected output device");
+    expect(panel.getByText(/all tabs and output devices/)).toBeVisible();
+    expect(ipc.calls.some(call => call.cmd === "set_live_meeting_app")).toBe(false);
+    await userEvent.click(source);
+    await userEvent.click(screen.getByRole("option", { name: "Zoom" }));
+    expect(source).toHaveValue(zoom.id);
+    apps = [teams];
+    await userEvent.click(panel.getByRole("button", { name: "Refresh app list" }));
+    await userEvent.click(source);
+    expect(screen.getByRole("option", { name: "Zoom", selected: true })).toBeVisible();
+    await userEvent.click(screen.getByRole("option", { name: "Teams" }));
+    expect(source).toHaveValue(teams.id);
+    await userEvent.click(source);
+    await userEvent.click(screen.getByRole("option", { name: "Selected output device" }));
+    expect(ipc.calls.filter(call => call.cmd === "set_live_meeting_app").map(call => call.args)).toEqual([
+      { sessionId: "s1", appId: zoom.id }, { sessionId: "s1", appId: teams.id }, { sessionId: "s1", appId: null },
+    ]);
+    expect(ipc.calls.some(call => call.cmd === "set_audio_preference")).toBe(false);
+    await userEvent.click(screen.getByRole("button", { name: "Reading aloud" }));
+    const reading = within(await screen.findByRole("dialog", { name: "Reading aloud" }));
+    expect(reading.queryByRole("combobox", { name: "Interviewer source" })).toBeNull();
+    expect(reading.getByText(/In Live audio, choose the meeting app/)).toBeVisible();
   });
 
   it("opens Live audio on keyboard activation or touch tap", async () => {

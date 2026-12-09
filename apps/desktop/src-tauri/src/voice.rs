@@ -15,8 +15,7 @@ pub struct VoiceDevice {
     pub form_factor: FormFactor,
     /// Headphones or a headset, as Windows says: anything else is warned about.
     pub private: bool,
-    /// The device the call plays on and is captured from. Allowed: guests heard there are
-    /// transcribed like the call, which the host accepts.
+    /// The selected call output. During transcription, helper PCM uses the isolated renderer.
     pub call: bool,
     /// Older WebKit plays through the system output without a speaker-selection API.
     /// Expose the native default so the frontend can verify that route before playback.

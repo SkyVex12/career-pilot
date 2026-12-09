@@ -73,6 +73,8 @@ const paths = {
   shield: <><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z" /><path d="m8 12 3 3 5-6" /></>,
   split: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M10 4v16" /></>,
   play: <path d="m7 4 13 8-13 8z" fill="currentColor" strokeWidth="1" />,
+  stop: <rect x="5" y="5" width="14" height="14" rx="1.5" fill="currentColor" stroke="none" />,
+  replay: <><path d="M4 5v5h5" /><path d="M4.3 10a8 8 0 1 1 .9 6.4" /></>,
   pause: <><path d="M8 5v14m8-14v14" strokeWidth="4" /></>,
   expand: <path d="M8 3H3v5m13 13h5v-5M3 3l7 7m11 11-7-7" />,
   compact: <path d="M3 3l7 7M5 10h5V5m11 16-7-7m5 0h-5v5" />,

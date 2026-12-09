@@ -51,7 +51,7 @@ it("uses a matching installed voice on provider failure and ignores a late end e
   vi.stubGlobal("SpeechSynthesisUtterance", class {});
   vi.stubGlobal("speechSynthesis", { getVoices: () => [{ lang: "de", localService: true }, local], addEventListener: vi.fn(), removeEventListener: vi.fn() });
   let ended!: () => void;
-  const speak = vi.spyOn(PracticeAudio.prototype, "speakOnDevice").mockImplementation(function (this: PracticeAudio) { ended = this.onPlaybackEnd; });
+  const speak = vi.spyOn(PracticeAudio.prototype, "speakOnDevice").mockImplementation(async function (this: PracticeAudio) { ended = this.onPlaybackEnd; });
   const record = vi.spyOn(PracticeAudio.prototype, "start").mockResolvedValue(true);
   ipc.api("GET", /\/speech-json$/, () => { throw new Error("Unavailable"); });
   const hook = renderHook(({ ready }) => useMockInterviewAudio(ready ? turn : null, true, vi.fn(), vi.fn()), { initialProps: { ready: false } });

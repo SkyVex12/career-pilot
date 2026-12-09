@@ -17,6 +17,7 @@ mod event_delivery;
 mod history;
 mod hotkeys;
 mod layout;
+mod live_audio;
 mod local_recording;
 #[cfg(target_os = "macos")]
 mod macos_window_menu;
@@ -146,6 +147,7 @@ struct AppState {
     engine: Mutex<Option<Arc<Engine>>>,
     /// Serialize live audio edits with each other and installation of a new session's capture.
     audio_preferences: Mutex<()>,
+    live_audio: Mutex<Option<Arc<live_audio::LiveAudio>>>,
     /// A guest seat on someone else's call (net/seat.rs); never at the same time as `engine`.
     seat: Mutex<Option<SeatHandle>>,
     history: Arc<Mutex<History>>,
@@ -209,6 +211,10 @@ struct OverlayHotkeys {
     click_through_off: String,
     opacity_up: String,
     opacity_down: String,
+    read_speed_down: String,
+    read_speed_up: String,
+    read_replay: String,
+    read_stop_continue: String,
 }
 
 #[derive(Default)]
@@ -1705,6 +1711,9 @@ async fn end_live_session(
         .clone()
         .filter(|_| state.settings.lock().unwrap().last_session_id == Some(session_id));
     if let Some(engine) = mine {
+        if let Ok(audio) = live_audio::current(&state) {
+            audio.end_session(session_id);
+        }
         engine.request_end(true).await;
         return Ok(format!("ending session {session_id}"));
     }
@@ -1731,6 +1740,7 @@ fn session_audio_source(
     output: Option<String>,
     no_call: bool,
     microphone_only: bool,
+    isolation: copilot_client::audio::isolation::Isolation,
 ) -> Res<Box<dyn AudioSource>> {
     if microphone_only && no_call {
         return Err("Microphone capture requires a call with audio.".into());
@@ -1738,7 +1748,7 @@ fn session_audio_source(
     if no_call {
         return Ok(Box::new(SilentSource));
     }
-    let mut source = DeviceSource::new(mic, output);
+    let mut source = DeviceSource::live(mic, output, None, isolation);
     if microphone_only {
         if !cfg!(target_os = "macos") {
             return Err("Microphone-only sessions are available on macOS.".into());
@@ -1811,9 +1821,13 @@ async fn launch(
         },
     );
     config.adopt = adopt;
+    let isolation = copilot_client::audio::isolation::Isolation::default();
+    let audio =
+        Arc::new(live_audio::LiveAudio::new(!request.no_call && !request.microphone_only, isolation.clone()));
     #[cfg(windows)]
     let feedback = Mutex::new(session_feedback::Session::default());
     let sink = {
+        let audio = audio.clone();
         let app = app.clone();
         let history = state.history.clone();
         let delivery = state.event_delivery.clone();
@@ -1836,11 +1850,13 @@ async fn launch(
             }
             if let UiEvent::Connection { state: ConnectionState::Live { session_id, .. } } = &event {
                 let sid = *session_id;
+                audio.bind(sid);
                 app.state::<AppState>().data_cache.invalidate(&format!("/sessions/{sid}"));
                 let _ = app.emit("copilot://data-changed", format!("/sessions/{sid}"));
                 app.state::<AppState>().update_settings(|s| s.last_session_id = Some(sid));
             }
             if matches!(&event, UiEvent::Stopped { .. }) {
+                audio.end();
                 let state = app.state::<AppState>();
                 let sid = state.settings.lock().unwrap().last_session_id;
                 if let Some(sid) = sid {
@@ -1867,15 +1883,18 @@ async fn launch(
                 settings.output_device.clone(),
                 request.no_call,
                 request.microphone_only,
+                isolation,
             )?;
             (source, audio_preferences::echo_canceller(settings.echo_cancellation))
         };
         let parts = AudioParts { source, aec, them_vad, me_vad };
         let engine = Engine::start(config, tokens, parts, sink).map_err(|e| e.to_string())?;
+        *state.live_audio.lock().unwrap() = Some(audio.clone());
         *state.engine.lock().unwrap() = Some(engine.clone());
         engine
     };
 
+    audio.clone().monitor(app.clone(), Arc::downgrade(&engine));
     let showing = engine.clone();
     let show_app = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
@@ -1897,6 +1916,7 @@ async fn launch(
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
         engine.finish().await;
+        audio.end();
         let finished_current = {
             let state = app2.state::<AppState>();
             let finished_current = {
@@ -1934,6 +1954,9 @@ async fn launch(
 /// the transcript only.
 #[tauri::command]
 async fn end_session(state: State<'_, AppState>, summarize: Option<bool>) -> Res<()> {
+    if let Ok(audio) = live_audio::current(&state) {
+        audio.end();
+    }
     state.engine()?.request_end(summarize.unwrap_or(true)).await;
     Ok(())
 }
@@ -2485,14 +2508,54 @@ fn register_hotkeys(app: &AppHandle) {
     let _ = gs.unregister_all();
     let state = app.state::<AppState>();
     let to_reg = hotkeys::to_register(&state.settings.lock().unwrap());
+    let reading = live_audio::current(&state).is_ok_and(|audio| audio.uses_reading_hotkeys());
     let mut registered = Vec::new();
     for (shortcut, action) in to_reg {
+        if action.is_reading() && !reading {
+            continue;
+        }
         match gs.register(shortcut) {
             Ok(()) => registered.push((shortcut, action)),
             Err(e) => tracing::warn!("hotkey for {action:?} not registered: {e}"),
         }
     }
     *state.overlay.shortcuts.lock().unwrap() = registered;
+}
+
+/// Only reserve narration keys while reading is enabled. Other shortcuts and
+/// click-through remain available when the reader arms, disarms or loses its device.
+fn sync_reading_hotkeys(app: &AppHandle) -> Res<()> {
+    let state = app.state::<AppState>();
+    let enabled = live_audio::current(&state).is_ok_and(|audio| audio.uses_reading_hotkeys());
+    let desired: Vec<_> = hotkeys::to_register(&state.settings.lock().unwrap())
+        .into_iter()
+        .filter(|(_, action)| enabled && action.is_reading())
+        .collect();
+    let existing = state.overlay.shortcuts.lock().unwrap().clone();
+    let gs = app.global_shortcut();
+    let mut unavailable = Vec::new();
+    for &(key, action) in &existing {
+        if action.is_reading() && !desired.contains(&(key, action)) && gs.unregister(key).is_ok() {
+            state.overlay.shortcuts.lock().unwrap().retain(|&(bound, _)| bound != key);
+        }
+    }
+    for (key, action) in desired {
+        if existing.iter().any(|(bound, _)| *bound == key) {
+            continue;
+        }
+        match gs.register(key) {
+            Ok(()) => state.overlay.shortcuts.lock().unwrap().push((key, action)),
+            Err(error) => {
+                tracing::warn!("hotkey for {action:?} not registered: {error}");
+                unavailable.push(key.to_string());
+            }
+        }
+    }
+    if unavailable.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} is unavailable. Choose another key in Settings → Shortcuts.", unavailable.join(", ")))
+    }
 }
 
 /// Run the action a hotkey is bound to. Keeps the overlay comfort actions off the force-
@@ -2520,6 +2583,9 @@ fn dispatch(app: &AppHandle, action: Action) {
             if let Err(error) = apply_click_through(app, false) {
                 tracing::warn!("workspace click-through recovery: {error}");
             }
+        }
+        Action::ReadSpeedDown | Action::ReadSpeedUp | Action::ReadReplay | Action::ReadStopContinue => {
+            let _ = app.emit_to("overlay", "copilot://reading-hotkey", action);
         }
         Action::OpacityUp => nudge_opacity(app, 1),
         Action::OpacityDown => nudge_opacity(app, -1),
@@ -2632,6 +2698,10 @@ fn build_prefs(app: &AppHandle, compact: bool) -> OverlayPrefs {
                 click_through_off: hotkeys::click_through_off(&s),
                 opacity_up: s.opacity_up_hotkey.trim().to_string(),
                 opacity_down: s.opacity_down_hotkey.trim().to_string(),
+                read_speed_down: s.read_speed_down_hotkey.trim().to_string(),
+                read_speed_up: s.read_speed_up_hotkey.trim().to_string(),
+                read_replay: s.read_replay_hotkey.trim().to_string(),
+                read_stop_continue: s.read_stop_continue_hotkey.trim().to_string(),
             },
         )
     };
@@ -3032,6 +3102,7 @@ pub fn run() {
                 pending_revocations: Default::default(),
                 engine: Mutex::new(None),
                 audio_preferences: Mutex::new(()),
+                live_audio: Mutex::new(None),
                 seat: Mutex::new(None),
                 history: Arc::new(Mutex::new(History::default())),
                 event_delivery: Arc::new(OrderedDelivery::default()),
@@ -3222,6 +3293,17 @@ pub fn run() {
             get_settings,
             save_settings,
             audio_preferences::set_audio_preference,
+            live_audio::live_audio_status,
+            live_audio::live_meeting_apps,
+            live_audio::set_live_meeting_app,
+            live_audio::control_live_answer,
+            live_audio::set_reading_hotkeys,
+            live_audio::live_narration_voices,
+            live_audio::speak_live_answer,
+            live_audio::stop_live_answer,
+            live_audio::open_helper_audio,
+            live_audio::helper_audio_chunk,
+            live_audio::close_helper_audio,
             stealth::capture_exclusion_status,
             list_devices,
             get_audio_permissions,
@@ -3393,9 +3475,11 @@ mod tests {
             assert_eq!((start.microphone_only, open.microphone_only), (enabled, enabled));
             assert!(!start.no_call && !open.no_call);
         }
-        assert!(session_audio_source(None, None, true, true).is_err());
-        assert!(!session_audio_source(None, None, false, false).unwrap().microphone_only());
-        let requested = session_audio_source(None, None, false, true);
+        assert!(session_audio_source(None, None, true, true, Default::default()).is_err());
+        assert!(
+            !session_audio_source(None, None, false, false, Default::default()).unwrap().microphone_only()
+        );
+        let requested = session_audio_source(None, None, false, true, Default::default());
         #[cfg(target_os = "macos")]
         assert!(requested.unwrap().microphone_only());
         #[cfg(not(target_os = "macos"))]

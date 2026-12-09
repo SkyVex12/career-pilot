@@ -199,7 +199,7 @@ export function CallScreen(props: CallProps) {
   if (postCall && !session.running) {
     return (
       <Suspense fallback={<SkeletonList rows={3} label="Loading the session" />}>
-        <SessionDetail sessionId={postCall} workspaceScope={props.workspaceScope} justEnded onNewCall={() => setPostCall(null)} />
+        <SessionDetail canReadAloud={active && !session.running} sessionId={postCall} workspaceScope={props.workspaceScope} justEnded onNewCall={() => setPostCall(null)} />
       </Suspense>
     );
   }
@@ -502,24 +502,26 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     const releaseNotifications = holdSessionNotifications();
     starting.current = true; setBusy(true); setMessage(null); setPendingCall(null); setAudioRetry(null);
     const beforeId = session.sessionId;
-    let attempted: SessionStartPlan | null = null;
+    const attempt: { plan: SessionStartPlan | null } = { plan: null };
     try {
       const plan = microphoneRetry ?? planStart(launchMode, calendar);
       if (plan.request.employer_id) write(LAST_COMPANY, plan.request.employer_id);
       if (mini.mode !== "full" && !await mini.change("full")) return;
-      await prepareForRealCall();
-      if (!mounted.current || plan.scope !== guestOwner.current || (plan.fromCalendar && !launchState.current.calendarActive) ||
-          (launchMode === "interview" && launchState.current.minutesExhausted)) return;
-      if (launchMode === "interview") prepareSessionApplication(plan.request.job_id);
-      attempted = plan;
-      await api.startSession(microphoneRetry ? { ...plan.request, microphone_only: true } : plan.request);
-      if (plan.generalInterview) {
-        setInterviewRole(value => value.trim() === (plan.request.interview_role ?? "") ? "" : value);
-        setInterviewCompany(value => value.trim() === (plan.request.interview_company ?? "") ? "" : value);
-      }
-      if (plan.guests.length || plan.eventAnswers) setPendingCall({ beforeId, scope, guests: plan.guests, answers: plan.eventAnswers });
-      if (plan.fromCalendar) setGuests([]);
+      await prepareForRealCall(async () => {
+        if (!mounted.current || plan.scope !== guestOwner.current || (plan.fromCalendar && !launchState.current.calendarActive) ||
+            (launchMode === "interview" && launchState.current.minutesExhausted)) return;
+        if (launchMode === "interview") prepareSessionApplication(plan.request.job_id);
+        attempt.plan = plan;
+        await api.startSession(microphoneRetry ? { ...plan.request, microphone_only: true } : plan.request);
+        if (plan.generalInterview) {
+          setInterviewRole(value => value.trim() === (plan.request.interview_role ?? "") ? "" : value);
+          setInterviewCompany(value => value.trim() === (plan.request.interview_company ?? "") ? "" : value);
+        }
+        if (plan.guests.length || plan.eventAnswers) setPendingCall({ beforeId, scope, guests: plan.guests, answers: plan.eventAnswers });
+        if (plan.fromCalendar) setGuests([]);
+      });
     } catch (error) {
+      const attempted = attempt.plan;
       const failure = audioPermissionDetails(String(error));
       if (!mounted.current || (attempted && attempted.scope !== guestOwner.current)) return;
       if (attempted && !attempted.request.no_call && failure.canUseMicrophoneOnly && !microphoneRetry) {

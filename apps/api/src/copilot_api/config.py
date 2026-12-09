@@ -10,6 +10,8 @@ from copilot_core.livekit import LiveKit
 
 
 class ApiSettings(DataSettings):
+    azure_speech_region: str | None = Field(default=None, pattern=r"^[a-z0-9]{2,32}$")
+    azure_speech_key: SecretStr | None = None
     project_delivery_url: str = "redis://127.0.0.1:6380/0"
     desktop_releases_url: str = (
         "https://storage.googleapis.com/copilot-stage0-releases-career-pilot-512115/desktop"

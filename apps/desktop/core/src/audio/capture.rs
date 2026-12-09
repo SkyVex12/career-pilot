@@ -1,6 +1,6 @@
 //! Capture devices through cpal: the microphone ("me") and the system output ("them"). On
-//! Windows, cpal opens an output device as an input in WASAPI loopback mode, so "them" is
-//! exactly what the call app plays, whatever the call platform. macOS uses the separate
+//! Windows, cpal captures the selected output. WASAPI process exclusion is available when
+//! Windows can restrict that stream to the selected endpoint. macOS uses the separate
 //! AudioQueue/ScreenCaptureKit backend in capture_macos.rs.
 //!
 //! Each callback averages the device's channels and resamples to 16 kHz before handing the
@@ -15,8 +15,15 @@ use cpal::{Device, SampleFormat, Stream};
 use serde::Serialize;
 
 use super::SAMPLE_RATE;
+use super::isolation::Isolation;
 use super::resample::Resampler;
 use super::source::{AudioSource, CaptureError, Packet};
+
+#[cfg(windows)]
+#[path = "process_loopback.rs"]
+mod process_loopback;
+#[cfg(windows)]
+pub use process_loopback::application::{MeetingApplication, meeting_applications};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -148,13 +155,67 @@ pub struct DeviceSource {
     mic_id: Option<String>,
     output_id: Option<String>,
     changed_output: Option<bool>,
+    live: Option<LiveCapture>,
+    ordinary_live: bool,
     handle: Option<(JoinHandle<()>, SyncSender<()>)>,
     pub errors: Arc<Mutex<Option<String>>>,
 }
 
+#[derive(Clone)]
+struct LiveCapture {
+    isolation: Isolation,
+    #[cfg(windows)]
+    application: Option<String>,
+}
+
 impl DeviceSource {
     pub fn new(mic_id: Option<String>, output_id: Option<String>) -> Self {
-        Self { mic_id, output_id, changed_output: None, handle: None, errors: Arc::new(Mutex::new(None)) }
+        Self {
+            mic_id,
+            output_id,
+            changed_output: None,
+            live: None,
+            ordinary_live: false,
+            handle: None,
+            errors: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn live(
+        mic_id: Option<String>,
+        output_id: Option<String>,
+        changed_output: Option<bool>,
+        isolation: Isolation,
+    ) -> Self {
+        Self {
+            changed_output,
+            live: Some(LiveCapture {
+                isolation,
+                #[cfg(windows)]
+                application: None,
+            }),
+            ..Self::new(mic_id, output_id)
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn live_for_application(
+        mic_id: Option<String>,
+        output_id: Option<String>,
+        changed_output: Option<bool>,
+        isolation: Isolation,
+        application_id: String,
+    ) -> Self {
+        Self {
+            changed_output,
+            live: Some(LiveCapture { isolation, application: Some(application_id) }),
+            ..Self::new(mic_id, output_id)
+        }
+    }
+
+    /// Recovery after the owner has closed every player. Remain on the selected endpoint.
+    pub fn ordinary_live(mic_id: Option<String>, output_id: Option<String>) -> Self {
+        Self { ordinary_live: true, ..Self::new(mic_id, output_id) }
     }
 
     /// A live selection must open the chosen endpoint or leave the current capture in place.
@@ -163,20 +224,109 @@ impl DeviceSource {
     }
 }
 
+// Each variant owns its stream until the source is stopped or switched.
+enum CallOutput {
+    Endpoint {
+        _stream: Stream,
+    },
+    #[cfg(windows)]
+    Process {
+        _stream: process_loopback::ProcessCapture,
+    },
+    Disconnected,
+}
+
+fn open_call_output(
+    selected: Option<&str>,
+    changed: Option<bool>,
+    live: Option<LiveCapture>,
+    ordinary_live: bool,
+    tx: SyncSender<Packet>,
+    errors: Arc<Mutex<Option<String>>>,
+) -> Result<CallOutput, CaptureError> {
+    // Never replace a specifically selected live endpoint with another device without a choice.
+    let selected = selected.filter(|id| !id.is_empty());
+    let hosted = live.is_some() || ordinary_live;
+    let device = find(selected, true, hosted || changed == Some(true));
+    let device = match device {
+        Err(reason) if changed == Some(true) => return Err(reason),
+        other => other,
+    };
+    if let Some(route) = live.as_ref() {
+        let isolation = &route.isolation;
+        #[cfg(windows)]
+        {
+            let endpoint = device.as_ref().ok().and_then(|d| d.id().ok()).map(|id| id.to_string());
+            // Application capture can never silently fall back to a whole endpoint. A
+            // rejected selection leaves the existing source in place during a live switch.
+            if let Some(application) = route.application.as_ref() {
+                let endpoint = endpoint.ok_or_else(|| {
+                    CaptureError::Device("The selected playback output disconnected.".into())
+                })?;
+                let stream = process_loopback::ProcessCapture::start_for_scope(
+                    endpoint,
+                    selected.is_none(),
+                    tx,
+                    isolation.clone(),
+                    Some(application.clone()),
+                )
+                .map_err(CaptureError::Device)?;
+                return Ok(CallOutput::Process { _stream: stream });
+            }
+            if let Some(endpoint) = endpoint {
+                match process_loopback::ProcessCapture::start(
+                    endpoint,
+                    selected.is_none(),
+                    tx.clone(),
+                    isolation.clone(),
+                ) {
+                    Ok(stream) => return Ok(CallOutput::Process { _stream: stream }),
+                    Err(reason) => isolation
+                        .unavailable(format!("Meeting transcription uses the selected output. {reason}")),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        isolation.unavailable("This system does not support playback isolation.");
+    }
+    let device = match device {
+        Ok(device) => device,
+        Err(reason) if hosted && selected.is_some() => {
+            if let Some(route) = live {
+                route.isolation.unavailable(
+                    "The selected call output is disconnected. Choose an available output in Live audio.",
+                );
+            }
+            tracing::warn!("selected call output unavailable: {reason}");
+            return Ok(CallOutput::Disconnected);
+        }
+        Err(reason) => return Err(reason),
+    };
+    open(&device, true, tx, errors).map(|stream| CallOutput::Endpoint { _stream: stream })
+}
+
 impl AudioSource for DeviceSource {
     fn start(&mut self, tx: SyncSender<Packet>) -> Result<(), CaptureError> {
         let (mic_id, output_id, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
         let changed_output = self.changed_output;
+        let live = self.live.clone();
+        let ordinary_live = self.ordinary_live;
         let (ready_tx, ready_rx) = sync_channel::<Result<(), CaptureError>>(1);
         let (stop_tx, stop_rx) = sync_channel::<()>(1);
         let handle = std::thread::Builder::new()
             .name("copilot-capture".into())
             .spawn(move || {
                 let streams = (|| {
-                    let output = find(output_id.as_deref(), true, changed_output == Some(true))?;
                     let mic = find(mic_id.as_deref(), false, changed_output == Some(false))?;
-                    let them = open(&output, true, tx.clone(), errors.clone())?;
-                    let me = open(&mic, false, tx, errors)?;
+                    let me = open(&mic, false, tx.clone(), errors.clone())?;
+                    let them = open_call_output(
+                        output_id.as_deref(),
+                        changed_output,
+                        live,
+                        ordinary_live,
+                        tx,
+                        errors,
+                    )?;
                     Ok::<_, CaptureError>((them, me))
                 })();
                 match streams {

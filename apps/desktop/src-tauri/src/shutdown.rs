@@ -47,6 +47,9 @@ pub(crate) async fn quit(app: &AppHandle) -> Res<()> {
     let _reset = Reset(&quit.busy);
     let state = app.state::<AppState>();
     let _gate = state.gate.begin_quit();
+    if let Ok(audio) = crate::live_audio::current(&state) {
+        audio.end();
+    }
     // Hide before the first await: network latency must never hold the Quit UI open.
     for window in app.webview_windows().values() {
         let _ = window.hide();

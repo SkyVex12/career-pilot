@@ -46,6 +46,7 @@ impl Frames {
 
 #[cfg(target_os = "macos")]
 mod native {
+    use super::super::isolation::Isolation;
     use super::super::source::{AudioSource, CaptureError, Packet};
     use super::Frames;
     use serde::{Deserialize, Serialize};
@@ -62,13 +63,17 @@ mod native {
         fn copilot_audio_devices(output: bool) -> *mut c_char;
         fn copilot_audio_free(value: *mut c_char);
         fn copilot_audio_support_environment(version: *mut u32, signing: *mut i32);
-        fn copilot_audio_start_observed(
+        fn copilot_audio_start_filtered(
             microphone_uid: *const c_char,
             system_audio: bool,
+            output_uid: *const c_char,
+            follow_default: bool,
             context: *mut c_void,
             samples: unsafe extern "C" fn(*mut c_void, bool, *const f32, usize, u32, u16),
             error: unsafe extern "C" fn(*mut c_void, *const c_char),
             diagnostic: unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, bool),
+            isolation: Option<unsafe extern "C" fn(*mut c_void, i32, *const c_char)>,
+            filter_failure: *mut bool,
             failure: *mut *mut c_char,
         ) -> *mut c_void;
         fn copilot_audio_stop(handle: *mut c_void);
@@ -198,6 +203,7 @@ mod native {
     }
 
     struct Callbacks {
+        isolation: Option<Isolation>,
         diagnostics: Option<SupportRecorder>,
         microphone: Mutex<Frames>,
         system: Mutex<Frames>,
@@ -263,6 +269,25 @@ mod native {
             .error(unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned());
     }
 
+    unsafe extern "C" fn on_isolation(context: *mut c_void, event: i32, message: *const c_char) {
+        // Same queue/lifetime as on_error. Only a live source installs this callback.
+        let callbacks = unsafe { &*context.cast::<Callbacks>() };
+        if let Some(isolation) = &callbacks.isolation {
+            let message = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+            match event {
+                0 => isolation.ready(message),
+                2 => isolation.capture_failed(message),
+                _ => isolation.unavailable(message),
+            }
+        }
+    }
+
+    struct LiveRoute<'a> {
+        output: Option<&'a DeviceInfo>,
+        follow_default: bool,
+        isolation: Isolation,
+    }
+
     struct NativeCapture {
         handle: *mut c_void,
         _callbacks: Box<Callbacks>,
@@ -271,12 +296,16 @@ mod native {
         fn start(
             microphone: Option<&DeviceInfo>,
             system_audio: bool,
+            live: Option<LiveRoute<'_>>,
             tx: SyncSender<Packet>,
             errors: Arc<Mutex<Option<String>>>,
             diagnostics: Option<SupportRecorder>,
         ) -> Result<Self, CaptureError> {
-            let uid = microphone.map(uid).transpose()?;
+            let mic_uid = microphone.map(uid).transpose()?;
+            let output_uid = live.as_ref().and_then(|route| route.output).map(uid).transpose()?;
+            let follow_default = live.as_ref().is_some_and(|route| route.follow_default);
             let mut callbacks = Box::new(Callbacks {
+                isolation: live.as_ref().map(|route| route.isolation.clone()),
                 diagnostics,
                 microphone: Mutex::new(Frames::new(tx.clone(), true)),
                 system: Mutex::new(Frames::new(tx, false)),
@@ -285,21 +314,37 @@ mod native {
             let mut failure = std::ptr::null_mut();
             // SAFETY: the box stays at a stable address until the native stop has drained
             // callbacks. A failed start also drains callbacks before returning NULL.
-            let handle = unsafe {
-                copilot_audio_start_observed(
-                    uid.as_ref().map_or(std::ptr::null(), |uid| uid.as_ptr()),
-                    system_audio,
-                    (&mut *callbacks as *mut Callbacks).cast(),
-                    on_samples,
-                    on_error,
-                    on_diagnostic,
-                    &mut failure,
-                )
+            let mut start = |filtered: bool| {
+                let mut filter_failure = false;
+                let handle = unsafe {
+                    copilot_audio_start_filtered(
+                        mic_uid.as_ref().map_or(std::ptr::null(), |uid| uid.as_ptr()),
+                        system_audio,
+                        output_uid.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        follow_default,
+                        (&mut *callbacks as *mut Callbacks).cast(),
+                        on_samples,
+                        on_error,
+                        on_diagnostic,
+                        if filtered { Some(on_isolation) } else { None },
+                        &mut filter_failure,
+                        &mut failure,
+                    )
+                };
+                (handle, filter_failure, unsafe { take_string(std::mem::take(&mut failure)) })
             };
-            let failure = unsafe { take_string(failure) };
+            let (mut handle, filter_failure, mut message) = start(live.is_some());
+            if handle.is_null() && filter_failure {
+                if let Some(route) = &live {
+                    let detail = message.as_deref().unwrap_or("ScreenCaptureKit rejected the stream.");
+                    route.isolation.unavailable(format!("Playback isolation is unavailable. {detail}"));
+                }
+                // Capture was fully torn down before this ordinary source starts.
+                (handle, _, message) = start(false);
+            }
             if handle.is_null() {
                 return Err(CaptureError::Device(
-                    failure.unwrap_or_else(|| "Mac audio capture could not start.".into()),
+                    message.unwrap_or_else(|| "Mac audio capture could not start.".into()),
                 ));
             }
             Ok(Self { handle, _callbacks: callbacks })
@@ -316,6 +361,7 @@ mod native {
         mic_id: Option<String>,
         output_id: Option<String>,
         changed_output: Option<bool>,
+        isolation: Option<Isolation>,
         microphone: bool,
         system_audio: bool,
         handle: Option<(JoinHandle<()>, SyncSender<()>)>,
@@ -337,11 +383,25 @@ mod native {
                 mic_id,
                 output_id,
                 changed_output: None,
+                isolation: None,
                 microphone,
                 system_audio,
                 handle: None,
                 errors: Arc::new(Mutex::new(None)),
             }
+        }
+
+        /// Live calls exclude playback from the current process throughout capture.
+        pub fn live(
+            mic_id: Option<String>,
+            output_id: Option<String>,
+            changed_output: Option<bool>,
+            isolation: Isolation,
+        ) -> Self {
+            let mut source = Self::new(mic_id, output_id);
+            source.changed_output = changed_output;
+            source.isolation = Some(isolation);
+            source
         }
 
         /// The endpoint the user just chose must still be available at handoff.
@@ -360,6 +420,9 @@ mod native {
             if !self.microphone {
                 return Err(CaptureError::Other("The selected source has no microphone input.".into()));
             }
+            if let Some(isolation) = self.isolation.take() {
+                isolation.unavailable("Read-aloud is unavailable in microphone-only sessions.");
+            }
             self.system_audio = false;
             self.output_id = None;
             Ok(())
@@ -369,6 +432,7 @@ mod native {
             self.stop();
             let (mic, output, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
             let changed_output = self.changed_output;
+            let isolation = self.isolation.clone();
             let diagnostics = SUPPORT.get().map(|factory| factory());
             let (microphone, system_audio) = (self.microphone, self.system_audio);
             if let Ok(mut slot) = errors.lock() {
@@ -395,15 +459,31 @@ mod native {
                         }
                         // Output still identifies playback/tone routing. SCK captures the
                         // system mix rather than a single physical output's loopback.
-                        if system_audio {
-                            find(output.as_deref(), true, changed_output == Some(true))?;
-                        }
+                        let endpoint = if system_audio {
+                            match find(
+                                output.as_deref(),
+                                true,
+                                isolation.is_some() || changed_output == Some(true),
+                            ) {
+                                Ok(device) => Some(device),
+                                // Losing the playback device cannot prevent SCK from transcribing the meeting.
+                                Err(_) if isolation.is_some() && changed_output != Some(true) => None,
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            None
+                        };
+                        let live = isolation.map(|isolation| LiveRoute {
+                            output: endpoint.as_ref(),
+                            follow_default: output.as_deref().is_none_or(str::is_empty),
+                            isolation,
+                        });
                         let mic = if microphone {
                             Some(find(mic.as_deref(), false, changed_output == Some(false))?)
                         } else {
                             None
                         };
-                        NativeCapture::start(mic.as_ref(), system_audio, tx, errors, diagnostics)
+                        NativeCapture::start(mic.as_ref(), system_audio, live, tx, errors, diagnostics)
                     })();
                     match capture {
                         Ok(capture) => {

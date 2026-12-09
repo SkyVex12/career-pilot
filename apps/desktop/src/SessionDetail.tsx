@@ -7,6 +7,7 @@ import { openAsk } from "./Ask";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { rest, POLL_READ, type InterviewIdentity, type OutputKind, type Replay, type SessionDetail as Detail, type WorkspaceRequestScope } from "./api";
 import { useDataActivity } from "./usePolling";
+import { ReplayAnswers } from "./AnswerReading";
 import { ConversationView, ViewControls } from "./ConversationView";
 import { useViewPrefs } from "./viewPreferences";
 import { fromReplay } from "./session";
@@ -59,6 +60,7 @@ export function SessionDetail({
   onIdentitySaved,
   workspaceScope,
   onTitleSaved,
+  canReadAloud = false,
   justEnded = false,
   onNewCall,
   transcriptFocus,
@@ -73,6 +75,7 @@ export function SessionDetail({
   workspaceScope?: WorkspaceRequestScope;
   onTitleSaved?: (title: string | null) => void;
   /** The Call screen's view right after a call: "Session ended" and a New session button. */
+  canReadAloud?: boolean;
   justEnded?: boolean;
   onNewCall?: () => void;
   /** Open a cited transcript moment only when it belongs to this session. */
@@ -284,7 +287,7 @@ export function SessionDetail({
       {replayError}
     </Banner>
   ) : replay ? (
-    <CallReplay replay={replay} />
+    <CallReplay key={replay.session_id} replay={replay} canReadAloud={canReadAloud && active} language={session?.spoken_language || navigator.language} />
   ) : (
     <SkeletonList rows={3} label="Loading the replay" />
   );
@@ -364,11 +367,22 @@ export function SessionDetail({
 
 /** The overlay as it was during the call: the same layouts, text size and compact view, read
  * only (the thumbs show what was rated). */
-function CallReplay({ replay }: { replay: Replay }) {
+function CallReplay({ replay, canReadAloud, language }: { replay: Replay; canReadAloud: boolean; language: string }) {
   const s = useMemo(() => fromReplay(replay), [replay]);
   const view = useViewPrefs();
   const [compact, setCompact] = useState(false);
   const ratings = useMemo(() => Object.fromEntries(replay.questions.map((q) => [q.id, q.feedback])), [replay]);
+  const answers = <ConversationView
+    s={s}
+    compact={compact}
+    layout={view.layout}
+    textScale={view.textScale}
+    live={false}
+    ratings={ratings}
+    emptyAnswers="Nothing was suggested in this session."
+    emptyTranscript="Nothing was transcribed."
+    showMe
+  />;
   return (
     <div className={compact ? "ov ov-replay is-compact" : "ov ov-replay"} style={{ "--ov-alpha": 1 } as CSSProperties}>
       <header className="ov-head">
@@ -384,17 +398,7 @@ function CallReplay({ replay }: { replay: Replay }) {
         <span className="ov-spacer" />
         <ViewControls view={view} compact={compact} onCompact={() => setCompact(!compact)} />
       </header>
-      <ConversationView
-        s={s}
-        compact={compact}
-        layout={view.layout}
-        textScale={view.textScale}
-        live={false}
-        ratings={ratings}
-        emptyAnswers="Nothing was suggested in this session."
-        emptyTranscript="Nothing was transcribed."
-        showMe
-      />
+      {canReadAloud ? <ReplayAnswers language={language}>{answers}</ReplayAnswers> : answers}
     </div>
   );
 }

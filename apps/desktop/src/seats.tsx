@@ -17,7 +17,7 @@ import { GUESTS_CHANGED, guestScope, invitePlannedGuests, inviteProgress, learnG
 import { Icon, type IconName } from "./ui/Icon";
 import "./callDesign.css";
 import type { SeatInfo } from "@copilot/protocol";
-import { api, inTauri, rest } from "./api";
+import { api, inTauri, onLiveAudioChanged, rest } from "./api";
 import { useGuestInvitations } from "./GuestInvitations";
 import { VOICE_OFF, onVoiceStatus, voiceCommand, type VoiceStatus } from "./voice";
 import { MODE_LABEL } from "./calls";
@@ -669,9 +669,24 @@ export function useGuestVoice(s: SessionView) {
   const key = hosting ? voiceIdentities(s.seats).join(",") : "";
   const tried = useRef<string | null>(null);
   useEffect(() => {
+    const sid = s.sessionId;
+    if (!inTauri || !hosting || !sid || !key || !status.waitingForIsolation || status.host !== "off") return;
+    let active = true;
+    const retry = async () => {
+      const capture = await api.liveAudioStatus(sid).catch(() => null);
+      if (active && capture?.isolated) {
+        active = false;
+        void voiceCommand({ cmd: "host_on", sessionId: sid, allowed: key.split(",") });
+      }
+    };
+    const off = onLiveAudioChanged(retry);
+    void off.then(retry);
+    return () => { active = false; void off.then(f => f()); };
+  }, [hosting, s.sessionId, key, status.waitingForIsolation, status.host]);
+  useEffect(() => {
     if (!inTauri || !hosting || !s.sessionId) return;
     const ids = key ? key.split(",") : [];
-    if (status.host === "on") {
+    if (status.host === "on" || status.host === "checking") {
       void voiceCommand(ids.length > 0 ? { cmd: "host_allowed", identities: ids } : { cmd: "host_off" });
       return;
     }

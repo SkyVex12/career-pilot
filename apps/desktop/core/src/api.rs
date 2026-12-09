@@ -39,6 +39,14 @@ fn json_timeout(method: &Method, path: &str) -> Duration {
     {
         return CALENDAR_IMPORT_TIMEOUT;
     }
+    if method == Method::POST
+        && route
+            .strip_prefix("/narration/sessions/")
+            .and_then(|p| p.split_once('/'))
+            .is_some_and(|(sid, action)| !sid.is_empty() && action == "speech")
+    {
+        return PRACTICE_AUDIO_TIMEOUT;
+    }
     let Some(resource) = route.strip_prefix("/practice/sessions/") else {
         return JSON_TIMEOUT;
     };
@@ -541,6 +549,7 @@ mod tests {
     fn practice_audio_and_calendar_import_have_route_specific_timeouts() {
         let transcription = "/practice/sessions/sid/transcribe-json";
         let speech = "/practice/sessions/sid/questions/qid/speech-json";
+        assert_eq!(json_timeout(&Method::POST, "/narration/sessions/sid/speech"), PRACTICE_AUDIO_TIMEOUT);
         assert_eq!(json_timeout(&Method::POST, transcription), PRACTICE_AUDIO_TIMEOUT);
         assert_eq!(json_timeout(&Method::GET, speech), PRACTICE_AUDIO_TIMEOUT);
         assert_eq!(json_timeout(&Method::GET, transcription), JSON_TIMEOUT);
