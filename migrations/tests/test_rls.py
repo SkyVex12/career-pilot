@@ -983,7 +983,17 @@ async def test_role_attributes_and_privileges(db: Db) -> None:
         " where grantee = 'app_gateway' and table_schema = 'app' and table_name = 'documents'"
     )
     assert {(c["column_name"], c["privilege_type"]) for c in columns} == {
-        (c, "SELECT") for c in ("id", "user_id", "application_id", "label", "kind", "status")
+        (c, "SELECT")
+        for c in (
+            "id",
+            "user_id",
+            "application_id",
+            "label",
+            "kind",
+            "status",
+            "interview_parent_id",
+            "interview_revision_state",
+        )
     }
     # job_runs: workers and system jobs only.
     for role, allowed in (("app_api", False), ("app_gateway", False), ("app_worker", True)):
