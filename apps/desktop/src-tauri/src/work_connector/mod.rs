@@ -10,6 +10,7 @@ mod pairing;
 pub(crate) use pairing::ProjectStorage;
 mod provider_error;
 mod relay;
+mod resume;
 mod stream;
 #[cfg(test)]
 mod stream_test;
@@ -48,6 +49,8 @@ struct Grant {
     api_base: String,
     owner_namespace: String,
     device_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pairing_ticket: Option<String>,
 }
 
 pub(crate) struct WorkConnector {
@@ -223,7 +226,9 @@ impl Controller {
             self.needs_resolution |= self.unverified_marker.is_some();
             relay::notice(&self.notice, None);
         }
-        if self.grant.as_ref().is_none_or(|g| !g.local_only && g.device_token.is_empty()) {
+        if self.task.is_some() {
+            self.retry.notify_one();
+        } else if self.grant.as_ref().is_none_or(|g| !g.local_only && g.device_token.is_empty()) {
             self.loaded = false;
         }
     }
@@ -309,6 +314,7 @@ impl Controller {
             let mut grant = pairing::load(store, &key, &identity, &origin)?;
             if let Some(grant) = &mut grant
                 && !grant.local_only
+                && grant.pairing_ticket.is_none()
                 && !origin.contains("{host}")
             {
                 grant.api_base = relay::api_base(&origin)?;
@@ -339,7 +345,44 @@ impl Controller {
             move |mut grant, info, retry| async move {
                 let account = app.state::<AppState>();
                 let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
-                if origin.contains("{host}") {
+                if grant.device_token.is_empty() && grant.pairing_ticket.is_some() {
+                    // Restoring needs the same signed-in account and the saved encrypted ticket.
+                    // The outer worker cancels this loop when the login changes. Direct use
+                    // remains available while the account or the relay is temporarily offline.
+                    let mut delay = 2;
+                    loop {
+                        // The ordinary foreground API helper waits for the wake service.
+                        // A fixed relay can already be online when this Mac starts in the background.
+                        let api = account.api_tokens().and_then(|tokens| {
+                            copilot_client::api::ApiClient::new(&origin, tokens)
+                                .map(|api| api.with_client(account.client.clone()))
+                                .map_err(|err| err.to_string())
+                        });
+                        let result = match api {
+                            Ok(api) => resume::recover(&api, &grant, &origin).await,
+                            Err(_) => Err(resume::RecoveryError::Unavailable),
+                        };
+                        let message = match result {
+                            Ok(token) => {
+                                grant.device_token = token;
+                                break;
+                            }
+                            Err(resume::RecoveryError::Revoked) => {
+                                relay::notice(&info, Some("This shared connection is no longer available. Disconnect this project and connect it again to resume sharing."));
+                                return;
+                            }
+                            Err(resume::RecoveryError::Access) => "Project access is ready on this computer. Check your CoRuby sign-in to resume sharing.",
+                            Err(resume::RecoveryError::Unavailable) => "Project access is ready on this computer. Waiting to reconnect to the CoRuby server.",
+                        };
+                        relay::notice(&info, Some(message));
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {},
+                            _ = retry.notified() => {},
+                        }
+                        delay = (delay * 2).min(30);
+                    }
+                }
+                if grant.pairing_ticket.is_none() && origin.contains("{host}") {
                     loop {
                         if let Ok(url) = account.fill_url(&app, &origin, true).await
                             && let Ok(url) = relay::api_base(&url)
@@ -379,7 +422,7 @@ impl Controller {
         if grant.local_only {
             return;
         }
-        if grant.device_token.is_empty() {
+        if grant.device_token.is_empty() && grant.pairing_ticket.is_none() {
             relay::notice(
                 &self.notice,
                 Some(
@@ -730,9 +773,14 @@ pub(crate) async fn work_connector_enable(
         .await
         .map_err(String::from)
         .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?;
+    let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
     let http = relay::client(&account.client)?;
     let (enrolled, api_base, api) = if local_only {
-        (relay::Enrollment { id: Uuid::new_v4(), device_token: String::new() }, String::new(), None)
+        (
+            relay::Enrollment { id: Uuid::new_v4(), device_token: String::new(), pairing_ticket: None },
+            String::new(),
+            None,
+        )
     } else {
         let api = account.api(&app, true).await?.with_profile(None);
         let api_base = relay::api_base(api.base_url())?;
@@ -744,7 +792,19 @@ pub(crate) async fn work_connector_enable(
         if custom {
             enrollment["agent_label"] = json!(agent_label);
         }
-        let response = match api.call("POST", "/work-connectors", Some(&enrollment)).await {
+        // A ticket is bound to the authenticated server that issued it. Legacy LAN
+        // deployments with a changing host keep their existing protected device bearer.
+        let request_ticket = cfg!(target_os = "macos") && !origin.contains("{host}");
+        if request_ticket {
+            enrollment["supports_pairing_ticket"] = json!(true);
+        }
+        let mut result = api.call("POST", "/work-connectors", Some(&enrollment)).await;
+        if request_ticket && result.as_ref().err().and_then(|err| err.status()) == Some(422) {
+            // Earlier servers validate unknown fields before registering a connector.
+            enrollment.as_object_mut().unwrap().remove("supports_pairing_ticket");
+            result = api.call("POST", "/work-connectors", Some(&enrollment)).await;
+        }
+        let response = match result {
             Ok(value) => value,
             Err(error) if error.status() == Some(422) && !custom && settings == AgentSettings::default() => {
                 // A 0.4.2 relay rejects unknown fields before inserting. Preserve pairing with CLI defaults.
@@ -781,11 +841,20 @@ pub(crate) async fn work_connector_enable(
         api_base,
         owner_namespace,
         device_token: enrolled.device_token,
+        pairing_ticket: enrolled.pairing_ticket,
     };
     let enrolled_id = grant.id;
     let saved = account.startup_credits.with_login(|active| -> Result<(), String> {
         if active != Some(expected) {
             return Err("Your sign-in changed while pairing.".into());
+        }
+        if grant.pairing_ticket.as_deref().is_some_and(|ticket| {
+            !resume::valid_ticket(ticket)
+                || !resume::valid_device_token(&grant.device_token, &origin, &grant.owner_namespace)
+        }) {
+            return Err(
+                "The CoRuby server returned an invalid project connection. Try connecting again.".into()
+            );
         }
         pairing::remember_owner(account.project_store.as_ref(), &login_alias, &grant.owner_namespace)?;
         pairing::save(account.project_store.as_ref(), &grant)?;

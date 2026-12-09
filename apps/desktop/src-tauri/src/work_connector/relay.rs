@@ -47,6 +47,8 @@ struct Poll {
 pub(super) struct Enrollment {
     pub(super) id: Uuid,
     pub(super) device_token: String,
+    #[serde(default)]
+    pub(super) pairing_ticket: Option<String>,
 }
 
 pub(super) fn api_base(raw: &str) -> Result<String, String> {

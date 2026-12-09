@@ -41,6 +41,7 @@ EVENT_CODES = {
         "region_restricted",
         "authentication_failed",
         "unavailable",
+        "launch_option_rejected",
         "interrupted",
     },
     "ui": {

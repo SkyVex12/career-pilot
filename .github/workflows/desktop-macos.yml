@@ -156,8 +156,8 @@ jobs:
       - name: Check repeated login reads against the macOS Keychain
         timeout-minutes: 5
         run: python3 apps/desktop/scripts/macos-lifecycle-keychain.py --login-reads
-      - name: Verify Project AI with Claude Code 2.1.220
-        timeout-minutes: 5
+      - name: Verify Project AI with supported Claude Code installations
+        timeout-minutes: 8
         run: |
           case "$(uname -m)" in
             arm64) arch=arm64 ;;
@@ -166,8 +166,10 @@ jobs:
           esac
           pkg="@anthropic-ai/claude-code-darwin-$arch"
           dir="$RUNNER_TEMP/coruby-claude-smoke"
-          npm install --prefix "$dir" --no-save --ignore-scripts --no-audit --no-fund "$pkg@2.1.220"
-          python3 apps/desktop/scripts/claude-connector-smoke.py "$dir/node_modules/$pkg/claude"
+          for version in 2.1.220 2.1.332; do
+            npm install --prefix "$dir" --no-save --ignore-scripts --no-audit --no-fund "$pkg@$version"
+            python3 apps/desktop/scripts/claude-connector-smoke.py "$dir/node_modules/$pkg/claude" --expected-version "$version"
+          done
       - name: Verify an installed Mac preview updates and relaunches
         working-directory: apps/desktop
         timeout-minutes: 25

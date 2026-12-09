@@ -107,15 +107,28 @@ impl MacProjectStore {
             result => result,
         }
     }
+    fn validate_project(key: &str, grant: &Grant, token_slot: Option<Uuid>) -> Result<()> {
+        // On disk a remote project has exactly one way to recover its bearer.
+        let valid_source = match (grant.local_only, token_slot, grant.pairing_ticket.as_deref()) {
+            (true, None, None) | (false, Some(_), None) => true,
+            (false, None, Some(ticket)) => super::resume::valid_ticket(ticket),
+            _ => false,
+        };
+        if valid_source
+            && key.strip_prefix(GRANT) == Some(grant.owner_namespace.as_str())
+            && grant.device_token.is_empty()
+        {
+            Ok(())
+        } else {
+            Err(damaged())
+        }
+    }
     fn local_record(&self, key: &str, record: Record) -> Result<Option<String>> {
         match record {
             Record::Removed => Ok(None),
             Record::Value { value } if key == PRESENT || key.starts_with(ALIAS) => Ok(Some(value)),
-            Record::Project { mut grant, token_slot }
-                if key.strip_prefix(GRANT) == Some(grant.owner_namespace.as_str())
-                    && grant.device_token.is_empty()
-                    && grant.local_only == token_slot.is_none() =>
-            {
+            Record::Project { mut grant, token_slot } => {
+                Self::validate_project(key, &grant, token_slot)?;
                 if let Some(slot) = token_slot {
                     // Keep the authorized folder available and pause the relay on any
                     // protected read failure. Private metadata reads above stay strict.
@@ -128,36 +141,40 @@ impl MacProjectStore {
         }
     }
     fn save_project(&self, key: &str, mut grant: Grant) -> Result<()> {
-        if key.strip_prefix(GRANT) != Some(grant.owner_namespace.as_str())
-            || (grant.local_only && !grant.device_token.is_empty())
-        {
-            return Err(damaged());
-        }
-        let old = match self.read(key)? {
-            Some(Record::Project { grant: old, token_slot }) if old.id == grant.id => token_slot,
-            Some(Record::Project { .. }) => return Err(occupied()),
+        let (old_slot, existing) = match self.read(key)? {
+            Some(Record::Project { grant: old, token_slot }) => {
+                Self::validate_project(key, &old, token_slot)?;
+                if old.id != grant.id {
+                    return Err(occupied());
+                }
+                if old.local_only != grant.local_only || old.pairing_ticket != grant.pairing_ticket {
+                    return Err(damaged());
+                }
+                (token_slot, true)
+            }
             Some(Record::Value { .. }) => return Err(damaged()),
-            Some(Record::Removed) | None => None,
+            Some(Record::Removed) | None => (None, false),
         };
         let token = std::mem::take(&mut grant.device_token);
-        // New enrollments use their own Keychain slot, independently of older restricted ACLs.
-        // Updating settings on an existing connection has no need to write the bearer again.
-        let slot = if grant.local_only {
+        if grant.local_only && !token.is_empty() {
+            return Err(damaged());
+        }
+        if !grant.local_only && !existing && token.is_empty() {
+            return Err(AuthError::InteractionRequired);
+        }
+        // Tickets require an authenticated request from their originating account.
+        // Only older relays need a new Keychain slot to retain the bearer itself.
+        let slot = if grant.local_only || grant.pairing_ticket.is_some() {
             None
-        } else if let Some(id) = old {
-            Some(id)
         } else {
-            if token.is_empty() {
-                return Err(AuthError::InteractionRequired);
-            }
-            let id = Uuid::new_v4();
-            self.secrets.set(&Self::slot(key, id), &token).map_err(|_| AuthError::InteractionRequired)?;
-            Some(id)
+            Some(old_slot.unwrap_or_else(Uuid::new_v4))
         };
+        Self::validate_project(key, &grant, slot)?;
+        if !existing && let Some(id) = slot {
+            self.secrets.set(&Self::slot(key, id), &token).map_err(|_| AuthError::InteractionRequired)?;
+        }
         if let Err(err) = self.write(key, &Record::Project { grant: Box::new(grant), token_slot: slot }) {
-            if old.is_none()
-                && let Some(id) = slot
-            {
+            if !existing && let Some(id) = slot {
                 let _ = self.secrets.delete(&Self::slot(key, id));
             }
             return Err(err);
@@ -221,13 +238,21 @@ impl SecretStore for MacProjectStore {
         if self.read(key)?.is_none() {
             // Presence and grant items can have different ACLs. Even if startup found
             // no connection, an existing readable scoped grant still owns this slot.
+            if grant.pairing_ticket.is_some() {
+                // Explicit enrollment must check again in case the old item became
+                // readable after a passive lookup. Native interaction stays disabled.
+                checks.remove(key);
+            }
             if let Some(previous) = self.legacy(key, &mut checks)? {
                 let previous: Grant = serde_json::from_str(&previous).map_err(|_| damaged())?;
                 if previous.id != grant.id || previous.owner_namespace != grant.owner_namespace {
                     return Err(occupied());
                 }
             }
-            if !grant.local_only && checks.get(key) == Some(&true) {
+            // A newly authenticated ticket-backed enrollment has its own remote
+            // identity. Its metadata can supersede a silent legacy lookup failure
+            // without deleting the old item or depending on its access controls.
+            if !grant.local_only && grant.pairing_ticket.is_none() && checks.get(key) == Some(&true) {
                 return Err(AuthError::InteractionRequired);
             }
         }
@@ -243,12 +268,14 @@ impl SecretStore for MacProjectStore {
         let existing = self.read(key).ok().flatten();
         // A committed tombstone prevents later unlocks and older app records from reviving access.
         self.write(key, &Record::Removed)?;
+        let preserve_legacy = matches!(&existing, Some(Record::Project { grant, .. }) if grant.pairing_ticket.is_some())
+            || matches!(&existing, Some(Record::Removed));
         if let Some(Record::Project { token_slot: Some(id), .. }) = existing {
             let _ = self.secrets.delete(&Self::slot(key, id));
         }
         // Best-effort removal after the local authorization was retired. A protected old item can
         // remain in the system store but will never be used through this key again.
-        if !_guard.contains_key(key) {
+        if !preserve_legacy && !_guard.contains_key(key) {
             let _ = self.secrets.delete(key);
         }
         Ok(())
@@ -307,7 +334,100 @@ mod tests {
             api_base: if local_only { String::new() } else { "https://test.example/v1".into() },
             owner_namespace: owner.into(),
             device_token: if local_only { String::new() } else { "wkc1.sensitive-fixture-bearer".into() },
+            pairing_ticket: None,
         }
+    }
+    fn ticketed(owner: &str, name: &str) -> Grant {
+        let mut shared = grant(owner, name, false);
+        shared.pairing_ticket = Some("wkpt1.00000001aabb".into());
+        shared
+    }
+    #[test]
+    fn ticketed_enrollment_survives_restart_and_settings_changes_without_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = Arc::new(Protected::default());
+        native.unavailable.store(true, Ordering::Relaxed);
+        let initial = MacProjectStore::new(dir.path().into(), native.clone());
+        let shared = ticketed("account-a", "selected project");
+        pairing::save(&initial, &shared).unwrap();
+        drop(initial);
+
+        let reopened = MacProjectStore::new(dir.path().into(), native.clone());
+        assert!(pairing::exists(&reopened).unwrap());
+        assert!(pairing::load(&reopened, "account-b", "login-b", "origin").unwrap().is_none());
+        let mut saved = pairing::load(&reopened, "account-a", "new-login-a", "origin").unwrap().unwrap();
+        assert_eq!(saved.id, shared.id);
+        assert_eq!(saved.pairing_ticket, shared.pairing_ticket);
+        assert_eq!(saved.project_path, shared.project_path);
+        assert!(saved.device_token.is_empty());
+        saved.settings.model = Some("sonnet".into());
+        pairing::save(&reopened, &saved).unwrap();
+        assert_eq!(native.writes.load(Ordering::Relaxed), 0);
+        let updated = pairing::load(&reopened, "account-a", "login-a", "origin").unwrap().unwrap();
+        assert_eq!(updated.settings, saved.settings);
+        assert_eq!(updated.pairing_ticket, shared.pairing_ticket);
+        for file in fs::read_dir(dir.path()).unwrap() {
+            assert!(!fs::read_to_string(file.unwrap().path()).unwrap().contains(&shared.device_token));
+        }
+    }
+    #[test]
+    fn ticketed_enrollment_preserves_hidden_keychain_grants_and_respects_readable_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = Arc::new(Protected::default());
+        let key = format!("{GRANT}account");
+        let legacy = grant("account", "older project", false);
+        let raw = serde_json::to_string(&legacy).unwrap();
+        native.native.set(&key, &raw).unwrap();
+        let other = grant("other", "other account's project", false);
+        native.native.set(&format!("{GRANT}other"), &serde_json::to_string(&other).unwrap()).unwrap();
+        let shared = ticketed("account", "new project");
+        let first = MacProjectStore::new(dir.path().into(), native.clone());
+        *native.denied_key.lock().unwrap() = Some(key.clone());
+        assert!(first.get(&key).unwrap().is_none());
+        *native.denied_key.lock().unwrap() = None;
+        assert!(pairing::save(&first, &shared).is_err());
+        assert!(!first.path(&key).exists());
+        *native.denied_key.lock().unwrap() = Some(key.clone());
+        pairing::save(&first, &shared).unwrap();
+
+        *native.denied_key.lock().unwrap() = None;
+        let reopened = MacProjectStore::new(dir.path().into(), native.clone());
+        assert_eq!(pairing::load(&reopened, "account", "login", "origin").unwrap().unwrap().id, shared.id);
+        assert_eq!(pairing::load(&reopened, "other", "other-login", "origin").unwrap().unwrap().id, other.id);
+        assert!(pairing::save(&reopened, &ticketed("account", "different grant")).is_err());
+        pairing::forget(&reopened, "account").unwrap();
+        assert_eq!(native.native.get(&key).unwrap().as_ref(), Some(&raw));
+        assert!(pairing::load(&reopened, "account", "login", "origin").unwrap().is_none());
+    }
+    #[test]
+    fn malformed_ticket_records_and_missing_enrollment_bearers_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = Arc::new(Protected::default());
+        let store = MacProjectStore::new(dir.path().into(), native.clone());
+        let key = format!("{GRANT}account");
+        let shared = ticketed("account", "selected");
+        let mut local = shared.clone();
+        local.local_only = true;
+        local.device_token.clear();
+        let mut missing_bearer = shared.clone();
+        missing_bearer.device_token.clear();
+        let mut empty_ticket = shared.clone();
+        empty_ticket.pairing_ticket = Some(String::new());
+        let mut exposed = shared.clone();
+        exposed.pairing_ticket = Some(shared.device_token.clone());
+        for invalid in [&local, &missing_bearer, &empty_ticket, &exposed] {
+            assert!(pairing::save(&store, invalid).is_err());
+            assert!(!store.path(&key).exists());
+        }
+        let mut wrong_owner = missing_bearer.clone();
+        wrong_owner.owner_namespace = "other".into();
+        for (grant, token_slot) in
+            [(shared, None), (local, None), (missing_bearer, Some(Uuid::now_v7())), (wrong_owner, None)]
+        {
+            store.write(&key, &Record::Project { grant: Box::new(grant), token_slot }).unwrap();
+            assert!(store.get(&key).is_err());
+        }
+        assert_eq!(native.writes.load(Ordering::Relaxed), 0);
     }
     #[test]
     fn locked_legacy_keys_do_not_block_local_setup_status_restore_or_clear() {

@@ -204,7 +204,7 @@ it.each([
 it.each([
   ["Claude Code exited before starting its response.", "Claude Code stopped"],
   ["Claude Code closed the stream before finishing its answer.", "Claude Code stopped"],
-  ["The installed agent CLI does not recognize a required option.", "Agent update needed"],
+  ["The installed agent CLI does not recognize a required option.", "Agent launch options incompatible"],
   ["The installed agent CLI could not find Node.js.", "Node.js unavailable"],
 ])("directs recovery to the computer which ran Claude for %s", (error, title) => {
   for (const local of [true, false]) {
@@ -221,6 +221,14 @@ it("shows the exit code of an interrupted remote Claude process", () => {
   const failure = chatFailure({ ...turn, connector, response: { ...done, status: "failed", error } });
   expect(failure?.detail).toContain("Exit code 1.");
   expect(failure?.detail).toContain("Studio Mac");
+});
+
+it("identifies the rejected launch flag without prescribing an agent upgrade", () => {
+  const error = "The installed agent CLI does not recognize a required option. Check the executable shown in Agents on the computer running it. Rejected option --safe-mode.";
+  const failure = chatFailure({ ...turn, response: { ...done, status: "failed", error } });
+  expect(failure?.summary).toContain("--safe-mode");
+  expect(failure?.detail).toContain("Agents");
+  expect(failure?.detail).not.toMatch(/update|upgrade/i);
 });
 
 it("keeps a generic diagnostic as text and leaves retry available despite unrelated quota telemetry", async () => {

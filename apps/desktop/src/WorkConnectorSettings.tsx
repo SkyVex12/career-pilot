@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button, ConfirmDialog, Input } from "./ui";
 import { ProjectAIModelPicker } from "./ProjectAIModelPicker";
@@ -46,7 +46,9 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
   const [hub, setHub] = useState<WorkAgentHub | null>();
   const [pickedProfileId, setPickedProfileId] = useState<string | null>(null);
   const [label, setLabel] = useState("Work laptop");
-  const [error, setError] = useState("");
+  const [statusError, setStatusError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const actionErrorId = useId();
   const [busy, setBusy] = useState<"choosing" | "connecting" | "saving" | "disconnecting" | null>(null);
   const [editedOptions, setEditedOptions] = useState<ProjectAIOptions | null>(null);
   const [justSaved, setJustSaved] = useState(false);
@@ -65,6 +67,14 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
   const defaults = status?.enabled ? projectAIOptions(status) : recommendedProjectAIOptions(activeProvider);
   const options = editedOptions ?? defaults;
   const changed = options.model !== defaults.model || options.effort !== defaults.effort;
+  const connected = Boolean(status?.enabled);
+
+  useEffect(() => {
+    if (connected) {
+      setActionError("");
+      setEditedOptions(null);
+    }
+  }, [connected]);
 
   useEffect(() => {
     let active = true;
@@ -85,11 +95,11 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
         const next = await getWorkConnectorStatus(accountScope, retry);
         if (active && revision.current === before) {
           setStatus(next);
-          setError("");
+          setStatusError("");
         }
       } catch (cause) {
         if (active && revision.current === before) {
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setStatusError(cause instanceof Error ? cause.message : String(cause));
         }
       } finally {
         if (active) timer = setTimeout(() => void read(), 15000);
@@ -128,12 +138,12 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
 
   async function chooseProject() {
     setBusy("choosing");
-    setError("");
+    setActionError("");
     try {
       const chosen = await chooseWorkProject(accountScope);
       if (chosen) setProjectPath(chosen);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(null);
     }
@@ -146,7 +156,7 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
     revision.current++;
     setBusy(status.enabled ? "saving" : "connecting");
     setJustSaved(false);
-    setError("");
+    setActionError("");
     try {
       const next = status.enabled
         ? await updateWorkConnectorSettings({ ...options, ...(accountScope ? { accountScope } : {}) })
@@ -159,7 +169,7 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
       setJustSaved(status.enabled);
       if (!status.enabled) setJustPaired(next.connectorId);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       revision.current++;
       setBusy(null);
@@ -169,14 +179,14 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
   async function disconnect() {
     revision.current++;
     setBusy("disconnecting");
-    setError("");
+    setActionError("");
     try {
       setStatus(await disableWorkConnector(accountScope));
       setJustPaired(null);
       setEditedOptions(null);
       setJustSaved(false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       revision.current++;
       setBusy(null);
@@ -191,10 +201,10 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
   return (
     <section className="work-connector-settings" aria-label="Work laptop">
       {accountLabel && <p className="ui-field-hint">Project access for {accountLabel}</p>}
-      {error && <p role="alert">{error}</p>}
+      {statusError && statusError !== actionError && <p role="alert">{statusError}</p>}
       {status?.lastError && <p role="alert">{status.lastError}</p>}
       {!status ? (
-        error
+        statusError
           ? <div className="ui-row-inline">
               <Button size="sm" onClick={() => setRefresh(n => n + 1)}>Refresh connection</Button>
               <Button size="sm" variant="danger-ghost" onClick={() => setClearing(true)}>Clear saved connection…</Button>
@@ -214,7 +224,7 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
                 : "Ready on this computer. The relay is waiting for a check-in before other computers can use the project. " + (lastConnectorCheckIn(relay) ?? "")}</p>}
               {modelPicker}
               <div className="ui-row-inline">
-                {activeProvider !== "acp" && <Button type="submit" size="sm" variant="primary" disabled={Boolean(busy) || !changed}>
+                {activeProvider !== "acp" && <Button type="submit" size="sm" variant="primary" aria-describedby={actionError ? actionErrorId : undefined} disabled={Boolean(busy) || !changed}>
                   {busy === "saving" ? "Saving…" : "Save defaults"}
                 </Button>}
                 {accountScope && !status.localOnly && <Button size="sm" disabled={Boolean(busy)} onClick={() => setRefresh(n => n + 1)}>Refresh connection</Button>}
@@ -227,7 +237,10 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
           ) : (
             <>
               <p>Choose the folder your local agent can read to answer Project AI questions on this computer.</p>
-              <label className="work-connector-sharing"><input type="checkbox" checked={share} disabled={Boolean(busy)} onChange={event => setShare(event.target.checked)} /> Also allow my other computers</label>
+              <label className="work-connector-sharing"><input type="checkbox" checked={share} disabled={Boolean(busy)} onChange={event => {
+                setShare(event.target.checked);
+                setActionError("");
+              }} /> Also allow my other computers</label>
               {share && <p className="ui-field-hint">For remote access, sign in to the same CoRuby account on both computers and keep this one awake.</p>}
               {share && <label>
                 Laptop name
@@ -251,9 +264,11 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
                 {projectPath && <span className="work-connector-path">{projectPath}</span>}
               </div>
               <p>Install and sign in to the selected agent on this computer.</p>
-              <Button type="submit" size="sm" variant="primary" disabled={Boolean(busy) || !projectPath || (share && !label.trim()) || hub === undefined || !profile.available}>{busy === "connecting" ? "Connecting…" : share ? "Connect this project" : "Use this project on this computer"}</Button>
+              <Button type="submit" size="sm" variant="primary" aria-describedby={actionError ? actionErrorId : undefined} disabled={Boolean(busy) || !projectPath || (share && !label.trim()) || hub === undefined || !profile.available}>{busy === "connecting" ? "Connecting…" : share ? "Connect this project" : "Use this project on this computer"}</Button>
             </>
           )}
+          {actionError && <p id={actionErrorId} role="alert">{actionError}</p>}
+          {actionError && !connected && <Button size="sm" disabled={Boolean(busy)} onClick={() => setRefresh(n => n + 1)}>Refresh connection</Button>}
         </form>
       )}
       <details className="feature-disclosure" onToggle={event => {
@@ -267,7 +282,8 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
           revision.current++;
           try {
             const next = await disableWorkConnector(accountScope);
-            setError("");
+            setStatusError("");
+            setActionError("");
             setStatus(next);
           } finally {
             revision.current++;
