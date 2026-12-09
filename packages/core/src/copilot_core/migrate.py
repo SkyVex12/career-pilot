@@ -61,12 +61,13 @@ async def renumber_tracker_preview(
     *,
     status_only: bool,
 ) -> None:
-    """Normalize recognized Tracker receipts in memory. Persist moves only when applying."""
+    """Normalize verified desktop preview receipts in memory. Persist moves only when applying."""
     by_name = {migration.name: migration for migration in migrations}
     updated = applied.copy()
     moves: list[tuple[str, str, str]] = []
     for name, old_versions in (
         ("0072_application_session_setup", ("0070",)),
+        ("0075_session_review_outputs", ("0071",)),
         ("0068_tracker_placements", ("0063", "0064", "0065")),
         ("0067_hubruby_application_baseline", ("0062", "0063", "0064")),
     ):

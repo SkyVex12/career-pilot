@@ -17,6 +17,7 @@ import { HOTKEYS, clashWith } from "./hotkeys";
 import { accountOf } from "./profiles";
 import { SignIn, signInWays } from "./SignIn";
 import { HotkeyInput } from "./ui/HotkeyInput";
+import { READING_COLORS, useAnswerAppearance } from "./viewPreferences";
 import { Icon, type IconName } from "./ui/Icon";
 import { Banner, Button, Card, ConfirmDialog, Field as BaseField, Input, PageHeader, SegmentedControl, Select, Switch as BaseSwitch, useTheme, useToast } from "./ui";
 
@@ -153,6 +154,7 @@ type Save = (patch: Partial<Settings>, done?: string) => Promise<void>;
 
 function General({ view, save }: { view: SettingsView; save: Save }) {
   const [theme, setTheme] = useTheme();
+  const appearance = useAnswerAppearance();
   const [displayName, setDisplayName] = useState(view.settings.display_name);
   const [nameError, setNameError] = useState<string | null>(null);
   useEffect(() => setDisplayName(view.settings.display_name), [view.settings.display_name]);
@@ -167,15 +169,24 @@ function General({ view, save }: { view: SettingsView; save: Save }) {
   return (
     <>
       <Card title="Appearance" className="prefs-appearance">
-        <Field label="Theme" hint="System follows your device’s light or dark appearance.">
-          <SegmentedControl
-            label="Theme"
-            value={theme}
-            onChange={setTheme}
-            options={themeOptions.map(([mode, label]) => [mode, <ThemeOption key={mode} mode={mode} label={label} />] as const)}
-          />
-        </Field>
-        <AccentPicker />
+        <div className="ui-stack">
+          <Field className="prefs-theme" label="Theme" hint="System follows your device’s light or dark appearance.">
+            <SegmentedControl
+              label="Theme"
+              value={theme}
+              onChange={setTheme}
+              options={themeOptions.map(([mode, label]) => [mode, <ThemeOption key={mode} mode={mode} label={label} />] as const)}
+            />
+          </Field>
+          <AccentPicker />
+          <Field label="Answer text color">
+            <SegmentedControl label="Answer text color" value={appearance.text} options={READING_COLORS} onChange={appearance.setText} />
+          </Field>
+          <Field label="Highlight color">
+            <SegmentedControl label="Highlight color" value={appearance.highlight} options={READING_COLORS} onChange={appearance.setHighlight} />
+          </Field>
+          <Switch label="High-contrast reading" checked={appearance.contrast} onChange={appearance.setContrast} />
+        </div>
       </Card>
       <Card title="Stealth">
         <div className="ui-stack">

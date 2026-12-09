@@ -4,6 +4,7 @@ import type { MockInterviewCommand, MockInterviewQuestion, MockInterviewSnapshot
 import { Icon } from "./ui/Icon";
 import { RubyMark } from "./ui/RubyMark";
 import { PaneDivider } from "./PaneDivider";
+import { useAnswerAppearance } from "./viewPreferences";
 import "./mockInterview.css";
 
 type SendCommand = (command: MockInterviewCommand) => void;
@@ -142,6 +143,7 @@ export function MockInterviewOverlay({ snapshot, onCommand, embedded = false, co
   const paused = snapshot.status === "paused";
   const finished = snapshot.status === "finished";
   const [shortTranscript, setShortTranscript] = useState(false);
+  const { attributes } = useAnswerAppearance();
   const drag = embedded ? undefined : "header";
   return <section className={`ov mock-interview${embedded ? " mock-embedded" : ""}${compact ? " is-compact" : ""}`} style={style} aria-label="Mock interview" data-transcript={shortTranscript && !compact}>
     <header className="ov-head mock-header" data-native-drag-region={drag}>
@@ -159,7 +161,7 @@ export function MockInterviewOverlay({ snapshot, onCommand, embedded = false, co
       </div>
     </header>
     {notesPanel}
-    <div className="ov-body ov-split mock-body">
+    <div className="ov-body ov-split mock-body" {...attributes}>
       {!compact && <InterviewTranscript questions={snapshot.questions} language={snapshot.language} />}
       {!compact && <PaneDivider pane="transcript" label="Resize interview transcript and current turn" />}
       <InterviewPrompt snapshot={snapshot} question={question} onCommand={onCommand} />

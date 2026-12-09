@@ -215,7 +215,8 @@
 .rd-file-question[open] > summary .ui-symbol:last-child, .rd-file-sections[open] > summary .ui-symbol:last-child { transform: rotate(180deg); }
 .rd-file-question .work-company-question { padding: 8px 0; border: 0; background: transparent; }
 .rd-file-heading { overflow-wrap: anywhere; }
-.rd-file-footer { width: 100%; }
+.rd-file-footer { width: 100%; flex-wrap: wrap; }
+.rd-file-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .rd-file-review { display: grid; gap: 12px; min-width: 0; }
 .rd-file-review .rd-file-meta { margin: 0; overflow-wrap: anywhere; }
 .rd-review-bar { flex-wrap: wrap; padding-bottom: 8px; }

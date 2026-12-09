@@ -67,3 +67,23 @@ export function useShowCount(active: boolean): number {
 export const ACCEPT = ".pdf,.md,.markdown,.txt";
 /// Engineering context reads Markdown and text for now.
 export const TEXT_ACCEPT = ".md,.markdown,.txt";
+
+/** Open one native file picker from any document row and keep its replacement tied to that row. */
+export function useReplacementPicker(accept: string, onFile: (id: string, file: File) => void) {
+  const input = useRef<HTMLInputElement>(null);
+  const target = useRef<string | null>(null);
+  return {
+    open(id: string) {
+      target.current = id;
+      input.current?.click();
+    },
+    input: <input ref={input} type="file" hidden accept={accept} aria-label="Choose replacement file"
+      onChange={event => {
+        const id = target.current;
+        const file = event.currentTarget.files?.[0];
+        event.currentTarget.value = "";
+        target.current = null;
+        if (id && file) onFile(id, file);
+      }} />,
+  };
+}

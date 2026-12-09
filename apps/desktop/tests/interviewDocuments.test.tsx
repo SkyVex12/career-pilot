@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,8 +11,8 @@ const documentItem = (id: string, applicationId: string | null = null): Document
   status: "ingested", content_type: "text/markdown", created_at: "2026-12-01T12:00:00Z",
 });
 
-function Setup({ applicationId = null }: { applicationId?: string | null }) {
-  const [ids, setIds] = useState<string[]>([]);
+function Setup({ applicationId = null, selected = [] }: { applicationId?: string | null; selected?: string[] }) {
+  const [ids, setIds] = useState(selected);
   const [busy, setBusy] = useState(false);
   return <>
     <InterviewDocuments applicationId={applicationId} selectedIds={ids} onSelectionChange={setIds} onBusyChange={setBusy} />
@@ -143,6 +143,70 @@ describe("interview document uploads", () => {
     await waitFor(() => expect(screen.queryByRole("checkbox", { name: "notes.md" })).toBeNull());
     expect(ipc.apiCalls("DELETE")[0]?.path).toBe("/documents/notes");
     expect(screen.getByRole("button", { name: "Start interview" })).toBeEnabled();
+  });
+
+  it("keeps a selected application file usable while replacing it, then shows the ready filename", async () => {
+    let doc = documentItem("original", "app1");
+    ipc.api("GET", /^\/documents$/, () => ({ documents: [doc], digest: null }));
+    const file = new File(["changed"], "updated.docx");
+    const upload = vi.spyOn(api, "uploadDocument").mockImplementation(async () => {
+      doc = { ...doc, replacement_label: file.name, replacement_status: "ingesting" };
+      return { ...documentItem("staged", "app1"), status: "ingesting" };
+    });
+    render(<Setup applicationId="app1" selected={["original"]} />);
+    await openMaterials();
+    const choose = await screen.findByRole("button", { name: "Replace file for original.md" });
+    const picker = screen.getByLabelText("Choose replacement file");
+    const opened = vi.spyOn(picker, "click");
+    await userEvent.click(choose);
+    expect(opened).toHaveBeenCalledOnce();
+    expect(picker).toHaveAttribute("accept", expect.stringContaining(".docx"));
+    await userEvent.upload(picker, file);
+
+    expect(upload).toHaveBeenCalledWith("interview_document", file, {
+      application_id: "app1", label: file.name, replace_document_id: "original",
+    });
+    if (!screen.queryByRole("dialog", { name: "Saved materials" })) await openMaterials();
+    expect(await screen.findByText("Reading replacement updated.docx…")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "original.md" })).toBeChecked();
+    expect(screen.queryByRole("checkbox", { name: "staged.md" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start interview" })).toBeEnabled();
+    doc = { ...doc, label: file.name, replacement_status: null, replacement_label: null };
+    expect(await screen.findByRole("checkbox", { name: file.name }, { timeout: 4500 })).toBeChecked();
+    expect(screen.queryByText("Reading replacement updated.docx…")).toBeNull();
+  }, 10000);
+
+  it("can cancel or retry a general replacement at the selection limit", async () => {
+    const docs = Array.from({ length: 20 }, (_, index) => documentItem(`file-${index}`));
+    ipc.api("GET", /^\/documents$/, () => ({ documents: docs, digest: null }));
+    const file = new File(["content"], "replacement.md");
+    const upload = vi.spyOn(api, "uploadDocument").mockRejectedValueOnce(new Error("Connection lost"))
+      .mockImplementation(async () => {
+        docs[0] = { ...docs[0], replacement_status: "failed", replacement_label: file.name };
+        return documentItem("staged");
+      });
+    render(<Setup applicationId="app1" selected={docs.map(doc => doc.id)} />);
+    await openMaterials();
+    const choose = await screen.findByRole("button", { name: "Replace file for file-0.md" });
+    const picker = screen.getByLabelText("Choose replacement file");
+    await userEvent.click(choose);
+    fireEvent(picker, new Event("cancel", { bubbles: true }));
+    expect(upload).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByRole("button", { name: "Replace file for file-0.md" }));
+    await userEvent.upload(picker, file);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Connection lost");
+    if (!screen.queryByRole("dialog", { name: "Saved materials" })) await openMaterials();
+    expect(screen.getByRole("checkbox", { name: "file-0.md" })).toBeChecked();
+    await userEvent.click(await screen.findByRole("button", { name: "Replace file for file-0.md" }));
+    await userEvent.upload(picker, file);
+    expect(upload).toHaveBeenLastCalledWith("interview_document", file, {
+      application_id: null, label: file.name, replace_document_id: docs[0].id,
+    });
+    if (!screen.queryByRole("dialog", { name: "Saved materials" })) await openMaterials();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t read replacement.md");
+    expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(20);
+    expect(screen.getByRole("button", { name: "Start interview" })).toBeEnabled();
+    expect(ipc.apiCalls("DELETE")).toHaveLength(0);
   });
 
   it("stops a batch when the setup scope changes while a file is uploading", async () => {

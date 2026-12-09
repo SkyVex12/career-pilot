@@ -46,6 +46,46 @@ async def set_status(ctx: Ctx, uid: UUID, doc_id: UUID, status: str) -> None:
         await conn.execute("update app.documents set status = $2 where id = $1", doc_id, status)
 
 
+async def publish_interview_document(
+    ctx: Ctx, uid: UUID, doc_id: UUID, parent_id: UUID | None, text: str
+) -> None:
+    async with ctx.cache_commit(uid) as conn:
+        # Lock in the same order as replace and remove. The source can be superseded
+        # or removed while its original is downloading or its PDF/Word text is parsed.
+        parent = await conn.fetchval(
+            "select id from app.documents where id=$1 for update", parent_id or doc_id
+        )
+        if parent is None:
+            return
+        if parent_id is not None:
+            state = await conn.fetchval(
+                "select interview_revision_state from app.documents"
+                " where id=$1 and interview_parent_id=$2", doc_id, parent_id,
+            )  # fmt: skip
+            if state not in ("pending", "current"):
+                return
+        if not text:
+            await conn.execute("update app.documents set status='failed' where id=$1", doc_id)
+            return
+        # Readers resolve the committed revision in SQL, then read its immutable cache
+        # key. Until this transaction commits, they can still use the previous revision.
+        await ctx.valkey.set(
+            keys.interview_document(uid, doc_id), text[: interview_documents.MAX_CONTEXT_CHARS],
+            ex=ctx.settings.pack_ttl_s,
+        )  # fmt: skip
+        if parent_id is not None:
+            await conn.execute(
+                "update app.documents set interview_revision_state='archived'"
+                " where interview_parent_id=$1 and interview_revision_state='current' and id<>$2",
+                parent_id, doc_id,
+            )  # fmt: skip
+        await conn.execute(
+            "update app.documents set status='ingested', interview_revision_state="
+            " case when interview_parent_id is not null then 'current' end where id=$1",
+            doc_id,
+        )
+
+
 @handler("memory.extract")
 async def memory_extract(job: Job, ctx: Ctx) -> None:
     uid = job.uid
@@ -53,10 +93,13 @@ async def memory_extract(job: Job, ctx: Ctx) -> None:
     async with ctx.user(uid) as conn:
         doc = await conn.fetchrow(
             "select kind, s3_key, sha256, status, content_type, application_id,"
-            " resume_version_id, label from app.documents where id = $1",
+            " resume_version_id, label, interview_parent_id, interview_revision_state"
+            " from app.documents where id = $1",
             doc_id,
         )
     if doc is None or (doc["status"] == "ingested" and doc["kind"] != "interview_document"):
+        return
+    if doc["interview_revision_state"] == "archived":
         return
     if doc["kind"] == "resume":
         # Sent by an API from before resume versions, which did not attach the file to one.
@@ -70,7 +113,10 @@ async def memory_extract(job: Job, ctx: Ctx) -> None:
     body = await ctx.store.get(doc["s3_key"])
     if body is None or hashlib.sha256(body).hexdigest() != doc["sha256"]:
         log.warning("document %s: missing or not the declared content", doc_id)
-        await set_status(ctx, uid, doc_id, "failed")
+        if doc["kind"] == "interview_document":
+            await publish_interview_document(ctx, uid, doc_id, doc["interview_parent_id"], "")
+        else:
+            await set_status(ctx, uid, doc_id, "failed")
         return
     content_type = doc["content_type"] or "text/plain"
     if doc["kind"] == "job_description":
@@ -83,19 +129,7 @@ async def memory_extract(job: Job, ctx: Ctx) -> None:
                 text = body.decode("utf-8-sig").strip()
         except UnicodeDecodeError:
             text = ""
-        if not text:
-            await set_status(ctx, uid, doc_id, "failed")
-            return
-        async with ctx.cache_commit(uid) as conn:
-            updated = await conn.execute(
-                "update app.documents set status='ingested' where id=$1", doc_id
-            )
-            if updated == "UPDATE 1":
-                await ctx.valkey.set(
-                    keys.interview_document(uid, doc_id),
-                    text[: interview_documents.MAX_CONTEXT_CHARS],
-                    ex=ctx.settings.pack_ttl_s,
-                )
+        await publish_interview_document(ctx, uid, doc_id, doc["interview_parent_id"], text)
     else:
         log.warning("document %s: kind %s is not ingested in phase 1", doc_id, doc["kind"])
         await set_status(ctx, uid, doc_id, "failed")

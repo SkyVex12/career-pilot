@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  companyDocumentsChanged,
   employerBody,
   parseDocument,
   parseEmployers,
@@ -8,6 +9,22 @@ import {
   validDay,
   localDay,
 } from "../src/workspaceData.ts";
+
+test("company polling notices a retry from another device even when the row count is unchanged", () => {
+  const original = { id: "original", status: "ingested", work_log_id: null };
+  const failed = { id: "failed-candidate", status: "failed", work_log_id: null };
+  const retry = { id: "new-candidate", status: "uploaded", work_log_id: null };
+  const attachment = { id: "log-attachment", status: "ingested", work_log_id: "log" };
+  assert.equal(companyDocumentsChanged([original, failed], [original, retry]), true);
+  assert.equal(companyDocumentsChanged([original], [original, retry]), true);
+  assert.equal(companyDocumentsChanged([original, retry], [retry]), true);
+  assert.equal(companyDocumentsChanged([retry], [{ ...retry, status: "ingested" }]), true);
+  assert.equal(companyDocumentsChanged([original, retry], [retry, original]), false);
+  assert.equal(companyDocumentsChanged([original], [original, attachment]), false);
+  const legacy = [original, attachment].map(({ id, status }) => ({ id, status }));
+  assert.equal(companyDocumentsChanged([original], legacy), false);
+  assert.equal(companyDocumentsChanged([failed], legacy), true);
+});
 
 test("workspace parsing accepts a real work log's optional attachment status and extracted facts", () => {
   const parsed = parseLogs({

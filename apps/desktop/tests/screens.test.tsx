@@ -6,7 +6,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
-import type { LiveStatus } from "../src/api";
+import { api, type CompanyDocument, type LiveStatus } from "../src/api";
 import { Applications, checkApplication, filterApplications, listStamp } from "../src/Applications";
 import { CallScreen, type CallProps } from "../src/CallScreen";
 import { Shell } from "../src/Shell";
@@ -272,6 +272,71 @@ describe("Work", () => {
     await waitFor(() => expect(ipc.apiCalls("DELETE")[0].path).toBe("/employers/e1?confirm=Fernhill"));
   });
 
+  it("edits original company text and keeps the draft when a save fails", async () => {
+    workRoutes();
+    const doc = { id: "d1", name: "dispatch.md", content_type: "text/markdown", size_bytes: 10, status: "ingested", sections: 2, pending_proposals: 0 };
+    ipc.api("GET", /^\/employers\/e1\/documents$/, () => ({ documents: [doc] }));
+    ipc.api("GET", /^\/employers\/e1\/documents\/d1\/source$/, () => ({ text: "# Dispatch\nOriginal source" }));
+    ipc.api("GET", /^\/employers\/e1\/documents\/d[123]$/, () => ({ sections: 0, headings: [], facts: [] }));
+    const send = vi.spyOn(api, "uploadCompanyFile").mockRejectedValueOnce(new Error("Connection lost")).mockResolvedValueOnce({ ...doc, status: "ingesting" });
+    try {
+      wrap(<Work />);
+      await userEvent.click(await screen.findByRole("tab", { name: /Documents/ }));
+      await userEvent.click(await screen.findByRole("button", { name: "dispatch.md Ready" }));
+      await userEvent.click(screen.getByRole("button", { name: "Edit text…" }));
+      const editor = await screen.findByRole("textbox", { name: "Document text" });
+      const save = screen.getByRole("button", { name: "Save changes" });
+      expect(editor).toHaveValue("# Dispatch\nOriginal source");
+      expect(save).toBeDisabled();
+      fireEvent.change(editor, { target: { value: "# Dispatch\nRevised source" } });
+      await userEvent.click(save);
+      expect(await screen.findByText(/Connection lost/)).toBeInTheDocument();
+      expect(editor).toHaveValue("# Dispatch\nRevised source");
+      await userEvent.click(save);
+      expect(send).toHaveBeenLastCalledWith("/employers/e1/documents/d1/source", expect.any(File));
+      expect(screen.queryByRole("dialog", { name: "Edit dispatch.md" })).toBeNull();
+    } finally { send.mockRestore(); }
+  });
+
+  it("replaces a company document by ID with a renamed file after a failed revision", async () => {
+    workRoutes();
+    const original: CompanyDocument = { id: "d1", name: "dispatch.md", content_type: "text/markdown", size_bytes: 10, status: "ingested", sections: 2 };
+    let successor: CompanyDocument = { ...original, id: "d2", name: "broken.md", status: "failed", replaces: original.id };
+    ipc.api("GET", /^\/employers\/e1\/documents$/, () => ({ documents: [original, successor] }));
+    ipc.api("GET", /^\/employers\/e1\/documents\/d[123]$/, () => ({ sections: 0, headings: [], facts: [] }));
+    const send = vi.spyOn(api, "uploadCompanyFile").mockRejectedValueOnce(new Error("Connection lost"))
+      .mockImplementation(async (_path, file) => {
+        successor = { ...successor, id: "d3", name: file.name, status: "ingesting" };
+        return successor;
+      });
+    try {
+      wrap(<Work />);
+      await userEvent.click(await screen.findByRole("tab", { name: /Documents/ }));
+      await userEvent.click(await screen.findByRole("button", { name: "dispatch.md Ready" }));
+      const picker = screen.getByLabelText("Choose replacement file");
+      const opened = vi.spyOn(picker, "click");
+      await userEvent.click(screen.getByRole("button", { name: "Replace file…" }));
+      expect(opened).toHaveBeenCalledOnce();
+      fireEvent(picker, new Event("cancel", { bubbles: true }));
+      expect(send).not.toHaveBeenCalled();
+      const file = new File(["new content"], "dispatch architecture.txt", { type: "text/plain" });
+      const chooseFile = async () => {
+        await userEvent.click(screen.getByRole("button", { name: "Replace file…" }));
+        await userEvent.upload(picker, file);
+      };
+      await chooseFile();
+      expect(await screen.findByText(/Connection lost/)).toBeVisible();
+      await chooseFile();
+      expect(send).toHaveBeenLastCalledWith("/employers/e1/documents/d1/replace", file);
+      expect(screen.getByRole("button", { name: "Replace file…" })).toBeDisabled();
+      await userEvent.click(screen.getByRole("button", { name: "Done" }));
+      await userEvent.click(await screen.findByRole("button", { name: "dispatch architecture.txt Reading" }));
+      expect(screen.getByRole("button", { name: "Edit text…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Replace file…" })).toBeDisabled();
+      expect(ipc.apiCalls("DELETE")).toHaveLength(0);
+    } finally { send.mockRestore(); }
+  });
+
   it("engineering context: each file's status, what it gave, and a test question with its sources", async () => {
     workRoutes();
     const doc = { content_type: "text/markdown", size_bytes: 10, created_at: new Date().toISOString(), pending_proposals: 0 };
@@ -412,6 +477,19 @@ describe("Settings", () => {
     view: settingsView(),
     running: false,
     onSaved: () => {},
+  });
+
+  it("saves answer colors and contrast under General appearance", async () => {
+    localStorage.setItem("overlay.answerTextColor", "blue");
+    wrap(<SettingsScreen {...props()} />);
+    const text = within(screen.getByRole("radiogroup", { name: "Answer text color" }));
+    expect(text.getByRole("radio", { name: "Blue" })).toBeChecked();
+    await userEvent.click(text.getByRole("radio", { name: "Green" }));
+    await userEvent.click(within(screen.getByRole("radiogroup", { name: "Highlight color" })).getByRole("radio", { name: "Amber" }));
+    await userEvent.click(screen.getByRole("switch", { name: "High-contrast reading" }));
+    expect(localStorage.getItem("overlay.answerTextColor")).toBe("green");
+    expect(localStorage.getItem("overlay.answerHighlight")).toBe("amber");
+    expect(localStorage.getItem("overlay.highContrast")).toBe("true");
   });
 
   it("saves echo cancellation as an audio preference", async () => {

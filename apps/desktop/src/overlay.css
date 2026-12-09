@@ -1300,3 +1300,51 @@ html[data-window="overlay"] .ov :is(.ov-empty, .mock-transcript-empty) {
     box-shadow: -9px 0 22px rgb(0 0 0 / 22%);
   }
 }
+
+/* Reading colors are scoped to live, replay and practice content. The same choices
+   use darker ink on light surfaces and lighter ink on dark surfaces. */
+.ov-body {
+  --reading-blue: #164d87;
+  --reading-green: #205a34;
+  --reading-amber: #704200;
+  --reading-on-highlight: white;
+}
+:root[data-theme="dark"] .ov-body, .ov-body[data-high-contrast] {
+  --reading-blue: #a8d6ff;
+  --reading-green: #a8efbb;
+  --reading-amber: #ffdd8b;
+  --reading-on-highlight: black;
+}
+.ov-body[data-high-contrast] {
+  --ov-panel: 0 0 0;
+  --ov-reading-surface: black;
+  --ov-text: white;
+  --ov-text-2: white;
+  --ov-text-3: #eee;
+  --ov-deep: white;
+  --ov-fast: #ffdd8b;
+  --ov-warn: #ffdd8b;
+  --ov-raise: #242424;
+  --ov-line: #aaa;
+  background: black;
+  color: white;
+}
+.ov-body[data-answer-text="blue"] { --reading-text: var(--reading-blue); }
+.ov-body[data-answer-text="green"] { --reading-text: var(--reading-green); }
+.ov-body[data-answer-text="amber"] { --reading-text: var(--reading-amber); }
+.ov-body[data-answer-text]:not([data-answer-text="theme"]) :is(.pass, .mock-question) {
+  --ov-text: var(--reading-text);
+  --ov-text-2: var(--reading-text);
+  color: var(--reading-text);
+}
+.ov-body[data-answer-highlight="blue"] { --reading-highlight: var(--reading-blue); }
+.ov-body[data-answer-highlight="green"] { --reading-highlight: var(--reading-green); }
+.ov-body[data-answer-highlight="amber"] { --reading-highlight: var(--reading-amber); }
+.ov-body[data-answer-highlight]:not([data-answer-highlight="theme"]) :is(.is-now .question, .mock-question) {
+  border-inline-start: 3px solid var(--reading-highlight);
+  padding-inline-start: 8px;
+}
+.ov-body[data-answer-highlight]:not([data-answer-highlight="theme"]) ::selection {
+  color: var(--reading-on-highlight);
+  background: var(--reading-highlight);
+}

@@ -30,8 +30,11 @@ spec.loader.exec_module(stage)
     [
         ("released", True, None),
         ("preview", True, None),
+        ("review-preview", True, None),
         ("corrupt", True, "Cannot safely renumber"),
         ("occupied", True, "Cannot safely renumber"),
+        ("corrupt-review", True, "Cannot safely renumber"),
+        ("occupied-review", True, "Cannot safely renumber"),
         ("unknown", True, "incompatible with applied migration"),
         ("changed", True, "incompatible with applied migration"),
         ("released", False, None),
@@ -43,14 +46,24 @@ def test_candidate_preflight_checks_preview_and_release_receipts(
 ):
     migrations = migrate.load_migrations(ROOT / "migrations")
     support = next(m for m in migrations if m.name == "0070_desktop_support_reports")
+    documents = next(m for m in migrations if m.name == "0071_interview_document_replacements")
     setup = next(m for m in migrations if m.name == "0072_application_session_setup")
-    rows = [{"version": support.version, "name": support.name, "checksum": support.checksum}]
+    review = next(m for m in migrations if m.name == "0075_session_review_outputs")
+    rows = [
+        {"version": m.version, "name": m.name, "checksum": m.checksum} for m in (support, documents)
+    ]
     if receipts in {"preview", "corrupt", "occupied"}:
         rows[0].update(name="0070_application_session_setup", checksum=setup.checksum)
+    if receipts in {"preview", "review-preview", "corrupt-review", "occupied-review"}:
+        rows[1].update(name="0071_session_review_outputs", checksum=review.checksum)
     if receipts in {"changed", "corrupt"}:
         rows[0]["checksum"] = "modified SQL"
     if receipts == "occupied":
         rows.append({"version": setup.version, "name": setup.name, "checksum": setup.checksum})
+    if receipts == "corrupt-review":
+        rows[1]["checksum"] = "modified SQL"
+    if receipts == "occupied-review":
+        rows.append({"version": review.version, "name": review.name, "checksum": review.checksum})
     if receipts == "unknown":
         rows.append({"version": "9999", "name": "9999_unknown", "checksum": "unknown"})
 

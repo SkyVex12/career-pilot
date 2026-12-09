@@ -14,6 +14,8 @@ import {
   parseResumes,
   parseInterviews,
   parseDocumentStatuses,
+  parseInterviewFiles,
+  WORD_TYPES,
   resumeBody,
   uploadApplicationDocument,
   type DocumentTransfer,
@@ -184,6 +186,55 @@ test("document processing receipts distinguish unfinished, completed and failed 
   );
 });
 
+test("interview files keep the current row and its replacement in the original scope", () => {
+  const general = {
+    id: "original",
+    label: "notes.md",
+    kind: "interview_document",
+    status: "ingested",
+  };
+  const role = {
+    ...general,
+    id: "role",
+    job_id: "application",
+    replacement_status: "failed",
+    replacement_label: "new.pdf",
+  };
+  const result = {
+    documents: [
+      {
+        ...general,
+        replacement_status: "ingesting",
+        replacement_label: "revised.docx",
+      },
+      role,
+      { ...general, kind: "resume" },
+    ],
+  };
+  assert.deepEqual(parseInterviewFiles(result, null), [
+    {
+      id: "original",
+      name: "notes.md",
+      status: "ingested",
+      replacementStatus: "ingesting",
+      replacementName: "revised.docx",
+    },
+  ]);
+  assert.deepEqual(parseInterviewFiles(result, "application"), [
+    {
+      id: "role",
+      name: "notes.md",
+      status: "ingested",
+      replacementStatus: "failed",
+      replacementName: "new.pdf",
+    },
+  ]);
+  assert.equal(
+    parseInterviewFiles({ documents: [general] }, null)[0].replacementStatus,
+    null,
+  );
+});
+
 test("application writes validate required content, stage, bounds and credential-free links", () => {
   assert.deepEqual(applicationBody(fields), {
     company: "Acme",
@@ -306,6 +357,45 @@ test("PDF upload signs exact bytes and never forwards account or profile credent
     transfers.map((t) => t.uploaded),
     [false, true],
   );
+});
+
+test("replacing an interview file uploads Word bytes to a staged ID in the same scope", async () => {
+  for (const application_id of [undefined, "application"]) {
+    const target = {
+      kind: "interview_document" as const,
+      replace_document_id: "original",
+      label: "revised.docx",
+      ...(application_id ? { application_id } : {}),
+    };
+    const calls: string[] = [];
+    await uploadApplicationDocument({
+      target,
+      file: { ...file, name: "revised.docx", contentType: WORD_TYPES.docx },
+      request: requestFor(async (path, body) => {
+        calls.push(path);
+        if (path !== "/documents") return {};
+        assert.deepEqual(body, {
+          ...target,
+          content_type: WORD_TYPES.docx,
+          size_bytes: 4,
+          sha256: hash,
+        });
+        return {
+          ...registration,
+          document_id: "staged",
+          upload: {
+            ...registration.upload,
+            headers: { "Content-Type": WORD_TYPES.docx },
+          },
+        };
+      }),
+      fetcher: async () => new Response(),
+      signal: controller().signal,
+      hash: async () => hash,
+      progress: () => {},
+    });
+    assert.deepEqual(calls, ["/documents", "/documents/staged/ingest"]);
+  }
 });
 
 test("retry after an uncertain ingestion receipt keeps the same document and does not upload twice", async () => {

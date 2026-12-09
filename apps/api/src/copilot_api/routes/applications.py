@@ -389,7 +389,12 @@ async def catalog_status(svc: SvcDep, user: UserDep, response: Response) -> dict
         )
         interviews = await conn.fetch("select id,pack_id from app.interviews order by id")
         versions = await conn.fetch("select id,status from app.resume_versions order by id")
-        documents = await conn.fetch("select id,status from app.documents order by id")
+        documents = await conn.fetch(
+            "select d.id,coalesce(r.status,d.status) as status from app.documents d"
+            " left join app.documents r on r.interview_parent_id=d.id"
+            " and r.interview_revision_state='current'"
+            " where d.interview_parent_id is null order by d.id"
+        )
         durable = await durable_pack_states(
             conn,
             [f"job:{r['id']}" for r in applications] + [f"interview:{r['id']}" for r in interviews],
@@ -656,6 +661,15 @@ async def delete_application(application_id: UUID, svc: SvcDep, user: UserDep) -
     interviews; past sessions stay, without the link."""
     uid = user.user_id
     async with svc.tx(user) as conn:
+        # Freeze file membership before collecting their cache keys. Upload reservations
+        # take the corresponding key-share lock before adding either a file or a revision.
+        if (
+            await conn.fetchval(
+                "select id from app.applications where id=$1 for update", application_id
+            )
+            is None
+        ):
+            raise HTTPException(404, "no such application")
         versions = [r["id"] for r in await conn.fetch(
             "select id from app.resume_versions where application_id = $1", application_id
         )]  # fmt: skip

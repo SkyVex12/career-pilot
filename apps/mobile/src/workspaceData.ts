@@ -1,3 +1,5 @@
+import { ApiError, type Api } from "./api.ts";
+
 export type Employer = {
   id: string;
   name: string;
@@ -12,6 +14,7 @@ export type WorkFile = {
   name: string;
   status: string;
   error: string | null;
+  replaces?: string;
 };
 export type MemoryItem = {
   id: string;
@@ -88,7 +91,49 @@ export function parseWorkFile(value: unknown): WorkFile {
     name: text(r.name),
     status: r.status == null ? "saved" : text(r.status),
     error: nullableText(r.error),
+    ...(r.replaces == null ? {} : { replaces: text(r.replaces) }),
   };
+}
+export function companyDocumentsChanged(
+  current: Pick<WorkFile, "id" | "status">[],
+  latest: (Pick<WorkFile, "id" | "status"> & { work_log_id?: string | null })[],
+) {
+  const documents = latest.filter((file) => file.work_log_id == null);
+  // Older servers combine knowledge files and log attachments without a scope.
+  if (
+    latest.every((file) => file.work_log_id !== undefined) &&
+    current.length !== documents.length
+  )
+    return true;
+  const statuses = new Map(documents.map((file) => [file.id, file.status]));
+  return current.some((file) => statuses.get(file.id) !== file.status);
+}
+/** A document ID is one immutable revision. Never retry an edit against a newer ID. */
+export async function saveCompanyDocumentText(
+  api: Api,
+  sourcePath: string,
+  draft: string,
+  signal: AbortSignal,
+  profile: string,
+): Promise<"saved" | "conflict"> {
+  try {
+    await api.upload(
+      sourcePath,
+      draft,
+      "text/plain",
+      "source.txt",
+      signal,
+      profile,
+    );
+    return "saved";
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      (error.status === 404 || error.status === 409)
+    )
+      return "conflict";
+    throw error;
+  }
 }
 export function parseMemory(value: unknown): MemoryItem {
   const r = record(value);

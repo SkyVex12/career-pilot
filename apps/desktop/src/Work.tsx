@@ -8,7 +8,7 @@ import { Ask, ChatMark, openAsk, type AskEntry } from "./Ask";
 // Standup and meeting calls answer from these (the Call screen picks the company).
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api, rest, POLL_READ, type AskResult, type CompanyDocument, type DocumentDetail, type Employer, type MemoryItem, type Proposal, type WorkLog } from "./api";
-import { ACCEPT, TEXT_ACCEPT, plural, useOnShow, when } from "./shared";
+import { ACCEPT, TEXT_ACCEPT, plural, useOnShow, useReplacementPicker, when } from "./shared";
 import { DataActivity, usePolling } from "./usePolling";
 import { Icon, type IconName } from "./ui/Icon";
 import { MotionDisclosure } from "./ui/MotionDisclosure";
@@ -623,12 +623,15 @@ function LogStatus({ log, short }: { log: WorkLog; short?: boolean }) {
 
 // --- Material ------------------------------------------------------------------------------------
 
+const readingDocument = (doc: CompanyDocument) => doc.status === "uploaded" || doc.status === "ingesting";
+
 function MaterialTab({ employer, onDecided }: { employer: Employer; onDecided: () => void }) {
   const [docs, setDocs] = useState<CompanyDocument[] | null>(null);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [writing, setWriting] = useState(false);
+  const [editing, setEditing] = useState<CompanyDocument | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; body: string; label: string; run: () => Promise<unknown> } | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [guidelines, setGuidelines] = useState(false);
@@ -658,22 +661,31 @@ function MaterialTab({ employer, onDecided }: { employer: Employer; onDecided: (
       }
       setError(null);
     } catch (e) { setError(String(e)); return false; }
-  }, 3000, docs?.some((d) => d.status === "ingesting") ?? false, { key: employer.id });
+  }, 3000, docs?.some(readingDocument) ?? false, { key: employer.id });
 
-  const upload = async (f: File): Promise<boolean> => {
+  const upload = async (f: File, replaceId?: string): Promise<boolean> => {
     setBusy(true);
     try {
-      await api.uploadCompanyFile(`/employers/${employer.id}/documents`, f);
+      const path = `/employers/${employer.id}/documents`;
+      await api.uploadCompanyFile(replaceId ? `${path}/${encodeURIComponent(replaceId)}/replace` : path, f);
       await load();
-      toast({ tone: "success", text: `Uploaded ${f.name}. It is being read; answers can use it in a minute.` });
+      const message = replaceId
+        ? `Reading ${f.name} as the replacement.`
+        : `Uploaded ${f.name}. It is being read; answers can use it in a minute.`;
+      toast({ tone: "success", text: message });
       return true;
     } catch (e) {
       toast({ tone: "error", text: `${f.name}: ${e}` });
+      if (replaceId) await load();
       return false;
     } finally {
       setBusy(false);
     }
   };
+  const replacement = useReplacementPicker(TEXT_ACCEPT, (id, selected) => { void upload(selected, id); });
+  const pendingReplacements = new Set(
+    (docs ?? []).flatMap(doc => doc.replaces && readingDocument(doc) ? [doc.id, doc.replaces] : []),
+  );
   const decide = async (fn: () => Promise<unknown>) => {
     try {
       await fn();
@@ -747,7 +759,13 @@ function MaterialTab({ employer, onDecided }: { employer: Employer; onDecided: (
         footer={<Button onClick={() => setGuidelines(false)}>Done</Button>}>
         <p>Choose one or more Markdown or plain text files. Uploading a file with the same name replaces the previous version once the new file has been read.</p>
       </Dialog>
-      {selectedDocument && <WorkDocumentReview key={selectedDocument.id} employer={employer} document={selectedDocument} pending={pending} decide={decide}
+      {editing && <EditDocumentText key={editing.id} employerId={employer.id} document={editing} onClose={() => setEditing(null)}
+        onSaved={() => { setEditing(null); void load(); }} />}
+      {selectedDocument && !editing && <WorkDocumentReview key={selectedDocument.id} employer={employer} document={selectedDocument} pending={pending} decide={decide}
+        onEdit={() => setEditing(selectedDocument)}
+        replacement={replacement}
+        replaceDisabled={busy || pendingReplacements.has(selectedDocument.id)}
+        editDisabled={busy || pendingReplacements.has(selectedDocument.id) || (docs ?? []).some(candidate => candidate.replaces === selectedDocument.id)}
         onClose={() => setSelectedId(null)}
         onDelete={() => setConfirm({
           title: `Delete ${selectedDocument.name}?`,
@@ -777,12 +795,16 @@ function documentMeta(d: CompanyDocument): string | undefined {
 }
 
 /** Review pending facts and inspect the sections and approved facts from a single file. */
-function WorkDocumentReview({ employer, document, pending, decide, onClose, onDelete, onRejectAll }: {
+function WorkDocumentReview({ employer, document, pending, decide, onClose, onEdit, replacement, editDisabled, replaceDisabled, onDelete, onRejectAll }: {
   employer: Employer;
   document: CompanyDocument;
   pending: Proposal[];
   decide: (fn: () => Promise<unknown>) => Promise<void>;
   onClose: () => void;
+  onEdit: () => void;
+  replacement: ReturnType<typeof useReplacementPicker>;
+  editDisabled: boolean;
+  replaceDisabled: boolean;
   onDelete: () => void;
   onRejectAll: () => void;
 }) {
@@ -802,7 +824,13 @@ function WorkDocumentReview({ employer, document, pending, decide, onClose, onDe
   return (
     <Dialog open onOpenChange={open => !open && onClose()} size="lg"
       title={<span className="rd-file-heading">{document.name}</span>}
-      footer={<div className="rd-file-footer"><Button size="sm" variant="danger-ghost" onClick={onDelete} icon={<Icon name="trash" size={15} />}>Delete document</Button>
+      footer={<div className="rd-file-footer">
+        {replacement.input}
+        <div className="rd-file-actions">
+          <Button size="sm" variant="ghost" disabled={editDisabled} onClick={onEdit}>Edit text…</Button>
+          <Button size="sm" variant="ghost" disabled={replaceDisabled} onClick={() => replacement.open(document.id)}>Replace file…</Button>
+          <Button size="sm" variant="danger-ghost" onClick={onDelete} icon={<Icon name="trash" size={15} />}>Delete document</Button>
+        </div>
         <Button variant="primary" onClick={onClose}>Done</Button></div>}>
       <div className="rd-file-review">
         {metadata && <p className="rd-file-meta">{metadata}</p>}
@@ -929,6 +957,42 @@ function TestQuestion({ employer, ready }: { employer: Employer; ready: boolean 
       )}
     </section>
   );
+}
+
+function EditDocumentText({ employerId, document, onClose, onSaved }: {
+  employerId: string; document: CompanyDocument; onClose: () => void; onSaved: () => void;
+}) {
+  const [original, setOriginal] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    let current = true;
+    rest.companyDocumentSource(employerId, document.id).then(source => {
+      if (current) { setOriginal(source.text); setText(source.text); }
+    }).catch(reason => { if (current) setError(String(reason)); });
+    return () => { current = false; };
+  }, [employerId, document.id]);
+  const save = async () => {
+    if (saving || original === null || text === original || !text.trim()) return;
+    setSaving(true);
+    setError("");
+    try {
+      // The endpoint preserves the source name and format, including files synced from other apps.
+      await api.uploadCompanyFile(`/employers/${employerId}/documents/${document.id}/source`, new File([text], "source.txt", { type: "text/plain" }));
+      onSaved();
+    } catch (reason) {
+      setError(String(reason));
+      setSaving(false);
+    }
+  };
+  return <Dialog open size="lg" title={`Edit ${document.name}`} onOpenChange={open => { if (!open && !saving) onClose(); }}
+    footer={<><Button variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
+      <Button variant="primary" loading={saving} disabled={original === null || text === original || !text.trim()} onClick={save}>Save changes</Button></>}>
+    {error && <Banner tone="danger">{error}</Banner>}
+    {original !== null ? <Field label="Document text"><Textarea rows={14} value={text} disabled={saving} onChange={event => setText(event.target.value)} /></Field>
+      : !error && <Spinner label="Loading original document" />}
+  </Dialog>;
 }
 
 function WriteText({ open, onOpenChange, upload }: { open: boolean; onOpenChange: (o: boolean) => void; upload: (f: File) => Promise<boolean> }) {

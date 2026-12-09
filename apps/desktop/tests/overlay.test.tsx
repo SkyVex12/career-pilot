@@ -403,6 +403,26 @@ describe("the overlay's frame", () => {
     expect(screen.queryByRole("region", { name: "Transcript" })).not.toBeInTheDocument();
   });
 
+  it("applies saved text, highlight and contrast choices across layouts", async () => {
+    localStorage.setItem("overlay.answerTextColor", "green");
+    localStorage.setItem("overlay.answerHighlight", "amber");
+    localStorage.setItem("overlay.highContrast", "true");
+    start(twoQuestions());
+    await screen.findAllByRole("article");
+    await userEvent.click(screen.getByRole("button", { name: "Quick settings" }));
+    expect(screen.queryByText("Answer colors and contrast")).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: "Answer text color" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: "Highlight color" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "High-contrast reading" })).not.toBeInTheDocument();
+    const pane = () => screen.getAllByRole("article")[0].closest(".ov-body");
+    expect(pane()).toHaveAttribute("data-answer-text", "green");
+    expect(pane()).toHaveAttribute("data-answer-highlight", "amber");
+    expect(pane()).toHaveAttribute("data-high-contrast", "true");
+    await userEvent.click(screen.getByRole("button", { name: "Compact: answers only" }));
+    expect(pane()).toHaveAttribute("data-high-contrast", "true");
+    expect(localStorage.getItem("overlay.answerTextColor")).toBe("green");
+  });
+
   it("asks a typed question with Enter, and Answer asks for a reply", async () => {
     start(twoQuestions());
     await screen.findAllByRole("article");

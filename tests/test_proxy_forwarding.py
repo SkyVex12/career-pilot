@@ -209,6 +209,8 @@ async def test_actual_nginx_forwarding_trusts_only_loopback(tmp_path):
             prefix = f"http://127.0.0.1:{edge}"
             accepted = await http.post(prefix + "/v1/personal-ai/mcp", content=body)
             assert accepted.status_code == 200
+            company_document = f"{prefix}/v1/employers/{uuid4()}/documents/{uuid4()}"
+            assert (await http.post(f"{company_document}/replace", content=body)).status_code == 200
             assert (await http.post(prefix + "/v1/other", content=body)).status_code == 413
     finally:
         if started:
