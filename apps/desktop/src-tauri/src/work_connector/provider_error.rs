@@ -357,17 +357,17 @@ pub(super) fn is_cli_rejection(guidance: &str) -> bool {
 
 pub(super) fn diagnostic_message(text: &str) -> Option<String> {
     let guidance = from_diagnostic(text)?;
-    if guidance == Cause::CliVersion.guidance() {
-        if let Some(flag) = text.lines().rev().take(80).find_map(|line| {
+    if guidance == Cause::CliVersion.guidance()
+        && let Some(flag) = text.lines().rev().take(80).find_map(|line| {
             let line = line.trim();
             let raw = line
                 .strip_prefix("error: unknown option ")
                 .or_else(|| line.strip_prefix("error: unexpected argument "))?;
             let flag = raw.split_ascii_whitespace().next()?.trim_matches(['\'', '"', '`']);
             known_launch_option(flag)
-        }) {
-            return Some(format!("{guidance} Rejected option {flag}."));
-        }
+        })
+    {
+        return Some(format!("{guidance} Rejected option {flag}."));
     }
     Some(guidance.into())
 }

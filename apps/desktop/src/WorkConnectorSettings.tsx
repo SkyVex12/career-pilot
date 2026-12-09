@@ -67,6 +67,14 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
   const defaults = status?.enabled ? projectAIOptions(status) : recommendedProjectAIOptions(activeProvider);
   const options = editedOptions ?? defaults;
   const changed = options.model !== defaults.model || options.effort !== defaults.effort;
+  const connected = Boolean(status?.enabled);
+
+  useEffect(() => {
+    if (connected) {
+      setActionError("");
+      setEditedOptions(null);
+    }
+  }, [connected]);
 
   useEffect(() => {
     let active = true;
@@ -260,6 +268,7 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
             </>
           )}
           {actionError && <p id={actionErrorId} role="alert">{actionError}</p>}
+          {actionError && !connected && <Button size="sm" disabled={Boolean(busy)} onClick={() => setRefresh(n => n + 1)}>Refresh connection</Button>}
         </form>
       )}
       <details className="feature-disclosure" onToggle={event => {
