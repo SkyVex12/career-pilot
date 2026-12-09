@@ -4,6 +4,7 @@ import { Button, ConfirmDialog, Dialog, Field, IconButton, Input, Tabs, Textarea
 import { Icon, type IconName } from "./ui/Icon";
 import { AgentMcpServers } from "./AgentMcpServers";
 import { AgentIcon } from "./AgentIcon";
+import { AgentApprovalSetting } from "./AgentApprovalSetting";
 import type { WorkspaceRequestScope } from "./api";
 import { ProjectChatStorageSetting } from "./ProjectChatStorage";
 import "./agents.css";
@@ -348,6 +349,8 @@ export function AgentsWorkspace({
         </Button>
       </div>
       {saved && <p role="status">Meeting instructions saved.</p>}
+      <AgentApprovalSetting key={workspaceScope?.accountScope ?? "signed-out"}
+        accountScope={workspaceScope?.accountScope} onProjectSettings={() => onPair("work-laptop")} />
       <ProjectChatStorageSetting workspaceScope={workspaceScope} />
     </section>
   );

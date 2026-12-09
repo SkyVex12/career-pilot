@@ -1,7 +1,8 @@
-import { render, screen, within, waitFor } from "@testing-library/react";
+import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { AgentsWorkspace } from "../src/AgentsWorkspace";
+import type { LocalWorkConnector } from "../src/workConnector";
 import agentArtwork from "../src/brand-assets/agent-icons.svg?raw";
 import catalogSnapshot from "../src-tauri/src/agent_hub/catalog.json";
 import { ipc } from "./ipc";
@@ -161,4 +162,99 @@ it("keeps the provider mark when a catalog agent is added from an existing execu
   await user.click(await screen.findByRole("tab", { name: "My agents" }));
   const row = (await screen.findByText("Auggie CLI")).closest("li");
   expect(row?.querySelector("use")?.getAttribute("href")).toMatch(/#auggie$/);
+});
+
+const project: LocalWorkConnector = {
+  enabled: true, connectorId: "this-project", label: "Work laptop", provider: "codex",
+  projectPath: "/work/pioneer", lastError: null, workContext: true,
+};
+const autoApprove = "Automatically approve read-only work tools";
+function approvalPage(accountScope?: string, onPair = vi.fn()) {
+  ipc.handle("agent_hub_state", () => state);
+  ipc.handle("project_chat_preference", () => "local");
+  return <AgentsWorkspace initialTab="behavior" mcp={null} onPair={onPair}
+    workspaceScope={accountScope ? { accountScope, profile: null } : undefined} />;
+}
+
+it("defaults to asking and saves automatic approvals to the signed-in owner's local project", async () => {
+  const user = userEvent.setup();
+  ipc.handle("work_connector_status", () => project);
+  ipc.handle("work_connector_set_access", ({ enabled }) => ({ ...project, autoApprove: enabled }));
+  render(approvalPage("owner"));
+  const setting = await screen.findByRole("checkbox", { name: autoApprove });
+  await waitFor(() => expect(setting).toBeEnabled());
+  expect(setting).not.toBeChecked();
+  expect(setting).toHaveAccessibleDescription(/pioneer/);
+  await user.click(setting);
+  await waitFor(() => expect(setting).toBeChecked());
+  await user.click(setting);
+  await waitFor(() => expect(setting).not.toBeChecked());
+  expect(ipc.calls.filter(({ cmd }) => cmd === "work_connector_set_access").map(call => call.args))
+    .toEqual([true, false].map(enabled => ({ accountScope: "owner", connectorId: "this-project", source: "autoApprove", enabled })));
+});
+
+it.each([
+  [{ ...project, enabled: false, connectorId: null }, /connect a project on this computer/i],
+  [{ ...project, workContext: false, autoApprove: true }, /use work agent context/i],
+] as const)("directs the owner to project settings when automatic approvals are unavailable", async (status, hint) => {
+  const user = userEvent.setup();
+  const pair = vi.fn();
+  ipc.handle("work_connector_status", () => status);
+  render(approvalPage("owner", pair));
+  await user.click(await screen.findByRole("button", { name: "Project settings" }));
+  const setting = screen.getByRole("checkbox", { name: autoApprove });
+  expect(setting).toBeDisabled();
+  expect(setting).not.toBeChecked();
+  expect(setting).toHaveAccessibleDescription(hint);
+  expect(pair).toHaveBeenCalledWith("work-laptop");
+  expect(ipc.calls.some(({ cmd }) => cmd === "work_connector_set_access")).toBe(false);
+});
+
+it("disables the setting after sign-in expires during a save and reloads the owner grant on retry", async () => {
+  const user = userEvent.setup();
+  ipc.handle("work_connector_status", () => ({ ...project, autoApprove: true }));
+  ipc.handle("work_connector_set_access", () => { throw new Error("Your sign-in changed."); });
+  render(approvalPage("owner"));
+  const setting = await screen.findByRole("checkbox", { name: autoApprove });
+  await waitFor(() => expect(setting).toBeChecked());
+  await user.click(setting);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Your sign-in changed.");
+  expect(setting).toBeDisabled();
+  expect(setting).not.toBeChecked();
+  ipc.handle("work_connector_status", () => project);
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(setting).toBeEnabled());
+  expect(setting).not.toBeChecked();
+});
+
+it.each(["read", "save"])("ignores an old account's pending %s when accounts switch or sign out", async pending => {
+  const user = userEvent.setup();
+  let finish!: (status: LocalWorkConnector) => void;
+  const delayed = new Promise<LocalWorkConnector>(resolve => { finish = resolve; });
+  ipc.handle("work_connector_status", ({ accountScope }) => {
+    if (accountScope === "old" && pending === "read") return delayed;
+    return { ...project, connectorId: String(accountScope), projectPath: "/work/" + String(accountScope) };
+  });
+  ipc.handle("work_connector_set_access", () => delayed);
+  const { rerender } = render(approvalPage("old"));
+  await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "work_connector_status", args: { accountScope: "old" } }));
+  if (pending === "save") {
+    const setting = screen.getByRole("checkbox", { name: autoApprove });
+    await waitFor(() => expect(setting).toBeEnabled());
+    await user.click(setting);
+    expect(setting).toBeDisabled();
+  }
+  rerender(approvalPage("new"));
+  const current = screen.getByRole("checkbox", { name: autoApprove });
+  await waitFor(() => expect(current).toHaveAccessibleDescription(/new on this computer/));
+  await act(async () => { finish({ ...project, autoApprove: true }); });
+  expect(current).not.toBeChecked();
+  expect(current).toHaveAccessibleDescription(/new on this computer/);
+  rerender(approvalPage());
+  const signedOut = screen.getByRole("checkbox", { name: autoApprove });
+  expect(signedOut).toBeDisabled();
+  expect(signedOut).not.toBeChecked();
+  expect(signedOut).toHaveAccessibleDescription(/sign in/i);
+  expect(ipc.calls.filter(({ cmd }) => cmd === "work_connector_status").map(call => call.args.accountScope))
+    .toEqual(["old", "new"]);
 });

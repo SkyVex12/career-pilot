@@ -15,7 +15,7 @@ import {
   projectAIAgentLabel,
   projectAIOptions,
   recommendedProjectAIOptions,
-  setWorkConnectorGitHubAccess,
+  setWorkConnectorAccess,
   updateWorkConnectorSettings,
   type ProjectAIOptions,
   type LocalWorkConnector,
@@ -41,6 +41,7 @@ export function WorkConnectorSettings(props: WorkLaptopSettingsProps) {
 function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnly = false, profile: workspaceProfile }: WorkLaptopSettingsProps) {
   const [status, setStatus] = useState<LocalWorkConnector | null>(null);
   const [share, setShare] = useState(!initialLocalOnly);
+  const [workContext, setWorkContext] = useState(true);
   const [justPaired, setJustPaired] = useState<string | null>(null);
   const [relay, setRelay] = useState<WorkConnector | "checking" | "unlisted" | "unavailable">("checking");
   const [projectPath, setProjectPath] = useState("");
@@ -51,7 +52,8 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
   const [actionError, setActionError] = useState("");
   const actionErrorId = useId();
   const githubHintId = useId();
-  const [busy, setBusy] = useState<"choosing" | "connecting" | "saving" | "github" | "disconnecting" | null>(null);
+  const workHintId = useId();
+  const [busy, setBusy] = useState<"choosing" | "connecting" | "saving" | "github" | "workContext" | "disconnecting" | null>(null);
   const [editedOptions, setEditedOptions] = useState<ProjectAIOptions | null>(null);
   const [justSaved, setJustSaved] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -163,6 +165,7 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
       const next = status.enabled
         ? await updateWorkConnectorSettings({ ...options, ...(accountScope ? { accountScope } : {}) })
         : await enableWorkConnector({
+            workContext,
             projectPath, provider: profile.provider, label: share ? label.trim() : "This computer", ...options, ...(!share ? { localOnly: true } : {}), ...(accountScope ? { accountScope } : {}),
             ...(profile.provider === "acp" ? { agentProfileId: profile.id } : {}),
           });
@@ -195,13 +198,13 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
     }
   }
 
-  async function changeGitHubAccess(enabled: boolean) {
+  async function changeAccess(source: "github" | "workContext", enabled: boolean) {
     if (!accountScope || !status?.enabled || !status.connectorId || busy) return;
     revision.current++;
-    setBusy("github");
+    setBusy(source);
     setActionError("");
     try {
-      setStatus(await setWorkConnectorGitHubAccess(accountScope, status.connectorId, enabled));
+      setStatus(await setWorkConnectorAccess(accountScope, status.connectorId, source, enabled));
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -209,6 +212,16 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
       setBusy(null);
     }
   }
+
+  const workContextField = <div>
+    <label className="work-connector-sharing"><input type="checkbox"
+      checked={connected ? Boolean(status?.workContext) : workContext} disabled={Boolean(busy)} aria-describedby={workHintId}
+      onChange={event => connected ? void changeAccess("workContext", event.target.checked) : setWorkContext(event.target.checked)} /> Use work agent context</label>
+    <p className="ui-field-hint" id={workHintId} aria-live="polite">
+      {busy === "workContext" ? "Updating work agent access…" :
+        "Meeting questions can use work tools you’ve authorized, such as Jira and Slack, and search saved Claude Code and Codex chats for this folder."}
+    </p>
+  </div>;
 
   const modelPicker = activeProvider === "acp"
     ? <p className="ui-field-hint">{agentLabel} uses the model and reasoning settings in its agent configuration.</p>
@@ -239,10 +252,11 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
                 : relay === "unlisted" ? "Ready on this computer. The relay has no matching shared connection in this account. To restore sharing, disconnect and choose the folder again."
                 : relay.online ? "Ready on this computer and shared with your other computers."
                 : "Ready on this computer. The relay is waiting for a check-in before other computers can use the project. " + (lastConnectorCheckIn(relay) ?? "")}</p>}
+              {accountScope && status.connectorId && workContextField}
               {accountScope && status.connectorId && <div>
                 <label className="work-connector-sharing"><input type="checkbox"
                   checked={Boolean(status.githubRepository)} disabled={Boolean(busy)} aria-describedby={githubHintId}
-                  onChange={event => void changeGitHubAccess(event.target.checked)} /> Read GitHub pull requests</label>
+                  onChange={event => void changeAccess("github", event.target.checked)} /> Read GitHub pull requests</label>
                 <p className="ui-field-hint" id={githubHintId} aria-live="polite">
                   {busy === "github" ? "Updating GitHub access…" : status.githubRepository
                     ? <>Project AI can check pull requests for <strong>{status.githubRepository}</strong> using this computer’s GitHub CLI sign-in.</>
@@ -284,6 +298,7 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
                   </option>)}
                 </select>
               </label>
+              {workContextField}
               {modelPicker}
               {activeProvider !== "acp" && <p className="ui-field-hint">Low effort favors faster replies in meetings. You can change either setting during a call.</p>}
               <div className="work-connector-folder">

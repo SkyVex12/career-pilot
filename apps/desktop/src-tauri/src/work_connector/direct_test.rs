@@ -8,6 +8,47 @@ fn binding() -> Binding {
     Binding { login_revision: 1, connector: Uuid::new_v4() }
 }
 
+#[tokio::test]
+async fn a_local_decision_releases_only_its_pending_tool_call() {
+    let mut ledger = Ledger::default();
+    let binding = binding();
+    let id = Uuid::new_v4();
+    ledger
+        .start(
+            binding,
+            id,
+            "Read the ticket twice".into(),
+            Default::default(),
+            Default::default(),
+            |_, _, approvals| async move {
+                assert!(approvals.allow("jira", "get_issue").await);
+                assert!(!approvals.allow("jira", "get_issue").await);
+                Ok("Finished".into())
+            },
+        )
+        .unwrap();
+    let record = ledger.find(binding, id).unwrap();
+    let mut state = record.state.clone();
+    let first = reaches(&mut state, |s| s.pending_approval.is_some()).await.pending_approval.unwrap();
+    assert_eq!(first.server, "jira");
+    assert!(decide(record, Uuid::new_v4(), Decision::Allow).is_err());
+    decide(record, first.approval_id, Decision::Allow).unwrap();
+    decide(record, first.approval_id, Decision::Allow).unwrap();
+    assert!(decide(record, first.approval_id, Decision::Deny).is_err());
+    let second = reaches(&mut state, |s| {
+        s.pending_approval.as_ref().is_some_and(|p| p.approval_id != first.approval_id)
+    })
+    .await
+    .pending_approval
+    .unwrap();
+    decide(record, first.approval_id, Decision::Allow).unwrap();
+    assert_eq!(state.borrow().pending_approval.as_ref().unwrap().approval_id, second.approval_id);
+    decide(record, second.approval_id, Decision::Deny).unwrap();
+    let done = reaches(&mut state, |s| !s.active()).await;
+    assert_eq!(done.answer.as_deref(), Some("Finished"));
+    assert!(done.pending_approval.is_none());
+}
+
 async fn reaches(
     receiver: &mut watch::Receiver<LocalSnapshot>,
     predicate: impl Fn(&LocalSnapshot) -> bool,
@@ -46,7 +87,7 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
             question.clone(),
             LocalOptions::default(),
             AgentSettings::default(),
-            move |request, publish| async move {
+            move |request, publish, _| async move {
                 assert_eq!(request.question, "How is the report generated?");
                 count.fetch_add(1, Ordering::SeqCst);
                 publish.send_modify(|p| p.text = "From ".into());
@@ -63,7 +104,7 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
         .unwrap();
     assert!(first.status == Status::Queued);
     let repeat = queue
-        .start(binding, id, question, LocalOptions::default(), AgentSettings::default(), |_, _| async {
+        .start(binding, id, question, LocalOptions::default(), AgentSettings::default(), |_, _, _| async {
             panic!("a repeated submit must not restart the provider")
         })
         .unwrap();
@@ -76,7 +117,7 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
                 "different question".into(),
                 LocalOptions::default(),
                 AgentSettings::default(),
-                |_, _| async { Ok("wrong".into()) }
+                |_, _, _| async { Ok("wrong".into()) }
             )
             .is_err()
     );
@@ -176,7 +217,7 @@ for await (const line of createInterface({input: process.stdin})) {
                 format!("Turn {turn}?"),
                 LocalOptions { parent_id, ..Default::default() },
                 AgentSettings::default(),
-                move |_, _| async move { Ok(format!("Answer {turn}")) },
+                move |_, _, _| async move { Ok(format!("Answer {turn}")) },
             )
             .unwrap();
         let mut previous = queue.find(binding, id).unwrap().state.clone();
@@ -197,7 +238,7 @@ for await (const line of createInterface({input: process.stdin})) {
                 ..Default::default()
             },
             AgentSettings::default(),
-            move |request, publisher| {
+            move |request, publisher, approvals| {
                 agent::answer(
                     agent::Provider::Acp,
                     root,
@@ -205,7 +246,8 @@ for await (const line of createInterface({input: process.stdin})) {
                     publisher,
                     Some(launch),
                     String::new(),
-                    None,
+                    Default::default(),
+                    approvals,
                 )
             },
         )
@@ -233,7 +275,7 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
             "What is Ivy?".into(),
             LocalOptions::default(),
             AgentSettings::default(),
-            |_, _| async { Ok("An indexing worker.".into()) },
+            |_, _, _| async { Ok("An indexing worker.".into()) },
         )
         .unwrap();
     let mut state = queue.find(binding, first).unwrap().state.clone();
@@ -250,9 +292,14 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
         assert!(queue.find(other, first).is_none());
         assert!(
             queue
-                .start(other, next, "How?".into(), follow.clone(), AgentSettings::default(), |_, _| async {
-                    panic!("wrong owner or connector")
-                })
+                .start(
+                    other,
+                    next,
+                    "How?".into(),
+                    follow.clone(),
+                    AgentSettings::default(),
+                    |_, _, _| async { panic!("wrong owner or connector") }
+                )
                 .is_err()
         );
     }
@@ -262,20 +309,27 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
     ] {
         assert!(
             queue
-                .start(binding, next, "How?".into(), options, AgentSettings::default(), |_, _| async {
+                .start(binding, next, "How?".into(), options, AgentSettings::default(), |_, _, _| async {
                     panic!("invalid conversation summary must not reach the agent")
                 })
                 .is_err()
         );
     }
     queue
-        .start(binding, next, "How?".into(), follow, AgentSettings::default(), |req, progress| async move {
-            assert_eq!(req.history.len(), 1);
-            assert_eq!(req.history[0].answer, "An indexing worker.");
-            assert_eq!(req.context_summary.as_deref(), Some("Earlier topic: indexing."));
-            progress.send_modify(|p| p.text = "Starting".into());
-            Err("The work laptop’s AI account has reached its usage limit.".into())
-        })
+        .start(
+            binding,
+            next,
+            "How?".into(),
+            follow,
+            AgentSettings::default(),
+            |req, progress, _| async move {
+                assert_eq!(req.history.len(), 1);
+                assert_eq!(req.history[0].answer, "An indexing worker.");
+                assert_eq!(req.context_summary.as_deref(), Some("Earlier topic: indexing."));
+                progress.send_modify(|p| p.text = "Starting".into());
+                Err("The work laptop’s AI account has reached its usage limit.".into())
+            },
+        )
         .unwrap();
     let mut channel = queue.find(binding, next).unwrap().state.clone();
     let failed = reaches(&mut channel, |s| !s.active()).await;
@@ -295,7 +349,7 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
                 "question".into(),
                 excessive,
                 AgentSettings::default(),
-                |_, _| async { panic!("oversized history") }
+                |_, _, _| async { panic!("oversized history") }
             )
             .is_err()
     );
@@ -316,7 +370,7 @@ async fn queue_is_bounded_and_cancellation_stops_waiting_agents_and_active_work(
             "first".into(),
             LocalOptions::default(),
             AgentSettings::default(),
-            move |_, _| async move {
+            move |_, _, _| async move {
                 let _marker = marker;
                 count.fetch_add(1, Ordering::SeqCst);
                 std::future::pending::<Result<String, String>>().await
@@ -334,7 +388,7 @@ async fn queue_is_bounded_and_cancellation_stops_waiting_agents_and_active_work(
                 "queued".into(),
                 LocalOptions::default(),
                 AgentSettings::default(),
-                move |_, _| async move {
+                move |_, _, _| async move {
                     count.fetch_add(1, Ordering::SeqCst);
                     Ok("other".into())
                 },
@@ -349,7 +403,7 @@ async fn queue_is_bounded_and_cancellation_stops_waiting_agents_and_active_work(
                 "overflow".into(),
                 LocalOptions::default(),
                 AgentSettings::default(),
-                |_, _| async { Ok("overflow".into()) }
+                |_, _, _| async { Ok("overflow".into()) }
             )
             .is_err()
     );

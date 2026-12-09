@@ -157,7 +157,7 @@ jobs:
         timeout-minutes: 5
         run: python3 apps/desktop/scripts/macos-lifecycle-keychain.py --login-reads
       - name: Verify Project AI with supported Claude Code installations
-        timeout-minutes: 8
+        timeout-minutes: 15
         run: |
           case "$(uname -m)" in
             arm64) arch=arm64 ;;
@@ -170,6 +170,17 @@ jobs:
             npm install --prefix "$dir" --no-save --ignore-scripts --no-audit --no-fund "$pkg@$version"
             python3 apps/desktop/scripts/claude-connector-smoke.py "$dir/node_modules/$pkg/claude" --expected-version "$version"
           done
+      - name: Verify Codex uses the checkout and connected work MCPs together
+        timeout-minutes: 8
+        run: |
+          dir="$RUNNER_TEMP/coruby-codex-smoke"
+          npm install --prefix "$dir" --no-save --ignore-scripts --no-audit --no-fund @openai/codex@0.152.1
+          test_bin="$(cargo test --locked -p copilot-desktop --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "copilot_desktop_lib" and .executable) | .executable')"
+          app_bin="$(cargo build --locked -p copilot-desktop --bin copilot-desktop --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "copilot-desktop" and .executable) | .executable')"
+          python3 apps/desktop/scripts/codex-work-mcp-smoke.py --codex "$dir/node_modules/.bin/codex" \
+            --test-binary "$test_bin" --tools-binary "$app_bin"
       - name: Verify an installed Mac preview updates and relaunches
         working-directory: apps/desktop
         timeout-minutes: 25

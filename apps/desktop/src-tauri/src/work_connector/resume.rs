@@ -104,7 +104,7 @@ mod tests {
             launch_pin: None,
             settings: Default::default(),
             project_path: "/project".into(),
-            github_repository: None,
+            access: Default::default(),
             api_base: base.into(),
             owner_namespace: crate::local_recording::account_key(account_origin, &json!({"id": account}))
                 .unwrap(),

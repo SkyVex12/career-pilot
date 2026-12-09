@@ -331,7 +331,7 @@ describe("work laptop connection", () => {
     await screen.findByText("/work/orders");
     fireEvent.click(screen.getByRole("button", { name: "Connect this project" }));
     await screen.findByRole("button", { name: "Disconnect this project" });
-    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ projectPath: "/work/orders", provider: "acp",
+    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ workContext: true, projectPath: "/work/orders", provider: "acp",
       agentProfileId: "reviewer", label: "Work laptop", model: null, effort: null });
     expect(screen.getByText(/uses the model and reasoning settings/)).toHaveTextContent("Project Reviewer");
     expect(screen.queryByRole("button", { name: "Save defaults" })).toBeNull();
@@ -372,7 +372,7 @@ describe("work laptop connection", () => {
     await screen.findByText("/work/orders");
     fireEvent.click(screen.getByRole("button", { name: "Connect this project" }));
     await screen.findByRole("button", { name: "Disconnect this project" });
-    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ projectPath: "/work/orders", provider: "claude", label: "Work laptop", model: "haiku", effort: "low" });
+    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ workContext: true, projectPath: "/work/orders", provider: "claude", label: "Work laptop", model: "haiku", effort: "low" });
     fireEvent.click(screen.getByRole("button", { name: "Disconnect this project" }));
     await screen.findByRole("button", { name: "Connect this project" });
     expect(transport.disableWorkConnector).toHaveBeenCalledOnce();
@@ -428,7 +428,7 @@ describe("work laptop connection", () => {
   it("grants and revokes read-only GitHub access on this laptop for the signed-in account's connected project", async () => {
     vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue({ ...connected, localOnly: true });
     const setAccess = vi.fn(({ enabled }) => ({ ...connected, localOnly: true, githubRepository: enabled ? "example/orders" : null }));
-    ipc.handle("work_connector_set_github_access", setAccess);
+    ipc.handle("work_connector_set_access", setAccess);
     render(<WorkConnectorSettings accountScope="19" />);
     const checkbox = await screen.findByRole("checkbox", { name: "Read GitHub pull requests" });
     expect(checkbox).not.toBeChecked();
@@ -436,17 +436,17 @@ describe("work laptop connection", () => {
     fireEvent.click(checkbox);
     expect(await screen.findByText("example/orders")).toBeVisible();
     expect(checkbox).toBeChecked();
-    expect(setAccess).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", enabled: true });
+    expect(setAccess).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", source: "github", enabled: true });
     fireEvent.click(checkbox);
     await waitFor(() => expect(checkbox).not.toBeChecked());
     expect(screen.queryByText("example/orders")).toBeNull();
-    expect(setAccess).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", enabled: false });
+    expect(setAccess).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", source: "github", enabled: false });
     expect(transport.enableWorkConnector).not.toHaveBeenCalled();
   });
 
   it("retains the GitHub grant state if an update fails and only offers it for a project on this computer", async () => {
     vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
-    ipc.handle("work_connector_set_github_access", () => { throw new Error("Sign in to GitHub CLI on this computer."); });
+    ipc.handle("work_connector_set_access", () => { throw new Error("Sign in to GitHub CLI on this computer."); });
     const view = render(<WorkConnectorSettings accountScope="19" />);
     const checkbox = await screen.findByRole("checkbox", { name: "Read GitHub pull requests" });
     fireEvent.click(checkbox);
@@ -457,6 +457,22 @@ describe("work laptop connection", () => {
     view.rerender(<WorkConnectorSettings accountScope="20" />);
     expect(await screen.findByRole("button", { name: "Choose project folder" })).toBeVisible();
     expect(screen.queryByRole("checkbox", { name: "Read GitHub pull requests" })).toBeNull();
+  });
+
+  it("lets the owner add work connections and project chats to an existing folder without reconnecting", async () => {
+    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
+    const apply = vi.fn(({ enabled }) => ({ ...connected, workContext: enabled }));
+    ipc.handle("work_connector_set_access", apply);
+    render(<WorkConnectorSettings accountScope="19" />);
+    const toggle = await screen.findByRole("checkbox", { name: "Use work agent context" });
+    expect(toggle).not.toBeChecked();
+    expect(toggle).toHaveAccessibleDescription(/Jira and Slack/);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(apply).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", source: "workContext", enabled: true });
+    expect(transport.enableWorkConnector).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
   });
 
   it("saves an existing connection's model defaults without disconnecting, retaining edits on a failed save", async () => {

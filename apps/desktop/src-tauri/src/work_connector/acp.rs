@@ -1,4 +1,5 @@
 use super::agent::{Diagnostic, command, finished_text};
+use super::approvals::WorkApprovals;
 use super::project_files;
 use super::stream::{Draft, event, rpc};
 use super::usage::{self, Publisher};
@@ -36,6 +37,8 @@ pub(super) async fn answer(
     prompt: &str,
     publish: &Publisher,
     server: &WorkspaceServer,
+    work_context: bool,
+    approvals: &WorkApprovals,
 ) -> Result<String, String> {
     verify(launch)?;
     let mut cmd = command(&launch.program, project)?;
@@ -44,7 +47,17 @@ pub(super) async fn answer(
     let mut diagnostic = Diagnostic::capture(&mut child);
     let mut input = child.stdin.take().ok_or("The registered agent has no input pipe.")?;
     let mut output = BufReader::new(child.stdout.take().ok_or("The registered agent has no output pipe.")?);
-    match converse(&mut output, &mut input, project, prompt, publish, server).await {
+    match converse(
+        &mut output,
+        &mut input,
+        project,
+        prompt,
+        publish,
+        server,
+        work_context.then_some(approvals),
+    )
+    .await
+    {
         Ok(answer) => Ok(answer),
         Err(error) => Err(diagnostic.failure(error).await),
     }
@@ -59,17 +72,72 @@ struct FileRead {
     limit: Option<usize>,
 }
 
+#[derive(Default)]
+struct WorkCall {
+    name: Option<String>,
+    kind: Option<String>,
+    annotations: Value,
+}
+
+impl WorkCall {
+    fn update(&mut self, update: &Value) {
+        if let Some(name) = update["name"].as_str() {
+            self.name = (name.len() <= 256).then(|| name.to_owned());
+        }
+        if let Some(kind) = update["kind"].as_str() {
+            self.kind = Some(kind.chars().take(32).collect());
+        }
+        if let Some(hints) = update.get("annotations") {
+            let mut annotations = serde_json::Map::new();
+            for key in ["readOnlyHint", "destructiveHint"] {
+                if let Some(value) = hints.get(key) {
+                    annotations
+                        .insert(key.into(), json!(value.as_bool().unwrap_or(key == "destructiveHint")));
+                }
+            }
+            self.annotations = Value::Object(annotations);
+        }
+    }
+
+    fn permitted(&self) -> Option<(&str, &str)> {
+        let (server, tool) = self.name.as_deref()?.strip_prefix("mcp__")?.split_once("__")?;
+        if !matches!(self.kind.as_deref(), None | Some("read" | "search" | "fetch" | "other")) {
+            return None;
+        }
+        super::workspace_tools::allows_work_tool(tool, &self.annotations).then_some((server, tool))
+    }
+}
+
 async fn client_response(
     method: &str,
     id: &Value,
     params: Value,
     project: &Path,
     session: Option<&str>,
+    work_calls: Option<&mut std::collections::HashMap<String, WorkCall>>,
+    approvals: Option<&WorkApprovals>,
 ) -> Value {
     let error =
         |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
     match method {
         "session/request_permission" => {
+            if let Some(calls) = work_calls
+                && session.is_some()
+                && params["sessionId"].as_str() == session
+                && let Some(call_id) = params["toolCall"]["toolCallId"].as_str()
+            {
+                let mut call = calls.remove(call_id).unwrap_or_default();
+                call.update(&params["toolCall"]);
+                if let Some((server, tool)) = call.permitted()
+                    && let Some(approvals) = approvals
+                    && let Some(option) = params["options"].as_array().and_then(|opts| {
+                        opts.iter().find(|o| o["kind"] == "allow_once").and_then(|o| o["optionId"].as_str())
+                    })
+                    && approvals.allow(server, tool).await
+                {
+                    return json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"selected","optionId":option}}});
+                }
+            }
             json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
         }
         "fs/read_text_file" => {
@@ -106,20 +174,30 @@ async fn converse(
     prompt: &str,
     publish: &Publisher,
     server: &WorkspaceServer,
+    approvals: Option<&WorkApprovals>,
 ) -> Result<String, String> {
     rpc(input, json!({"jsonrpc":"2.0","id":1,"method":"initialize",
         "params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true}},"clientInfo":{"name":"coruby","version":env!("CARGO_PKG_VERSION")}}})).await?;
     let mut pending = 1;
     let mut session = None;
     let mut draft = Draft::default();
+    let mut work_calls = std::collections::HashMap::<String, WorkCall>::new();
     while let Some(msg) = event(output).await? {
         if msg["jsonrpc"] != "2.0" {
             return Err("The registered agent returned an invalid ACP message.".into());
         }
         if let Some(method) = msg["method"].as_str() {
             if let Some(id) = msg.get("id") {
-                let response =
-                    client_response(method, id, msg["params"].clone(), project, session.as_deref()).await;
+                let response = client_response(
+                    method,
+                    id,
+                    msg["params"].clone(),
+                    project,
+                    session.as_deref(),
+                    approvals.is_some().then_some(&mut work_calls),
+                    approvals,
+                )
+                .await;
                 rpc(input, response).await?;
             } else if method == "session/update"
                 && pending == 3
@@ -127,6 +205,15 @@ async fn converse(
             {
                 let update = &msg["params"]["update"];
                 match update["sessionUpdate"].as_str() {
+                    Some("tool_call" | "tool_call_update") if approvals.is_some() => {
+                        if let Some(id) = update["toolCallId"].as_str().filter(|s| s.len() <= 256) {
+                            if matches!(update["status"].as_str(), Some("completed" | "failed")) {
+                                work_calls.remove(id);
+                            } else if work_calls.contains_key(id) || work_calls.len() < 128 {
+                                work_calls.entry(id.to_owned()).or_default().update(update);
+                            }
+                        }
+                    }
                     Some("agent_message_chunk") if update["content"]["type"] == "text" => {
                         if let Some(text) = update["content"]["text"].as_str() {
                             draft.append(text, publish);
@@ -292,12 +379,55 @@ mod tests {
         let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
             tokio::join!(
                 local_agent,
-                converse(&mut client_read, &mut client_write, &root, "Grounded question", &publish, &server)
+                converse(
+                    &mut client_read,
+                    &mut client_write,
+                    &root,
+                    "Grounded question",
+                    &publish,
+                    &server,
+                    None
+                )
             )
         })
         .await
         .unwrap();
         assert_eq!(result.unwrap(), "Early answer.");
         assert_eq!(json!(meeting.borrow().usage), json!({"context_window":1000,"context_tokens":40}));
+    }
+
+    #[tokio::test]
+    async fn work_access_approves_only_a_named_lookup_for_the_right_session_once() {
+        let root = Path::new(".");
+        let opts =
+            json!([{"kind":"allow_always","optionId":"forever"},{"kind":"allow_once","optionId":"once"}]);
+        for (name, session, enabled, expected) in [
+            ("mcp__atlassian__getJiraIssue", "meeting", true, "selected"),
+            ("mcp__atlassian__getJiraIssue", "other", true, "cancelled"),
+            ("mcp__atlassian__getJiraIssue", "meeting", false, "cancelled"),
+            ("mcp__slack__slack_send_message", "meeting", true, "cancelled"),
+        ] {
+            let mut calls = std::collections::HashMap::new();
+            calls
+                .entry("call".into())
+                .or_insert_with(WorkCall::default)
+                .update(&json!({"name":name,"kind":"other"}));
+            let params = json!({"sessionId":session,"toolCall":{"toolCallId":"call"},"options":opts});
+            let result = client_response(
+                "session/request_permission",
+                &json!(8),
+                params,
+                root,
+                Some("meeting"),
+                enabled.then_some(&mut calls),
+                Some(&WorkApprovals::fixed(true)),
+            )
+            .await;
+            assert_eq!(result["id"], 8);
+            assert_eq!(result["result"]["outcome"]["outcome"], expected);
+            if expected == "selected" {
+                assert_eq!(result["result"]["outcome"]["optionId"], "once");
+            }
+        }
     }
 }

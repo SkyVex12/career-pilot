@@ -98,7 +98,14 @@ export function supportsProjectAIFollowups(connection: WorkConnector) {
   return supportsProjectAIOptions(connection) || (connection.agent === "acp" && connection.supports_streaming === true);
 }
 
+export interface WorkApproval {
+  approval_id: string;
+  server: string;
+  tool: string;
+}
+
 export interface WorkQuestion extends Partial<ProjectAIOptions> {
+  pending_approval?: WorkApproval | null;
   revision?: string;
   usage?: WorkUsage | null;
   id: string;
@@ -111,6 +118,8 @@ export interface WorkQuestion extends Partial<ProjectAIOptions> {
 export interface LocalWorkConnector extends Partial<ProjectAIOptions> {
   localOnly?: boolean;
   githubRepository?: string | null;
+  workContext?: boolean;
+  autoApprove?: boolean;
   enabled: boolean;
   connectorId: string | null;
   label: string | null;
@@ -133,7 +142,7 @@ export function removeWorkConnector(connectorId: string, accountScope?: string) 
 }
 
 export function createWorkQuestion(connectorId: string, id: string, question: string, accountScope?: string, options?: WorkQuestionOptions) {
-  return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions`, { id, question, ...options, delivery: "memory" }, { accountScope });
+  return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions?interactive_approvals=true`, { id, question, ...options, delivery: "memory" }, { accountScope });
 }
 
 export function createLocalWorkQuestion(connectorId: string, questionId: string, question: string, accountScope?: string, options?: WorkQuestionOptions) {
@@ -144,6 +153,16 @@ export function createLocalWorkQuestion(connectorId: string, questionId: string,
 export function getLocalWorkQuestion(connectorId: string, questionId: string, accountScope?: string, watch?: { after?: string }) {
   if (!accountScope) return Promise.reject(new Error("Sign in to use an agent on this computer."));
   return invoke<WorkQuestion>("work_connector_local_get", { accountScope, connectorId, questionId, after: watch?.after });
+}
+
+export async function decideWorkApproval(connector: WorkConnector, questionId: string, approvalId: string, decision: "allow" | "deny", accountScope: string) {
+  if (connector.local) {
+    await invoke("work_connector_local_decide", { accountScope, connectorId: connector.id, questionId, approvalId, decision });
+  } else {
+    const path = `/work-connectors/${encodeURIComponent(connector.id)}/questions/${encodeURIComponent(questionId)}/approval/decision`;
+    const result = await request<{ approval_id: string; decision: string }>("POST", path, { approval_id: approvalId, decision }, { accountScope });
+    if (result.approval_id !== approvalId || result.decision !== decision) throw new Error("The access request changed. Review the current request.");
+  }
 }
 
 export function getWorkQuestion(connectorId: string, questionId: string, accountScope?: string, watch?: { after?: string }) {
@@ -166,7 +185,7 @@ export function chooseWorkProject(accountScope?: string) {
   return invoke<string | null>("work_connector_choose_project", { accountScope });
 }
 
-export function enableWorkConnector(options: { projectPath: string; provider: WorkAgent; label: string; agentProfileId?: string; accountScope?: string; localOnly?: boolean } & Partial<ProjectAIOptions>) {
+export function enableWorkConnector(options: { projectPath: string; provider: WorkAgent; label: string; agentProfileId?: string; accountScope?: string; localOnly?: boolean; workContext?: boolean } & Partial<ProjectAIOptions>) {
   return invoke<LocalWorkConnector>("work_connector_enable", options);
 }
 
@@ -174,8 +193,8 @@ export function updateWorkConnectorSettings(options: ProjectAIOptions & { accoun
   return invoke<LocalWorkConnector>("work_connector_update_settings", { ...options });
 }
 
-export function setWorkConnectorGitHubAccess(accountScope: string, connectorId: string, enabled: boolean) {
-  return invoke<LocalWorkConnector>("work_connector_set_github_access", { accountScope, connectorId, enabled });
+export function setWorkConnectorAccess(accountScope: string, connectorId: string, source: "github" | "workContext" | "autoApprove", enabled: boolean) {
+  return invoke<LocalWorkConnector>("work_connector_set_access", { accountScope, connectorId, source, enabled });
 }
 
 export function disableWorkConnector(accountScope?: string) {

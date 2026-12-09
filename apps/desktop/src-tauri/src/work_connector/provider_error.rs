@@ -339,7 +339,21 @@ fn known_launch_option(value: &str) -> Option<&'static str> {
         .args()
         .iter()
         .chain(super::agent::Provider::Codex.args())
-        .chain(&["--effort", "--model", "--json", "--listen", "--disable", "--mcp-config", "--safe-mode"])
+        .chain(&[
+            "--effort",
+            "--model",
+            "--json",
+            "--listen",
+            "--disable",
+            "--mcp-config",
+            "--safe-mode",
+            "--setting-sources",
+            "--settings",
+            "--strict-mcp-config",
+            "--input-format",
+            "--permission-mode",
+            "--permission-prompt-tool",
+        ])
         .copied()
         .find(|flag| flag.starts_with('-') && *flag == value)
 }

@@ -11,11 +11,12 @@ interface WorkLaptopPanelProps {
   overlay?: boolean;
   open: boolean;
   onClose: () => void;
+  onApprovalPending?: () => void;
   requestedQuestion?: WorkQuestionRequest | null;
   sessionId?: string;
 }
 
-export function WorkLaptopPanel({ questions, overlay = false, open, onClose, requestedQuestion, sessionId }: WorkLaptopPanelProps) {
+export function WorkLaptopPanel({ questions, overlay = false, open, onClose, onApprovalPending, requestedQuestion, sessionId }: WorkLaptopPanelProps) {
   const [everOpened, setEverOpened] = useState(open);
   const [settings] = useState(createWorkspaceSettings);
   const { view, failed } = useSyncExternalStore(settings.subscribe, settings.getReadState);
@@ -46,7 +47,7 @@ export function WorkLaptopPanel({ questions, overlay = false, open, onClose, req
   if (workspace != null) previousScope.current = workspace;
   const content = scope != null
     ? <WorkConnectorAsk key={JSON.stringify([workspace, sessionId])} accountScope={scope} accountLabel={view?.signed_in_as} onScopeMismatch={settings.reload} profile={profile} sessionId={sessionId} standaloneId={standaloneId} candidates={candidates}
-        requestedQuestion={requestedQuestion?.requestKey === blockedRequest.current ? null : requestedQuestion} />
+        onApprovalPending={onApprovalPending} requestedQuestion={requestedQuestion?.requestKey === blockedRequest.current ? null : requestedQuestion} />
     : <div className="project-chat-account" role="status">
         {failed ? "Couldn’t load your account." : view ? "Sign in to use Project AI." : "Loading account…"}
         {failed && <button type="button" onClick={settings.reload}>Retry</button>}

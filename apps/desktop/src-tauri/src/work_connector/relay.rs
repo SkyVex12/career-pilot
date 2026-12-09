@@ -1,5 +1,6 @@
 use super::{
     Grant, agent,
+    approvals::{ApprovalRequest, WorkApprovals},
     usage::{Progress, Publisher},
 };
 use reqwest::{Client, StatusCode};
@@ -32,6 +33,8 @@ pub(super) fn client(version: &str) -> Result<Client, String> {
 struct Job {
     id: Uuid,
     lease_token: String,
+    #[serde(default)]
+    accepts_approvals: bool,
     #[serde(flatten)]
     request: agent::AgentQuestion,
 }
@@ -74,17 +77,17 @@ pub(super) async fn work(
     read_profile: impl Fn(&str, agent::Provider, Option<&str>) -> Result<super::LocalProfile, String>
     + Send
     + Sync,
-    github_access: watch::Receiver<Option<String>>,
+    project_access: watch::Receiver<super::ProjectAccess>,
 ) {
     let profile = grant.agent_profile_id.clone().unwrap_or_else(|| grant.provider.name().to_string());
     let pin = grant.launch_pin.clone();
-    work_with(http, grant, info, retry, |provider, folder, request, updates| {
+    work_with(http, grant, info, retry, |provider, folder, request, updates, approvals| {
         let profile = read_profile(&profile, provider, pin.as_deref());
-        let access = github_access.clone();
+        let access = project_access.clone();
         async move {
             let (launch, behavior) = profile?;
-            super::workspace_tools::with_access(access, |repo| {
-                agent::answer(provider, folder, request, updates, launch, behavior, repo)
+            super::workspace_tools::with_access(access, |sources| {
+                agent::answer(provider, folder, request, updates, launch, behavior, sources, approvals)
             })
             .await
         }
@@ -99,7 +102,7 @@ pub(super) async fn work_with<F, Fut>(
     retry: Arc<tokio::sync::Notify>,
     answer_question: F,
 ) where
-    F: Fn(agent::Provider, std::path::PathBuf, agent::AgentQuestion, Publisher) -> Fut,
+    F: Fn(agent::Provider, std::path::PathBuf, agent::AgentQuestion, Publisher, WorkApprovals) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     let endpoint = format!("{}/work-connectors/{}", grant.api_base, grant.id);
@@ -148,7 +151,13 @@ pub(super) async fn work_with<F, Fut>(
         {
             Err("The question is empty or too long.".into())
         } else {
-            let answer = answer_question(grant.provider, grant.project_path.clone(), job.request, publish);
+            let approvals = if job.accepts_approvals {
+                remote_approvals(&http, &path, &grant.device_token, &job.lease_token)
+            } else {
+                WorkApprovals::default()
+            };
+            let answer =
+                answer_question(grant.provider, grant.project_path.clone(), job.request, publish, approvals);
             let progress = send_progress(
                 &http,
                 &path,
@@ -203,6 +212,52 @@ pub(super) async fn work_with<F, Fut>(
             }
         }
     }
+}
+
+fn remote_approvals(client: &Client, path: &str, token: &str, lease: &str) -> WorkApprovals {
+    let endpoint = format!("{path}/approval");
+    let (client, token, lease) = (client.clone(), token.to_owned(), lease.to_owned());
+    WorkApprovals::new(move |request: ApprovalRequest| {
+        let (client, endpoint, token, lease) =
+            (client.clone(), endpoint.clone(), token.clone(), lease.clone());
+        async move {
+            #[derive(Deserialize)]
+            struct Receipt {
+                approval_id: Uuid,
+                decision: String,
+            }
+            let data = json!({"approval_id":request.approval_id, "server":request.server, "tool":request.tool, "lease_token":lease});
+            let mut wait = false;
+            loop {
+                let result = client
+                    .post(&endpoint)
+                    .bearer_auth(&token)
+                    .query(&[("wait", wait)])
+                    .json(&data)
+                    .send()
+                    .await;
+                match result {
+                    Ok(response) if response.status().is_success() => {
+                        let Ok(receipt) = response.json::<Receipt>().await else { return false };
+                        if receipt.approval_id != request.approval_id {
+                            return false;
+                        }
+                        match receipt.decision.as_str() {
+                            "allow" => return true,
+                            "pending" => {}
+                            _ => return false,
+                        }
+                        if wait {
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                    Ok(response) if response.status().is_client_error() => return false,
+                    _ => sleep(Duration::from_secs(1)).await,
+                }
+                wait = true;
+            }
+        }
+    })
 }
 
 /// A rolling deployment may route the completion to an older API than the poll.
@@ -270,6 +325,10 @@ async fn send_progress(
     }
     std::future::pending().await
 }
+
+#[cfg(test)]
+#[path = "relay_approval_test.rs"]
+mod approval_tests;
 
 #[cfg(test)]
 mod tests {

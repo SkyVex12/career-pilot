@@ -1,6 +1,6 @@
 import { recordUiFailure } from "./diagnosticEvents";
 import type { ChatDestination } from "./ProjectChatStorage";
-import type { ProjectAIOptions, WorkConnector, WorkQuestion, WorkQuestionOptions } from "./workConnector";
+import type { ProjectAIOptions, WorkApproval, WorkConnector, WorkQuestion, WorkQuestionOptions } from "./workConnector";
 
 interface Version {
   revision: number;
@@ -37,6 +37,7 @@ interface Snapshot {
   preferences: Preferences;
   turns: ChatTurn[];
   threads: Record<string, Version & { id: string }>;
+  meetingReads: string[];
 }
 
 type Update = Partial<Snapshot>;
@@ -48,6 +49,9 @@ const newer = (a: Version, b: Version) =>
   a.revision > b.revision || (a.revision === b.revision && a.writer > b.writer);
 
 export const projectChatRoute = (id: string, local: boolean) => JSON.stringify([id, local]);
+
+const workToolKey = (connector: WorkConnector, read: WorkApproval) =>
+  JSON.stringify([connector.id, !!connector.local, connector.agent, read.server, read.tool]);
 
 export const pendingTurn = (t: ChatTurn) =>
   !t.error && (!t.response || t.response.status === "queued" || t.response.status === "running");
@@ -62,6 +66,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
     preferences: { project: "", automatic: false, automaticOwner: "", options: null, revision: 0, writer: "" },
     turns: [],
     threads: {},
+    meetingReads: [],
   };
   const listeners = new Set<() => void>();
   const peers = new Map<string, number>();
@@ -69,7 +74,10 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
   const send = (message: Message) => channel?.postMessage(message);
 
   function merge(value: Update) {
-    let { preferences, turns, threads } = snapshot;
+    let { preferences, turns, threads, meetingReads } = snapshot;
+    if (sessionId && value.meetingReads?.some(key => !meetingReads.includes(key))) {
+      meetingReads = [...new Set([...meetingReads, ...value.meetingReads])];
+    }
     if (value.preferences && newer(value.preferences, preferences)) {
       preferences = value.preferences;
       if (preferences.automaticOwner && preferences.automaticOwner !== peer && !peers.has(preferences.automaticOwner)) peers.set(preferences.automaticOwner, Date.now());
@@ -93,8 +101,8 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       threads = { ...threads, [route]: next };
       clock = Math.max(clock, next.revision);
     }
-    if (preferences !== snapshot.preferences || turns !== snapshot.turns || threads !== snapshot.threads) {
-      snapshot = { preferences, turns, threads };
+    if (preferences !== snapshot.preferences || turns !== snapshot.turns || threads !== snapshot.threads || meetingReads !== snapshot.meetingReads) {
+      snapshot = { preferences, turns, threads, meetingReads };
       for (const notify of listeners) notify();
     }
   }
@@ -172,6 +180,12 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
 
   return {
     peer, connect, add,
+    rememberMeetingRead(connector: WorkConnector, read: WorkApproval) {
+      if (sessionId) publish({ meetingReads: [workToolKey(connector, read)] });
+    },
+    allowsMeetingRead(connector: WorkConnector, read: WorkApproval) {
+      return !!sessionId && snapshot.meetingReads.includes(workToolKey(connector, read));
+    },
     startNewThread(route: string) {
       publish({ threads: { [route]: { id: crypto.randomUUID(), ...stamp() } } });
     },
@@ -196,6 +210,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       }
       if (prev && prev.status === response.status && prev.revision === response.revision && prev.partial_answer === response.partial_answer
           && prev.answer === response.answer && prev.error === response.error && prev.model === response.model && prev.effort === response.effort
+          && prev.pending_approval?.approval_id === response.pending_approval?.approval_id
           && JSON.stringify(prev.usage) === JSON.stringify(response.usage)) return;
       if (!turn.connector.local && response.status !== prev?.status &&
           (response.status === "failed" || response.status === "expired")) recordUiFailure("agent_error");

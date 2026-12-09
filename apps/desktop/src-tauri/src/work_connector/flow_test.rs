@@ -6,6 +6,23 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+#[test]
+fn pairing_remembers_work_context_only_when_the_owner_has_granted_it() {
+    let previous = json!({
+        "id":Uuid::new_v4(),"label":"Work Mac","provider":"claude",
+        "project_path":"/projects/pioneer","api_base":"https://example.test",
+        "owner_namespace":"owner","device_token":"fixture"
+    });
+    let mut grant: Grant = serde_json::from_value(previous).unwrap();
+    assert_eq!(grant.access, Default::default());
+    grant.access.work_context = true;
+    assert!(!grant.access.auto_approve);
+    grant.access.auto_approve = true;
+    grant.access.github_repository = Some("example/pioneer".into());
+    let restored: Grant = serde_json::from_value(serde_json::to_value(&grant).unwrap()).unwrap();
+    assert_eq!(restored.access, grant.access);
+}
+
 pub(super) fn node_binary() -> std::path::PathBuf {
     let executable = format!("node{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -63,7 +80,7 @@ async fn check_work_laptop(accepts_usage: bool) {
         agent_label: None,
         agent_profile_id: None,
         project_path: root.clone(),
-        github_repository: None,
+        access: Default::default(),
         api_base: url,
         owner_namespace: "test-owner".into(),
         device_token: "device-only".into(),
@@ -125,7 +142,7 @@ async fn check_work_laptop(accepts_usage: bool) {
         grant,
         Default::default(),
         Default::default(),
-        |_, folder, task, publish| {
+        |_, folder, task, publish, _| {
             let partial_received = partial_received.clone();
             async move {
                 assert_eq!(task.settings.model.as_deref(), Some("gpt-6.2-sol"));
@@ -179,7 +196,7 @@ async fn changing_account_stops_work_and_preserves_only_the_original_owners_perm
         agent_label: None,
         agent_profile_id: None,
         project_path: "project".into(),
-        github_repository: None,
+        access: Default::default(),
         api_base: "https://test.example/v1".into(),
         owner_namespace: "prior-user".into(),
         device_token: "device credential".into(),
@@ -240,7 +257,7 @@ fn start_on_test_relay(
                 info,
                 retry,
                 |_, _, _| Ok((None, String::new())),
-                tokio::sync::watch::channel(None).1,
+                tokio::sync::watch::channel(Default::default()).1,
             )
         },
         || {},
@@ -261,7 +278,7 @@ async fn refreshing_a_ticketed_project_wakes_its_worker_and_disconnect_stops_it(
         agent_label: None,
         agent_profile_id: None,
         project_path: "selected project".into(),
-        github_repository: None,
+        access: Default::default(),
         api_base: "https://test.example/v1".into(),
         owner_namespace: "owner".into(),
         device_token: String::new(),
@@ -315,7 +332,7 @@ async fn retiring_login_cancels_the_running_project_worker() {
         agent_label: None,
         agent_profile_id: None,
         project_path: root.path().into(),
-        github_repository: None,
+        access: Default::default(),
         api_base: "http://127.0.0.1:9/v1".into(),
         owner_namespace: "owner".into(),
         device_token: "fixture-token".into(),
@@ -347,7 +364,7 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
         agent_label: None,
         agent_profile_id: None,
         project_path: folder.path().join(key),
-        github_repository: None,
+        access: Default::default(),
         api_base: origin.clone(),
         owner_namespace: key.into(),
         device_token: if local_only { String::new() } else { format!("secret-{key}") },
@@ -418,7 +435,13 @@ async fn claude_cli_streams_project_answer() {
         publisher,
         None,
         String::new(),
-        None,
+        super::ProjectAccess {
+            work_context: std::env::var_os("CORUBY_TEST_WORK_MCP").is_some(),
+            ..Default::default()
+        },
+        super::approvals::WorkApprovals::fixed(
+            std::env::var("CORUBY_TEST_WORK_MCP").as_deref() == Ok("allow"),
+        ),
     );
     tokio::pin!(query);
     let final_answer = loop {

@@ -51,6 +51,44 @@ fn codex_event(method: &str, params: Value) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "run via scripts/codex-work-mcp-smoke.py with a real Codex CLI and a loopback provider"]
+async fn codex_cli_combines_project_and_read_only_work_tools() {
+    use std::path::PathBuf;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let cli = PathBuf::from(std::env::var_os("CORUBY_TEST_CODEX_BINARY").unwrap());
+    let root =
+        PathBuf::from(std::env::var_os("CORUBY_TEST_PROJECT_DIRECTORY").unwrap()).canonicalize().unwrap();
+    let server = super::workspace_tools::server(&root).unwrap();
+    let settings = AgentSettings { model: Some("gpt-6.2-sol".into()), effort: None };
+    let (updates, _) = watch::channel(super::usage::Progress::default());
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&count);
+    let allow = std::env::var_os("CORUBY_TEST_DENY_READ").is_none();
+    let approvals = super::approvals::WorkApprovals::new(move |request| {
+        assert_eq!((&*request.server, &*request.tool), ("work", "read_issue"));
+        calls.fetch_add(1, Ordering::Relaxed);
+        async move { allow }
+    });
+    let run = super::stream::codex(
+        &cli,
+        &root,
+        async { Ok("Find both fixture values.".into()) },
+        &settings,
+        &updates,
+        &server,
+        true,
+        &approvals,
+    );
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(60), run).await.unwrap().unwrap();
+    assert_eq!(answer, "Both sources verified.");
+    let expected: usize = std::env::var("CORUBY_TEST_EXPECTED_PROMPTS").unwrap().parse().unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), expected, "Unexpected work tool approval request count");
+}
+
+#[tokio::test]
 async fn codex_sends_the_compacted_conversation_once_over_app_server_or_exec_stdin() {
     use super::agent::AgentQuestion;
     use std::fs;
@@ -67,7 +105,7 @@ async fn codex_sends_the_compacted_conversation_once_over_app_server_or_exec_std
     }))
     .unwrap();
     let node = super::flow_test::node_binary();
-    for transport in ["app-server", "exec", "exec-with-personal-settings"] {
+    for transport in ["app-server", "exec", "exec-with-personal-settings", "exec-with-work-mcp-unavailable"] {
         let project = tempfile::Builder::new().prefix("AWS.integration checkout ").tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
         let tools = super::workspace_tools::server(&root).unwrap();
@@ -81,7 +119,7 @@ const assert = require('node:assert/strict');
 const lines = require('node:readline').createInterface({input: process.stdin});
 const send = msg => console.log(JSON.stringify(msg));
 const servers = {coruby_project:{...JSON.parse(fs.readFileSync('expected')), enabled:true}, personal:{command:'personal-tool'}};
-const layers = fs.existsSync('personal-settings') ? [{name:{type:'user'}, config:{personality:'pragmatic'}}] : [];
+const layers = fs.existsSync('personal-settings') ? [{name:{type:'user'}, config:{developer_instructions:"custom CLI instructions"}}] : [];
 lines.on('line', line => {
     const {id, method, params} = JSON.parse(line);
     if (method === 'initialize') send({id, result:{}});
@@ -99,7 +137,8 @@ lines.on('line', line => {
     }
 });
 "#).unwrap();
-        if transport == "exec" {
+        let work_context = transport == "exec-with-work-mcp-unavailable";
+        if transport == "exec" || work_context {
             // An older CLI exits before the initial handshake. The fallback receives the same question.
             fs::write(&server_script, "process.exit(1)").unwrap();
             fs::write(
@@ -132,7 +171,17 @@ console.log(JSON.stringify({type:'turn.completed'}));
         }
         let (updates, _) = watch::channel(super::usage::Progress::default());
         let prompt = async { request.prompt(&root, "", &Default::default()) };
-        let dispatch = super::stream::codex(&node, &root, prompt, &request.settings, &updates, &tools);
+        let approvals = super::approvals::WorkApprovals::fixed(false);
+        let dispatch = super::stream::codex(
+            &node,
+            &root,
+            prompt,
+            &request.settings,
+            &updates,
+            &tools,
+            work_context,
+            &approvals,
+        );
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), dispatch).await.unwrap();
         assert_eq!(result.unwrap(), if transport == "app-server" { "app-server" } else { "exec" });
         let flags: Vec<String> = serde_json::from_slice(&fs::read(root.join("flags")).unwrap()).unwrap();
@@ -153,6 +202,9 @@ console.log(JSON.stringify({type:'turn.completed'}));
             );
         }
         let received = fs::read_to_string(root.join("received")).unwrap();
+        if work_context {
+            assert!(received.contains("Codex could not verify its work MCP connections for this question."));
+        }
         let (_, input) = received.split_once('\n').unwrap();
         let input: Value = serde_json::from_str(input).unwrap();
         assert_eq!(input["context_summary"], summary);
@@ -303,9 +355,14 @@ fn claude_meeting_launch_limits_retries_and_passes_selected_model_and_effort() {
     let project = tempfile::tempdir().unwrap();
     let server = super::workspace_tools::server(project.path()).unwrap();
     let settings = AgentSettings { model: Some("sonnet".into()), effort: Some("low".into()) };
-    let cmd =
-        super::stream::claude_command(&project.path().join("claude"), project.path(), &settings, &server)
-            .unwrap();
+    let cmd = super::stream::claude_command(
+        &project.path().join("claude"),
+        project.path(),
+        &settings,
+        &server,
+        None,
+    )
+    .unwrap();
     let command = cmd.as_std();
     assert_eq!(command.get_current_dir(), Some(project.path()));
     let env: std::collections::HashMap<_, _> = command.get_envs().collect();
