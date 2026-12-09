@@ -178,6 +178,19 @@ it("repairs reordered answer chunks after the desktop watermark has advanced", (
 });
 
 
+it("restores microphone-only status from the native snapshot and resets it for a new session", () => {
+  let state = initial;
+  const applier = snapshotApplier(action => { state = reduce(state, action); });
+  const route: Numbered = { n: 0, epoch: 1, event: { kind: "audio_capture", microphone_only: true } };
+  applier.snapshot([route], true, 1, 1);
+  expect(state.microphoneOnly).toBe(true);
+  applier.live({ n: 1, epoch: 1, event: { kind: "connection", state: { state: "reconnecting", attempt: 1, in_ms: 500, close_code: null } } });
+  expect(state.microphoneOnly).toBe(true);
+  applier.live({ n: 0, epoch: 2, event: detected("first") });
+  applier.live(route);
+  expect(state.microphoneOnly).toBe(false);
+});
+
 it("ignores duplicate event zero and old epochs without resetting the current answer", () => {
   let state: SessionView = initial;
   const applier = snapshotApplier(a => { state = reduce(state, a); });

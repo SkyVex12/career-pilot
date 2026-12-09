@@ -34,6 +34,7 @@ export function DeviceTest({
   const [check, setCheck] = useState<CheckState>({ state: "idle" });
   const running = check.state === "running";
   const runningRef = useRef(false);
+  const [pickerTried, setPickerTried] = useState(false);
   useEffect(() => {
     const off = onAudioCheck((meter) => {
       if (runningRef.current) setCheck({ state: "running", meter });
@@ -50,6 +51,7 @@ export function DeviceTest({
   const run = async (chooseAudioSource = false) => {
     if (disabled || runningRef.current) return;
     runningRef.current = true;
+    setPickerTried(chooseAudioSource);
     setCheck({ state: "running", meter: null });
     try {
       const result = await api.audioCheck(micDevice, outputDevice, part, chooseAudioSource);
@@ -60,7 +62,7 @@ export function DeviceTest({
       runningRef.current = false;
     }
   };
-  const { text: line, kinds, canChooseAudioSource } = audioPermissionDetails(partLine(part, check));
+  const { text: line, kinds, canChooseAudioSource, pickerDenied } = audioPermissionDetails(partLine(part, check));
   const settingsOpened = useAudioPermissionRecovery(kinds, () => setCheck({ state: "idle" }));
   const ok = check.state === "done" ? partVerdict(part, check.result).ok : null;
   const tone = ok === true ? "is-ok" : ok === false || check.state === "failed" ? "is-bad" : "";
@@ -96,8 +98,8 @@ export function DeviceTest({
           </p>
         )}
       </div>
-      <AudioPrivacyActions kinds={kinds} onSettingsOpened={settingsOpened}
-        onChooseAudioSource={part === "call" && canChooseAudioSource && !disabled ? () => void run(true) : undefined} />
+      <AudioPrivacyActions kinds={kinds} onSettingsOpened={settingsOpened} showRestoreHelp={pickerDenied}
+        onChooseAudioSource={part === "call" && canChooseAudioSource && !pickerTried && !disabled ? () => void run(true) : undefined} />
       {disabled && disabledNote && <p className="ui-field-hint">{disabledNote}</p>}
     </div>
   );

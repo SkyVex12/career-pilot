@@ -33,6 +33,9 @@ API_AVAILABLE(macos(14.0))
 }
 @end
 
+static FixturePicker *picker API_AVAILABLE(macos(14.0));
+static NSError *configurationError, *startupError;
+
 @interface FixtureStream : NSObject
 @property (strong) SCContentFilter *filter;
 @property BOOL audioOnly, started;
@@ -49,13 +52,18 @@ API_AVAILABLE(macos(14.0))
 }
 - (BOOL)addStreamOutput:(id)owner type:(SCStreamOutputType)type sampleHandlerQueue:(dispatch_queue_t)queue error:(NSError **)error {
     assert(type == SCStreamOutputTypeAudio && self.audioOnly && owner && queue);
+    if (configurationError) {
+        if (error) *error = configurationError;
+        return NO;
+    }
     self.outputs++;
     return YES;
 }
 - (void)startCaptureWithCompletionHandler:(void (^)(NSError *))handler {
     assert(self.outputs == 1 && self.filter);
-    self.started = YES;
-    handler(nil);
+    if (@available(macOS 14.0, *)) assert(NSThread.isMainThread && picker.configuredStream == (id)self);
+    self.started = !startupError;
+    handler(startupError);
 }
 - (void)updateContentFilter:(SCContentFilter *)filter completionHandler:(void (^)(NSError *))handler {
     assert(NSThread.isMainThread && self.started && filter);
@@ -71,7 +79,6 @@ API_AVAILABLE(macos(14.0))
 }
 @end
 
-static FixturePicker *picker API_AVAILABLE(macos(14.0));
 static NSUInteger enumerations;
 API_AVAILABLE(macos(14.0)) static id Shared(id object, SEL selector) { return picker; }
 static id AllocateStream(id object, SEL selector) NS_RETURNS_RETAINED;
@@ -116,6 +123,22 @@ static void Wait(BOOL (^ready)(void)) {
     while (!ready() && deadline.timeIntervalSinceNow > 0)
         [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     assert(ready());
+}
+
+API_AVAILABLE(macos(14.0))
+static NSString *FailAfterSelection(NSError *error, BOOL configuring) {
+    NSInteger nextPresentation = picker.presentations + 1;
+    if (configuring) configurationError = error;
+    else startupError = error;
+    StartResult *result = Begin(YES);
+    Wait(^BOOL { return picker.presentations == nextPresentation; });
+    [picker.observer contentSharingPicker:(id)picker didUpdateWithFilter:(id)[NSObject new] forStream:nil];
+    Wait(^BOOL { return result.done; });
+    configurationError = nil;
+    startupError = nil;
+    assert(!result.handle && result.message && !picker.active && !picker.configuredStream && !picker.observer);
+    assert(picker.presentations == nextPresentation && enumerations == 1);
+    return result.message;
 }
 
 API_AVAILABLE(macos(14.0))
@@ -167,12 +190,38 @@ static void TestPicker(void) {
     Wait(^BOOL { return stopped; });
     assert(!stream.started && !picker.observer && !picker.active && !picker.configuredStream);
     assert(picker.defaultConfiguration == previous && picker.presentations == 2 && enumerations == 1);
+
+    NSError *consent = [NSError errorWithDomain:SCStreamErrorDomain code:SCStreamErrorUserDeclined userInfo:nil];
+    NSError *sonoma = [NSError errorWithDomain:@"Error requesting user permission" code:0 userInfo:nil];
+    NSError *wrapped = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError
+                                        userInfo:@{NSUnderlyingErrorKey: consent}];
+    NSError *reported = [NSError errorWithDomain:SCStreamErrorDomain code:SCStreamErrorInternalError
+                                         userInfo:@{NSLocalizedDescriptionKey: @"The operation couldn’t be completed. (Error requesting user permission error 0.)"}];
+    StartResult *unavailable = Begin(YES);
+    Wait(^BOOL { return picker.presentations == 3; });
+    [picker.observer contentSharingPickerStartDidFailWithError:consent];
+    Wait(^BOOL { return unavailable.done; });
+    assert(!unavailable.handle && [unavailable.message hasPrefix:@"macos_audio_picker:capture_failed Could not open"]);
+    assert(![unavailable.message containsString:@"selected a display"] && !picker.observer && !picker.active);
+    for (NSError *problem in @[consent, sonoma, wrapped, reported]) {
+        NSString *message = FailAfterSelection(problem, NO);
+        assert([message hasPrefix:@"macos_audio_picker:permission_failed "]);
+        assert(![message containsString:@"macos_audio_picker:system_audio"] && ![message containsString:@"macos_audio_permission:"]);
+    }
+    NSError *hardware = [NSError errorWithDomain:@"AudioFixture" code:0
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Display disconnected"}];
+    for (NSNumber *configuring in @[@NO, @YES]) {
+        NSString *message = FailAfterSelection(hardware, configuring.boolValue);
+        assert([message hasPrefix:@"macos_audio_picker:capture_failed "] && [message containsString:@"Display disconnected"]);
+        assert([message containsString:@"AudioFixture, 0"] && ![message containsString:@"permission"]);
+    }
+    assert(picker.defaultConfiguration == previous);
 }
 
 int main(void) {
     @autoreleasepool {
         if (@available(macOS 14.0, *)) TestPicker();
-        puts("macOS picker cancellation, explicit retry, audio-only output, selection change and cleanup passed.");
+        puts("macOS picker binding, cancellation, audio-only output, source changes, startup failures and cleanup passed.");
     }
     return 0;
 }

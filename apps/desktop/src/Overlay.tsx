@@ -332,7 +332,10 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
       {clickThroughNotice}
       {notesPanel}
       <GuestNotice s={s} />
-      {!guest && <div className="ov-sharing-status"><ScreenChip s={s} /></div>}
+      {!guest && <div className="ov-sharing-status">
+        {s.running && s.microphoneOnly && <span className="ui-row-inline"><Icon name="mic" size={14} />Microphone only · Call audio off</span>}
+        <ScreenChip s={s} />
+      </div>}
       {guest && !compact && <div className="ov-toolbar">
         <div className="ov-work-tabs" role="tablist" aria-label="Session tools">
           <button type="button" role="tab" id="ov-conversation-tab" aria-controls="ov-conversation-panel" aria-selected={!screenOpen} onClick={() => setTab("conversation")}>Conversation</button>

@@ -618,6 +618,43 @@ describe("Call", () => {
       await userEvent.click(screen.getByRole("checkbox", { name: "Save transcript" }));
       await userEvent.keyboard("{Escape}");
       expect(screen.queryByRole("button", { name: "Choose display…" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Use microphone only" })).not.toBeInTheDocument();
+    } finally { platform.mockRestore(); }
+  });
+
+  it("starts with the original transcript consent and application only after an explicit microphone-only choice", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      callRoutes();
+      ipc.handle("start_session", ({ request }) => {
+        const attempt = request as { microphone_only?: boolean; choose_audio_source?: boolean };
+        if (attempt.microphone_only) return;
+        if (attempt.choose_audio_source) throw "audio device error: macos_audio_picker:permission_failed macOS blocked call audio after you selected a display.";
+        throw "audio device error: macos_audio_permission:system_audio macos_audio_picker:system_audio System audio is unavailable.";
+      });
+      wrap(<CallScreen {...callProps()} />);
+      await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
+      await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));
+      await userEvent.click(screen.getByRole("checkbox", { name: "Save transcript" }));
+      await userEvent.keyboard("{Escape}");
+      await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+      const choose = await screen.findByRole("button", { name: "Choose display…" });
+      const requests = () => ipc.calls.filter(call => call.cmd === "start_session").map(call => call.args.request as Record<string, unknown>);
+      const [original] = requests();
+      expect(original).toMatchObject({ job_id: "a1", store_transcript: false, no_call: false });
+      expect(original).not.toHaveProperty("microphone_only");
+      expect(screen.getByRole("button", { name: "Use microphone only" })).toHaveAccessibleDescription("Audio from other apps won’t be captured.");
+      await userEvent.click(choose);
+      expect(await screen.findByText("macOS blocked call audio after you selected a display.")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Choose display…" })).not.toBeInTheDocument();
+      const help = screen.getByText("Restore call audio");
+      expect(help.closest("details")).not.toHaveAttribute("open");
+      await userEvent.click(help);
+      expect(screen.getByText("/Applications/Copilot Desktop.app")).toBeVisible();
+      expect(requests()).toEqual([original, { ...original, choose_audio_source: true }]);
+      await userEvent.click(screen.getByRole("button", { name: "Use microphone only" }));
+      await waitFor(() => expect(requests()).toEqual([original, { ...original, choose_audio_source: true }, { ...original, microphone_only: true }]));
+      expect(screen.queryByRole("button", { name: "Use microphone only" })).not.toBeInTheDocument();
     } finally { platform.mockRestore(); }
   });
 
@@ -1015,6 +1052,15 @@ describe("Call", () => {
     await userEvent.click(panel.getByRole("button", { name: "Ask work laptop" }));
     expect(await panel.findByText("Orders uses the ledger.")).toBeVisible();
     expect(ipc.calls.some(call => call.cmd === "show_overlay")).toBe(false);
+  });
+
+  it("shows the active microphone-only route without a call-audio meter", async () => {
+    callRoutes();
+    const live: SessionView = { ...initial, microphoneOnly: true, running: true, sessionId: "s1" };
+    wrap(<CallScreen {...callProps({ session: live })} />);
+    expect(await screen.findByText("Microphone only · Call audio off")).toBeVisible();
+    expect(screen.queryByText("Them")).not.toBeInTheDocument();
+    expect(screen.getByText("You")).toBeVisible();
   });
 
   it("keeps the session type fixed once the session is live", async () => {

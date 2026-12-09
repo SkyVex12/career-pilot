@@ -42,7 +42,7 @@ pub struct VadChange {
 
 pub struct Pipeline {
     aec: Box<dyn EchoCanceller>,
-    them_vad: ChannelVad,
+    them_vad: Option<ChannelVad>,
     me_vad: ChannelVad,
     them_framer: SpeechFramer,
     me_framer: SpeechFramer,
@@ -64,7 +64,7 @@ impl Pipeline {
     ) -> Self {
         Self {
             aec,
-            them_vad,
+            them_vad: Some(them_vad),
             me_vad,
             them_framer: SpeechFramer::with_frame_duration(CHANNEL_THEM, duration),
             me_framer: SpeechFramer::with_frame_duration(CHANNEL_ME, duration),
@@ -81,13 +81,18 @@ impl Pipeline {
     pub fn process_tick(&mut self, them: &[f32], me: &[f32]) -> TickOutput {
         let mut out = TickOutput::default();
         self.me_clean.copy_from_slice(me);
-        self.aec.process(them, &mut self.me_clean);
+        let them_events = if let Some(vad) = &mut self.them_vad {
+            self.aec.process(them, &mut self.me_clean);
+            let events = vad.push(them);
+            out.frames.extend(self.them_framer.push(&to_i16(them), &events));
+            events
+        } else {
+            Vec::new()
+        };
         if let Some(recording) = &self.recording {
             recording.push(them, &self.me_clean);
         }
 
-        let them_events = self.them_vad.push(them);
-        out.frames.extend(self.them_framer.push(&to_i16(them), &them_events));
         let me_events = self.me_vad.push(&self.me_clean);
         out.frames.extend(self.me_framer.push(&to_i16(&self.me_clean), &me_events));
         for (channel, events) in [(Channel::Them, &them_events), (Channel::Me, &me_events)] {
@@ -128,6 +133,7 @@ pub struct AudioThread {
     handle: Option<JoinHandle<()>>,
     source: Option<RunningSource>,
     session_output: Option<RunningSource>,
+    microphone_only: bool,
     changes: SyncSender<AudioChange>,
     pub levels: Arc<Mutex<Levels>>,
 }
@@ -144,11 +150,10 @@ pub(crate) struct RunningSource {
 impl RunningSource {
     pub(crate) fn prepare_replacement(
         mut source: Box<dyn AudioSource>,
-        keep_session_output: bool,
+        microphone_only: bool,
     ) -> Result<(Self, Receiver<Packet>), CaptureError> {
-        if keep_session_output {
-            // Leave the selected stream and its filter untouched. Never start a default
-            // output while preparing a different microphone for this session.
+        if microphone_only {
+            // A replacement must respect the session's original capture scope.
             source.use_microphone_only()?;
         }
         Self::start(source)
@@ -181,7 +186,14 @@ impl AudioThread {
         mut pipeline: Pipeline,
         mut on_tick: impl FnMut(TickOutput) + Send + 'static,
     ) -> Result<Self, CaptureError> {
-        let output = source.take_session_output();
+        let microphone_only = source.microphone_only();
+        let output = if microphone_only {
+            // A missing output is never input to VAD, echo cancellation or the gateway.
+            pipeline.them_vad = None;
+            None
+        } else {
+            source.take_session_output()
+        };
         // Resolve the explicit display choice before opening the microphone.
         let (session_output, output_packets) = output.map(RunningSource::start).transpose()?.unzip();
         let (source, devices) = RunningSource::start(source)?;
@@ -190,7 +202,8 @@ impl AudioThread {
             for _ in devices.try_iter().take(PACKET_QUEUE) {}
             for _ in output_rx.try_iter().take(PACKET_QUEUE) {}
         }
-        let rx = CapturePackets { devices, output: output_packets };
+        let device_output = !microphone_only && output_packets.is_none();
+        let rx = CapturePackets { devices, output: output_packets, device_output };
         let (changes, incoming_changes) = sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let levels = Arc::new(Mutex::new(Levels::default()));
@@ -205,11 +218,23 @@ impl AudioThread {
                 })
                 .map_err(|e| CaptureError::Other(e.to_string()))?
         };
-        Ok(Self { stop, handle: Some(handle), source: Some(source), session_output, changes, levels })
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+            source: Some(source),
+            session_output,
+            microphone_only,
+            changes,
+            levels,
+        })
     }
 
-    pub(crate) fn has_session_output(&self) -> bool {
-        self.session_output.is_some()
+    pub(crate) fn requires_microphone_only_replacement(&self) -> bool {
+        self.microphone_only || self.session_output.is_some()
+    }
+
+    pub(crate) fn microphone_only(&self) -> bool {
+        self.microphone_only
     }
 
     /// Switch queues at a tick boundary. The caller releases the old source after unlocking
@@ -250,6 +275,7 @@ fn rms(x: &[f32]) -> f32 {
 struct CapturePackets {
     devices: Receiver<Packet>,
     output: Option<Receiver<Packet>>,
+    device_output: bool,
 }
 impl CapturePackets {
     fn read(&self, wait: Duration, them: &mut Fifo, me: &mut Fifo) -> bool {
@@ -260,7 +286,7 @@ impl CapturePackets {
         };
         for packet in first.into_iter().chain(self.devices.try_iter()) {
             match packet {
-                Packet::Them(samples) if self.output.is_none() => them.push(&samples),
+                Packet::Them(samples) if self.device_output => them.push(&samples),
                 Packet::Them(_) => {}
                 Packet::Me(samples) => me.push(&samples),
             }
@@ -329,7 +355,7 @@ fn run(
                 if let Ok(mut l) = levels.lock() {
                     l.them_rms = level_acc.0;
                     l.me_rms = level_acc.1;
-                    l.them_speech = pipeline.them_vad.last_probability;
+                    l.them_speech = pipeline.them_vad.as_ref().map_or(0.0, |vad| vad.last_probability);
                     l.me_speech = pipeline.me_vad.last_probability;
                     l.them_underruns = them.underruns;
                     l.me_underruns = me.underruns;

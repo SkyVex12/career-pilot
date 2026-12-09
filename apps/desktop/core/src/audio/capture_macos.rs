@@ -326,6 +326,10 @@ mod native {
         }
     }
     impl AudioSource for DeviceSource {
+        fn microphone_only(&self) -> bool {
+            self.microphone && !self.system_audio
+        }
+
         fn take_session_output(&mut self) -> Option<Box<dyn AudioSource>> {
             if !(self.system_audio && self.microphone && self.choose_audio_source) {
                 return None;

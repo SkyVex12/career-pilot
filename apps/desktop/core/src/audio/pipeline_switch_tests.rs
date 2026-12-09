@@ -217,7 +217,8 @@ fn an_authorized_output_continues_across_successful_and_failed_microphone_change
     let vad = || ChannelVad::new(Box::new(Probability(0.0)), VadParams::default());
     let pipeline = Pipeline::new(Box::new(Probe(1, tx)), vad(), vad());
     let mut audio = AudioThread::start(Box::new(combined), pipeline, |_| {}).unwrap();
-    assert!(audio.has_session_output());
+    assert!(!audio.microphone_only());
+    assert!(audio.requires_microphone_only_replacement());
     let mic_packets = old_mic.recv_timeout(TIMEOUT).unwrap();
     let chosen = output.recv_timeout(TIMEOUT).unwrap();
     let (unsupported, unopened, _) = device(None);
@@ -237,7 +238,7 @@ fn an_authorized_output_continues_across_successful_and_failed_microphone_change
         let (microphone, incoming, _) = device(Some(ready));
         let (other, unselected, _) = device(None);
         let candidate = SeparateDevices { microphone, system: Some(other) };
-        let keep = audio.has_session_output();
+        let keep = audio.requires_microphone_only_replacement();
         let opening =
             std::thread::spawn(move || RunningSource::prepare_replacement(Box::new(candidate), keep));
         let new_mic = incoming.recv_timeout(TIMEOUT).unwrap();

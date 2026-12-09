@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 // Ctrl+Shift+D). Signing in and the Career-OS link, when the stage requires one, come first:
 // the Call screen walks through them, and the other screens wait.
 import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { accessRejected, api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type UpdateState } from "./api";
+import { accessRejected, api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type AudioRecoveryMode, type LiveSession, type UpdateState } from "./api";
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { QuitNotification, ServerNotification, UpdateNotification } from "./AppNotifications";
 import { Applications, CatalogProvider, type LinkedTrackerSelection } from "./Applications";
@@ -368,10 +368,14 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   }
 
   // "Open" on the profile's running call (Call and History, "Live now"): take it over here.
-  const openLive = async (live: LiveSession, chooseAudioSource = false) => {
+  const openLive = async (live: LiveSession, recovery?: AudioRecoveryMode) => {
     const release = holdSessionNotifications();
-    try { await prepareForRealCall(); await api.openSession(live, chooseAudioSource); setTab("start"); }
-    finally { release(); }
+    try {
+      await prepareForRealCall();
+      if (contextKey.current !== owner) return;
+      await api.openSession(live, recovery);
+      if (contextKey.current === owner) setTab("start");
+    } finally { release(); }
   };
   const switchProfile = (id: string | null) => {
     setProfileError(null);

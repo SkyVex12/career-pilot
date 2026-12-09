@@ -98,6 +98,114 @@ async fn a_denied_audio_request_never_contacts_the_gateway() {
     assert!(connected.is_err(), "a session connected while capture permission was pending");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn microphone_only_preserves_near_speech_across_device_switch_and_gateway_resume() {
+    use copilot_client::audio::aec::NoEchoCancellation;
+    use copilot_client::audio::source::{AudioSource, CaptureError, Packet};
+    use copilot_client::audio::vad::SpeechModel;
+    use copilot_protocol::audio::{CHANNEL_ME, decode_frame};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::mpsc::SyncSender;
+    use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
+
+    struct Device {
+        restricted: bool,
+        source: FakeSource,
+    }
+    impl AudioSource for Device {
+        fn microphone_only(&self) -> bool {
+            self.restricted
+        }
+        fn use_microphone_only(&mut self) -> Result<(), CaptureError> {
+            self.restricted = true;
+            Ok(())
+        }
+        fn start(&mut self, tx: SyncSender<Packet>) -> Result<(), CaptureError> {
+            assert!(self.restricted, "a replacement must only open the microphone");
+            self.source.start(tx)
+        }
+        fn stop(&mut self) {
+            self.source.stop();
+        }
+    }
+    let device = |marker, restricted| {
+        // Supply deliberately stray far-end packets to verify the recording/transport boundary.
+        let mut source = FakeSource::new(vec![0.875; 1600], vec![marker; 1600]);
+        source.loop_audio = true;
+        Box::new(Device { restricted, source })
+    };
+    struct Speaking;
+    impl SpeechModel for Speaking {
+        fn probability(&mut self, _: &[f32]) -> f32 {
+            1.0 // Even a false positive on silence must never produce "them" frames.
+        }
+    }
+    let vad = || ChannelVad::new(Box::new(Speaking), VadParams::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = session_config(format!("ws://{}", listener.local_addr().unwrap()));
+    let parts = AudioParts {
+        source: device(0.25, true),
+        aec: Box::new(NoEchoCancellation),
+        them_vad: vad(),
+        me_vad: vad(),
+    };
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    let engine = Engine::start(
+        config,
+        Arc::new(StaticTokens::one(TOKEN)),
+        parts,
+        Arc::new(move |e| observed.lock().unwrap().push(e)),
+    )
+    .unwrap();
+    let sid = uuid::Uuid::now_v7();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for (resumed, marker) in [(false, 0.25), (true, 0.5)] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let request = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            let reply = if resumed {
+                assert_eq!(request["type"], "session.resume");
+                assert_eq!(request["session_id"], sid.to_string());
+                engine.reconfigure_audio(Some(device(marker, false)), None).unwrap();
+                serde_json::json!({"type":"status","seq":2,"component":"stt","state":"ok","message":"Ready"})
+            } else {
+                assert_eq!(request["type"], "session.start");
+                assert_eq!(request["mode"], "interview");
+                assert_ne!(request["no_call"], true);
+                serde_json::json!({"type":"session.ready","seq":1,"session_id":sid,"me_audio":true,
+                    "server_time":"2026-12-08T12:00:00Z","limits":{"max_minutes":60}})
+            };
+            ws.send(Message::text(reply.to_string())).await.unwrap();
+            let expected = copilot_client::audio::to_i16(&[marker])[0];
+            loop {
+                let message = ws.next().await.unwrap().unwrap();
+                let Message::Binary(bytes) = message else { continue };
+                let (header, pcm) = decode_frame(&bytes).unwrap();
+                assert_eq!(header.channel, CHANNEL_ME);
+                if pcm.as_chunks::<2>().0.iter().any(|sample| i16::from_le_bytes(*sample) == expected) {
+                    break;
+                }
+            }
+            let code = if resumed { 1000 } else { 1001 };
+            ws.close(Some(CloseFrame { code: code.into(), reason: "test".into() })).await.unwrap();
+            let _ = ws.next().await;
+        }
+        assert_eq!(engine.finish().await, Some(StopReason::Ended));
+    })
+    .await
+    .expect("mic speech reached both gateway connections");
+    assert_eq!(engine.stats().resumes, 1);
+    let events = events.lock().unwrap();
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, UiEvent::AudioCapture { microphone_only: true })).count(),
+        1
+    );
+    assert!(!events.iter().any(|e| matches!(e, UiEvent::Vad { channel: Channel::Them, .. })));
+    assert_eq!(engine.levels().unwrap().them_rms, 0.0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn speech_from_the_fake_source_reaches_the_gateway() {
     let gw = Gateway::start(0, &[TOKEN], None);

@@ -35,6 +35,7 @@ export interface QuestionLatency {
 // copilot_client::engine::UiEvent, plus the desktop's profile boundary reset.
 export type UiEvent =
   | { kind: "context_reset" }
+  | { kind: "audio_capture"; microphone_only: boolean }
   | { kind: "connection"; state: ConnectionState }
   | { kind: "server"; message: ServerMessage }
   | { kind: "vad"; channel: Channel; speaking: boolean; edge_ms: number }
@@ -253,6 +254,8 @@ export interface LiveStatus {
   stats: ClientStats | null;
 }
 
+export type AudioRecoveryMode = "choose_audio_source" | "microphone_only";
+
 export interface StartRequest {
   spoken_language?: string;
   mode: Mode;
@@ -275,6 +278,7 @@ export interface StartRequest {
   /** An online test with no call (coding mode): no audio, nothing transcribed. */
   no_call?: boolean;
   choose_audio_source?: boolean;
+  microphone_only?: boolean;
 }
 
 /** src-tauri release.rs UpdateState (release builds). */
@@ -403,7 +407,7 @@ export const api = {
   endSession: (summarize = true) => invoke<void>("end_session", { summarize }),
   endOtherSession: () => invoke<string>("end_other_session"),
   /** Take over the profile's running call in this app (Session and History, "Live now"). */
-  openSession: (live: LiveSession, chooseAudioSource = false) =>
+  openSession: (live: LiveSession, recovery?: AudioRecoveryMode) =>
     invoke<void>("open_session", {
       request: {
         session_id: live.id,
@@ -412,7 +416,7 @@ export const api = {
         next_frame: [Math.max(0, live.next_frame.them), Math.max(0, live.next_frame.me)],
         me_audio: live.me_audio,
         no_call: live.no_call ?? false,
-        ...(chooseAudioSource && { choose_audio_source: true }),
+        ...(recovery && { [recovery]: true }),
         elapsed_ms: live.started_at ? Math.max(0, Date.now() - Date.parse(live.started_at)) : 0,
       },
     }),

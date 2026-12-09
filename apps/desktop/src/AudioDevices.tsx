@@ -31,10 +31,11 @@ export function useDevices() {
 }
 
 /** Both setup and live calls apply a single audio preference through the native capture engine. */
-export function DevicePickers({ settings, onSaved, running = false, layout = "stack", showEcho = false }: {
+export function DevicePickers({ settings, onSaved, running = false, microphoneOnly = false, layout = "stack", showEcho = false }: {
   settings: Settings;
   onSaved?: () => void;
   running?: boolean;
+  microphoneOnly?: boolean;
   layout?: "stack" | "inline" | "overlay";
   showEcho?: boolean;
 }) {
@@ -102,14 +103,16 @@ export function DevicePickers({ settings, onSaved, running = false, layout = "st
     return <div className="ui-field">
       {running ? <>{heading}{select}</> : <DeviceTest part={part} micDevice={mic} outputDevice={output}
         disabled={saving} label={heading} stableLayout>{select}</DeviceTest>}
-      {part === "call" && layout === "stack" && <p className="ui-field-hint">{isMac() ? "Assistant audio and test tone. Transcription captures system audio from all apps." : "The speakers or headset the session plays on; captured in loopback."}</p>}
+      {part === "call" && layout === "stack" && <p className="ui-field-hint">{isMac()
+        ? <>Assistant audio and test tone.{!microphoneOnly && " Transcription captures system audio from all apps."}</>
+        : "The speakers or headset the session plays on; captured in loopback."}</p>}
     </div>;
   };
   return (
     <div className={layout === "inline" ? "devices devices-inline" : "ui-stack devices"} aria-busy={saving}>
       {deviceField("mic", devices?.inputs, mic, "mic_device", "Microphone")}
       {deviceField("call", devices?.outputs, output, "output_device", outputLabel)}
-      {showEcho && <Switch label="Echo cancellation" hint="Removes the session's sound from the microphone. Needed without headphones." hintMode="tooltip" checked={echo} disabled={disabled} onChange={value => void pick({ key: "echo_cancellation", value })} />}
+      {showEcho && !microphoneOnly && <Switch label="Echo cancellation" hint="Removes the session's sound from the microphone. Needed without headphones." hintMode="tooltip" checked={echo} disabled={disabled} onChange={value => void pick({ key: "echo_cancellation", value })} />}
       {running && capturesAudio === false && <p className="ui-field-hint">This session does not capture audio on this computer.</p>}
       {saving && <span role="status" className={layout === "overlay" ? "ui-visually-hidden" : "ui-field-hint"}>{running ? "Updating live audio…" : "Saving audio settings…"}</span>}
       {error && <AudioFailureBanner message={error} onPermissionCleared={() => setError(null)} inlineWhenQuiet />}

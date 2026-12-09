@@ -87,6 +87,7 @@ export type TimelineRef = { kind: "line"; key: string } | { kind: "question"; id
 
 export interface SessionView {
   running: boolean;
+  microphoneOnly: boolean;
   /** The session last live in this run; kept after it stops, for the post-call screen. */
   sessionId: string | null;
   connection: ConnectionState | null;
@@ -128,6 +129,7 @@ const emptyPass = (): PassView => ({ text: "", done: false, error: null, source:
 
 export const initial: SessionView = {
   running: false,
+  microphoneOnly: false,
   sessionId: null,
   connection: null,
   stopped: null,
@@ -254,6 +256,8 @@ export function reduce(s: SessionView, a: Action): SessionView {
       return log({ ...s, socketClosed: true }, `socket closed ${e.code ?? "(no close frame)"} ${e.reason}`);
     case "warning":
       return log(s, `warning: ${e.message}`);
+    case "audio_capture":
+      return terminalSession(s) ? s : { ...s, microphoneOnly: e.microphone_only };
     case "vad":
       if (terminalSession(s)) return s;
       return { ...s, speaking: { ...s.speaking, [e.channel]: e.speaking } };
