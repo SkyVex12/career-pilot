@@ -6,6 +6,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import "output_route.h"
 #import <Security/Security.h>
 #include <math.h>
 #include <stddef.h>
@@ -15,6 +16,9 @@
 
 typedef void (*SamplesFn)(void *, bool, const float *, size_t, uint32_t, uint16_t);
 typedef void (*ErrorFn)(void *, const char *);
+// 0 = a filtered stream and pinned route are ready, 1 = playback route unavailable,
+// 2 = a running filtered stream failed. Microphone and interviewer samples stay separate.
+typedef void (*IsolationFn)(void *, int, const char *);
 // Only numerics cross this diagnostic boundary: stage, known domain, code, mic status, screen preflight.
 typedef void (*DiagnosticFn)(void *, int, int, int32_t, int, bool);
 enum { StageDiscovery = 1, StageOutput, StageStart, StageStop };
@@ -151,6 +155,69 @@ static NSDictionary *DeviceRow(NSString *uid, NSString *name, AudioDeviceID devi
     // C comparisons box as NSNumber integers. The Rust device contract requires a JSON boolean.
     return @{ @"id": [@"coreaudio:" stringByAppendingString:uid], @"name": name, @"is_default": device == defaultDevice ? @YES : @NO };
 }
+@implementation CoRubyOutputRoute {
+    dispatch_queue_t _queue;
+    AudioObjectPropertyListenerBlock _listener;
+    AudioObjectPropertyAddress _properties[5];
+    AudioObjectID _objects[5];
+    UInt32 _expected[5];
+    BOOL _watching[5];
+}
+- (instancetype)initWithUID:(NSString *)uid followDefault:(BOOL)followDefault
+                      queue:(dispatch_queue_t)queue onLoss:(void (^)(void))onLoss {
+    if (!(self = [super init])) return nil;
+    _device = uid ? DeviceWithUID(uid, true) : kAudioObjectUnknown;
+    if (_device == kAudioObjectUnknown) return nil;
+    _queue = queue;
+    __weak CoRubyOutputRoute *weakRoute = self;
+    __block BOOL lost = NO;
+    _listener = ^(UInt32 count, const AudioObjectPropertyAddress *addresses) {
+        CoRubyOutputRoute *route = weakRoute;
+        if (route && route->_listener && !lost && ![route connected]) { lost = YES; onLoss(); }
+    };
+    const AudioObjectPropertySelector selectors[] = {kAudioDevicePropertyDeviceIsAlive,
+        kAudioDevicePropertyDataSource, kAudioDevicePropertyJackIsConnected,
+        kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices};
+    for (int i = 0; i < 5; i++) {
+        if (i == 3 && !followDefault) continue;
+        BOOL outputScope = i == 1 || i == 2;
+        _properties[i] = (AudioObjectPropertyAddress){selectors[i],
+            outputScope ? kAudioDevicePropertyScopeOutput : kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        _objects[i] = i < 3 ? _device : kAudioObjectSystemObject;
+        if (outputScope && !AudioObjectHasProperty(_device, &_properties[i])) continue;
+        UInt32 size = sizeof(UInt32);
+        // The system device-list listener also checks whether the saved device is still
+        // alive, even when a driver disappears before sending its own last notification.
+        if (i < 4 && AudioObjectGetPropertyData(_objects[i], &_properties[i], 0, NULL, &size, &_expected[i]) != noErr) {
+            [self invalidate]; return nil;
+        }
+        if ((i == 0 && !_expected[i]) || (i == 3 && _expected[i] != _device) ||
+            AudioObjectAddPropertyListenerBlock(_objects[i], &_properties[i], queue, _listener) != noErr) {
+            [self invalidate]; return nil;
+        }
+        _watching[i] = YES;
+    }
+    if (![self connected]) { [self invalidate]; return nil; }
+    return self;
+}
+- (BOOL)connected {
+    if (!_listener) return NO;
+    for (int i = 0; i < 4; i++) if (_watching[i]) {
+        UInt32 value = 0, size = sizeof(value);
+        if (AudioObjectGetPropertyData(_objects[i], &_properties[i], 0, NULL, &size, &value) != noErr ||
+            value != _expected[i]) return NO;
+    }
+    return YES;
+}
+- (void)invalidate {
+    for (int i = 0; i < 5; i++) if (_watching[i]) {
+        AudioObjectRemovePropertyListenerBlock(_objects[i], &_properties[i], _queue, _listener);
+        _watching[i] = NO;
+    }
+    _listener = nil;
+}
+@end
+
 char *copilot_audio_devices(bool output) {
     @autoreleasepool {
         AudioDeviceID defaultDevice = DefaultDevice(output);
@@ -178,6 +245,10 @@ void copilot_audio_free(char *value) { free(value); }
 @property SamplesFn samples;
 @property ErrorFn error;
 @property DiagnosticFn diagnostic;
+@property IsolationFn isolation;
+@property BOOL filteredStreamFailed;
+@property (strong) CoRubyOutputRoute *outputRoute;
+
 @property (strong) NSMutableData *interleaved;
 @end
 
@@ -190,7 +261,10 @@ void copilot_audio_free(char *value) { free(value); }
     dispatch_async(self.queue, ^{
         if (!self.active) return;
         CaptureDiagnostic(self.diagnostic, self.context, StageStop, error);
-        [self fail:SystemAudioFailure(@"System audio capture stopped", error)];
+        NSString *reason = SystemAudioFailure(@"System audio capture stopped", error);
+        self.filteredStreamFailed = YES;
+        if (self.isolation) self.isolation(self.context, 2, reason.UTF8String);
+        [self fail:reason];
     });
 }
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
@@ -283,6 +357,24 @@ static BOOL MonitorMicrophone(CopilotAudio *owner, AudioDeviceID device) {
     dispatch_resume(monitor);
     return YES;
 }
+// A lost route is latched until the user explicitly selects an output again. Never
+// silently send an already-authorized utterance to the new default speakers.
+static void WatchOutput(CopilotAudio *owner, NSString *uid, BOOL followDefault) {
+    __weak CopilotAudio *weakOwner = owner;
+    owner.outputRoute = [[CoRubyOutputRoute alloc] initWithUID:uid followDefault:followDefault queue:owner.queue onLoss:^{
+        CopilotAudio *current = weakOwner;
+        if (current.active)
+            current.isolation(current.context, 1, "The selected output changed or disconnected. Choose an output in Live audio.");
+    }];
+    // Runs on the same serial queue as notifications and stream errors.
+    if (owner.filteredStreamFailed) return;
+    if (!owner.outputRoute) {
+        owner.isolation(owner.context, 1, "The selected output is unavailable for private playback. Choose a connected output in Live audio.");
+        return;
+    }
+    owner.isolation(owner.context, 0, [@"coreaudio:" stringByAppendingString:uid].UTF8String);
+}
+
 // This always runs on the Rust capture worker, never the stream callback queue or main.
 static void Stop(CopilotAudio *owner) {
     owner.active = NO;
@@ -292,7 +384,7 @@ static void Stop(CopilotAudio *owner) {
     }
     // A health check may already be reading the queue/device. Finish it before freeing
     // the AudioQueue; inactive late timer/data callbacks cannot access the native handle.
-    dispatch_sync(owner.queue, ^{});
+    dispatch_sync(owner.queue, ^{ [owner.outputRoute invalidate]; owner.outputRoute = nil; });
     if (owner.microphone) {
         AudioQueueStop(owner.microphone, true);
         AudioQueueDispose(owner.microphone, true);
@@ -411,20 +503,22 @@ static SCContentFilter *DefaultAudioFilter(CopilotAudio *owner, char **failure) 
     }
     return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
 }
-static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
+static BOOL StartSystemAudio(CopilotAudio *owner, bool *filterFailure, char **failure) {
     SCContentFilter *filter = DefaultAudioFilter(owner, failure);
     if (!filter) return NO;
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block NSError *problem = nil;
     SCStreamConfiguration *config = [SCStreamConfiguration new];
     config.capturesAudio = YES;
-    config.excludesCurrentProcessAudio = NO; // Preserve guest voice and audio-check tone capture.
+    // Live calls exclude CoRuby's native narrator and helper. The pre-call check captures its own tone.
+    config.excludesCurrentProcessAudio = owner.isolation != NULL;
     config.sampleRate = 48000;
     config.channelCount = 2;
     // A stream with only SCStreamOutputTypeAudio uses the system defaults for all
     // video settings. Setting video dimensions or frame timing can require a screen output.
     owner.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:owner];
     if (![owner.stream addStreamOutput:owner type:SCStreamOutputTypeAudio sampleHandlerQueue:owner.queue error:&problem]) {
+        if (filterFailure) *filterFailure = owner.isolation != NULL;
         CaptureDiagnostic(owner.diagnostic, owner.context, StageOutput, problem);
         Failure(failure, SystemAudioFailure(@"Could not configure system audio capture", problem)); return NO;
     }
@@ -437,11 +531,13 @@ static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
     long startResult = dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait));
     if (startResult != 0) {
         // The completion may still write problem. Read it only after its signal.
+        if (filterFailure) *filterFailure = owner.isolation != NULL;
         CaptureDiagnostic(owner.diagnostic, owner.context, StageStart, nil);
         Failure(failure, @"System audio capture timed out. Try starting the call again.");
         return NO;
     }
     if (problem) {
+        if (filterFailure) *filterFailure = owner.isolation != NULL;
         CaptureDiagnostic(owner.diagnostic, owner.context, StageStart, problem);
         Failure(failure, SystemAudioFailure(@"Could not start system audio capture", problem));
         return NO;
@@ -449,20 +545,22 @@ static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
     return YES;
 }
 
-void *copilot_audio_start_observed(const char *microphoneUID, bool systemAudio, void *context,
-                          SamplesFn samples, ErrorFn error, DiagnosticFn diagnostic, char **failure) {
+void *copilot_audio_start_filtered(const char *microphoneUID, bool systemAudio, const char *outputUID,
+                          bool followDefault, void *context, SamplesFn samples, ErrorFn error,
+                          DiagnosticFn diagnostic, IsolationFn isolation, bool *filterFailure, char **failure) {
     @autoreleasepool {
         if ((!microphoneUID && !systemAudio) || !context || !samples || !error) {
             Failure(failure, @"Invalid audio capture request."); return NULL;
         }
         CopilotAudio *owner = [CopilotAudio new];
         owner.context = context; owner.samples = samples; owner.error = error; owner.diagnostic = diagnostic;
+        owner.isolation = isolation;
         owner.queue = dispatch_queue_create("com.copilot.audio.capture", DISPATCH_QUEUE_SERIAL);
         owner.interleaved = [NSMutableData data];
         owner.active = YES;
         AudioDeviceID device = kAudioObjectUnknown;
         if ((microphoneUID && !PrepareMicrophone(owner, microphoneUID, &device, failure))
-            || (systemAudio && !StartSystemAudio(owner, failure))) {
+            || (systemAudio && !StartSystemAudio(owner, filterFailure, failure))) {
             Stop(owner); return NULL;
         }
         if (owner.microphone) {
@@ -472,8 +570,16 @@ void *copilot_audio_start_observed(const char *microphoneUID, bool systemAudio, 
                 Failure(failure, @"Could not monitor the microphone. Start the call again."); Stop(owner); return NULL;
             }
         }
+        if (isolation && systemAudio) {
+            NSString *output = outputUID ? [NSString stringWithUTF8String:outputUID] : nil;
+            dispatch_sync(owner.queue, ^{ WatchOutput(owner, output, followDefault); });
+        }
         return (__bridge_retained void *)owner;
     }
+}
+void *copilot_audio_start_observed(const char *microphoneUID, bool systemAudio, void *context,
+                          SamplesFn samples, ErrorFn error, DiagnosticFn diagnostic, char **failure) {
+    return copilot_audio_start_filtered(microphoneUID, systemAudio, NULL, false, context, samples, error, diagnostic, NULL, NULL, failure);
 }
 void *copilot_audio_start(const char *microphoneUID, bool systemAudio, void *context, SamplesFn samples, ErrorFn error, char **failure) {
     return copilot_audio_start_observed(microphoneUID, systemAudio, context, samples, error, NULL, failure);

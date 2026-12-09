@@ -72,6 +72,10 @@ pub struct Settings {
     /// tray (or one new shot) to be answered.
     pub add_shot_hotkey: String,
     pub solve_hotkey: String,
+    pub read_speed_down_hotkey: String,
+    pub read_speed_up_hotkey: String,
+    pub read_replay_hotkey: String,
+    pub read_stop_continue_hotkey: String,
     /// Coding mode's answer mode, "interview" or "assessment", and the language the user picked
     /// for the code ("" lets the screen decide). Set from the overlay, kept across calls.
     pub coding_mode: String,
@@ -128,6 +132,15 @@ impl Default for Settings {
             opacity_down_hotkey: "CommandOrControl+Shift+Down".into(),
             add_shot_hotkey: "CommandOrControl+Shift+A".into(),
             solve_hotkey: "CommandOrControl+Shift+Enter".into(),
+            read_speed_down_hotkey: "CommandOrControl+Alt+Left".into(),
+            read_speed_up_hotkey: "CommandOrControl+Alt+Right".into(),
+            read_replay_hotkey: "CommandOrControl+Alt+R".into(),
+            read_stop_continue_hotkey: if cfg!(target_os = "macos") {
+                "CommandOrControl+Alt+P"
+            } else {
+                "CommandOrControl+Alt+Space"
+            }
+            .into(),
             coding_mode: "interview".into(),
             coding_language: String::new(),
             window_opacity: None,

@@ -1,5 +1,4 @@
 use copilot_client::audio::aec::{EchoCanceller, NoEchoCancellation, WebRtcAec};
-use copilot_client::audio::capture::DeviceSource;
 use copilot_client::engine::Engine;
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -27,31 +26,16 @@ impl AudioPreference {
         }
     }
 
-    fn switch(&self, engine: &Engine, current: &Settings) -> Res<()> {
+    fn switch(&self, engine: &Engine, current: &Settings, audio: &crate::live_audio::LiveAudio) -> Res<()> {
         if !engine.captures_audio() {
             return Err("This session has audio capture turned off.".into());
         }
-        let (mic, output, changed_output) = match self {
-            Self::EchoCancellation(on) => {
-                return engine.reconfigure_audio(None, Some(echo_canceller(*on))).map_err(|e| e.to_string());
-            }
-            Self::MicDevice(id) => (id.clone(), current.output_device.clone(), false),
-            #[cfg(not(target_os = "macos"))]
-            Self::OutputDevice(id) => (current.mic_device.clone(), id.clone(), true),
-            #[cfg(target_os = "macos")]
-            Self::OutputDevice(id) => {
-                // ScreenCaptureKit captures all apps. Only assistant playback follows this preference.
-                let devices = copilot_client::audio::capture::output_devices();
-                if devices.iter().any(|d| id.as_ref().map_or(d.is_default, |id| &d.id == id)) {
-                    return Ok(());
-                }
-                return Err("The selected playback output is unavailable.".into());
-            }
-        };
-        let source = DeviceSource::for_switch(mic, output, changed_output);
-        engine
-            .reconfigure_audio(Some(Box::new(source)), Some(echo_canceller(current.echo_cancellation)))
-            .map_err(|e| e.to_string())
+        if let Self::EchoCancellation(on) = self {
+            return engine.reconfigure_audio(None, Some(echo_canceller(*on))).map_err(|e| e.to_string());
+        }
+        let mut selected = current.clone();
+        self.apply(&mut selected);
+        audio.switch(engine, &selected, Some(matches!(self, Self::OutputDevice(_))))
     }
 }
 
@@ -67,7 +51,8 @@ pub(crate) async fn set_audio_preference(app: AppHandle, preference: AudioPrefer
             let engine = state.engine.lock().unwrap().clone();
             if let Some(engine) = engine {
                 let current = state.settings.lock().unwrap().clone();
-                preference.switch(&engine, &current)?;
+                preference.switch(&engine, &current, &*crate::live_audio::current(&state)?)?;
+                let _ = app.emit(crate::live_audio::CHANGED, ());
             }
             // Commit just this preference after native capture accepts it. A failed switch
             // leaves both the running devices and the saved selection in place.

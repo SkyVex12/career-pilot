@@ -1,6 +1,8 @@
 //! Compile the Ventura-compatible audio bridge only for Mac targets.
 fn main() {
     println!("cargo:rerun-if-changed=native/audio.m");
+    println!("cargo:rerun-if-changed=native/playback.m");
+    println!("cargo:rerun-if-changed=native/output_route.h");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -17,19 +19,25 @@ fn main() {
     let arch =
         if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") { "arm64" } else { "x86_64" };
     let minimum = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".into());
-    let object = out.join("copilot_audio.o");
-    let status = Command::new("xcrun")
-        .args(["clang", "-fobjc-arc", "-fblocks", "-Werror=unguarded-availability", "-arch", arch])
-        .arg(format!("-mmacosx-version-min={minimum}"))
-        .args(["-isysroot", sdk.trim(), "-c", "native/audio.m", "-o"])
-        .arg(&object)
-        .status()
-        .expect("clang is required");
-    assert!(status.success(), "macOS audio bridge compilation failed");
+    let mut objects = Vec::new();
+    for name in ["audio", "playback"] {
+        let object = out.join(format!("copilot_{name}.o"));
+        let status = Command::new("xcrun")
+            .args(["clang", "-fobjc-arc", "-fblocks", "-Werror=unguarded-availability", "-arch", arch])
+            .arg(format!("-mmacosx-version-min={minimum}"))
+            .args(["-isysroot", sdk.trim(), "-c"])
+            .arg(format!("native/{name}.m"))
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .expect("clang is required");
+        assert!(status.success(), "macOS {name} bridge compilation failed");
+        objects.push(object);
+    }
     let status = Command::new("xcrun")
         .args(["ar", "crs"])
         .arg(out.join("libcopilot_audio.a"))
-        .arg(object)
+        .args(objects)
         .status()
         .expect("ar is required");
     assert!(status.success(), "macOS audio bridge archive failed");

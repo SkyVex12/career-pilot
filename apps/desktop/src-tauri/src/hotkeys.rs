@@ -23,8 +23,18 @@ pub enum Action {
     /// Coding mode: a shot of the window in front into the tray, and the tray sent to be solved.
     AddShot,
     Solve,
+    ReadSpeedDown,
+    ReadSpeedUp,
+    ReadReplay,
+    ReadStopContinue,
     /// Ends a guest's control of the screen (remote.rs). A fixed key, always registered.
     StopControl,
+}
+
+impl Action {
+    pub fn is_reading(self) -> bool {
+        matches!(self, Self::ReadSpeedDown | Self::ReadSpeedUp | Self::ReadReplay | Self::ReadStopContinue)
+    }
 }
 
 /// The key the click-through "off" switch falls back to when the user has cleared or mistyped
@@ -48,6 +58,10 @@ pub fn bindings(s: &Settings) -> Vec<(Action, String)> {
         (Action::OpacityDown, s.opacity_down_hotkey.trim().to_string()),
         (Action::AddShot, s.add_shot_hotkey.trim().to_string()),
         (Action::Solve, s.solve_hotkey.trim().to_string()),
+        (Action::ReadSpeedDown, s.read_speed_down_hotkey.trim().to_string()),
+        (Action::ReadSpeedUp, s.read_speed_up_hotkey.trim().to_string()),
+        (Action::ReadReplay, s.read_replay_hotkey.trim().to_string()),
+        (Action::ReadStopContinue, s.read_stop_continue_hotkey.trim().to_string()),
     ]
 }
 
@@ -248,6 +262,10 @@ mod tests {
         s.opacity_down_hotkey = same.into();
         s.add_shot_hotkey = same.into();
         s.solve_hotkey = same.into();
+        s.read_speed_down_hotkey = same.into();
+        s.read_speed_up_hotkey = same.into();
+        s.read_replay_hotkey = same.into();
+        s.read_stop_continue_hotkey = same.into();
         let reg = to_register(&s);
         // One key for them all, and it drives the off switch: click-through can always be
         // escaped. (Stop control keeps its own fixed key.)
