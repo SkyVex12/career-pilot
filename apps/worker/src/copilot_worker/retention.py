@@ -108,3 +108,8 @@ async def sweep(ctx: Ctx) -> None:
     await delete_objects(ctx)
     async with ctx.system() as conn:
         await operations.purge_terminal_flushes(conn)
+        await conn.execute(
+            "delete from app.desktop_support_reports where report_id in "
+            "(select report_id from app.desktop_support_reports "
+            "where received_at <= now() - interval '30 days' order by received_at limit 1000)"
+        )

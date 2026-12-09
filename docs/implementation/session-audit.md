@@ -4,6 +4,12 @@ CoRuby serves retained call history to the staff admin through two read-only end
 
 Search targets session IDs and recorded creator IDs, names and emails. Older sessions without a recorded creator appear with an unknown account. The error filter uses failed admissions and recorded session log, finalization and post-call job failures. The timeline includes persisted speech, kept questions, quick and detailed suggestions, recorded feedback, and retained post-call summaries, coaching feedback, follow-up email drafts and standup reports. The product does not retain every transient gateway error. Storage-disabled sessions contain timing and event metadata. Private-context calls, expired history and deleted sessions are excluded.
 
+## Desktop support reports
+
+When a user sends diagnostics from CoRuby, the app returns a report ID. An authenticated staff service can retrieve that report with `GET /v1/admin/session-audit/support-reports/{report_id}` using the audit credentials below. The response includes the originating account ID, app and platform metadata, and the submitted event codes. An unknown or expired ID returns 404. Reports expire after 30 days and the retention worker deletes expired rows. Account deletion also removes that account's reports.
+
+The desktop submits to `POST /v1/support/reports` with its signed-in account token. The API accepts up to 32 structured events in 12 KiB and five new reports per account per rolling hour. Retrying the same submission returns the same receipt. A 429 response includes a Retry-After value in seconds.
+
 ## Staff service authentication
 
 The production XRuby Admin Vercel function requests a signed token with audience `https://coruby.xruby.tech/v1/admin/session-audit`. CoRuby accepts this token only when the audit feature is configured and `COPILOT_SESSION_AUDIT_VERCEL_OIDC_ENABLED=true`. It verifies the team-scoped issuer, RS256 signature, exact production subject, team ID, project ID, environment and validity window. The verifier gets signing keys from the fixed team JWKS URL and caches them. This identity is accepted only on the read-only audit router. [Vercel custom audiences](https://vercel.com/changelog/custom-oidc-token-audiences)

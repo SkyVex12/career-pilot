@@ -80,9 +80,17 @@ static void ReplaceClassMethod(Class cls, SEL method, IMP replacement) {
 }
 static void IgnoreSamples(void *context, bool mic, const float *data, size_t count, uint32_t rate, uint16_t channels) {}
 static void UnexpectedError(void *context, const char *error) { assert(!"unexpected asynchronous audio error"); }
+static int observedStage, observedDomain, observedCode;
+static bool observedScreen;
+static void ObserveDiagnostic(void *context, int stage, int domain, int32_t code, int mic, bool screen) {
+    assert(context == &enumerations);
+    assert(mic == copilot_audio_microphone_authorization());
+    observedStage = stage; observedDomain = domain; observedCode = code; observedScreen = screen;
+}
 static NSString *Capture(void) {
+    observedStage = observedDomain = observedCode = 0;
     char *failure = NULL;
-    void *handle = copilot_audio_start(NULL, true, &enumerations, IgnoreSamples, UnexpectedError, &failure);
+    void *handle = copilot_audio_start_observed(NULL, true, &enumerations, IgnoreSamples, UnexpectedError, ObserveDiagnostic, &failure);
     NSString *message = failure ? [NSString stringWithUTF8String:failure] : nil;
     copilot_audio_free(failure);
     assert((handle != NULL) == (message == nil));
@@ -113,10 +121,14 @@ int main(void) {
         enumerationError = declined;
         assert([Capture() hasPrefix:@"macos_audio_permission:system_audio "]);
         assert(filters == 2 && starts == 2);
+        assert(observedStage == StageDiscovery && observedDomain == DomainScreenCaptureKit && observedCode == SCStreamErrorUserDeclined && observedScreen);
         enumerationError = nil;
         for (NSError *error in @[wrapped, sonoma, reported]) {
             startupError = error;
             assert([Capture() hasPrefix:@"macos_audio_permission:system_audio "]);
+            assert(observedStage == StageStart);
+            assert(observedDomain == (error == sonoma ? DomainAuthorization : DomainScreenCaptureKit));
+            assert(observedCode == (error == wrapped ? SCStreamErrorUserDeclined : error.code));
         }
         startupError = nil;
         NSError *disconnected = [NSError errorWithDomain:@"AudioFixture" code:0
@@ -124,10 +136,15 @@ int main(void) {
         outputError = disconnected;
         NSString *result = Capture();
         assert([result containsString:@"configure system audio"] && [result containsString:@"AudioFixture, 0"] && ![result containsString:@"permission:"]);
+        assert(observedStage == StageOutput && observedDomain == DomainOther && observedCode == 0);
         outputError = nil;
         startupError = disconnected;
         result = Capture();
         assert([result containsString:@"start system audio"] && [result containsString:@"Display disconnected"] && ![result containsString:@"permission:"]);
+        assert(observedStage == StageStart && observedDomain == DomainOther && observedCode == 0);
+        uint32_t version[3]; int signing;
+        copilot_audio_support_environment(version, &signing);
+        assert(version[0] >= 13 && signing >= 0 && signing <= 2);
         puts("Normal system capture uses only its audio output, default video settings, real consent results and stage-specific errors.");
     }
     return 0;

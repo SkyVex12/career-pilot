@@ -69,6 +69,32 @@ async def test_expiry_only_removes_drained_history_and_preserves_accounting(stac
         await stack.ctx.valkey.delete(keys.sess_log(buffered))
 
 
+async def test_desktop_reports_expire_without_another_submission(stack: Stack) -> None:
+    account = await stack.new_user()
+    for days in (29, 31):
+        await stack.admin.execute(
+            "insert into app.desktop_support_reports "
+            "(account_id,submission_id,schema_version,platform,app_version,received_at,events) "
+            "values($1,$2,1,'macos','2.0.0',now()-make_interval(days=>$3),"
+            '\'[{"component":"session","code":"start_failed","at":"2026-12-09T00:00:00Z"}]\')',
+            account,
+            uuid4(),
+            days,
+        )
+    await retention.sweep(stack.ctx)
+    assert (
+        await stack.admin.fetchval(
+            "select count(*) from app.desktop_support_reports where account_id=$1", account
+        )
+        == 1
+    )
+    assert await stack.admin.fetchval(
+        "select received_at > now()-interval '30 days' from app.desktop_support_reports "
+        "where account_id=$1",
+        account,
+    )
+
+
 async def document(stack: Stack, uid, key: str):
     did = uuid4()
     await stack.admin.execute(

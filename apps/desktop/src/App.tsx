@@ -30,6 +30,7 @@ import { startVoice } from "./voice";
 import { startScreenHost } from "./screen";
 import { HostControlRequests } from "./screenui";
 import { Shell, type Tab, type WorkspaceWindowActions } from "./Shell";
+import { SupportPanel } from "./SupportPanel";
 import { ProfileContext, accountOf, isLocked, useProfiles } from "./profiles";
 import { Button, Dialog, EmptyState, SkeletonList, ToastProvider } from "./ui";
 import { PageHeadingActive } from "./ui/Layout";
@@ -458,6 +459,12 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           setTab(next);
         }}
         onWindowActionsChanged={registerWindowActions}
+        support={<SupportPanel
+          accountScope={tokenSet && !view?.account_changing ? view?.account_scope : null}
+          accountId={tokenSet && !view?.account_changing ? primaryId : null}
+          onSignIn={!tokenSet ? () => setTab("start") : undefined}
+          onGuide={tourScope && tourEnabled && !tourPaused ? () => tourRef.current?.replay() : undefined}
+        />}
         session={session}
         profiles={profiles.state}
         onSwitchProfile={switchProfile}

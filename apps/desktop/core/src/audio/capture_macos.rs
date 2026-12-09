@@ -61,12 +61,14 @@ mod native {
         fn copilot_audio_request_microphone(failure: *mut *mut c_char) -> bool;
         fn copilot_audio_devices(output: bool) -> *mut c_char;
         fn copilot_audio_free(value: *mut c_char);
-        fn copilot_audio_start(
+        fn copilot_audio_support_environment(version: *mut u32, signing: *mut i32);
+        fn copilot_audio_start_observed(
             microphone_uid: *const c_char,
             system_audio: bool,
             context: *mut c_void,
             samples: unsafe extern "C" fn(*mut c_void, bool, *const f32, usize, u32, u16),
             error: unsafe extern "C" fn(*mut c_void, *const c_char),
+            diagnostic: unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, bool),
             failure: *mut *mut c_char,
         ) -> *mut c_void;
         fn copilot_audio_stop(handle: *mut c_void);
@@ -135,6 +137,19 @@ mod native {
         (microphone, system_audio)
     }
 
+    pub fn support_environment() -> (String, i32) {
+        let mut version = [0u32; 3];
+        let mut signing = 0;
+        // SAFETY: the native bridge writes exactly three version integers and a single signature classification.
+        unsafe { copilot_audio_support_environment(version.as_mut_ptr(), &mut signing) };
+        (format!("{}.{}.{}", version[0], version[1], version[2]), signing)
+    }
+    pub type SupportRecorder = Box<dyn Fn(i32, i32, i32, i32, bool) + Send + Sync>;
+    static SUPPORT: std::sync::OnceLock<fn() -> SupportRecorder> = std::sync::OnceLock::new();
+    pub fn set_support_recorder(factory: fn() -> SupportRecorder) {
+        let _ = SUPPORT.set(factory);
+    }
+
     pub fn app_location() -> (Option<String>, Option<bool>) {
         let mut read_only = -1;
         // SAFETY: the bridge returns an owned path for an app bundle and a scalar volume flag.
@@ -183,6 +198,7 @@ mod native {
     }
 
     struct Callbacks {
+        diagnostics: Option<SupportRecorder>,
         microphone: Mutex<Frames>,
         system: Mutex<Frames>,
         errors: Arc<Mutex<Option<String>>>,
@@ -223,6 +239,21 @@ mod native {
         }
     }
 
+    unsafe extern "C" fn on_diagnostic(
+        context: *mut c_void,
+        stage: i32,
+        domain: i32,
+        code: i32,
+        mic: i32,
+        screen: bool,
+    ) {
+        // SAFETY: stop drains the callback queue before the owning box can be released.
+        if let Some(callback) =
+            unsafe { context.cast::<Callbacks>().as_ref() }.and_then(|ctx| ctx.diagnostics.as_ref())
+        {
+            callback(stage, domain, code, mic, screen);
+        }
+    }
     unsafe extern "C" fn on_error(context: *mut c_void, error: *const c_char) {
         if context.is_null() || error.is_null() {
             return;
@@ -245,6 +276,7 @@ mod native {
         ) -> Result<Self, CaptureError> {
             let uid = microphone.map(uid).transpose()?;
             let mut callbacks = Box::new(Callbacks {
+                diagnostics: SUPPORT.get().map(|factory| factory()),
                 microphone: Mutex::new(Frames::new(tx.clone(), true)),
                 system: Mutex::new(Frames::new(tx, false)),
                 errors,
@@ -253,12 +285,13 @@ mod native {
             // SAFETY: the box stays at a stable address until the native stop has drained
             // callbacks. A failed start also drains callbacks before returning NULL.
             let handle = unsafe {
-                copilot_audio_start(
+                copilot_audio_start_observed(
                     uid.as_ref().map_or(std::ptr::null(), |uid| uid.as_ptr()),
                     system_audio,
                     (&mut *callbacks as *mut Callbacks).cast(),
                     on_samples,
                     on_error,
+                    on_diagnostic,
                     &mut failure,
                 )
             };
