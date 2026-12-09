@@ -5,10 +5,11 @@ mod model;
 mod tests;
 use crate::{AppState, Res};
 use copilot_client::api::ApiError;
-use journal::{Recorder, Reports};
+pub(crate) use journal::Recorder;
+use journal::Reports;
 #[cfg(feature = "release")]
 pub(crate) use model::Updater;
-pub(crate) use model::{Agent, Audio, Code, Network, Session};
+pub(crate) use model::{Agent, Audio, Code, Network, Project, Session};
 use model::{Event, ExceptionClass, Ui};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::OnceLock};
@@ -81,6 +82,10 @@ pub fn bind(rev: Option<u64>, origin: &str, login: Option<&str>) {
 }
 pub fn recorder() -> Recorder {
     REPORTS.get().map(Reports::recorder).unwrap_or_default()
+}
+
+pub(crate) fn recorder_for_revision(revision: u64) -> Recorder {
+    REPORTS.get().map(|reports| reports.recorder_for_revision(revision)).unwrap_or_default()
 }
 
 #[tauri::command]

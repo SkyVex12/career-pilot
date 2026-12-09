@@ -8,11 +8,12 @@ export function TransparencyControl({ opacity, disabled, onChange, onCommit }: {
 }) {
   const id = useId();
   return <div className="window-transparency">
-    <label htmlFor={id}>Transparency</label>
+    <label htmlFor={id}>Floating window transparency</label>
     <input id={id} type="range" min={10} max={100} step={5} value={Math.round(opacity * 100)} dir="ltr" disabled={disabled}
       aria-valuetext={opacity >= 1 ? "Solid" : String(Math.round((1 - opacity) * 100)) + "% transparent"} aria-describedby={id + "-hint"}
       onChange={event => onChange(Number(event.target.value) / 100)} onPointerUp={onCommit} onBlur={onCommit} />
-    <div id={id + "-hint"} className="window-transparency-ends"><span>Clear</span><span>Solid</span></div>
+    <div className="window-transparency-ends" aria-hidden="true"><span>Clear</span><span>Solid</span></div>
+    <p id={id + "-hint"} className="ui-field-hint">Adjusts the overlay and compact toolbar. Text keeps its own background.</p>
   </div>;
 }
 

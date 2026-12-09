@@ -128,6 +128,7 @@ struct AppState {
     settings: Mutex<Settings>,
     settings_path: PathBuf,
     secrets: Arc<dyn SecretStore>,
+    project_store: Arc<dyn work_connector::ProjectStorage>,
     data_cache: DataCache,
     startup_credits: Arc<startup_credits::StartupCredits>,
     pending_revocations: PendingRevocations,
@@ -2923,7 +2924,10 @@ pub fn run() {
             let overlay_on_top = settings.overlay_on_top;
             // Production retains its com.copilot.desktop Keychain service. Independently
             // identified app bundles must never read or create each other's credentials.
-            let secrets: Arc<dyn SecretStore> = Arc::new(OsSecretStore::new(&app.config().identifier));
+            let native = Arc::new(OsSecretStore::new(&app.config().identifier));
+            #[cfg(not(target_os = "macos"))]
+            let project_store: Arc<dyn work_connector::ProjectStorage> = native.clone();
+            let secrets: Arc<dyn SecretStore> = native;
             #[cfg(target_os = "macos")]
             let secrets: Arc<dyn SecretStore> = Arc::new(copilot_client::auth::RecoverableLoginStore::new(
                 secrets,
@@ -2944,7 +2948,14 @@ pub fn run() {
             app.manage(work_connector::direct::LocalJobs::default());
             app.manage(workspace_window::WorkspaceWindowState::default());
             let data_cache = DataCache::new(app.path().app_cache_dir()?.join("data-v1"), secrets.clone());
+            #[cfg(target_os = "macos")]
+            let project_store: Arc<dyn work_connector::ProjectStorage> =
+                Arc::new(work_connector::mac_store::MacProjectStore::new(
+                    app.path().app_local_data_dir()?.join("project-grants-v3"),
+                    secrets.clone(),
+                ));
             app.manage(AppState {
+                project_store,
                 settings: Mutex::new(settings),
                 settings_path,
                 dev_tokens: Arc::new(DevTokenProvider::new(secrets.clone())),

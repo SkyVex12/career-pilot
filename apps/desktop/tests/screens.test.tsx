@@ -812,7 +812,7 @@ describe("Call", () => {
     await waitFor(() => expect(gear.closest("header")).not.toHaveAttribute("inert"));
     await userEvent.hover(gear);
     const menu = await screen.findByRole("dialog", { name: "Quick settings" });
-    await screen.findByRole("slider", { name: "Transparency" });
+    await screen.findByRole("slider", { name: "Floating window transparency" });
     expect(surface).toHaveAttribute("data-mini", "toolbar");
     expect(menu).toHaveStyle({ top: "64px" });
     fireEvent.pointerLeave(gear);

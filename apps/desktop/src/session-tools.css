@@ -355,11 +355,10 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Derive floating surface and panel background strength from the
-   real overlay opacity; text, status indicators and hit targets stay opaque. */
+/* Background transparency applies to the open space between reading surfaces. */
 html[data-window="overlay"] .ov .ov-call-head {
   border-bottom-color: var(--ov-line);
-  background: rgb(var(--ov-panel) / calc(.25 * var(--ov-alpha)));
+  background: var(--ov-reading-surface);
 }
 html[data-window="overlay"] .ov .ov-head-status {
   min-width: 0;
@@ -436,7 +435,7 @@ html[data-window="suggestion"] #root > main.ui-stack .ui-row-inline { flex-wrap:
 
 html[data-window="overlay"] .ov .card.is-now {
   border-inline-start: 3px solid var(--ov-fast);
-  background: rgb(var(--surface-2-rgb) / calc(.40 * var(--ov-alpha)));
+  background: var(--surface-2);
 }
 html[data-window="overlay"] .ov .card.is-earlier {
   border-inline-start: 3px solid transparent;
@@ -464,7 +463,7 @@ html[data-window="overlay"] .ov .ov-screenshot-tray {
 }
 html[data-window="overlay"] .ov .ov-composer {
   border-top: 1px solid var(--ov-line);
-  background: rgb(var(--ov-panel) / calc(.3 * var(--ov-alpha)));
+  background: var(--ov-reading-surface);
 }
 html[data-window="overlay"] .ov .ov-composer .ov-ask { border-top: 0; }
 html[data-window="overlay"] .ov.is-compact .card.is-now {

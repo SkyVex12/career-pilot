@@ -8,6 +8,58 @@ use cap_std::fs::Dir;
 use ignore::WalkBuilder;
 use serde::Serialize;
 
+use crate::support_reports::{Code, Project, Recorder};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReadError {
+    Denied,
+    Unavailable,
+    NoReadableText,
+    ScanInterrupted,
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::PermissionDenied { Self::Denied } else { Self::Unavailable }
+    }
+}
+
+impl ReadError {
+    pub(super) fn report(self, diagnostics: &Recorder) -> String {
+        let (code, message) = match self {
+            Self::ScanInterrupted => {
+                (Project::ScanInterrupted, "The project scan stopped. Try the question again.")
+            }
+            Self::Denied => (
+                Project::FolderDenied,
+                "CoRuby needs permission to read this folder. Select it again and allow folder access if prompted.",
+            ),
+            Self::Unavailable => (
+                Project::FolderUnavailable,
+                "This project folder moved or is unavailable. Select its folder again.",
+            ),
+            Self::NoReadableText => {
+                (Project::NoReadableText, "No readable project text was found in the shared folder.")
+            }
+        };
+        diagnostics.code(Code::Project(code));
+        message.to_owned()
+    }
+}
+
+/// A path can resolve on macOS even when listing its contents requires folder access.
+pub(super) fn check_directory(path: &Path) -> Result<(), ReadError> {
+    fs::read_dir(path)?.next().transpose()?;
+    Ok(())
+}
+
+pub(super) fn check_granted_folder(root: &Path) -> Result<(), ReadError> {
+    if fs::canonicalize(root)? != root {
+        return Err(ReadError::Unavailable);
+    }
+    check_directory(root)
+}
+
 #[derive(Serialize)]
 pub(super) struct Excerpt {
     path: String,
@@ -92,14 +144,11 @@ fn visible(entry: &ignore::DirEntry) -> bool {
             .any(|s| name.contains(s))
 }
 
-pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, String> {
-    if !root.is_dir() || fs::canonicalize(root).ok().as_deref() != Some(root) {
-        return Err("The shared project moved or is unavailable. Select its folder again.".into());
-    }
+pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, ReadError> {
+    check_granted_folder(root)?;
     // Relative opens through this directory capability also confine files if a
     // path component changes between enumeration and open.
-    let directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())
-        .map_err(|_| "Couldn't open the shared project.")?;
+    let directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     let mut terms: Vec<_> = question
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| s.chars().count() >= 3)
@@ -195,13 +244,13 @@ pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, Stri
         }
         let mut best = Vec::new();
         for thread in threads {
-            best.extend(thread.join().map_err(|_| "Project scan stopped.")?);
+            best.extend(thread.join().map_err(|_| ReadError::ScanInterrupted)?);
         }
-        Ok::<_, String>(best)
+        Ok::<_, ReadError>(best)
     })?;
     keep_best(&mut best);
     if best.is_empty() {
-        return Err("No readable project text was found in the shared folder.".into());
+        return Err(ReadError::NoReadableText);
     }
     Ok(best.into_iter().map(|(_, excerpt)| excerpt).collect())
 }
@@ -270,6 +319,19 @@ fn best_excerpt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_an_empty_project_a_missing_folder_and_denied_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(check_granted_folder(&root).is_ok());
+        assert_eq!(retrieve(&root, "overview").err(), Some(ReadError::NoReadableText));
+        assert_eq!(check_granted_folder(&root.join("missing")), Err(ReadError::Unavailable));
+        assert_eq!(
+            ReadError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            ReadError::Denied
+        );
+    }
     #[test]
     fn reads_fresh_text_without_hidden_ignored_or_sensitive_files() {
         let tmp = tempfile::tempdir().unwrap();

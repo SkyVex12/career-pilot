@@ -5,7 +5,7 @@
   min-height: 0;
   height: var(--ov-notes-size, min(232px, 42vh));
   color: var(--ov-text);
-  background: rgb(var(--ov-panel) / var(--ov-alpha));
+  background: var(--ov-reading-surface);
 }
 
 .ov-notes-heading {

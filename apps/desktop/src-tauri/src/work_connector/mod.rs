@@ -4,7 +4,10 @@ mod context;
 pub(crate) mod direct;
 #[cfg(test)]
 mod flow_test;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod mac_store;
 mod pairing;
+pub(crate) use pairing::ProjectStorage;
 mod provider_error;
 mod relay;
 mod stream;
@@ -132,16 +135,17 @@ async fn owner(account: &AppState, wake: bool, local_setup: bool) -> Result<(Str
     let expected = revision(account, None)?;
     let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
     let marker = sign_in_marker(account, &origin)?;
-    let secrets = account.secrets.as_ref();
-    if let Some(key) = pairing::cached_owner(secrets, &marker)?
-        && (local_setup || key != marker)
-    {
-        return Ok((key, marker));
-    }
+    let secrets = account.project_store.as_ref();
+    let cached = pairing::cached_owner(secrets, &marker)?;
     if local_setup {
         // Explicit offline authorization is scoped to this persisted sign-in credential.
-        // This path makes no account, relay or enrollment requests.
-        return Ok((marker.clone(), marker));
+        // An inaccessible older account grant must keep its own slot.
+        return Ok((pairing::local_owner(secrets, &marker, cached)?, marker));
+    }
+    if let Some(key) = cached
+        && key != marker
+    {
+        return Ok((key, marker));
     }
     use copilot_client::auth::AuthError;
     let token = account.api_tokens()?.current().await.map_err(|err| match err {
@@ -188,7 +192,11 @@ pub(crate) async fn observed_account(account: &AppState, expected: u64, me: &ser
     let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
     if let Ok(key) = crate::local_recording::account_key(&origin, me) {
         let result = account.startup_credits.with_login(|active| {
-            if active == Some(expected) { c.verified_owner(account.secrets.as_ref(), &key) } else { Ok(()) }
+            if active == Some(expected) {
+                c.verified_owner(account.project_store.as_ref(), &key)
+            } else {
+                Ok(())
+            }
         });
         if let Err(error) = result {
             c.park(error);
@@ -200,6 +208,12 @@ pub(crate) async fn observed_account(account: &AppState, expected: u64, me: &ser
 
 impl Controller {
     fn park(&mut self, error: String) {
+        if self.parked.as_ref() != Some(&error) {
+            pairing::note_storage_failure(
+                &crate::support_reports::recorder_for_revision(self.login_revision),
+                &error,
+            );
+        }
         relay::notice(&self.notice, Some(&error));
         self.parked = Some(error);
     }
@@ -209,7 +223,7 @@ impl Controller {
             self.needs_resolution |= self.unverified_marker.is_some();
             relay::notice(&self.notice, None);
         }
-        if self.grant.is_none() {
+        if self.grant.as_ref().is_none_or(|g| !g.local_only && g.device_token.is_empty()) {
             self.loaded = false;
         }
     }
@@ -222,11 +236,7 @@ impl Controller {
         Ok(!self.loaded)
     }
 
-    fn verified_owner(
-        &mut self,
-        secrets: &dyn copilot_client::auth::SecretStore,
-        key: &str,
-    ) -> Result<(), String> {
+    fn verified_owner(&mut self, secrets: &dyn ProjectStorage, key: &str) -> Result<(), String> {
         let Some(marker) = &self.unverified_marker else { return Ok(()) };
         if pairing::cached_owner(secrets, marker)?.as_deref() != Some(key) {
             pairing::verified(secrets, marker, key)?;
@@ -270,7 +280,7 @@ impl Controller {
         login: watch::Receiver<()>,
         current: u64,
     ) -> Result<(), String> {
-        let store = account.secrets.as_ref();
+        let store = account.project_store.as_ref();
         let identity = pairing::saved_login(store, || {
             let environment = account.settings.lock().unwrap().environment;
             let signed_in = match environment {
@@ -285,6 +295,13 @@ impl Controller {
         })?;
         if let Some(identity) = identity {
             let known = pairing::cached_owner(store, &identity)?;
+            if known.as_ref() == Some(&identity)
+                && store.retired(&identity).map_err(pairing::storage_error)?
+            {
+                self.owner = Some(identity);
+                self.loaded = true;
+                return Ok(());
+            }
             let needs_resolution = known.is_none();
             let key = known.unwrap_or_else(|| identity.clone());
             let unverified = key == identity;
@@ -342,8 +359,8 @@ impl Controller {
             move || {
                 let account = notify_app.state::<AppState>();
                 let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
-                let _ = pairing::forget_legacy(account.secrets.as_ref(), &owner, &origin);
-                let _ = pairing::forget(account.secrets.as_ref(), &owner);
+                let _ = pairing::forget_legacy(account.project_store.as_ref(), &owner, &origin);
+                let _ = pairing::forget(account.project_store.as_ref(), &owner);
                 direct::cancel(&notify_app);
             },
         );
@@ -360,6 +377,15 @@ impl Controller {
         self.revoked = Arc::default();
         self.grant = Some(grant.clone());
         if grant.local_only {
+            return;
+        }
+        if grant.device_token.is_empty() {
+            relay::notice(
+                &self.notice,
+                Some(
+                    "Project access on this computer is ready. Remote sharing is paused because its saved credential is unavailable. Retry or reconnect to resume remote sharing.",
+                ),
+            );
             return;
         }
         let revoked = self.revoked.clone();
@@ -438,7 +464,7 @@ pub(crate) fn restore(app: AppHandle) {
                 match resolved {
                     Ok((key, login)) => {
                         let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
-                        let store = account.secrets.as_ref();
+                        let store = account.project_store.as_ref();
                         let result = account.startup_credits.with_login(|active| {
                             if active == Some(expected) {
                                 // Legacy LAN grants may identify a returning owner by the original login namespace.
@@ -487,6 +513,7 @@ pub(crate) fn resumed(app: &AppHandle) {
 }
 
 async fn validated_local(app: &AppHandle, account: &AppState, expected: u64) -> Result<Grant, String> {
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let state = app.state::<WorkConnector>();
     let mut c = state.controller.lock().await;
     c.load(account, state.login_changes.subscribe()).await?;
@@ -501,16 +528,10 @@ async fn validated_local(app: &AppHandle, account: &AppState, expected: u64) -> 
     let grant = c.grant.clone().ok_or("Choose a local project in Agents first.")?;
     drop(c);
     let path = grant.project_path.clone();
-    let same_folder = tokio::task::spawn_blocking(move || {
-        std::fs::canonicalize(&path).is_ok_and(|current| current == path && current.is_dir())
-    })
-    .await
-    .unwrap_or(false);
-    if !same_folder {
-        return Err(
-            "The authorized project folder moved or is unavailable. Choose it again in Agents.".into()
-        );
-    }
+    tokio::task::spawn_blocking(move || context::check_granted_folder(&path))
+        .await
+        .map_err(|_| "The project folder check stopped.")?
+        .map_err(|error| error.report(&diagnostics))?;
     Ok(grant)
 }
 
@@ -591,6 +612,7 @@ pub(crate) async fn work_connector_status(
     let mut c = state.controller.lock().await;
     if retry == Some(true) && revision(&account, None)? == expected {
         account.retry_saved_login();
+        account.project_store.retry_legacy();
         c.retry_restore();
         state.committed.send_replace(());
     }
@@ -617,16 +639,18 @@ pub(crate) async fn work_connector_choose_project(
             c.login_revision = expected;
         }
     }
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let (send, receive) = oneshot::channel();
     window.dialog().file().set_title("Choose the project CoRuby may read").pick_folder(move |chosen| {
         let _ = send.send(chosen);
     });
     let Some(chosen) = receive.await.map_err(|_| "Folder selection stopped.")? else { return Ok(None) };
     let path = chosen.into_path().map_err(|_| "Choose a local project folder.")?;
-    let root = std::fs::canonicalize(&path).map_err(|_| "Couldn't open this project.")?;
-    if !root.is_dir() || root.file_name().is_none() {
+    let root = std::fs::canonicalize(&path).map_err(|e| context::ReadError::from(e).report(&diagnostics))?;
+    if root.file_name().is_none() {
         return Err("Choose a project folder.".into());
     }
+    context::check_directory(&root).map_err(|error| error.report(&diagnostics))?;
     let display = path.to_str().ok_or("The selected folder path must be UTF-8.")?.to_string();
     let mut c = state.controller.lock().await;
     if revision(&account, None)? != expected || c.login_revision != expected {
@@ -655,6 +679,7 @@ pub(crate) async fn work_connector_enable(
     local_window(&window)?;
     let local_only = local_only.unwrap_or(false);
     let expected = revision(&account, account_scope.as_deref())?;
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let label = label.trim();
     if label.is_empty() || label.chars().count() > 120 {
         return Err("Enter a laptop name of up to 120 characters.".into());
@@ -684,10 +709,12 @@ pub(crate) async fn work_connector_enable(
     if c.grant.is_some() {
         return Err("Disconnect the current project before pairing another one.".into());
     }
-    let root = std::fs::canonicalize(project_path).map_err(|_| "Choose an available project folder.")?;
-    if c.selected.as_ref() != Some(&root) || !root.is_dir() {
+    let root =
+        std::fs::canonicalize(project_path).map_err(|e| context::ReadError::from(e).report(&diagnostics))?;
+    if c.selected.as_ref() != Some(&root) {
         return Err("Choose this project in the folder picker before connecting.".into());
     }
+    context::check_directory(&root).map_err(|error| error.report(&diagnostics))?;
     let project_label: String = root
         .file_name()
         .and_then(|s| s.to_str())
@@ -699,7 +726,10 @@ pub(crate) async fn work_connector_enable(
     if revision(&account, None)? != expected || c.login_revision != expected {
         return Err("Your sign-in changed. Choose the project again.".into());
     }
-    let (owner_namespace, login_alias) = owner(&account, !local_only, local_only).await?;
+    let (owner_namespace, login_alias) = owner(&account, !local_only, local_only)
+        .await
+        .map_err(String::from)
+        .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?;
     let http = relay::client(&account.client)?;
     let (enrolled, api_base, api) = if local_only {
         (relay::Enrollment { id: Uuid::new_v4(), device_token: String::new() }, String::new(), None)
@@ -757,8 +787,8 @@ pub(crate) async fn work_connector_enable(
         if active != Some(expected) {
             return Err("Your sign-in changed while pairing.".into());
         }
-        pairing::remember_owner(account.secrets.as_ref(), &login_alias, &grant.owner_namespace)?;
-        pairing::save(account.secrets.as_ref(), &grant)?;
+        pairing::remember_owner(account.project_store.as_ref(), &login_alias, &grant.owner_namespace)?;
+        pairing::save(account.project_store.as_ref(), &grant)?;
         c.unverified_marker =
             (local_only && grant.owner_namespace == login_alias).then_some(login_alias.clone());
         c.needs_resolution = false;
@@ -768,6 +798,7 @@ pub(crate) async fn work_connector_enable(
         Ok(())
     });
     if let Err(error) = saved {
+        pairing::note_storage_failure(&diagnostics, &error);
         if let Some(api) = api {
             let _ = api.delete(&format!("/work-connectors/{enrolled_id}")).await;
         }
@@ -789,6 +820,7 @@ pub(crate) async fn work_connector_update_settings(
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
     let expected = revision(&account, account_scope.as_deref())?;
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let mut c = state.controller.lock().await;
     c.load(&account, state.login_changes.subscribe()).await?;
     if revision(&account, None)? != expected || c.login_revision != expected {
@@ -812,7 +844,8 @@ pub(crate) async fn work_connector_update_settings(
         }
         let mut updated = g.clone();
         updated.settings = settings;
-        pairing::save(account.secrets.as_ref(), &updated)?;
+        pairing::save(account.project_store.as_ref(), &updated)
+            .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?;
         *g = updated;
         Ok(())
     })?;
@@ -833,7 +866,7 @@ fn paired_event(app: &AppHandle, revision: u64, id: Option<Uuid>) {
 pub(crate) fn account_deleted(account: &AppState, owner: &str, expected: u64) {
     let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
     let marker = sign_in_marker(account, &origin).ok();
-    let store = account.secrets.as_ref();
+    let store = account.project_store.as_ref();
     account.startup_credits.with_login(|active| {
         if let Err(error) = pairing::forget(store, owner) {
             tracing::warn!("Could not remove the deleted account's project grant: {error}");
@@ -858,28 +891,72 @@ pub(crate) async fn work_connector_disable(
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
     let expected = revision(&account, account_scope.as_deref())?;
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let mut c = state.controller.lock().await;
-    c.load(&account, state.login_changes.subscribe()).await?;
+    let restored = c.load(&account, state.login_changes.subscribe()).await;
     if revision(&account, None)? != expected || c.login_revision != expected {
         return Err("Your sign-in changed. Reopen project settings.".into());
     }
-    let Some(key) = c.owner.clone() else {
-        return Ok(c.status());
-    };
     let grant = c.grant.clone();
     let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
-    pairing::forget_legacy(account.secrets.as_ref(), &key, &origin)?;
-    pairing::forget(account.secrets.as_ref(), &key)?;
+    let store = account.project_store.as_ref();
+    #[cfg(target_os = "macos")]
+    let (key, marker) = {
+        let marker = sign_in_marker(&account, &origin).ok();
+        let key = match (&c.owner, &marker) {
+            (None, Some(login)) => {
+                // A damaged grant can only be cleared through this login's own alias or marker.
+                Some(
+                    pairing::cached_owner(store, login)
+                        .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?
+                        .unwrap_or_else(|| login.clone()),
+                )
+            }
+            (current, _) => current.clone(),
+        };
+        (key, marker)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let key = c.owner.clone();
+    let Some(key) = key else {
+        restored?;
+        return Ok(c.status());
+    };
+    let cleaned = account
+        .startup_credits
+        .with_login(|active| {
+            if active != Some(expected) {
+                return Err("Your sign-in changed. Reopen project settings.".into());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                pairing::disconnect(store, &key, &origin, marker.as_deref())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Stores without persistent tombstones must clear the legacy fallback first.
+                pairing::forget_legacy(store, &key, &origin)?;
+                pairing::forget(store, &key)?;
+                Ok::<bool, String>(true)
+            }
+        })
+        .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?;
     direct::cancel(&app);
     c.suspend().await;
     c.loaded = true;
+    if !cleaned {
+        relay::notice(
+            &c.notice,
+            Some("Disconnected locally. Some older project settings could not be removed."),
+        );
+    }
     if let Some(g) = grant
         && !g.local_only
     {
         let result = match account.api(&app, false).await {
             Ok(api)
-                if revision(&account, None)? == expected
-                    && relay::api_base(api.base_url())? == g.api_base =>
+                if revision(&account, None) == Ok(expected)
+                    && relay::api_base(api.base_url()).is_ok_and(|url| url == g.api_base) =>
             {
                 api.with_profile(None)
                     .delete(&format!("/work-connectors/{}", g.id))

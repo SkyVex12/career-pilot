@@ -1,8 +1,7 @@
 /* The overlay (Overlay.tsx) and History's replay of a call, drawn the same way. Always dark: it
    floats over whatever is on screen. Tokens only (ui/tokens.css, the --ov-* set).
-   Opacity: --ov-alpha (the setting, 0.1 to 1) fades the window's background only; all text
-   stays opaque, and each answer card keeps a backing of at least 62%, so it stays readable over light
-   content (docs/design/ui-proposal.md, "Overlay rules", 4). Type: --ov-scale (A-/A+) multiplies
+   The floating background follows the saved opacity. Text and controls have a separate backing
+   so content behind the native window cannot obscure them. Type: --ov-scale (A-/A+) multiplies
    every size through calc(), so wrapping is computed at the real size; nothing is under 12 px. */
 
 html[data-window="overlay"],
@@ -30,6 +29,7 @@ html[data-window="overlay"] #root {
 
 .ov {
   --ov-alpha: 1;
+  --ov-reading-surface: rgb(var(--ov-panel));
   --ov-scale: 1;
 }
 /* The sizes are computed where the text scale is set (each layout's body), so A-/A+ apply. */
@@ -431,7 +431,7 @@ html[data-window="overlay"] #root {
   padding: var(--space-4) var(--space-3);
   border-radius: var(--radius-md);
   /* Its own backing: readable over light content however low the opacity setting goes. */
-  background: rgb(var(--ov-panel) / max(0.62, var(--ov-alpha)));
+  background: var(--ov-reading-surface);
 }
 .ov-cards > li + li .card,
 .ov-flow > li + li > .card {
@@ -1196,6 +1196,19 @@ html[data-window="overlay"] #root {
 .ov-pane-transcript .ov-pane-body { padding: 8px 16px 16px; }
 .ov-cards { gap: 0; }
 .ov .card, .ov .card.is-now, .ov .card.is-earlier { padding: 16px 24px; margin: 0; border: 0; border-bottom: 1px solid var(--ov-line); border-radius: 0; box-shadow: none; background: transparent; }
+/* A clear floating window leaves only its unoccupied areas see-through. */
+html[data-window="overlay"] .ov :is(.card, .ov-head, .ov-toolbar, .ov-sharing-status, .ov-answer-head, .ov-pane-head,
+  .ov-clickthrough, .ov-guest, .ov-guest-footer, .ov-notes-account, .ov-shared-screen-panel, .ov-composer,
+  .tx, .ov-flow .msg, .ov-empty, .mock-transcript-empty, .mock-prompt .ov-pane-body, .mock-footer) {
+  background-color: var(--ov-reading-surface);
+}
+html[data-window="overlay"] .ov :is(.ov-empty, .mock-transcript-empty) {
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+}
 .ov .question { font-weight: 400; color: var(--ov-text-2); padding-bottom: 8px; border-bottom: 1px solid var(--ov-line); }
 .ov .points, .ov .points p, .ov .points li { color: var(--ov-text); }
 .ov .tx .line { padding: 8px 0; border: 0; border-bottom: 1px solid var(--ov-line); }
@@ -1205,7 +1218,8 @@ html[data-window="overlay"] #root {
 .ov .copy { color: var(--ov-text-2); }
 .ov .ov-jump-top { background: var(--action); color: var(--on-action); }
 .ov .ov-ask { gap: 8px; padding: 8px 16px; flex: none; }
-.ov .ov-ask-input { min-width: 0; min-height: 32px; flex-basis: 100px; border-color: var(--ov-line); background: rgb(var(--surface-2-rgb) / var(--ov-alpha)); }
+.ov .ov-ask-input { min-width: 0; min-height: 32px; flex-basis: 100px; border-color: var(--ov-line); background: var(--surface-2); }
+.ov .ov-ask-input:disabled { opacity: 1; color: var(--ov-text-3); }
 .ov .ov-ask-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 32px; border-color: var(--ov-line); font-weight: 400; }
 .ov .ov-ask > .ov-ask-btn { min-height: 32px; padding: 0 12px; background: var(--action); border-color: var(--action); color: var(--on-action); }
 .ov .ov-coding { border: 0; padding: 16px; }

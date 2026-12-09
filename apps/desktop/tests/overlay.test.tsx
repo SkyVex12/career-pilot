@@ -359,7 +359,7 @@ describe("the overlay's frame", () => {
     const gear = screen.getByRole("button", { name: "Quick settings" });
     await userEvent.click(gear);
     const menu = screen.getByRole("dialog", { name: "Quick settings" });
-    expect(within(menu).getByRole("slider", { name: /Transparency/ })).toHaveFocus();
+    expect(within(menu).getByRole("slider", { name: "Floating window transparency" })).toHaveFocus();
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Quick settings" })).not.toBeInTheDocument();
     expect(gear).toHaveFocus();

@@ -64,9 +64,9 @@ Leaving Past calls closes the open detail, so returning shows the list. Leaving 
 
 ## Shared window settings
 
-Main and overlay use one set of Transparency, Keep on top, Click-through, Stealth, Text size, and Answer format preferences. A change in either quick-settings panel updates the other window even while it is hidden. Text size also applies to workspace typography and History replay; answer-format changes update Customize and live suggestions.
+Main and overlay use one set of floating window transparency, Keep on top, Click-through, Stealth, Text size, and Answer format preferences. A change in either quick-settings panel updates the other window even while it is hidden. Text size also applies to workspace typography and History replay; answer-format changes update Customize and live suggestions.
 
-The transparency slider moves from clear on the left (10% opacity / 90% transparency) to solid on the right. Show Clear and Solid endpoints without a numeric readout. Text stays opaque. Save opacity once for both windows, migrating the last overlay monitor’s value for existing installs; moving monitors never changes it. Geometry and compact view remain specific to each window.
+The transparency slider moves from clear on the left (10% opacity / 90% transparency) to solid on the right. Show Clear and Solid endpoints without a numeric readout. The full workspace stays solid. The overlay shows the desktop in its unoccupied space, with independent backings behind text and controls. The compact toolbar also has a readable backing, and the dot uses the selected transparency. Save the floating opacity once, migrating the last overlay monitor’s value for existing installs; moving monitors never changes it. Geometry and compact view remain specific to each window.
 
 Keep on top applies to both native windows and survives restart. Click-through is shared for the current app run, with one recovery shortcut for both windows. Consent prompts temporarily remain interactive and on top without changing those preferences. Native failures are reported; unsuccessful on-top changes roll back both windows.
 
