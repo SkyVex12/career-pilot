@@ -49,14 +49,15 @@ const Credits = lazy(() => import("./Credits").then(m => ({ default: m.Credits }
 const SettingsScreen = lazy(() => import("./SettingsScreen").then((m) => ({ default: m.SettingsScreen })));
 const DebugPanel = lazy(() => import("./Debug").then((m) => ({ default: m.DebugPanel })));
 
-export function useWorkspaceWindowOpacity() {
+/** Only the shaped compact control floats over the desktop. The full workspace uses a solid surface. */
+export function useCompactWindowOpacity() {
   useEffect(() => {
     if (!inTauri) return;
     let disposed = false;
     let revision = 0;
     let unlisten: (() => void) | undefined;
     const apply = (opacity: number) => {
-      if (!disposed && Number.isFinite(opacity)) document.documentElement.style.setProperty("--workspace-opacity", String(Math.max(0.1, Math.min(1, opacity))));
+      if (!disposed && Number.isFinite(opacity)) document.documentElement.style.setProperty("--compact-opacity", String(Math.max(0.1, Math.min(1, opacity))));
     };
     const load = async () => {
       try {
@@ -70,12 +71,12 @@ export function useWorkspaceWindowOpacity() {
       } catch { /* Keep the readable default until the next preference change. */ }
     };
     void load();
-    return () => { disposed = true; unlisten?.(); document.documentElement.style.removeProperty("--workspace-opacity"); };
+    return () => { disposed = true; unlisten?.(); document.documentElement.style.removeProperty("--compact-opacity"); };
   }, []);
 }
 
 export default function App({ settingsStore }: { settingsStore?: ReturnType<typeof createWorkspaceSettings> } = {}) {
-  useWorkspaceWindowOpacity();
+  useCompactWindowOpacity();
   const { textScale, stepText } = useViewPrefs();
   useTextScaleKeys(stepText);
   useEffect(() => {

@@ -2,6 +2,16 @@
 (() => {
   const signedIn = new URLSearchParams(location.search).get("account") === "signed-in";
   const account = "layout-user";
+  const reading = new URLSearchParams(location.search).has("reading");
+  let floatingOpacity = 0.1;
+  const readingEvents = [
+    { kind: "connection", state: { state: "live", session_id: "fixture-session", resumed: false } },
+    ...[
+      { type: "transcript.final", channel: "them", seg_id: 1, text: "Which update went out?", start_ms: 0, end_ms: 900 },
+      { type: "question.detected", question_id: "q1", text: "Which update went out?", question_type: "other", confidence: 1, speculative: false },
+      { type: "answer.delta", question_id: "q1", pass: "fast", text: "The calendar update shipped." },
+    ].map((message, i) => ({ kind: "server", message: { ...message, seq: i + 1 } })),
+  ].map((event, n) => ({ event, n }));
   const settings = {
     environment: "cloud", cloud_api_url: "https://layout.example.test/v1",
     profile: null, layouts: {}, display_name: "CoRuby", coding_mode: "interview",
@@ -41,8 +51,10 @@
         case "plugin:window|is_focused":
         case "plugin:window|is_resizable":
         case "set_compact_window_shape": return true;
-        case "snapshot": return [[], false, 0];
-        case "overlay_prefs": return { opacity: 1, compact: false, click_through: false, on_top: true, hotkeys: {} };
+        case "snapshot": return reading ? [readingEvents, true, readingEvents.length] : [[], false, 0];
+        case "window_prefs":
+        case "overlay_prefs": return { opacity: floatingOpacity, compact: false, click_through: false, on_top: true, hotkeys: {} };
+        case "set_overlay_opacity": floatingOpacity = args.value; return null;
         case "coding_shots": return [];
         case "get_settings": return settingsView;
         case "get_audio_permissions": return { microphone: "granted", system_audio: "granted" };
@@ -67,6 +79,13 @@
     }
     throw new Error("Timed out waiting for " + selector + ". Visible UI: " + document.body.innerText.slice(0, 350));
   }
+  // Resolve computed CSS colors through the engine, including its CSS Color 4 serializations.
+  const alpha = element => {
+    const pixel = document.createElement("canvas").getContext("2d");
+    pixel.fillStyle = getComputedStyle(element).backgroundColor;
+    pixel.fillRect(0, 0, 1, 1);
+    return pixel.getImageData(0, 0, 1, 1).data[3] / 255;
+  };
   const rect = element => {
     const { left, right, top, bottom, width, height } = element.getBoundingClientRect();
     return { left, right, top, bottom, width, height };
@@ -147,9 +166,9 @@
           await waitFor(field + " .device-status.is-bad");
         }
       }
-      if (["agents", "history", "settings"].includes(stage)) {
+      if (["calendar", "agents", "history", "settings"].includes(stage)) {
         (await waitFor('[data-destination="' + stage + '"]')).click();
-        const selector = { agents: ".agents-workspace [role=tablist]", history: '[data-tour="history-filters"]', settings: "[data-tour-replay]" }[stage];
+        const selector = { calendar: '[data-tour="calendar-tools"]', agents: ".agents-workspace [role=tablist]", history: '[data-tour="history-filters"]', settings: "[data-tour-replay]" }[stage];
         await waitFor('.desktop-workspace[data-page="' + stage + '"] ' + selector);
       }
       if (stage === "support") {
@@ -183,6 +202,7 @@
         await waitFor(".ui-menu [role=menuitem]");
       }
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      check(alpha(visible(".desktop-workspace")) === 1, "The full workspace is translucent at Clear");
       const header = get("header", ".workspace-card-header");
       const body = get("body", ".workspace-card-body");
       const version = get("version", ".workspace-version");
@@ -257,17 +277,51 @@
       await measure("composer", ".ov-composer");
       await measure("status", ".ov-head-status");
       await measure("actions", ".ov-window-actions");
-      const idle = await measure("empty", ".ov-pane-answers .ov-empty");
-      if (!idle.textContent.includes("No session running")) problems.push("Idle session message is missing");
+      const surface = await waitFor(".ov", el => el.style.getPropertyValue("--ov-alpha") === "0.1");
+      if (Math.abs(alpha(surface) - 0.1) > 0.01) problems.push("Clear did not preserve open-space transparency");
+      for (const selector of [".ov-head", ".ov-composer", ".ov-ask-input", ".ov-pane-head",
+        ...(reading ? [".card.is-now", ".tx"] : [".ov-pane-answers .ov-empty"])]) {
+        const element = await waitFor(selector);
+        if (alpha(element) !== 1 || getComputedStyle(element).opacity !== "1") {
+          problems.push("Unreadable surface at Clear: " + selector);
+        }
+      }
+      if (reading) {
+        if (!(await waitFor(".card.is-now")).textContent.includes("The calendar update shipped.")) problems.push("Answer is missing");
+      } else {
+        const idle = await measure("empty", ".ov-pane-answers .ov-empty");
+        if (!idle.textContent.includes("No session running")) problems.push("Idle session message is missing");
+      }
       if (bounds.header.bottom > bounds.body.top + 1 || bounds.body.bottom > bounds.composer.top + 1) {
         problems.push("Overlay header, conversation and composer overlap");
       }
       if (bounds.status.right > bounds.actions.left + 1) problems.push("Window controls overlap the call status");
+      const record = await measure("recordAction", ".ov-recording-primary");
+      const options = await measure("recordOptions", ".ov-recording-arrow");
+      const recordBox = bounds.recordAction, optionsBox = bounds.recordOptions;
+      if (Math.abs(recordBox.top - optionsBox.top) > 1 || Math.abs(recordBox.bottom - optionsBox.bottom) > 1 ||
+          Math.abs(recordBox.right - optionsBox.left) > 1) {
+        problems.push("The recording buttons do not share aligned adjoining edges");
+      }
+      const actionPaint = getComputedStyle(record), optionsPaint = getComputedStyle(options);
+      if (actionPaint.backgroundColor !== optionsPaint.backgroundColor || actionPaint.color !== optionsPaint.color) {
+        problems.push("The recording options button does not match the recording action");
+      }
       const gear = await measure("settingsButton", 'button[aria-label="Quick settings"]');
       gear.click();
       await waitFor('.ov-quick-settings[data-rd-open="true"]');
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       await measure("settingsDialog", ".ov-quick-settings");
+      const slider = await waitFor('.ov-quick-settings input[type="range"]');
+      for (const value of [100, 10]) {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(slider, String(value));
+        slider.dispatchEvent(new Event("input", { bubbles: true }));
+        await waitFor(".ov", el => el.style.getPropertyValue("--ov-alpha") === String(value / 100));
+        if (Math.abs(alpha(surface) - value / 100) > 0.01 || floatingOpacity !== value / 100) {
+          problems.push("The transparency slider or saved floating background did not reach " + value);
+        }
+        if (alpha(document.querySelector(".ov-ask-input")) !== 1) problems.push("The composer followed the background slider");
+      }
       const closeButton = await measure("closeSettings", 'button[aria-label="Close quick settings"]');
       closeButton.click();
       if (gear.getAttribute("aria-expanded") === "true") {
@@ -275,7 +329,7 @@
         if (gear.getAttribute("aria-expanded") === "true") problems.push("Quick settings stayed open");
       }
     } catch (error) { problems.push(String(error)); }
-    return { stage: "overlay", viewport: [innerWidth, innerHeight], bounds, problems };
+    return { stage: reading ? "overlay-reading" : "overlay", viewport: [innerWidth, innerHeight], bounds, problems };
   };
 
 })();

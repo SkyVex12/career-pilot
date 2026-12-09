@@ -230,7 +230,7 @@ describe("the approved overlay interactions", () => {
     start();
     await screen.findByRole("article");
     await userEvent.click(screen.getByRole("button", { name: "Quick settings" }));
-    const slider = screen.getByRole("slider", { name: "Transparency" });
+    const slider = screen.getByRole("slider", { name: "Floating window transparency" });
     expect(slider).toHaveFocus();
     await act(() => emit("copilot://event", server({ type: "transcript.final", channel: "them", seg_id: 1, text: "Tell me more.", start_ms: 1500, end_ms: 2200 })));
     expect(await screen.findByText("Tell me more.")).toBeVisible();

@@ -1,18 +1,49 @@
-.ov-recording-controls { display: inline-flex; align-self: center; align-items: center; flex: none; }
-.ov-recording-controls .ov-recording-primary {
-  width: auto; min-width: 30px; height: 32px; padding: 0 5px;
-  border-top-right-radius: 0; border-bottom-right-radius: 0;
+.ov-recording-controls {
+  display: inline-flex;
+  flex: none;
+  align-self: center;
+  align-items: stretch;
+  min-height: 32px;
+  border: 1px solid var(--ov-line);
+  border-radius: var(--radius-sm);
+  background: rgb(var(--ov-panel));
 }
-.ov-recording-controls .ov-recording-arrow {
-  position: relative; width: 24px; height: 32px;
-  border-top-left-radius: 0; border-bottom-left-radius: 0;
+.ov-recording-controls > .ui-icon-btn {
+  height: auto;
+  min-height: 30px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ov-text-2);
 }
-.ov-recording-arrow::before {
-  content: ""; position: absolute; inset-inline-start: 0; top: 8px; bottom: 8px;
-  width: 1px; background: var(--ov-line);
+.ov-recording-controls > .ov-recording-primary {
+  width: auto;
+  min-width: 30px;
+  padding-inline: 6px;
+  border-start-start-radius: calc(var(--radius-sm) - 1px);
+  border-end-start-radius: calc(var(--radius-sm) - 1px);
 }
-.ov-recording-arrow[aria-expanded="true"] { background: var(--surface-2); color: var(--text); }
-.ov-recording-time { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; font-size: 12px; }
+.ov-recording-controls > .ov-recording-arrow {
+  width: 24px;
+  border-inline-start: 1px solid var(--ov-line);
+  border-start-end-radius: calc(var(--radius-sm) - 1px);
+  border-end-end-radius: calc(var(--radius-sm) - 1px);
+}
+.ov-recording-controls > .ui-icon-btn > span { display: inline-flex; align-items: center; }
+.ov-recording-controls > .ui-icon-btn:hover:not(:disabled),
+.ov-recording-controls > .ov-recording-arrow[aria-expanded="true"] {
+  background: var(--ov-raise);
+  color: var(--ov-text);
+}
+.ov-recording-controls > .ui-icon-btn:focus-visible {
+  outline: 2px solid var(--ov-fast);
+  outline-offset: -2px;
+}
+.ov-recording-controls > .ui-icon-btn:disabled {
+  opacity: 1;
+  color: var(--ov-text-3);
+}
+.ov-recording-time { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 12px; }
 .ov-recording-stop-mark { flex: none; height: 9px; width: 9px; background: var(--danger); border-radius: 2px; }
 .ov-rec-notice {
   display: flex; align-items: center; justify-content: space-between; gap: 6px; order: 1;
