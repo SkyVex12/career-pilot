@@ -48,10 +48,9 @@ mod share_packet_tests {
         let packet = frame_packet(513, 1920, 1080, 2_500, 4_000, &jpeg).unwrap();
         assert_eq!(packet.len(), HEADER_BYTES + jpeg.len());
         assert_eq!(u64::from_le_bytes(packet[..8].try_into().unwrap()), 513);
-        let numbers: Vec<_> = packet[8..HEADER_BYTES]
-            .chunks_exact(4)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
-            .collect();
+        let (fields, remainder) = packet[8..HEADER_BYTES].as_chunks::<4>();
+        assert!(remainder.is_empty());
+        let numbers: Vec<_> = fields.iter().copied().map(u32::from_le_bytes).collect();
         assert_eq!(numbers, [1920, 1080, 2_500, 4_000]);
         assert_eq!(packet[HEADER_BYTES..], jpeg);
         assert!(frame_packet(1, 1920, 1080, 0, 0, &[]).is_err());
