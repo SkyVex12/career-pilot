@@ -861,6 +861,7 @@ async fn audio_check(
     mic_device: Option<String>,
     output_device: Option<String>,
     part: Option<String>,
+    choose_audio_source: Option<bool>,
 ) -> Res<check::AudioCheck> {
     let _starting = state.begin_start()?;
     // Settings tests each device on its own row: "mic" only listens, "call" only plays the
@@ -871,10 +872,21 @@ async fn audio_check(
         _ => (AUDIO_CHECK_SPEAK, true),
     };
     tauri::async_runtime::spawn_blocking(move || {
-        run_audio_check(&app, mic_device, output_device, speak, play)
+        run_audio_check(&app, mic_device, output_device, speak, play, choose_audio_source.unwrap_or(false))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn configure_capture(source: DeviceSource, choose_audio_source: bool) -> Res<DeviceSource> {
+    #[cfg(target_os = "macos")]
+    return Ok(source.with_source_picker(choose_audio_source));
+    #[cfg(not(target_os = "macos"))]
+    if choose_audio_source {
+        Err("The system audio source picker is available on macOS.".into())
+    } else {
+        Ok(source)
+    }
 }
 
 fn run_audio_check(
@@ -883,12 +895,14 @@ fn run_audio_check(
     output: Option<String>,
     speak: Duration,
     play: bool,
+    choose_audio_source: bool,
 ) -> Res<check::AudioCheck> {
     let (tx, rx) = std::sync::mpsc::sync_channel(512);
     #[cfg(target_os = "macos")]
-    let mut source = DeviceSource::for_check(mic, output.clone(), !speak.is_zero(), play);
+    let source = DeviceSource::for_check(mic, output.clone(), !speak.is_zero(), play);
     #[cfg(not(target_os = "macos"))]
-    let mut source = DeviceSource::new(mic, output.clone());
+    let source = DeviceSource::new(mic, output.clone());
+    let mut source = configure_capture(source, choose_audio_source)?;
     source.start(tx).map_err(|e| e.to_string())?;
     let mut result = check::Check::new();
     let started = Instant::now();
@@ -1494,6 +1508,8 @@ struct StartRequest {
     material_ids: Vec<Uuid>,
     platform: String,
     store_transcript: bool,
+    #[serde(default)]
+    choose_audio_source: bool,
     /// The Session tab's detailed-answer style; absent from older windows.
     #[serde(default)]
     answer_style: Option<AnswerStyle>,
@@ -1556,6 +1572,8 @@ struct OpenRequest {
     me_audio: bool,
     /// How long the call has been running, to continue its capture clock.
     elapsed_ms: u64,
+    #[serde(default)]
+    choose_audio_source: bool,
     /// An online test with no call: no audio is opened here either.
     #[serde(default)]
     no_call: bool,
@@ -1588,6 +1606,7 @@ async fn open_session(app: AppHandle, state: State<'_, AppState>, request: OpenR
         answer_style: None,
         response_length: None,
         no_call: request.no_call,
+        choose_audio_source: request.choose_audio_source,
     };
     launch(app, state, start, Some(adopt)).await
 }
@@ -1739,7 +1758,8 @@ async fn launch(
             let source: Box<dyn AudioSource> = if request.no_call {
                 Box::new(SilentSource)
             } else {
-                Box::new(DeviceSource::new(settings.mic_device.clone(), settings.output_device.clone()))
+                let source = DeviceSource::new(settings.mic_device.clone(), settings.output_device.clone());
+                Box::new(configure_capture(source, request.choose_audio_source)?)
             };
             (source, audio_preferences::echo_canceller(settings.echo_cancellation))
         };

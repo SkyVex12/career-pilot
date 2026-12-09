@@ -94,6 +94,9 @@ export function verifyApp(app, info, expectedVersion) {
   if (expectedVersion && info.CFBundleShortVersionString !== expectedVersion) {
     fail(`The Mac app version ${info.CFBundleShortVersionString} differs from the planned version ${expectedVersion}`);
   }
+  for (const key of ["NSAudioCaptureUsageDescription", "NSMicrophoneUsageDescription", "NSScreenCaptureUsageDescription"]) {
+    if (typeof info[key] !== "string" || !info[key].trim()) fail(`The Mac app is missing ${key}`);
+  }
   if (versionNumber(info.LSMinimumSystemVersion) !== versionNumber(MINIMUM)) fail(`Info.plist must require macOS ${MINIMUM}`);
   const executable = info.CFBundleExecutable;
   if (typeof executable !== "string" || !executable || basename(executable) !== executable || /[\\/]/.test(executable)) fail("Invalid app executable name");

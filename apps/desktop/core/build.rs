@@ -1,6 +1,7 @@
 //! Compile the Ventura-compatible audio bridge only for Mac targets.
 fn main() {
     println!("cargo:rerun-if-changed=native/audio.m");
+    println!("cargo:rerun-if-changed=native/audio-picker.h");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;

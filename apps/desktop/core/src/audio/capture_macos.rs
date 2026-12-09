@@ -1,6 +1,5 @@
-//! Ventura-compatible capture. ScreenCaptureKit supplies system audio; AudioQueue opens
-//! the selected microphone and plays the audio-check tone on the selected output UID.
-//! The system mix includes this app, matching the previous loopback/tone behavior.
+//! The native bridge captures the system mix and uses AudioQueue for the selected
+//! microphone and playback device. The system mix includes the app's test tone.
 
 use super::SAMPLE_RATE;
 use super::resample::Resampler;
@@ -62,6 +61,14 @@ mod native {
         fn copilot_audio_devices(output: bool) -> *mut c_char;
         fn copilot_audio_free(value: *mut c_char);
         fn copilot_audio_start(
+            microphone_uid: *const c_char,
+            system_audio: bool,
+            context: *mut c_void,
+            samples: unsafe extern "C" fn(*mut c_void, bool, *const f32, usize, u32, u16),
+            error: unsafe extern "C" fn(*mut c_void, *const c_char),
+            failure: *mut *mut c_char,
+        ) -> *mut c_void;
+        fn copilot_audio_start_with_picker(
             microphone_uid: *const c_char,
             system_audio: bool,
             context: *mut c_void,
@@ -228,6 +235,7 @@ mod native {
         fn start(
             microphone: Option<&DeviceInfo>,
             system_audio: bool,
+            choose_audio_source: bool,
             tx: SyncSender<Packet>,
             errors: Arc<Mutex<Option<String>>>,
         ) -> Result<Self, CaptureError> {
@@ -240,8 +248,10 @@ mod native {
             let mut failure = std::ptr::null_mut();
             // SAFETY: the box stays at a stable address until the native stop has drained
             // callbacks. A failed start also drains callbacks before returning NULL.
+            let start =
+                if choose_audio_source { copilot_audio_start_with_picker } else { copilot_audio_start };
             let handle = unsafe {
-                copilot_audio_start(
+                start(
                     uid.as_ref().map_or(std::ptr::null(), |uid| uid.as_ptr()),
                     system_audio,
                     (&mut *callbacks as *mut Callbacks).cast(),
@@ -272,6 +282,7 @@ mod native {
         changed_output: Option<bool>,
         microphone: bool,
         system_audio: bool,
+        choose_audio_source: bool,
         handle: Option<(JoinHandle<()>, SyncSender<()>)>,
         pub errors: Arc<Mutex<Option<String>>>,
     }
@@ -293,9 +304,16 @@ mod native {
                 changed_output: None,
                 microphone,
                 system_audio,
+                choose_audio_source: false,
                 handle: None,
                 errors: Arc::new(Mutex::new(None)),
             }
+        }
+
+        /// Only the next explicit capture may present the macOS display picker.
+        pub fn with_source_picker(mut self, requested: bool) -> Self {
+            self.choose_audio_source = requested && self.system_audio;
+            self
         }
 
         /// The endpoint the user just chose must still be available at handoff.
@@ -310,6 +328,7 @@ mod native {
             self.stop();
             let (mic, output, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
             let changed_output = self.changed_output;
+            let choose_audio_source = std::mem::take(&mut self.choose_audio_source);
             let (microphone, system_audio) = (self.microphone, self.system_audio);
             if let Ok(mut slot) = errors.lock() {
                 *slot = None;
@@ -335,7 +354,7 @@ mod native {
                         } else {
                             None
                         };
-                        NativeCapture::start(mic.as_ref(), system_audio, tx, errors)
+                        NativeCapture::start(mic.as_ref(), system_audio, choose_audio_source, tx, errors)
                     })();
                     match capture {
                         Ok(capture) => {

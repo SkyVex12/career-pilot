@@ -142,12 +142,17 @@ jobs:
           done
       - name: Check Core Audio device data and independent input and output access
         run: |
-          xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 apps/desktop/core/native/audio-checks.m \
-            -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio \
-            -framework CoreMedia -framework CoreGraphics -framework ScreenCaptureKit -o "$RUNNER_TEMP/audio-checks"
-          "$RUNNER_TEMP/audio-checks"
+          for check in audio-checks audio-picker-checks; do
+            xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 "apps/desktop/core/native/$check.m" \
+              -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio \
+              -framework CoreMedia -framework CoreGraphics -framework ScreenCaptureKit -o "$RUNNER_TEMP/$check"
+            "$RUNNER_TEMP/$check"
+          done
       - name: Native Rust tests (also compiles the Apple bridges)
         run: cargo test -p copilot-client -p copilot-desktop --lib --locked
+      - name: Check a generated tone through native system audio when the runner permits capture
+        timeout-minutes: 5
+        run: python3 apps/desktop/scripts/macos-audio-smoke.py
       - name: Check repeated login reads against the macOS Keychain
         timeout-minutes: 5
         run: python3 apps/desktop/scripts/macos-lifecycle-keychain.py --login-reads

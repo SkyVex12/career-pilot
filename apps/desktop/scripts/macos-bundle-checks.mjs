@@ -54,7 +54,11 @@ function fixture(t) {
   const app = join(dir, "Copilot Desktop.app");
   mkdirSync(join(app, "Contents/MacOS"), { recursive: true });
   writeFileSync(join(app, "Contents/MacOS/copilot-desktop"), universal());
-  const info = { LSMinimumSystemVersion: "13.0", CFBundleExecutable: "copilot-desktop", CFBundleShortVersionString: "1.2.3" };
+  const info = {
+    LSMinimumSystemVersion: "13.0", CFBundleExecutable: "copilot-desktop", CFBundleShortVersionString: "1.2.3",
+    NSAudioCaptureUsageDescription: "Session audio", NSMicrophoneUsageDescription: "Microphone",
+    NSScreenCaptureUsageDescription: "Screen sharing",
+  };
   const dmg = join(dir, "Copilot Desktop_1.2.3_universal.dmg");
   writeFileSync(dmg, "verified Universal disk image");
   return { dir, app, info, dmg };
@@ -84,6 +88,7 @@ test("verifies all bundled native images and rejects a newer or single-architect
   const library = join(app, "Contents/Frameworks/runtime.dylib");
   writeFileSync(library, universal([image("aarch64", 12 << 16), image("x86_64", 12 << 16)]));
   assert.equal(verifyApp(app, info).images.length, 2);
+  assert.throws(() => verifyApp(app, { ...info, NSAudioCaptureUsageDescription: "" }), /NSAudioCaptureUsageDescription/);
   writeFileSync(library, universal([image("aarch64"), image("x86_64", (13 << 16) + 256)]));
   assert.throws(() => verifyApp(app, info), /requires macOS 13.1.0/);
   writeFileSync(library, image("aarch64"));

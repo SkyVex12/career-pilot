@@ -27,9 +27,15 @@ int copilot_audio_microphone_authorization(void) {
 }
 bool copilot_audio_system_preflight(void) { return CGPreflightScreenCaptureAccess(); }
 
+static NSString *AudioConsentDenied(void) {
+    if (@available(macOS 14.0, *)) {
+        return @"macos_audio_permission:system_audio macos_audio_picker:system_audio macOS declined system audio capture for CoRuby.";
+    }
+    return @"macos_audio_permission:system_audio macOS declined audio recording. In recording settings, select the Copilot Desktop app in Applications. If it is already enabled, quit and reopen that copy.";
+}
 static NSString *SystemAudioFailure(NSString *operation, NSError *problem) {
     if ([problem.domain isEqualToString:SCStreamErrorDomain] && problem.code == SCStreamErrorUserDeclined)
-        return @"macos_audio_permission:system_audio Allow CoRuby to record system audio in System Settings, then try again.";
+        return AudioConsentDenied();
     return problem ? [NSString stringWithFormat:@"%@: %@", operation, problem.localizedDescription] : operation;
 }
 static NSString *Status(NSString *operation, OSStatus status) {
@@ -93,11 +99,13 @@ char *copilot_audio_devices(bool output) {
 }
 void copilot_audio_free(char *value) { free(value); }
 
+@class CoRubyAudioPicker;
 @interface CopilotAudio : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (atomic, assign) BOOL active;
 @property (strong) dispatch_queue_t queue;
 @property (strong) dispatch_source_t monitor;
 @property (strong) SCStream *stream;
+@property (strong) CoRubyAudioPicker *picker API_AVAILABLE(macos(14.0));
 @property AudioQueueRef microphone;
 @property void *context;
 @property SamplesFn samples;
@@ -163,6 +171,8 @@ void copilot_audio_free(char *value) { free(value); }
 }
 @end
 
+#import "audio-picker.h"
+
 // Poll on the callback queue: a device can disappear without producing another buffer.
 // The weak capture avoids a timer/owner cycle; Stop drains this queue before disposal.
 static BOOL MonitorMicrophone(CopilotAudio *owner, AudioDeviceID device) {
@@ -205,6 +215,7 @@ static BOOL MonitorMicrophone(CopilotAudio *owner, AudioDeviceID device) {
 // This always runs on the Rust capture worker, never the stream callback queue or main.
 static void Stop(CopilotAudio *owner) {
     owner.active = NO;
+    if (@available(macOS 14.0, *)) CloseAudioPicker(owner);
     if (owner.monitor) {
         dispatch_source_cancel(owner.monitor);
         owner.monitor = nil;
@@ -306,7 +317,7 @@ static BOOL PrepareMicrophone(CopilotAudio *owner, const char *microphoneUID, Au
     return YES;
 }
 
-static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
+static SCContentFilter *DefaultAudioFilter(char **failure) {
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block SCShareableContent *content = nil;
     __block NSError *problem = nil;
@@ -314,15 +325,27 @@ static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
         content = value; problem = err; dispatch_semaphore_signal(ready);
     }];
     if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait)) != 0) {
-        Failure(failure, @"macOS is still checking system audio access. Finish any permission request, then try again."); return NO;
+        Failure(failure, @"macOS is still checking system audio access. Finish any permission request, then try again."); return nil;
     }
     SCDisplay *display = content.displays.firstObject;
     for (SCDisplay *candidate in content.displays) if (candidate.displayID == CGMainDisplayID()) { display = candidate; break; }
     if (!display) {
         Failure(failure, problem ? SystemAudioFailure(@"Could not find a system audio source", problem) : @"No display is available for system audio capture.");
-        return NO;
+        return nil;
     }
-    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
+    return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
+}
+static BOOL StartSystemAudio(CopilotAudio *owner, BOOL chooseSource, char **failure) {
+    SCContentFilter *filter = nil;
+    if (chooseSource) {
+        if (@available(macOS 14.0, *)) filter = ChooseAudioFilter(owner, failure);
+        else Failure(failure, @"Choosing an audio source requires macOS Sonoma or later.");
+    } else {
+        filter = DefaultAudioFilter(failure);
+    }
+    if (!filter) return NO;
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block NSError *problem = nil;
     SCStreamConfiguration *config = [SCStreamConfiguration new];
     config.capturesAudio = YES;
     config.excludesCurrentProcessAudio = NO; // Preserve guest voice and audio-check tone capture.
@@ -352,10 +375,17 @@ static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
         Failure(failure, SystemAudioFailure(@"Could not capture system audio", problem));
         return NO;
     }
+    if (chooseSource) {
+        if (@available(macOS 14.0, *)) {
+            CoRubyAudioPicker *request = owner.picker;
+            dispatch_async(dispatch_get_main_queue(), ^{ [request bindStream:stream]; });
+        }
+    }
     return YES;
 }
 
-void *copilot_audio_start(const char *microphoneUID, bool systemAudio, void *context, SamplesFn samples, ErrorFn error, char **failure) {
+static void *StartAudioCapture(const char *microphoneUID, bool systemAudio, BOOL chooseSource,
+                              void *context, SamplesFn samples, ErrorFn error, char **failure) {
     @autoreleasepool {
         if ((!microphoneUID && !systemAudio) || !context || !samples || !error) {
             Failure(failure, @"Invalid audio capture request."); return NULL;
@@ -367,7 +397,7 @@ void *copilot_audio_start(const char *microphoneUID, bool systemAudio, void *con
         owner.active = YES;
         AudioDeviceID device = kAudioObjectUnknown;
         if ((microphoneUID && !PrepareMicrophone(owner, microphoneUID, &device, failure))
-            || (systemAudio && !StartSystemAudio(owner, failure))) {
+            || (systemAudio && !StartSystemAudio(owner, chooseSource, failure))) {
             Stop(owner); return NULL;
         }
         if (owner.microphone) {
@@ -379,6 +409,13 @@ void *copilot_audio_start(const char *microphoneUID, bool systemAudio, void *con
         }
         return (__bridge_retained void *)owner;
     }
+}
+void *copilot_audio_start(const char *microphoneUID, bool systemAudio, void *context, SamplesFn samples, ErrorFn error, char **failure) {
+    return StartAudioCapture(microphoneUID, systemAudio, NO, context, samples, error, failure);
+}
+void *copilot_audio_start_with_picker(const char *microphoneUID, bool systemAudio, void *context, SamplesFn samples, ErrorFn error, char **failure) {
+    if (!systemAudio) { Failure(failure, @"Audio source selection requires system audio capture."); return NULL; }
+    return StartAudioCapture(microphoneUID, true, YES, context, samples, error, failure);
 }
 void copilot_audio_stop(void *handle) {
     if (!handle) return;
