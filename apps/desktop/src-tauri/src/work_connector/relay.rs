@@ -74,14 +74,19 @@ pub(super) async fn work(
     read_profile: impl Fn(&str, agent::Provider, Option<&str>) -> Result<super::LocalProfile, String>
     + Send
     + Sync,
+    github_access: watch::Receiver<Option<String>>,
 ) {
     let profile = grant.agent_profile_id.clone().unwrap_or_else(|| grant.provider.name().to_string());
     let pin = grant.launch_pin.clone();
     work_with(http, grant, info, retry, |provider, folder, request, updates| {
         let profile = read_profile(&profile, provider, pin.as_deref());
+        let access = github_access.clone();
         async move {
             let (launch, behavior) = profile?;
-            agent::answer(provider, folder, request, updates, launch, behavior).await
+            super::workspace_tools::with_access(access, |repo| {
+                agent::answer(provider, folder, request, updates, launch, behavior, repo)
+            })
+            .await
         }
     })
     .await;

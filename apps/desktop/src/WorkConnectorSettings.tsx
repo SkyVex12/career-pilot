@@ -15,6 +15,7 @@ import {
   projectAIAgentLabel,
   projectAIOptions,
   recommendedProjectAIOptions,
+  setWorkConnectorGitHubAccess,
   updateWorkConnectorSettings,
   type ProjectAIOptions,
   type LocalWorkConnector,
@@ -49,7 +50,8 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
   const [statusError, setStatusError] = useState("");
   const [actionError, setActionError] = useState("");
   const actionErrorId = useId();
-  const [busy, setBusy] = useState<"choosing" | "connecting" | "saving" | "disconnecting" | null>(null);
+  const githubHintId = useId();
+  const [busy, setBusy] = useState<"choosing" | "connecting" | "saving" | "github" | "disconnecting" | null>(null);
   const [editedOptions, setEditedOptions] = useState<ProjectAIOptions | null>(null);
   const [justSaved, setJustSaved] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -193,6 +195,21 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
     }
   }
 
+  async function changeGitHubAccess(enabled: boolean) {
+    if (!accountScope || !status?.enabled || !status.connectorId || busy) return;
+    revision.current++;
+    setBusy("github");
+    setActionError("");
+    try {
+      setStatus(await setWorkConnectorGitHubAccess(accountScope, status.connectorId, enabled));
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      revision.current++;
+      setBusy(null);
+    }
+  }
+
   const modelPicker = activeProvider === "acp"
     ? <p className="ui-field-hint">{agentLabel} uses the model and reasoning settings in its agent configuration.</p>
     : <ProjectAIModelPicker provider={activeProvider} value={options} disabled={Boolean(busy)}
@@ -222,6 +239,16 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
                 : relay === "unlisted" ? "Ready on this computer. The relay has no matching shared connection in this account. To restore sharing, disconnect and choose the folder again."
                 : relay.online ? "Ready on this computer and shared with your other computers."
                 : "Ready on this computer. The relay is waiting for a check-in before other computers can use the project. " + (lastConnectorCheckIn(relay) ?? "")}</p>}
+              {accountScope && status.connectorId && <div>
+                <label className="work-connector-sharing"><input type="checkbox"
+                  checked={Boolean(status.githubRepository)} disabled={Boolean(busy)} aria-describedby={githubHintId}
+                  onChange={event => void changeGitHubAccess(event.target.checked)} /> Read GitHub pull requests</label>
+                <p className="ui-field-hint" id={githubHintId} aria-live="polite">
+                  {busy === "github" ? "Updating GitHub access…" : status.githubRepository
+                    ? <>Project AI can check pull requests for <strong>{status.githubRepository}</strong> using this computer’s GitHub CLI sign-in.</>
+                    : "Use this computer’s GitHub CLI sign-in to check pull requests for this project."}
+                </p>
+              </div>}
               {modelPicker}
               <div className="ui-row-inline">
                 {activeProvider !== "acp" && <Button type="submit" size="sm" variant="primary" aria-describedby={actionError ? actionErrorId : undefined} disabled={Boolean(busy) || !changed}>
@@ -236,7 +263,7 @@ function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnl
             </>
           ) : (
             <>
-              <p>Choose the folder your local agent can read to answer Project AI questions on this computer.</p>
+              <p>Choose the folder where your local agent will run to answer Project AI questions.</p>
               <label className="work-connector-sharing"><input type="checkbox" checked={share} disabled={Boolean(busy)} onChange={event => {
                 setShare(event.target.checked);
                 setActionError("");

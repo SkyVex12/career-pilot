@@ -110,6 +110,7 @@ export interface WorkQuestion extends Partial<ProjectAIOptions> {
 
 export interface LocalWorkConnector extends Partial<ProjectAIOptions> {
   localOnly?: boolean;
+  githubRepository?: string | null;
   enabled: boolean;
   connectorId: string | null;
   label: string | null;
@@ -171,6 +172,10 @@ export function enableWorkConnector(options: { projectPath: string; provider: Wo
 
 export function updateWorkConnectorSettings(options: ProjectAIOptions & { accountScope?: string }) {
   return invoke<LocalWorkConnector>("work_connector_update_settings", { ...options });
+}
+
+export function setWorkConnectorGitHubAccess(accountScope: string, connectorId: string, enabled: boolean) {
+  return invoke<LocalWorkConnector>("work_connector_set_github_access", { accountScope, connectorId, enabled });
 }
 
 export function disableWorkConnector(accountScope?: string) {

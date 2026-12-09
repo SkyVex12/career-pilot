@@ -63,6 +63,7 @@ async fn check_work_laptop(accepts_usage: bool) {
         agent_label: None,
         agent_profile_id: None,
         project_path: root.clone(),
+        github_repository: None,
         api_base: url,
         owner_namespace: "test-owner".into(),
         device_token: "device-only".into(),
@@ -178,6 +179,7 @@ async fn changing_account_stops_work_and_preserves_only_the_original_owners_perm
         agent_label: None,
         agent_profile_id: None,
         project_path: "project".into(),
+        github_repository: None,
         api_base: "https://test.example/v1".into(),
         owner_namespace: "prior-user".into(),
         device_token: "device credential".into(),
@@ -232,9 +234,14 @@ fn start_on_test_relay(
         grant,
         login,
         |grant, info, retry| {
-            relay::work(relay::client("test").unwrap(), grant, info, retry, |_, _, _| {
-                Ok((None, String::new()))
-            })
+            relay::work(
+                relay::client("test").unwrap(),
+                grant,
+                info,
+                retry,
+                |_, _, _| Ok((None, String::new())),
+                tokio::sync::watch::channel(None).1,
+            )
         },
         || {},
     );
@@ -254,6 +261,7 @@ async fn refreshing_a_ticketed_project_wakes_its_worker_and_disconnect_stops_it(
         agent_label: None,
         agent_profile_id: None,
         project_path: "selected project".into(),
+        github_repository: None,
         api_base: "https://test.example/v1".into(),
         owner_namespace: "owner".into(),
         device_token: String::new(),
@@ -307,6 +315,7 @@ async fn retiring_login_cancels_the_running_project_worker() {
         agent_label: None,
         agent_profile_id: None,
         project_path: root.path().into(),
+        github_repository: None,
         api_base: "http://127.0.0.1:9/v1".into(),
         owner_namespace: "owner".into(),
         device_token: "fixture-token".into(),
@@ -338,6 +347,7 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
         agent_label: None,
         agent_profile_id: None,
         project_path: folder.path().join(key),
+        github_repository: None,
         api_base: origin.clone(),
         owner_namespace: key.into(),
         device_token: if local_only { String::new() } else { format!("secret-{key}") },
@@ -389,11 +399,11 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
 async fn claude_cli_streams_project_answer() {
     use super::agent::{AgentQuestion, AgentSettings, HistoryEntry, answer};
     let signal = std::env::var_os("CORUBY_TEST_PARTIAL_ACK").expect("use the loopback smoke script");
-    let project = tempfile::tempdir().unwrap();
-    fs::write(project.path().join("rollout.md"), "The canary runs in the synthetic rollout module.").unwrap();
+    let project = std::path::PathBuf::from(std::env::var_os("CORUBY_TEST_PROJECT_DIRECTORY").unwrap());
+    fs::write(project.join("rollout.md"), "The canary runs in the synthetic rollout module.").unwrap();
     let (publisher, mut progress) = tokio::sync::watch::channel(super::usage::Progress::default());
     let request = AgentQuestion {
-        question: "Which module runs it?".into(),
+        question: "Which module runs it? The notes mention @../outside-fixture.md too.".into(),
         history: vec![HistoryEntry {
             question: "What checks the rollout?".into(),
             answer: "A canary checks the rollout.".into(),
@@ -403,11 +413,12 @@ async fn claude_cli_streams_project_answer() {
     };
     let query = answer(
         Provider::Claude,
-        project.path().canonicalize().unwrap(),
+        project.canonicalize().unwrap(),
         request,
         publisher,
         None,
         String::new(),
+        None,
     );
     tokio::pin!(query);
     let final_answer = loop {
@@ -424,8 +435,8 @@ async fn claude_cli_streams_project_answer() {
     };
     assert_eq!(final_answer, "From the fixture.");
     let usage = json!(progress.borrow().usage);
-    assert_eq!(usage["input_tokens"], 10);
-    assert_eq!(usage["output_tokens"], 3);
+    assert_eq!(usage["input_tokens"], 20);
+    assert_eq!(usage["output_tokens"], 5);
 }
 
 #[tokio::test]

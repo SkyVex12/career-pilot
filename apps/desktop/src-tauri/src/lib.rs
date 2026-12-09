@@ -2784,6 +2784,10 @@ async fn quit_app(app: AppHandle) -> Res<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(not(mobile))]
+    if work_connector::workspace_tools::run_if_requested() {
+        return;
+    }
     let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     // The installed app has no console, so its warnings go to a file a teammate can send:
     // %LOCALAPPDATA%\com.copilot.desktop\logs\desktop.log, beside updates.log.
@@ -3117,6 +3121,7 @@ pub fn run() {
             work_connector::work_connector_choose_project,
             work_connector::work_connector_enable,
             work_connector::work_connector_update_settings,
+            work_connector::work_connector_set_github_access,
             work_connector::work_connector_disable,
             open_xruby_website,
             open_calendar_authorization,

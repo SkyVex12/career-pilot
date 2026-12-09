@@ -54,9 +54,6 @@ fn codex_event(method: &str, params: Value) -> Value {
 async fn codex_sends_the_compacted_conversation_once_over_app_server_or_exec_stdin() {
     use super::agent::AgentQuestion;
     use std::fs;
-    let project = tempfile::tempdir().unwrap();
-    fs::write(project.path().join("aws.ts"), "export const connector = 'aws';").unwrap();
-    let root = project.path().canonicalize().unwrap();
     let recent = json!([
         {"question":"Did we release it?", "answer":"The deployment is pending."},
         {"question":"Where is the code?", "answer":"In `aws.ts:1`."},
@@ -70,20 +67,32 @@ async fn codex_sends_the_compacted_conversation_once_over_app_server_or_exec_std
     }))
     .unwrap();
     let node = super::flow_test::node_binary();
-    for transport in ["app-server", "exec"] {
-        let scratch = tempfile::tempdir().unwrap();
-        let server = scratch.path().join("app-server");
-        // Node interprets the normal first CLI argument as a fixture script in the scratch folder.
-        fs::write(&server, r#"
+    for transport in ["app-server", "exec", "exec-with-personal-settings"] {
+        let project = tempfile::Builder::new().prefix("AWS.integration checkout ").tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let tools = super::workspace_tools::server(&root).unwrap();
+        fs::write(root.join("aws.ts"), "export const connector = 'aws';").unwrap();
+        fs::write(root.join("expected"), serde_json::to_vec(&tools).unwrap()).unwrap();
+        let server_script = root.join("app-server");
+        // Node interprets the normal first CLI argument as a fixture in the real project.
+        fs::write(&server_script, r#"
 const fs = require('node:fs');
+const assert = require('node:assert/strict');
 const lines = require('node:readline').createInterface({input: process.stdin});
 const send = msg => console.log(JSON.stringify(msg));
+const servers = {coruby_project:{...JSON.parse(fs.readFileSync('expected')), enabled:true}, personal:{command:'personal-tool'}};
+const layers = fs.existsSync('personal-settings') ? [{name:{type:'user'}, config:{personality:'pragmatic'}}] : [];
 lines.on('line', line => {
     const {id, method, params} = JSON.parse(line);
     if (method === 'initialize') send({id, result:{}});
-    if (method === 'config/read') send({id, result:{config:{}, layers:[]}});
-    if (method === 'thread/start') send({id, result:{thread:{id:'fixture'}}});
+    if (method === 'config/read') send({id, result:{config:{mcp_servers:servers}, layers}});
+    if (method === 'thread/start') {
+        assert.ok(fs.existsSync(require('node:path').join(params.cwd, 'aws.ts')));
+        assert.deepEqual(params.config, {'mcp_servers.personal.enabled':false});
+        send({id, result:{thread:{id:'fixture'}}});
+    }
     if (method === 'turn/start') {
+        fs.writeFileSync('flags', JSON.stringify(process.argv.slice(2)));
         fs.writeFileSync('received', params.input[0].text, {flag:'wx'});
         send({method:'item/completed', params:{threadId:'fixture', item:{type:'agentMessage', text:'app-server'}}});
         send({method:'turn/completed', params:{threadId:'fixture', turn:{status:'completed'}}});
@@ -92,11 +101,28 @@ lines.on('line', line => {
 "#).unwrap();
         if transport == "exec" {
             // An older CLI exits before the initial handshake. The fallback receives the same question.
-            fs::write(&server, "process.exit(1)").unwrap();
+            fs::write(&server_script, "process.exit(1)").unwrap();
             fs::write(
-                scratch.path().join("exec"),
+                root.join("mcp"),
+                r#"
+const {command,args} = JSON.parse(require('node:fs').readFileSync('expected'));
+console.log(JSON.stringify([
+  {name:'coruby_project',enabled:true,transport:{type:'stdio',command,args}},
+  {name:'personal',enabled:true,transport:{type:'stdio',command:'personal-tool'}},
+]));
+"#,
+            )
+            .unwrap();
+        } else if transport == "exec-with-personal-settings" {
+            // The inventory returned by config/read is sufficient; this fixture has no mcp list command.
+            fs::write(root.join("personal-settings"), "").unwrap();
+        }
+        if transport != "app-server" {
+            fs::write(
+                root.join("exec"),
                 r#"
 const fs = require('node:fs');
+fs.writeFileSync('flags', JSON.stringify(process.argv.slice(2)));
 fs.writeFileSync('received', fs.readFileSync(0), {flag:'wx'});
 console.log(JSON.stringify({type:'item.completed', item:{type:'agent_message',text:'exec'}}));
 console.log(JSON.stringify({type:'turn.completed'}));
@@ -106,10 +132,27 @@ console.log(JSON.stringify({type:'turn.completed'}));
         }
         let (updates, _) = watch::channel(super::usage::Progress::default());
         let prompt = async { request.prompt(&root, "", &Default::default()) };
-        let dispatch = super::stream::codex(&node, scratch.path(), prompt, &request.settings, &updates);
+        let dispatch = super::stream::codex(&node, &root, prompt, &request.settings, &updates, &tools);
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), dispatch).await.unwrap();
-        assert_eq!(result.unwrap(), transport);
-        let received = fs::read_to_string(scratch.path().join("received")).unwrap();
+        assert_eq!(result.unwrap(), if transport == "app-server" { "app-server" } else { "exec" });
+        let flags: Vec<String> = serde_json::from_slice(&fs::read(root.join("flags")).unwrap()).unwrap();
+        assert!(flags.iter().any(|flag| flag.starts_with("mcp_servers={coruby_project=")
+            && flag.contains(&json!(tools.command).to_string())
+            && flag.contains(&json!(tools.args).to_string())));
+        assert!(
+            flags
+                .iter()
+                .any(|flag| flag.starts_with("projects=") && flag.contains("trust_level=\"untrusted\""))
+        );
+        assert!(flags.iter().any(|flag| flag == "features.shell_tool=false"));
+        if transport != "app-server" {
+            assert!(
+                flags
+                    .iter()
+                    .any(|flag| flag.starts_with("mcp_servers.personal=") && flag.contains("enabled=false"))
+            );
+        }
+        let received = fs::read_to_string(root.join("received")).unwrap();
         let (_, input) = received.split_once('\n').unwrap();
         let input: Value = serde_json::from_str(input).unwrap();
         assert_eq!(input["context_summary"], summary);
@@ -236,6 +279,10 @@ fn filters_configured_mcp_servers_and_requires_isolation_of_user_execution_setti
     );
     assert!(isolated_thread_config(&layers(json!({"notify":["example"]}))).is_none());
     assert!(isolated_thread_config(&layers(json!({"features":{"experimental_unknown":true}}))).is_none());
+    assert!(
+        isolated_thread_config(&layers(json!({"mcp_servers":{"coruby_project":{"env":{"EXTRA":"value"}}}})))
+            .is_none()
+    );
 }
 
 #[test]
@@ -253,11 +300,14 @@ fn ordinary_desktop_preferences_stream_when_plugins_and_external_commands_are_di
 
 #[test]
 fn claude_meeting_launch_limits_retries_and_passes_selected_model_and_effort() {
-    let scratch = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let server = super::workspace_tools::server(project.path()).unwrap();
     let settings = AgentSettings { model: Some("sonnet".into()), effort: Some("low".into()) };
     let cmd =
-        super::stream::claude_command(&scratch.path().join("claude"), scratch.path(), &settings).unwrap();
+        super::stream::claude_command(&project.path().join("claude"), project.path(), &settings, &server)
+            .unwrap();
     let command = cmd.as_std();
+    assert_eq!(command.get_current_dir(), Some(project.path()));
     let env: std::collections::HashMap<_, _> = command.get_envs().collect();
     use std::ffi::OsStr;
     assert_eq!(env.get(OsStr::new("CLAUDE_CODE_MAX_RETRIES")), Some(&Some(OsStr::new("0"))));
@@ -266,6 +316,21 @@ fn claude_meeting_launch_limits_retries_and_passes_selected_model_and_effort() {
     assert!(args.windows(2).any(|pair| pair == ["--model", "sonnet"]));
     assert!(args.windows(2).any(|pair| pair == ["--effort", "low"]));
     assert!(args.windows(2).any(|pair| pair == ["--tools", ""]));
+    assert!(args.windows(2).any(|pair| pair == ["--setting-sources", ""]));
+    assert!(args.windows(2).any(|pair| pair == ["--allowedTools", "mcp__coruby_project"]));
+    let config = args.windows(2).find(|pair| pair[0] == "--mcp-config").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&config[1]).unwrap(),
+        json!({"mcpServers":{"coruby_project":server}})
+    );
+}
+
+#[tokio::test]
+async fn claude_requires_the_project_tools_to_be_connected() {
+    let (updates, _) = watch::channel(super::usage::Progress::default());
+    let failed = lines(&[json!({"type":"system", "subtype":"init", "mcp_servers":[]})]);
+    let error = read_claude(&mut &failed[..], &updates).await.unwrap_err();
+    assert!(error.contains("couldn't connect to this folder's CoRuby project tools"));
 }
 
 #[test]

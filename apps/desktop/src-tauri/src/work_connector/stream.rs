@@ -64,13 +64,37 @@ impl Draft {
 
 pub(super) fn claude_command(
     binary: &Path,
-    scratch: &Path,
+    root: &Path,
     settings: &AgentSettings,
+    server: &super::workspace_tools::WorkspaceServer,
 ) -> Result<tokio::process::Command, String> {
-    let mut cmd = command(binary, scratch)?;
+    let mut cmd = command(binary, root)?;
     // Surface a failure on the first request. Retrying is an explicit action in meeting chat.
-    cmd.env("CLAUDE_CODE_MAX_RETRIES", "0").env_remove("CLAUDE_CODE_RETRY_WATCHDOG");
-    cmd.args(Provider::Claude.args());
+    cmd.env("CLAUDE_CODE_MAX_RETRIES", "0")
+        .env_remove("CLAUDE_CODE_RETRY_WATCHDOG")
+        .env("ENABLE_TOOL_SEARCH", "false")
+        .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1");
+    // Claude detects whether its cwd is a checkout. Keep that accurate without collecting
+    // an ambient Git status snapshot, walking up to an unrelated checkout, or running hooks.
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    if let Some(parent) = root.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_0", "false")
+        .env("GIT_CONFIG_KEY_1", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_1", binary);
+    cmd.args(Provider::Claude.args())
+        .arg("--mcp-config")
+        .arg(json!({"mcpServers": {"coruby_project": server}}).to_string());
     if let Some(model) = &settings.model {
         cmd.args(["--model", model]);
     }
@@ -85,18 +109,23 @@ const CLAUDE_INTERRUPTED: &str = "Claude Code closed the stream before finishing
 
 pub(super) async fn claude(
     binary: &Path,
-    scratch: &Path,
+    root: &Path,
     prompt: impl Future<Output = Result<String, String>>,
     settings: &AgentSettings,
     partial: &Publisher,
+    server: &super::workspace_tools::WorkspaceServer,
 ) -> Result<String, String> {
-    let mut cmd = claude_command(binary, scratch, settings)?;
+    let mut cmd = claude_command(binary, root, settings, server)?;
     let mut child = cmd.spawn().map_err(|_| "Couldn't start Claude Code on the work laptop.")?;
     let mut diagnostic = Diagnostic::capture(&mut child);
     let mut input = child.stdin.take().ok_or("Claude Code input unavailable.")?;
     let output = child.stdout.take().ok_or("Claude Code output unavailable.")?;
     let write = async move {
-        input.write_all(prompt.await?.as_bytes()).await.map_err(|_| "Couldn't write to Claude Code.")?;
+        // Older CLIs expand @file directly from prompt text, even with all built-in
+        // tools disabled. Preserve the character in our JSON fields without invoking
+        // Claude's attachment parser. File reads go through the granted MCP server.
+        let request = prompt.await?.replace('@', r"\u0040");
+        input.write_all(request.as_bytes()).await.map_err(|_| "Couldn't write to Claude Code.")?;
         input.shutdown().await.map_err(|_| "Couldn't finish writing to Claude Code.".to_string())
     };
     let mut reader = BufReader::new(output);
@@ -142,6 +171,14 @@ pub(super) async fn read_claude(
         }
         usage::claude_event(partial, &msg, &mut model);
         match msg["type"].as_str() {
+            Some("system") if msg["subtype"] == "init" => {
+                let connected = msg["mcp_servers"].as_array().is_some_and(|servers| {
+                    servers.iter().any(|s| s["name"] == "coruby_project" && s["status"] == "connected")
+                });
+                if !connected {
+                    return Err("Claude Code couldn't connect to this folder's CoRuby project tools. Check that the folder is available, then retry.".into());
+                }
+            }
             Some("assistant") if !msg["error"].is_null() => {
                 provider_failure = provider_error::from_event(&msg).or(provider_failure);
             }
@@ -234,13 +271,15 @@ pub(super) fn isolated_thread_config(result: &Value) -> Option<Value> {
         if layer["name"]["type"] == "sessionFlags" || layer["disabledReason"].is_string() {
             continue;
         }
+        if layer["name"]["type"] == "project" && !layer["config"].as_object()?.is_empty() {
+            return None;
+        }
         for (key, value) in layer["config"].as_object()? {
             match key.as_str() {
                 "model"
                 | "model_reasoning_effort"
                 | "service_tier"
                 | "desktop"
-                | "mcp_servers"
                 | "notice"
                 | "tui"
                 | "projects"
@@ -251,6 +290,9 @@ pub(super) fn isolated_thread_config(result: &Value) -> Option<Value> {
                 | "show_raw_agent_reasoning"
                 | "history"
                 | "check_for_update_on_startup" => {}
+                // This name belongs to CoRuby's command-line settings. Merged user
+                // configuration must never add environment, transport or other fields.
+                "mcp_servers" if value.get("coruby_project").is_none() => {}
                 // Desktop/UI metadata has no effect on the stdio server. Extensions and
                 // notifications are permitted in user config only after verifying our overrides.
                 "notify" if effective["notify"].as_array()?.is_empty() => {}
@@ -287,7 +329,10 @@ pub(super) fn isolated_thread_config(result: &Value) -> Option<Value> {
     }
     if let Some(servers) = result["config"]["mcp_servers"].as_object() {
         for name in servers.keys() {
-            if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            if name == "coruby_project" {
+                continue;
+            }
+            if !valid_server_name(name) {
                 return None;
             }
             out.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
@@ -296,33 +341,120 @@ pub(super) fn isolated_thread_config(result: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+fn valid_server_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn project_transport(transport: &Value, server: &super::workspace_tools::WorkspaceServer) -> bool {
+    transport["command"] == server.command
+        && transport["args"] == json!(server.args)
+        && transport["url"].is_null()
+        && transport["cwd"].is_null()
+        && (transport["env"].is_null() || transport["env"] == json!({}))
+        && (transport["env_vars"].is_null() || transport["env_vars"] == json!([]))
+        && (transport["environment_id"].is_null() || transport["environment_id"] == "local")
+}
+
+// exec ignores the user config but still merges system/managed MCP tables. Enumerate
+// names before sending the prompt, disable inherited transports, and keep the locally
+// constructed CoRuby helper as the only enabled server. The inventory is never logged.
+const CODEX_TOOL_CONFIG_ERROR: &str =
+    "Codex couldn't isolate its project tools. Check the Codex installation on this computer.";
+
+async fn legacy_server_list(
+    binary: &Path,
+    project: &Path,
+    server: &super::workspace_tools::WorkspaceServer,
+) -> Result<Vec<Value>, String> {
+    let mut cmd = command(binary, project)?;
+    cmd.args(["mcp", "list", "--json"]);
+    Provider::codex_config(&mut cmd, project, server)?;
+    cmd.args(["-c", "mcp_oauth_credentials_store=\"file\""]);
+    let mut child = cmd.spawn().map_err(|_| CODEX_TOOL_CONFIG_ERROR)?;
+    let mut stdout = child.stdout.take().ok_or(CODEX_TOOL_CONFIG_ERROR)?.take(MAX_EVENT_BYTES + 1);
+    // Stderr may contain local configuration details; do not return it to the meeting.
+    let _drain = Diagnostic::capture(&mut child);
+    let mut bytes = Vec::new();
+    let inventory = async {
+        stdout.read_to_end(&mut bytes).await.map_err(|_| CODEX_TOOL_CONFIG_ERROR)?;
+        if bytes.len() as u64 > MAX_EVENT_BYTES
+            || !child.wait().await.map_err(|_| CODEX_TOOL_CONFIG_ERROR)?.success()
+        {
+            return Err(CODEX_TOOL_CONFIG_ERROR);
+        }
+        serde_json::from_slice::<Vec<Value>>(&bytes).map_err(|_| CODEX_TOOL_CONFIG_ERROR)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), inventory)
+        .await
+        .map_err(|_| CODEX_TOOL_CONFIG_ERROR)?
+        .map_err(str::to_owned)
+}
+
+fn exec_server_flags(
+    entries: Vec<Value>,
+    server: &super::workspace_tools::WorkspaceServer,
+) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    let mut found = false;
+    for entry in entries {
+        let name =
+            entry["name"].as_str().filter(|name| valid_server_name(name)).ok_or(CODEX_TOOL_CONFIG_ERROR)?;
+        let transport = &entry["transport"];
+        if name == "coruby_project" {
+            found = entry["enabled"] == true && project_transport(transport, server);
+        } else {
+            // A user-only entry disappears under --ignore-user-config. Give the
+            // disabled override a valid inert transport even when it creates an entry.
+            let inert = match (transport["command"].is_string(), transport["url"].is_string()) {
+                (true, false) => format!("command={}", json!(server.command)),
+                (false, true) => "url=\"http://127.0.0.1:1\"".to_owned(),
+                _ => return Err(CODEX_TOOL_CONFIG_ERROR.into()),
+            };
+            flags.push(format!("mcp_servers.{name}={{{inert},enabled=false,required=false}}"));
+        }
+    }
+    if !found {
+        return Err(CODEX_TOOL_CONFIG_ERROR.into());
+    }
+    Ok(flags)
+}
+
 pub(super) async fn codex(
     binary: &Path,
-    scratch: &Path,
+    project: &Path,
     prompt: impl Future<Output = Result<String, String>>,
     settings: &AgentSettings,
     partial: &Publisher,
+    server: &super::workspace_tools::WorkspaceServer,
 ) -> Result<String, String> {
-    let mut cmd = command(binary, scratch)?;
+    let mut cmd = command(binary, project)?;
     cmd.args(["app-server", "--listen", "stdio://", "--strict-config"]);
-    Provider::codex_config(&mut cmd);
-    cmd.args(["-c", "features.remote_control=false", "-c", "features.remote_plugin=false"]);
+    Provider::codex_config(&mut cmd, project, server)?;
     let mut child = cmd.spawn().map_err(|_| "Couldn't start Codex on the work laptop.")?;
     let mut diagnostic = Diagnostic::capture(&mut child);
     let mut input = child.stdin.take().ok_or("Codex input unavailable.")?;
     let mut output = BufReader::new(child.stdout.take().ok_or("Codex output unavailable.")?);
+    let mut inventory = None;
     let setup = async {
         rpc(&mut input,json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"coruby","version":"1"},"capabilities":{}}})).await?;
         response(&mut output, &mut input, 1).await?;
         rpc(&mut input, json!({"method":"initialized"})).await?;
-        rpc(&mut input, json!({"id":2,"method":"config/read","params":{"includeLayers":true,"cwd":scratch}}))
+        rpc(&mut input, json!({"id":2,"method":"config/read","params":{"includeLayers":true,"cwd":project}}))
             .await?;
         let config = response(&mut output, &mut input, 2).await?;
+        let tool_config = &config["config"]["mcp_servers"]["coruby_project"];
+        if tool_config["enabled"] != true || !project_transport(tool_config, server) {
+            return Err("Codex could not verify this project's tool configuration.".to_string());
+        }
+        // Reuse this inventory when personal settings require isolated exec. Only
+        // older CLIs that cannot answer config/read need another process.
+        inventory = config["config"]["mcp_servers"].as_object().map(|servers| servers.iter()
+            .map(|(name, settings)| json!({"name":name,"enabled":settings["enabled"],"transport":settings})).collect());
         let overrides =
             isolated_thread_config(&config).ok_or("Use isolated exec for customized local configuration.")?;
         rpc(
             &mut input,
-            json!({"id":3,"method":"thread/start","params":{"cwd":scratch,"ephemeral":true,
+            json!({"id":3,"method":"thread/start","params":{"cwd":project,"ephemeral":true,
             "model":settings.model, "approvalPolicy":"never","config":overrides}}),
         )
         .await?;
@@ -333,7 +465,7 @@ pub(super) async fn codex(
             .map(str::to_owned)
             .ok_or_else(|| "Invalid Codex thread.".to_string())
     };
-    // The setup sends no prompt or filenames. Fallback cannot duplicate a billed request.
+    // No question reaches the model before setup completes. Fallback cannot duplicate it.
     let setup = async {
         Ok::<_, String>(
             tokio::time::timeout(std::time::Duration::from_secs(8), setup).await.ok().and_then(Result::ok),
@@ -342,7 +474,13 @@ pub(super) async fn codex(
     let (prompt, thread) = tokio::try_join!(prompt, setup)?;
     let Some(thread) = thread else {
         let _ = child.kill().await;
-        return super::agent::codex_exec(binary, scratch, &prompt, settings, partial).await;
+        let entries = match inventory {
+            Some(entries) => entries,
+            None => legacy_server_list(binary, project, server).await?,
+        };
+        let disabled = exec_server_flags(entries, server)?;
+        return super::agent::codex_exec(binary, project, &prompt, settings, partial, server, &disabled)
+            .await;
     };
     rpc(
         &mut input,

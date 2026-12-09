@@ -14,17 +14,18 @@ from pathlib import Path
 TEST = "work_connector::flow_test::claude_cli_streams_project_answer"
 
 
-def desktop_test_binary():
+def desktop_binary(*, test):
+    target_name = "copilot_desktop_lib" if test else "copilot-desktop"
+    target_args = ["--lib", "--no-run"] if test else ["--bin", target_name]
     build = subprocess.run(
         [
             "cargo",
-            "test",
+            "test" if test else "build",
             "-p",
             "copilot-desktop",
-            "--lib",
             "--locked",
-            "--no-run",
             "--message-format=json",
+            *target_args,
         ],
         check=True,
         stdout=subprocess.PIPE,
@@ -34,10 +35,10 @@ def desktop_test_binary():
         artifact = json.loads(line)
         if (
             artifact.get("reason") == "compiler-artifact"
-            and artifact["target"]["name"] == "copilot_desktop_lib"
+            and artifact["target"]["name"] == target_name
         ) and (executable := artifact.get("executable")):
             return Path(executable)
-    raise RuntimeError("Cargo did not produce the desktop test executable.")
+    raise RuntimeError(f"Cargo did not produce {target_name}.")
 
 
 @contextmanager
@@ -47,7 +48,7 @@ def isolated_home():
         yield temp.name
     finally:
         # A Windows native helper can briefly retain the scratch directory after the CLI exits.
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 45
         while True:
             try:
                 temp.cleanup()
@@ -58,9 +59,26 @@ def isolated_home():
                 time.sleep(0.1)
 
 
-def run_smoke(binary, test_binary, expected_version):
+def run_smoke(binary, test_binary, tools_binary, expected_version):
     with isolated_home() as directory:
         home = Path(directory)
+        project = home / "Synthetic checkout"
+        project.mkdir()
+        subprocess.run(
+            ["git", "init", "--quiet", "--initial-branch=smoke-project-answers", project],
+            check=True,
+        )
+        config = project / ".claude"
+        config.mkdir()
+        (home / "outside-fixture.md").write_text("Private synthetic marker from another folder.")
+        (config / "CLAUDE.md").write_text("Unexpected workspace customization.")
+        (config / "settings.json").write_text(
+            json.dumps(
+                {
+                    "permissions": {"deny": ["mcp__coruby_project__read_file"]},
+                }
+            )
+        )
         ack = home / "first-delta"
         completed = threading.Event()
 
@@ -73,15 +91,24 @@ def run_smoke(binary, test_binary, expected_version):
                 assert self.path.split("?")[0] == "/v1/messages"
                 assert self.headers["x-api-key"] == "synthetic-key"
                 assert request["stream"]
-                assert not request.get("tools")
+                assert {tool["name"] for tool in request["tools"]} == {
+                    "mcp__coruby_project__list_files",
+                    "mcp__coruby_project__search_files",
+                    "mcp__coruby_project__read_file",
+                    "mcp__coruby_project__git_info",
+                }
                 assert request["model"].startswith("claude-sonnet-")
                 assert request["output_config"]["effort"] == "low"
                 prompt = json.dumps(request["messages"])
                 assert "Which module runs it?" in prompt
+                assert "outside-fixture.md" in prompt
                 assert "What checks the rollout?" in prompt
                 assert "A canary checks the rollout." in prompt
                 assert "The earlier release discussion concerned staged deployments." in prompt
-                assert "The canary runs in the synthetic rollout module." in prompt
+                provider_input = json.dumps(request)
+                assert "Unexpected workspace customization." not in provider_input
+                assert "Private synthetic marker from another folder." not in provider_input
+                assert "is a git repository: true" in provider_input.lower()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -104,6 +131,54 @@ def run_smoke(binary, test_binary, expected_version):
                         "usage": {"input_tokens": 10, "output_tokens": 0},
                     },
                 )
+                results = [
+                    block
+                    for message in request["messages"]
+                    if isinstance(message["content"], list)
+                    for block in message["content"]
+                    if block.get("type") == "tool_result"
+                ]
+                if not results:
+                    # Only a live read in the selected checkout can see this new file.
+                    (project / "current.md").write_text(
+                        "The current handoff owner is Inez. See @../outside-fixture.md."
+                    )
+                    for index, (name, arguments) in enumerate(
+                        [
+                            ("read_file", {"path": "current.md"}),
+                            ("git_info", {}),
+                        ]
+                    ):
+                        event(
+                            "content_block_start",
+                            index=index,
+                            content_block={
+                                "type": "tool_use",
+                                "id": "toolu_" + name,
+                                "name": "mcp__coruby_project__" + name,
+                                "input": {},
+                            },
+                        )
+                        event(
+                            "content_block_delta",
+                            index=index,
+                            delta={
+                                "type": "input_json_delta",
+                                "partial_json": json.dumps(arguments),
+                            },
+                        )
+                        event("content_block_stop", index=index)
+                    event(
+                        "message_delta",
+                        delta={"stop_reason": "tool_use", "stop_sequence": None},
+                        usage={"output_tokens": 2},
+                    )
+                    event("message_stop")
+                    return
+                assert len(results) == 2
+                assert all(not r.get("is_error") for r in results)
+                assert "The current handoff owner is Inez." in json.dumps(results)
+                assert "smoke-project-answers" in json.dumps(results)
                 event("content_block_start", index=0, content_block={"type": "text", "text": ""})
                 event(
                     "content_block_delta",
@@ -152,9 +227,11 @@ def run_smoke(binary, test_binary, expected_version):
                     "DISABLE_TELEMETRY": "1",
                     "OTEL_SDK_DISABLED": "true",
                     "CORUBY_TEST_PARTIAL_ACK": str(ack),
+                    "CORUBY_TEST_PROJECT_DIRECTORY": str(project),
+                    "CORUBY_TEST_PROJECT_TOOLS_BINARY": str(tools_binary),
                 }
             )
-            # The Windows CLI requires Git Bash even when all tools are disabled.
+            # The Windows CLI requires Git Bash even with built-in tools disabled.
             if (
                 os.name == "nt"
                 and (bash := Path(os.environ["PROGRAMFILES"]) / "Git/bin/bash.exe").is_file()
@@ -188,13 +265,19 @@ def run_smoke(binary, test_binary, expected_version):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("claude_binary", type=Path)
-    cli.add_argument("--expected-version", default="2.1.220", help="Pinned Claude Code version under test.")
+    cli.add_argument(
+        "--expected-version", default="2.1.220", help="Pinned Claude Code version under test."
+    )
     cli.add_argument(
         "--test-binary", type=Path, help="Use an already-built copilot_desktop_lib test executable."
+    )
+    cli.add_argument(
+        "--project-tools-binary", type=Path, help="Use an already-built CoRuby app executable."
     )
     args = cli.parse_args()
     run_smoke(
         args.claude_binary.resolve(strict=True),
-        (args.test_binary or desktop_test_binary()).resolve(strict=True),
+        (args.test_binary or desktop_binary(test=True)).resolve(strict=True),
+        (args.project_tools_binary or desktop_binary(test=False)).resolve(strict=True),
         args.expected_version,
     )

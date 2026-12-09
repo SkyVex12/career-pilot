@@ -7,14 +7,17 @@ mod flow_test;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod mac_store;
 mod pairing;
+mod project_files;
 pub(crate) use pairing::ProjectStorage;
 mod provider_error;
 mod relay;
+mod repository;
 mod resume;
 mod stream;
 #[cfg(test)]
 mod stream_test;
 mod usage;
+pub(crate) mod workspace_tools;
 
 use crate::AppState;
 use agent::{AgentSettings, Provider};
@@ -46,6 +49,8 @@ struct Grant {
     #[serde(flatten, default)]
     settings: AgentSettings,
     project_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github_repository: Option<String>,
     api_base: String,
     owner_namespace: String,
     device_token: String,
@@ -78,6 +83,7 @@ struct Controller {
     login_revision: u64,
     selected: Option<PathBuf>,
     grant: Option<Grant>,
+    github_access: Option<watch::Sender<Option<String>>>,
     owner: Option<String>,
     task: Option<JoinHandle<()>>,
     notice: relay::Notice,
@@ -98,6 +104,7 @@ pub(crate) struct ConnectorStatus {
     #[serde(flatten)]
     settings: AgentSettings,
     project_path: Option<PathBuf>,
+    github_repository: Option<String>,
     last_error: Option<String>,
 }
 
@@ -337,6 +344,8 @@ impl Controller {
     }
 
     fn attach(&mut self, grant: Grant, http: reqwest::Client, login: watch::Receiver<()>, app: AppHandle) {
+        let (access, github_access) = watch::channel(grant.github_repository.clone());
+        self.github_access = Some(access);
         let owner = grant.owner_namespace.clone();
         let notify_app = app.clone();
         self.start(
@@ -397,7 +406,7 @@ impl Controller {
                         }
                     }
                 }
-                relay::work(http, grant, info, retry, profile_reader(app)).await;
+                relay::work(http, grant, info, retry, profile_reader(app), github_access).await;
             },
             move || {
                 let account = notify_app.state::<AppState>();
@@ -457,6 +466,7 @@ impl Controller {
             agent_label: g.and_then(|g| g.agent_label.clone()),
             settings: g.map(|g| g.settings.clone()).unwrap_or_default(),
             project_path: g.map(|g| g.project_path.clone()),
+            github_repository: g.and_then(|g| g.github_repository.clone()),
             last_error: self.notice.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -467,6 +477,7 @@ impl Controller {
             let _ = worker.await;
         }
         self.grant = None;
+        self.github_access = None;
         self.owner = None;
         self.selected = None;
         self.loaded = false;
@@ -555,7 +566,11 @@ pub(crate) fn resumed(app: &AppHandle) {
     }
 }
 
-async fn validated_local(app: &AppHandle, account: &AppState, expected: u64) -> Result<Grant, String> {
+async fn validated_local(
+    app: &AppHandle,
+    account: &AppState,
+    expected: u64,
+) -> Result<(Grant, watch::Receiver<Option<String>>), String> {
     let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let state = app.state::<WorkConnector>();
     let mut c = state.controller.lock().await;
@@ -569,13 +584,14 @@ async fn validated_local(app: &AppHandle, account: &AppState, expected: u64) -> 
         );
     }
     let grant = c.grant.clone().ok_or("Choose a local project in Agents first.")?;
+    let access = c.github_access.as_ref().ok_or("The project connection changed.")?.subscribe();
     drop(c);
     let path = grant.project_path.clone();
     tokio::task::spawn_blocking(move || context::check_granted_folder(&path))
         .await
         .map_err(|_| "The project folder check stopped.")?
         .map_err(|error| error.report(&diagnostics))?;
-    Ok(grant)
+    Ok((grant, access))
 }
 
 #[tauri::command]
@@ -838,6 +854,7 @@ pub(crate) async fn work_connector_enable(
         agent_label: Some(agent_label),
         settings,
         project_path: root,
+        github_repository: None,
         api_base,
         owner_namespace,
         device_token: enrolled.device_token,
@@ -916,6 +933,48 @@ pub(crate) async fn work_connector_update_settings(
         pairing::save(account.project_store.as_ref(), &updated)
             .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?;
         *g = updated;
+        Ok(())
+    })?;
+    Ok(c.status())
+}
+
+#[tauri::command]
+pub(crate) async fn work_connector_set_github_access(
+    window: WebviewWindow,
+    state: State<'_, WorkConnector>,
+    account: State<'_, AppState>,
+    account_scope: String,
+    connector_id: Uuid,
+    enabled: bool,
+) -> Result<ConnectorStatus, String> {
+    local_window(&window)?;
+    let expected = revision(&account, Some(&account_scope))?;
+    let changed = "Project access changed. Reopen the settings for this project.";
+    let root = {
+        let mut controller = state.controller.lock().await;
+        controller.load(&account, state.login_changes.subscribe()).await?;
+        controller.grant.as_ref().filter(|g| g.id == connector_id).ok_or(changed)?.project_path.clone()
+    };
+    let repo = if enabled { Some(repository::github_origin(&root).await?) } else { None };
+    let mut c = state.controller.lock().await;
+    account.startup_credits.with_login(|active| -> Result<(), String> {
+        if active != Some(expected)
+            || c.login_revision != expected
+            || c.revoked.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(changed.into());
+        }
+        let current =
+            c.grant.as_ref().filter(|g| g.id == connector_id && g.project_path == root).ok_or(changed)?;
+        if current.github_repository == repo {
+            return Ok(());
+        }
+        let access = c.github_access.as_ref().ok_or(changed)?;
+        let mut updated = current.clone();
+        updated.github_repository = repo.clone();
+        pairing::save(account.project_store.as_ref(), &updated)?;
+        access.send_replace(repo);
+        c.grant = Some(updated);
         Ok(())
     })?;
     Ok(c.status())

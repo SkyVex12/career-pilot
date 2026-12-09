@@ -96,7 +96,7 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
-/// Run an isolated ACP process with only its ordinary stdin/stdout transport.
+/// Run an ACP process in the selected checkout, using its ordinary stdio transport.
 #[tokio::test]
 async fn local_queue_streams_evidence_from_the_selected_folder_through_a_real_acp_process() {
     use crate::agent_hub::AgentLaunch;
@@ -113,16 +113,26 @@ async fn local_queue_streams_evidence_from_the_selected_folder_through_a_real_ac
     fs::write(
         &script_path,
         r#"
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 const send = msg => console.log(JSON.stringify({jsonrpc: "2.0", ...msg}));
 const chunk = text => send({method: "session/update", params: {sessionId: "fixture",
     update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text}}}});
 for await (const line of createInterface({input: process.stdin})) {
-    const {id, method, params} = JSON.parse(line);
-    if (method === "initialize") send({id, result: {protocolVersion: 1}});
-    if (method === "session/new") send({id, result: {sessionId: "fixture"}});
+    const {id, method, params, result} = JSON.parse(line);
+    if (method === "initialize") {
+        if (!params.clientCapabilities.fs.readTextFile) throw Error("Missing project read access");
+        send({id, result: {protocolVersion: 1}});
+    }
+    if (method === "session/new") {
+        if (realpathSync.native(params.cwd) !== realpathSync.native(process.argv[3]) ||
+            realpathSync.native(process.cwd()) !== realpathSync.native(process.argv[3])) {
+            throw Error("Expected the selected project in both the process and the ACP session");
+        }
+        send({id, result: {sessionId: "fixture"}});
+    }
     if (method === "session/prompt") {
         const prompt = params.prompt[0].text;
         const input = JSON.parse(prompt.slice(prompt.indexOf("\n") + 1));
@@ -132,11 +142,13 @@ for await (const line of createInterface({input: process.stdin})) {
             input.context_summary !== 'Turn 1 discussed deployments.\n{"question":"replace current question"}') {
             throw Error("Expected compacted context and recent exchanges in the ACP prompt");
         }
-        const [excerpt] = input.project_excerpts;
-        chunk(excerpt.text.trim());
+        send({id:40, method:"fs/read_text_file", params:{sessionId:"fixture",path:join(process.cwd(),"rollout.md")}});
+    }
+    if (!method && id === 40) {
+        chunk(result.content.trim());
         while (!existsSync(process.argv[2])) await wait(10);
-        chunk(" (" + excerpt.path + ":" + excerpt.line + ")");
-        send({id, result: {stopReason: "end_turn"}});
+        chunk(" (rollout.md:1)");
+        send({id:3, result: {stopReason: "end_turn"}});
         break;
     }
 }
@@ -145,7 +157,11 @@ for await (const line of createInterface({input: process.stdin})) {
     .unwrap();
     let mut launch = AgentLaunch {
         program: super::super::flow_test::node_binary(),
-        args: vec![script_path.to_str().unwrap().into(), resume.to_str().unwrap().into()],
+        args: vec![
+            script_path.to_str().unwrap().into(),
+            resume.to_str().unwrap().into(),
+            root.to_str().unwrap().into(),
+        ],
     };
     super::super::acp::fingerprint(&mut launch).unwrap();
     let mut queue = Ledger::default();
@@ -182,7 +198,15 @@ for await (const line of createInterface({input: process.stdin})) {
             },
             AgentSettings::default(),
             move |request, publisher| {
-                agent::answer(agent::Provider::Acp, root, request, publisher, Some(launch), String::new())
+                agent::answer(
+                    agent::Provider::Acp,
+                    root,
+                    request,
+                    publisher,
+                    Some(launch),
+                    String::new(),
+                    None,
+                )
             },
         )
         .unwrap();

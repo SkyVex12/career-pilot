@@ -339,7 +339,7 @@ pub(crate) async fn work_connector_local_ask(
     check_window(&window)?;
     let expected = revision(&account, Some(&account_scope))?;
     let epoch = jobs.0.lock().unwrap_or_else(|e| e.into_inner()).epoch;
-    let grant = validated_local(&app, &account, expected).await?;
+    let (grant, access) = validated_local(&app, &account, expected).await?;
     if grant.id != connector_id {
         return Err(CHANGED.into());
     }
@@ -360,7 +360,10 @@ pub(crate) async fn work_connector_local_ask(
             })
             .await
             .map_err(|_| "Couldn't read the registered project agent.")??;
-            agent::answer(provider, grant.project_path, request, publish, launch, behavior).await
+            super::workspace_tools::with_access(access, |repo| {
+                agent::answer(provider, grant.project_path, request, publish, launch, behavior, repo)
+            })
+            .await
         })
     })
 }

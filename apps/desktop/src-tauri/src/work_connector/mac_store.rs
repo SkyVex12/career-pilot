@@ -331,6 +331,7 @@ mod tests {
             launch_pin: None,
             settings: Default::default(),
             project_path: PathBuf::from(name),
+            github_repository: None,
             api_base: if local_only { String::new() } else { "https://test.example/v1".into() },
             owner_namespace: owner.into(),
             device_token: if local_only { String::new() } else { "wkc1.sensitive-fixture-bearer".into() },

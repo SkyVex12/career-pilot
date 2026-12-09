@@ -425,6 +425,40 @@ describe("work laptop connection", () => {
     expect(transport.enableWorkConnector).toHaveBeenCalledOnce();
   });
 
+  it("grants and revokes read-only GitHub access on this laptop for the signed-in account's connected project", async () => {
+    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue({ ...connected, localOnly: true });
+    const setAccess = vi.fn(({ enabled }) => ({ ...connected, localOnly: true, githubRepository: enabled ? "example/orders" : null }));
+    ipc.handle("work_connector_set_github_access", setAccess);
+    render(<WorkConnectorSettings accountScope="19" />);
+    const checkbox = await screen.findByRole("checkbox", { name: "Read GitHub pull requests" });
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toHaveAccessibleDescription(/this computer’s GitHub CLI sign-in/);
+    fireEvent.click(checkbox);
+    expect(await screen.findByText("example/orders")).toBeVisible();
+    expect(checkbox).toBeChecked();
+    expect(setAccess).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", enabled: true });
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(checkbox).not.toBeChecked());
+    expect(screen.queryByText("example/orders")).toBeNull();
+    expect(setAccess).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", enabled: false });
+    expect(transport.enableWorkConnector).not.toHaveBeenCalled();
+  });
+
+  it("retains the GitHub grant state if an update fails and only offers it for a project on this computer", async () => {
+    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
+    ipc.handle("work_connector_set_github_access", () => { throw new Error("Sign in to GitHub CLI on this computer."); });
+    const view = render(<WorkConnectorSettings accountScope="19" />);
+    const checkbox = await screen.findByRole("checkbox", { name: "Read GitHub pull requests" });
+    fireEvent.click(checkbox);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign in to GitHub CLI on this computer.");
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toBeEnabled();
+    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(disconnected);
+    view.rerender(<WorkConnectorSettings accountScope="20" />);
+    expect(await screen.findByRole("button", { name: "Choose project folder" })).toBeVisible();
+    expect(screen.queryByRole("checkbox", { name: "Read GitHub pull requests" })).toBeNull();
+  });
+
   it("saves an existing connection's model defaults without disconnecting, retaining edits on a failed save", async () => {
     vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
     const save = vi.mocked(transport.updateWorkConnectorSettings)

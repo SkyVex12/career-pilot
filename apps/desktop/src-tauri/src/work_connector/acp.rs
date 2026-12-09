@@ -1,8 +1,11 @@
 use super::agent::{Diagnostic, command, finished_text};
+use super::project_files;
 use super::stream::{Draft, event, rpc};
 use super::usage::{self, Publisher};
+use super::workspace_tools::WorkspaceServer;
 use crate::agent_hub::AgentLaunch;
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::path::Path;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 
@@ -29,32 +32,83 @@ pub(super) fn fingerprint(launch: &mut AgentLaunch) -> Result<String, String> {
 
 pub(super) async fn answer(
     launch: &AgentLaunch,
-    scratch: &Path,
+    project: &Path,
     prompt: &str,
     publish: &Publisher,
+    server: &WorkspaceServer,
 ) -> Result<String, String> {
     verify(launch)?;
-    let mut cmd = command(&launch.program, scratch)?;
+    let mut cmd = command(&launch.program, project)?;
     cmd.args(&launch.args);
     let mut child = cmd.spawn().map_err(|_| "Couldn't start the registered agent on the work laptop.")?;
     let mut diagnostic = Diagnostic::capture(&mut child);
     let mut input = child.stdin.take().ok_or("The registered agent has no input pipe.")?;
     let mut output = BufReader::new(child.stdout.take().ok_or("The registered agent has no output pipe.")?);
-    match converse(&mut output, &mut input, scratch, prompt, publish).await {
+    match converse(&mut output, &mut input, project, prompt, publish, server).await {
         Ok(answer) => Ok(answer),
         Err(error) => Err(diagnostic.failure(error).await),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileRead {
+    session_id: String,
+    path: String,
+    line: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn client_response(
+    method: &str,
+    id: &Value,
+    params: Value,
+    project: &Path,
+    session: Option<&str>,
+) -> Value {
+    let error =
+        |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+    match method {
+        "session/request_permission" => {
+            json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+        }
+        "fs/read_text_file" => {
+            let Ok(request) = serde_json::from_value::<FileRead>(params) else {
+                return error(-32602, "Invalid file read parameters.");
+            };
+            if session != Some(&request.session_id) || !Path::new(&request.path).is_absolute() {
+                return error(-32602, "The active session and an absolute project path are required.");
+            }
+            let root = project.to_owned();
+            let read = tokio::task::spawn_blocking(move || {
+                project_files::read_file(
+                    &root,
+                    &request.path,
+                    request.line.unwrap_or(1),
+                    request.limit.unwrap_or(usize::MAX),
+                )
+            })
+            .await;
+            match read {
+                Ok(Ok(content)) => json!({"jsonrpc":"2.0","id":id,"result":{"content":content}}),
+                Ok(Err(message)) => error(-32000, &message),
+                Err(_) => error(-32603, "The project file read was interrupted."),
+            }
+        }
+        _ => error(-32601, "Unsupported client capability"),
     }
 }
 
 async fn converse(
     output: &mut (impl AsyncBufRead + Unpin),
     input: &mut (impl AsyncWrite + Unpin),
-    scratch: &Path,
+    project: &Path,
     prompt: &str,
     publish: &Publisher,
+    server: &WorkspaceServer,
 ) -> Result<String, String> {
     rpc(input, json!({"jsonrpc":"2.0","id":1,"method":"initialize",
-        "params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"coruby","version":env!("CARGO_PKG_VERSION")}}})).await?;
+        "params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true}},"clientInfo":{"name":"coruby","version":env!("CARGO_PKG_VERSION")}}})).await?;
     let mut pending = 1;
     let mut session = None;
     let mut draft = Draft::default();
@@ -64,12 +118,8 @@ async fn converse(
         }
         if let Some(method) = msg["method"].as_str() {
             if let Some(id) = msg.get("id") {
-                // No local tools, filesystem, terminals, interactive approval or MCP servers are exposed.
-                let response = if method == "session/request_permission" {
-                    json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
-                } else {
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported client capability"}})
-                };
+                let response =
+                    client_response(method, id, msg["params"].clone(), project, session.as_deref()).await;
                 rpc(input, response).await?;
             } else if method == "session/update"
                 && pending == 3
@@ -109,7 +159,10 @@ async fn converse(
                             .into(),
                     );
                 }
-                rpc(input,json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":scratch,"mcpServers":[]}})).await?;
+                rpc(input,json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{
+                    "cwd":dunce::simplified(project),
+                    "mcpServers":[{"name":"coruby_project","command":server.command,"args":server.args,"env":[]}]
+                }})).await?;
                 pending = 2;
             }
             2 => {
@@ -158,8 +211,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn negotiated_session_denies_tools_and_streams_only_answer_text() {
-        let scratch = tempfile::tempdir().unwrap();
+    async fn negotiated_session_reads_project_text_and_streams_only_answer_text() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let source = root.join("main.rs");
+        std::fs::write(&source, "first\nsecond\nthird\n").unwrap();
+        let server = super::super::workspace_tools::server(&root).unwrap();
         let (client, agent) = duplex(8192);
         let (client_read, mut client_write) = split(client);
         let (agent_read, mut agent_write) = split(agent);
@@ -169,20 +226,23 @@ mod tests {
         let local_agent = async {
             let init = event(&mut agent_read).await.unwrap().unwrap();
             assert_eq!(init["method"], "initialize");
-            assert_eq!(init["params"]["clientCapabilities"], json!({}));
+            assert_eq!(init["params"]["clientCapabilities"], json!({"fs":{"readTextFile":true}}));
             rpc(&mut agent_write, json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}))
                 .await
                 .unwrap();
             let open = event(&mut agent_read).await.unwrap().unwrap();
             assert_eq!(open["method"], "session/new");
-            assert_eq!(open["params"]["cwd"], json!(scratch.path()));
-            assert_eq!(open["params"]["mcpServers"], json!([]));
+            assert_eq!(open["params"]["cwd"], json!(dunce::simplified(&root)));
+            assert_eq!(
+                open["params"]["mcpServers"],
+                json!([{"name":"coruby_project","command":server.command,"args":server.args,"env":[]}])
+            );
             rpc(&mut agent_write, json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"local"}}))
                 .await
                 .unwrap();
             let prompt = event(&mut agent_read).await.unwrap().unwrap();
             assert_eq!(prompt["params"]["prompt"], json!([{"type":"text","text":"Grounded question"}]));
-            for method in ["session/request_permission", "terminal/create", "fs/read_text_file"] {
+            for method in ["session/request_permission", "terminal/create", "fs/write_text_file"] {
                 rpc(&mut agent_write, json!({"jsonrpc":"2.0","id":99,"method":method,"params":{}}))
                     .await
                     .unwrap();
@@ -192,6 +252,26 @@ mod tests {
                     assert_eq!(denial["result"]["outcome"]["outcome"], "cancelled");
                 } else {
                     assert_eq!(denial["error"]["code"], -32601);
+                }
+            }
+            for (session, path, allowed) in [
+                ("another", source.as_path(), false),
+                ("local", Path::new("main.rs"), false),
+                ("local", root.parent().unwrap(), false),
+                ("local", dunce::simplified(&source), true),
+            ] {
+                rpc(
+                    &mut agent_write,
+                    json!({"jsonrpc":"2.0","id":98,"method":"fs/read_text_file","params":{
+                    "sessionId":session,"path":path,"line":2,"limit":1}}),
+                )
+                .await
+                .unwrap();
+                let result = event(&mut agent_read).await.unwrap().unwrap();
+                if allowed {
+                    assert_eq!(result["result"]["content"], "second\n");
+                } else {
+                    assert!(result["error"]["code"].is_number());
                 }
             }
             for (session, kind, text) in [
@@ -212,7 +292,7 @@ mod tests {
         let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
             tokio::join!(
                 local_agent,
-                converse(&mut client_read, &mut client_write, scratch.path(), "Grounded question", &publish)
+                converse(&mut client_read, &mut client_write, &root, "Grounded question", &publish, &server)
             )
         })
         .await
