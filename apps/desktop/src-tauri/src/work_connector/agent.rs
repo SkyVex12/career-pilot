@@ -244,6 +244,7 @@ pub(super) async fn answer(
     let attempt = async {
     request.settings.validate(provider)?;
     let settings = request.settings;
+    let folder_diagnostics = diagnostics.clone();
     let prompt = tokio::task::spawn_blocking(move || {
         let skip = request.history.len().saturating_sub(3);
         let history: Vec<_> = request.history.into_iter().skip(skip).collect();
@@ -251,7 +252,7 @@ pub(super) async fn answer(
             Some(parent) => format!("{} {}", request.question, parent.question),
             None => request.question.clone(),
         };
-        let excerpts = context::retrieve(&root, &lookup)?;
+        let excerpts = context::retrieve(&root, &lookup).map_err(|error| error.report(&folder_diagnostics))?;
         let input = json!({"question":request.question,"conversation":history,"project_excerpts":excerpts});
         let instruction = concat!(
             "Answer the latest meeting question using only the supplied project evidence. ",

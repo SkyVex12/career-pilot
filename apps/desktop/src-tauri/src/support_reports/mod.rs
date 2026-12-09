@@ -5,10 +5,11 @@ mod model;
 mod tests;
 use crate::{AppState, Res};
 use copilot_client::api::ApiError;
-use journal::{Recorder, Reports};
+pub(crate) use journal::Recorder;
+use journal::Reports;
 #[cfg(feature = "release")]
 pub(crate) use model::Updater;
-pub(crate) use model::{Agent, Audio, Code, Network, Session};
+pub(crate) use model::{Agent, Audio, Code, Network, Project, Session};
 use model::{Event, ExceptionClass, Ui};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::OnceLock};

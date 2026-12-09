@@ -25,6 +25,13 @@ EVENT_CODES = {
         "check_failed",
     },
     "session": {"start_failed", "resume_failed"},
+    "project": {
+        "storage_unavailable",
+        "folder_denied",
+        "folder_unavailable",
+        "no_readable_text",
+        "scan_interrupted",
+    },
     "runtime": {"panic"},
     "network": {"reconnecting", "connection_closed", "request_failed"},
     "updater": {"check_failed", "download_failed", "install_failed"},
@@ -54,7 +61,9 @@ Coordinate = Annotated[int, Field(ge=1, le=1_000_000)]
 class DiagnosticEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     at: Annotated[str, Field(json_schema_extra={"format": "date-time"})]
-    component: Literal["audio", "session", "network", "updater", "agent", "ui", "runtime"]
+    component: Literal[
+        "audio", "session", "project", "network", "updater", "agent", "ui", "runtime"
+    ]
     code: str
     native_domain: (
         Literal["screencapturekit", "osstatus", "cocoa", "posix", "authorization", "other"] | None

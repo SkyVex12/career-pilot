@@ -132,7 +132,9 @@ async fn check_work_laptop(accepts_usage: bool) {
                 }
                 publish.send_modify(|snapshot| snapshot.text = "A canary".into());
                 partial_received.notified().await;
-                let found = serde_json::to_value(context::retrieve(&folder, &question)?).unwrap();
+                let excerpts =
+                    context::retrieve(&folder, &question).map_err(|e| e.report(&Default::default()))?;
+                let found = serde_json::to_value(excerpts).unwrap();
                 Ok(format!(
                     "{} ({}:{})",
                     found[0]["text"].as_str().unwrap().trim(),
@@ -360,6 +362,7 @@ async fn passive_restore_skips_unpaired_logins_and_parks_denied_access_until_ret
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Denied(AtomicUsize);
+    impl super::pairing::ProjectStorage for Denied {}
     impl SecretStore for Denied {
         fn get(&self, _: &str) -> Result<Option<String>, AuthError> {
             self.0.fetch_add(1, Ordering::Relaxed);

@@ -20,6 +20,7 @@ choices!(Audio {
     StateSnapshot
 });
 choices!(Session { StartFailed, ResumeFailed });
+choices!(Project { StorageUnavailable, FolderDenied, FolderUnavailable, NoReadableText, ScanInterrupted });
 choices!(Network { Reconnecting, ConnectionClosed, RequestFailed });
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum Updater {
@@ -62,6 +63,7 @@ pub(crate) enum ExceptionClass {
 pub(crate) enum Code {
     Audio(Audio),
     Session(Session),
+    Project(Project),
     Network(Network),
     Updater(Updater),
     Agent(Agent),

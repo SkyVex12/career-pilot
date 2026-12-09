@@ -86,13 +86,35 @@ fn wire_contains_allowlisted_metadata_and_no_renderer_strings() {
         arch: Arch::Aarch64,
         os_version: Some("14.1.2".into()),
         signing: Some(Signing::AdHoc),
-        events: vec![audio, event],
+        events: vec![
+            audio,
+            event,
+            Event::new(Code::Project(Project::StorageUnavailable)),
+            Event::new(Code::Project(Project::FolderDenied)),
+            Event::new(Code::Project(Project::FolderUnavailable)),
+            Event::new(Code::Project(Project::NoReadableText)),
+            Event::new(Code::Project(Project::ScanInterrupted)),
+        ],
     };
     assert!(snapshot.validate());
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     assert!(!text.contains("secret") && !text.contains("private") && !text.contains("token"));
     assert!(text.contains("stream_start_failed") && text.contains("screencapturekit"));
+    let serialized = serde_json::to_value(&snapshot).unwrap();
+    let project_events = &serialized["events"].as_array().unwrap()[2..];
+    for (event, code) in project_events.iter().zip([
+        "storage_unavailable",
+        "folder_denied",
+        "folder_unavailable",
+        "no_readable_text",
+        "scan_interrupted",
+    ]) {
+        assert_eq!(event["component"], "project");
+        assert_eq!(event["code"], code);
+        assert!(event["at"].is_string());
+        assert_eq!(event.as_object().unwrap().len(), 3);
+    }
     assert!(bytes.len() < 12 * 1024);
     println!("SUPPORT_WIRE_FIXTURE={text}");
 }

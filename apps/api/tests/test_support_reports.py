@@ -92,6 +92,26 @@ def test_schema_rejects_unstructured_or_misplaced_fields(overrides: dict[str, An
         DiagnosticReport.model_validate_json(json.dumps(report() | overrides))
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "folder_denied",
+        "folder_unavailable",
+        "no_readable_text",
+        "storage_unavailable",
+        "scan_interrupted",
+    ],
+)
+def test_project_diagnostics_accept_only_codes_without_a_folder_path(code: str) -> None:
+    event = {"component": "project", "code": code, "at": "2026-12-09T01:02:03Z"}
+    payload = report() | {"events": [event]}
+    assert DiagnosticReport.model_validate_json(json.dumps(payload)).events[0].code == code
+    with pytest.raises(ValidationError):
+        DiagnosticReport.model_validate_json(
+            json.dumps(payload | {"events": [event | {"path": "/private/project"}]})
+        )
+
+
 @pytest.mark.stack
 async def test_authenticated_submission_and_staff_receipt(api: Api, monkeypatch) -> None:
     owner, auth = api.user()

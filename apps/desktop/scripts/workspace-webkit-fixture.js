@@ -277,8 +277,16 @@
       await measure("composer", ".ov-composer");
       await measure("status", ".ov-head-status");
       await measure("actions", ".ov-window-actions");
-      const surface = await waitFor(".ov", el => el.style.getPropertyValue("--ov-alpha") === "0.1");
-      if (Math.abs(alpha(surface) - 0.1) > 0.01) problems.push("Clear did not preserve open-space transparency");
+      // WebKit can expose the new custom property a frame before the background transition paints.
+      const waitForBackground = async value => {
+        try {
+          await waitFor(".ov", el => el.style.getPropertyValue("--ov-alpha") === String(value) &&
+            Math.abs(alpha(el) - value) <= 0.01);
+        } catch {
+          throw new Error("The floating background did not reach " + value * 100 + "% opacity");
+        }
+      };
+      await waitForBackground(0.1);
       for (const selector of [".ov-head", ".ov-composer", ".ov-ask-input", ".ov-pane-head",
         ...(reading ? [".card.is-now", ".tx"] : [".ov-pane-answers .ov-empty"])]) {
         const element = await waitFor(selector);
@@ -316,10 +324,8 @@
       for (const value of [100, 10]) {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(slider, String(value));
         slider.dispatchEvent(new Event("input", { bubbles: true }));
-        await waitFor(".ov", el => el.style.getPropertyValue("--ov-alpha") === String(value / 100));
-        if (Math.abs(alpha(surface) - value / 100) > 0.01 || floatingOpacity !== value / 100) {
-          problems.push("The transparency slider or saved floating background did not reach " + value);
-        }
+        await waitForBackground(value / 100);
+        if (floatingOpacity !== value / 100) problems.push("The transparency setting was not saved at " + value);
         if (alpha(document.querySelector(".ov-ask-input")) !== 1) problems.push("The composer followed the background slider");
       }
       const closeButton = await measure("closeSettings", 'button[aria-label="Close quick settings"]');
