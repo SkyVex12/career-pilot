@@ -11,15 +11,6 @@ export interface WorkAgentProfile {
   available: boolean;
 }
 
-export interface WorkAgentHub {
-  profiles: WorkAgentProfile[];
-  default_id: string | null;
-}
-
-export function getWorkAgentHub() {
-  return invoke<WorkAgentHub>("agent_hub_state");
-}
-
 export type WorkEffort = "low" | "medium" | "high";
 
 export interface ProjectAIOptions {
@@ -28,6 +19,7 @@ export interface ProjectAIOptions {
 }
 
 export interface WorkQuestionOptions extends Partial<ProjectAIOptions> {
+  agent_id?: string;
   parent_id?: string;
   history?: { question: string; answer: string }[];
   context_summary?: string;
@@ -71,6 +63,9 @@ export interface WorkConnector extends Partial<ProjectAIOptions> {
   project_label: string;
   agent: WorkAgent;
   agent_label?: string | null;
+  /** Present on computer-owned projects. The host advertises only IDs, providers and display names. */
+  agents?: Pick<WorkAgentProfile, "id" | "provider" | "name">[];
+  default_agent_id?: string | null;
   online: boolean;
   last_seen_at?: string | null;
   supports_model_settings?: boolean;
@@ -99,6 +94,7 @@ export function supportsProjectAIFollowups(connection: WorkConnector) {
 }
 
 export interface WorkQuestion extends Partial<ProjectAIOptions> {
+  agent_id?: string;
   revision?: string;
   usage?: WorkUsage | null;
   id: string;
@@ -109,6 +105,7 @@ export interface WorkQuestion extends Partial<ProjectAIOptions> {
 }
 
 export interface LocalWorkConnector extends Partial<ProjectAIOptions> {
+  computerOwned?: boolean;
   localOnly?: boolean;
   enabled: boolean;
   connectorId: string | null;
@@ -161,18 +158,57 @@ export function getWorkConnectorStatus(accountScope?: string, retry = false) {
   return invoke<LocalWorkConnector>("work_connector_status", { accountScope, ...(retry && { retry }) });
 }
 
+async function readProjectList<T>(command: string, args: Record<string, unknown>, legacy: () => Promise<T[]>) {
+  try {
+    const rows = await invoke<T[]>(command, args);
+    if (!Array.isArray(rows)) throw new Error("Couldn’t read the connected projects on this computer.");
+    return rows;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message !== `Command ${command} not found`) throw error;
+    return legacy();
+  }
+}
+
+export async function getLocalWorkProjects(accountScope: string): Promise<WorkConnector[]> {
+  const projects = await readProjectList("work_connector_locals", { accountScope }, async () => {
+    const project = await getLocalWorkProject(accountScope);
+    return project ? [project] : [];
+  });
+  if (projects.some(project => project?.local !== true || typeof project.id !== "string" || !project.id)) {
+    throw new Error("Couldn’t verify this computer’s project access.");
+  }
+  return projects;
+}
+
+export function getWorkConnectorStatuses(accountScope?: string, retry = false): Promise<LocalWorkConnector[]> {
+  return readProjectList("work_connector_statuses", { accountScope, ...(retry && { retry }) }, async () => {
+    const current = await getWorkConnectorStatus(accountScope, retry);
+    if (typeof current?.enabled !== "boolean") throw new Error("Couldn’t read project access on this computer.");
+    return current.enabled ? [current] : [];
+  });
+}
+
 export function chooseWorkProject(accountScope?: string) {
   return invoke<string | null>("work_connector_choose_project", { accountScope });
 }
 
-export function enableWorkConnector(options: { projectPath: string; provider: WorkAgent; label: string; agentProfileId?: string; accountScope?: string; localOnly?: boolean } & Partial<ProjectAIOptions>) {
+export function openWorkProjectFolder(accountScope: string, connectorId: string) {
+  return invoke<void>("work_connector_open_project_folder", { accountScope, connectorId });
+}
+
+export function allowWorkProjectAgentSwitching(accountScope: string, connectorId: string) {
+  return invoke<LocalWorkConnector>("work_connector_allow_agent_switching", { accountScope, connectorId });
+}
+
+export function enableWorkConnector(options: { projectPath: string; provider?: WorkAgent; label: string; agentProfileId?: string; accountScope?: string; localOnly?: boolean } & Partial<ProjectAIOptions>) {
   return invoke<LocalWorkConnector>("work_connector_enable", options);
 }
 
-export function updateWorkConnectorSettings(options: ProjectAIOptions & { accountScope?: string }) {
+export function updateWorkConnectorSettings(options: ProjectAIOptions & { accountScope?: string; connectorId: string }) {
   return invoke<LocalWorkConnector>("work_connector_update_settings", { ...options });
 }
 
-export function disableWorkConnector(accountScope?: string) {
-  return invoke<LocalWorkConnector>("work_connector_disable", { accountScope });
+export function disableWorkConnector(accountScope?: string, connectorId?: string) {
+  return invoke<LocalWorkConnector>("work_connector_disable", { accountScope, connectorId });
 }

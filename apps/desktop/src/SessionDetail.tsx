@@ -5,7 +5,7 @@ import { openAsk } from "./Ask";
 // them; when the transcript was stored, also the call as the overlay showed it (Replay) and the
 // plain transcript (Transcript).
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
-import { rest, POLL_READ, type InterviewIdentity, type Replay, type SessionDetail as Detail, type WorkspaceRequestScope } from "./api";
+import { rest, POLL_READ, type InterviewIdentity, type OutputKind, type Replay, type SessionDetail as Detail, type WorkspaceRequestScope } from "./api";
 import { useDataActivity } from "./usePolling";
 import { ConversationView, ViewControls } from "./ConversationView";
 import { useViewPrefs } from "./viewPreferences";
@@ -44,7 +44,7 @@ export function SessionTranscript({ rows, notice, focusKey, focusedRow, language
       aria-current={row.key === focusKey ? "location" : undefined}>
       <span className="sd-at ui-num">{row.at}</span>
       <span className={row.who === "You" ? "sd-who is-you" : "sd-who"}>{row.who}</span>
-      <span className="sd-text" dir="auto" lang={language}>{row.key === focusKey ? <mark style={{ background:"rgba(183, 38, 75, 0.16)", color:"inherit", borderRadius:3 }}>{row.text}</mark> : row.text}</span>
+      <span className="sd-text" dir="auto" lang={language}>{row.key === focusKey ? <mark style={{ background:"var(--accent-soft)", color:"var(--accent)", borderRadius:3 }}>{row.text}</mark> : row.text}</span>
     </li>)}</ol>
   </div>;
 }
@@ -101,6 +101,7 @@ export function SessionDetail({
   const [savingNotes, setSavingNotes] = useState(false);
   const [notesError, setNotesError] = useState<string | null>(null);
   const [notesSaved, setNotesSaved] = useState(false);
+  const notesEditor = useRef<HTMLTextAreaElement>(null);
   const focusedRow = useRef<HTMLLIElement>(null);
   const currentId = useRef(sessionId);
   currentId.current = sessionId;
@@ -139,7 +140,11 @@ export function SessionDetail({
   const { title, context } = session ? sessionLabels({ ...session, ...identity }) : { title: "Session", context: "" };
   const canEditIdentity = session && identity && editableIdentity !== false && canEditInterviewIdentity(session) && !identityPending?.(session);
   const stored = Boolean(session?.store_transcript);
-  const outputs = state.phase === "ready" ? outputsInOrder(state.session) : [];
+  const outputs: [OutputKind, string | null][] = state.phase === "ready" ? outputsInOrder(state.session) : [];
+  if (!outputs.some(([kind]) => kind === "summary")) {
+    const position = outputs[0]?.[0] === "standup_report" ? 1 : 0;
+    outputs.splice(position, 0, ["summary", null]);
+  }
   const sessionFacts = session && facts(session);
   const matchingFocus = transcriptFocus?.sessionId === sessionId ? transcriptFocus : undefined;
   const wantsReplay = session?.id === sessionId && stored && state.phase === "ready" && (tab === "transcript" || tab === "replay" || !!matchingFocus);
@@ -219,7 +224,7 @@ export function SessionDetail({
 
   const pendingOutput = (
     <div className="sd-reading">
-      {state.phase === "ready" && outputs.length === 0 && (
+      {state.phase === "ready" && (
         <EmptyState icon={<Icon name="document" size={28} />} title="No summary">
           {stored ? "The transcript and replay are available in their tabs." : "No summary or transcript was stored for this session."}
         </EmptyState>
@@ -239,36 +244,40 @@ export function SessionDetail({
   const notesPanel = (
     <div className="sd-reading sd-notes">
       {notes.loaded ? <>
-        <div className="sd-output-toolbar">
-          <span className="ui-spacer" />
+        <Field label="Session notes" hint="Private notes saved with this session. The transcript setting does not affect these notes." hintMode="tooltip">
+          <Textarea ref={notesEditor} rows={4} maxLength={20000} value={notes.draft} disabled={savingNotes} placeholder="Add reminders, questions or next steps…" onChange={(e) => { setNotes((n) => ({ ...n, draft: e.target.value })); setNotesSaved(false); }} />
+        </Field>
+        <div className="sd-notes-actions">
           <span className="ui-field-hint" role="status">{savingNotes ? "Saving…" : notes.draft !== notes.saved ? "Unsaved changes" : notesSaved ? "Saved" : ""}</span>
           <Button size="sm" disabled={savingNotes || notes.draft === notes.saved} onClick={() => { setNotes((n) => ({ ...n, draft: n.saved })); setNotesError(null); setNotesSaved(false); }}>Discard</Button>
           <Button size="sm" variant="primary" loading={savingNotes} disabled={notes.draft === notes.saved || notesError?.includes("HTTP 409")} onClick={saveNotes}>Save notes</Button>
         </div>
-        <Field label="Session notes" hint="Private notes saved with this session. The transcript setting does not affect these notes." hintMode="tooltip">
-          <Textarea rows={12} maxLength={20000} value={notes.draft} disabled={savingNotes} placeholder="Add reminders, questions or next steps…" onChange={(e) => { setNotes((n) => ({ ...n, draft: e.target.value })); setNotesSaved(false); }} />
-        </Field>
         {notesError && <Banner tone="danger" title="Could not save notes" action={notesError.includes("HTTP 409") ? <Button size="sm" onClick={reloadNotes} loading={savingNotes}>Load latest notes</Button> : <Button size="sm" onClick={saveNotes} loading={savingNotes}>Retry</Button>}>{notesError}</Banner>}
         {notesReview !== null && <Card title="Latest saved notes"><p>Your draft is preserved above. Review the saved version before saving again.</p><div className="feature-prose">{notesReview || "No saved notes."}</div></Card>}
       </> : <Banner tone="neutral">Notes are unavailable with this server version.</Banner>}
     </div>
   );
 
-  const outputTabs = outputs.map(([kind, text], index) => ({
-    value: index === 0 ? "primary" : kind,
-    label: kind === "follow_up_email" ? "Follow-up" : OUTPUT_TITLES[kind],
-    content: kind === "summary" && isSummaryNotice(text) ? <section className="sd-reading sd-unavailable">
+  const outputTabs = outputs.map(([kind, text], index) => {
+    const content = text === null ? pendingOutput : kind === "summary" && isSummaryNotice(text) ? <section className="sd-reading sd-unavailable">
       <div><h2>{stored ? "No conversation was captured" : "No written summary"}</h2>
         <p>{stored ? "CoRuby did not receive a transcript for this session. Check microphone and system audio before your next session." : "The transcript wasn't saved, so a written summary isn't available. You can still keep your own notes."}</p>
-        <Button size="sm" onClick={() => setTab("notes")}>Add session notes</Button>
+        {notes.loaded && <Button size="sm" onClick={() => notesEditor.current?.focus()}>Add session notes</Button>}
       </div>
     </section> : <section className="sd-reading">
       <div className="sd-output-toolbar"><CopyButton text={text} /></div>
       <ReviewText text={text} />
       {kind === "standup_report" && session?.employer_id && <p className="ui-field-hint sd-output-note">Commitments are saved under Work context → Saved facts.</p>}
       {!stored && index === 0 && <p className="ui-field-hint detail-note">The transcript was not stored, so transcript and replay are unavailable.</p>}
-    </section>,
-  }));
+    </section>;
+    return {
+      value: index === 0 ? "primary" : kind,
+      label: OUTPUT_TITLES[kind],
+      content: kind === "summary" && state.phase === "ready"
+        ? <div className="sd-summary">{content}{notesPanel}</div>
+        : content,
+    };
+  });
 
   const replayPanel = replayError ? (
     <Banner tone="danger" title="Could not load the replay" action={<Button size="sm" onClick={() => setReplayRound((r) => r + 1)}>Retry</Button>}>
@@ -326,13 +335,12 @@ export function SessionDetail({
           setEditingIdentity(null); setRound(previous => previous + 1); onIdentitySaved?.(names);
         }} />}
       <Tabs label="Session review" value={tab} onChange={setTab} items={[
-          ...(outputTabs.length ? outputTabs : [{ value: "primary", label: "Summary", content: pendingOutput }]),
+          ...outputTabs,
           ...(state.phase === "ready" && stored ? [{ value: "transcript", label: "Transcript", content: transcriptPanel }, { value: "replay", label: "Replay", content: replayPanel }] : []),
           { value: "recordings", label: "Recordings", content: <SessionRecordings key={sessionId} sessionId={sessionId} /> },
           ...(workspaceScope ? [{ value: "project-chat", label: "Project AI chat", content: <SessionProjectChats
             key={JSON.stringify([workspaceScope.accountScope, workspaceScope.profile, sessionId])}
             workspaceScope={workspaceScope} sessionId={sessionId} /> }] : []),
-          ...(state.phase === "ready" ? [{ value: "notes", label: "Notes", content: notesPanel }] : []),
         ]} />
       <ConfirmDialog open={leaving !== null} onOpenChange={(open) => !open && setLeaving(null)} title="Discard unsaved notes?" confirmLabel="Discard notes" onConfirm={async () => { drafts?.delete(sessionId); leaving?.(); setLeaving(null); }}>Your changes have not been saved.</ConfirmDialog>
       {onDeleted && (
@@ -347,7 +355,7 @@ export function SessionDetail({
             onDeleted();
           }}
         >
-          Its notes, transcript and outputs are deleted. Local recording files stay on this device. You can find them later in Settings → General → Open recordings folder. To find saved local chats, open History and choose Project AI chats in the Session type filter. Facts already approved into your memory stay.
+          Its notes, transcript and outputs are deleted. Local recording files stay on this device. To find them later, choose Open folder in the overlay’s recording menu. To find saved local chats, open History and choose Project AI chats in the Session type filter. Facts already approved into your memory stay.
         </ConfirmDialog>
       )}
     </article>

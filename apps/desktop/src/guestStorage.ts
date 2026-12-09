@@ -1,7 +1,7 @@
 import { rest, type HostSeat, type Settings } from "./api";
 
 export interface GuestPerson { email: string; name?: string }
-export interface PlannedGuest extends GuestPerson { screen: boolean; control: boolean }
+export interface PlannedGuest extends GuestPerson { screen: boolean; control: boolean; control_on_share?: boolean }
 export interface InviteFailure { guest: PlannedGuest; error: string }
 export interface InviteProgress { sessionId: string; scope: string; pending: number; failures: InviteFailure[] }
 const RECENT = "ruby.recentGuests.v1:";
@@ -59,7 +59,7 @@ export async function invitePlannedGuests(sessionId: string, scope: string, gues
   }
   for (const guest of selected) {
     try {
-      await rest.inviteGuest(sessionId, guest.email, guestCapabilities(guest, media));
+      await rest.inviteGuest(sessionId, guest.email, guestCapabilities(guest, media), guest.control_on_share === true);
       rememberGuest(scope, guest);
     } catch (error) { progress.failures.push({ guest, error: String(error) }); }
     progress.pending--;

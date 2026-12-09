@@ -3380,7 +3380,7 @@ class SessionManager:
                 async with httpx2.AsyncClient(timeout=30, trust_env=False) as client:
                     response = await client.patch(
                         f"{url}/v1/applications/{application}",
-                        json={"prepare_for_session": True},
+                        json={"prepare_for_session": True, "preparation_context": "real"},
                         headers={"Authorization": "Bearer " + token, "x-copilot-profile": str(uid)},
                     )
                     response.raise_for_status()

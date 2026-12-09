@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from copilot_api.application_setup import select_calendar_target
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.routes import calendar
 from copilot_core.db import Conn
@@ -316,6 +317,8 @@ async def save_appointment(
                 encrypted,
                 key,
             )
+        if update_setup:
+            await select_calendar_target(conn, profile, owner, target)
         return await details(
             svc, conn, await load_row(conn, owner, profile, appointment_id), profile
         )

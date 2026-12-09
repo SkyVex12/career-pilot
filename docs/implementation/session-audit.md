@@ -1,8 +1,8 @@
 # Session quality review
 
-CoRuby serves retained call history to the staff admin through two read-only endpoints under `/v1/admin/session-audit`. Apply migration `0062_session_audit.sql` and configure `COPILOT_SESSION_AUDIT_TOKEN` in the product API with a dedicated random token of at least 32 characters. The product API retains its existing encryption keys.
+CoRuby serves retained call history to the staff admin through two read-only endpoints under `/v1/admin/session-audit`. Apply migrations through `0071_session_review_outputs.sql` and configure `COPILOT_SESSION_AUDIT_TOKEN` in the product API with a dedicated random token of at least 32 characters. The product API retains its existing encryption keys.
 
-Search targets session IDs and recorded creator IDs, names and emails. Older sessions without a recorded creator appear with an unknown account. The error filter uses failed admissions and recorded session log, finalization and post-call job failures. The timeline includes persisted speech, kept questions, quick and detailed suggestions, recorded feedback, and retained post-call summaries, coaching feedback, follow-up email drafts and standup reports. The product does not retain every transient gateway error. Storage-disabled sessions contain timing and event metadata. Private-context calls, expired history and deleted sessions are excluded.
+Search targets session IDs and recorded creator IDs, names and emails. Older sessions without a recorded creator appear with an unknown account. The error filter uses failed admissions and recorded session log, finalization and post-call job failures. The timeline includes persisted speech, kept questions, quick and detailed suggestions, recorded feedback, and retained post-call summaries, coaching feedback and standup reports. The product does not retain every transient gateway error. Storage-disabled sessions contain timing and event metadata. Private-context calls, expired history and deleted sessions are excluded.
 
 ## Desktop support reports
 

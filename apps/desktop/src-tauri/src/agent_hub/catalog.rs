@@ -1,4 +1,4 @@
-use super::{AgentLaunch, HubState, Profile, available, change, main_window, read, root, view};
+use super::{AgentLaunch, ApprovalEdit, HubState, Profile, available, change, main_window, read, root, view};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -52,6 +52,23 @@ fn target() -> String {
 fn entry(id: &str) -> Result<&'static Entry, String> {
     ITEMS.iter().find(|e| e.id == id).ok_or_else(|| "Unknown catalog agent.".into())
 }
+fn canonical_id(id: &str) -> &str {
+    if id == "opencode-v2" { "opencode" } else { id }
+}
+
+pub(super) fn launch_available(launch: &AgentLaunch, catalog_id: Option<&str>) -> bool {
+    if !available(&launch.program) {
+        return false;
+    }
+    let Some(first) = launch.args.first().map(Path::new) else { return true };
+    // Managed npm installations launch Node with an absolute entry point in node_modules.
+    // User-supplied arguments and the pinned native binaries have different lifecycles.
+    let npm_script = first.is_absolute()
+        && first.ancestors().any(|dir| dir.ends_with("node_modules"))
+        && catalog_id.and_then(|id| entry(id).ok()).is_some_and(|item| item.npm.is_some());
+    !npm_script || first.is_file()
+}
+
 pub(super) fn require_manual_entry(id: &str) -> Result<(), String> {
     let item = entry(id)?;
     if item.binary.contains_key(&target()) || item.npm.is_some() {
@@ -386,14 +403,8 @@ pub(crate) async fn agent_hub_install(
     let dir = root(&app)?;
     let registry = read(&dir)?;
     let binary = item.binary.get(&target());
-    if let Some(profile) = registry.profiles.iter().find(|p| p.catalog_id.as_deref() == Some(&id))
-        && available(&profile.launch.program)
-        && (binary.is_some()
-            || !profile
-                .launch
-                .args
-                .first()
-                .is_some_and(|a| Path::new(a).is_absolute() && !Path::new(a).is_file()))
+    let same_entry = |p: &Profile| p.catalog_id.as_deref().map(canonical_id) == Some(canonical_id(&item.id));
+    if registry.profiles.iter().any(|p| same_entry(p) && launch_available(&p.launch, p.catalog_id.as_deref()))
     {
         return Ok(view(registry));
     }
@@ -411,17 +422,22 @@ pub(crate) async fn agent_hub_install(
         return Err("Open this provider's guide to install an executable for this computer.".into());
     };
     let state = change(&app, |registry| {
-        if let Some(existing) = registry.profiles.iter_mut().find(|p| p.catalog_id.as_deref() == Some(&id)) {
+        let approval = if let Some(existing) = registry.profiles.iter_mut().find(|p| same_entry(p)) {
+            let approval = ApprovalEdit::approve(&existing.id, &launch)?;
             existing.launch = launch;
+            approval
         } else {
+            let profile_id = uuid::Uuid::now_v7().to_string();
+            let approval = ApprovalEdit::approve(&profile_id, &launch)?;
             registry.profiles.push(Profile {
-                id: uuid::Uuid::now_v7().to_string(),
+                id: profile_id,
                 name: item.name.clone(),
                 launch,
                 catalog_id: Some(id),
             });
-        }
-        Ok(())
+            approval
+        };
+        Ok(Some(approval))
     })?;
     // Keep package files only once the profile has been persisted.
     let _ = install.keep();
@@ -455,6 +471,26 @@ mod tests {
             local_path("./goose-package\\goose.exe").unwrap(),
             Path::new("goose-package").join("goose.exe")
         );
+    }
+
+    #[test]
+    fn a_managed_npm_install_requires_its_script_without_interpreting_custom_profile_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("node_modules").join("agent");
+        std::fs::create_dir_all(&package).unwrap();
+        let script = package.join("cli.cjs");
+        let launch = AgentLaunch {
+            program: std::env::current_exe().unwrap(),
+            args: vec![script.to_str().unwrap().to_owned()],
+        };
+        std::fs::write(&script, "").unwrap();
+        assert!(launch_available(&launch, Some("pi-acp")));
+        std::fs::remove_file(script).unwrap();
+        assert!(!launch_available(&launch, Some("pi-acp")));
+        assert!(launch_available(&launch, None));
+        assert!(launch_available(&launch, Some("auggie")));
+        assert_eq!(canonical_id("opencode"), canonical_id("opencode-v2"));
+        assert_ne!(canonical_id("kimi"), canonical_id("kimi-code"));
     }
 
     #[test]

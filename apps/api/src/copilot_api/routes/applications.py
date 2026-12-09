@@ -20,6 +20,7 @@ import asyncpg
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from copilot_api.application_setup import recover_calendar_selections, select_for_real_setup
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.tracker_board import Stage, TrackerPlacement, stored_placement
 from copilot_core import jobs, keys, pack_operations, resumes
@@ -37,6 +38,7 @@ MAX_RESUME_TEXT = 100_000
 
 class ApplicationIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    prepare_for_session: bool = False
     company: str = Field(min_length=1, max_length=200)
     role: str = Field(min_length=1, max_length=200)
     url: str | None = Field(default=None, max_length=2000)
@@ -54,6 +56,7 @@ class ApplicationIn(BaseModel):
 class ApplicationPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prepare_for_session: Literal[True] | None = None
+    preparation_context: Literal["real", "mock"] | None = None
     company: str | None = Field(default=None, min_length=1, max_length=200)
     role: str | None = Field(default=None, min_length=1, max_length=200)
     url: str | None = Field(default=None, max_length=2000)
@@ -151,15 +154,37 @@ async def durable_pack_states(conn: Conn, contexts: list[str]) -> dict[str, str]
 
 
 APPLICATION_SQL = """
-select a.id, a.company, a.role, a.url, a.source_site, a.stage, a.note, a.created_at,
-       a.updated_at, a.resume_version_id as manual_version, a.career_os_application_id,
+select a.id, a.company, a.role, a.url, a.source_site, a.stage, a.note,
+       case when a.career_os_application_id is null or a.source_creation_known
+            then a.created_at end as created_at,
+       case when a.career_os_application_id is null or a.source_clock_verified
+            then a.updated_at
+            else coalesce(a.tracker_edited_at,
+                 case when a.updated_at>a.pulled_at then a.updated_at end) end as updated_at,
+       a.resume_version_id as manual_version, a.career_os_application_id,
        a.pulled_at, a.career_os_hash, a.career_os_baseline->>'detail_pending' as detail_pending,
        a.career_os_baseline->'source_resume' as source_resume,
+       (chosen.application_id is not null or exists (
+           select 1 from app.sessions s
+           where s.user_id=a.user_id and s.mode='interview'
+             and (s.job_id=a.id or s.interview_id in (
+                 select i.id from app.interviews i where i.job_id=a.id))
+             and coalesce(s.created_by_account_id,s.user_id)=chosen_actor.id
+             and (s.private_context_account_id is null
+                  or s.private_context_account_id=chosen_actor.id)
+       ) or (not a.requires_setup_selection and w.created_by_account_id=chosen_actor.id and (
+            (a.career_os_application_id is not null and
+             (a.career_os_baseline is null or a.career_os_baseline ? 'legacy_setup_import'))
+            or exists (select 1 from app.interviews i where i.job_id=a.id and i.user_id=a.user_id)
+       ))) as session_setup_eligible,
        tp.board_id as tracker_board_id, tp.list_id as tracker_list_id,
        p.rv, v.kind as rv_kind, v.label as rv_label,
        v.status as rv_status, v.source as rv_source, v.application_id as rv_application_id
 from app.applications a
+join app.workspaces w on w.id=a.user_id
+cross join (select nullif(current_setting('app.account_id',true),'')::uuid as id) chosen_actor
 left join app.tracker_placements tp on tp.application_id=a.id
+left join app.application_setup_selections chosen on chosen.application_id=a.id
 cross join lateral (select app.paired_resume(a.id) as rv) p
 left join app.resume_versions v on v.id = p.rv
 """
@@ -180,19 +205,20 @@ def _application(row: Any) -> dict[str, Any]:
     if row["career_os_application_id"] is not None:
         origin = {
             "application_id": row["career_os_application_id"],
-            "pulled_at": row["pulled_at"].isoformat(),
+            "pulled_at": row["pulled_at"].isoformat() if row["pulled_at"] else None,
             "content_hash": row["career_os_hash"],
         }
     return {
         "id": str(row["id"]),
+        "session_setup_eligible": row["session_setup_eligible"],
         "company": row["company"],
         "role": row["role"],
         "url": row["url"],
         "source_site": row["source_site"],
         "stage": row["stage"],
         "note": row["note"],
-        "created_at": row["created_at"].isoformat(),
-        "updated_at": row["updated_at"].isoformat(),
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
         "resume": resume,
         "career_os": origin,
         "tracker_placement": stored_placement(row),
@@ -256,9 +282,10 @@ async def seal_tailored(
 
 
 @router.get("/applications")
-async def list_applications(svc: SvcDep, user: UserDep) -> dict[str, Any]:
+async def list_applications(svc: SvcDep, account: AccountDep, user: UserDep) -> dict[str, Any]:
     async with svc.tx(user) as conn:
-        rows = await conn.fetch(APPLICATION_SQL + " order by a.created_at desc, a.id desc")
+        await recover_calendar_selections(svc, conn, user.user_id, account.user_id)
+        rows = await conn.fetch(APPLICATION_SQL + " order by created_at desc nulls last, a.id desc")
         states = await durable_pack_states(conn, [f"job:{r['id']}" for r in rows])
     index = await svc.valkey.hgetall(keys.pack_index(user.user_id))
     by_field = {text(k): text(v) for k, v in index.items()}
@@ -289,17 +316,21 @@ async def lock_tracker_link(conn: Conn, link: dict[str, Any]) -> None:
 
 async def save_tracker_placement(
     conn: Conn, application_id: UUID, workspace: UUID, actor: UUID, placement: TrackerPlacement
-) -> None:
-    await conn.execute(
-        "insert into app.tracker_placements"
-        " (application_id,workspace_id,account_id,board_id,list_id)"
-        " values ($1,$2,$3,$4,$5) on conflict(application_id,account_id) do update"
-        " set board_id=excluded.board_id, list_id=excluded.list_id",
-        application_id,
-        workspace,
-        actor,
-        placement.board_id,
-        placement.list_id,
+) -> bool:
+    return bool(
+        await conn.fetchval(
+            "insert into app.tracker_placements"
+            " (application_id,workspace_id,account_id,board_id,list_id)"
+            " values ($1,$2,$3,$4,$5) on conflict(application_id,account_id) do update"
+            " set board_id=excluded.board_id, list_id=excluded.list_id"
+            " where (tracker_placements.board_id,tracker_placements.list_id)"
+            " is distinct from (excluded.board_id,excluded.list_id) returning true",
+            application_id,
+            workspace,
+            actor,
+            placement.board_id,
+            placement.list_id,
+        )
     )
 
 
@@ -334,6 +365,8 @@ async def create_application(
         )  # fmt: skip
         if placement is not None:
             await save_tracker_placement(conn, app_id, uid, account.user_id, placement)
+        if body.prepare_for_session:
+            await select_for_real_setup(conn, uid, account.user_id, app_id)
         if body.resume_text:
             extract = await seal_tailored(svc, conn, uid, app_id, body.resume_text,
                                           body.resume_label)  # fmt: skip
@@ -427,6 +460,8 @@ async def prepare_selected_application(
     account: Principal,
     user: Principal,
     application_id: UUID,
+    *,
+    real_setup: bool,
 ) -> dict[str, Any]:
     async with _preparing.setdefault(
         (account.user_id, user.user_id, application_id), asyncio.Lock()
@@ -440,6 +475,8 @@ async def prepare_selected_application(
             )
             if row is None:
                 raise HTTPException(404, "no such application")
+            if real_setup:
+                await select_for_real_setup(conn, user.user_id, account.user_id, application_id)
             local_choice = row["resume_version_id"] or await resumes.local_tailored_choice(
                 conn, application_id
             )
@@ -494,7 +531,7 @@ async def prepare_started_application(
 ) -> None:
     """Direct role-backed practice can start while its materials catch up."""
     try:
-        await prepare_selected_application(svc, account, user, application_id)
+        await prepare_selected_application(svc, account, user, application_id, real_setup=False)
     except Exception:
         logging.getLogger(__name__).warning(
             "Could not prepare materials for a started practice session", exc_info=True
@@ -506,10 +543,15 @@ async def update_application(
     application_id: UUID, body: ApplicationPatch, svc: SvcDep, account: AccountDep, user: UserDep
 ) -> dict[str, Any]:
     uid = user.user_id
-    if "prepare_for_session" in body.model_fields_set:
-        if not body.prepare_for_session or body.model_fields_set != {"prepare_for_session"}:
+    if {"prepare_for_session", "preparation_context"} & body.model_fields_set:
+        if not body.prepare_for_session or body.model_fields_set - {
+            "prepare_for_session",
+            "preparation_context",
+        }:
             raise HTTPException(422, "Select session preparation separately from application edits")
-        return await prepare_selected_application(svc, account, user, application_id)
+        return await prepare_selected_application(
+            svc, account, user, application_id, real_setup=body.preparation_context == "real"
+        )
     changes = body.model_dump(exclude_unset=True)
     placement = body.tracker_placement
     link = None
@@ -534,22 +576,34 @@ async def update_application(
         if link is not None:
             await lock_tracker_link(conn, link)
         row = await conn.fetchrow(
-            "select jd_text, resume_version_id, stage, career_os_application_id"
+            "select company,role,url,source_site,stage,note,jd_text,resume_version_id,"
+            " career_os_application_id,career_os_stage_override"
             " from app.applications where id = $1 for update",
             application_id,
         )
         if row is None:
             raise HTTPException(404, "no such application")
         editable = ("company", "role", "url", "source_site", "stage", "note", "jd_text")
-        fields = {k: v for k, v in changes.items() if k in editable}
+        fields = {k: v for k, v in changes.items() if k in editable and row[k] != v}
         stage_changed = "stage" in fields and fields["stage"] != row["stage"]
-        if row["career_os_application_id"] and "stage" in fields and (stage_changed or placement):
+        if (
+            row["career_os_application_id"]
+            and "stage" in changes
+            and (stage_changed or placement)
+            and not row["career_os_stage_override"]
+        ):
             fields["career_os_stage_override"] = True
+        placement_changed = False
         if placement is not None:
-            await save_tracker_placement(conn, application_id, uid, account.user_id, placement)
+            placement_changed = await save_tracker_placement(
+                conn, application_id, uid, account.user_id, placement
+            )
         elif "tracker_placement" in changes or stage_changed:
-            await conn.execute(
-                "delete from app.tracker_placements where application_id=$1", application_id
+            placement_changed = bool(
+                await conn.fetchval(
+                    "delete from app.tracker_placements where application_id=$1 returning true",
+                    application_id,
+                )
             )
         repack = "jd_text" in fields and fields["jd_text"] != row["jd_text"]
         if "resume_version_id" in changes:
@@ -572,16 +626,23 @@ async def update_application(
                         )
                 await conn.execute(
                     "update app.applications set resume_version_id = $2,"
-                    " pairing_rev = pairing_rev + 1, updated_at = now() where id = $1",
+                    " pairing_rev = pairing_rev + 1, updated_at = now(),tracker_edited_at=now()"
+                    " where id = $1",
                     application_id, chosen,
                 )  # fmt: skip
                 repack = True
         if fields:
             sets = ", ".join(f"{k} = ${i}" for i, k in enumerate(fields, start=2))
             await conn.execute(
-                f"update app.applications set {sets}, updated_at = now() where id = $1",
+                f"update app.applications set {sets}, updated_at = now(),tracker_edited_at=now()"
+                " where id = $1",
                 application_id, *fields.values(),
             )  # fmt: skip
+        elif placement_changed:
+            await conn.execute(
+                "update app.applications set updated_at=now(),tracker_edited_at=now() where id=$1",
+                application_id,
+            )
         if repack:
             await enqueue_packs(svc, conn, uid, application_id)
         out = await application_out(svc, conn, uid, application_id, detail=True)
@@ -626,7 +687,9 @@ async def delete_application(application_id: UUID, svc: SvcDep, user: UserDep) -
 
 
 @router.post("/jobs", status_code=201)
-async def create_job(body: JobIn, svc: SvcDep, user: UserDep) -> dict[str, Any]:
+async def create_job(
+    body: JobIn, svc: SvcDep, user: UserDep, account: AccountDep
+) -> dict[str, Any]:
     app_id = uuid7()
     async with svc.tx(user) as conn:
         row = await conn.fetchrow(
@@ -634,6 +697,7 @@ async def create_job(body: JobIn, svc: SvcDep, user: UserDep) -> dict[str, Any]:
             " values ($1, $2, $3, $4, $5, $6) returning id, company, role, url, created_at",
             app_id, user.user_id, body.company, body.title, body.description, body.url,
         )  # fmt: skip
+        await select_for_real_setup(conn, user.user_id, account.user_id, app_id)
         await enqueue_packs(svc, conn, user.user_id, app_id)
     return {**_job(row), "pack": None}
 
@@ -644,7 +708,7 @@ def _job(row: Any) -> dict[str, Any]:
         "company": row["company"],
         "title": row["role"],
         "url": row["url"],
-        "created_at": row["created_at"].isoformat(),
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
     }
 
 
@@ -683,7 +747,9 @@ def _interview(row: Any) -> dict[str, Any]:
 
 
 @router.post("/interviews", status_code=201)
-async def create_interview(body: InterviewIn, svc: SvcDep, user: UserDep) -> dict[str, Any]:
+async def create_interview(
+    body: InterviewIn, svc: SvcDep, account: AccountDep, user: UserDep
+) -> dict[str, Any]:
     interview_id = uuid7()
     async with svc.tx(user) as conn:
         if await conn.fetchval("select 1 from app.applications where id = $1", body.job_id) is None:
@@ -694,6 +760,7 @@ async def create_interview(body: InterviewIn, svc: SvcDep, user: UserDep) -> dic
             " select i.*, a.company, a.role from i join app.applications a on a.id = i.job_id",
             interview_id, user.user_id, body.job_id, body.round, body.starts_at,
         )  # fmt: skip
+        await select_for_real_setup(conn, user.user_id, account.user_id, body.job_id)
         paired = await resumes.pairing(conn, body.job_id)
         assert paired is not None
         if not paired.preparation_deferred:

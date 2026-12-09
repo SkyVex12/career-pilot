@@ -143,16 +143,13 @@ export function Work({ active = true, askEntry, onOpenMcp, onOpenWorkLaptop }: {
     <section className="work-workspace feature-page" aria-labelledby={headingId}>
       <h1 id={headingId} className="ui-visually-hidden">Work context</h1>
       {!asking && <header className="rd-work-head">
-        {employer && <div className="rd-work-company">
-          <span className="rd-work-company-mark"><Icon name="work" size={23} /></span>
-          <div className="rd-work-company-details">
-            <Select aria-label="Company" aria-describedby={role ? roleId : undefined} value={selected ?? ""} popupMinWidth={260} onChange={(e) => setSelected(e.target.value)}>
-              {employers?.map((e) => <option key={e.id} value={e.id}>
-                {e.name}{e.status === "archived" ? " (archived)" : e.current ? "" : " (past)"}
-              </option>)}
-            </Select>
-            {role && <span id={roleId} className="rd-work-role" title={role}><bdi>{role}</bdi></span>}
-          </div>
+        {employer && <div className="rd-work-company-details">
+          <Select aria-label="Company" aria-describedby={role ? roleId : undefined} value={selected ?? ""} popupMinWidth={260} onChange={(e) => setSelected(e.target.value)}>
+            {employers?.map((e) => <option key={e.id} value={e.id}>
+              {e.name}{e.status === "archived" ? " (archived)" : e.current ? "" : " (past)"}
+            </option>)}
+          </Select>
+          {role && <span id={roleId} className="rd-work-role" title={role}><bdi>{role}</bdi></span>}
         </div>}
         <div className="rd-work-company-actions" data-tour={!employers ? "work-context" : undefined}>
           <Button variant="secondary" aria-label="Ask a question" icon={<ChatMark size={17} />} onClick={toggleChat}>Ask</Button>
@@ -210,7 +207,7 @@ export function Work({ active = true, askEntry, onOpenMcp, onOpenWorkLaptop }: {
         )
       )}
       {employers && !employer && <details className="work-personal-context feature-disclosure">
-        <summary><Icon name="plug" size={17} />Context from my AI<Icon name="chevronDown" size={15} /></summary><PersonalAI onOpenMcp={onOpenMcp} onOpenWorkLaptop={onOpenWorkLaptop} />
+        <summary>Context from my AI<Icon name="chevronDown" size={15} /></summary><PersonalAI onOpenMcp={onOpenMcp} onOpenWorkLaptop={onOpenWorkLaptop} />
       </details>}
       </div>
       <EmployerForm
@@ -479,7 +476,6 @@ function LogTab({ employer }: { employer: Employer }) {
         <div className="rd-journal-datebar">
         <IconButton label="Previous day" icon={<Icon name="chevronRight" size={18} />} className="rd-work-previous" variant="subtle" disabled={busy} onClick={() => go(shiftDay(day, -1))} />
         <label className="rd-journal-date">
-          <Icon name="calendar" size={19} />
           <span aria-hidden="true">{new Date(day + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" })}</span>
           <Icon name="chevronDown" size={14} />
           <Input ref={dateInput} type="date" aria-label="Day" value={day} disabled={busy} onChange={(e) => go(e.target.value || localDay())} />
@@ -568,7 +564,7 @@ function LogTab({ employer }: { employer: Employer }) {
       </div>
       <button type="button" className="rd-journal-facts-trigger" aria-controls="work-journal-facts"
         aria-expanded={panel === "facts"} onClick={() => setPanel(panel === "facts" ? null : "facts")}>
-        <Icon name="layers" size={16} /><span>Extracted facts</span>
+        <span>Extracted facts</span>
         {Boolean(entry?.items?.length) && <span className="rd-journal-count">{entry?.items?.length}</span>}
         <Icon name="chevronDown" size={14} />
       </button>
@@ -743,7 +739,7 @@ function MaterialTab({ employer, onDecided }: { employer: Employer; onDecided: (
         )}
       </ListState>
       <details className="rd-file-question">
-        <summary><ChatMark size={16} />Test a question<Icon name="chevronDown" size={14} /></summary>
+        <summary>Test a question<Icon name="chevronDown" size={14} /></summary>
         <TestQuestion employer={employer} ready={(docs ?? []).some(doc => (doc.sections ?? 0) > 0)} />
       </details>
       <WriteText open={writing} onOpenChange={setWriting} upload={upload} />
@@ -805,7 +801,7 @@ function WorkDocumentReview({ employer, document, pending, decide, onClose, onDe
   const metadata = documentMeta(document);
   return (
     <Dialog open onOpenChange={open => !open && onClose()} size="lg"
-      title={<span className="rd-file-heading"><Icon name="document" size={20} />{document.name}</span>}
+      title={<span className="rd-file-heading">{document.name}</span>}
       footer={<div className="rd-file-footer"><Button size="sm" variant="danger-ghost" onClick={onDelete} icon={<Icon name="trash" size={15} />}>Delete document</Button>
         <Button variant="primary" onClick={onClose}>Done</Button></div>}>
       <div className="rd-file-review">
@@ -822,12 +818,12 @@ function WorkDocumentReview({ employer, document, pending, decide, onClose, onDe
         {detail && <div className="rd-file-contents">
           {detail.error && detail.error !== document.error && <Banner tone="warning">{detail.error}</Banner>}
           <details className="rd-file-sections">
-            <summary><Icon name="layers" size={16} />{plural(detail.sections, "searchable section")}<Icon name="chevronDown" size={14} /></summary>
+            <summary>{plural(detail.sections, "searchable section")}<Icon name="chevronDown" size={14} /></summary>
             {detail.headings.length ? <ul className="doc-headings">{detail.headings.map(h => <li key={h}>{h}</li>)}</ul>
               : <p className="ui-text-2">{detail.sections ? "This file is split by paragraph." : "No sections yet."}</p>}
           </details>
           <details className="rd-file-sections">
-            <summary><Icon name="notebook" size={16} />{plural(detail.facts.length, "extracted fact")}<Icon name="chevronDown" size={14} /></summary>
+            <summary>{plural(detail.facts.length, "extracted fact")}<Icon name="chevronDown" size={14} /></summary>
             {detail.facts.length === 0 ? <p className="ui-text-2">No facts yet.</p> : <>
               {byKind(detail.facts).map(([kind, list]) => <section key={kind} aria-label={KIND_LABELS[kind]}>
                 <h4>{KIND_LABELS[kind]} ({list.length})</h4><ul className="doc-facts">{list.map(item => <li key={item.id}>

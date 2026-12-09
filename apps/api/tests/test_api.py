@@ -13,6 +13,7 @@ import httpx2
 import pytest
 from pydantic import SecretStr
 
+from copilot_api import data_cache
 from copilot_api.testing import Api
 from copilot_core import jobs, keys
 from copilot_core.auth import Principal
@@ -380,6 +381,40 @@ async def seed_session(api: Api, uid: uuid.UUID, *, ended: bool = True, outputs:
                 "update app.sessions set outputs_ready_at = now() where id = $1", sid
             )
     return sid
+
+
+async def test_legacy_follow_up_is_excluded_from_session_and_ask_sources(api: Api, monkeypatch):
+    uid, headers = api.user()
+    await api.client.get("/v1/me", headers=headers)
+    sid = await seed_session(api, uid)
+    retired = uuid.uuid4()
+    cipher, version = await api.svc.crypto.encrypt(
+        api.admin, uid, "session_outputs", str(retired), "A previously written email"
+    )
+    await api.admin.execute(
+        "insert into app.session_outputs (id,session_id,user_id,kind,content_enc,key_version)"
+        " values ($1,$2,$3,'follow_up_email',$4,$5)",
+        retired, sid, uid, cipher, version,
+    )  # fmt: skip
+
+    path = f"/v1/sessions/{sid}"
+    make_etag = data_cache.validator
+    with monkeypatch.context() as previous:
+        previous.setattr(
+            data_cache, "validator", lambda version, *parts: make_etag("data-v1", *parts)
+        )
+        old = await api.client.get(path, headers=headers)
+    detail = await api.client.get(path, headers={**headers, "If-None-Match": old.headers["etag"]})
+    assert detail.status_code == 200
+    assert detail.json()["outputs"] == {"summary": "Went well."}
+    hidden = await api.client.get(f"/v1/ask/sources/summary/{retired}", headers=headers)
+    assert hidden.status_code == 404
+    summary = await api.admin.fetchval(
+        "select id from app.session_outputs where session_id=$1 and kind='summary'", sid
+    )
+    citation = await api.client.get(f"/v1/ask/sources/summary/{summary}", headers=headers)
+    assert citation.status_code == 200
+    assert citation.json()["content"] == "Went well."
 
 
 async def test_sessions_list_detail_transcript_and_delete(api: Api) -> None:

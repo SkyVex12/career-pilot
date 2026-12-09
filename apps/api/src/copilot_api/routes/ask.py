@@ -1188,8 +1188,11 @@ async def resolve_source(
                 }
                 if kind not in tables:
                     raise HTTPException(404, "source unavailable")
+                summary_filter = (
+                    " and kind in ('summary','standup_report')" if kind == "summary" else ""
+                )
                 row = await conn.fetchrow(
-                    f"select * from app.{tables[kind]} where id=$1", UUID(source_id)
+                    f"select * from app.{tables[kind]} where id=$1{summary_filter}", UUID(source_id)
                 )
                 if row and kind == "summary":
                     permitted = await conn.fetchval(

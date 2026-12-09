@@ -26,7 +26,7 @@ import { useInterviewMinutesExhausted } from "./Wallet";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
-import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type StartRequest, type WorkspaceRequestScope } from "./api";
+import { api, rest, POLL_READ, type ApplicationDetail, type ApplicationItem, type CareerOsConnection, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type StartRequest, type WorkspaceRequestScope } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
@@ -36,7 +36,7 @@ import { usePrepareSessionApplication } from "./usePrepareSessionApplication";
 import { DevicePickers } from "./AudioDevices";
 import { audioPermissionDetails, AudioFailureBanner, MacAudioAccessHint } from "./MacAudioPermissions";
 import { useWindowMode } from "./windowMode";
-import { Icon, type IconName } from "./ui/Icon";
+import { Icon } from "./ui/Icon";
 import { WorkspaceQuickSettings } from "./WorkspaceQuickSettings";
 import { RubyLauncher } from "./RubyLauncher";
 import { useWorkspaceCallBusy, useWorkspaceCompactWindow } from "./Shell";
@@ -77,14 +77,13 @@ function calendarEditorSource(event: CalendarEditTarget) {
 const LAST_COMPANY = "copilot.lastCompany";
 const NO_DOCUMENT_IDS: string[] = [];
 
-function SetupGroup({ title, icon, summary, children }: {
+function SetupGroup({ title, summary, children }: {
   title: string;
-  icon: IconName;
   summary: string;
   children: React.ReactNode;
 }) {
   return <details className="rd-context-group">
-    <summary><Icon name={icon} size={16} /><strong>{title}</strong><small>{summary}</small><Icon name="chevronDown" size={15} /></summary>
+    <summary><strong>{title}</strong><small>{summary}</small><Icon name="chevronDown" size={15} /></summary>
     <div className="rd-context-group-body">{children}</div>
   </details>;
 }
@@ -108,7 +107,7 @@ function write(key: string, value: string) {
 const atWorkMode = (mode: Mode) => mode === "standup" || mode === "meeting";
 const NEW_APPLICATION = "new-application";
 
-export type CallPreset = { target: string; n: number; meetingTitle?: string; mode?: Mode; calendarContext?: CalendarCallContext; calendarEdit?: CalendarEditTarget };
+export type CallPreset = { target: string; n: number; preparedApplication?: ApplicationItem; preparedOwner?: string; meetingTitle?: string; mode?: Mode; calendarContext?: CalendarCallContext; calendarEdit?: CalendarEditTarget };
 
 interface SessionStartPlan {
   request: StartRequest;
@@ -170,6 +169,7 @@ export function CallScreen(props: CallProps) {
     terminalNotice.current = { scope: noticeScope, key: terminalKey };
     if (previous.scope !== noticeScope || !terminalKey || previous.key === terminalKey) return;
     const reason = session.stopped;
+    if (reason === "left" && session.seat) return;
     if (reason === "ended" && session.seat) toast({ tone: "info", text: `${session.seat.hostName}'s session ended` });
     else if (reason && ["left", "seat_removed", "seat_closed", "replaced", "outdated"].includes(reason)) toast({ tone: "info", text: STOPPED[reason] });
   }, [noticeScope, terminalKey, session.stopped, session.seat?.hostName, toast]);
@@ -251,7 +251,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
             done={Boolean(careerOs?.connected)}
             title={
               <>
-                Link HubRuby {careerOs?.required ? <Badge tone="warning">Required</Badge> : <Badge tone="neutral">Optional</Badge>}
+                Link HubRuby {careerOs?.required ? <Badge tone="warning" icon={false}>Required</Badge> : <Badge tone="neutral" icon={false}>Optional</Badge>}
               </>
             }
             doneText={careerOs?.user ? `Linked as ${careerOs.user.name || careerOs.user.id}` : "Linked"}
@@ -260,7 +260,7 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
             {careerOs && tokenSet ? <CareerOsConnect conn={careerOs} onConnected={onCareerOsChanged} /> : <p className="ui-text-2">After you sign in.</p>}
           </Step>
         )}
-        <Step n={num("resume")} done={hasResume === true} title={<>Add your resume <Badge tone="neutral">Recommended</Badge></>} doneText="Resume added" disabled={!tokenSet || locked}>
+        <Step n={num("resume")} done={hasResume === true} title={<>Add your resume <Badge tone="neutral" icon={false}>Recommended</Badge></>} doneText="Resume added" disabled={!tokenSet || locked}>
           <div className="ui-row-inline">
             <p className="ui-text-2">Answers draw on it. Without one they stay general.</p>
             <Button onClick={onResumes} disabled={!tokenSet || locked}>
@@ -388,21 +388,40 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   }, [work.employers]); // eslint-disable-line react-hooks/exhaustive-deps
   const pack = usePackFor(!editor && atWork && !running && active ? employerId : "", setupMode);
   const interviews = upcoming(catalog.interviews ?? []);
+  const calendarContext = initialContext ?? preset?.calendarContext;
+  const calendarJob = calendarContext?.mode === "interview" ? calendarContext.application_id : null;
+  const prepared = preset?.preparedApplication;
+  const setupApplications = useMemo(() => {
+    const eligible = catalog.applications?.filter(app =>
+      (app.session_setup_eligible ?? !app.career_os) || app.id === calendarJob
+    );
+    // A late catalog refresh can still predate the successful selection from Tracker.
+    if (prepared && target === `job:${prepared.id}` && !eligible?.some(app => app.id === prepared.id)) {
+      return [prepared, ...(eligible ?? [])];
+    }
+    return eligible ?? null;
+  }, [catalog.applications, calendarJob, prepared, target]);
   useEffect(() => {
-    if (!target || !catalog.applications || !catalog.interviews) return;
-    if (target.startsWith("job:") && !catalog.applications.some(app => `job:${app.id}` === target)) setTarget("");
+    if (!target || !setupApplications || !catalog.interviews) return;
+    if (target.startsWith("job:") && !setupApplications.some(app => `job:${app.id}` === target)) setTarget("");
     if (target.startsWith("interview:") && !catalog.interviews.some(item => `interview:${item.id}` === target)) setTarget("");
-  }, [catalog.applications, catalog.interviews]); // Validate only when the catalog refreshes, not before a new preset has loaded.
+  }, [setupApplications, catalog.interviews]); // Validate only when the catalog refreshes, not before a new preset has loaded.
   useEffect(() => {
-    if (targetInitialized.current || !catalog.applications || !catalog.interviews) return;
+    if (targetInitialized.current || !setupApplications || !catalog.interviews) return;
     targetInitialized.current = true;
     if (target) return;
-    if (interviews.length) setTarget(`job:${interviews[0].job_id}`);
-    else if (catalog.applications?.length) setTarget(`job:${catalog.applications[0].id}`);
-  }, [catalog.applications, catalog.interviews]); // eslint-disable-line react-hooks/exhaustive-deps
+    const scheduled = interviews.find(interview => setupApplications.some(app => app.id === interview.job_id));
+    const next = scheduled?.job_id ?? setupApplications[0]?.id;
+    if (next) setTarget(`job:${next}`);
+  }, [setupApplications, catalog.interviews]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!preset || preset.calendarEdit || appliedPreset.current === preset) return;
     appliedPreset.current = preset;
+    if (preset.preparedApplication && !setupApplications?.some(app => app.id === preset.preparedApplication?.id)) {
+      catalog.includeApplication(preset.preparedApplication);
+    }
+    setAddingApplication(false);
+    setMessage(null);
     setInterviewRole("");
     setInterviewCompany("");
     setMode(preset.mode ?? "interview"); setMeetingTitle(preset.meetingTitle ?? null); chooseTarget(preset.target);
@@ -414,9 +433,9 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     }
   }, [preset]);
   const interview = target.startsWith("interview:") ? catalog.interviews?.find(i => `interview:${i.id}` === target) : undefined;
-  const application = target.startsWith("job:") ? catalog.applications?.find(a => `job:${a.id}` === target) : interview ? catalog.applications?.find(a => a.id === interview.job_id) : undefined;
+  const application = target.startsWith("job:") ? setupApplications?.find(a => `job:${a.id}` === target) : interview ? setupApplications?.find(a => a.id === interview.job_id) : undefined;
   const prepareSessionApplication = usePrepareSessionApplication(dataActive && tokenSet && !running && !atWork && !addingApplication && target === chosenTarget
-    ? application?.id : null, calendarWorkspace);
+    ? application?.id : null, calendarWorkspace, "real", preset?.preparedApplication);
   const documentScope = JSON.stringify([scope, application?.id ?? null]);
   const [interviewSelection, setInterviewSelection] = useState({ scope: documentScope, ids: NO_DOCUMENT_IDS });
   const interviewDocumentIds = interviewSelection.scope === documentScope ? interviewSelection.ids : NO_DOCUMENT_IDS;
@@ -608,7 +627,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
               }}>
               <option value={NEW_APPLICATION}>New application…</option>
               <option value="">General interview · Base resume</option>
-              {catalog.applications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}
+              {setupApplications?.map(a => <option key={a.id} value={a.id}>{a.company} · {a.role}</option>)}
             </Select>
             {!addingApplication && <div className="call-application-resume" id={fieldId("application-resume")}>
               <Icon name="resume" size={13} /><span>{resumeSummary}</span>
@@ -621,7 +640,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           </div>
         </div>
         <MotionDisclosure open={addingApplication}>
-          <AddApplication open={addingApplication} inline onBusyChange={setSavingApplication}
+          <AddApplication open={addingApplication} inline forSessionSetup onBusyChange={setSavingApplication}
             onOpenChange={open => {
               setAddingApplication(open);
               if (!open) requestAnimationFrame(() => document.getElementById(fieldId("application"))?.focus());
@@ -633,18 +652,18 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     </div>
   </div>;
   const materials = addingApplication && !atWork ? null : atWork ?
-      <SetupGroup title="Agenda" icon="notebook" summary={agenda.trim() ? "Added" : "Optional"}>
+      <SetupGroup title="Agenda" summary={agenda.trim() ? "Added" : "Optional"}>
         <div className="call-row call-agenda-row">
           <Textarea id={fieldId("agenda")} aria-label="Agenda" rows={3} maxLength={2000}
             placeholder="What are you discussing?" value={agenda} disabled={disabled} onChange={e => setAgenda(e.target.value)} />
         </div>
       </SetupGroup>
     : <>
-      {!editor && !target && <SetupGroup title="Interview details" icon="briefcase" summary={[interviewRole.trim(), interviewCompany.trim()].filter(Boolean).join(" · ") || "Optional"}><fieldset className="call-interview-identity" aria-label="Interview details" disabled={disabled}>
+      {!editor && !target && <SetupGroup title="Interview details" summary={[interviewRole.trim(), interviewCompany.trim()].filter(Boolean).join(" · ") || "Optional"}><fieldset className="call-interview-identity" aria-label="Interview details" disabled={disabled}>
         <Field label="Role"><Input maxLength={200} value={interviewRole} onChange={e => setInterviewRole(e.target.value)} /></Field>
         <Field label="Company"><Input maxLength={200} value={interviewCompany} onChange={e => setInterviewCompany(e.target.value)} /></Field>
       </fieldset></SetupGroup>}
-      {application && <SetupGroup title="Job description" icon="document" summary={detailError ? "Unavailable" : detail ? (detail.jd_text?.trim() ? "Attached" : "Add details") : "Loading…"}>
+      {application && <SetupGroup title="Job description" summary={detailError ? "Unavailable" : detail ? (detail.jd_text?.trim() ? "Attached" : "Add details") : "Loading…"}>
         <div className="call-jd-row">
           <div className={`call-jd-preview${detail?.jd_text.trim() ? "" : " is-empty"}`} role="region" aria-label="Job description preview" tabIndex={0}>
             {detail?.jd_text.trim() || (detail ? "Add the responsibilities and requirements." : detailError ? "Job description unavailable" : "Loading job description…")}
@@ -653,7 +672,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
         </div>
         {detailError && <ContextLoadError label="Job description" detail={detailError} onSettings={onSettings} />}
       </SetupGroup>}
-      {!editor && <SetupGroup title="Documents" icon="files" summary={documentsPending ? "Preparing…" : interviewDocumentIds.length ? `${interviewDocumentIds.length} selected` : "Optional"}><InterviewDocuments key={documentScope} applicationId={application?.id ?? null}
+      {!editor && <SetupGroup title="Documents" summary={documentsPending ? "Preparing…" : interviewDocumentIds.length ? `${interviewDocumentIds.length} selected` : "Optional"}><InterviewDocuments key={documentScope} applicationId={application?.id ?? null}
         selectedIds={interviewDocumentIds} onSelectionChange={selectInterviewDocuments}
         onBusyChange={onDocumentBusy} active={active && tokenSet} disabled={disabled} /></SetupGroup>}
     </>;
@@ -709,11 +728,11 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           {notices}
           <div className="ss-essentials">
             <section className="ss-selection" aria-label="Session context">
-              <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name={atWork ? "work" : "briefcase"} size={22} /></span>Session context</h2>
+              <h2 className="ss-section-title">Session context</h2>
               {selection}
             </section>
             <section className="ss-audio" aria-label="Audio setup">
-              <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name="headphones" size={22} /></span>Audio setup</h2>
+              <h2 className="ss-section-title">Audio setup</h2>
               {audio}
               <MacAudioAccessHint active={active && full && !audioPermissionDetails(message ?? "").kinds.length} />
             </section>
@@ -721,7 +740,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           <div className="ss-details">
             {materials}
             <details ref={preferencesRef} className="rd-context-group ss-preferences">
-              <summary><Icon name="sliders" size={16} /><strong>Session preferences</strong><small>{preferenceSummary}</small><Icon name="chevronDown" size={15} /></summary>
+              <summary><strong>Session preferences</strong><small>{preferenceSummary}</small><Icon name="chevronDown" size={15} /></summary>
               <div className="rd-context-group-body">{preferences}</div>
             </details>
           </div>
@@ -829,7 +848,7 @@ function Live({
         <PageHeader
           title={
             <span className="ui-row-inline">
-              <Badge tone="success" icon="●">
+              <Badge tone="success" icon={false}>
                 Live
               </Badge>
               {MODE_LABEL[mode]} <span className="ui-num ui-text-2">{elapsed}</span>
@@ -868,7 +887,7 @@ function Live({
           <div className="live-audio-row">
             <button type="button" className="live-audio-toggle" aria-label="Audio settings" disabled={!settings}
               aria-expanded={editingAudio && !!settings} aria-controls={audioPanelId} onClick={() => setEditingAudio(open => !open)}>
-              <span className="live-audio-title"><Icon name="headphones" size={17} />Audio</span>
+              <span className="live-audio-title">Audio</span>
               <Icon name="chevronDown" size={15} />
             </button>
             <div className="live-audio-meters" data-microphone-only={session.microphoneOnly || undefined}>

@@ -1,0 +1,80 @@
+[
+  {
+    "slug": "start-session",
+    "title": "Start a session",
+    "body": "Open Session. Choose Interview for a hiring call or Work for a company meeting. For Interview, select a prepared application or choose General interview to use your base résumé. For Work, select a company. Test your microphone and playback device under Audio setup, review transcript saving, then select Start session to open the live overlay.",
+    "destination": "start"
+  },
+  {
+    "slug": "session-types",
+    "title": "Choose a session type",
+    "body": "Use Interview for a live hiring conversation. To rehearse with an AI interviewer, open an application in Tracker and select Practice. A Work session uses your company’s documents and work log for a meeting. A standup is for recurring status updates. Its summary can carry commitments into your next standup.",
+    "destination": "start"
+  },
+  {
+    "slug": "assistants",
+    "title": "Invite an assistant or rejoin a live session",
+    "body": "Give the named assistant Remote control when inviting them if they should use your mouse and keyboard. On Windows and macOS, share an entire display for control. Individual windows are available for viewing. Use Stop control to take back control. An assistant can select Leave assistance on the overlay, then Rejoin in the main window while the meeting and invitation are still active.",
+    "destination": "start"
+  },
+  {
+    "slug": "credits",
+    "title": "Credits and interview time",
+    "body": "Open Usage to see your available time and time history. CoRuby measures the time you are connected as the host of a live session. Setup time and reconnect gaps are excluded. If your account has assigned minutes, Usage shows the remaining time. If it uses a shared Ruby wallet, Usage shows the wallet balance and an estimated interview time when a rate is available.",
+    "destination": "credits"
+  },
+  {
+    "slug": "audio",
+    "title": "Test your microphone and call audio",
+    "body": "Open Session and find Audio setup. Choose the microphone you speak into and the playback device you use to hear the call. Use Test beside each device before starting. The playback selector is labeled Playback output on macOS and Session audio from on Windows. You can also change the devices in Settings under Audio.",
+    "destination": "start"
+  },
+  {
+    "slug": "recordings",
+    "title": "Record a session and play it back",
+    "body": "With everyone’s consent, click the camera in the live overlay to record the screen, microphone and call audio. Use the arrow beside the camera to choose the display before recording. Click the camera again to stop. On the same computer, open History, choose the session, and open Recordings. Select Play to watch or Show in folder to find the file.",
+    "destination": "history"
+  },
+  {
+    "slug": "history",
+    "title": "Review a session or edit notes",
+    "body": "Open History and search by role, company, session title or date. For practice feedback, open the mock interview and select Feedback to review each answer. For your own session notes, open a past call, edit Session notes under Summary, then select Save notes. Notes can be saved even if transcript saving was off. A saved transcript is available in Transcript and Replay.",
+    "destination": "history"
+  },
+  {
+    "slug": "tracker",
+    "title": "Prepare an interview from Tracker",
+    "body": "Open Tracker to see applications in Board or List. Search by company or role, then open a card for its job description, résumé and session notes. Select Interview to open Session with that application selected. You can review your setup before starting the call. Select Practice on the card’s detail panel for a mock interview.",
+    "destination": "applications"
+  },
+  {
+    "slug": "calendar",
+    "title": "Connect a calendar and schedule a session",
+    "body": "Open Calendar. Use the plus button beside Calendars to connect a Google or Outlook calendar. Switch between Week and Month to find a date. Select Schedule to plan a session, or open an existing event to review the details and prepare for the call.",
+    "destination": "calendar"
+  },
+  {
+    "slug": "work",
+    "title": "Prepare company materials for Work",
+    "body": "Open Work and select or add a company. Keep the company’s work log, uploaded documents and saved facts together there. Use Ask to find answers in the saved material. To use that context during a call, open Session, choose Work and select the same company.",
+    "destination": "work"
+  },
+  {
+    "slug": "agents",
+    "title": "Choose a project agent",
+    "body": "In Agents → My agents, select the + labeled Add project beside Projects on this computer. Choose a folder and select Connect project. To share it, turn on Also allow my other computers before connecting. Repeat for other folders, even before installing an agent. Click a folder name to open it. In Project AI, select a computer and project, then choose a Chat agent on that computer. Switch agents without reconnecting the folder. For an older connection, first choose Allow agent switching beside its folder.",
+    "destination": "agents"
+  },
+  {
+    "slug": "appearance",
+    "title": "Change appearance or replay the tour",
+    "body": "Open Settings and choose General. Under Theme, choose Light, Dark or System to follow your device. Use Accent color to change the color of buttons and selections. Select Replay tour in General to walk through CoRuby’s main pages again.",
+    "destination": "settings"
+  },
+  {
+    "slug": "support",
+    "title": "Contact support and send error logs",
+    "body": "Open the headset button at the bottom of the workspace. In Ask XRuby, ask a CoRuby question, attach a screenshot, or ask to chat with support. A support team member can read and join the conversation. Open Your chats to revisit it. Choose Help & contact to copy your Account ID, open the Help center, share feedback, or send error logs. After uploading logs, copy the Report ID for support. When signed out, the headset opens Help & contact.",
+    "destination": "support"
+  }
+]

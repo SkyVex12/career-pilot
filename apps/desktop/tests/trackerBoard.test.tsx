@@ -10,7 +10,7 @@ import { dragTrackerCard } from "./dragTrackerCard";
 type Props = ComponentProps<typeof TrackerBoard>;
 const role: TrackerItem = { id: "m1", company: "Mallow", role: "Researcher", stage: "applied", resumeLabel: "", otherProfile: false };
 const props: Props = { applications: [role], board: null, pending: new Set(),
-  preferenceScope: "account-a/member", onOpen: vi.fn(), onMove: vi.fn(), onAdd: vi.fn(), mockAction: () => null };
+  preferenceScope: "account-a/member", onOpen: vi.fn(), onMove: vi.fn(), onAdd: vi.fn(), actions: () => null };
 const lane = (title: string) => screen.getByRole("region", { name: title });
 const toggle = (title: string, folded = false) => screen.getByRole("button", { name: (folded ? "Expand " : "Collapse ") + title + " panel" });
 
@@ -53,6 +53,30 @@ it("keeps collapsed IDs separate across workspaces and boards and forgets delete
   expect(toggle("Applied")).toBeVisible();
 });
 
+it("uses Enter for details, Space for keyboard moves, and leaves both action buttons out of dragging", async () => {
+  const open = vi.fn(), move = vi.fn(), interview = vi.fn(), mock = vi.fn();
+  render(<TrackerBoard {...props} onOpen={open} onMove={move} actions={() => <>
+    <button onClick={interview}>Start interview</button><button onClick={mock}>Mock interview</button></>} />);
+  const card = screen.getByRole("button", { name: "Mallow Researcher" });
+  expect(card).toHaveAccessibleDescription(/Enter to open.*Space to pick/);
+  card.focus();
+  await userEvent.keyboard("{Enter}");
+  expect(open).toHaveBeenCalledOnce();
+  await userEvent.keyboard(" {ArrowRight}{Enter}");
+  expect(move).toHaveBeenCalledWith(role, defaultTrackerPanels[1]);
+  expect(open).toHaveBeenCalledOnce();
+  const start = screen.getByRole("button", { name: "Start interview" });
+  dragTrackerCard(start, lane("Offer"), "touch");
+  expect(move).toHaveBeenCalledTimes(1);
+  await userEvent.click(start);
+  await userEvent.click(screen.getByRole("button", { name: "Mock interview" }));
+  expect(interview).toHaveBeenCalledOnce();
+  expect(mock).toHaveBeenCalledOnce();
+  expect(open).toHaveBeenCalledOnce();
+  dragTrackerCard(screen.getByRole("button", { name: "Mallow Researcher" }), lane("Offer"), "touch");
+  expect(move).toHaveBeenCalledWith(role, defaultTrackerPanels[2]);
+});
+
 function MovingBoard() {
   const [row, setRow] = useState(role);
   return <TrackerBoard {...props} applications={[row]} onMove={(application, panel) => {
@@ -68,13 +92,13 @@ it("accepts pointer drops on a rail without opening it, and expands and refocuse
   expect(within(lane("Interview")).getByText("1")).toBeVisible();
   await userEvent.click(toggle("Interview", true));
   await userEvent.click(toggle("Offer"));
-  const grip = screen.getByRole("button", { name: "Drag Mallow between panels" });
-  grip.focus();
+  const card = screen.getByRole("button", { name: "Mallow Researcher" });
+  card.focus();
   await userEvent.keyboard(" {ArrowRight}{Escape}");
   expect(toggle("Offer", true)).toBeVisible();
   await userEvent.keyboard(" {ArrowRight} ");
   expect(toggle("Offer")).toHaveAttribute("aria-expanded", "true");
-  expect(within(lane("Offer")).getByRole("button", { name: "Drag Mallow between panels" })).toHaveFocus();
+  expect(within(lane("Offer")).getByRole("button", { name: "Mallow Researcher" })).toHaveFocus();
 });
 
 it("keeps panel controls usable without preference storage or an extra board toolbar", async () => {

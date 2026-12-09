@@ -153,7 +153,7 @@ export function MockInterviewOverlay({ snapshot, onCommand, embedded = false, co
       <div className="ov-window-actions">
         {!embedded && !compact && <button type="button" className="ui-icon-btn mock-switch-pane" aria-label={shortTranscript ? "Show current turn" : "Show transcript"}
           title={shortTranscript ? "Show current turn" : "Show transcript"} aria-pressed={shortTranscript} onClick={() => setShortTranscript(value => !value)}>
-          <Icon name={shortTranscript ? "call" : "document"} size={15} />
+          <Icon name={shortTranscript ? "practiceTarget" : "document"} size={15} />
         </button>}
         {windowControls}
       </div>

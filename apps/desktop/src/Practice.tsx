@@ -3,6 +3,7 @@ import { request, POLL_READ, type WorkspaceRequestScope } from "./api";
 import { usePrepareSessionApplication } from "./usePrepareSessionApplication";
 import { useDataActivity, usePolling } from "./usePolling";
 import { Banner, Button, ConfirmDialog, Field, Input, Select, Spinner } from "./ui";
+import { Icon } from "./ui/Icon";
 import "./feature-pages.css";
 import { registerPracticePause } from "./practiceAudio";
 import { MockInterviewOverlay } from "./MockInterviewOverlay";
@@ -45,7 +46,7 @@ export function Practice({ active, running, entry, workspaceScope, onReview }: {
   const invalidate = () => { generation.current++; commandRevision.current++; acting.current = false; setError(null); setBusy(false); setDeleting(false); };
   const pending = useRef<{ payload: string; id: string } | null>(null);
   const setupVisible = useDataActivity(active && !running && !current && !startingDirect);
-  usePrepareSessionApplication(setupVisible ? application : null, workspaceScope);
+  usePrepareSessionApplication(setupVisible ? application : null, workspaceScope, "mock");
   const inRoom = !!current && current.id === room && current.status !== "finished" && active && !running;
   const activeQuestion = current?.questions.find(q => q.id === current.current_question_id);
   const audio = useMockInterviewAudio(inRoom && current.status === "answering" && activeQuestion ? {
@@ -258,7 +259,7 @@ export function Practice({ active, running, entry, workspaceScope, onReview }: {
   if (startingDirect) return <div className="practice-workspace feature-page">
     {error && !busy ? <div role="alert">
       <p>Could not start the mock interview. {error}</p>
-      <Button onClick={() => { handledEntry.current = null; setEntryRetry(value => value + 1); }}>Retry mock interview</Button>
+      <Button icon={<Icon name="practiceTarget" size={16} />} onClick={() => { handledEntry.current = null; setEntryRetry(value => value + 1); }}>Retry mock interview</Button>
     </div> : <div className="practice-progress" role="status"><Spinner size="sm" label={null} />Starting mock interview…</div>}
   </div>;
   return <><div className="practice-workspace feature-page">
@@ -276,7 +277,7 @@ export function Practice({ active, running, entry, workspaceScope, onReview }: {
       </div><aside className="practice-setup-aside"><h3>How the interview works</h3><ol className="practice-steps"><li><strong>Listen to the interviewer</strong><span>Questions follow your role, interview type, and earlier answers.</span></li><li><strong>Answer in your own words</strong><span>Speak naturally. A three-second pause ends your turn, or you can select Finish answer.</span></li><li><strong>Review afterward</strong><span>Your transcript and feedback are saved in Session history.</span></li></ol>
       {context && <details><summary>Review context ({context.sources.length} sources)</summary><p>{context.notice}</p>{context.sources.map(s => <section key={s.id}><strong>{s.label}</strong><p>{s.excerpt}</p></section>)}</details>}
       </aside><footer className="practice-setup-footer"><label className="feature-check"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} /> Save mock interview transcripts and feedback until I delete them. Raw microphone audio is never retained.</label>
-      <Button variant="primary" loading={busy} disabled={!consent || running || !topic.trim() || !Number.isFinite(duration) || duration < 3 || duration > 60} onClick={() => void start()}>Start mock interview</Button>
+      <Button variant="primary" icon={<Icon name="practiceTarget" size={16} />} loading={busy} disabled={!consent || running || !topic.trim() || !Number.isFinite(duration) || duration < 3 || duration > 60} onClick={() => void start()}>Start mock interview</Button>
     </footer></div> : snapshot ? <>
       <MockInterviewOverlay key={snapshot.sessionId} snapshot={snapshot} onCommand={command} embedded />
       <div className="ui-row-inline practice-session-actions">
@@ -286,7 +287,7 @@ export function Practice({ active, running, entry, workspaceScope, onReview }: {
         <Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => { audio.stopByUser(); setDeleting(true); }}>Delete mock interview</Button>
       </div>
     </> : <div className="ui-row-inline practice-session-actions">
-      {current.status !== "finished" && <Button disabled={busy || running} onClick={() => void openRoom(current)}>Open mock interview</Button>}
+      {current.status !== "finished" && <Button icon={<Icon name="practiceTarget" size={16} />} disabled={busy || running} onClick={() => void openRoom(current)}>Open mock interview</Button>}
       <Button onClick={() => onReview?.(current.id)}>View in session history</Button>
     </div>}
   </div><ConfirmDialog open={deleting} title="Delete mock interview?" confirmLabel="Delete" onOpenChange={setDeleting} onConfirm={remove}>Deletes questions, answers, feedback, and cached generated speech.</ConfirmDialog></>;

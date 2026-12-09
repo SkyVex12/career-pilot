@@ -62,7 +62,7 @@ function CreditBalance() {
   const seconds = remaining == null ? null : remaining * 60;
   const assigned = latest?.assigned_minutes;
   return <section className="minutes-balance" aria-label="Credit balance">
-    <h2 className="minutes-balance-title"><Icon name="clock" size={20} />Available time</h2>
+    <h2 className="minutes-balance-title">Available time</h2>
     <div className="minutes-balance-main">
       <div className="minutes-available" data-tour="usage-balance">
         {seconds != null
@@ -147,7 +147,7 @@ function CreditActivity({ accountScope, onRejected }: { accountScope: string; on
   }, [load]);
 
   return <section className="credits-activity" aria-labelledby="credit-history-title">
-    <h2 id="credit-history-title"><Icon name="activity" size={21} />Time history</h2>
+    <h2 id="credit-history-title">Time history</h2>
     {items?.length ? <ActivityTable items={items} /> : !error && (items
       ? <EmptyState icon={<Icon name="history" size={24} />} title="No credit activity yet" />
       : <SkeletonList rows={3} label="Loading time history" />)}

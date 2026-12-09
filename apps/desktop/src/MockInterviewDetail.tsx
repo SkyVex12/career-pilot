@@ -7,6 +7,7 @@ import { SessionReviewHeader, SessionTranscript } from "./SessionDetail";
 import { plural, sessionDateTime } from "./shared";
 import { Banner, Button, ConfirmDialog, Dialog, EmptyState, Menu, SkeletonList, Tabs } from "./ui";
 import { usePolling } from "./usePolling";
+import { Icon } from "./ui/Icon";
 
 export function MockInterviewDetail({ sessionId, item, labelsFor, running, onClose, onDeleted, onChanged }: {
   sessionId: string; item?: HistorySession; labelsFor: typeof sessionLabels; running: boolean;
@@ -80,8 +81,8 @@ export function MockInterviewDetail({ sessionId, item, labelsFor, running, onClo
       <InterviewContext company={item?.company} context={context} />{context && (started || details) && " · "}
       {started && <time dateTime={started}>{sessionDateTime(started)}</time>}{started && details && " · "}{details}
     </>} onClose={onClose} actions={session && <>
-      {!finished && <Button disabled={running || busy} onClick={() => resume()}>
-        {session.status === "failed" ? "Retry interview" : "Resume interview"}
+      {!finished && <Button disabled={running || busy} icon={<Icon name="practiceTarget" size={16} />} onClick={() => resume()}>
+        {session.status === "failed" ? "Retry mock interview" : "Resume mock interview"}
       </Button>}
       <Menu label="More actions" trigger="⋯" items={[
         ...(!finished ? [{ label: "Finish interview", disabled: busy, onSelect: () => void act("finish") }] : []),

@@ -99,7 +99,7 @@ html[data-window="overlay"] #root {
 }
 .ov-head .ui-icon-btn[aria-pressed="true"],
 .ov-head .ui-icon-btn[aria-expanded="true"] {
-  background: rgb(255 155 130 / 0.16);
+  background: color-mix(in srgb, var(--ov-fast) 16%, transparent);
   color: var(--ov-fast);
 }
 .ov-text-size {
@@ -160,7 +160,7 @@ html[data-window="overlay"] #root {
   font-weight: 600;
 }
 .ov-pill-me {
-  background: rgb(255 155 130 / 0.18);
+  background: color-mix(in srgb, var(--ov-fast) 18%, transparent);
   color: var(--ov-fast);
 }
 
@@ -458,7 +458,7 @@ html[data-window="overlay"] #root {
 .pass-deep {
   margin-top: var(--space-4);
   padding-left: var(--space-4);
-  border-left: 2px solid rgb(212 213 214 / 0.45);
+  border-left: 2px solid color-mix(in srgb, var(--ov-text-2) 45%, transparent);
 }
 .pass-fast.is-held {
   /* Held for three lines of talking points while they are written. */
@@ -582,7 +582,7 @@ html[data-window="overlay"] #root {
 }
 .ov-get-deep {
   padding: var(--space-1) var(--space-3);
-  border: 1px solid rgb(212 213 214 / 0.5);
+  border: 1px solid color-mix(in srgb, var(--ov-text-2) 50%, transparent);
   border-radius: var(--radius-md);
   background: transparent;
   color: var(--ov-deep);
@@ -592,7 +592,7 @@ html[data-window="overlay"] #root {
   cursor: pointer;
 }
 .ov-get-deep:hover {
-  background: rgb(212 213 214 / 0.12);
+  background: color-mix(in srgb, var(--ov-text-2) 12%, transparent);
 }
 .refs {
   min-width: 0;
@@ -776,9 +776,9 @@ html[data-window="overlay"] #root {
   align-self: flex-start;
   max-width: 92%;
   padding: var(--space-2) var(--space-4);
-  border: 1px dashed rgb(212 213 214 / 0.55);
+  border: 1px dashed color-mix(in srgb, var(--ov-text-2) 55%, transparent);
   border-radius: var(--radius-md);
-  background: rgb(212 213 214 / 0.08);
+  background: color-mix(in srgb, var(--ov-text-2) 8%, transparent);
 }
 .ov-note-from {
   margin: 0;
@@ -798,7 +798,7 @@ html[data-window="overlay"] #root {
 }
 .ov-note-ask {
   padding: var(--space-1) var(--space-3);
-  border: 1px solid rgb(212 213 214 / 0.55);
+  border: 1px solid color-mix(in srgb, var(--ov-text-2) 55%, transparent);
   border-radius: var(--radius-md);
   background: transparent;
   color: var(--ov-deep);
@@ -821,8 +821,8 @@ html[data-window="overlay"] #root {
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-2) var(--space-4);
-  background: rgb(255 155 130 / 0.12);
-  border-bottom: 1px solid rgb(255 155 130 / 0.35);
+  background: color-mix(in srgb, var(--ov-fast) 12%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--ov-fast) 35%, transparent);
   color: var(--ov-text);
   font-size: 13px;
 }
@@ -839,7 +839,7 @@ html[data-window="overlay"] #root {
 /* Guest seats' voice: the host's mute in the header, the guest's Talk. */
 .ov-voice-mute {
   padding: 0 var(--space-3);
-  border: 1px solid rgb(255 155 130 / 0.4);
+  border: 1px solid color-mix(in srgb, var(--ov-fast) 40%, transparent);
   border-radius: 999px;
   background: transparent;
   color: var(--ov-fast);
@@ -905,8 +905,8 @@ html[data-window="overlay"] #root {
   color: var(--ov-bad);
 }
 .ov-screen-chip.is-ask {
-  border-color: rgb(255 155 130 / 0.6);
-  background: rgb(255 155 130 / 0.12);
+  border-color: color-mix(in srgb, var(--ov-fast) 60%, transparent);
+  background: color-mix(in srgb, var(--ov-fast) 12%, transparent);
   color: var(--ov-fast);
 }
 
@@ -1141,21 +1141,6 @@ html[data-window="overlay"] #root {
   object-fit: contain;
 }
 /* Approved compact desktop overlay. Content scrolls inside a stable native frame. */
-.ov, .ov-menu {
-  color-scheme: inherit;
-  --ov-panel: var(--surface-rgb);
-  --ov-text: var(--text);
-  --ov-text-2: var(--text-2);
-  --ov-text-3: var(--text-3);
-  --ov-line: var(--border);
-  --ov-raise: var(--surface-2);
-  --ov-fast: var(--accent);
-  --ov-deep: var(--text);
-  --ov-live: var(--success);
-  --ov-warn: var(--warning);
-  --ov-bad: var(--danger);
-  --focus: var(--accent);
-}
 .ov { border: 1px solid var(--ov-line); border-radius: 8px; overflow: hidden; background: rgb(var(--ov-panel) / var(--ov-alpha)); }
 .ov-head { min-height: 40px; flex: none; gap: 8px; padding: 4px 12px; }
 /* Status, call tools, and window actions share one compact row. */

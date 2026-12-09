@@ -2,12 +2,19 @@ import type { ReactNode } from "react";
 
 const paths = {
   plus: <path d="M12 5v14M5 12h14" />,
+  star: <path d="m12 3 2.8 5.7 6.3.9-4.6 4.4 1.1 6.3-5.6-3-5.6 3 1.1-6.3L3 9.6l6.2-.9Z" />,
   search: <><circle cx="10.5" cy="10.5" r="6.75" /><path d="m16 16 4.5 4.5" /></>,
   archive: <><rect x="3" y="3.5" width="18" height="5" rx="1.5" /><path d="M5 8.5v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-10M10 12h4" /></>,
   restore: <><path d="m4 10 4-4m-4 4 4 4m-4-4h10a5 5 0 0 1 0 10h-3" /></>,
+  download: <path d="M12 3v12m-4.5-4.5L12 15l4.5-4.5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />,
   upload: <path d="M12 15V3m-4.5 4.5L12 3l4.5 4.5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />,
   paperclip: <path d="m8.5 13.5 7-7a2.1 2.1 0 0 1 3 3l-9.2 9.2a4 4 0 0 1-5.7-5.7l9.2-9.2a5.6 5.6 0 0 1 7.9 7.9L12 20.4" />,
   user: <><circle cx="12" cy="8" r="3.6" /><path d="M4.5 20v-1a6 6 0 0 1 6-6h3a6 6 0 0 1 6 6v1" /></>,
+  practiceTarget: <>
+    <path d="M19.2 10.7a8.4 8.4 0 1 1-6-6" />
+    <path d="M15 12a4.4 4.4 0 1 1-3.4-3.5" />
+    <path d="m10.9 13.1 6.4-6.4m0 0-.1-3 1.9-1.9.7 2.6 2.5.6-2.2 2.1-2.8-.4Z" />
+  </>,
   bot: <>
     <rect x="4" y="7" width="16" height="13" rx="4" />
     <path d="M12 3v4M2 12v3m20-3v3M9 12v1m6-1v1m-5 3h4" />
@@ -54,6 +61,12 @@ const paths = {
   support: <><path d="M4 13v-2a8 8 0 0 1 16 0v6a4 4 0 0 1-4 4h-3" /><rect x="3" y="11" width="4" height="7" rx="2" /><rect x="17" y="11" width="4" height="7" rx="2" /></>,
   message: <path d="M21 12a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-4.2-1L3 21l1.4-4.7a8.5 8.5 0 1 1 16.6-4.3Z" />,
   headphones: <><path d="M4 14v-3a8 8 0 0 1 16 0v3" /><rect x="3" y="12" width="4" height="8" rx="2" /><rect x="17" y="12" width="4" height="8" rx="2" /></>,
+  circleHelp: <>
+    <circle cx="12" cy="12" r="9.5" />
+    <path d="M9.4 9.1a2.7 2.7 0 0 1 5.3.7c0 2.2-2.7 2.4-2.7 4.2" />
+    <circle cx="12" cy="17" r="1" fill="currentColor" stroke="none" />
+  </>,
+  supportChat: <><path d="M20.5 11.5a8 8 0 0 1-8 8h-2L5 22l1-4.2a8 8 0 1 1 14.5-6.3Z" /><path d="M8.5 10h7M8.5 13.5h4.5" /></>,
   arrow: <path d="M4 12h16m-6-6 6 6-6 6" />,
   check: <path d="m5 12 4 4L19 6" />,
   layers: <><path d="m12 3 10 6-10 6L2 9ZM3 13l9 5 9-5M3 17l9 5 9-5" /></>,
@@ -78,5 +91,5 @@ export type IconName = keyof typeof paths;
 
 /** A single stroke and grid for product navigation and controls. Labels belong to the control. */
 export function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
-  return <svg className="ui-symbol" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">{paths[name]}</svg>;
+  return <svg className="ui-symbol" data-icon={name} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">{paths[name]}</svg>;
 }

@@ -60,13 +60,17 @@ export const defaultTrackerPanels: TrackerPanel[] = STAGES.map(([stage, label], 
   position, locked: stage === "applied", on_enter_stage: stage, default_for_stages: [stage],
 }));
 
+function trackerStage(stage: string): Stage {
+  return STAGES.find(([value]) => value === stage)?.[0] ?? "applied";
+}
+
 export function panelForApplication(row: TrackerItem, board: TrackerLayout | null): string {
   if (!board?.lists.length) return row.stage;
   const remotePlacement = row.remote?.pulled?.tracker?.tracker_placement;
   const saved = remotePlacement === undefined ? row.local?.tracker_placement : remotePlacement;
   if (saved?.board_id === board.id && board.lists.some(list => list.id === saved.list_id)) return saved.list_id;
   const source = row.remote;
-  if (source?.board_list_id && row.stage === source.stage && board.lists.some(list => list.id === source.board_list_id)) {
+  if (source?.board_list_id && row.stage === trackerStage(source.stage) && board.lists.some(list => list.id === source.board_list_id)) {
     return source.board_list_id;
   }
   return (board.lists.find(list => list.default_for_stages.includes(row.stage))
@@ -87,7 +91,7 @@ export function trackerRowMapper(local: ApplicationItem[], here: string | null,
     const known = otherProfile ? undefined : (item.pulled && localById.get(item.pulled.application_id)) || localByExternal.get(item.id);
     const id = known?.id ?? "hubruby-" + encodeURIComponent(JSON.stringify([owner, item.id]));
     const summary = item.pulled?.tracker ?? known ?? item;
-    const stage = STAGES.some(([value]) => value === summary.stage) ? summary.stage as Stage : "applied";
+    const stage = trackerStage(summary.stage);
     return { id, company: summary.company, role: summary.role, stage, local: known, remote: item, otherProfile,
       ownerName: admin && !currentProfile && item.user ? item.user.name || owner : undefined,
       resumeLabel: known?.resume?.label ?? (item.resume === "tailored" ? "HubRuby tailored resume" :
@@ -102,13 +106,20 @@ export function localTrackerItem(app: ApplicationItem): TrackerItem {
 
 export function trackerItems(local: ApplicationItem[], remote: CareerOsItem[], here: string | null,
   connection: CareerOsConnection | null | undefined, currentProfile: string | null): TrackerItem[] {
-  const rows = new Map(local.map(app => [app.id, localTrackerItem(app)]));
-  const map = trackerRowMapper(local, here, connection, currentProfile);
+  const sources = new Map<string, CareerOsItem>();
   for (const source of remote) {
-    const row = map(source);
-    rows.set(row.id, row);
+    const owner = source.user?.id ?? connection?.user?.id ?? "";
+    sources.set(JSON.stringify([owner, source.id]), source);
   }
-  return Array.from(rows.values());
+  const remaining = new Map(local.map(app => [app.id, app]));
+  const map = trackerRowMapper(local, here, connection, currentProfile);
+  // Opening a HubRuby card gives it a local ID; its position still comes from the source page.
+  const linked = Array.from(sources.values(), source => {
+    const row = map(source);
+    if (row.local) remaining.delete(row.local.id);
+    return row;
+  });
+  return [...Array.from(remaining.values(), localTrackerItem), ...linked];
 }
 
 /** The same word-wise company/role filter is used for the list, its panels and legacy counts. */

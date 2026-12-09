@@ -14,7 +14,7 @@ import "./feature-pages.css";
 
 export { MODE_LABEL, minutes, sessionLabels } from "./calls";
 
-const HISTORY_ICONS = { interview: "briefcase", mock_interview: "mic", meeting: "work", standup: "users" } as const;
+const HISTORY_ICONS = { interview: "video", mock_interview: "practiceTarget", meeting: "work", standup: "users" } as const;
 
 const STATES = [
   ["all", "All"],

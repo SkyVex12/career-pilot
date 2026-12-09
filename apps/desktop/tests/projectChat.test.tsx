@@ -23,9 +23,109 @@ const question = { id: "gateway-one", question: "Where are approvals stored?" };
 
 beforeEach(() => {
   vi.resetAllMocks();
+  ipc.handle("work_connector_locals", () => []);
   vi.mocked(transport.listWorkConnectors).mockResolvedValue([laptop]);
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it("chooses an exact local folder from several grants and keeps it selected when another folder is removed", async () => {
+  const projects = [1, 2].map(() => ({ ...laptop, id: crypto.randomUUID(), local: true }));
+  let local = projects;
+  ipc.handle("work_connector_locals", () => local);
+  ipc.handle("work_connector_local_ask", ({ questionId }) => closed(String(questionId), "Second local folder."));
+  const remote = { ...second, id: crypto.randomUUID(), label: "Design laptop" };
+  vi.mocked(transport.listWorkConnectors).mockResolvedValue([...projects, remote]);
+  render(<WorkConnectorAsk accountScope="19" requestedQuestion={{ ...question, requestKey: "choose-folder" }} />);
+  await screen.findByText("Choose a project for this question");
+  const picker = await screen.findByRole("combobox", { name: "Work laptop and project" });
+  const localGroup = within(await within(picker).findByRole("group", { name: "This computer" }));
+  expect(localGroup.getAllByRole("option").map(option => (option as HTMLOptionElement).value)).toEqual(projects.map(item => item.id));
+  expect(localGroup.getByRole("option", { name: new RegExp(projects[1].id.slice(-8)) })).toHaveValue(projects[1].id);
+  expect(within(picker).getByRole("group", { name: "Design laptop" })).toHaveTextContent("Billing");
+  expect(ipc.calls.some(call => call.cmd === "work_connector_local_ask")).toBe(false);
+  fireEvent.change(picker, { target: { value: projects[1].id } });
+  await screen.findByText("Second local folder.");
+  expect(ipc.calls.filter(call => call.cmd === "work_connector_local_ask").map(call => call.args.connectorId)).toEqual([projects[1].id]);
+  const composer = screen.getByRole("textbox", { name: "Project question" });
+  fireEvent.change(composer, { target: { value: "Keep my follow-up" } });
+  local = [projects[1]];
+  await act(async () => { await emit("work-connector-paired", { accountScope: "19", connectorId: null }); });
+  await waitFor(() => expect(picker).toHaveValue(projects[1].id));
+  expect(composer).toHaveValue("Keep my follow-up");
+  expect(transport.createWorkQuestion).not.toHaveBeenCalled();
+});
+
+it("uses the singular local descriptor on older shells and surfaces current-shell access errors", async () => {
+  const project = { ...laptop, local: true };
+  ipc.handle("work_connector_local", () => project);
+  ipc.handle("work_connector_locals", () => { throw new Error("Command work_connector_locals not found"); });
+  await expect(transport.getLocalWorkProjects("19")).resolves.toEqual([project]);
+  ipc.handle("work_connector_locals", () => { throw new Error("Credential store locked"); });
+  await expect(transport.getLocalWorkProjects("19")).rejects.toThrow("Credential store locked");
+  expect(ipc.calls.filter(call => call.cmd === "work_connector_local")).toHaveLength(1);
+});
+
+it.each(["local", "shared"])("switches agents in one %s project chat and keeps earlier answers for follow-ups", async mode => {
+  const agents = [{ id: "codex", provider: "codex" as const, name: "Codex" },
+    { id: "team-reviewer", provider: "acp" as const, name: "Team Reviewer" }];
+  const folder = { ...laptop, id: crypto.randomUUID(), agents, default_agent_id: "codex" };
+  if (mode === "local") ipc.handle("work_connector_locals", () => [{ ...folder, local: true }]);
+  vi.mocked(transport.listWorkConnectors).mockResolvedValue([folder]);
+  const sent: { id: string; options?: transport.WorkQuestionOptions }[] = [];
+  const answer = (id: string, options?: transport.WorkQuestionOptions) => {
+    sent.push({ id, options });
+    return closed(id, options?.agent_id === "codex" ? "First answer." : "Second answer.");
+  };
+  if (mode === "local") ipc.handle("work_connector_local_ask", args => answer(String(args.questionId), args.options as transport.WorkQuestionOptions));
+  else vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id, _question, _scope, options) => answer(id, options));
+  render(<WorkConnectorAsk accountScope="19" requestedQuestion={{ ...question, requestKey: "first" }} />);
+  expect(await screen.findByText("First answer.")).toBeVisible();
+  const picker = screen.getByRole("combobox", { name: "Chat agent" });
+  expect(picker).toHaveValue("codex");
+  const draft = screen.getByRole("textbox", { name: "Project question" });
+  fireEvent.change(draft, { target: { value: "Review the first answer" } });
+  fireEvent.change(picker, { target: { value: "team-reviewer" } });
+  expect(draft).toHaveValue("Review the first answer");
+  expect(screen.getByRole("region", { name: "Codex answer" })).toHaveTextContent("First answer.");
+  fireEvent.keyDown(draft, { key: "Enter" });
+  const review = await screen.findByRole("region", { name: "Team Reviewer answer" });
+  expect(await within(review).findByText("Second answer.")).toBeVisible();
+  expect(sent[0].options).toEqual({ agent_id: "codex" });
+  expect(sent[1].options).toEqual({ agent_id: "team-reviewer", parent_id: sent[0].id,
+    history: [{ question: question.question, answer: "First answer." }] });
+});
+
+it("keeps a folder with no advertised agents visible and waits for an agent before sending a card", async () => {
+  vi.mocked(transport.listWorkConnectors).mockResolvedValue([{ ...laptop, agents: [] }]);
+  render(<WorkConnectorAsk accountScope="19" requestedQuestion={{ ...question, requestKey: "no-agents" }} />);
+  expect(await screen.findByRole("combobox", { name: "Chat agent" })).toBeDisabled();
+  expect(screen.getByRole("textbox", { name: "Project question" })).toBeDisabled();
+  expect(transport.createWorkQuestion).not.toHaveBeenCalled();
+});
+
+it("remembers a tool separately for each project in a chat and requires a new selection if that tool disappears", async () => {
+  const agents = [{ id: "codex", name: "Codex", provider: "codex" as const },
+    { id: "team", name: "Team Reviewer", provider: "acp" as const }];
+  const first = { ...laptop, agents, default_agent_id: "codex" };
+  const other = { ...second, agents, default_agent_id: "codex" };
+  const list = vi.mocked(transport.listWorkConnectors).mockResolvedValue([first, other]);
+  render(<WorkConnectorAsk accountScope="19" />);
+  const folders = await screen.findByRole("combobox", { name: "Work laptop and project" });
+  fireEvent.change(folders, { target: { value: first.id } });
+  const tools = screen.getByRole("combobox", { name: "Chat agent" });
+  fireEvent.change(tools, { target: { value: "team" } });
+  fireEvent.change(folders, { target: { value: other.id } });
+  expect(tools).toHaveValue("codex");
+  fireEvent.change(folders, { target: { value: first.id } });
+  expect(tools).toHaveValue("team");
+  list.mockResolvedValue([{ ...first, agents: agents.slice(0, 1) }, other]);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh work laptops" }));
+  await waitFor(() => expect(tools).toHaveValue(""));
+  expect(screen.getByRole("textbox", { name: "Project question" })).toBeDisabled();
+  expect(transport.createWorkQuestion).not.toHaveBeenCalled();
+  fireEvent.change(tools, { target: { value: "codex" } });
+  expect(screen.getByRole("textbox", { name: "Project question" })).toBeEnabled();
+});
 
 it("delivers and streams a local project question through native IPC while the relay is unavailable", async () => {
   const accountScope = "41";
@@ -34,7 +134,7 @@ it("delivers and streams a local project question through native IPC while the r
   const scope = { accountScope, connectorId: local.id, questionId: id };
   const queued: WorkQuestion = { id, status: "queued", answer: null, error: null, revision: "queued" };
   vi.mocked(transport.listWorkConnectors).mockRejectedValue(new Error("Relay unavailable"));
-  ipc.handle("work_connector_local", () => local);
+  ipc.handle("work_connector_locals", () => [local]);
   ipc.handle("work_connector_local_ask", () => queued);
   let finish!: (value: WorkQuestion) => void;
   const finished = new Promise<WorkQuestion>(resolve => { finish = resolve; });
@@ -59,7 +159,7 @@ it("keeps a scoped local question on this computer when the native grant changes
   const accountScope = "42", id = crypto.randomUUID();
   const changed = "This project connection changed. Open the current project and try again.";
   vi.mocked(transport.listWorkConnectors).mockResolvedValue([{ ...local, local: false }]);
-  ipc.handle("work_connector_local", () => local);
+  ipc.handle("work_connector_locals", () => [local]);
   ipc.handle("work_connector_local_ask", () => ({ id, status: "queued", answer: null, error: null, revision: "queued" }));
   ipc.handle("work_connector_local_get", () => { throw new Error(changed); });
   render(<WorkConnectorAsk accountScope={accountScope} requestedQuestion={{ ...question, id, requestKey: "changed" }} />);
@@ -112,7 +212,7 @@ it.each([
   const sent = vi.fn((id: string, prompt: string, _options?: transport.WorkQuestionOptions) => closed(id, "Answer to " + prompt));
   if (local) {
     vi.mocked(transport.listWorkConnectors).mockResolvedValue([]);
-    ipc.handle("work_connector_local", () => project);
+    ipc.handle("work_connector_locals", () => [project]);
     ipc.handle("work_connector_local_ask", args => sent(String(args.questionId), String(args.question), args.options as transport.WorkQuestionOptions));
   } else {
     vi.mocked(transport.listWorkConnectors).mockResolvedValue([project]);

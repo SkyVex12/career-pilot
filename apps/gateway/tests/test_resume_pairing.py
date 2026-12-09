@@ -275,7 +275,10 @@ async def test_direct_start_prepares_pending_attachment_without_pinning_workspac
             assert request.url == f"https://api.example.test/v1/applications/{app_id}"
             assert request.headers["authorization"] == "Bearer token-a"
             assert request.headers["x-copilot-profile"] == str(USER_A)
-            assert json.loads(request.content) == {"prepare_for_session": True}
+            assert json.loads(request.content) == {
+                "prepare_for_session": True,
+                "preparation_context": "real",
+            }
             assert not await db.admin.fetchval(
                 "select count(*) from app.sessions where job_id=$1", app_id
             )

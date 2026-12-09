@@ -1,6 +1,14 @@
 use super::{GRANT_KEY, Grant};
 use copilot_client::auth::{AuthError, SecretStore};
 
+use std::sync::Mutex;
+use uuid::Uuid;
+
+const DAMAGED: &str = "Could not read this laptop's saved project connection.";
+// A page of 24 UUIDs also fits a Windows UTF-16 Credential Manager password.
+const PAGE_SIZE: usize = 24;
+static WRITES: Mutex<()> = Mutex::new(());
+
 const PRESENT: &str = "work-project-connectors-v2";
 const CREDENTIAL_UNAVAILABLE: &str = "Remote sharing needs its protected pairing credential. You can connect a project for use on this computer.";
 const SETTINGS_UNAVAILABLE: &str =
@@ -39,7 +47,6 @@ pub(super) fn local_owner(
 ) -> Result<String, String> {
     if let Some(owner) = cached
         && owner != marker
-        && store.get(&key(&owner)).map_err(storage_error)?.is_none()
         && !store.legacy_unavailable(&owner).map_err(storage_error)?
     {
         return Ok(owner);
@@ -60,8 +67,16 @@ pub(super) fn saved_login(
     if exists(secrets)? { read_login() } else { Ok(None) }
 }
 
-fn key(owner: &str) -> String {
+fn old_key(owner: &str) -> String {
     format!("work-project-connector-v2-{owner}")
+}
+
+fn page_key(owner: &str, page: usize) -> String {
+    format!("work-project-index-v3-{owner}-{page}")
+}
+
+fn grant_key(owner: &str, id: Uuid) -> String {
+    format!("work-project-grant-v3-{owner}-{id}")
 }
 
 pub(super) fn cached_owner(secrets: &dyn ProjectStorage, login: &str) -> Result<Option<String>, String> {
@@ -72,47 +87,157 @@ pub(super) fn remember_owner(secrets: &dyn ProjectStorage, login: &str, owner: &
     secrets.set(&format!("work-project-owner-v2-{login}"), owner).map_err(storage_error)
 }
 
-/// A local-only grant created before the first verified Me response belongs to the
-/// current persisted login. Re-key only that login's explicit grant after verification.
-pub(super) fn verified(secrets: &dyn ProjectStorage, marker: &str, owner: &str) -> Result<(), String> {
-    if let Some(saved) = secrets.get(&key(marker)).map_err(storage_error)? {
-        let mut grant: Grant =
-            serde_json::from_str(&saved).map_err(|_| "Couldn’t read this computer’s saved project.")?;
-        if grant.local_only && grant.owner_namespace == marker {
-            if let Some(existing) = secrets.get(&key(owner)).map_err(storage_error)? {
-                let canonical: Grant = serde_json::from_str(&existing)
-                    .map_err(|_| "Couldn’t read this computer’s saved project.")?;
-                if canonical.id != grant.id {
-                    return remember_owner(secrets, marker, marker);
-                }
-            }
-            // An unreadable older pairing might still own the canonical slot on this Mac.
-            // Keep this login's new explicit selection separate until that can be established.
-            if secrets.legacy_unavailable(owner).map_err(storage_error)? {
-                return remember_owner(secrets, marker, marker);
-            }
-            grant.owner_namespace = owner.to_owned();
-            save(secrets, &grant)?;
-            remember_owner(secrets, marker, owner)?;
-            return forget(secrets, marker);
+fn pages(secrets: &dyn ProjectStorage, owner: &str) -> Result<Vec<Vec<Uuid>>, String> {
+    let mut pages = Vec::new();
+    while let Some(text) = secrets.get(&page_key(owner, pages.len())).map_err(storage_error)? {
+        pages.push(serde_json::from_str(&text).map_err(|_| DAMAGED)?);
+    }
+    Ok(pages)
+}
+
+fn write_page(secrets: &dyn ProjectStorage, owner: &str, index: usize, ids: &[Uuid]) -> Result<(), String> {
+    let value = serde_json::to_string(ids).map_err(|_| DAMAGED)?;
+    secrets.set(&page_key(owner, index), &value).map_err(storage_error)
+}
+
+fn read_grant(secrets: &dyn ProjectStorage, owner: &str, id: Uuid) -> Result<Option<Grant>, String> {
+    let Some(text) = secrets.get(&grant_key(owner, id)).map_err(storage_error)? else { return Ok(None) };
+    let grant: Grant = serde_json::from_str(&text).map_err(|_| DAMAGED)?;
+    if grant.id != id || grant.owner_namespace != owner {
+        return Err("This saved connection belongs to another account or project.".into());
+    }
+    Ok(Some(grant))
+}
+
+fn store_grant(secrets: &dyn ProjectStorage, grant: &Grant) -> Result<(), String> {
+    let owner = &grant.owner_namespace;
+    let stored = serde_json::to_string(grant).map_err(|_| "Couldn't encode the pairing.")?;
+    secrets.set(PRESENT, "1").map_err(storage_error)?;
+    let primary = read_primary(secrets, owner)?;
+    if primary.as_ref().is_some_and(|g| g.id == grant.id) {
+        return secrets.set(&old_key(owner), &stored).map_err(storage_error);
+    }
+    let mut index = pages(secrets, owner)?;
+    // Keep the original account slot usable by existing Mac installations and their bearer storage.
+    if primary.is_none() && index.is_empty() && !secrets.retired(owner).map_err(storage_error)? {
+        return secrets.set(&old_key(owner), &stored).map_err(storage_error);
+    }
+    if !index.iter().flatten().any(|id| *id == grant.id) {
+        let page = index.iter().position(|ids| ids.len() < PAGE_SIZE).unwrap_or(index.len());
+        if page == index.len() {
+            index.push(Vec::new());
         }
+        index[page].push(grant.id);
+        // Publish the index first. An interrupted insert leaves only a missing entry, never an untracked credential.
+        write_page(secrets, owner, page, &index[page])?;
+    }
+    secrets.set(&grant_key(owner, grant.id), &stored).map_err(storage_error)
+}
+
+fn read_primary(secrets: &dyn ProjectStorage, owner: &str) -> Result<Option<Grant>, String> {
+    let Some(text) = secrets.get(&old_key(owner)).map_err(storage_error)? else { return Ok(None) };
+    let grant: Grant = serde_json::from_str(&text).map_err(|_| DAMAGED)?;
+    if grant.owner_namespace != owner {
+        return Err("This saved connection belongs to another account.".into());
+    }
+    Ok(Some(grant))
+}
+
+fn load_owner(secrets: &dyn ProjectStorage, owner: &str) -> Result<Vec<Grant>, String> {
+    let mut grants: Vec<Grant> = read_primary(secrets, owner)?.into_iter().collect();
+    for id in pages(secrets, owner)?.into_iter().flatten() {
+        if let Some(grant) = read_grant(secrets, owner, id)? {
+            grants.push(grant);
+        }
+    }
+    Ok(grants)
+}
+
+fn erase_owner(secrets: &dyn ProjectStorage, owner: &str) -> Result<(), String> {
+    let index = pages(secrets, owner)?;
+    secrets.delete(&old_key(owner)).map_err(storage_error)?;
+    // Remove highest pages first so an interrupted account deletion is retryable.
+    for (page, ids) in index.into_iter().enumerate().rev() {
+        for id in ids {
+            secrets.delete(&grant_key(owner, id)).map_err(storage_error)?;
+        }
+        secrets.delete(&page_key(owner, page)).map_err(storage_error)?;
+    }
+    Ok(())
+}
+
+/// Promote this signed-in login's offline grants without replacing previously verified projects.
+pub(super) fn verified(secrets: &dyn ProjectStorage, marker: &str, owner: &str) -> Result<(), String> {
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if marker == owner {
+        return remember_owner(secrets, marker, owner);
+    }
+    let offline = load_owner(secrets, marker)?;
+    if offline.iter().any(|grant| !grant.local_only) {
+        return Err("This offline project record could not be verified for this account.".into());
+    }
+    if !offline.is_empty() {
+        if secrets.legacy_unavailable(owner).map_err(storage_error)? {
+            return remember_owner(secrets, marker, marker);
+        }
+        let existing = load_owner(secrets, owner)?;
+        for mut grant in offline {
+            if !existing.iter().any(|saved| saved.id == grant.id) {
+                grant.owner_namespace = owner.to_owned();
+                store_grant(secrets, &grant)?;
+            }
+        }
+        remember_owner(secrets, marker, owner)?;
+        return erase_owner(secrets, marker);
     }
     remember_owner(secrets, marker, owner)
 }
 
 pub(super) fn save(secrets: &dyn ProjectStorage, grant: &Grant) -> Result<(), String> {
-    save_grant(secrets, grant).map_err(storage_error)
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    store_grant(secrets, grant)
 }
 
-fn save_grant(secrets: &dyn ProjectStorage, grant: &Grant) -> Result<(), AuthError> {
-    let stored =
-        serde_json::to_string(grant).map_err(|_| AuthError::Store("Couldn't encode the pairing.".into()))?;
-    secrets.set(PRESENT, "1")?;
-    secrets.set(&key(&grant.owner_namespace), &stored)
+pub(super) fn retire_project(
+    store: &dyn ProjectStorage,
+    owner: &str,
+    id: Uuid,
+    origin: &str,
+) -> Result<(), String> {
+    // A machine-wide credential may have survived a previous interrupted migration.
+    if let Some(saved) = store.get(GRANT_KEY).map_err(storage_error)?
+        && let Ok(grant) = serde_json::from_str::<Grant>(&saved)
+        && grant.id == id
+        && (grant.owner_namespace == owner || same_legacy_account(&grant, owner, origin))
+    {
+        store.delete(GRANT_KEY).map_err(storage_error)?;
+    }
+    remove(store, owner, id)
+}
+
+pub(super) fn remove(secrets: &dyn ProjectStorage, owner: &str, id: Uuid) -> Result<(), String> {
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if read_primary(secrets, owner)?.is_some_and(|grant| grant.id == id) {
+        return secrets.delete(&old_key(owner)).map_err(storage_error);
+    }
+    let index = pages(secrets, owner)?;
+    for (page, mut ids) in index.into_iter().enumerate() {
+        if let Some(position) = ids.iter().position(|item| *item == id) {
+            secrets.delete(&grant_key(owner, id)).map_err(storage_error)?;
+            ids.remove(position);
+            // Deleting the credential committed the removal. A stale index entry is inert.
+            if let Err(error) = write_page(secrets, owner, page, &ids) {
+                tracing::warn!("Could not compact the retired project index: {error}");
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn forget(secrets: &dyn ProjectStorage, owner: &str) -> Result<(), String> {
-    secrets.delete(&key(owner)).map_err(storage_error)
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    erase_owner(secrets, owner)
 }
 
 /// An error means the authoritative grant is still active. Once it is retired, callers
@@ -124,11 +249,11 @@ pub(super) fn disconnect(
     origin: &str,
     login_marker: Option<&str>,
 ) -> Result<bool, String> {
-    forget(store, owner)?;
+    store.delete(&old_key(owner)).map_err(storage_error)?;
     let mut cleaned = forget_legacy(store, owner, origin).is_ok();
     if let Some(marker) = login_marker {
         if marker != owner {
-            cleaned &= forget(store, marker).is_ok();
+            cleaned &= store.delete(&old_key(marker)).is_ok();
         }
         cleaned &= remember_owner(store, marker, marker).is_ok();
     }
@@ -161,39 +286,33 @@ pub(super) fn load(
     owner: &str,
     login: &str,
     origin: &str,
-) -> Result<Option<Grant>, String> {
-    let decode = |text: &str| {
-        serde_json::from_str::<Grant>(text)
-            .map_err(|_| "Could not read this laptop's saved project connection.".to_owned())
-    };
-    if let Some(text) = secrets.get(&key(owner)).map_err(storage_error)? {
-        let grant = decode(&text)?;
-        if grant.owner_namespace != owner {
-            return Err("This saved connection belongs to another account.".into());
-        }
-        return Ok(Some(grant));
-    }
-    if secrets.retired(owner).map_err(storage_error)?
+) -> Result<Vec<Grant>, String> {
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut grants = load_owner(secrets, owner)?;
+    if !grants.is_empty()
+        || secrets.retired(owner).map_err(storage_error)?
         || secrets.legacy_unavailable(owner).map_err(storage_error)?
     {
-        return Ok(None);
+        return Ok(grants);
     }
-    // An older desktop saved one credential for the whole computer. Only its original
-    // signed-in identity and API origin may claim it. A different login leaves it intact.
-    if let Some(text) = secrets.get(GRANT_KEY).map_err(storage_error)? {
-        // A corrupted or unrelated old global record must not block authorizing a new local project.
-        let Ok(mut grant) = decode(&text) else { return Ok(None) };
-        if grant.owner_namespace == login || same_legacy_account(&grant, owner, origin) {
+    // Only the originating identity can migrate the legacy machine-wide credential.
+    if let Some(text) = secrets.get(GRANT_KEY).map_err(storage_error)?
+        && let Ok(mut grant) = serde_json::from_str::<Grant>(&text)
+        && (grant.owner_namespace == login || same_legacy_account(&grant, owner, origin))
+    {
+        if !grants.iter().any(|g| g.id == grant.id) {
             grant.owner_namespace = owner.to_owned();
-            match save_grant(secrets, &grant) {
-                Ok(()) => secrets.delete(GRANT_KEY).map_err(storage_error)?,
-                // The verified legacy record remains a valid, protected credential. It can
-                // still run this grant if its replacement Keychain slot cannot be written.
-                Err(AuthError::InteractionRequired) => {}
-                Err(error) => return Err(storage_error(error)),
+            match store_grant(secrets, &grant) {
+                Ok(()) => {}
+                Err(error) if error == CREDENTIAL_UNAVAILABLE => {
+                    // This verified legacy bearer remains usable while its replacement Keychain slot is locked.
+                    return Ok(vec![grant]);
+                }
+                Err(error) => return Err(error),
             }
-            return Ok(Some(grant));
+            grants.push(grant);
         }
+        secrets.delete(GRANT_KEY).map_err(storage_error)?;
     }
-    Ok(None)
+    Ok(grants)
 }

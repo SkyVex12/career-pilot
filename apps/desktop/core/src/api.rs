@@ -28,6 +28,9 @@ const PRACTICE_AUDIO_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn json_timeout(method: &Method, path: &str) -> Duration {
     let route = path.split('?').next().unwrap_or(path);
+    if method == Method::POST && route == "/support/messages" {
+        return Duration::from_secs(60);
+    }
     if method == Method::POST
         && matches!(route, "/calendars/google/materials" | "/calendars/outlook/materials")
     {
@@ -213,12 +216,26 @@ impl ApiClient {
 
     /// One JSON request. `204` and empty bodies come back as `Value::Null`.
     pub async fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+        let response = self.response(method, path, body, "*/*").await?;
+        let status = response.status();
+        let text = response.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        parse_response(status, &text)
+    }
+
+    async fn response(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        accept: &str,
+    ) -> Result<reqwest::Response, ApiError> {
         let url = format!("{}{path}", self.base);
         let timeout = json_timeout(&method, path);
         for attempt in 0..2 {
             let mut req = self
                 .named(self.http.request(method.clone(), &url))
                 .bearer_auth(self.token(attempt > 0).await?)
+                .header(reqwest::header::ACCEPT, accept)
                 .timeout(timeout);
             if let Some(body) = body {
                 req = req.json(body);
@@ -228,10 +245,64 @@ impl ApiClient {
             if status == StatusCode::UNAUTHORIZED && attempt == 0 {
                 continue; // one refresh, then once more
             }
+            return Ok(response);
+        }
+        Err(ApiError::Unauthorized)
+    }
+
+    /// Relay visitor-safe streamed progress; the authoritative result always comes from
+    /// the saved turn. Servers negotiating ordinary JSON also use this request ID.
+    pub async fn support_message(
+        &self,
+        body: &Value,
+        mut progress: impl FnMut(Value) -> Result<(), ApiError>,
+    ) -> Result<Value, ApiError> {
+        let mut response =
+            self.response(Method::POST, "/support/messages", Some(body), "application/x-ndjson").await?;
+        let status = response.status();
+        let stream = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(';').next() == Some("application/x-ndjson"));
+        if !status.is_success() || !stream {
             let text = response.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
             return parse_response(status, &text);
         }
-        Err(ApiError::Unauthorized)
+        let mut pending = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| ApiError::Network(e.to_string()))? {
+            pending.extend_from_slice(&chunk);
+            if pending.len() > 1024 * 1024 {
+                return Err(ApiError::Invalid("The support reply exceeded its size limit.".into()));
+            }
+            let mut consumed = 0;
+            while let Some(line_end) = pending[consumed..].iter().position(|byte| *byte == b'\n') {
+                let line = &pending[consumed..consumed + line_end];
+                consumed += line_end + 1;
+                if line.is_empty() {
+                    continue;
+                }
+                let mut event: Value = serde_json::from_slice(line)
+                    .map_err(|_| ApiError::Invalid("Invalid support reply.".into()))?;
+                match event["type"].as_str() {
+                    Some("done") if event["conversationId"].is_string() && event["messages"].is_array() => {
+                        if let Some(fields) = event.as_object_mut() {
+                            fields.remove("type");
+                        }
+                        return Ok(event);
+                    }
+                    Some("status" | "delta") if event["text"].is_string() => progress(event)?,
+                    Some("error") => {
+                        return Err(ApiError::Invalid(
+                            event["error"].as_str().unwrap_or("Support is unavailable.").to_owned(),
+                        ));
+                    }
+                    _ => return Err(ApiError::Invalid("Invalid support reply.".into())),
+                }
+            }
+            pending.drain(..consumed);
+        }
+        Err(ApiError::Network("The reply was interrupted. Retry to recover your message.".into()))
     }
 
     /// A call the UI names: `GET`, `POST`, `PATCH` or `DELETE` on a path under the base URL.
@@ -546,6 +617,90 @@ mod tests {
         let tokens = Arc::new(crate::auth::StaticTokens::one("t"));
         assert!(ApiClient::new("ws://x/v1", tokens.clone()).is_err());
         assert_eq!(ApiClient::new("http://x/v1/ ", tokens).unwrap().base_url(), "http://x/v1");
+    }
+
+    #[tokio::test]
+    async fn support_stream_preserves_split_unicode_and_json_fallback_after_token_refresh() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let body = serde_json::json!({"requestId":"stable", "text":"hello"});
+        let saved = serde_json::json!({"conversationId":"thread","messages":[],"handoff":"active"});
+        let reply = saved.clone();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut first = String::new();
+                socket.read_line(&mut first).await.unwrap();
+                assert_eq!(first, "POST /v1/support/messages HTTP/1.1\r\n");
+                let mut headers = String::new();
+                let mut size = 0;
+                loop {
+                    let mut header = String::new();
+                    assert!(socket.read_line(&mut header).await.unwrap() > 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                    let header = header.to_ascii_lowercase();
+                    if let Some(n) = header.strip_prefix("content-length:") {
+                        size = n.trim().parse().unwrap();
+                    }
+                    headers.push_str(&header);
+                }
+                assert!(headers.contains("x-copilot-profile: profile\r\n"));
+                assert!(headers.contains("accept: application/x-ndjson\r\n"));
+                assert!(headers.contains("authorization: bearer signed-in\r\n"));
+                let mut bytes = vec![0; size];
+                socket.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["requestId"], "stable");
+                let stream = socket.get_mut();
+                if attempt == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else if attempt == 1 {
+                    let mut done = reply.clone();
+                    done["type"] = Value::from("done");
+                    let text = format!("{{\"type\":\"delta\",\"text\":\"🎉\"}}\n{done}\n");
+                    let split = text.find('🎉').unwrap() + 1;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        text.len()
+                    );
+                    stream.write_all(header.as_bytes()).await.unwrap();
+                    stream.write_all(&text.as_bytes()[..split]).await.unwrap();
+                    tokio::task::yield_now().await;
+                    stream.write_all(&text.as_bytes()[split..]).await.unwrap();
+                } else {
+                    let json = reply.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let api = ApiClient::new(&url, Arc::new(crate::auth::StaticTokens::one("signed-in")))
+            .unwrap()
+            .with_profile(Some("profile".into()));
+        let mut events = vec![];
+        let result = api
+            .support_message(&body, |frame| {
+                events.push(frame);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, saved);
+        assert_eq!(events, [serde_json::json!({"type":"delta","text":"🎉"})]);
+        assert_eq!(api.support_message(&body, |_| panic!("No partial frames in JSON")).await.unwrap(), saved);
+        server.await.unwrap();
     }
 
     #[tokio::test]

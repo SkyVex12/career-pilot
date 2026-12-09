@@ -191,14 +191,12 @@
 .mcp-guide { gap: 13px; }
 .mcp-guide-step {
   display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
-  align-items: start;
-  gap: 9px;
+  min-width: 0;
+  gap: 5px;
   color: var(--text-2);
   font-size: var(--text-sm);
   line-height: 1.5;
 }
-.mcp-guide-step > div { display: grid; min-width: 0; gap: 5px; }
 .mcp-guide-step h3 { margin: 0; color: var(--text); font-size: var(--text-md); font-weight: 650; line-height: 1.45; }
 .mcp-guide-step .mcp-values { margin-top: 5px; }
 .mcp-guide-step strong { color: var(--text); }
@@ -216,15 +214,6 @@
 }
 .mcp-guide-step a:hover { color: var(--accent-hover); }
 .mcp-guide-step a svg { flex: none; }
-.mcp-step-mark {
-  display: grid;
-  place-items: center;
-  width: 23px;
-  height: 23px;
-  border-radius: 6px;
-  background: var(--surface-2);
-  color: var(--text-2);
-}
 .mcp-guide p, .mcp-connections p, .mcp-notice p { margin: 0; overflow-wrap: anywhere; }
 
 .mcp-values {

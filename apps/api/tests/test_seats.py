@@ -268,6 +268,54 @@ async def test_the_screen_is_granted_only_where_livekit_is_set_up(api: Api) -> N
     assert (await api.client.post(f"/v1/sessions/{sid}/screen", headers=hh)).status_code == 404
 
 
+async def test_explicit_invited_control_is_scoped_to_a_live_admitted_seat(
+    api: Api, voice_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def drop_screen(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr("copilot_api.routes.seats._drop_screen", drop_screen)
+    host, hh, _ = await account(api, "Alex")
+    _, gh, email = await account(api, "Blair")
+    sid = await live_call(api, host)
+    caps = ["view", "device.view", "device.control"]
+    assert (await invite(api, hh, sid, email, control_on_share=True)).status_code == 422
+    assert (
+        await invite(api, hh, sid, email, capabilities=caps, control_on_share=True)
+    ).status_code == 202
+    seat = (await api.client.get(f"/v1/sessions/{sid}/seats", headers=hh)).json()["seats"][0]
+    assert seat["control_on_share"] is True
+    url = f"/v1/sessions/{sid}/seats/{seat['seat_id']}"
+    screen = f"/v1/seats/{seat['seat_id']}/screen"
+    assert (await api.client.post(screen, headers=gh)).json()["control_on_share"] is True
+    check = await api.client.post(url + "/control-check", headers=hh)
+    assert check.status_code == 200
+    assert 0 < check.json()["valid_for_ms"] <= seats.SEAT_MAX_S * 1000
+    assert "no-store" in check.headers["Cache-Control"]
+    assert (await api.client.post(url + "/control-check", headers=gh)).status_code == 404
+    other_session = await live_call(api, host)
+    wrong = f"/v1/sessions/{other_session}/seats/{seat['seat_id']}/control-check"
+    assert (await api.client.post(wrong, headers=hh)).status_code == 403
+    assert (
+        await api.client.patch(url, headers=hh, json={"capabilities": ["view", "device.view"]})
+    ).status_code == 200
+    # A legacy hand-approved capability change must not silently restore the invitation.
+    assert (await api.client.patch(url, headers=hh, json={"capabilities": caps})).status_code == 200
+    assert (await api.client.post(screen, headers=gh)).json()["control_on_share"] is False
+    assert (await api.client.post(url + "/control-check", headers=hh)).status_code == 403
+    assert (
+        await api.client.patch(
+            url, headers=hh, json={"capabilities": caps, "control_on_share": True}
+        )
+    ).status_code == 200
+    await api.admin.execute(
+        "update app.session_seats set expires_at=now() where id=$1", uuid.UUID(seat["seat_id"])
+    )
+    assert (await api.client.post(url + "/control-check", headers=hh)).status_code == 403
+    await api.svc.valkey.hset(keys.sess_state(sid), "status", "ended")
+    assert (await api.client.post(url + "/control-check", headers=hh)).status_code == 409
+
+
 async def test_control_needs_view(api: Api, voice_on: None) -> None:
     host, hh, _ = await account(api, "Alex")
     _, _, guest_email = await account(api, "Blair")

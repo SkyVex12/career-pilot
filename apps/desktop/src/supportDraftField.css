@@ -1,0 +1,79 @@
+.xruby-compose-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 5px 5px 8px;
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  background: var(--surface-sunken);
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.xruby-compose-field:focus-within { border-color: var(--focus); }
+.xruby-draft-input { position: relative; flex: 1; min-width: 0; overflow: clip; }
+.xruby-draft-mirror, .xruby-composer .xruby-draft-input textarea {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 4px 5px;
+  border: 0;
+  font: 400 var(--text-sm)/1.4 var(--font);
+  letter-spacing: normal;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.xruby-draft-mirror {
+  position: absolute;
+  inset: 0 0 auto;
+  height: auto;
+  visibility: hidden;
+  pointer-events: none;
+}
+.xruby-composer .xruby-draft-input textarea {
+  height: calc(1.4em + 8px);
+  min-height: 0;
+  overflow-y: hidden;
+  outline: 0;
+  border-radius: 0;
+  resize: none;
+  background: transparent;
+  color: var(--text);
+  transition: height var(--rd-motion-duration, 180ms) var(--rd-motion-easing, ease-out);
+}
+.xruby-draft-input textarea::placeholder { color: var(--text-3); opacity: 1; }
+.xruby-send {
+  flex: none;
+  align-self: flex-end;
+  display: grid;
+  place-items: center;
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--action);
+  color: var(--on-action);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.xruby-send:not(:disabled):hover { background: var(--action-hover); }
+.xruby-send svg { transform: rotate(-90deg); }
+.xruby-support .xruby-send:disabled { cursor: default; background: var(--nav-selected); color: var(--text-3); }
+@media (forced-colors: active) {
+  .xruby-compose-field:focus-within { outline: 2px solid Highlight; }
+}
+
+.xruby-counter {
+  display: grid;
+  grid-template-rows: 0fr;
+  margin-inline: 4px;
+  opacity: 0;
+  color: var(--text-3);
+  text-align: end;
+  transition: grid-template-rows var(--rd-motion-duration, 180ms) var(--rd-motion-easing, ease-out),
+    opacity var(--rd-motion-duration, 180ms) ease-out;
+}
+.xruby-counter[data-visible="true"] { grid-template-rows: 1fr; opacity: 1; }
+.xruby-counter small { min-height: 0; overflow: hidden; font-size: var(--text-xs); line-height: var(--lh-sm); }
+@media (prefers-reduced-motion: reduce) {
+  .xruby-composer .xruby-draft-input textarea, .xruby-counter { transition: none; }
+}

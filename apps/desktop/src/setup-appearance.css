@@ -1,28 +1,18 @@
-/* Use the same section markers and primary actions in both designs. */
-#root .desktop-workspace[data-design] .ss-section-icon {
-  display:inline-grid; flex:none; place-items:center;
-}
-#root .desktop-workspace[data-design] :is(.ss-section-title,.rd-cal-schedule-heading,.rd-cal-options-title) { display:flex; align-items:center; gap:10px; }
 #root .desktop-workspace[data-design] .rd-cal-heading p { margin:3px 0 0; }
 
 html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design] {
-  & :is(.ss-launcher,.rd-calendar-setup) { --setup-space:clamp(19px,2.8vw,35px); --section-ink:color-mix(in srgb,var(--text) 82%,var(--accent)); }
+  & :is(.ss-launcher,.rd-calendar-setup) { --setup-space:clamp(19px,2.8vw,35px); }
   & .rd-cal-header { padding:20px var(--setup-space) 19px; gap:15px; border:0; align-items:center; }
-  & .rd-cal-heading h1 { font-size:clamp(27px,calc(var(--text-2xl,23px) * 1.35),35px); font-weight:690; line-height:1.07; letter-spacing:-.045em; }
+  & .rd-cal-heading h1 { font-size:clamp(27px,calc(var(--text-2xl,23px) * 1.35),35px); font-weight:var(--weight-display); line-height:1.1; letter-spacing:var(--tracking-display); }
   & .rd-cal-heading p { color:var(--text-2); font-size:var(--text-xs); margin:5px 0 0; line-height:1.3; }
-  & .rd-cal-date-mark { width:46px; height:46px; border-radius:12px; border:0; color:var(--accent); background:var(--accent-soft); }
-  & .rd-cal-date-mark svg { width:28px; height:28px; stroke-width:1.85; }
-  & .ss-footer .session-start,& .rd-cal-save { border-radius:8px; font-size:var(--text-sm); font-weight:640; padding-inline:16px; }
+  & .ss-footer .session-start,& .rd-cal-save { border-radius:8px; font-size:var(--text-sm); font-weight:var(--weight-heading); padding-inline:16px; }
   & .ss-scroll { padding:var(--setup-space) var(--setup-space) 17px; }
   & .ss-essentials { gap:clamp(20px,2.8vw,34px); grid-template-columns:minmax(0,1.12fr) minmax(0,1fr); }
   & .ss-section-title,& .rd-cal-schedule-heading,& .rd-cal-options-title,& .rd-cal-event-context h2 {
-    margin:0 0 13px; display:flex; align-items:center; gap:9px; font-size:calc(var(--text-sm,14px) * 1.28);
-    line-height:1.2; font-weight:650; letter-spacing:-.026em; color:var(--text);
+    margin:0 0 13px; font-size:calc(var(--text-sm,14px) * 1.28);
+    line-height:1.2; font-weight:var(--weight-heading); letter-spacing:-.015em; color:var(--text);
   }
-  & .ss-section-icon,& .rd-cal-event-context h2>.ui-symbol { width:27px; height:27px; color:var(--section-ink); }
-  & .ss-section-icon>svg,& .rd-cal-event-context h2>.ui-symbol { width:24px; height:24px; stroke-width:1.9; }
   & .ss-audio { align-self:stretch; padding:0 0 0 clamp(17px,2.3vw,30px); border:0; border-inline-start:1px solid var(--border); border-radius:0; background:transparent; }
-  & .ss-audio h2 .ui-symbol { color:var(--section-ink); }
   & .ss-selection .call-type-picker>legend { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); }
   & .ss-selection .call-context-top { gap:13px; }
   & .ss-selection .call-type-options { display:flex; gap:3px; width:max-content; max-width:100%; padding:3px; border-radius:8px; background:var(--surface-sunken); }
@@ -42,7 +32,6 @@ html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design] {
   & .ss-details>.rd-context-group:first-child { border-top:1px solid var(--border); }
   & .ss-details>.rd-context-group>:is(summary,button) { min-height:42px; padding:7px 0; gap:11px; }
   & .ss-details>.rd-context-group>:is(summary,button)>strong { font-size:var(--text-sm); font-weight:560; }
-  & .ss-details>.rd-context-group>:is(summary,button)>.ui-symbol:first-child { width:19px; height:19px; color:var(--text-2); stroke-width:1.85; }
   & .ss-details>.rd-context-group>:is(summary,button)>.ui-symbol:last-child { color:var(--text-3); }
   & .ss-details>.rd-context-group>:is(summary,button):hover { background:transparent; }
   & .ss-footer { padding-inline:var(--setup-space); background:transparent; }
@@ -58,8 +47,7 @@ html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design] .rd-
   & .rd-cal-schedule .ui-input { min-height:35px; }
   & .rd-cal-schedule-heading,& .rd-cal-options-title { margin-bottom:9px; }
   & .rd-cal-fold { border:0; }
-  & .rd-cal-fold>summary { min-height:41px; gap:10px; grid-template-columns:21px minmax(0,auto) minmax(0,1fr) 15px; padding:5px 1px; }
-  & .rd-cal-fold>summary>.ui-symbol:first-child { width:20px; height:20px; color:var(--text-2); stroke-width:1.8; }
+  & .rd-cal-fold>summary { min-height:41px; gap:10px; padding:5px 1px; }
   & .rd-cal-fold-label { font-size:var(--text-sm); font-weight:560; }
   & .rd-cal-fold-value { color:var(--text-2); }
   & .rd-cal-setup-options { border:0; padding:0; }
@@ -95,8 +83,6 @@ html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design] .rd-
 @media(max-width:495px) {
   html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design] {
     & .rd-cal-heading h1 { font-size:25px; }
-    & .rd-cal-date-mark { width:37px; height:37px; border-radius:9px; }
-    & .rd-cal-date-mark svg { width:23px; height:23px; stroke-width:1.85; }
     & .ss-footer .session-start { padding-inline:10px; }
     & .rd-cal-header { padding-block:12px; }
   }

@@ -3,6 +3,22 @@ import assert from "node:assert/strict";
 import { ApiError, type Api } from "../src/api.ts";
 import { updateAssistantPermissions } from "../src/hostAssistantPermissions.ts";
 
+test("a mobile host sends an explicit invitation grant only when selecting remote control", async () => {
+  const requests: unknown[] = [];
+  const api: Pick<Api, "request"> = { async request<T>(_path: string, body?: unknown): Promise<T> {
+    requests.push(body); return {} as T;
+  } };
+  const caps = ["view", "device.view", "device.control"];
+  await updateAssistantPermissions(api, "session", "seat", ["view"], caps, () => {}, true);
+  await updateAssistantPermissions(api, "session", "seat", caps, [...caps, "note"], () => {});
+  await updateAssistantPermissions(api, "session", "seat", caps, ["view"], () => {}, false);
+  assert.deepEqual(requests, [
+    { capabilities: caps, expected_capabilities: ["view"], control_on_share: true },
+    { capabilities: [...caps, "note"], expected_capabilities: caps },
+    { capabilities: ["view"], expected_capabilities: caps, control_on_share: false },
+  ]);
+});
+
 test("a phone's stale note change cannot restore voice revoked on desktop", async () => {
   const cached = ["view", "note", "voice"];
   let stored = ["view", "note"],

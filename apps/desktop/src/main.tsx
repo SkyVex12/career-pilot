@@ -25,7 +25,8 @@ if (inTauri) {
   const uninstall = installUiDiagnostics();
   if (import.meta.hot) import.meta.hot.dispose(uninstall);
 }
-startTheme();
+const stopTheme = startTheme();
+if (import.meta.hot) import.meta.hot.dispose(stopTheme);
 const stopScrollAffordances = installScrollAffordances();
 if (import.meta.hot) import.meta.hot.dispose(stopScrollAffordances);
 

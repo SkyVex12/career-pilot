@@ -12,6 +12,7 @@ import { holdSessionNotifications } from "./sessionNotificationQuiet";
 
 interface Invitations {
   seats: MySeat[];
+  previousSeat: string | null;
   joining: string | null;
   error: { seatId: string; message: string } | null;
   join: (seat: MySeat) => Promise<boolean>;
@@ -23,12 +24,29 @@ const InvitationContext = createContext<Invitations | null>(null);
 export const useGuestInvitations = () => useContext(InvitationContext);
 
 /** One account-scoped, non-waking read serves the workspace notices and Call's invitation menu. */
-export function GuestInvitationProvider({ enabled, running, suppressNotices = false, currentSeat, onJoined, children }: {
-  enabled: boolean; running: boolean; suppressNotices?: boolean; currentSeat?: string; onJoined?: () => void; children: ReactNode;
+export function GuestInvitationProvider({ enabled, running, suppressNotices = false, currentSeat, leftSeat, account, onJoined, children }: {
+  enabled: boolean; running: boolean; suppressNotices?: boolean; currentSeat?: string; leftSeat?: string; account?: string; onJoined?: () => void; children: ReactNode;
 }) {
+  const storageKey = account ? "copilot.assistance.last-seat." + account : null;
+  const [previousSeat, setPreviousSeat] = useState<string | null>(() => {
+    try { return storageKey ? localStorage.getItem(storageKey) : null; } catch { return null; }
+  });
+  useEffect(() => {
+    if (!currentSeat || !enabled) return;
+    setPreviousSeat(currentSeat);
+    if (storageKey) try { localStorage.setItem(storageKey, currentSeat); } catch { /* The current window still remembers it. */ }
+  }, [currentSeat, enabled, storageKey]);
   const [seats, setSeats] = useState<MySeat[]>([]);
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
   const [quiet, setQuiet] = useState<Set<string>>(() => new Set());
+  const announcedDeparture = useRef<string | null>(null);
+  useEffect(() => {
+    if (running) { announcedDeparture.current = null; return; }
+    if (!enabled || suppressNotices || !leftSeat || announcedDeparture.current === leftSeat) return;
+    announcedDeparture.current = leftSeat;
+    setPreviousSeat(leftSeat);
+    setQuiet(ids => { const next = new Set(ids); next.delete(leftSeat); return next; });
+  }, [running, enabled, suppressNotices, leftSeat]);
   const [starting, setStarting] = useState(false);
   const [joining, setJoining] = useState<string | null>(null);
   const [error, setError] = useState<Invitations["error"]>(null);
@@ -52,6 +70,11 @@ export function GuestInvitationProvider({ enabled, running, suppressNotices = fa
     }
   }, []);
   usePolling(load, 5000, inTauri && enabled, { immediate: true, timeoutMs: Infinity, whileHidden: running });
+  const wasRunning = useRef(running);
+  useEffect(() => {
+    if (enabled && !running && wasRunning.current) void load();
+    wasRunning.current = running;
+  }, [running, enabled, load]);
   const shown = enabled ? seats.filter(seat => seat.status === "admitted" && !hidden.has(seat.seat_id)
     && (!seat.expires_at || Date.parse(seat.expires_at) > Date.now())) : [];
   const silence = useCallback((id: string) => setQuiet(ids => ids.has(id) ? ids : new Set(ids).add(id)), []);
@@ -64,6 +87,13 @@ export function GuestInvitationProvider({ enabled, running, suppressNotices = fa
     setJoining(seat.seat_id);
     setError(null);
     try {
+      if (seat.seat_id === previousSeat) {
+        const live = await rest.mySeats();
+        if (!active.current || revision.current !== version) return false;
+        setSeats(live.seats);
+        if (!live.seats.some(row => row.seat_id === seat.seat_id && row.session_id === seat.session_id
+          && row.status === "admitted" && (!row.expires_at || Date.parse(row.expires_at) > Date.now()))) return false;
+      }
       await prepareForRealCall();
       if (!active.current || revision.current !== version) return false;
       await api.seatJoin(seat.session_id, seat.seat_id);
@@ -111,12 +141,13 @@ export function GuestInvitationProvider({ enabled, running, suppressNotices = fa
     lastShared.current = requests;
     channel.current?.postMessage({ type: "snapshot", requests } satisfies AssistInvitationMessage);
   }, [notices]);
-  return <InvitationContext.Provider value={{ seats: shown, joining, error, join, hide, setStarting }}>
+  return <InvitationContext.Provider value={{ seats: shown, previousSeat, joining, error, join, hide, setStarting }}>
     {children}
     {outlet && createPortal(notices.map(seat => (
-      <Notification key={seat.seat_id} title="Invitation to assist" onDismiss={() => silence(seat.seat_id)}
-        actions={<Button size="sm" variant="primary" disabled={running || starting || joining !== null} loading={joining === seat.seat_id} onClick={() => void join(seat)}>Assist</Button>}>
-        <p><strong>{seat.host_name}</strong> invited you to assist with {seat.title || MODE_LABEL[seat.mode] || "a session"}.</p>
+      <Notification key={seat.seat_id} title={seat.seat_id === previousSeat ? "Assistance available" : "Invitation to assist"} onDismiss={() => silence(seat.seat_id)}
+        actions={<Button size="sm" variant="primary" disabled={running || starting || joining !== null} loading={joining === seat.seat_id} onClick={() => void join(seat)}>{seat.seat_id === previousSeat ? "Rejoin" : "Assist"}</Button>}>
+        <p><strong>{seat.host_name}</strong>{seat.seat_id === previousSeat
+          ? "’s session is still live." : " invited you to assist with " + (seat.title || MODE_LABEL[seat.mode] || "a session") + "."}</p>
         {error?.seatId === seat.seat_id && <p role="alert" className="ui-field-error">{error.message}</p>}
       </Notification>
     )), outlet)}

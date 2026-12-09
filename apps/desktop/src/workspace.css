@@ -22,12 +22,12 @@
 .ui-page-head { margin-bottom: 24px; }
 .ui-page-title { font-size: var(--text-xl); line-height: var(--lh-xl); font-weight: 600; letter-spacing: -.8px; }
 .ui-page-meta { margin-top: 8px; line-height: 21px; color: var(--text-3); }
-.ui-card { box-shadow: 0 2px 3px rgb(15 35 25 / .025); overflow: visible; }
+.ui-card { box-shadow: 0 2px 3px rgb(0 0 0 / .025); overflow: visible; }
 .ui-card-head { padding: 16px 24px; }
 .ui-card-body { padding: 24px; }
 .ui-card-title { letter-spacing: -.2px; }
 .ui-btn { transition: background-color var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast); }
-.ui-btn-primary { box-shadow: 0 2px 3px rgb(12 45 32 / .12); }
+.ui-btn-primary { box-shadow: 0 2px 3px rgb(0 0 0 / .12); }
 .ui-btn-secondary { border-color: var(--border-strong); }
 
 .ui-segmented { background: var(--surface-sunken); border-color: var(--border); padding: var(--space-1); border-radius: 10px; }
@@ -122,12 +122,12 @@
 .shell-main { flex: 1; min-height: 0; overflow: auto; }
 .shell-content:has(.launch-heading) { max-width: 720px; padding: 56px 32px 40px; margin: 0 auto; }
 .launch-heading { text-align: center; margin-bottom: 32px; }
-.launch-emblem { width: 60px; height: 60px; display: grid; place-items: center; margin: 0 auto 24px; background: var(--surface); color: var(--accent); border: 1px solid var(--border); border-radius: 19px; box-shadow: 0 6px 20px rgb(50 35 15 / .04); }
+.launch-emblem { width: 60px; height: 60px; display: grid; place-items: center; margin: 0 auto 24px; background: var(--surface); color: var(--accent); border: 1px solid var(--border); border-radius: 19px; box-shadow: 0 6px 20px rgb(0 0 0 / .04); }
 .launch-heading h1 { margin: 0; font-size: 38px; font-weight: 500; line-height: 1.2; letter-spacing: -1.5px; }
 .launch-modes { display: flex; justify-content: center; margin-bottom: 24px; }
 .launch-modes .ui-segmented { background: transparent; border: 0; gap: 8px; }
 .launch-grid { max-width: none; }
-.launch-card { border-radius: 18px; border-color: var(--border); box-shadow: 0 12px 32px rgb(50 35 15 / .045); }
+.launch-card { border-radius: 18px; border-color: var(--border); box-shadow: 0 12px 32px rgb(0 0 0 / .045); }
 .launch-card .ui-card-body { padding: 32px; }
 .launch-card .ui-select { width: 100%; }
 .launch-card .call-consent { border: 0; padding-top: 0; margin-top: 16px; }

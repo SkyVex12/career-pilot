@@ -8,7 +8,7 @@
 }
 .synced-toolbar, .synced-tools, .synced-nav, .synced-views { display: flex; align-items: center; }
 .synced-toolbar { justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 15px 17px; }
-.synced-toolbar h2, .synced-agenda h3 { margin: 0; font-weight: 650; line-height: 1.25; }
+.synced-toolbar h2, .synced-agenda h3 { margin: 0; font-weight: var(--weight-heading); line-height: 1.25; }
 .synced-toolbar h2 { font-size: var(--text-xl); letter-spacing: -.035em; }
 .synced-agenda-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .synced-tools { gap: 12px; flex-wrap: wrap; }

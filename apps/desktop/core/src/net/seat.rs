@@ -19,7 +19,7 @@ use copilot_protocol::{ClientMessage, SeatCommand, SeatCommandKind, SeatJoin, Se
 use futures_util::{SinkExt, StreamExt};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode as WsCloseCode;
@@ -52,6 +52,7 @@ enum SeatCommandMsg {
 #[derive(Clone)]
 pub struct SeatHandle {
     tx: mpsc::UnboundedSender<SeatCommandMsg>,
+    leaving: watch::Sender<bool>,
     pub session_id: Uuid,
     pub seat_id: Uuid,
 }
@@ -66,7 +67,13 @@ impl SeatHandle {
 
     /// Leave the call: the seat stays the guest's until the host removes it or the call ends.
     pub fn leave(&self) {
+        self.leaving.send_replace(true);
         let _ = self.tx.send(SeatCommandMsg::Leave);
+    }
+
+    /// A guest may leave and rejoin the same seat while the old socket is closing.
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
     }
 }
 
@@ -105,6 +112,7 @@ struct Seat {
     tokens: Arc<dyn TokenProvider>,
     sink: EventSink,
     rx: mpsc::UnboundedReceiver<SeatCommandMsg>,
+    leaving: watch::Receiver<bool>,
     last_seq: u64,
     joined: bool,
 }
@@ -115,8 +123,9 @@ pub fn spawn(
     sink: EventSink,
 ) -> (SeatHandle, tokio::task::JoinHandle<StopReason>) {
     let (tx, rx) = mpsc::unbounded_channel();
-    let handle = SeatHandle { tx, session_id: params.session_id, seat_id: params.seat_id };
-    let seat = Seat { params, tokens, sink, rx, last_seq: 0, joined: false };
+    let (leave, leaving) = watch::channel(false);
+    let handle = SeatHandle { tx, leaving: leave, session_id: params.session_id, seat_id: params.seat_id };
+    let seat = Seat { params, tokens, sink, rx, leaving, last_seq: 0, joined: false };
     (handle, tokio::spawn(seat.run()))
 }
 
@@ -137,7 +146,11 @@ impl Seat {
         let mut attempt = 0usize;
         let reason = loop {
             self.state(ConnectionState::Connecting { attempt });
-            let token = if refresh { self.tokens.refresh().await } else { self.tokens.current().await };
+            let token = tokio::select! {
+                biased;
+                _ = self.leaving.wait_for(|left| *left) => break StopReason::Left,
+                result = async { if refresh { self.tokens.refresh().await } else { self.tokens.current().await } } => result,
+            };
             let token = match token {
                 Ok(t) => t,
                 Err(e) => {
@@ -146,7 +159,12 @@ impl Seat {
                 }
             };
             let refreshed_after_401 = refresh;
-            let code = match connect(&self.params.url, &token).await {
+            let connected = tokio::select! {
+                biased;
+                _ = self.leaving.wait_for(|left| *left) => break StopReason::Left,
+                result = connect(&self.params.url, &token) => result,
+            };
+            let code = match connected {
                 Ok(ws) => {
                     let started = tokio::time::Instant::now();
                     match self.serve(ws).await {
@@ -256,7 +274,10 @@ impl Seat {
                     }
                     Some(SeatCommandMsg::Leave) | None => {
                         let frame = CloseFrame { code: WsCloseCode::Normal, reason: "left".into() };
-                        let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(Some(frame))).await;
+                        // Release local voice, viewing, and input before waiting for the peer.
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(Some(frame))).await;
+                        });
                         return Outcome::Left;
                     }
                 },
@@ -278,6 +299,38 @@ mod tests {
 
     fn msg(json: &str) -> ServerMessage {
         parse_server(json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn leaving_during_auth_stops_the_socket_and_keeps_a_new_join_independent() {
+        use crate::auth::{AuthError, BoxFuture, Token};
+        struct PendingToken;
+        impl TokenProvider for PendingToken {
+            fn current(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
+                Box::pin(std::future::pending())
+            }
+            fn refresh(&self) -> BoxFuture<'_, Result<Token, AuthError>> {
+                self.current()
+            }
+        }
+        let params = SeatParams {
+            session_id: Uuid::now_v7(),
+            seat_id: Uuid::now_v7(),
+            url: "ws://127.0.0.1:1".into(),
+            client_version: "test".into(),
+        };
+        let (first, old_task) = spawn(params.clone(), Arc::new(PendingToken), Arc::new(|_| {}));
+        tokio::task::yield_now().await;
+        first.leave();
+        let (second, new_task) = spawn(params, Arc::new(PendingToken), Arc::new(|_| {}));
+        assert!(!first.same_connection(&second));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), old_task).await.unwrap().unwrap(),
+            StopReason::Left
+        );
+        assert!(!new_task.is_finished());
+        second.leave();
+        assert_eq!(new_task.await.unwrap(), StopReason::Left);
     }
 
     #[test]

@@ -250,3 +250,32 @@ async def test_applications_and_resumes_are_per_user(api: Api) -> None:
     still = (await api.client.get(f"/v1/applications/{app['id']}", headers=a)).json()
     assert still["stage"] == "applied"
     assert still["resume"]["label"] == "Tailored resume"
+
+
+async def test_real_setup_requires_an_explicit_choice_or_real_history(api: Api) -> None:
+    owner, h = api.user()
+    hidden = await create(api, h)
+    selected = await create(api, h, company="From setup", prepare_for_session=True)
+    assert not hidden["session_setup_eligible"]
+    assert selected["session_setup_eligible"]
+    key = uuid.UUID(hidden["id"])
+    await api.admin.execute(
+        "update app.applications set requires_setup_selection=false where id=$1", key
+    )
+
+    async def eligible() -> bool:
+        return (await api.client.get(f"/v1/applications/{key}", headers=h)).json()[
+            "session_setup_eligible"
+        ]
+
+    assert not await eligible()
+    for mode, expected in [("meeting", False), ("interview", True)]:
+        await api.admin.execute(
+            "insert into app.sessions(id,user_id,job_id,mode,store_transcript,started_at,"
+            "ended_at) values($1,$2,$3,$4,false,now(),now())",
+            uuid.uuid4(),
+            owner,
+            key,
+            mode,
+        )
+        assert await eligible() is expected

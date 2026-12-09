@@ -243,7 +243,7 @@ it("defaults new traffic to device storage and enables server recording only thr
   ipc.handle("agent_hub_state",()=>({profiles:[],default_id:"codex",behavior:""}));
   ipc.handle("project_chat_preference",()=>"local");
   ipc.handle("project_chat_set_preference",()=>null);
-  render(<AgentsWorkspace workspaceScope={scope} initialTab="behavior" mcp={null} onPair={()=>{}} />);
+  render(<AgentsWorkspace workspaceScope={scope} initialTab="behavior" mcp={null} />);
   expect(screen.getByRole("radio",{name:"On this device"})).toBeChecked();
   expect(screen.getByText(/configured post-meeting model.*suggest additions or corrections/)).toBeVisible();
   await user.click(screen.getByRole("radio",{name:"In my server History and knowledge"}));

@@ -136,20 +136,20 @@ async def test_staff_replay_uses_real_storage_and_filters(api, monkeypatch):
                 version,
             )
     for sid in (retained, disabled, private, expired):
-        output_id = uuid4()
-        encrypted, version = await api.svc.crypto.encrypt(
-            api.admin, creator, "session_outputs", str(output_id), "Saved coaching feedback"
-        )
-        await api.admin.execute(
-            "insert into app.session_outputs(id,session_id,"
-            "user_id,kind,created_at,content_enc,key_version)"
-            " values($1,$2,$3,'feedback',now()+interval '1 minute',$4,$5)",
-            output_id,
-            sid,
-            creator,
-            encrypted,
-            version,
-        )
+        for kind, body in (
+            ("feedback", "Saved coaching feedback"),
+            ("follow_up_email", "Old draft"),
+        ):
+            output_id = uuid4()
+            encrypted, version = await api.svc.crypto.encrypt(
+                api.admin, creator, "session_outputs", str(output_id), body
+            )
+            await api.admin.execute(
+                "insert into app.session_outputs(id,session_id,"
+                "user_id,kind,created_at,content_enc,key_version)"
+                " values($1,$2,$3,$4,now()+interval '1 minute',$5,$6)",
+                output_id, sid, creator, kind, encrypted, version,
+            )  # fmt: skip
     live_private = uuid4()
     await api.admin.execute(
         "insert into app.sessions(id,user_id,created_by_account_id,"

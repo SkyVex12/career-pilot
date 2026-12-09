@@ -7,13 +7,10 @@
   & .history-search-field:focus-within > .ui-symbol { color: var(--accent); }
   & .history-search-field > input { width: 100%; padding-inline-start: 34px; }
   & .history-session-icon {
-    color: var(--history-ink, var(--text-2));
+    color: var(--accent);
     background: color-mix(in srgb, currentColor 9%, var(--surface));
     border-color: color-mix(in srgb, currentColor 23%, var(--surface));
   }
-  & .history-session-icon[data-mode="interview"] { --history-ink: var(--accent); }
-  & .history-session-icon[data-mode="mock_interview"] { --history-ink: light-dark(#624c8a, #cbb7ee); }
-  & .history-session-icon:is([data-mode="meeting"], [data-mode="standup"]) { --history-ink: light-dark(#316960, #94cdc2); }
   & .history-session-icon .ui-symbol { width: 17px; height: 17px; }
   & .history-duration {
     display: inline-flex; align-items: center; gap: 4px;
@@ -23,11 +20,10 @@
 }
 
 #root .desktop-workspace[data-page="calendar"] {
-  & .rd-agenda-empty > .ui-symbol, & .rd-agenda-source > :is(img, .ui-symbol) {
+  & .rd-agenda-source > :is(img, .ui-symbol) {
     display: inline-block; margin-inline-end: 5px; vertical-align: -2px;
   }
   & .rd-agenda-source > img { width: 13px; height: 13px; }
-  & .rd-agenda-empty > .ui-symbol { color: var(--text-3); }
   & .synced-cell[data-selected] {
     background: color-mix(in srgb, var(--accent) 8%, var(--surface));
     box-shadow: inset 0 0 0 2px var(--accent);

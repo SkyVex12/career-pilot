@@ -1,37 +1,13 @@
-/* Window chrome, forms and portaled controls use the same palette as the workspace. */
-:root[data-window="main"][data-theme="light"] {
-  --bg:#f0efec; --surface:#fcfbf9; --surface-rgb:252 251 249;
-  --surface-2:#f1efeb; --surface-2-rgb:241 239 235; --surface-sunken:#eae8e4;
-  --border:#d9d6d2; --border-strong:#87837f;
-  --text:#262328; --text-2:#514d53; --text-3:#686269;
-  --action:#ad452e; --action-hover:#933922; --on-action:#fffaf6;
-  --accent:#a53e2a; --accent-hover:#87311f; --accent-soft:#f7e5dc;
-  --focus:#a6402d; --rd-audio-ink:#246864;
-}
-:root[data-window="main"][data-theme="dark"] {
-  --bg:#15161b; --surface:#212228; --surface-rgb:33 34 40;
-  --surface-2:#2b2d34; --surface-2-rgb:43 45 52; --surface-sunken:#191a20;
-  --border:#3b3d46; --border-strong:#81828c;
-  --text:#f6f4f1; --text-2:#ceccd1; --text-3:#aba9b1;
-  --action:#ee9b80; --action-hover:#f6ad94; --on-action:#291810;
-  --accent:#f4a68e; --accent-hover:#ffbca8; --accent-soft:#392b2a;
-  --focus:#ffb49b; --rd-audio-ink:#8ac9bc;
-}
-
 #root .desktop-workspace[data-design="workspace"] {
   & .desktop-brand { letter-spacing:-.025em; }
   & .rd-sidebar .shell-link-icon > svg { stroke-width:1.8; }
-  & .rd-sidebar .shell-link[aria-current="page"] {
-    background:color-mix(in srgb,var(--accent) 13%,var(--rd-rail));
-    box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent);
-  }
   & .rd-account .desktop-profile-initials {
     background:color-mix(in srgb,var(--accent) 11%,var(--surface-sunken));
     border-color:color-mix(in srgb,var(--accent) 28%,var(--border));
-    color:var(--text); font-weight:650;
+    color:var(--text); font-weight:var(--weight-heading);
   }
   & .ui-btn-primary {
-    background:var(--action); color:var(--on-action); font-weight:650;
+    background:var(--action); color:var(--on-action); font-weight:var(--weight-heading);
     border-color:color-mix(in srgb,var(--on-action) 14%,var(--action));
   }
   & .ui-btn-primary:hover:enabled { background:var(--action-hover); }
@@ -40,24 +16,17 @@
     background:var(--surface-2);
     border-color:color-mix(in srgb,var(--border-strong) 54%,var(--border));
   }
-  & .ui-btn-secondary:hover:enabled { background:color-mix(in srgb,var(--text) 6%,var(--surface-2)); border-color:var(--border-strong); }
+  & .ui-btn-secondary:hover:enabled { background:var(--surface-hover); border-color:var(--border-strong); }
   & .ui-input:where(:not([aria-invalid="true"])) { background-color:var(--surface-sunken); }
   & .ui-input:where(:not([aria-invalid="true"])):hover:enabled { border-color:var(--border-strong); }
   & .ui-input:where(:not([aria-invalid="true"])):is(:focus-visible,[aria-expanded="true"]) { border-color:var(--focus); }
 }
 
 html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design="workspace"] {
-  & .ss-section-icon, & .rd-cal-options-title > .ui-symbol {
-    color:var(--accent); background:var(--accent-soft); border-radius:7px;
-  }
-  & .ss-section-icon > svg { width:19px; height:19px; stroke-width:1.8; }
-  & .ss-audio .ss-section-icon { background:color-mix(in srgb,var(--rd-audio-ink) 12%,var(--surface)); }
-  & .ss-audio h2 .ui-symbol { color:var(--rd-audio-ink); }
   & .ss-selection .call-type-option:has(input:checked) {
     background:var(--surface-2); box-shadow:none;
     border-color:color-mix(in srgb,var(--accent) 52%,var(--border));
   }
-  & .rd-context-group[open] > summary > .ui-symbol:first-child { color:var(--accent); }
   & .call-application-resume > .ui-symbol { color:var(--text-2); }
 }
 
@@ -71,7 +40,7 @@ html:not([data-setup-style="panels"]) #root .desktop-workspace[data-design="work
 .rd-application-menu > div:first-child { position:sticky; top:0; z-index:1; background:var(--surface); border-bottom:1px solid var(--border); }
 .rd-application-menu > div:first-child .rd-application-option > svg { color:var(--accent); }
 .ui-field-label.rd-device-label { display:inline-flex; align-items:center; gap:6px; }
-.rd-device-label > svg { flex:none; color:var(--rd-audio-ink,var(--text-2)); }
+.rd-device-label > svg { flex:none; color:var(--accent); }
 
 @media (prefers-reduced-motion:no-preference) {
   #root .desktop-workspace[data-design="workspace"] :is(.shell-link,.rd-account-trigger,.ui-icon-btn,.ui-segment) {

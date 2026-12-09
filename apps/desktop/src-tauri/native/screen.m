@@ -128,7 +128,8 @@ void *copilot_screen_start(uint32_t identifier, bool window, bool recording, uin
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         config.width = MAX(2, ((NSUInteger)(width * scale) / 2) * 2);
         config.height = MAX(2, ((NSUInteger)(height * scale) / 2) * 2);
-        config.minimumFrameInterval = CMTimeMake(1, recording ? 24 : 60);
+        // Match the outbound canvas track so Core Image does not encode frames the guest cannot see.
+        config.minimumFrameInterval = CMTimeMake(1, recording ? 24 : 30);
         config.queueDepth = 3;
         config.showsCursor = YES;
         config.capturesAudio = NO;

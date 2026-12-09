@@ -1,7 +1,8 @@
 import { render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { AgentsWorkspace } from "../src/AgentsWorkspace";
+import type { AgentProfile } from "../src/agentProviders";
 import agentArtwork from "../src/brand-assets/agent-icons.svg?raw";
 import catalogSnapshot from "../src-tauri/src/agent_hub/catalog.json";
 import { ipc } from "./ipc";
@@ -14,7 +15,7 @@ const builtin = {
   program: "C:/apps/codex.exe",
   args: [],
   catalog_id: null,
-};
+} satisfies AgentProfile;
 const custom = {
   id: "my-agent",
   name: "Team agent",
@@ -23,27 +24,129 @@ const custom = {
   program: "C:/apps/team.exe",
   args: ["acp"],
   catalog_id: null,
-};
+} satisfies AgentProfile;
+const missing = { ...builtin, id: "claude", provider: "claude", name: "Claude Code", available: false } satisfies AgentProfile;
 const state = { profiles: [builtin, custom], default_id: "codex", behavior: "" };
-function mount(initialTab: "agents" | "mcp" = "agents") {
-  ipc.handle("agent_hub_state", () => state);
+const workspaceScope = { accountScope: "account-a", profile: null };
+function mount(profiles: AgentProfile[] = state.profiles) {
+  ipc.handle("agent_hub_state", () => ({ ...state, profiles }));
   ipc.handle("agent_mcp_list", () => []);
-  const pair = vi.fn();
-  render(<AgentsWorkspace onPair={pair} mcp={<p>Connected AI clients</p>} initialTab={initialTab} />);
-  return pair;
+  ipc.handle("work_connector_statuses", () => []);
+  render(<AgentsWorkspace workspaceScope={workspaceScope} mcp={<p>Connected AI clients</p>} />);
 }
-it("manages profiles, chooses the setup default, and keeps MCP reachable inside Agents", async () => {
+it("shows available agents as cards with directly accessible actions and keeps projects in their own list", async () => {
   const user = userEvent.setup();
-  const pair = mount();
-  ipc.handle("agent_hub_default", ({ id }) => ({ ...state, default_id: id }));
-  await user.click(await screen.findByRole("button", { name: "Set Team agent as default" }));
-  expect(await screen.findByRole("button", { name: "Set Codex as default" })).toBeEnabled();
-  await user.click(screen.getByRole("button", { name: "Choose project folder" }));
-  expect(pair).toHaveBeenCalledWith("local-project");
-  await user.click(screen.getByRole("button", { name: "Connect a work laptop" }));
-  expect(pair).toHaveBeenLastCalledWith("work-laptop");
+  mount([builtin, missing, custom]);
+  const cards = within(await screen.findByRole("list", { name: "Installed agent cards" }));
+  const codex = within(cards.getByRole("listitem", { name: builtin.name }));
+  const team = within(cards.getByRole("listitem", { name: custom.name }));
+  expect(cards.getAllByRole("listitem")).toHaveLength(2);
+  expect(codex.getByRole("heading", { level: 3, name: builtin.name })).toBeVisible();
+  expect(team.getByRole("heading", { level: 3, name: custom.name })).toBeVisible();
+  expect(codex.getByText("Default")).toBeVisible();
+  expect(cards.queryByRole("button", { name: builtin.name })).toBeNull();
+  expect(cards.queryByRole("button", { name: custom.name })).toBeNull();
+  expect(cards.queryByRole("button", { name: "Add project" })).toBeNull();
+  const addAgent = within(screen.getByRole("region", { name: "Installed agents" })).getByRole("button", { name: "Add custom agent" });
+  const addProject = within(screen.getByRole("region", { name: "Projects on this computer" })).getByRole("button", { name: "Add project" });
+  for (const control of [addAgent, addProject]) {
+    expect(control).toBeEnabled();
+    expect(control).toHaveTextContent(/^$/);
+  }
+  await user.hover(addAgent);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Add custom agent");
+  await user.unhover(addAgent);
+  const guide = codex.getByRole("button", { name: "Open Codex setup guide" });
+  const edit = team.getByRole("button", { name: "Edit Team agent" });
+  const remove = team.getByRole("button", { name: "Remove Team agent" });
+  for (const action of [guide, edit, remove]) {
+    expect(action).toBeEnabled();
+    expect(action).toHaveTextContent(/^$/);
+  }
+  ipc.handle("agent_hub_open_guide", () => undefined);
+  guide.focus();
+  await user.keyboard("{Enter}");
+  expect(ipc.calls.find(call => call.cmd === "agent_hub_open_guide")?.args).toEqual({ id: builtin.id });
+  edit.focus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("dialog", { name: "Edit agent" })).toBeVisible();
+  await user.keyboard("{Escape}");
+  ipc.handle("agent_hub_remove", () => ({ ...state, profiles: [builtin] }));
+  await user.click(remove);
+  const confirmation = within(await screen.findByRole("alertdialog", { name: "Remove Team agent?" }));
+  await user.click(confirmation.getByRole("button", { name: "Remove profile" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(ipc.calls.find(call => call.cmd === "agent_hub_remove")?.args).toEqual({ id: custom.id });
+  expect(cards.queryByRole("listitem", { name: custom.name })).toBeNull();
+  expect(ipc.calls.filter(call => call.cmd.startsWith("work_connector_")).map(call => call.cmd)).toEqual(["work_connector_statuses"]);
+  expect(ipc.apiCalls().filter(call => call.path.startsWith("/work-connectors"))).toEqual([]);
   await user.click(screen.getByRole("tab", { name: "MCP" }));
   expect(await screen.findByText("Connected AI clients")).toBeVisible();
+});
+
+it("moves the default badge between the installed cards when the user changes the default", async () => {
+  const user = userEvent.setup();
+  mount();
+  ipc.handle("agent_hub_default", ({ id }) => ({ ...state, default_id: id }));
+  const team = within(await screen.findByRole("listitem", { name: custom.name }));
+  await user.click(team.getByRole("button", { name: "Set Team agent as default" }));
+  expect(ipc.calls.find(call => call.cmd === "agent_hub_default")?.args).toEqual({ id: custom.id });
+  expect(await team.findByText("Default")).toBeVisible();
+  expect(team.queryByRole("button", { name: "Set Team agent as default" })).toBeNull();
+  const codex = within(screen.getByRole("listitem", { name: builtin.name }));
+  expect(codex.queryByText("Default")).toBeNull();
+  expect(codex.getByRole("button", { name: "Set Codex as default" })).toBeEnabled();
+});
+
+it("offers the catalog when every detected profile is unavailable", async () => {
+  const user = userEvent.setup();
+  mount([missing]);
+  ipc.handle("agent_hub_catalog", () => [
+    { id: "claude-acp", name: "Claude Code", version: "1", method: "npm", source: "https://example.test" },
+  ]);
+  const agents = within(await screen.findByRole("tabpanel", { name: "My agents" }));
+  const browse = await agents.findByRole("button", { name: "Browse catalog" });
+  expect(agents.queryByRole("listitem", { name: missing.name })).not.toBeInTheDocument();
+  expect(agents.getByRole("button", { name: "Add custom agent" })).toBeEnabled();
+  expect(ipc.calls.some(call => call.cmd === "work_connector_choose_project")).toBe(false);
+  await user.click(browse);
+  expect(await screen.findByRole("button", { name: "Install Claude Code" })).toBeEnabled();
+});
+
+it("opens the computer’s project list for a setup request even when every agent is unavailable", async () => {
+  ipc.handle("agent_hub_state", () => ({ ...state, profiles: [missing], default_id: missing.id }));
+  ipc.handle("work_connector_statuses", () => []);
+  render(<AgentsWorkspace initialTab="catalog" workspaceScope={workspaceScope} mcp={null}
+    projectRequest={{ id: 1, destination: "local-project" }} />);
+  const add = await screen.findByRole("button", { name: "Add project" });
+  await waitFor(() => expect(add).toHaveFocus());
+  expect(screen.queryByText(missing.name)).toBeNull();
+});
+it("repairs an unavailable custom profile through the catalog", async () => {
+  const user = userEvent.setup();
+  mount([builtin, { ...custom, available: false }]);
+  ipc.handle("agent_hub_catalog", () => []);
+  ipc.handle("agent_hub_choose", () => "/new/team-agent");
+  ipc.handle("agent_hub_save", () => ({ ...state, profiles: [builtin, { ...custom, program: "/new/team-agent" }] }));
+  await screen.findByRole("listitem", { name: builtin.name });
+  expect(screen.queryByRole("listitem", { name: custom.name })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("tab", { name: "Catalog" }));
+  const unavailable = await screen.findByText("Unavailable custom profiles", { selector: "summary" });
+  expect(unavailable.closest("details")).not.toHaveAttribute("open");
+  await user.click(unavailable);
+  const repair = within(unavailable.closest("details")!);
+  expect(repair.getByRole("button", { name: "Remove Team agent" })).toBeEnabled();
+  await user.click(repair.getByRole("button", { name: "Edit Team agent" }));
+  const editor = within(await screen.findByRole("dialog", { name: "Edit agent" }));
+  expect(editor.getByRole("textbox", { name: "Agent name" })).toHaveValue(custom.name);
+  await user.click(editor.getByRole("button", { name: "Choose executable" }));
+  await user.click(editor.getByRole("button", { name: "Save agent" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(ipc.calls.find(call => call.cmd === "agent_hub_save")?.args).toEqual({
+    id: custom.id, name: custom.name, program: "/new/team-agent", args: custom.args,
+  });
+  await user.click(screen.getByRole("tab", { name: "My agents" }));
+  expect(await screen.findByRole("listitem", { name: custom.name })).toBeVisible();
 });
 it("filters the catalog and installs the user-confirmed agent by its published ID", async () => {
   const user = userEvent.setup();
@@ -72,7 +175,12 @@ it("filters the catalog and installs the user-confirmed agent by its published I
   await user.click(dialog.getByRole("button", { name: "Install agent" }));
   expect(await dialog.findByRole("alert")).toHaveTextContent("Could not download the published agent.");
   await user.click(dialog.getByRole("button", { name: "Install agent" }));
-  expect(await screen.findByText("Configured")).toBeVisible();
+  const installed = within(await screen.findByRole("region", { name: "Installed" }));
+  const open = installed.getByRole("button", { name: "Open goose" });
+  await waitFor(() => expect(open).toHaveFocus());
+  await user.click(open);
+  expect(await screen.findByRole("dialog", { name: "goose" })).toHaveTextContent("goose");
+  expect(screen.queryByRole("button", { name: "Install goose" })).toBeNull();
   expect(ipc.calls.find((c) => c.cmd === "agent_hub_install")?.args).toEqual({ id: "goose" });
 });
 it("saves instructions and registers a locally chosen executable with separate arguments", async () => {
@@ -112,11 +220,11 @@ it("uses the registry artwork offline for built-ins, catalog profiles, and every
   ipc.handle("agent_hub_state", () => ({
     ...state,
     profiles: [...state.profiles,
-      { ...builtin, id: "claude", provider: "claude", name: "Claude Code", available: false },
-      { ...custom, id: "catalog-cursor", catalog_id: "cursor", name: "Renamed Cursor" },
+      missing,
+      { ...custom, id: "catalog-cursor", catalog_id: "cursor", name: "Renamed Cursor", program: "C:/apps/cursor.exe" },
     ],
   }));
-  render(<AgentsWorkspace mcp={null} onPair={() => {}} />);
+  render(<AgentsWorkspace mcp={null} />);
   const sheet = new DOMParser().parseFromString(agentArtwork, "image/svg+xml");
   function expectMark(row: Element, id: string) {
     const use = row.querySelector(".agent-mark use");
@@ -124,21 +232,33 @@ it("uses the registry artwork offline for built-ins, catalog profiles, and every
     expect(sheet.getElementById(id)?.localName).toBe("symbol");
     expect(use?.closest("svg")).toHaveAttribute("aria-hidden", "true");
   }
-  const localList = await screen.findByRole("list");
-  const [codex, team, claude, cursor] = within(localList).getAllByRole("listitem");
+  const localList = await screen.findByRole("list", { name: "Installed agent cards" });
+  const local = within(localList);
+  expect(local.getAllByRole("listitem")).toHaveLength(3);
+  const codex = local.getByRole("listitem", { name: builtin.name });
+  const team = local.getByRole("listitem", { name: custom.name });
+  const cursor = local.getByRole("listitem", { name: "Renamed Cursor" });
   expectMark(codex, "codex-acp");
-  expectMark(claude, "claude-acp");
   expectMark(cursor, "cursor");
   expect(team.querySelector(".agent-mark svg")).toBeInTheDocument();
   expect(team.querySelector(".agent-mark use")).toBeNull();
 
   await user.click(screen.getByRole("tab", { name: "Catalog" }));
   const rows = await screen.findAllByRole("listitem");
-  expect(rows).toHaveLength(entries.length);
-  rows.forEach((row, i) => {
-    const id = entries[i].id;
-    expectMark(row, id === "opencode-v2" ? "opencode" : id);
+  const ids = rows.map(row => row.getAttribute("data-provider"));
+  const distinct = entries.filter(entry => !["opencode-v2", "kimi"].includes(entry.id)).map(entry => entry.id);
+  expect(ids.sort()).toEqual([...distinct, "profile:my-agent"].sort());
+  rows.forEach(row => {
+    const id = row.getAttribute("data-provider")!;
+    if (id === "profile:my-agent") expect(row.querySelector(".agent-mark use")).toBeNull();
+    else expectMark(row, id);
   });
+  const installed = within(screen.getByRole("region", { name: "Installed" }));
+  expect(installed.getByRole("button", { name: "Open Codex" })).toBeEnabled();
+  expect(installed.getByRole("button", { name: "Open Cursor" })).toBeEnabled();
+  const available = within(screen.getByRole("region", { name: "Available to install" }));
+  expect(available.getByRole("button", { name: "Install Claude Code" })).toBeEnabled();
+  expect(available.queryByRole("button", { name: "Install Codex" })).toBeNull();
 });
 
 it("keeps the provider mark when a catalog agent is added from an existing executable", async () => {
@@ -153,12 +273,71 @@ it("keeps the provider mark when a catalog agent is added from an existing execu
     profiles: [...state.profiles, { ...custom, id: "my-auggie", name, catalog_id: catalogId }],
   }));
   await user.click(screen.getByRole("tab", { name: "Catalog" }));
-  await user.click(await screen.findByRole("button", { name: "Add installed agent" }));
-  const editor = within(await screen.findByRole("dialog", { name: "Add custom agent" }));
+  ipc.handle("agent_hub_open_guide", () => undefined);
+  const install = await screen.findByRole("button", { name: "Install Auggie CLI" });
+  expect(install.querySelector("svg")).toHaveAttribute("data-icon", "download");
+  await user.click(install);
+  const editor = within(await screen.findByRole("dialog", { name: "Install Auggie CLI" }));
+  expect(editor.getByRole("button", { name: "Add to My agents" })).toBeDisabled();
+  await user.click(editor.getByRole("button", { name: "Open installation guide" }));
+  expect(ipc.calls.find(call => call.cmd === "agent_hub_open_guide")?.args).toEqual({ id: "auggie" });
+  expect(ipc.calls.some(call => call.cmd === "agent_hub_install")).toBe(false);
   expect(editor.getByRole("textbox", { name: "Agent name" })).toHaveValue("Auggie CLI");
   await user.click(editor.getByRole("button", { name: "Choose executable" }));
-  await user.click(editor.getByRole("button", { name: "Save agent" }));
+  await user.click(editor.getByRole("button", { name: "Add to My agents" }));
+  const open = await screen.findByRole("button", { name: "Open Auggie CLI" });
+  await waitFor(() => expect(open).toHaveFocus());
   await user.click(await screen.findByRole("tab", { name: "My agents" }));
-  const row = (await screen.findByText("Auggie CLI")).closest("li");
-  expect(row?.querySelector("use")?.getAttribute("href")).toMatch(/#auggie$/);
+  const profiles = within(await screen.findByRole("list", { name: "Installed agent cards" }));
+  const card = profiles.getByRole("listitem", { name: "Auggie CLI" });
+  expect(card.querySelector("use")?.getAttribute("href")).toMatch(/#auggie$/);
+});
+
+it("opens existing profiles by provider, treats a legacy ID as one installation, and preserves separate Kimi editions", async () => {
+  const user = userEvent.setup();
+  const opencode = { ...custom, id: "old-open", name: "Personal coding", catalog_id: "opencode-v2" };
+  const renamed = { ...builtin, id: "codex-copy", name: "Codex personal", provider: "acp", program: "c:\\APPS\\codex.exe" };
+  ipc.handle("agent_hub_state", () => ({ ...state, profiles: [builtin, renamed, opencode] }));
+  ipc.handle("agent_hub_catalog", () => [
+    { id: "opencode-v2", name: "OpenCode (legacy ID)", version: "2.4", method: "binary" },
+    { id: "opencode", name: "OpenCode", version: "2.4", method: "binary" },
+    { id: "codex-acp", name: "Codex", version: "2", method: "npm" },
+    { id: "kimi", name: "Kimi CLI (Legacy)", version: "1", method: "binary" },
+    { id: "kimi-code", name: "Kimi Code", version: "2", method: "npm" },
+  ]);
+  render(<AgentsWorkspace initialTab="catalog" mcp={null}/>);
+  const installed = within(await screen.findByRole("region", { name: "Installed" }));
+  expect(installed.getAllByRole("listitem")).toHaveLength(2);
+  await user.click(installed.getByRole("button", { name: "Open Codex" }));
+  const codex = within(screen.getByRole("dialog", { name: "Codex" }));
+  expect(codex.getByText("Codex personal")).toBeVisible();
+  await user.keyboard("{Escape}");
+  const find = screen.getByRole("searchbox", { name: "Find an agent" });
+  await user.type(find, "legacy id");
+  expect(installed.getAllByRole("listitem")).toHaveLength(1);
+  await user.click(installed.getByRole("button", { name: "Open OpenCode" }));
+  const open = within(screen.getByRole("dialog", { name: "OpenCode" }));
+  expect(open.getByText("Personal coding")).toBeVisible();
+  expect(open.getByRole("button", { name: "Edit Personal coding" })).toBeEnabled();
+  expect(ipc.calls.some(call => call.cmd === "agent_hub_install")).toBe(false);
+  await user.keyboard("{Escape}");
+  await user.clear(find);
+  await user.type(find, "kimi");
+  const available = within(screen.getByRole("region", { name: "Available to install" }));
+  expect(available.getAllByRole("listitem")).toHaveLength(1);
+  expect(available.getByRole("button", { name: "Install Kimi Code" })).toBeEnabled();
+  await user.click(available.getByText("Other editions"));
+  await user.click(available.getByRole("button", { name: "Install Kimi CLI (Legacy)" }));
+  expect(await screen.findByRole("alertdialog", { name: "Install Kimi CLI (Legacy)?" })).toBeVisible();
+});
+
+it("waits for local detection before offering installs", async () => {
+  let finish!: (result: typeof state) => void;
+  ipc.handle("agent_hub_state", () => new Promise<typeof state>(resolve => { finish = resolve; }));
+  ipc.handle("agent_hub_catalog", () => [{ id: "codex-acp", name: "Codex", version: "2", method: "npm" }]);
+  render(<AgentsWorkspace initialTab="catalog" mcp={null}/>);
+  expect(await screen.findByRole("status")).toHaveTextContent("Loading agents");
+  expect(screen.queryByRole("button", { name: "Install Codex" })).toBeNull();
+  finish(state);
+  expect(await screen.findByRole("button", { name: "Open Codex" })).toBeVisible();
 });
