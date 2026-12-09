@@ -39,9 +39,21 @@ cpal = "0.18"
 # Windows' audio endpoints: is the voice device headphones (voice/isolation.rs). The version
 # cpal uses.
 [target.'cfg(windows)'.dependencies]
+hound = "3"
+windows-future = "0.3"
+windows-core = "0.62"
 windows = { version = "0.62", features = [
+  "Media_SpeechSynthesis",
+  "Media_Core",
+  "Storage_Streams",
+  "Win32_System_WinRT",
   "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Security",
   "Win32_System_Com",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Threading",
   "Win32_System_Com_StructuredStorage",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_Devices_FunctionDiscovery",

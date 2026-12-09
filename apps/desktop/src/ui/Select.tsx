@@ -6,15 +6,15 @@ import { useMotionPresence } from "./MotionDisclosure";
 import { announceOverlayMenu, onOtherOverlayMenu } from "../overlayPopover";
 import { Icon } from "./Icon";
 
-type Option = { value: string; label: string; disabled: boolean; group?: string; direction?: string; language?: string };
+type Option = { value: string; label: string; disabled: boolean; group?: string; direction?: string; language?: string; keywords?: string };
 function text(node: ReactNode): string {
   return Children.toArray(node).map(child => isValidElement<{ children?: ReactNode }>(child) ? text(child.props.children) : String(child)).join("");
 }
 function optionsFrom(children: ReactNode, group?: string, disabled = false): Option[] {
   return Children.toArray(children).flatMap(child => {
-    if (!isValidElement<{ children?: ReactNode; value?: string; label?: string; disabled?: boolean; dir?: string; lang?: string }>(child)) return [];
+    if (!isValidElement<{ children?: ReactNode; value?: string; label?: string; disabled?: boolean; dir?: string; lang?: string; "data-search"?: string }>(child)) return [];
     const props = child.props;
-    if (child.type === "option") return [{ value: String(props.value ?? text(props.children)), label: props.label ?? text(props.children), disabled: disabled || !!props.disabled, group, direction: props.dir, language: props.lang }];
+    if (child.type === "option") return [{ value: String(props.value ?? text(props.children)), label: props.label ?? text(props.children), disabled: disabled || !!props.disabled, group, direction: props.dir, language: props.lang, keywords: props["data-search"] }];
     return optionsFrom(props.children, child.type === "optgroup" ? props.label : group, disabled || !!props.disabled);
   });
 }
@@ -43,10 +43,11 @@ function advanceFocus(trigger: HTMLElement | null, backwards: boolean) {
 
 /** A themed select; searchLabel opts into an editable search popup for large catalogs.
  * A hidden native select preserves form values and the existing change-event API. */
-export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement> & { displayValue?: ReactNode; renderOption?: (value: string, label: string) => ReactNode; searchLabel?: string; searchPlaceholder?: string; fieldSearchPlaceholder?: string; pinnedValue?: string; openOnHover?: boolean; popupMinWidth?: number; popupMaxHeight?: number; popupClassName?: string }>(function Select(props, forwardedRef) {
-  const { children, className, value, defaultValue, disabled, id, onChange, displayValue, renderOption, searchLabel, searchPlaceholder, fieldSearchPlaceholder, pinnedValue, openOnHover = false, popupMinWidth = 160, popupMaxHeight, popupClassName, ...rest } = props;
+export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement> & { displayValue?: ReactNode; renderOption?: (value: string, label: string) => ReactNode; searchLabel?: string; searchNote?: { text: string; describesSelection?: boolean }; searchPlaceholder?: string; fieldSearchPlaceholder?: string; pinnedValue?: string; openOnHover?: boolean; popupMinWidth?: number; popupMaxHeight?: number; popupClassName?: string }>(function Select(props, forwardedRef) {
+  const { children, className, value, defaultValue, disabled, id, onChange, displayValue, renderOption, searchLabel, searchNote, searchPlaceholder, fieldSearchPlaceholder, pinnedValue, openOnHover = false, popupMinWidth = 160, popupMaxHeight, popupClassName, ...rest } = props;
   const generated = useId();
   const listId = `${generated}-options`;
+  const noteId = `${generated}-search-note`;
   const native = useRef<HTMLSelectElement | null>(null);
   const trigger = useRef<HTMLInputElement | HTMLButtonElement | null>(null);
   const bindTrigger = (element: HTMLButtonElement | HTMLInputElement | null) => { trigger.current = element; };
@@ -65,7 +66,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
   const enabled = options.map((o, i) => o.disabled ? -1 : i).filter(i => i >= 0);
   const matchesQuery = (option: Option, input: string) => {
     const queryText = searchText(input);
-    if (!fieldSearchPlaceholder) return searchText(`${option.label} ${option.value}`).includes(queryText);
+    if (!fieldSearchPlaceholder) return searchText(`${option.label} ${option.value} ${option.group ?? ""} ${option.keywords ?? ""}`).includes(queryText);
     const label = searchText(option.label);
     return queryText.split(/\s+/).every(word => label.includes(word));
   };
@@ -115,6 +116,12 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
       const bottomEdge = Math.min(window.innerHeight, bounds?.bottom ?? window.innerHeight) - edge;
       const below = bottomEdge - rect.bottom - gap;
       const above = rect.top - gap - topEdge;
+      // A short call overlay can have less than one result row left above or below
+      // the search box. Use its viewport for the picker and return to the trigger.
+      if (searchLabel && Math.max(above, below) < 160 && trigger.current?.closest(".ov-menu")) {
+        setPosition({ left: edge, top: edge, width: window.innerWidth - 2 * edge, maxHeight: window.innerHeight - 2 * edge });
+        return;
+      }
       const up = below < Math.min(240, options.length * 32 + (searchLabel ? 76 : 8)) && above > below;
       const maxHeight = Math.max(0, Math.min(popupMaxHeight ?? (searchLabel ? 340 : 280), up ? above : below));
       const height = Math.min(popup.current ? popup.current.scrollHeight + 2 : maxHeight, maxHeight);
@@ -131,6 +138,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
     window.addEventListener("resize", fit);
     const onScroll = (event: Event) => {
       const target = event.target;
+      if (target instanceof Element && target.closest(".ov-reading-menu") && target.contains(trigger.current)) { fit(); return; }
       if (target !== window && !(target instanceof Node && target.contains(trigger.current))) return;
       const rect = trigger.current?.getBoundingClientRect();
       // Scrolling the trigger into view can queue a scroll event that arrives after the click.
@@ -211,7 +219,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
           if (!open) { show(e.key === "ArrowUp"); return; }
           if (matching.length) setActive(matching[(matching.indexOf(active) + (e.key === "ArrowDown" ? 1 : -1) + matching.length) % matching.length]);
         }} /></span> : <button ref={bindTrigger} id={id} type="button" value={options[selected]?.value ?? ""} role={searchLabel ? undefined : "combobox"} className="ui-input ui-select" disabled={disabled}
-      aria-label={props["aria-label"]} aria-labelledby={props["aria-labelledby"]} aria-describedby={[props["aria-describedby"], searchLabel ? `${generated}-selected` : undefined].filter(Boolean).join(" ") || undefined}
+      aria-label={props["aria-label"]} aria-labelledby={props["aria-labelledby"]} aria-describedby={[props["aria-describedby"], searchLabel ? `${generated}-selected` : undefined, searchNote?.describesSelection ? noteId : undefined].filter(Boolean).join(" ") || undefined}
       aria-invalid={props["aria-invalid"]} aria-required={searchLabel ? undefined : props.required} aria-expanded={open} aria-haspopup={searchLabel ? "dialog" : "listbox"}
       aria-controls={open ? searchLabel ? `${generated}-popup` : listId : undefined} aria-activedescendant={open && !searchLabel ? `${listId}-${active}` : undefined}
       {...hoverEvents} title={props.title ?? options[selected]?.label} onClick={() => openMode === "active" ? close() : show()}
@@ -232,7 +240,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
         else if (key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
           if (searchLabel) {
             event.preventDefault(); show(); setQuery(key);
-            setActive(options.findIndex(option => !option.disabled && searchText(`${option.label} ${option.value}`).includes(searchText(key))));
+            setActive(options.findIndex(option => !option.disabled && matchesQuery(option, key)));
             return;
           }
           const now = Date.now();
@@ -242,6 +250,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
           if (index != null) { if (open) setActive(index); else choose(index); }
         }
       }}><span id={searchLabel ? `${generated}-selected` : undefined}><bdi dir={options[selected]?.direction ?? "auto"} lang={options[selected]?.language}>{displayValue ?? (options[selected] ? renderLabel(options[selected]) : "Choose…")}</bdi></span></button>}
+    {!present && searchNote?.describesSelection && <span id={noteId} hidden>{searchNote.text}</span>}
     {present && createPortal(<div ref={popup} id={searchLabel ? `${generated}-popup` : listId} role={searchLabel ? "dialog" : "listbox"} aria-label={props["aria-label"]}
       data-rd-open={open} inert={!open || undefined} aria-hidden={!open || undefined}
       {...hoverEvents}
@@ -251,11 +260,12 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
       {searchLabel ? <>
         <div className="ui-select-search"><input ref={searchInput} type="text" role="combobox" className="ui-input" value={query}
           onFocus={() => { if (openMode === "hover") setOpenMode("active"); }}
+          aria-describedby={searchNote ? noteId : undefined}
           aria-label={searchLabel} placeholder={searchPlaceholder ?? searchLabel} aria-expanded={open} aria-autocomplete="list" aria-controls={listId}
           aria-activedescendant={open && matching.includes(active) ? `${listId}-${active}` : undefined} autoComplete="off" autoCorrect="off" spellCheck={false}
           onChange={event => {
             const next = event.target.value; setQuery(next);
-            setActive(options.findIndex(option => !option.disabled && searchText(`${option.label} ${option.value}`).includes(searchText(next))));
+            setActive(options.findIndex(option => !option.disabled && matchesQuery(option, next)));
           }} onKeyDown={event => {
             if (event.nativeEvent.isComposing) return;
             if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); trigger.current?.focus({ preventScroll: true }); }
@@ -269,8 +279,9 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
               event.preventDefault(); advanceFocus(trigger.current, event.shiftKey); close();
             }
           }} /></div>
+        {searchNote && <p id={noteId} className="ui-select-search-note">{searchNote.text}</p>}
         <div id={listId} role="listbox" aria-label={props["aria-label"]} aria-labelledby={props["aria-label"] ? undefined : id} className="ui-select-results">{optionRows}</div>
-        <p className="ui-select-result-count" role="status">{visible.length ? `${visible.length} ${visible.length === 1 ? "result" : "results"}` : "No matches. Try another name or language code."}</p>
+        <p className={searchNote && visible.length ? "ui-visually-hidden" : "ui-select-result-count"} role="status">{visible.length ? `${visible.length} ${visible.length === 1 ? "result" : "results"}` : "No matches. Try another name or language code."}</p>
       </> : optionRows}
     </div>, trigger.current?.closest(".ui-dialog") ?? document.fullscreenElement ?? document.body)}
   </span>;

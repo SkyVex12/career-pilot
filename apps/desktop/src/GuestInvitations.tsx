@@ -64,11 +64,12 @@ export function GuestInvitationProvider({ enabled, running, suppressNotices = fa
     setJoining(seat.seat_id);
     setError(null);
     try {
-      await prepareForRealCall();
-      if (!active.current || revision.current !== version) return false;
-      await api.seatJoin(seat.session_id, seat.seat_id);
-      if (active.current && revision.current === version) { silence(seat.seat_id); onJoined?.(); }
-      return true;
+      return await prepareForRealCall(async () => {
+        if (!active.current || revision.current !== version) return false;
+        await api.seatJoin(seat.session_id, seat.seat_id);
+        if (active.current && revision.current === version) { silence(seat.seat_id); onJoined?.(); }
+        return true;
+      });
     } catch (err) {
       if (active.current && revision.current === version) setError({ seatId: seat.seat_id, message: String(err) });
       return false;

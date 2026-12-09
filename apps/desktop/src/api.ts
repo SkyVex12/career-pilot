@@ -83,6 +83,10 @@ export interface Settings {
   /** Add a screenshot to the tray, then send its images as one question. */
   add_shot_hotkey: string;
   solve_hotkey: string;
+  read_speed_down_hotkey: string;
+  read_speed_up_hotkey: string;
+  read_replay_hotkey: string;
+  read_stop_continue_hotkey: string;
   /** Coding mode's answer mode and the language picked for the code ("" lets the screen decide);
    * the overlay sets these (`api.setCodingPrefs`), the settings screen sends them back unchanged. */
   coding_mode: CodingMode;
@@ -134,7 +138,10 @@ export type HotkeyAction =
   | "opacity_up"
   | "opacity_down"
   | "add_shot"
-  | "solve";
+  | "solve"
+  | ReadingHotkey;
+
+export type ReadingHotkey = "read_speed_down" | "read_speed_up" | "read_replay" | "read_stop_continue";
 
 /** Coding mode's answer mode: a call is on (say it, then type it), or an online test (paste it). */
 export type CodingMode = "interview" | "assessment";
@@ -173,6 +180,10 @@ export interface OverlayHotkeys {
   click_through_off: string;
   opacity_up: string;
   opacity_down: string;
+  read_speed_down?: string;
+  read_speed_up?: string;
+  read_replay?: string;
+  read_stop_continue?: string;
 }
 
 /** The overlay's live comfort prefs, from `overlay_prefs` and the `copilot://overlay` event. */
@@ -254,6 +265,26 @@ export interface LiveStatus {
   stats: ClientStats | null;
 }
 
+export interface LiveAudioStatus {
+  captures_audio?: boolean;
+  can_select_meeting_app?: boolean;
+  meeting_app?: MeetingAudioApp | null;
+  isolated: boolean;
+  reason: string | null;
+  /** Concrete native output, even when the call follows the system default. */
+  output_id: string | null;
+}
+
+export interface MeetingAudioApp { id: string; name: string }
+
+export interface NarrationVoice {
+  id: string;
+  name: string;
+  language: string;
+  gender?: string | null;
+  source?: "device" | "cloud";
+}
+
 export interface StartRequest {
   spoken_language?: string;
   mode: Mode;
@@ -296,6 +327,14 @@ export type UpdateState =
   /** The server needs a newer app than any that could be installed. */
   | { state: "outdated"; message: string }
   | { state: "failed"; message: string };
+
+export function onLiveAudioChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen("copilot://live-audio-changed", handler);
+}
+
+export function onReadingHotkey(handler: (action: ReadingHotkey) => void): Promise<UnlistenFn> {
+  return listen<ReadingHotkey>("copilot://reading-hotkey", event => handler(event.payload));
+}
 
 /** The Rust side changed the settings on its own (e.g. the sign-in settings at startup). */
 export function onSettingsChanged(handler: (accountScope?: string) => void): Promise<UnlistenFn> {
@@ -457,6 +496,18 @@ export const api = {
   /** The session's events so far (compacted), whether one is running, and the next event's n. */
   snapshot: () => invoke<[Numbered[], boolean, number, number?]>("snapshot"),
   liveStatus: () => invoke<LiveStatus>("live_status"),
+  liveAudioStatus: (sessionId: string) => invoke<LiveAudioStatus>("live_audio_status", { sessionId }),
+  liveMeetingApps: (sessionId: string) => invoke<MeetingAudioApp[]>("live_meeting_apps", { sessionId }),
+  setLiveMeetingApp: (sessionId: string, appId: string | null) => invoke<LiveAudioStatus>("set_live_meeting_app", { sessionId, appId }),
+  liveNarrationVoices: () => invoke<NarrationVoice[]>("live_narration_voices"),
+  speakLiveAnswer: (sessionId: string, text: string, voiceId: string | null, rate: number, requestId: string, outputId: string) =>
+    invoke<void>("speak_live_answer", { sessionId, text, voiceId, rate, requestId, outputId }),
+  stopLiveAnswer: (sessionId: string, requestId: string) =>
+    invoke<void>("stop_live_answer", { sessionId, requestId }),
+  controlLiveAnswer: (sessionId: string, requestId: string, paused: boolean, rate: number, revision: number) =>
+    invoke<void>("control_live_answer", { sessionId, requestId, paused, rate, revision }),
+  setReadingHotkeys: (sessionId: string, enabled: boolean, revision: number) =>
+    invoke<void>("set_reading_hotkeys", { sessionId, enabled, revision }),
   showOverlay: (show: boolean) => invoke<void>("show_overlay", { show }),
   /** Preferences for the main workspace window. The live overlay remains independent. */
   windowPrefs: () => invoke<OverlayPrefs>("window_prefs"),
@@ -809,6 +860,7 @@ export type HistorySession = SessionItem | (Omit<SessionItem, "mode"> & {
 });
 
 export interface SessionDetail extends Partial<SessionItem> {
+  spoken_language?: string | null;
   revision?: number;
   id: string;
   status: SessionStatus;
