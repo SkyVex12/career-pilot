@@ -435,6 +435,7 @@ async def _privacy(svc: Services, user: Principal, account: Principal, sid: UUID
 
 
 session_privacy = _privacy
+live_session_owner = _live_owner
 
 
 @router.get("/sessions/{session_id}")
