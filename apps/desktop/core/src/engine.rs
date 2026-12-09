@@ -35,6 +35,10 @@ pub enum UiEvent {
     Connection {
         state: ConnectionState,
     },
+    /// The user chose microphone capture without system audio for this session.
+    AudioCapture {
+        microphone_only: bool,
+    },
     /// A server message, once per `seq`.
     Server {
         message: copilot_protocol::ServerMessage,
@@ -132,6 +136,9 @@ impl Engine {
         } else {
             None
         };
+        if audio_thread.as_ref().is_some_and(AudioThread::microphone_only) {
+            sink(UiEvent::AudioCapture { microphone_only: true });
+        }
         // A denied capture request must never start or take over a server session.
         let task = tokio::spawn(connection);
         let levels = audio_thread.as_ref().map(|audio| audio.levels.clone()).unwrap_or_default();
@@ -221,13 +228,12 @@ impl Engine {
             return Err(CaptureError::Other("This session started with audio capture off.".into()));
         }
         let stopped = || CaptureError::Other("Audio capture has stopped.".into());
-        let has_session_output =
-            self.audio.lock().unwrap().as_ref().ok_or_else(stopped)?.has_session_output();
+        let microphone_only =
+            self.audio.lock().unwrap().as_ref().ok_or_else(stopped)?.requires_microphone_only_replacement();
         // Opening a device may wait on the OS. End/Quit can stop the current source while
         // this runs. The stopped worker can never receive the prepared replacement.
-        let replacement = source
-            .map(|source| RunningSource::prepare_replacement(source, has_session_output))
-            .transpose()?;
+        let replacement =
+            source.map(|source| RunningSource::prepare_replacement(source, microphone_only)).transpose()?;
         let old = self.audio.lock().unwrap().as_mut().ok_or_else(stopped)?.reconfigure(replacement, aec)?;
         drop(old);
         Ok(())

@@ -345,7 +345,11 @@
 .audio-privacy-actions > .ui-btn { min-height: 24px; text-align: start; }
 .audio-privacy-actions > .ui-btn-link { padding-inline: 0; }
 .audio-privacy-actions .ui-btn-label { white-space: normal; overflow-wrap: anywhere; }
-.audio-privacy-actions > p { flex-basis: 100%; }
+.audio-privacy-actions > p, .audio-restore-help { flex-basis: 100%; }
+.audio-restore-help > summary { cursor: pointer; }
+.audio-restore-help ol { margin: 6px 0 0; padding-inline-start: 18px; }
+.audio-restore-help li + li { margin-top: 4px; }
+.audio-restore-help code { overflow-wrap: anywhere; }
 .device-test {
   display: flex;
   flex-direction: column;

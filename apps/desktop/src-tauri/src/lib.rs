@@ -1510,6 +1510,8 @@ struct StartRequest {
     store_transcript: bool,
     #[serde(default)]
     choose_audio_source: bool,
+    #[serde(default)]
+    microphone_only: bool,
     /// The Session tab's detailed-answer style; absent from older windows.
     #[serde(default)]
     answer_style: Option<AnswerStyle>,
@@ -1574,6 +1576,8 @@ struct OpenRequest {
     elapsed_ms: u64,
     #[serde(default)]
     choose_audio_source: bool,
+    #[serde(default)]
+    microphone_only: bool,
     /// An online test with no call: no audio is opened here either.
     #[serde(default)]
     no_call: bool,
@@ -1607,6 +1611,7 @@ async fn open_session(app: AppHandle, state: State<'_, AppState>, request: OpenR
         response_length: None,
         no_call: request.no_call,
         choose_audio_source: request.choose_audio_source,
+        microphone_only: request.microphone_only,
     };
     launch(app, state, start, Some(adopt)).await
 }
@@ -1648,6 +1653,29 @@ async fn end_live_session(
         }
     });
     Ok(format!("ended session {session_id} (close {code:?})"))
+}
+
+fn session_audio_source(
+    mic: Option<String>,
+    output: Option<String>,
+    no_call: bool,
+    choose_audio_source: bool,
+    microphone_only: bool,
+) -> Res<Box<dyn AudioSource>> {
+    if microphone_only && (no_call || choose_audio_source) {
+        return Err("Choose either microphone only, a display, or no call audio.".into());
+    }
+    if no_call {
+        return Ok(Box::new(SilentSource));
+    }
+    let mut source = configure_capture(DeviceSource::new(mic, output), choose_audio_source)?;
+    if microphone_only {
+        if !cfg!(target_os = "macos") {
+            return Err("Microphone-only sessions are available on macOS.".into());
+        }
+        source.use_microphone_only().map_err(|error| error.to_string())?;
+    }
+    Ok(Box::new(source))
 }
 
 async fn launch(
@@ -1755,12 +1783,13 @@ async fn launch(
         // Devices can change while sign-in or the server is waking. Read them at capture startup.
         let (source, aec) = {
             let settings = state.settings.lock().unwrap();
-            let source: Box<dyn AudioSource> = if request.no_call {
-                Box::new(SilentSource)
-            } else {
-                let source = DeviceSource::new(settings.mic_device.clone(), settings.output_device.clone());
-                Box::new(configure_capture(source, request.choose_audio_source)?)
-            };
+            let source = session_audio_source(
+                settings.mic_device.clone(),
+                settings.output_device.clone(),
+                request.no_call,
+                request.choose_audio_source,
+                request.microphone_only,
+            )?;
             (source, audio_preferences::echo_canceller(settings.echo_cancellation))
         };
         let parts = AudioParts { source, aec, them_vad, me_vad };
@@ -3238,6 +3267,33 @@ fn remote_end() {
 #[cfg(test)]
 mod tests {
     use super::percent_decode;
+
+    #[test]
+    fn microphone_only_is_an_explicit_exclusive_session_capture_choice() {
+        use super::{OpenRequest, StartRequest, session_audio_source};
+        use serde_json::json;
+        let mut start = json!({"mode":"meeting","platform":"zoom","store_transcript":true});
+        let mut open = json!({"mode":"meeting","platform":"zoom","session_id":uuid::Uuid::now_v7(),
+            "next_frame":[9,3],"me_audio":true,"elapsed_ms":1500});
+        for enabled in [false, true] {
+            if enabled {
+                start["microphone_only"] = true.into();
+                open["microphone_only"] = true.into();
+            }
+            let start: StartRequest = serde_json::from_value(start.clone()).unwrap();
+            let open: OpenRequest = serde_json::from_value(open.clone()).unwrap();
+            assert_eq!((start.microphone_only, open.microphone_only), (enabled, enabled));
+            assert!(!start.no_call && !open.no_call);
+        }
+        assert!(session_audio_source(None, None, false, true, true).is_err());
+        assert!(session_audio_source(None, None, true, false, true).is_err());
+        assert!(!session_audio_source(None, None, false, false, false).unwrap().microphone_only());
+        let requested = session_audio_source(None, None, false, false, true);
+        #[cfg(target_os = "macos")]
+        assert!(requested.unwrap().microphone_only());
+        #[cfg(not(target_os = "macos"))]
+        assert!(requested.is_err());
+    }
 
     #[test]
     fn profile_scoped_edits_require_the_same_login_and_selected_profile() {

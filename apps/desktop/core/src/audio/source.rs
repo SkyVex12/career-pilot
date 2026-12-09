@@ -29,11 +29,15 @@ pub enum CaptureError {
 }
 
 pub trait AudioSource: Send {
+    /// Read before splitting a picker-authorized source, whose output belongs to the session.
+    fn microphone_only(&self) -> bool {
+        false
+    }
     /// Detach user-selected output so it can remain open for an entire session.
     fn take_session_output(&mut self) -> Option<Box<dyn AudioSource>> {
         None
     }
-    /// Restrict a candidate to microphone input before opening it alongside a selected stream.
+    /// Restrict the source to microphone input before any device is opened.
     fn use_microphone_only(&mut self) -> Result<(), CaptureError> {
         Err(CaptureError::Other("This capture source cannot switch only the microphone.".into()))
     }

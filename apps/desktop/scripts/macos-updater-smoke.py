@@ -32,9 +32,9 @@ ORIGINAL_DMG = (
     "/previews/5afb2743857c6f25c90bad4a7aeb2d70dcb0ffa0/48129634592-1/Copilot-universal.dmg"
 )
 ORIGINAL_SHA256 = "bcd8e9c168effed30f1768b8c5f1bb26c9daaa5cde1bea4618561c8858cb866f"
-PRIOR_RELEASE = "0.4.11"
-PRIOR_DMG = "/previews/aeb65897febd3874a7d6a5ca1f12e854126735ab/48187522818-1/Copilot-universal.dmg"
-PRIOR_SHA256 = "af2fd8b2a6072c4d936ab7f402b98cd022ffaf3eac5c74c656706ef0188488b8"
+PRIOR_RELEASE = "0.4.12"
+PRIOR_DMG = "/previews/399760ff2c84853a42e3ad0b03eeaf14696f36ec/48197735357-1/Copilot-universal.dmg"
+PRIOR_SHA256 = "275f1bab0e595009dfd167e58c9ee296d61fc5cf073ed78596f82574d68e3cf2"
 
 
 def run(*args, env=None, quiet=False):

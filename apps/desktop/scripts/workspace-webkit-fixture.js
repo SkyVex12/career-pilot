@@ -55,12 +55,12 @@
   };
   try { localStorage.removeItem("coruby.sessionTutorial.v1." + JSON.stringify(["cloud", settings.cloud_api_url, account])); } catch {}
 
-  function visible(selector) {
-    return Array.from(document.querySelectorAll(selector)).find(el => el.getBoundingClientRect().width > 0);
+  function visible(selector, matches = () => true) {
+    return Array.from(document.querySelectorAll(selector)).find(el => el.getBoundingClientRect().width > 0 && matches(el));
   }
-  async function waitFor(selector) {
+  async function waitFor(selector, matches) {
     for (let i = 0; i < 150; i++) {
-      const node = visible(selector);
+      const node = visible(selector, matches);
       if (node) return node;
       await new Promise(resolve => setTimeout(resolve, 80));
     }
@@ -89,15 +89,24 @@
         (await waitFor(".guided-tour-skip")).click();
         await waitFor(".ss-launcher .ss-footer");
       }
-      if (stage === "audio-source") {
+      if (stage === "audio-source" || stage === "microphone-recovery") {
         const bridge = window.__TAURI_INTERNALS__;
         const invoke = bridge.invoke;
         const attempts = [];
+        let microphoneRequested;
+        const microphoneStart = new Promise(resolve => { microphoneRequested = resolve; });
         bridge.invoke = async (command, args) => {
           if (command !== "start_session") return invoke(command, args);
-          const choose = args.request.choose_audio_source === true;
-          attempts.push(choose);
-          if (choose) throw new Error("macos_audio_picker:cancelled Audio source selection canceled.");
+          const request = args.request;
+          attempts.push(request);
+          if (request.microphone_only) {
+            microphoneRequested();
+            return;
+          }
+          if (request.choose_audio_source) {
+            if (stage === "audio-source") throw new Error("macos_audio_picker:cancelled Audio source selection canceled.");
+            throw new Error("audio device error: macos_audio_picker:permission_failed macOS blocked call audio after you selected a display.");
+          }
           throw new Error("macos_audio_permission:system_audio macos_audio_picker:system_audio Choose a display to share its audio.");
         };
         try {
@@ -108,8 +117,25 @@
           action.click();
           await waitFor(".ss-launcher .session-start:not(:disabled)");
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          check(attempts.join() === "false,true", "Expected exactly one explicit picker retry");
-          check(!visible('.audio-privacy-actions button[title="Choose a display to capture its audio"]'), "Canceled selection left a stale retry action");
+          check(attempts.length === 2 && !attempts[0].choose_audio_source && attempts[1].choose_audio_source, "Expected exactly one explicit picker retry");
+          check(attempts.every(request => !request.microphone_only), "Capture switched to the microphone without a click");
+          check(!visible('.audio-privacy-actions button[title="Choose a display to capture its audio"]'), "A spent picker action remained visible");
+          if (stage === "microphone-recovery") {
+            const mic = await waitFor(".audio-privacy-actions button", el => el.textContent.trim() === "Use microphone only");
+            bounds.microphoneOnly = rect(mic);
+            check(within(bounds.microphoneOnly, viewport), "The microphone recovery action is outside the window");
+            mic.click();
+            await Promise.race([microphoneStart, new Promise(resolve => setTimeout(resolve, 4000))]);
+            await waitFor(".ss-launcher .session-start:not(:disabled)");
+            check(attempts.length === 3, "Expected one microphone session start");
+            const recovery = attempts[2];
+            if (recovery) {
+              check(recovery.microphone_only === true && !recovery.choose_audio_source && recovery.no_call === false,
+                "The explicit microphone action sent an incorrect capture mode");
+              check(recovery.mode === attempts[0].mode && recovery.store_transcript === attempts[0].store_transcript,
+                "The microphone retry changed the meeting mode or transcript consent");
+            }
+          }
           check(!document.body.innerText.includes("macos_audio_"), "Native permission marker appeared in the UI");
         } finally {
           bridge.invoke = invoke;

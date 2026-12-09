@@ -264,6 +264,7 @@
   gap: 14px;
   pointer-events: none;
 }
+.live-audio-meters[data-microphone-only] { grid-template-columns: 1fr; gap: 2px; }
 .live-audio-meters .level {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);

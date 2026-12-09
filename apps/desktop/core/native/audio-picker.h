@@ -13,8 +13,9 @@ API_AVAILABLE(macos(14.0))
 @property (strong) SCStream *boundStream;
 @property (strong) SCContentFilter *pendingUpdate;
 @property BOOL updating;
+@property BOOL streamStarted;
 - (void)present;
-- (void)bindStream:(SCStream *)stream;
+- (void)startStream:(SCStream *)stream completion:(void (^)(NSError *))completion;
 - (void)close;
 @end
 
@@ -65,7 +66,7 @@ static CoRubyAudioPicker *currentAudioPicker API_AVAILABLE(macos(14.0));
 
 - (void)applyPendingUpdate {
     SCStream *stream = self.boundStream;
-    if (!self.pendingUpdate || self.updating || !stream || currentAudioPicker != self || !self.owner.active) return;
+    if (!self.pendingUpdate || self.updating || !self.streamStarted || !stream || currentAudioPicker != self || !self.owner.active) return;
     SCContentFilter *filter = self.pendingUpdate;
     self.pendingUpdate = nil;
     self.updating = YES;
@@ -75,18 +76,30 @@ static CoRubyAudioPicker *currentAudioPicker API_AVAILABLE(macos(14.0));
             self.updating = NO;
             if (error) {
                 CopilotAudio *owner = self.owner;
-                if (owner) dispatch_async(owner.queue, ^{ [owner fail:SystemAudioFailure(@"Could not change the system audio source", error)]; });
+                if (owner) dispatch_async(owner.queue, ^{ [owner fail:SystemAudioFailure(@"Could not change the system audio source", error, YES)]; });
             }
             [self applyPendingUpdate];
         });
     }];
 }
 
-- (void)bindStream:(SCStream *)stream {
-    if (currentAudioPicker != self || !self.owner.active || !stream) return;
+- (void)startStream:(SCStream *)stream completion:(void (^)(NSError *))completion {
+    if (currentAudioPicker != self || !self.owner.active) {
+        completion([NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+        return;
+    }
+    // The returned filter scopes the stream. Configure its picker controls before
+    // startup so macOS can address a source-change event to this exact stream.
     self.boundStream = stream;
     [SCContentSharingPicker.sharedPicker setConfiguration:self.configuration forStream:stream];
-    [self applyPendingUpdate];
+    [stream startCaptureWithCompletionHandler:^(NSError *error) {
+        if (!error) dispatch_async(dispatch_get_main_queue(), ^{
+            if (currentAudioPicker != self || self.boundStream != stream || !self.owner.active) return;
+            self.streamStarted = YES;
+            [self applyPendingUpdate];
+        });
+        completion(error);
+    }];
 }
 
 - (void)contentSharingPicker:(SCContentSharingPicker *)picker didUpdateWithFilter:(SCContentFilter *)filter forStream:(SCStream *)stream {
@@ -113,7 +126,7 @@ static CoRubyAudioPicker *currentAudioPicker API_AVAILABLE(macos(14.0));
 - (void)contentSharingPickerStartDidFailWithError:(NSError *)error {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (currentAudioPicker == self)
-            [self finishWithFilter:nil failure:SystemAudioFailure(@"Could not open the audio source picker", error)];
+            [self finishWithFilter:nil failure:PickerCaptureFailure(@"Could not open the audio source picker", error)];
     });
 }
 
