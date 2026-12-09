@@ -154,8 +154,8 @@ static void CloseAudioPicker(CopilotAudio *owner) {
     CoRubyAudioPicker *request = owner.picker;
     owner.picker = nil;
     if (!request) return;
-    // Release this observer before starting a later pick. Synchronizing with main
-    // is safe here: Stop() runs on the capture worker, never from a picker callback.
+    // A caller on main may be waiting for its capture worker to stop on quit.
+    // Queue teardown ahead of a subsequent presentation without waiting on main.
     if ([NSThread isMainThread]) [request close];
-    else dispatch_sync(dispatch_get_main_queue(), ^{ [request close]; });
+    else dispatch_async(dispatch_get_main_queue(), ^{ [request close]; });
 }

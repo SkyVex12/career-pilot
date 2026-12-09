@@ -155,8 +155,8 @@ export function SettingsScreen({
           {section === "account" && <Account view={view} onSaved={onSaved} />}
           {section === "audio" && (
             <Card title="Audio">
-              <MacAudioAccessHint active={!running} />
               <DevicePickers settings={settings} running={running} onSaved={onSaved} showEcho />
+              <MacAudioAccessHint active={!running} />
             </Card>
           )}
           {section === "overlay" && <Hotkeys view={view} save={save} />}

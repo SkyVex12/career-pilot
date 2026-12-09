@@ -552,23 +552,72 @@ function callRoutes() {
 }
 
 describe("Call", () => {
+  it("puts the device pickers before a confirmed Mac microphone access notice", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      callRoutes();
+      ipc.handle("get_audio_permissions", () => ({ microphone: "denied", system_audio: "unknown" }));
+      wrap(<CallScreen {...callProps()} />);
+      const setup = within(screen.getByRole("region", { name: "Audio setup" }));
+      const notice = await setup.findByText("Microphone access needed");
+      const devices = setup.getByRole("group", { name: "Audio devices" });
+      expect(devices.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(setup.getByRole("button", { name: "Microphone settings" })).toBeVisible();
+    } finally { platform.mockRestore(); }
+  });
+
   it("starts on a Mac with unknown system-audio access and offers the correct pane if capture is denied", async () => {
     const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     try {
       callRoutes();
       ipc.handle("get_audio_permissions", () => ({ microphone: "granted", system_audio: "unknown" }));
-      ipc.handle("start_session", () => { throw "macos_audio_permission:system_audio Allow CoRuby to record system audio in System Settings, then try again."; });
+      ipc.handle("start_session", () => { throw "audio device error: macos_audio_permission:system_audio Allow CoRuby to record system audio in System Settings, then try again."; });
       wrap(<CallScreen {...callProps()} />);
-      await screen.findByLabelText("macOS audio access");
+      await waitFor(() => expect(ipc.calls.some(call => call.cmd === "get_audio_permissions")).toBe(true));
+      const setup = within(screen.getByRole("region", { name: "Audio setup" }));
+      expect(setup.queryByRole("button", { name: /settings/i })).not.toBeInTheDocument();
       expect(ipc.calls.some(call => call.cmd === "open_audio_privacy_settings" || call.cmd === "start_session")).toBe(false);
       await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
       await userEvent.click(screen.getByRole("button", { name: "Start session" }));
       const message = await screen.findByText("Allow CoRuby to record system audio in System Settings, then try again.");
       expect(message).not.toHaveTextContent("macos_audio_permission");
       const notice = message.closest('[role="alert"]') as HTMLElement;
-      await userEvent.click(within(notice).getByRole("button", { name: "Open Screen & System Audio Recording settings" }));
+      await userEvent.click(within(notice).getByRole("button", { name: "System audio settings" }));
       expect(ipc.calls).toContainEqual({ cmd: "open_audio_privacy_settings", args: { kind: "system_audio" } });
       expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(1);
+    } finally { platform.mockRestore(); }
+  });
+
+  it("retries the original Mac session choices once and returns to setup when display selection is canceled", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      callRoutes();
+      ipc.handle("start_session", ({ request }) => {
+        if ((request as { choose_audio_source?: boolean }).choose_audio_source) throw "audio device error: macos_audio_picker:cancelled Audio source selection canceled.";
+        throw "audio device error: macos_audio_permission:system_audio macos_audio_picker:system_audio System audio is unavailable.";
+      });
+      wrap(<CallScreen {...callProps()} />);
+      await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
+      await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+      const choose = await screen.findByRole("button", { name: "Choose display…" });
+      const starts = () => ipc.calls.filter(call => call.cmd === "start_session").map(call => call.args.request as Record<string, unknown>);
+      expect(starts()).toHaveLength(1);
+      const [original] = starts();
+      expect(original).not.toHaveProperty("choose_audio_source");
+      const failure = choose.closest('[role="alert"]');
+      expect(failure).toHaveTextContent("System audio is unavailable.");
+      expect(failure).not.toHaveTextContent("macos_audio_");
+      await userEvent.click(choose);
+      await waitFor(() => expect(starts()).toEqual([original, { ...original, choose_audio_source: true }]));
+      expect(screen.queryByText("System audio is unavailable.")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Choose display…" })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Start session" }));
+      await screen.findByRole("button", { name: "Choose display…" });
+      expect(starts()[2]).toEqual(original);
+      await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));
+      await userEvent.click(screen.getByRole("checkbox", { name: "Save transcript" }));
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByRole("button", { name: "Choose display…" })).not.toBeInTheDocument();
     } finally { platform.mockRestore(); }
   });
 

@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
       verify_public_update:
-        description: Verify only that the archived 0.0.0-ci Mac app updates from the production feed (main only)
+        description: Verify archived Mac installs update from the production feed (main only)
         type: boolean
         default: false
       mobile_ios:

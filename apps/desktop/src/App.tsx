@@ -368,9 +368,9 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   }
 
   // "Open" on the profile's running call (Call and History, "Live now"): take it over here.
-  const openLive = async (live: LiveSession) => {
+  const openLive = async (live: LiveSession, chooseAudioSource = false) => {
     const release = holdSessionNotifications();
-    try { await prepareForRealCall(); await api.openSession(live); setTab("start"); }
+    try { await prepareForRealCall(); await api.openSession(live, chooseAudioSource); setTab("start"); }
     finally { release(); }
   };
   const switchProfile = (id: string | null) => {

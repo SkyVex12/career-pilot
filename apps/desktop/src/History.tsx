@@ -53,7 +53,7 @@ export function History({
   running: boolean;
   /** That call's id. */
   liveId: string | null;
-  onOpenLive: (live: LiveSession) => Promise<void>;
+  onOpenLive: (live: LiveSession, chooseAudioSource?: boolean) => Promise<void>;
   onSignIn?: () => void;
   workspaceScope?: WorkspaceRequestScope;
   focusMock?: { id: string; n: number } | null;

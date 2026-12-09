@@ -26,7 +26,7 @@ import { useInterviewMinutesExhausted } from "./Wallet";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
-import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type WorkspaceRequestScope } from "./api";
+import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type StartRequest, type WorkspaceRequestScope } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
@@ -110,6 +110,15 @@ const NEW_APPLICATION = "new-application";
 
 export type CallPreset = { target: string; n: number; meetingTitle?: string; mode?: Mode; calendarContext?: CalendarCallContext; calendarEdit?: CalendarEditTarget };
 
+interface SessionStartPlan {
+  request: StartRequest;
+  scope: string;
+  guests: PlannedGuest[];
+  eventAnswers?: SessionAnswers;
+  generalInterview: boolean;
+  fromCalendar: boolean;
+}
+
 export interface CallProps {
   session: SessionView;
   /** The session's reducer: a guest's notes are recorded as sent (seats.tsx). */
@@ -133,7 +142,7 @@ export interface CallProps {
   onWork?: () => void;
   onMcpContextChange?: (context: SessionMcpContext) => void;
   onHistory?: () => void;
-  onOpenLive: (live: LiveSession) => Promise<void>;
+  onOpenLive: (live: LiveSession, chooseAudioSource?: boolean) => Promise<void>;
   /** An interview to start a call for, chosen elsewhere (Applications' "Start"). */
   preset?: CallPreset | null;
   claimCalendarStart?: (id: number) => boolean;
@@ -260,8 +269,8 @@ function Setup({ tokenSet, environment, release, signedInAs, settings, careerOs,
           </div>
         </Step>
         <Step n={num("audio")} done={false} title="Check your audio" doneText="">
-          <MacAudioAccessHint active={active} />
           {settings ? <DevicePickers settings={settings} onSaved={onSettingsSaved} /> : <Spinner label="Loading devices" />}
+          <MacAudioAccessHint active={active} />
         </Step>
       </ol>
       <div className="setup-start">
@@ -349,6 +358,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const toast = useToast();
   const [message, setMessage] = useState<string | null>(null);
   const scope = guestScope(settings, signedInAs, environment);
+  const [pickerRetry, setPickerRetry] = useState<SessionStartPlan | null>(null);
   const [guests, setGuests] = useState<PlannedGuest[]>(initialContext?.guests ?? []);
   const guestOwner = useRef(scope);
   const [pendingCall, setPendingCall] = useState<{ beforeId: string | null; scope: string; guests: PlannedGuest[]; answers?: SessionAnswers } | null>(null);
@@ -434,11 +444,35 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const changeMode = (value: Mode) => { setAddingApplication(false); setMode(value); };
   const changeStyle = (value: AnswerStyle) => { if (editor) setEventStyle(value); else void setAnswerStyle(value).catch(error => setMessage(String(error))); };
   const changeLength = (value: ResponseLength) => { if (editor) setEventLength(value); else void setResponseLength(value).catch(error => setMessage(String(error))); };
-  const start = async (calendar?: CalendarCallContext) => {
+  const planStart = (launchMode: Mode, calendar?: CalendarCallContext): SessionStartPlan => {
+    const picked = calendar?.mode === "interview" ? { job_id: calendar.application_id, interview_id: null }
+      : launchMode === "interview" ? parseTarget(target, catalog.interviews ?? []) : { job_id: null, interview_id: null };
+    const company = calendar ? (calendar.mode === "interview" ? null : calendar.employer_id) : atWork && employerId ? employerId : null;
+    const answers = { style: calendar?.answer_style ?? answerStyle, length: calendar?.response_length ?? responseLength };
+    const workAgenda = calendar ? calendar.agenda : launchMode === "meeting" ? agenda : null;
+    const generalInterview = !calendar && launchMode === "interview" && !target;
+    return {
+      scope, generalInterview, fromCalendar: Boolean(calendar),
+      guests: (calendar ? calendar.guests ?? [] : guests).map(guest => ({ ...guest })),
+      eventAnswers: calendar?.answer_style || calendar?.response_length ? answers : undefined,
+      request: {
+        mode: launchMode, ...picked, meeting_title: calendar ? preset?.meetingTitle ?? null : meetingTitle,
+        ...(generalInterview && interviewRole.trim() && { interview_role: interviewRole.trim() }),
+        ...(generalInterview && interviewCompany.trim() && { interview_company: interviewCompany.trim() }),
+        ...(calendar?.calendar_material_id && { calendar_material_id: calendar.calendar_material_id }),
+        employer_id: company, agenda: launchMode === "interview" ? null : workAgenda?.trim() || null,
+        material_ids: !calendar && launchMode === "interview" ? interviewDocumentIds : [],
+        platform: "other", store_transcript: calendar?.store_transcript ?? consent, answer_style: answers.style,
+        response_length: answers.length, spoken_language: spokenLanguage, no_call: false,
+      },
+    };
+  };
+  const start = async (calendar?: CalendarCallContext, retry?: SessionStartPlan) => {
     if (editor || starting.current || busy || joining || running || (!calendar && (documentsPending || addingApplication))) return;
-    const launchMode = calendar?.mode ?? (mode === "standup" ? "standup" : setupMode);
+    if (retry && (retry.scope !== scope || !active)) return;
+    const launchMode = retry?.request.mode ?? calendar?.mode ?? (mode === "standup" ? "standup" : setupMode);
     if (launchMode === "interview" && minutesExhausted) return;
-    if (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage)) {
+    if (!retry && (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage))) {
       if (preferencesRef.current) {
         preferencesRef.current.open = true;
         preferencesRef.current.querySelector("summary")?.focus();
@@ -447,39 +481,30 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       return;
     }
     const releaseNotifications = holdSessionNotifications();
-    starting.current = true; setBusy(true); setMessage(null); setPendingCall(null);
-    const planned = (calendar ? calendar.guests ?? [] : guests).map(guest => ({ ...guest }));
+    starting.current = true; setBusy(true); setMessage(null); setPendingCall(null); setPickerRetry(null);
     const beforeId = session.sessionId;
+    let attempted: SessionStartPlan | null = null;
     try {
-      const picked = calendar?.mode === "interview" ? { job_id: calendar.application_id, interview_id: null }
-        : launchMode === "interview" ? parseTarget(target, catalog.interviews ?? []) : { job_id: null, interview_id: null };
-      const company = calendar ? (calendar.mode === "interview" ? null : calendar.employer_id) : atWork && employerId ? employerId : null;
-      if (company) write(LAST_COMPANY, company);
+      const plan = retry ?? planStart(launchMode, calendar);
+      if (plan.request.employer_id) write(LAST_COMPANY, plan.request.employer_id);
       if (mini.mode !== "full" && !await mini.change("full")) return;
       await prepareForRealCall();
-      if (!mounted.current || (calendar && !launchState.current.calendarActive) ||
+      if (!mounted.current || plan.scope !== guestOwner.current || (plan.fromCalendar && !launchState.current.calendarActive) ||
           (launchMode === "interview" && launchState.current.minutesExhausted)) return;
-      const answers = { style: calendar?.answer_style ?? answerStyle, length: calendar?.response_length ?? responseLength };
-      const workAgenda = calendar ? calendar.agenda : launchMode === "meeting" ? agenda : null;
-      const launchDocuments = !calendar && launchMode === "interview" ? interviewDocumentIds : [];
-      const generalInterview = !calendar && launchMode === "interview" && !target;
-      if (launchMode === "interview") prepareSessionApplication(picked.job_id);
-      await api.startSession({ mode: launchMode, ...picked, meeting_title: calendar ? preset?.meetingTitle ?? null : meetingTitle,
-        ...(generalInterview && interviewRole.trim() && { interview_role: interviewRole.trim() }),
-        ...(generalInterview && interviewCompany.trim() && { interview_company: interviewCompany.trim() }),
-        ...(calendar?.calendar_material_id && { calendar_material_id: calendar.calendar_material_id }),
-        employer_id: company, agenda: launchMode === "interview" ? null : workAgenda?.trim() || null, material_ids: launchDocuments,
-        platform: "other", store_transcript: calendar?.store_transcript ?? consent, answer_style: answers.style,
-        response_length: answers.length, spoken_language: spokenLanguage, no_call: false });
-      if (generalInterview) {
-        setInterviewRole("");
-        setInterviewCompany("");
+      if (launchMode === "interview") prepareSessionApplication(plan.request.job_id);
+      attempted = plan;
+      await api.startSession(retry ? { ...plan.request, choose_audio_source: true } : plan.request);
+      if (plan.generalInterview) {
+        setInterviewRole(value => value.trim() === (plan.request.interview_role ?? "") ? "" : value);
+        setInterviewCompany(value => value.trim() === (plan.request.interview_company ?? "") ? "" : value);
       }
-      const eventAnswers = calendar?.answer_style || calendar?.response_length ? answers : undefined;
-      if (planned.length || eventAnswers) setPendingCall({ beforeId, scope, guests: planned, answers: eventAnswers });
-      if (calendar) setGuests([]);
-    } catch (error) { setMessage(String(error)); }
-    finally { releaseNotifications(); starting.current = false; if (mounted.current) setBusy(false); }
+      if (plan.guests.length || plan.eventAnswers) setPendingCall({ beforeId, scope, guests: plan.guests, answers: plan.eventAnswers });
+      if (plan.fromCalendar) setGuests([]);
+    } catch (error) {
+      const failure = audioPermissionDetails(String(error));
+      if (failure.canChooseAudioSource) setPickerRetry(attempted);
+      if (!failure.cancelled) setMessage(String(error));
+    } finally { releaseNotifications(); starting.current = false; if (mounted.current) setBusy(false); }
   };
   const saveCalendar = async (remove = false) => {
     if (!editor || !active || running || joining || starting.current || (!remove && (addingApplication || (!creating && !languageReady) || (local && !slot)))) return;
@@ -545,7 +570,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     {mini.error && <Banner tone="danger">{mini.error}</Banner>}
     {!editor && tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
     {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other session</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
-    {message && <AudioFailureBanner message={message} />}
+    {message && <AudioFailureBanner message={message} onPermissionCleared={() => { setMessage(null); setPickerRetry(null); }}
+      onChooseAudioSource={pickerRetry?.scope === scope ? () => void start(undefined, pickerRetry) : undefined} />}
   </div>;
   const selection = <div className="call-context-top">
     <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />
@@ -648,7 +674,10 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const audio = settings ? <div className="ss-devices" role="group" aria-label="Audio devices">
     <DevicePickers settings={settings} onSaved={onSettingsSaved} layout="inline" />
   </div> : <Spinner label="Loading audio settings" />;
-  const transcript = <TranscriptConsent saving={consent} onChange={setConsent} disabled={disabled} />;
+  const transcript = <TranscriptConsent saving={consent} disabled={disabled} onChange={value => {
+    setConsent(value);
+    if (pickerRetry) { setPickerRetry(null); setMessage(null); }
+  }} />;
   return <div className="session-window" data-mini={editor ? "full" : mini.mode} data-menu-open={mini.menuOpen || undefined} onPointerEnter={mini.onPointerEnter} onPointerLeave={mini.onPointerLeave} onPointerDownCapture={mini.cancelHover}>
     <header ref={mini.compactRef} className="session-commandbar" data-shape={mini.mode === "dot" ? "dot" : "toolbar"} data-morphing={mini.busy || undefined} inert={Boolean(editor) || mini.busy || undefined} hidden={full} data-native-drag-region="header">
       <span className="session-compact-outline" aria-hidden="true" />
@@ -681,8 +710,8 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
             </section>
             <section className="ss-audio" aria-label="Audio setup">
               <h2 className="ss-section-title"><span className="ss-section-icon"><Icon name="headphones" size={22} /></span>Audio setup</h2>
-              <MacAudioAccessHint active={active && full && !audioPermissionDetails(message ?? "").kinds.length} />
               {audio}
+              <MacAudioAccessHint active={active && full && !audioPermissionDetails(message ?? "").kinds.length} />
             </section>
           </div>
           <div className="ss-details">

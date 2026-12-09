@@ -274,6 +274,7 @@ export interface StartRequest {
   response_length?: ResponseLength;
   /** An online test with no call (coding mode): no audio, nothing transcribed. */
   no_call?: boolean;
+  choose_audio_source?: boolean;
 }
 
 /** src-tauri release.rs UpdateState (release builds). */
@@ -375,8 +376,8 @@ export const api = {
   /** "mic" listens only, "call" plays the test tone only; without a part, both in turn. */
   getAudioPermissions: () => invoke<MacAudioPermissions | null>("get_audio_permissions"),
   openAudioPrivacySettings: (kind: AudioPrivacyKind) => invoke<void>("open_audio_privacy_settings", { kind }),
-  audioCheck: (micDevice: string | null, outputDevice: string | null, part?: AudioPart) =>
-    invoke<AudioCheckResult>("audio_check", { micDevice, outputDevice, part: part ?? null }),
+  audioCheck: (micDevice: string | null, outputDevice: string | null, part?: AudioPart, chooseAudioSource = false) =>
+    invoke<AudioCheckResult>("audio_check", { micDevice, outputDevice, part: part ?? null, ...(chooseAudioSource && { chooseAudioSource }) }),
   /** `target`: a tailored resume's application, a version whose content it replaces, a label;
    * or the application a job description belongs to. */
   uploadDocument: (kind: DocumentKind, file: File, target?: UploadTarget) =>
@@ -402,7 +403,7 @@ export const api = {
   endSession: (summarize = true) => invoke<void>("end_session", { summarize }),
   endOtherSession: () => invoke<string>("end_other_session"),
   /** Take over the profile's running call in this app (Session and History, "Live now"). */
-  openSession: (live: LiveSession) =>
+  openSession: (live: LiveSession, chooseAudioSource = false) =>
     invoke<void>("open_session", {
       request: {
         session_id: live.id,
@@ -411,6 +412,7 @@ export const api = {
         next_frame: [Math.max(0, live.next_frame.them), Math.max(0, live.next_frame.me)],
         me_audio: live.me_audio,
         no_call: live.no_call ?? false,
+        ...(chooseAudioSource && { choose_audio_source: true }),
         elapsed_ms: live.started_at ? Math.max(0, Date.now() - Date.parse(live.started_at)) : 0,
       },
     }),

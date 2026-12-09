@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { DeviceTest } from "../src/AudioCheck";
 import { LiveNow } from "../src/calls";
@@ -7,18 +7,44 @@ import { ipc } from "./ipc";
 
 afterEach(() => vi.restoreAllMocks());
 
-it("checks permissions passively and updates on return from macOS System Settings", async () => {
+it.each(["not_determined", "unknown", "granted"])(
+  "keeps a %s microphone and unknown system-audio preflight quiet across launches",
+  async microphone => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    ipc.handle("get_audio_permissions", () => ({ microphone, system_audio: "unknown" }));
+    for (let launch = 0; launch < 2; launch++) {
+      const view = render(<MacAudioAccessHint />);
+      await act(async () => {});
+      expect(view.container).toBeEmptyDOMElement();
+      view.unmount();
+    }
+    expect(ipc.calls.map(call => call.cmd)).toEqual(["get_audio_permissions", "get_audio_permissions"]);
+  },
+);
+
+it("opens the microphone settings only on request and clears confirmed denial after a grant", async () => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
-  let granted = false;
-  ipc.handle("get_audio_permissions", () => ({ microphone: granted ? "granted" : "not_determined", system_audio: granted ? "granted" : "unknown" }));
-  render(<MacAudioAccessHint />);
-  expect(await screen.findByText(/macOS will ask for microphone access/)).toBeVisible();
+  let microphone = "denied";
+  ipc.handle("get_audio_permissions", () => ({ microphone, system_audio: "unknown" }));
+  const view = render(<MacAudioAccessHint />);
+  expect(await screen.findByText("Microphone access needed")).toBeVisible();
   expect(ipc.calls.map(call => call.cmd)).toEqual(["get_audio_permissions"]);
-  fireEvent.click(screen.getByRole("button", { name: "Open Screen & System Audio Recording settings" }));
-  expect(ipc.calls).toContainEqual({ cmd: "open_audio_privacy_settings", args: { kind: "system_audio" } });
-  granted = true;
+  expect(screen.queryByRole("button", { name: "System audio settings" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Microphone settings" }));
+  expect(ipc.calls).toContainEqual({ cmd: "open_audio_privacy_settings", args: { kind: "microphone" } });
+  microphone = "granted";
   fireEvent.focus(window);
-  await waitFor(() => expect(screen.queryByLabelText("macOS audio access")).not.toBeInTheDocument());
+  await waitFor(() => expect(view.container).toBeEmptyDOMElement());
+});
+
+it("explains a restricted microphone without offering an unavailable settings action", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  ipc.handle("get_audio_permissions", () => ({ microphone: "restricted", system_audio: "unknown" }));
+  render(<MacAudioAccessHint />);
+  expect(await screen.findByText("Microphone restricted")).toBeVisible();
+  expect(screen.getByText(/administrator/i)).toBeVisible();
+  expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  expect(ipc.calls.map(call => call.cmd)).toEqual(["get_audio_permissions"]);
 });
 
 it("avoids checking permissions for inactive screens and other platforms", () => {
@@ -28,7 +54,7 @@ it("avoids checking permissions for inactive screens and other platforms", () =>
   view.rerender(<MacAudioAccessHint />);
   fireEvent.focus(window);
   expect(ipc.calls.some(call => call.cmd === "get_audio_permissions")).toBe(false);
-  expect(screen.queryByLabelText("macOS audio access")).not.toBeInTheDocument();
+  expect(view.container).toBeEmptyDOMElement();
 });
 
 it("opens microphone settings for a denied resumed session", async () => {
@@ -40,7 +66,7 @@ it("opens microphone settings for a denied resumed session", async () => {
   const alert = await screen.findByRole("alert");
   expect(alert).toHaveTextContent("Allow CoRuby to use the microphone.");
   expect(alert).not.toHaveTextContent("macos_audio_permission");
-  fireEvent.click(within(alert).getByRole("button", { name: "Open Microphone settings" }));
+  fireEvent.click(within(alert).getByRole("button", { name: "Microphone settings" }));
   expect(ipc.calls).toContainEqual({ cmd: "open_audio_privacy_settings", args: { kind: "microphone" } });
 });
 
@@ -52,10 +78,10 @@ it("gives the settings action for a denied device test without treating device e
   } }));
   render(<DeviceTest part="call" micDevice={null} outputDevice={null} label="Test playback" stableLayout><span>Default</span></DeviceTest>);
   fireEvent.click(screen.getByRole("button", { name: "Test" }));
-  expect(await screen.findByRole("button", { name: "Open Screen & System Audio Recording settings" })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "System audio settings" })).toBeVisible();
   expect(document.body).not.toHaveTextContent("macos_audio_permission");
   denied = false;
   fireEvent.click(screen.getByRole("button", { name: "Test" }));
   expect(await screen.findByTitle("The output device is disconnected.")).toHaveTextContent("The output device is disconnected.");
-  expect(screen.queryByRole("button", { name: "Open Screen & System Audio Recording settings" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "System audio settings" })).not.toBeInTheDocument();
 });
