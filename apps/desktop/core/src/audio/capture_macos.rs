@@ -283,6 +283,7 @@ mod native {
         microphone: bool,
         system_audio: bool,
         choose_audio_source: bool,
+        reset_errors: bool,
         handle: Option<(JoinHandle<()>, SyncSender<()>)>,
         pub errors: Arc<Mutex<Option<String>>>,
     }
@@ -305,6 +306,7 @@ mod native {
                 microphone,
                 system_audio,
                 choose_audio_source: false,
+                reset_errors: true,
                 handle: None,
                 errors: Arc::new(Mutex::new(None)),
             }
@@ -324,13 +326,40 @@ mod native {
         }
     }
     impl AudioSource for DeviceSource {
+        fn take_session_output(&mut self) -> Option<Box<dyn AudioSource>> {
+            if !(self.system_audio && self.microphone && self.choose_audio_source) {
+                return None;
+            }
+            self.system_audio = false;
+            self.choose_audio_source = false;
+            let mut output =
+                Self::for_check(None, self.output_id.take(), false, true).with_source_picker(true);
+            // Both report to the original error slot. Opening the microphone must not
+            // erase a failure already reported by the selected stream.
+            output.errors = self.errors.clone();
+            self.reset_errors = false;
+            Some(Box::new(output))
+        }
+
+        fn use_microphone_only(&mut self) -> Result<(), CaptureError> {
+            if !self.microphone {
+                return Err(CaptureError::Other("The selected source has no microphone input.".into()));
+            }
+            self.system_audio = false;
+            self.choose_audio_source = false;
+            self.output_id = None;
+            Ok(())
+        }
+
         fn start(&mut self, tx: SyncSender<Packet>) -> Result<(), CaptureError> {
             self.stop();
             let (mic, output, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
             let changed_output = self.changed_output;
             let choose_audio_source = std::mem::take(&mut self.choose_audio_source);
             let (microphone, system_audio) = (self.microphone, self.system_audio);
-            if let Ok(mut slot) = errors.lock() {
+            if self.reset_errors
+                && let Ok(mut slot) = errors.lock()
+            {
                 *slot = None;
             }
             let (ready_tx, ready_rx) = sync_channel(1);
@@ -395,6 +424,22 @@ mod native {
         fn drop(&mut self) {
             self.stop();
         }
+    }
+
+    #[test]
+    fn only_chosen_or_retained_system_audio_separates_the_microphone() {
+        let mut normal = DeviceSource::new(None, None);
+        assert!(normal.take_session_output().is_none());
+        assert!(normal.microphone && normal.system_audio);
+
+        let mut chosen = normal.with_source_picker(true);
+        assert!(chosen.take_session_output().is_some());
+        assert!(chosen.microphone && !chosen.system_audio && !chosen.choose_audio_source);
+        let mut candidate = DeviceSource::for_switch(Some("new mic".into()), None, false);
+        candidate.use_microphone_only().unwrap();
+        assert!(candidate.microphone && !candidate.system_audio && !candidate.choose_audio_source);
+        assert_eq!(candidate.mic_id.as_deref(), Some("new mic"));
+        assert_eq!(candidate.changed_output, Some(false));
     }
 
     pub fn play_tone(output_id: Option<&str>) -> Result<(), CaptureError> {

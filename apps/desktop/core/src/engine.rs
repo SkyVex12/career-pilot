@@ -221,12 +221,13 @@ impl Engine {
             return Err(CaptureError::Other("This session started with audio capture off.".into()));
         }
         let stopped = || CaptureError::Other("Audio capture has stopped.".into());
-        if self.audio.lock().unwrap().is_none() {
-            return Err(stopped());
-        }
+        let has_session_output =
+            self.audio.lock().unwrap().as_ref().ok_or_else(stopped)?.has_session_output();
         // Opening a device may wait on the OS. End/Quit can stop the current source while
         // this runs. The stopped worker can never receive the prepared replacement.
-        let replacement = source.map(RunningSource::start).transpose()?;
+        let replacement = source
+            .map(|source| RunningSource::prepare_replacement(source, has_session_output))
+            .transpose()?;
         let old = self.audio.lock().unwrap().as_mut().ok_or_else(stopped)?.reconfigure(replacement, aec)?;
         drop(old);
         Ok(())

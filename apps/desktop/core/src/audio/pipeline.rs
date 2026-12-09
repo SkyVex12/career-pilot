@@ -127,6 +127,7 @@ pub struct AudioThread {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     source: Option<RunningSource>,
+    session_output: Option<RunningSource>,
     changes: SyncSender<AudioChange>,
     pub levels: Arc<Mutex<Levels>>,
 }
@@ -141,6 +142,18 @@ pub(crate) struct RunningSource {
 }
 
 impl RunningSource {
+    pub(crate) fn prepare_replacement(
+        mut source: Box<dyn AudioSource>,
+        keep_session_output: bool,
+    ) -> Result<(Self, Receiver<Packet>), CaptureError> {
+        if keep_session_output {
+            // Leave the selected stream and its filter untouched. Never start a default
+            // output while preparing a different microphone for this session.
+            source.use_microphone_only()?;
+        }
+        Self::start(source)
+    }
+
     pub(crate) fn start(source: Box<dyn AudioSource>) -> Result<(Self, Receiver<Packet>), CaptureError> {
         let (tx, rx) = sync_channel(PACKET_QUEUE);
         let mut source = Self { source, _keepalive: tx.clone() };
@@ -164,11 +177,20 @@ struct AudioChange {
 impl AudioThread {
     /// `on_tick` runs on the audio thread for every tick with output.
     pub fn start(
-        source: Box<dyn AudioSource>,
+        mut source: Box<dyn AudioSource>,
         mut pipeline: Pipeline,
         mut on_tick: impl FnMut(TickOutput) + Send + 'static,
     ) -> Result<Self, CaptureError> {
-        let (source, rx) = RunningSource::start(source)?;
+        let output = source.take_session_output();
+        // Resolve the explicit display choice before opening the microphone.
+        let (session_output, output_packets) = output.map(RunningSource::start).transpose()?.unzip();
+        let (source, devices) = RunningSource::start(source)?;
+        if let Some(output_rx) = &output_packets {
+            // Discard audio buffered while waiting for the second device to become ready.
+            for _ in devices.try_iter().take(PACKET_QUEUE) {}
+            for _ in output_rx.try_iter().take(PACKET_QUEUE) {}
+        }
+        let rx = CapturePackets { devices, output: output_packets };
         let (changes, incoming_changes) = sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let levels = Arc::new(Mutex::new(Levels::default()));
@@ -183,7 +205,11 @@ impl AudioThread {
                 })
                 .map_err(|e| CaptureError::Other(e.to_string()))?
         };
-        Ok(Self { stop, handle: Some(handle), source: Some(source), changes, levels })
+        Ok(Self { stop, handle: Some(handle), source: Some(source), session_output, changes, levels })
+    }
+
+    pub(crate) fn has_session_output(&self) -> bool {
+        self.session_output.is_some()
     }
 
     /// Switch queues at a tick boundary. The caller releases the old source after unlocking
@@ -207,6 +233,7 @@ impl AudioThread {
             let _ = h.join();
         }
         self.source.take();
+        self.session_output.take();
     }
 }
 
@@ -220,8 +247,37 @@ fn rms(x: &[f32]) -> f32 {
     (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
 }
 
+struct CapturePackets {
+    devices: Receiver<Packet>,
+    output: Option<Receiver<Packet>>,
+}
+impl CapturePackets {
+    fn read(&self, wait: Duration, them: &mut Fifo, me: &mut Fifo) -> bool {
+        let first = match self.devices.recv_timeout(wait) {
+            Ok(packet) => Some(packet),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return false,
+        };
+        for packet in first.into_iter().chain(self.devices.try_iter()) {
+            match packet {
+                Packet::Them(samples) if self.output.is_none() => them.push(&samples),
+                Packet::Them(_) => {}
+                Packet::Me(samples) => me.push(&samples),
+            }
+        }
+        if let Some(output) = &self.output {
+            for packet in output.try_iter() {
+                if let Packet::Them(samples) = packet {
+                    them.push(&samples);
+                }
+            }
+        }
+        true
+    }
+}
+
 fn run(
-    mut rx: Receiver<Packet>,
+    mut rx: CapturePackets,
     changes: Receiver<AudioChange>,
     pipeline: &mut Pipeline,
     on_tick: &mut impl FnMut(TickOutput),
@@ -242,8 +298,10 @@ fn run(
                 // Samples queued during startup overlap the old route in wall-clock time.
                 // Discard them along with the old FIFO; keep the session's ticker and framers.
                 for _ in packets.try_iter().take(PACKET_QUEUE) {}
-                rx = packets;
-                them.clear();
+                rx.devices = packets;
+                if rx.output.is_none() {
+                    them.clear();
+                }
                 me.clear();
                 level_acc = (0.0, 0.0, 0);
             }
@@ -255,17 +313,8 @@ fn run(
         let elapsed = started_at.elapsed().saturating_sub(delay).as_millis() as u64;
         let wait =
             Duration::from_millis(ticker.next_due_ms().saturating_sub(elapsed)).max(Duration::from_millis(1));
-        match rx.recv_timeout(wait) {
-            Ok(Packet::Them(s)) => them.push(&s),
-            Ok(Packet::Me(s)) => me.push(&s),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        while let Ok(p) = rx.try_recv() {
-            match p {
-                Packet::Them(s) => them.push(&s),
-                Packet::Me(s) => me.push(&s),
-            }
+        if !rx.read(wait, &mut them, &mut me) {
+            break;
         }
         let elapsed = started_at.elapsed().saturating_sub(delay).as_millis() as u64;
         for _ in ticker.due(elapsed) {
