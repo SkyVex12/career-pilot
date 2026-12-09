@@ -3699,7 +3699,7 @@ class SessionManager:
 
     async def selected_interview_documents(
         self, uid: UUID, job_id: UUID | None, interview_id: UUID | None, ids: list[UUID]
-    ) -> str:
+    ) -> tuple[str, list[UUID]]:
         svc = self.svc
         if svc.pool is None:
             raise ConnectionError("interview document storage is unavailable")
@@ -3708,7 +3708,7 @@ class SessionManager:
                 application_id = await self._application_of(conn, job_id, interview_id)
                 if interview_id is not None and application_id is None:
                     raise ValueError("The interview's application could not be found.")
-                return await interview_documents.load_selected(
+                return await interview_documents.load_selected_revisions(
                     conn, uid, application_id, ids, svc.store.client, svc.jobs
                 )
 
@@ -3747,7 +3747,7 @@ class SessionManager:
         document_text = ""
         if msg.mode == "interview" and material_ids:
             try:
-                document_text = await self.selected_interview_documents(
+                document_text, material_ids = await self.selected_interview_documents(
                     uid, msg.job_id, msg.interview_id, material_ids
                 )
             except interview_documents.DocumentsPreparing as exc:

@@ -369,8 +369,8 @@ impl ApiClient {
         self.upload_document_for(kind, file_name, bytes, &serde_json::Map::new()).await
     }
 
-    /// An upload for something: `application_id` (a tailored resume, or an application's JD),
-    /// `resume_version_id` (new content for that version) and `label`, only these.
+    /// An upload scoped to its intended target: `application_id` (a tailored resume, or an application's JD),
+    /// `resume_version_id` (new content for that version), `label`, and `replace_document_id` for interview files.
     pub async fn upload_document_for(
         &self,
         kind: &str,
@@ -389,7 +389,10 @@ impl ApiClient {
             "sha256": sha256_hex(&bytes),
         });
         for (key, value) in target {
-            if !matches!(key.as_str(), "application_id" | "resume_version_id" | "label") {
+            let replaces_interview_document = key == "replace_document_id" && kind == "interview_document";
+            if !matches!(key.as_str(), "application_id" | "resume_version_id" | "label")
+                && !replaces_interview_document
+            {
                 return Err(ApiError::Invalid(format!("cannot upload with {key}")));
             }
             if !value.is_null() {

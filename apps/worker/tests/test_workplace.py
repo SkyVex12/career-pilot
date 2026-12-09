@@ -733,9 +733,10 @@ async def test_index_retires_failed_replacement_chain_and_preserves_edits(stack:
     # The failed predecessor's delayed index job must not resurrect either retired version.
     await stack.run(jobs.knowledge_index(uid, middle, middle_sha))
     # An older worker may also have read the original bytes before the new version committed.
-    assert not await write_sections(
-        stack.ctx, uid, eid, middle, "dispatch.md", knowledge.split(DOC.decode("utf-8"))
-    )
+    async with stack.ctx.user(uid) as conn:
+        assert not await write_sections(
+            stack.ctx, conn, uid, eid, middle, "dispatch.md", knowledge.split(DOC.decode("utf-8"))
+        )
     docs = await stack.admin.fetch("select id from app.company_documents where employer_id=$1", eid)
     assert [row["id"] for row in docs] == [latest]
     corrected = await stack.admin.fetchrow(
@@ -832,6 +833,47 @@ async def test_a_failed_extraction_keeps_the_sections_and_says_so(
     await stack.run(jobs.knowledge_index(uid, pdf, hashlib.sha256(b"%PDF-1.7").hexdigest()))
     error = await stack.admin.fetchval("select error from app.company_documents where id = $1", pdf)
     assert error == "Only Markdown and text files are read for now."
+
+
+async def test_renamed_replacement_becomes_searchable_only_after_success(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from copilot_worker import knowledge as jobs_module
+    from copilot_worker.llm import ModelOutputError
+
+    uid = await stack.new_user()
+    eid = await new_employer(stack, uid)
+    original = await seal_file(stack, uid, eid, "original.md", DOC, None)
+    await index(stack, uid, original)
+    revised = await seal_file(stack, uid, eid, "revised.md", DOC, None)
+    await stack.admin.execute(
+        "update app.company_documents set replaces=$2 where id=$1", revised, original
+    )
+
+    async def check_and_fail(*_: Any, **__: Any) -> Any:
+        owners = await stack.admin.fetch(
+            "select distinct document_id from app.knowledge_chunks where employer_id=$1", eid
+        )
+        assert [r["document_id"] for r in owners] == [original]
+        raise ModelOutputError("could not extract facts")
+
+    with monkeypatch.context() as m:
+        m.setattr(jobs_module, "extract", check_and_fail)
+        await index(stack, uid, revised)
+    rows = await stack.admin.fetch(
+        "select id, status, chunk_count from app.company_documents where employer_id=$1", eid
+    )
+    assert {r["id"]: (r["status"], r["chunk_count"]) for r in rows} == {
+        original: ("ingested", 6),
+        revised: ("failed", 0),
+    }
+    await index(stack, uid, revised)
+    rows = await stack.admin.fetch("select id from app.company_documents where employer_id=$1", eid)
+    assert [r["id"] for r in rows] == [revised]
+    async with stack.ctx.user(uid) as conn:
+        chunks = await jobs_module.load_chunks(stack.ctx, conn, uid, eid)
+    assert len(chunks) == 6
+    assert {c.doc for c in chunks} == {"revised.md"}
 
 
 async def test_a_test_question_gets_an_answer_with_its_type_and_sources(stack: Stack) -> None:

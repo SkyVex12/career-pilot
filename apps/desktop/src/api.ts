@@ -543,9 +543,12 @@ export interface DocumentItem {
   application_id?: string | null;
   label?: string | null;
   resume_version_id?: string | null;
+  replacement_status?: "ingesting" | "failed" | null;
+  replacement_label?: string | null;
 }
 
 export interface UploadTarget {
+  replace_document_id?: string;
   application_id?: string | null;
   resume_version_id?: string | null;
   label?: string | null;
@@ -1300,6 +1303,7 @@ export const rest = {
   deleteLog: (employerId: string, day: string) => call<null>("DELETE", `/employers/${employerId}/logs/${day}`),
   companyDocuments: (employerId: string, policy?: ReadPolicy) => call<{ documents: CompanyDocument[] }>("GET", `/employers/${employerId}/documents`, undefined, policy),
   deleteCompanyDocument: (employerId: string, id: string) => call<null>("DELETE", `/employers/${employerId}/documents/${id}`),
+  companyDocumentSource: (employerId: string, id: string) => call<{ text: string }>("GET", `/employers/${employerId}/documents/${id}/source`),
   companyDocument: (employerId: string, id: string) => call<DocumentDetail>("GET", `/employers/${employerId}/documents/${id}`),
   askKnowledge: (employerId: string, question: string) => call<AskResult>("POST", `/employers/${employerId}/knowledge/ask`, { question }),
   askedKnowledge: (employerId: string, askId: string) => call<AskResult>("GET", `/employers/${employerId}/knowledge/ask/${askId}`, undefined, POLL_READ),

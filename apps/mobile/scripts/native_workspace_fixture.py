@@ -25,6 +25,7 @@ def install(app, auth):
         ended_on=None,
     )
     companies, logs, documents, facts = {company_id: company}, {}, {}, {}
+    document_texts = {}
     applications = {
         application_id: dict(
             id=application_id,
@@ -160,6 +161,7 @@ def install(app, auth):
         del companies[cid]
         logs.pop(cid, None)
         documents.pop(cid, None)
+        document_texts.pop(cid, None)
         facts.pop(cid, None)
         return {"deleted": {}}
 
@@ -231,30 +233,67 @@ def install(app, auth):
         auth(request)
         return require(documents.get(cid, {}), did)
 
-    @app.post("/v1/employers/{cid}/documents", status_code=201)
-    async def document_upload(cid: str, request: Request):
-        auth(request)
-        require(companies, cid)
-        raw = await request.body()
-        name = unquote(request.headers.get("x-file-name", "Fixture document"))
+    def save_document(cid, name, raw, replace=None):
+        if not raw:
+            raise HTTPException(422, "The document is empty.")
+        try:
+            source = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(422, "A text file must be UTF-8.") from exc
         previous = next((d for d in documents.get(cid, {}).values() if d["name"] == name), None)
+        if replace is not None:
+            if previous and previous["id"] != replace["id"]:
+                raise HTTPException(409, "Another company document has that name.")
+            previous = replace
+        if previous:
+            documents[cid].pop(previous["id"])
+            document_texts[cid].pop(previous["id"])
         value = dict(
-            id=previous["id"] if previous else str(uuid4()),
+            id=str(uuid4()),
             name=name,
             status="indexed",
             error=None,
             headings=["Fictional document"],
             facts=[],
             size_bytes=len(raw),
+            replaces=previous["id"] if previous else None,
         )
         documents.setdefault(cid, {})[value["id"]] = value
+        document_texts.setdefault(cid, {})[value["id"]] = source
         return value
+
+    @app.post("/v1/employers/{cid}/documents", status_code=201)
+    async def document_upload(cid: str, request: Request):
+        auth(request)
+        require(companies, cid)
+        name = unquote(request.headers.get("x-file-name", "Fixture document"))
+        return save_document(cid, name, await request.body())
+
+    @app.get("/v1/employers/{cid}/documents/{did}/source")
+    async def document_source(cid: str, did: str, request: Request):
+        auth(request)
+        require(documents.get(cid, {}), did)
+        return {"text": document_texts[cid][did]}
+
+    @app.post("/v1/employers/{cid}/documents/{did}/source", status_code=201)
+    async def edit_document(cid: str, did: str, request: Request):
+        auth(request)
+        doc = require(documents.get(cid, {}), did)
+        return save_document(cid, doc["name"], await request.body())
+
+    @app.post("/v1/employers/{cid}/documents/{did}/replace", status_code=201)
+    async def replace_document(cid: str, did: str, request: Request):
+        auth(request)
+        doc = require(documents.get(cid, {}), did)
+        name = unquote(request.headers.get("x-file-name", "")).strip()[:255] or "document"
+        return save_document(cid, name, await request.body(), replace=doc)
 
     @app.delete("/v1/employers/{cid}/documents/{did}", status_code=204)
     async def document_delete(cid: str, did: str, request: Request):
         auth(request)
         if did in documents.get(cid, {}):
             del documents[cid][did]
+            document_texts[cid].pop(did)
         else:
             for entry in logs.get(cid, {}).values():
                 entry["attachments"] = [a for a in entry["attachments"] if a["id"] != did]

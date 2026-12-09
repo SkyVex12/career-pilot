@@ -10,6 +10,7 @@ import { Follower } from "./follow";
 import { Icon } from "./ui/Icon";
 import { canAskProject } from "./useProjectSidebar";
 import { PaneDivider } from "./PaneDivider";
+import { useAnswerAppearance } from "./viewPreferences";
 import { useSentShots } from "./sentShots";
 import { conversation, isScreenQuestion, type ConversationItem, type PassView, type QuestionView, type SessionView } from "./session";
 import { blockText, remoteSpeakerLabel, transcriptBlocks, type OverlayLayout, type TranscriptBlock } from "./transcript";
@@ -70,6 +71,7 @@ export function ConversationView({
   emptyAnswers: string;
   emptyTranscript: string;
 }) {
+  const { attributes } = useAnswerAppearance();
   const questions = useMemo(() => s.questions.filter(q => !q.cancelled), [s.questions]);
   const items = useMemo(
     () => !compact && layout === "stacked" ? conversation(s).filter(i => showMe || i.kind !== "me") : [],
@@ -96,7 +98,7 @@ export function ConversationView({
 
   if (compact) {
     return (
-      <div className="ov-body ov-single" style={scale}>
+      <div className="ov-body ov-single" {...attributes} style={scale}>
         <AnswersPane paneRef={answersPane} newestId={nowId}>
           {answersList(ordered)}
         </AnswersPane>
@@ -109,7 +111,7 @@ export function ConversationView({
     const shown = live ? items.filter((i) => !(i.kind === "question" && i.question.id === nowId)) : items;
     const now = live ? questions[questions.length - 1] : undefined;
     return (
-      <div className="ov-body ov-stacked" style={scale}>
+      <div className="ov-body ov-stacked" {...attributes} style={scale}>
         <ScrollPane className="ov-pane-flow" size={contentSize(shown)} live={live} label="Conversation">
           {shown.length === 0 && !now ? <p className="ov-empty">{emptyAnswers}</p> : <Flow items={shown} card={card} meLabel={meLabel} />}
         </ScrollPane>
@@ -123,7 +125,7 @@ export function ConversationView({
   }
 
   return (
-    <div className="ov-body ov-split" style={scale}>
+    <div className="ov-body ov-split" {...attributes} style={scale}>
       <TranscriptPane transcript={s.transcript} timeline={s.timeline} cancelledIds={s.cancelledIds}
         showMe={showMe} live={live} meLabel={meLabel} empty={emptyTranscript} answersPane={answersPane} />
       <PaneDivider pane="transcript" label="Resize transcript and suggestions" />

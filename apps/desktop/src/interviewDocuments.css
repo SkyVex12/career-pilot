@@ -39,6 +39,16 @@
   overflow-wrap: anywhere;
 }
 
+.interview-document-actions {
+  display: flex;
+  align-items: center;
+}
+
+.interview-document-replacement {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
 .interview-document-error {
   margin: 0;
   color: var(--danger);

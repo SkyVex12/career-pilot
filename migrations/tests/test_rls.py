@@ -82,6 +82,7 @@ class World:
     company_document_revision_id: uuid.UUID = field(default_factory=uuid.uuid4)
     resume_version_id: uuid.UUID = field(default_factory=uuid.uuid4)
     document_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    interview_document_id: uuid.UUID = field(default_factory=uuid.uuid4)
     conversation_id: uuid.UUID = field(default_factory=uuid.uuid4)
     practice_id: uuid.UUID = field(default_factory=uuid.uuid4)
     context_id: uuid.UUID = field(default_factory=uuid.uuid4)
@@ -562,7 +563,15 @@ async def db() -> AsyncIterator[Db]:
                     if table == "memory_nodes":
                         await insert(conn, table, make(w, 1))
                     if table == "documents":
-                        await insert(conn, table, {**make(w, 1), "kind": "interview_document"})
+                        await insert(
+                            conn,
+                            table,
+                            {
+                                **make(w, 1),
+                                "id": w.interview_document_id,
+                                "kind": "interview_document",
+                            },
+                        )
                 for table, make in PREPARATION_ROWS.items():
                     await insert(conn, table, make(w, 0))
         yield Db(url, conn, a, b)
@@ -984,7 +993,17 @@ async def test_role_attributes_and_privileges(db: Db) -> None:
         " where grantee = 'app_gateway' and table_schema = 'app' and table_name = 'documents'"
     )
     assert {(c["column_name"], c["privilege_type"]) for c in columns} == {
-        (c, "SELECT") for c in ("id", "user_id", "application_id", "label", "kind", "status")
+        (c, "SELECT")
+        for c in (
+            "id",
+            "user_id",
+            "application_id",
+            "label",
+            "kind",
+            "status",
+            "interview_parent_id",
+            "interview_revision_state",
+        )
     }
     # job_runs: workers and system jobs only.
     for role, allowed in (("app_api", False), ("app_gateway", False), ("app_worker", True)):
@@ -1035,13 +1054,16 @@ REFERENCES = [
     ("memory_nodes", "resume_version_id", "resume_versions"),
     ("documents", "application_id", "applications"),
     ("documents", "resume_version_id", "resume_versions"),
+    ("documents", "interview_parent_id", "documents"),
     ("session_seats", "session_id", "sessions"),
     ("session_answer_feedback", "session_id", "sessions"),
 ]
 WRITE_ROLES = [r for r in APP_ROLES if can_write(r)]
 
 
-def parent_id(w: World, parent: str) -> uuid.UUID:
+def parent_id(w: World, parent: str, column: str = "") -> uuid.UUID:
+    if column == "interview_parent_id":
+        return w.interview_document_id
     return {
         "ask_conversations": w.conversation_id,
         "practice_sessions": w.practice_id,
@@ -1076,7 +1098,9 @@ def ref_id(child: str, column: str, parent: str) -> str:
 async def test_cannot_insert_reference_to_another_users_row(
     db: Db, role: str, child: str, column: str, parent: str
 ) -> None:
-    own = ROWS[child](db.a, 3) | {column: parent_id(db.a, parent)}
+    own = ROWS[child](db.a, 3) | {column: parent_id(db.a, parent, column)}
+    if column == "interview_parent_id":
+        own.update(kind="interview_document", interview_revision_state="pending")
     sql = insert_sql(child, own)
     if child == "tracker_placements":
         # The fixture already places this application on this actor's board.
@@ -1093,7 +1117,7 @@ async def test_cannot_insert_reference_to_another_users_row(
         return
     assert err is None, f"control insert into {child} failed ({err}); the test row is broken"
 
-    other = ROWS[child](db.a, 3) | {column: parent_id(db.b, parent)}
+    other = own | {column: parent_id(db.b, parent, column)}
     _, _, err = await as_user(db, role, db.a, insert_sql(child, other), *other.values())
     expected = {FOREIGN_KEY_VIOLATION}
     if (
@@ -1128,7 +1152,14 @@ async def test_cannot_repoint_reference_to_another_users_row(
              "session_seats": ", status = 'declined'",
              "knowledge_chunks": ", ord = ord + 1000"}.get(child, "")  # fmt: skip
     sql = f"update app.{child} set {column} = $1{extra} where {tenant_column(child)} = $2"
-    status, _, err = await as_user(db, role, db.a, sql, parent_id(db.b, parent), db.a.user_id)
+    if column == "interview_parent_id":
+        sql = (
+            "update app.documents set interview_parent_id=$1, interview_revision_state='pending'"
+            " where user_id=$2 and kind='interview_document'"
+        )
+    status, _, err = await as_user(
+        db, role, db.a, sql, parent_id(db.b, parent, column), db.a.user_id
+    )
     if not can_write(role, child):
         assert err == INSUFFICIENT_PRIVILEGE
         return
