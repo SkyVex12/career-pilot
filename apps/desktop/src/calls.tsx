@@ -104,7 +104,7 @@ export function LiveNow({
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [ending, setEnding] = useState<LiveSession | null>(null);
-  const [openError, setOpenError] = useState<{ message: string; sessionId: string; profile: typeof current; recovery?: AudioRecoveryMode } | null>(null);
+  const [openError, setOpenError] = useState<{ message: string; sessionId: string | null; profile: typeof current; recovery?: AudioRecoveryMode } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -135,7 +135,7 @@ export function LiveNow({
     } catch (e) {
       const error = String(e);
       const { kinds, cancelled, canUseMicrophoneOnly } = audioPermissionDetails(error);
-      if (kinds.length || canUseMicrophoneOnly) setOpenError({ message: error, sessionId: l.id, profile: current, recovery });
+      if (kinds.length || canUseMicrophoneOnly) setOpenError({ message: error, sessionId: l.no_call ? null : l.id, profile: current, recovery });
       else if (!cancelled) setMessage(error);
       setBusy(null);
     }

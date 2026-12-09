@@ -146,6 +146,7 @@ it("only offers microphone recovery for audio-enabled calls that are still avail
   noCall = false;
   rendered.rerender(view(false));
   await act(async () => { rendered.rerender(view(true)); });
+  expect(screen.queryByRole("button", { name: "Use microphone only" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Open here" }));
   expect(await screen.findByRole("button", { name: "Use microphone only" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Choose display…" })).not.toBeInTheDocument();
