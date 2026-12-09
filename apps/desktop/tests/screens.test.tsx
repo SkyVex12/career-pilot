@@ -437,7 +437,8 @@ describe("Settings", () => {
 
   it("selects a preset, accepts a custom hex color, and restores focus after editing", async () => {
     wrap(<SettingsScreen {...props()} />);
-    const blue = screen.getByRole("radio", { name: "Blue" });
+    const accents = within(screen.getByRole("radiogroup", { name: "Accent color" }));
+    const blue = accents.getByRole("radio", { name: "Blue" });
     await userEvent.click(blue);
     expect(blue).toBeChecked();
     const custom = screen.getByRole("button", { name: "Custom" });

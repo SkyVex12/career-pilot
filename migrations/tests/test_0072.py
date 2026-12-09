@@ -22,11 +22,17 @@ REVIEW = "0075_session_review_outputs"
 @pytest.mark.parametrize(
     "history",
     [
+        [(REPORTS, "0070")],
         [(REPORTS, "0070"), (DOCUMENTS, "0071")],
         [(SETUP, "0070"), (REVIEW, "0071")],
         [(REPORTS, "0070"), (REVIEW, "0071"), (SETUP, "0072"), (CONTROL, "0073"), (AGENTS, "0074")],
     ],
-    ids=["released", "early-tracker-preview", "desktop-preview-through-0074"],
+    ids=[
+        "released-through-0070",
+        "released-through-0071",
+        "early-tracker-preview",
+        "desktop-preview-through-0074",
+    ],
 )
 async def test_desktop_support_and_tracker_upgrade(
     tmp_path: Path, monkeypatch, history: list[tuple[str, str]]
