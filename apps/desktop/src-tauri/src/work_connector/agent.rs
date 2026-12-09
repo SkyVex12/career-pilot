@@ -166,20 +166,26 @@ impl Provider {
     }
 }
 
-fn search_dirs() -> Vec<PathBuf> {
+fn search_dirs(_provider: Provider) -> Vec<PathBuf> {
     let mut dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .collect();
     // A Finder launch typically omits Homebrew from PATH. Search the native
     // prefix before a leftover per-user installation when neither was on PATH.
     #[cfg(target_os = "macos")]
-    dirs.extend(if cfg!(target_arch = "aarch64") {
-        [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]
-    } else {
-        [PathBuf::from("/usr/local/bin"), PathBuf::from("/opt/homebrew/bin")]
-    });
+    if matches!(_provider, Provider::Claude) {
+        dirs.extend(if cfg!(target_arch = "aarch64") {
+            [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]
+        } else {
+            [PathBuf::from("/usr/local/bin"), PathBuf::from("/opt/homebrew/bin")]
+        });
+    }
     if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
         dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    #[cfg(target_os = "macos")]
+    if !matches!(_provider, Provider::Claude) {
+        dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
     }
     #[cfg(windows)]
     if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -193,7 +199,7 @@ pub(super) fn executable(provider: Provider) -> Result<PathBuf, String> {
         return Err("Select a registered agent on the work laptop.".into());
     }
     let name = provider.name();
-    let dirs = search_dirs();
+    let dirs = search_dirs(provider);
     #[cfg(target_os = "macos")]
     if matches!(provider, Provider::Claude) {
         let installs = claude_installs::find(&dirs);
@@ -309,7 +315,7 @@ pub(super) async fn answer(
         }
         Provider::Claude => {
             #[cfg(target_os = "macos")]
-            let binary = claude_installs::select(&search_dirs(), scratch.path()).await?;
+            let binary = claude_installs::select(&search_dirs(provider), scratch.path()).await?;
             #[cfg(not(target_os = "macos"))]
             let binary = executable(provider)?;
             super::stream::claude(&binary, scratch.path(), prompt, &settings, &partial).await
