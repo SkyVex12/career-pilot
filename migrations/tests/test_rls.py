@@ -816,6 +816,7 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
     # owner/worker semantics have dedicated concurrency and authorization suites.
     aliases = {"workspaces": "users", "account_identities": "identities"}
     dedicated = {
+        "screen_returns",  # host desktop and selected seat, exercised by test_private_screen_return
         "accounts",
         "desktop_support_reports",  # exercised across accounts in test_support_reports
         "account_keys",
@@ -1278,6 +1279,7 @@ async def test_every_reference_between_user_tables_is_same_user(db: Db) -> None:
         special = {
             # Settled interview time belongs to the same account as its payer ledger.
             ("coruby_settled_interviews", "coruby_ruby_payers"): (["payer"], ["payer"]),
+            ("screen_returns", "sessions"): (["session_id", "user_id"], ["id", "user_id"]),
             ("session_writer_claims", "sessions"): (["session_id"], ["id"]),
             ("session_write_batches", "session_writer_claims"): (
                 ["session_id", "generation"],

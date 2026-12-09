@@ -8,6 +8,7 @@ from typing import Any
 from copilot_core import keys
 from copilot_core.ids import uuid7
 from copilot_core.jobs import embedding_tag
+from copilot_core.livekit import host_proof_hash
 from copilot_core.packs import Digest, NodeRef, PreparedAnswer, SessionPack, encode_embedding
 from copilot_core.pricing import DEFAULT_PRICES, DEFAULT_TIERS, cost_usd
 from copilot_gateway.auth import Principal
@@ -897,3 +898,33 @@ async def test_session_end_retains_delayed_provider_cancellation_before_releasin
         assert any(
             row["kind"] == "provider_attempt" and row["status"] == "cancelled" for row in retained
         )
+
+
+async def test_host_desktop_binding_follows_the_authenticated_socket(env) -> None:
+    from websockets.asyncio.client import connect
+
+    async with GatewayServer(env.services()) as gw:
+        original = ProtocolClient(gw.url)
+        await original.start()
+        sid = original.session_id
+        state_key = keys.sess_state(sid)
+        vk = env.client()
+        proof = "c9" * 32
+        headers = {"Authorization": "Bearer token-a", "X-CoRuby-Host-Proof": proof}
+        async with connect(gw.url, additional_headers=headers) as replacement:
+            await replacement.send(
+                json.dumps({"type": "session.resume", "session_id": sid, "last_seq": 0})
+            )
+            await replacement.recv()
+            session = next(iter(gw.manager.sessions.values()))
+            assert await session.writer.drain(within_s=5)
+            assert await vk.hget(state_key, "screen_host_hash") == host_proof_hash(proof).encode()
+            assert proof.encode() not in (await vk.hgetall(state_key)).values()
+            unbound = ProtocolClient(gw.url)
+            unbound.session_id = sid
+            await unbound.resume()
+            await unbound.wait_type("session.ready")
+            assert await session.writer.drain(within_s=5)
+            assert await vk.hget(state_key, "screen_host_hash") == b""
+            await unbound.send({"type": "session.end"})
+            assert await unbound.closed() == 1000

@@ -146,7 +146,7 @@ impl Seat {
                 }
             };
             let refreshed_after_401 = refresh;
-            let code = match connect(&self.params.url, &token).await {
+            let code = match connect(&self.params.url, &token, false).await {
                 Ok(ws) => {
                     let started = tokio::time::Instant::now();
                     match self.serve(ws).await {

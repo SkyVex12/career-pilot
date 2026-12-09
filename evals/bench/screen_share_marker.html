@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CoRuby screen sharing test source</title>
+<style>
+  :root { color-scheme: light; font: 16px system-ui, sans-serif; background: #f3f4ef; color: #20271f; }
+  body { margin: 0; }
+  main { display: grid; gap: 14px; padding: 20px; max-width: 900px; }
+  header { display: flex; align-items: center; gap: 12px; }
+  h1 { font-size: 18px; margin: 0 auto 0 0; }
+  button, select { font: inherit; padding: 4px 8px; }
+  output { background: #182d44; color: white; font: bold clamp(44px, 10vw, 100px)/1.2 monospace;
+    padding: 8px 16px; font-variant-numeric: tabular-nums; }
+  body[data-role="helper"] output { background: #4e1938; }
+  output[data-phase="odd"] { border-left: 20px solid #ffd600; }
+  output[data-phase="even"] { border-left: 20px solid #3382cb; }
+  .reference, pre { font: 14px/20px ui-monospace, Consolas, monospace; margin: 0; }
+  .reference { background: white; padding: 8px 12px; }
+  .viewport { position: relative; height: clamp(120px, 47vh, 480px); overflow: hidden; background: #fff; border: 1px solid #7f887c; }
+  pre { padding: 0 16px; will-change: transform; }
+  #pointer { position: absolute; left: 0; top: 0; width: 13px; height: 13px; pointer-events: none;
+    border-radius: 100%; border: 2px solid #161920; background: #eac837; }
+</style>
+<main>
+  <header>
+    <h1>Screen sharing test source</h1>
+    <label>Source <select id="role"><option>Host</option><option>Helper</option></select></label>
+    <button id="start" type="button">Start</button>
+  </header>
+  <output id="marker" aria-live="off"></output>
+  <p class="reference"><code id="reference"></code></p>
+  <div class="viewport" id="viewport"><pre id="code"></pre><span id="pointer"></span></div>
+</main>
+<script>
+  "use strict";
+  const role = document.getElementById("role");
+  const start = document.getElementById("start");
+  const marker = document.getElementById("marker");
+  const reference = document.getElementById("reference");
+  const code = document.getElementById("code");
+  const pointer = document.getElementById("pointer");
+  const viewport = document.getElementById("viewport");
+  const roleParam = new URLSearchParams(location.search).get("role");
+  role.value = roleParam === "helper" ? "Helper" : "Host";
+  const profiles = {
+    Host: { prefix: "H", intervals: [367, 521, 409, 487, 353, 541, 397, 509], reference: "if (queue[0x1F] !== null) items[i++] += 1;" },
+    Helper: { prefix: "R", intervals: [503, 379, 461, 537, 391, 419, 523, 359], reference: "for (let j = 0; j < rows.length; ++j) sum ^= rows[j];" },
+  };
+  const lines = Array.from({ length: 100 }, (_, i) => {
+    const operations = ["const key = row.id ?? index;", "if (counts[key] === 0) return;", "items.push({ key, ok: true });", "values[i] = items[i]?.score ?? 0;"];
+    return String(i + 1).padStart(3, "0") + "    " + operations[i % operations.length];
+  });
+  code.textContent = lines.join("\n");
+  let animation;
+  let lastId;
+  function render(elapsed) {
+    const profile = profiles[role.value];
+    const cycle = profile.intervals.reduce((sum, interval) => sum + interval, 0);
+    let id = Math.floor(elapsed / cycle) * profile.intervals.length;
+    let remainder = elapsed % cycle;
+    for (const interval of profile.intervals) {
+      if (remainder < interval) break;
+      remainder -= interval;
+      id++;
+    }
+    if (id !== lastId) {
+      marker.textContent = profile.prefix + " " + String(id).padStart(6, "0");
+      marker.dataset.phase = id % 2 ? "odd" : "even";
+      lastId = id;
+    }
+    // Time-based motion makes every restart replay the same scroll and pointer segments.
+    const seconds = elapsed / 1000;
+    const wave = (seconds % 16) / 8;
+    const scroll = (wave <= 1 ? wave : 2 - wave) * 1040;
+    code.style.transform = "translateY(" + (-scroll).toFixed(2) + "px)";
+    const x = (0.5 + 0.42 * Math.sin(seconds * 1.4)) * Math.max(0, viewport.clientWidth - 18);
+    const y = (0.5 + 0.4 * Math.sin(seconds * 0.9)) * Math.max(0, viewport.clientHeight - 18);
+    pointer.style.transform = "translate(" + x.toFixed(2) + "px," + y.toFixed(2) + "px)";
+  }
+  function reset() {
+    cancelAnimationFrame(animation);
+    lastId = undefined;
+    document.body.dataset.role = role.value.toLowerCase();
+    reference.textContent = profiles[role.value].reference;
+    render(0);
+    start.textContent = "Start";
+  }
+  role.onchange = reset;
+  start.onclick = () => {
+    reset();
+    const epoch = performance.now();
+    start.textContent = "Restart";
+    function tick(now) {
+      render(Math.max(0, now - epoch));
+      animation = requestAnimationFrame(tick);
+    }
+    animation = requestAnimationFrame(tick);
+  };
+  reset();
+</script>
+</html>

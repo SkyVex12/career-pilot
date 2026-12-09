@@ -5,13 +5,19 @@
 #import <CoreMedia/CoreMedia.h>
 #import <ImageIO/ImageIO.h>
 #include <unistd.h>
-typedef void (*FrameFn)(uint64_t, const unsigned char *, size_t, uint32_t, uint32_t);
+#include <math.h>
+typedef void (*FrameFn)(uint64_t, const unsigned char *, size_t, uint32_t, uint32_t, uint32_t, uint32_t);
+static uint32_t screen_microseconds(CMTime end, CMTime start) {
+    double value = CMTimeGetSeconds(CMTimeSubtract(end, start)) * 1000000.0;
+    return isfinite(value) ? (uint32_t)fmin(UINT32_MAX, fmax(value, 0)) : 0;
+}
 typedef void (*ErrorFn)(uint64_t, const char *);
 @interface CopilotScreen : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (strong) SCStream *stream;
 @property (strong) dispatch_queue_t queue;
 @property (strong) CIContext *context;
 @property uint64_t token;
+@property BOOL recording;
 @property FrameFn frame;
 @property ErrorFn error;
 @property CGFloat sourceWidth;
@@ -24,11 +30,17 @@ typedef void (*ErrorFn)(uint64_t, const char *);
 }
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+    CMTime received = CMClockGetTime(CMClockGetHostTimeClock());
+    CMTime sampled = received;
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
     if (attachments && CFArrayGetCount(attachments) > 0) {
         NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
         NSNumber *status = info[SCStreamFrameInfoStatus];
         if (status && status.integerValue != SCFrameStatusComplete) return;
+        NSNumber *displayTime = info[SCStreamFrameInfoDisplayTime];
+        if (displayTime.unsignedLongLongValue) {
+            sampled = CMClockMakeHostTimeFromSystemUnits(displayTime.unsignedLongLongValue);
+        }
     }
     CVImageBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
     if (!buffer) return;
@@ -36,8 +48,14 @@ typedef void (*ErrorFn)(uint64_t, const char *);
         CIImage *image = [CIImage imageWithCVPixelBuffer:buffer];
         CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         NSData *jpeg = [self.context JPEGRepresentationOfImage:image colorSpace:color options:@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.95}];
+        if (!self.recording && jpeg.length > 8000000) {
+            jpeg = [self.context JPEGRepresentationOfImage:image colorSpace:color options:@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.75}];
+        }
         CGColorSpaceRelease(color);
-        if (jpeg) self.frame(self.token, jpeg.bytes, jpeg.length, (uint32_t)CVPixelBufferGetWidth(buffer), (uint32_t)CVPixelBufferGetHeight(buffer));
+        CMTime end = CMClockGetTime(CMClockGetHostTimeClock());
+        if (jpeg) self.frame(self.token, jpeg.bytes, jpeg.length, (uint32_t)CVPixelBufferGetWidth(buffer),
+            (uint32_t)CVPixelBufferGetHeight(buffer), screen_microseconds(end, received),
+            screen_microseconds(end, sampled));
     }
 }
 @end
@@ -63,7 +81,7 @@ static CGSize copilot_display_pixels(SCDisplay *display) {
 static SCContentFilter *copilot_source_filter(SCShareableContent *content, uint32_t identifier, bool window, CGSize *size) {
     if (window) {
         for (SCWindow *item in content.windows) {
-            if (item.windowID == identifier && item.owningApplication.processID != getpid()) {
+            if (item.windowID == identifier && item.owningApplication && item.owningApplication.processID != getpid()) {
                 SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:item];
                 CGFloat scale = 1.0;
                 CGSize points = item.frame.size;
@@ -94,6 +112,7 @@ static SCContentFilter *copilot_source_filter(SCShareableContent *content, uint3
                 for (SCRunningApplication *app in content.applications) {
                     if (app.processID == getpid()) [excluded addObject:app];
                 }
+                if (!excluded.count) return nil;
                 SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
                 if (@available(macOS 14.0, *)) {
                     *size = CGSizeMake(filter.contentRect.size.width * filter.pointPixelScale, filter.contentRect.size.height * filter.pointPixelScale);
@@ -128,13 +147,13 @@ void *copilot_screen_start(uint32_t identifier, bool window, bool recording, uin
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         config.width = MAX(2, ((NSUInteger)(width * scale) / 2) * 2);
         config.height = MAX(2, ((NSUInteger)(height * scale) / 2) * 2);
-        config.minimumFrameInterval = CMTimeMake(1, recording ? 24 : 60);
+        config.minimumFrameInterval = CMTimeMake(1, recording ? 24 : 30);
         config.queueDepth = 3;
         config.showsCursor = YES;
         config.capturesAudio = NO;
         config.pixelFormat = kCVPixelFormatType_32BGRA;
         CopilotScreen *owner = [CopilotScreen new];
-        owner.token = token; owner.frame = frame; owner.error = error;
+        owner.recording = recording; owner.token = token; owner.frame = frame; owner.error = error;
         owner.sourceWidth = width; owner.sourceHeight = height; owner.configuration = config;
         owner.context = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @NO}];
         owner.queue = dispatch_queue_create("com.copilot.screen.frames", DISPATCH_QUEUE_SERIAL);
@@ -149,12 +168,14 @@ void *copilot_screen_start(uint32_t identifier, bool window, bool recording, uin
     }
 }
 // Called on a Rust worker with its capture lease held. Changing quality keeps the selected source.
-bool copilot_screen_quality(void *handle, uint32_t height) {
+bool copilot_screen_quality(void *handle, uint32_t height, uint32_t fps) {
     @autoreleasepool {
         CopilotScreen *owner = (__bridge CopilotScreen *)handle;
         CGFloat scale = MIN(1.0, MIN((height * 16.0 / 9.0) / owner.sourceWidth, height / owner.sourceHeight));
         SCStreamConfiguration *config = owner.configuration;
         NSUInteger oldWidth = config.width, oldHeight = config.height;
+        CMTime oldInterval = config.minimumFrameInterval;
+        if (fps) config.minimumFrameInterval = CMTimeMake(1, fps);
         config.width = MAX(2, ((NSUInteger)(owner.sourceWidth * scale) / 2) * 2);
         config.height = MAX(2, ((NSUInteger)(owner.sourceHeight * scale) / 2) * 2);
         dispatch_semaphore_t ready = dispatch_semaphore_create(0);
@@ -163,7 +184,9 @@ bool copilot_screen_quality(void *handle, uint32_t height) {
             success = err == nil; dispatch_semaphore_signal(ready);
         }];
         dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
-        if (!success) { config.width = oldWidth; config.height = oldHeight; }
+        if (!success) {
+            config.width = oldWidth; config.height = oldHeight; config.minimumFrameInterval = oldInterval;
+        }
         return success;
     }
 }
