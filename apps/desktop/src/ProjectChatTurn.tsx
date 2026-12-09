@@ -5,6 +5,7 @@ import { AgentIcon } from "./AgentIcon";
 import { chatFailure, RecoveryAction, useFailureReset } from "./ProjectChatFailure";
 import { COPIED_MS, copyText } from "./follow";
 import type { ChatTurn, ProjectChatStore } from "./projectChatSession";
+import { fileReferences } from "./projectChatContext";
 import { IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import { createLocalWorkQuestion, createWorkQuestion, getLocalWorkQuestion, getWorkQuestion, projectAIAgentLabel, supportsProjectAIFollowups, type WorkRateLimit } from "./workConnector";
@@ -45,12 +46,6 @@ export function ProjectChatDelivery({ store, turn, accountScope }: {
     return () => { active = false; clearTimeout(timer); };
   }, [initial, accountScope, store]);
   return null;
-}
-
-// File references name paths on the paired machine. Keep them readable without
-// creating an external URL or a local filesystem link from agent-generated text.
-function fileReferences(answer: string) {
-  return [...new Set(answer.match(/(?:[\w@.+-]+\/)*[\w@+-]+(?:\.[\w-]+)+(?:#L|:)\d+(?:-(?:L)?\d+)?\b/g) ?? [])];
 }
 
 export function ProjectChatTurn({ turn, onReply, onRetry, onEdit, onRefresh, hasDraft, hasRecovery, activeReply, limits, onEvidence, onSummary }: {

@@ -74,6 +74,7 @@ class Question(Settings):
     # The strict body rejects this on an older server instead of silently writing to disk.
     delivery: Literal["memory"] | None = None
     history: list[PriorExchange] = Field(default_factory=list[PriorExchange], max_length=3)
+    context_summary: str | None = Field(default=None, min_length=1, max_length=2400)
     id: UUID
     question: str = Field(min_length=1, max_length=4000)
     parent_id: UUID | None = None
@@ -489,16 +490,20 @@ async def enqueue(
         )
         record_key = f"{connector_id}:{body.id}:question"
         memory = body.delivery == "memory"
-        if body.history and (not memory or body.parent_id is None):
-            raise HTTPException(422, "Prior exchanges require a private follow-up question.")
-        payload = (
-            json.dumps(
-                {"question": body.question, "history": [h.model_dump() for h in body.history]},
-                ensure_ascii=False,
-            )
-            if memory
-            else body.question
-        )
+        if (body.history or body.context_summary is not None) and (
+            not memory or body.parent_id is None
+        ):
+            raise HTTPException(422, "Prior conversation requires a private follow-up question.")
+        payload = body.question
+        if memory:
+            envelope: dict[str, Any] = {
+                "question": body.question,
+                "history": [h.model_dump() for h in body.history],
+            }
+            # Preserve the serialized form of requests already in flight for idempotent retries.
+            if body.context_summary is not None:
+                envelope["context_summary"] = body.context_summary
+            payload = json.dumps(envelope, ensure_ascii=False)
         if existing:
             if (existing["question_key_version"] == MEMORY_VERSION) != memory:
                 raise HTTPException(409, "this question ID is already in use")
@@ -769,6 +774,8 @@ async def claim(
                 if private
                 else await question_history(svc, conn, uid, connector_id, row["parent_id"]),
             )
+            if private and "context_summary" in private:
+                job["context_summary"] = private["context_summary"]
         return job, None
 
 

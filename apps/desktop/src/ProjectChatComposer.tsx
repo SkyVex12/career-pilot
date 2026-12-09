@@ -26,7 +26,7 @@ interface Command { name: string; label: string; icon: IconName; question?: stri
 const commands: Command[] = [
   { name: "evidence", label: "Show evidence", icon: "files", question: evidenceQuestion, needsReply: true },
   { name: "summarize", label: "Summarize for the meeting", icon: "textLength", question: summaryQuestion, needsReply: true },
-  { name: "new", label: "Start a new question", icon: "plus", needsReply: true },
+  { name: "new", label: "Start a new question", icon: "plus" },
   { name: "entry", label: "Find the project entry point", icon: "compass", question: entryQuestion },
 ];
 

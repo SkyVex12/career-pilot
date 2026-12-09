@@ -8,7 +8,7 @@ Questions and streaming replies go directly between CoRuby and the selected agen
 
 ## Using a work laptop during a meeting
 
-Install the CoRuby desktop app on both laptops and sign in to the same account on the same CoRuby deployment. The work laptop also needs a working local Codex or Claude Code installation. The meeting laptop only needs CoRuby.
+Install the CoRuby desktop app on both laptops and sign in to the same account on the same CoRuby deployment. The work laptop needs a configured agent, such as Codex, Claude Code, or a compatible Agent Client Protocol (ACP) agent. The meeting laptop only needs CoRuby.
 
 1. On the work laptop, open **Settings → Work laptop**. You can also open these settings from **Work → AI context** or from **Agents → My agents → Connect a work laptop**. Select the project folder and choose a local agent profile. Set the default model and reasoning effort, give the connection a recognizable name, and enable it. For live meetings, start with GPT-6.2 Sol or Claude Sonnet at low effort. Choose medium when a question needs more reasoning. You can change these defaults later.
 2. Keep CoRuby running on the work laptop. It connects out to the CoRuby API, so the laptops can use different networks.
@@ -16,7 +16,9 @@ Install the CoRuby desktop app on both laptops and sign in to the same account o
 4. Read the answer in the card labeled with your agent’s name. With both apps updated and a streaming-capable local CLI, text appears as the agent writes. Choose **Follow up** to ask about that answer or use **Copy answer** once it finishes.
 5. Turn off the connector on the work laptop to withdraw project access. You can also revoke a lost or offline laptop from **Settings → Work laptop → Manage connected projects** on another signed-in computer. That same screen lets you test a project question before starting a meeting.
 
-For each question, the work laptop selects up to ten excerpts from project text and supplies their relative paths and line numbers to the local agent. The selected provider processes those excerpts. To include a decision that lives only in an earlier AI conversation, save it in a project note. The relay carries questions and answers between the laptops. If the work laptop sleeps or loses connectivity, queued questions wait up to five minutes for it to reconnect.
+Detected questions and typed replies continue the selected project's conversation. CoRuby sends up to three recent completed exchanges. As the conversation grows, it extracts the opening topic, earlier answers and cited files into a bounded summary on the meeting computer. This takes no extra model call. **Usage** shows when a request includes this summary. Choose **Follow up** on an older answer to return to that point, or use `/new` to start fresh.
+
+For each question, the work laptop searches the authorized folder using the new question, earlier topics and file references. It supplies the selected provider with up to ten current excerpts, their relative paths and line numbers. The relay carries questions and answers between the laptops. If the work laptop sleeps or loses connectivity, queued questions wait up to five minutes for it to reconnect.
 
 Signing out pauses remote sharing. Signing back in to the account that shared the folder resumes it while CoRuby is open. If a separate computer appears offline, check its account and connection in **Settings → Work laptop**. You can revoke a stale entry under **Manage connected projects**.
 

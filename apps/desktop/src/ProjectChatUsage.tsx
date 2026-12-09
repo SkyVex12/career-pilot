@@ -96,6 +96,7 @@ export function ProjectChatUsage({ connector, turn, limits, open, onOpenChange }
         <section aria-label="Request context">
           <h3>Request context</h3>
           {turn && <p className="project-chat-usage-scope">{pending ? "Current request" : "Last request"} · {turn.question}</p>}
+          {turn?.options?.context_summary && <p>Older conversation turns were compacted for this request.</p>}
           {fraction !== null ? <>
             <div className="project-chat-usage-stat"><strong>{pct(fraction)}</strong><span>{count.format(used!)} of {count.format(capacity!)} tokens</span></div>
             <progress aria-label="Context window used" max={100} value={Math.min(fraction, 100)} />

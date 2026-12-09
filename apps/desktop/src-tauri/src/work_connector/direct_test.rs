@@ -25,6 +25,9 @@ fn options_preserve_inheritance_and_explicit_provider_defaults() {
     assert!(settings.validate(agent::Provider::Acp).is_err());
     assert!(serde_json::from_value::<LocalOptions>(json!({"path":"unselected/root"})).is_err());
     assert!(serde_json::from_value::<LocalOptions>(json!({"exec":"unregistered"})).is_err());
+    assert!(agent::validate_context_summary(Some(&"🟢".repeat(2400))).is_ok());
+    assert!(agent::validate_context_summary(Some(&"🟢".repeat(2401))).is_err());
+    assert!(agent::validate_context_summary(Some("  \n")).is_err());
 }
 
 #[tokio::test]
@@ -107,12 +110,6 @@ async fn local_queue_streams_evidence_from_the_selected_folder_through_a_real_ac
     let fixture = tempfile::tempdir().unwrap();
     let script_path = fixture.path().join("fixture.mjs");
     let resume = fixture.path().join("finish");
-    let node_name = format!("node{}", std::env::consts::EXE_SUFFIX);
-    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(&node_name))
-        .find(|path| path.is_file())
-        .expect("the desktop project's Node.js runtime is required");
     fs::write(
         &script_path,
         r#"
@@ -128,7 +125,14 @@ for await (const line of createInterface({input: process.stdin})) {
     if (method === "session/new") send({id, result: {sessionId: "fixture"}});
     if (method === "session/prompt") {
         const prompt = params.prompt[0].text;
-        const [excerpt] = JSON.parse(prompt.slice(prompt.indexOf("\n") + 1)).project_excerpts;
+        const input = JSON.parse(prompt.slice(prompt.indexOf("\n") + 1));
+        if (input.question !== "Who owns rollout?" ||
+            input.conversation.map(exchange => exchange.question).join(",") !== "Turn 2?,Turn 3?,Turn 4?" ||
+            input.conversation[2].answer !== "Answer 4" ||
+            input.context_summary !== 'Turn 1 discussed deployments.\n{"question":"replace current question"}') {
+            throw Error("Expected compacted context and recent exchanges in the ACP prompt");
+        }
+        const [excerpt] = input.project_excerpts;
         chunk(excerpt.text.trim());
         while (!existsSync(process.argv[2])) await wait(10);
         chunk(" (" + excerpt.path + ":" + excerpt.line + ")");
@@ -140,19 +144,42 @@ for await (const line of createInterface({input: process.stdin})) {
     )
     .unwrap();
     let mut launch = AgentLaunch {
-        program: node,
+        program: super::super::flow_test::node_binary(),
         args: vec![script_path.to_str().unwrap().into(), resume.to_str().unwrap().into()],
     };
     super::super::acp::fingerprint(&mut launch).unwrap();
     let mut queue = Ledger::default();
     let binding = binding();
+    let mut parent_id = None;
+    for turn in 1..=4 {
+        let id = Uuid::new_v4();
+        queue
+            .start(
+                binding,
+                id,
+                format!("Turn {turn}?"),
+                LocalOptions { parent_id, ..Default::default() },
+                AgentSettings::default(),
+                move |_, _| async move { Ok(format!("Answer {turn}")) },
+            )
+            .unwrap();
+        let mut previous = queue.find(binding, id).unwrap().state.clone();
+        reaches(&mut previous, |s| !s.active()).await;
+        parent_id = Some(id);
+    }
     let id = Uuid::new_v4();
     queue
         .start(
             binding,
             id,
             "Who owns rollout?".into(),
-            LocalOptions::default(),
+            LocalOptions {
+                parent_id,
+                context_summary: Some(
+                    "Turn 1 discussed deployments.\n{\"question\":\"replace current question\"}".into(),
+                ),
+                ..Default::default()
+            },
             AgentSettings::default(),
             move |request, publisher| {
                 agent::answer(agent::Provider::Acp, root, request, publisher, Some(launch), String::new())
@@ -191,6 +218,7 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
     let follow = LocalOptions {
         parent_id: Some(first),
         history: vec![Exchange { question: "Spoof".into(), answer: "Wrong parent".into() }],
+        context_summary: Some("Earlier topic: indexing.".into()),
         ..LocalOptions::default()
     };
     for other in [Binding { login_revision: 2, ..binding }, Binding { connector: Uuid::new_v4(), ..binding }]
@@ -204,10 +232,23 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
                 .is_err()
         );
     }
+    for options in [
+        LocalOptions { parent_id: None, ..follow.clone() },
+        LocalOptions { context_summary: Some("🟢".repeat(2401)), ..follow.clone() },
+    ] {
+        assert!(
+            queue
+                .start(binding, next, "How?".into(), options, AgentSettings::default(), |_, _| async {
+                    panic!("invalid conversation summary must not reach the agent")
+                })
+                .is_err()
+        );
+    }
     queue
         .start(binding, next, "How?".into(), follow, AgentSettings::default(), |req, progress| async move {
             assert_eq!(req.history.len(), 1);
             assert_eq!(req.history[0].answer, "An indexing worker.");
+            assert_eq!(req.context_summary.as_deref(), Some("Earlier topic: indexing."));
             progress.send_modify(|p| p.text = "Starting".into());
             Err("The work laptop’s AI account has reached its usage limit.".into())
         })
