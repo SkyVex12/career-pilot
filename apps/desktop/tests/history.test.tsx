@@ -3,6 +3,7 @@ import { mockConvertFileSrc } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { PracticeAudio, prepareForRealCall } from "../src/practiceAudio";
 import type { HistorySession, SessionDetail as Detail, SessionItem } from "../src/api";
 import { CatalogProvider, useCatalog } from "../src/Applications";
 import { History, minutes, sessionLabels } from "../src/History";
@@ -58,6 +59,64 @@ const view = (props: Partial<Parameters<typeof History>[0]> = {}) =>
   );
 
 describe("History list", () => {
+  it("replays a saved answer on demand, and stops and disables speech while a local call runs", async () => {
+    const user = userEvent.setup();
+    const voice = { lang: "fr-CA", localService: true };
+    const synth = { getVoices: () => [{ lang: "en-US", localService: true }, voice], addEventListener: vi.fn(), removeEventListener: vi.fn(), speak: vi.fn(), cancel: vi.fn() };
+    vi.stubGlobal("speechSynthesis", synth);
+    vi.stubGlobal("SpeechSynthesisUtterance", class { constructor(public text: string) {} });
+    try {
+      let running = false;
+      ipc.handle("live_status", () => ({ running, captures_audio: running }));
+      routes([call("saved", "interview", "Saved call")]);
+      ipc.api("GET", /^\/sessions\/saved$/, () => ({ ...call("saved", "interview", "Saved call"), spoken_language: "fr", questions: 1, outputs: { summary: "Done." } }));
+      ipc.api("GET", /^\/sessions\/saved\/replay$/, () => ({ session_id: "saved", stored: true, started_at: iso, segments: [],
+        questions: [{ id: "q1", offset_ms: 0, text: "What happened?", type: "other", answer_strategy: "adaptive_hybrid",
+          fast: { text: "We recovered. [n:ab]", source: "model", refs: [], expanded: false },
+          deep: { text: "Recovery took ten minutes.", source: "model", refs: [], expanded: true }, feedback: null }] }));
+      const tree = (running: boolean) => <ToastProvider><History running={running} liveId={running ? "other" : null} onOpenLive={async () => {}} /></ToastProvider>;
+      const result = render(tree(false));
+      await user.click(await screen.findByRole("button", { name: /^Open Saved call/ }));
+      await user.click(await screen.findByRole("tab", { name: "Replay" }));
+      const read = await screen.findByRole("button", { name: "Read answer aloud" });
+      expect(synth.speak).not.toHaveBeenCalled();
+      await user.click(read);
+      expect(synth.speak.mock.calls[0][0]).toMatchObject({ text: "We recovered.", voice });
+      await user.click(screen.getByRole("button", { name: "Review expert response" }));
+      await user.click(screen.getByRole("button", { name: "Stop reading answer" }));
+      expect(synth.cancel).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole("button", { name: "Read answer aloud" }));
+      expect(synth.speak.mock.calls[1][0]).toMatchObject({ text: "Recovery took ten minutes.", voice });
+      await user.click(screen.getByRole("button", { name: "Return to original answer" }));
+      await user.click(screen.getByRole("button", { name: "Read answer aloud" }));
+      expect(synth.cancel).toHaveBeenCalledTimes(2);
+      expect(synth.speak.mock.calls[2][0]).toMatchObject({ text: "We recovered.", voice });
+      let launchDone!: () => void;
+      let launching!: Promise<void>;
+      await act(async () => { launching = prepareForRealCall(() => new Promise<void>(done => { launchDone = done; })); });
+      expect(synth.cancel).toHaveBeenCalledTimes(3);
+      const practice = new PracticeAudio();
+      await expect(practice.start()).rejects.toThrow("live call capture");
+      await expect(practice.speak("YQ==", "audio/mpeg")).rejects.toThrow("live call capture");
+      await user.click(screen.getByRole("button", { name: "Read answer aloud" }));
+      expect(synth.speak).toHaveBeenCalledTimes(3);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Replay and practice audio are available when live call capture is idle.");
+      running = true;
+      await act(async () => { launchDone(); await launching; });
+      // Native accepted the call, but this window has not received its live event yet.
+      await user.click(screen.getByRole("button", { name: "Read answer aloud" }));
+      expect(synth.speak).toHaveBeenCalledTimes(3);
+      running = false;
+      await user.click(screen.getByRole("button", { name: "Read answer aloud" }));
+      result.rerender(tree(true));
+      expect(synth.cancel).toHaveBeenCalledTimes(4);
+      expect(screen.queryByRole("button", { name: /read.*answer/i })).toBeNull();
+      result.rerender(tree(false));
+      expect(await screen.findByRole("button", { name: "Read answer aloud" })).toBeEnabled();
+      expect(synth.speak).toHaveBeenCalledTimes(4);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   const mockRow: HistorySession = {
     ...call("shared-id", "interview", "Team leadership"), mode: "mock_interview",
     practice_status: "finished", billed_seconds: 0, elapsed_seconds: 128,

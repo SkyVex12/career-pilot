@@ -22,7 +22,8 @@ it("requests only microphone and releases every track on stop", async () => {
 });
 it("discards late microphone permission after cancellation without recording", async () => {
   let resolve!: (s: MediaStream) => void; const stop = vi.fn(); devices(() => new Promise(r => { resolve = r; }));
-  const audio = new PracticeAudio(); const opening = audio.start(); audio.stop(); resolve({ getTracks: () => [{ stop }] } as unknown as MediaStream);
+  const audio = new PracticeAudio(); const opening = audio.start(); await vi.waitFor(() => expect(resolve).toBeDefined());
+  audio.stop(); resolve({ getTracks: () => [{ stop }] } as unknown as MediaStream);
   expect(await opening).toBe(false); expect(stop).toHaveBeenCalledOnce();
 });
 it("awaits practice pause before allowing a real call and propagates failure", async () => {

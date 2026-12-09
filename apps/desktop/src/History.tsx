@@ -262,6 +262,7 @@ export function History({
     const selected = sessions?.find(s => s.id === open.id && s.mode !== "mock_interview");
     return (
       <SessionDetail
+        canReadAloud={active && !running}
         key={open.id}
         sessionId={open.id}
         identityFor={session => identityFor({ ...selected, ...session })}

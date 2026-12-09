@@ -2,6 +2,7 @@ import {
   memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type ReactNode, type RefObject,
 } from "react";
+import { AnswerAction } from "./AnswerReading";
 import { AnswerText } from "./AnswerText";
 import { CodeAnswer } from "./CodeAnswer";
 import { shotTitle } from "./CodingBar";
@@ -369,6 +370,7 @@ const QuestionCard = memo(function QuestionCard({
 
       {adaptive ? <AdaptiveAnswer q={q} onExpand={requestExpansion} canExpand={!past && !readOnly} compact={compact} /> : <>
       <div role="group" className={cx("points pass pass-fast", holdFast && "is-held", screen && "is-code")} aria-label={screen ? "Answer" : "Talking points"}>
+        <AnswerAction question={q} pass="fast" />
         {q.fast.text && <FastText text={q.fast.text} streaming={!q.fast.done} />}
         <PassStatus state={fast} />
       </div>
@@ -378,6 +380,7 @@ const QuestionCard = memo(function QuestionCard({
           <span className="pass-title" aria-hidden="true">
             {screen ? "Code" : "Detailed"}
           </span>
+          <AnswerAction question={q} pass="deep" />
           {q.deep.text ? (
             <DeepText text={q.deep.text} streaming={!q.deep.done} />
           ) : (
@@ -439,6 +442,7 @@ function AdaptiveAnswer({ q, onExpand, canExpand, compact }: { q: QuestionView; 
   return <>
     <div role="group" className="points pass pass-fast pass-adaptive" aria-label={expert ? "Expert response" : "Answer"}>
       {expert && <span className="pass-title">Independent expert response</span>}
+      <AnswerAction question={q} pass={expert ? "deep" : "fast"} onlyVisiblePass />
       {shown.text && <Text text={shown.text} streaming={!shown.done} />}
       <PassStatus state={passState(shown, "fast")} />
     </div>

@@ -1,5 +1,7 @@
 // Half-duplex practice: playback is stopped before microphone-only recording begins.
 // No desktop loopback or call capture is used here.
+import { api, inTauri } from "./api";
+
 export class PracticeAudio {
   private stream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
@@ -17,6 +19,7 @@ export class PracticeAudio {
   onAnswerEnd: () => void = () => {};
   onInterrupted: (reason: string) => void = () => {};
   stopPlayback() {
+    this.generation++;
     if (this.player) {
       this.player.onended = null;
       this.player.onerror = null;
@@ -32,9 +35,20 @@ export class PracticeAudio {
       window.speechSynthesis.cancel();
     }
   }
+  private async canOpenMedia() {
+    const generation = this.generation;
+    const beforeLaunch = launchVersion;
+    const captureIdle = !inTauri || (!launches && await api.liveStatus().then(status => status?.captures_audio === false, () => false));
+    if (this.generation !== generation) return false;
+    if (launches || beforeLaunch !== launchVersion || !captureIdle) {
+      throw new CallCaptureActiveError("Replay and practice audio are available when live call capture is idle.");
+    }
+    return true;
+  }
   async speak(base64: string, mime: string) {
     this.stop();
     const generation = this.generation;
+    if (!await this.canOpenMedia() || generation !== this.generation) return;
     const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
     this.url = URL.createObjectURL(new Blob([bytes], { type: mime }));
     const audio = new Audio(this.url); this.player = audio;
@@ -42,8 +56,10 @@ export class PracticeAudio {
     audio.onerror = () => { if (generation === this.generation) { this.stopPlayback(); this.onInterrupted("Question playback stopped. Replay the question to try again."); } };
     try { await audio.play(); } catch (error) { if (generation === this.generation) this.stopPlayback(); throw error; }
   }
-  speakOnDevice(text: string, voice: SpeechSynthesisVoice) {
+  async speakOnDevice(text: string, voice: SpeechSynthesisVoice) {
     this.stop();
+    const generation = this.generation;
+    if (!await this.canOpenMedia() || generation !== this.generation) return;
     const speech = new SpeechSynthesisUtterance(text);
     this.utterance = speech;
     speech.voice = voice;
@@ -54,6 +70,7 @@ export class PracticeAudio {
   }
   async start(detectEnd = false) {
     this.stop(); const generation = this.generation;
+    if (!await this.canOpenMedia() || generation !== this.generation) return false;
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") throw new Error("Microphone recording is unavailable here. Use text instead.");
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false });
     if (generation !== this.generation) { stream.getTracks().forEach(t => t.stop()); return false; }
@@ -120,7 +137,6 @@ export class PracticeAudio {
   }
   private release() { this.stream?.getTracks().forEach(t => { t.onended = null; t.stop(); }); this.stream = null; this.recorder = null; }
   stop() {
-    this.generation++;
     this.stopPlayback();
     this.stopMonitor();
     if (this.timeout) clearTimeout(this.timeout);
@@ -163,7 +179,24 @@ export function localPracticeVoice(language: string): SpeechSynthesisVoice | und
     ?? voices.find(voice => voice.lang.toLowerCase().split("-")[0] === tag);
 }
 export const audioBase64 = (blob: Blob) => new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = () => reject(new Error("Could not read microphone recording")); reader.readAsDataURL(blob); });
-// Call starts await this barrier, so playback and capture stop before native capture opens.
-let pausePractice: (() => Promise<void>) | null = null;
-export function registerPracticePause(callback: () => Promise<void>) { pausePractice = callback; return () => { if (pausePractice === callback) pausePractice = null; }; }
-export async function prepareForRealCall() { await pausePractice?.(); }
+// Stop History playback and pause any practice room before opening native call capture.
+const preCallPauses = new Set<() => void | Promise<void>>();
+let launches = 0;
+let launchVersion = 0;
+export class CallCaptureActiveError extends Error {}
+export function registerPracticePause(pause: () => void | Promise<void>) {
+  preCallPauses.add(pause);
+  return () => { preCallPauses.delete(pause); };
+}
+export function prepareForRealCall(): Promise<void>;
+export function prepareForRealCall<T>(launch: () => Promise<T>): Promise<T>;
+export async function prepareForRealCall<T>(launch?: () => Promise<T>): Promise<T | void> {
+  launches++;
+  launchVersion++;
+  try {
+    await Promise.all(Array.from(preCallPauses, pause => pause()));
+    return await launch?.();
+  } finally {
+    launches--;
+  }
+}

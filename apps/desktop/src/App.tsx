@@ -374,10 +374,11 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   const openLive = async (live: LiveSession, microphoneOnly = false) => {
     const release = holdSessionNotifications();
     try {
-      await prepareForRealCall();
-      if (contextKey.current !== owner) return;
-      await api.openSession(live, microphoneOnly);
-      if (contextKey.current === owner) setTab("start");
+      await prepareForRealCall(async () => {
+        if (contextKey.current !== owner) return;
+        await api.openSession(live, microphoneOnly);
+        if (contextKey.current === owner) setTab("start");
+      });
     } finally { release(); }
   };
   const switchProfile = (id: string | null) => {

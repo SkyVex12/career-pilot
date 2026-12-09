@@ -97,7 +97,7 @@ export function useMockInterviewAudio(turn: Turn | null, readAloud: boolean,
       }
       const voice = localPracticeVoice(target.language);
       if (!voice) throw new Error("No device voice is available for this language.");
-      audio.speakOnDevice(target.text, voice);
+      await audio.speakOnDevice(target.text, voice);
     } catch (error) {
       if (valid(ticket, target)) { changePhase("idle"); onError("Could not play the interview question. " + String(error)); }
     }

@@ -18,6 +18,10 @@ export const HOTKEYS: { key: keyof Settings; action: HotkeyAction; label: string
   },
   { key: "opacity_up_hotkey", action: "opacity_up", label: "Overlay more opaque" },
   { key: "opacity_down_hotkey", action: "opacity_down", label: "Overlay more see-through" },
+  { key: "read_speed_down_hotkey", action: "read_speed_down", label: "Read answers slower" },
+  { key: "read_speed_up_hotkey", action: "read_speed_up", label: "Read answers faster" },
+  { key: "read_replay_hotkey", action: "read_replay", label: "Replay the latest answer" },
+  { key: "read_stop_continue_hotkey", action: "read_stop_continue", label: "Stop or continue reading an answer" },
   {
     key: "add_shot_hotkey",
     action: "add_shot",
