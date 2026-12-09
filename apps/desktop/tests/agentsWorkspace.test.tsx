@@ -69,8 +69,13 @@ it("shows available agents as cards with directly accessible actions and keeps p
   expect(ipc.calls.find(call => call.cmd === "agent_hub_open_guide")?.args).toEqual({ id: builtin.id });
   edit.focus();
   await user.keyboard("{Enter}");
-  expect(await screen.findByRole("dialog", { name: "Edit agent" })).toBeVisible();
+  const editor = await screen.findByRole("dialog", { name: "Edit agent" });
+  await waitFor(() => expect(editor.contains(document.activeElement)).toBe(true));
   await user.keyboard("{Escape}");
+  await waitFor(() => {
+    expect(editor).not.toBeInTheDocument();
+    expect(getComputedStyle(remove).pointerEvents).not.toBe("none");
+  });
   ipc.handle("agent_hub_remove", () => ({ ...state, profiles: [builtin] }));
   await user.click(remove);
   const confirmation = within(await screen.findByRole("alertdialog", { name: "Remove Team agent?" }));
@@ -80,7 +85,9 @@ it("shows available agents as cards with directly accessible actions and keeps p
   expect(cards.queryByRole("listitem", { name: custom.name })).toBeNull();
   expect(ipc.calls.filter(call => call.cmd.startsWith("work_connector_")).map(call => call.cmd)).toEqual(["work_connector_statuses"]);
   expect(ipc.apiCalls().filter(call => call.path.startsWith("/work-connectors"))).toEqual([]);
-  await user.click(screen.getByRole("tab", { name: "MCP" }));
+  const mcp = screen.getByRole("tab", { name: "MCP" });
+  await waitFor(() => expect(getComputedStyle(mcp).pointerEvents).not.toBe("none"));
+  await user.click(mcp);
   expect(await screen.findByText("Connected AI clients")).toBeVisible();
 });
 
