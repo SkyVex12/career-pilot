@@ -132,6 +132,12 @@ impl Scope {
     }
 }
 
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let _ = unsafe { self.enumerator.UnregisterEndpointNotificationCallback(&self.changes) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,11 +159,5 @@ mod tests {
         assert!(isolation.needs_fallback());
         isolation.ready("late callback".into());
         assert!(isolation.status().is_err());
-    }
-}
-
-impl Drop for Scope {
-    fn drop(&mut self) {
-        let _ = unsafe { self.enumerator.UnregisterEndpointNotificationCallback(&self.changes) };
     }
 }

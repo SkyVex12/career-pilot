@@ -62,7 +62,7 @@ fn synthesize(text: &str, voice: &str, control: &ReadingControl) -> WinResult<Ve
     if !voice.is_empty() {
         let selected = SpeechSynthesizer::AllVoices()?
             .into_iter()
-            .find(|v| v.Id().is_ok_and(|id| id.to_string() == voice))
+            .find(|v| v.Id().is_ok_and(|id| id == voice))
             .ok_or_else(|| {
                 windows::core::Error::new(
                     windows::Win32::Foundation::E_INVALIDARG,

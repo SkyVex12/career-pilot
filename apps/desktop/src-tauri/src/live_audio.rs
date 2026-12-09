@@ -466,7 +466,6 @@ pub(crate) async fn live_narration_voices() -> Res<Vec<playback::Voice>> {
 #[tauri::command]
 pub(crate) async fn speak_live_answer(
     app: AppHandle,
-    state: State<'_, AppState>,
     session_id: Uuid,
     text: String,
     voice_id: Option<String>,
@@ -477,6 +476,7 @@ pub(crate) async fn speak_live_answer(
     if text.trim().is_empty() || text.len() > 128_000 || !(0.5..=2.0).contains(&rate) {
         return Err("The answer or speaking speed is outside the supported range.".into());
     }
+    let state = app.state::<AppState>();
     let audio = current(&state)?;
     let voice = voice_id.unwrap_or_default();
     let (cancel_download, cancelled) = tokio::sync::oneshot::channel();
@@ -555,10 +555,11 @@ fn decode_cloud_pcm(body: &serde_json::Value) -> Res<Vec<i16>> {
         .filter(|v| v.len() <= 38_400_000)
         .ok_or("Invalid cloud narration audio.")?;
     let bytes = STANDARD.decode(data).map_err(|_| "Invalid cloud narration encoding.")?;
-    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+    let (samples, remainder) = bytes.as_chunks::<2>();
+    if samples.is_empty() || !remainder.is_empty() {
         return Err("Cloud narration returned incomplete audio.".into());
     }
-    Ok(bytes.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect())
+    Ok(samples.iter().copied().map(i16::from_le_bytes).collect())
 }
 
 #[tauri::command]
@@ -606,7 +607,8 @@ pub(crate) async fn helper_audio_chunk(state: State<'_, AppState>, request: Requ
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("Expected PCM audio.".into());
     };
-    if bytes.len() > 9_600 || !bytes.len().is_multiple_of(2) {
+    let (samples, remainder) = bytes.as_chunks::<2>();
+    if bytes.len() > 9_600 || !remainder.is_empty() {
         return Err("Invalid helper audio chunk.".into());
     }
     let audio = current(&state)?;
@@ -614,7 +616,7 @@ pub(crate) async fn helper_audio_chunk(state: State<'_, AppState>, request: Requ
     call.isolation.status()?;
     let (_, player) =
         call.helper.as_mut().filter(|(id, _)| *id == token).ok_or("Helper playback has stopped.")?;
-    let pcm = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+    let pcm = samples.iter().copied().map(i16::from_le_bytes).collect::<Vec<_>>();
     player.push(&pcm)
 }
 
