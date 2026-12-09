@@ -69,7 +69,7 @@ it("requires transcript consent and keeps text practice usable without voice", a
   render(<Practice active running={false} />);
   const startMock = screen.getByRole("button", { name: "Start mock interview" });
   expect(startMock).toBeDisabled();
-  expect(startMock.querySelector("svg")).toHaveAttribute("data-icon", "speechPractice");
+  expect(startMock.querySelector("svg")).toHaveAttribute("data-icon", "practiceTarget");
   fireEvent.click(screen.getByRole("checkbox", { name: /Save mock interview transcripts/ })); fireEvent.click(screen.getByRole("button", { name: "Start mock interview" }));
   expect(await screen.findByText("Describe a tradeoff.", { selector: "h2" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Answer with microphone" })).not.toBeInTheDocument();

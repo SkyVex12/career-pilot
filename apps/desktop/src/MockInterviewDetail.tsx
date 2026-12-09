@@ -81,7 +81,7 @@ export function MockInterviewDetail({ sessionId, item, labelsFor, running, onClo
       <InterviewContext company={item?.company} context={context} />{context && (started || details) && " · "}
       {started && <time dateTime={started}>{sessionDateTime(started)}</time>}{started && details && " · "}{details}
     </>} onClose={onClose} actions={session && <>
-      {!finished && <Button disabled={running || busy} icon={<Icon name="speechPractice" size={16} />} onClick={() => resume()}>
+      {!finished && <Button disabled={running || busy} icon={<Icon name="practiceTarget" size={16} />} onClick={() => resume()}>
         {session.status === "failed" ? "Retry mock interview" : "Resume mock interview"}
       </Button>}
       <Menu label="More actions" trigger="⋯" items={[

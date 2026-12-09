@@ -176,7 +176,7 @@ function InterviewButton({ kind, running, disabled, loading, onStart, iconLabel 
   const label = mock ? "Mock interview" : "Start interview";
   const hint = loading ? "Preparing interview setup…" : running ? "Finish the current session to start " + (mock ? "a mock interview." : "an interview.")
     : mock ? mockInterviewNotice : "Open session setup with this application selected.";
-  const icon = <Icon name={mock ? "speechPractice" : "video"} size={16} />;
+  const icon = <Icon name={mock ? "practiceTarget" : "video"} size={16} />;
   return iconLabel ? <Tooltip content={<><strong>{label}.</strong> {hint}</>}>
     <IconButton className={"prep-row-action prep-row-" + kind} label={iconLabel} title="" icon={loading ? <Spinner size="sm" label={null} /> : icon}
       aria-busy={loading || undefined} disabled={running || disabled} onClick={onStart} />

@@ -93,7 +93,7 @@ describe("History list", () => {
     expect(within(mock).getByText("Northwind", { exact: true })).toBeVisible();
     expect(mock).toHaveTextContent("Northwind · Team leadership");
     expect(mock).toHaveAccessibleName(/Mock interview/);
-    expect(mock.querySelector(".history-session-icon svg")).toHaveAttribute("data-icon", "speechPractice");
+    expect(mock.querySelector(".history-session-icon svg")).toHaveAttribute("data-icon", "practiceTarget");
     expect(mock).toHaveTextContent("2 min");
     expect(within(list).queryByText(/^(Ready|Completed)$/)).toBeNull();
     expectSessionTime(mock);
@@ -136,7 +136,7 @@ describe("History list", () => {
     try {
       const mount = view({ focusMock: { id: mockRow.id, n: 1 } });
       const resumeButton = await screen.findByRole("button", { name: "Resume mock interview" });
-      expect(resumeButton.querySelector("svg")).toHaveAttribute("data-icon", "speechPractice");
+      expect(resumeButton.querySelector("svg")).toHaveAttribute("data-icon", "practiceTarget");
       await userEvent.click(resumeButton);
       expect(resume.mock.calls[0][0].detail).toEqual({ session_id: mockRow.id });
       await userEvent.click(screen.getByRole("button", { name: "Retry question" }));

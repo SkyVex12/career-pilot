@@ -46,6 +46,8 @@
 #root :is(.rd-sidebar,.rd-page-jump) .shell-link {display:flex;align-items:center;justify-content:flex-start;gap:9px;width:100%;min-height:35px;padding:6px 10px;position:relative;border:0;border-radius:6px;color:var(--text-2);background:transparent;box-shadow:none;text-align:left;font-size:var(--text-sm);line-height:var(--lh-sm);font-weight:500}
 #root :is(.rd-sidebar,.rd-page-jump) .shell-link-icon {position:relative;display:grid;place-items:center;width:18px;height:18px;flex:none}
 #root :is(.rd-sidebar,.rd-page-jump) .shell-link-icon svg {width:17px;height:17px}
+/* Balance the robot's compact face within the same sidebar icon slot. */
+#root .rd-sidebar [data-destination="agents"] .shell-link-icon svg {transform:scale(1.12);transform-origin:center}
 .session-live-dot {
   position:absolute; inset-block-start:-1px; inset-inline-end:-3px;
   width:7px; height:7px; border-radius:50%; background:var(--success);

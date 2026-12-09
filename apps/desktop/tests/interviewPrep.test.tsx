@@ -76,12 +76,12 @@ describe("Interview prep workspace", () => {
     const live = screen.getByRole("button", { name: "Start interview for Backend engineer at Northwind" });
     const agents = within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Agents" });
     const glyphs = [live, mock, agents].map(button => button.querySelector("svg")!);
-    expect(glyphs.map(glyph => glyph.dataset.icon)).toEqual(["video", "speechPractice", "bot"]);
+    expect(glyphs.map(glyph => glyph.dataset.icon)).toEqual(["video", "practiceTarget", "bot"]);
     expect(new Set(glyphs.map(glyph => glyph.innerHTML)).size).toBe(3);
     for (const glyph of glyphs) expect(glyph).toHaveAttribute("aria-hidden", "true");
     expect(mock).toHaveAccessibleDescription(/practice with a simulated interviewer/i);
     expect(live).toHaveAccessibleDescription(/open session setup/i);
-    expect(screen.getByRole("button", { name: generalMock }).querySelector("svg")).toHaveAttribute("data-icon", "speechPractice");
+    expect(screen.getByRole("button", { name: generalMock }).querySelector("svg")).toHaveAttribute("data-icon", "practiceTarget");
   });
 
   it.each([
