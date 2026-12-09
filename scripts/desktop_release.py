@@ -238,6 +238,10 @@ def preview_generation(git: Git, current: dict, source: str, version: str) -> st
     if not generation.isdecimal():
         raise ValueError("Invalid published GCS object generation")
     metadata = current.get("metadata") or {}
+    # These legacy links also appear on the public website. Once an official release
+    # owns an alias, a manual or numbered CI preview may only write its immutable URL.
+    if metadata.get("mac-signing-identity"):
+        return "skip"
     prior = metadata.get("source-sha")
     if prior:
         if not re.fullmatch(r"[0-9a-f]{40}", prior):

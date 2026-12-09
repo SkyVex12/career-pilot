@@ -861,7 +861,6 @@ async fn audio_check(
     mic_device: Option<String>,
     output_device: Option<String>,
     part: Option<String>,
-    choose_audio_source: Option<bool>,
 ) -> Res<check::AudioCheck> {
     let _starting = state.begin_start()?;
     // Settings tests each device on its own row: "mic" only listens, "call" only plays the
@@ -872,21 +871,10 @@ async fn audio_check(
         _ => (AUDIO_CHECK_SPEAK, true),
     };
     tauri::async_runtime::spawn_blocking(move || {
-        run_audio_check(&app, mic_device, output_device, speak, play, choose_audio_source.unwrap_or(false))
+        run_audio_check(&app, mic_device, output_device, speak, play)
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-fn configure_capture(source: DeviceSource, choose_audio_source: bool) -> Res<DeviceSource> {
-    #[cfg(target_os = "macos")]
-    return Ok(source.with_source_picker(choose_audio_source));
-    #[cfg(not(target_os = "macos"))]
-    if choose_audio_source {
-        Err("The system audio source picker is available on macOS.".into())
-    } else {
-        Ok(source)
-    }
 }
 
 fn run_audio_check(
@@ -895,14 +883,12 @@ fn run_audio_check(
     output: Option<String>,
     speak: Duration,
     play: bool,
-    choose_audio_source: bool,
 ) -> Res<check::AudioCheck> {
     let (tx, rx) = std::sync::mpsc::sync_channel(512);
     #[cfg(target_os = "macos")]
-    let source = DeviceSource::for_check(mic, output.clone(), !speak.is_zero(), play);
+    let mut source = DeviceSource::for_check(mic, output.clone(), !speak.is_zero(), play);
     #[cfg(not(target_os = "macos"))]
-    let source = DeviceSource::new(mic, output.clone());
-    let mut source = configure_capture(source, choose_audio_source)?;
+    let mut source = DeviceSource::new(mic, output.clone());
     source.start(tx).map_err(|e| e.to_string())?;
     let mut result = check::Check::new();
     let started = Instant::now();
@@ -955,6 +941,10 @@ async fn list_devices() -> Devices {
 struct AudioPermissions {
     microphone: &'static str,
     system_audio: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_read_only: Option<bool>,
 }
 
 #[tauri::command]
@@ -962,7 +952,8 @@ async fn get_audio_permissions() -> Option<AudioPermissions> {
     #[cfg(target_os = "macos")]
     {
         let (microphone, system_audio) = capture::audio_permissions();
-        Some(AudioPermissions { microphone, system_audio })
+        let (app_path, app_read_only) = capture::app_location();
+        Some(AudioPermissions { microphone, system_audio, app_path, app_read_only })
     }
     #[cfg(not(target_os = "macos"))]
     None
@@ -1509,8 +1500,6 @@ struct StartRequest {
     platform: String,
     store_transcript: bool,
     #[serde(default)]
-    choose_audio_source: bool,
-    #[serde(default)]
     microphone_only: bool,
     /// The Session tab's detailed-answer style; absent from older windows.
     #[serde(default)]
@@ -1575,8 +1564,6 @@ struct OpenRequest {
     /// How long the call has been running, to continue its capture clock.
     elapsed_ms: u64,
     #[serde(default)]
-    choose_audio_source: bool,
-    #[serde(default)]
     microphone_only: bool,
     /// An online test with no call: no audio is opened here either.
     #[serde(default)]
@@ -1610,7 +1597,6 @@ async fn open_session(app: AppHandle, state: State<'_, AppState>, request: OpenR
         answer_style: None,
         response_length: None,
         no_call: request.no_call,
-        choose_audio_source: request.choose_audio_source,
         microphone_only: request.microphone_only,
     };
     launch(app, state, start, Some(adopt)).await
@@ -1659,16 +1645,15 @@ fn session_audio_source(
     mic: Option<String>,
     output: Option<String>,
     no_call: bool,
-    choose_audio_source: bool,
     microphone_only: bool,
 ) -> Res<Box<dyn AudioSource>> {
-    if microphone_only && (no_call || choose_audio_source) {
-        return Err("Choose either microphone only, a display, or no call audio.".into());
+    if microphone_only && no_call {
+        return Err("Microphone capture requires a call with audio.".into());
     }
     if no_call {
         return Ok(Box::new(SilentSource));
     }
-    let mut source = configure_capture(DeviceSource::new(mic, output), choose_audio_source)?;
+    let mut source = DeviceSource::new(mic, output);
     if microphone_only {
         if !cfg!(target_os = "macos") {
             return Err("Microphone-only sessions are available on macOS.".into());
@@ -1787,7 +1772,6 @@ async fn launch(
                 settings.mic_device.clone(),
                 settings.output_device.clone(),
                 request.no_call,
-                request.choose_audio_source,
                 request.microphone_only,
             )?;
             (source, audio_preferences::echo_canceller(settings.echo_cancellation))
@@ -3275,6 +3259,10 @@ mod tests {
         let mut start = json!({"mode":"meeting","platform":"zoom","store_transcript":true});
         let mut open = json!({"mode":"meeting","platform":"zoom","session_id":uuid::Uuid::now_v7(),
             "next_frame":[9,3],"me_audio":true,"elapsed_ms":1500});
+        // Persisted windows from older versions can still send the retired picker flag.
+        // The ordinary call accepts it without changing its source or showing a chooser.
+        start["choose_audio_source"] = true.into();
+        open["choose_audio_source"] = true.into();
         for enabled in [false, true] {
             if enabled {
                 start["microphone_only"] = true.into();
@@ -3285,10 +3273,9 @@ mod tests {
             assert_eq!((start.microphone_only, open.microphone_only), (enabled, enabled));
             assert!(!start.no_call && !open.no_call);
         }
-        assert!(session_audio_source(None, None, false, true, true).is_err());
-        assert!(session_audio_source(None, None, true, false, true).is_err());
-        assert!(!session_audio_source(None, None, false, false, false).unwrap().microphone_only());
-        let requested = session_audio_source(None, None, false, false, true);
+        assert!(session_audio_source(None, None, true, true).is_err());
+        assert!(!session_audio_source(None, None, false, false).unwrap().microphone_only());
+        let requested = session_audio_source(None, None, false, true);
         #[cfg(target_os = "macos")]
         assert!(requested.unwrap().microphone_only());
         #[cfg(not(target_os = "macos"))]

@@ -45,6 +45,7 @@
         case "overlay_prefs": return { opacity: 1, compact: false, click_through: false, on_top: true, hotkeys: {} };
         case "coding_shots": return [];
         case "get_settings": return settingsView;
+        case "get_audio_permissions": return { microphone: "granted", system_audio: "granted" };
         case "list_devices": return { inputs: [], outputs: [] };
         case "audio_check": throw new Error("The fixture audio device is unavailable.");
         case "update_status": return { state: "none" };
@@ -89,53 +90,50 @@
         (await waitFor(".guided-tour-skip")).click();
         await waitFor(".ss-launcher .ss-footer");
       }
-      if (stage === "audio-source" || stage === "microphone-recovery") {
+      if (stage === "direct-audio-start" || stage === "microphone-recovery") {
         const bridge = window.__TAURI_INTERNALS__;
         const invoke = bridge.invoke;
         const attempts = [];
-        let microphoneRequested;
-        const microphoneStart = new Promise(resolve => { microphoneRequested = resolve; });
+        let settingsOpened = 0;
         bridge.invoke = async (command, args) => {
+          if (command === "open_audio_privacy_settings") settingsOpened++;
           if (command !== "start_session") return invoke(command, args);
-          const request = args.request;
-          attempts.push(request);
-          if (request.microphone_only) {
-            microphoneRequested();
-            return;
-          }
-          if (request.choose_audio_source) {
-            if (stage === "audio-source") throw new Error("macos_audio_picker:cancelled Audio source selection canceled.");
-            throw new Error("audio device error: macos_audio_picker:permission_failed macOS blocked call audio after you selected a display.");
-          }
-          throw new Error("macos_audio_permission:system_audio macos_audio_picker:system_audio Choose a display to share its audio.");
+          attempts.push(args.request);
+          if (stage === "microphone-recovery" && !args.request.microphone_only)
+            throw new Error("macos_audio_permission:system_audio macOS declined system audio capture for CoRuby.");
         };
-        try {
-          (await waitFor(".ss-launcher .session-start:not(:disabled)")).click();
-          const action = await waitFor('.audio-privacy-actions button[title="Choose a display to capture its audio"]');
-          bounds.chooseDisplay = rect(action);
-          check(within(bounds.chooseDisplay, viewport), "Choose display is outside the window");
-          action.click();
+        const clickAndWaitForStart = async button => {
+          const before = attempts.length;
+          button.click();
+          for (let i = 0; i < 100 && attempts.length === before; i++)
+            await new Promise(resolve => setTimeout(resolve, 40));
           await waitFor(".ss-launcher .session-start:not(:disabled)");
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          check(attempts.length === 2 && !attempts[0].choose_audio_source && attempts[1].choose_audio_source, "Expected exactly one explicit picker retry");
-          check(attempts.every(request => !request.microphone_only), "Capture switched to the microphone without a click");
-          check(!visible('.audio-privacy-actions button[title="Choose a display to capture its audio"]'), "A spent picker action remained visible");
-          if (stage === "microphone-recovery") {
-            const mic = await waitFor(".audio-privacy-actions button", el => el.textContent.trim() === "Use microphone only");
+          check(attempts.length === before + 1, "Expected exactly one session start per click");
+        };
+        try {
+          await clickAndWaitForStart(await waitFor(".ss-launcher .session-start:not(:disabled)"));
+          const [original] = attempts;
+          check(original && original.no_call === false && !("choose_audio_source" in original) && !("microphone_only" in original),
+            "Ordinary Start must request direct call audio and microphone without recovery flags");
+          check(!visible("button", el => /choose display/i.test(el.textContent)), "Audio setup offered display sharing");
+          if (stage === "direct-audio-start") {
+            check(!visible(".ss-launcher .audio-privacy-actions"), "Granted audio access showed repair actions");
+          } else {
+            const mic = await waitFor(".ss-launcher .audio-recovery-notice button", el => el.textContent.trim() === "Use microphone only");
             bounds.microphoneOnly = rect(mic);
             check(within(bounds.microphoneOnly, viewport), "The microphone recovery action is outside the window");
-            mic.click();
-            await Promise.race([microphoneStart, new Promise(resolve => setTimeout(resolve, 4000))]);
-            await waitFor(".ss-launcher .session-start:not(:disabled)");
-            check(attempts.length === 3, "Expected one microphone session start");
-            const recovery = attempts[2];
-            if (recovery) {
-              check(recovery.microphone_only === true && !recovery.choose_audio_source && recovery.no_call === false,
-                "The explicit microphone action sent an incorrect capture mode");
-              check(recovery.mode === attempts[0].mode && recovery.store_transcript === attempts[0].store_transcript,
-                "The microphone retry changed the meeting mode or transcript consent");
+            const details = mic.closest(".audio-privacy-actions").querySelector("details");
+            check(details && !details.open, "Repair instructions should start collapsed");
+            await clickAndWaitForStart(mic);
+            const recovery = attempts[1];
+            check(recovery?.microphone_only === true && !("choose_audio_source" in recovery), "Unexpected microphone recovery route");
+            if (original && recovery) {
+              const { microphone_only, ...rest } = recovery;
+              check(JSON.stringify(rest) === JSON.stringify(original), "Microphone recovery changed the original session choices");
             }
           }
+          check(settingsOpened === 0, "Opening a session must not open System Settings automatically");
           check(!document.body.innerText.includes("macos_audio_"), "Native permission marker appeared in the UI");
         } finally {
           bridge.invoke = invoke;

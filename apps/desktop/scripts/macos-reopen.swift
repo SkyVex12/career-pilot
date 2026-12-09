@@ -8,8 +8,8 @@ struct Failure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-func until(_ message: @autoclosure () -> String, _ condition: () -> Bool) throws {
-    let deadline = Date().addingTimeInterval(15)
+func until(_ message: @autoclosure () -> String, timeout: TimeInterval = 15, _ condition: () -> Bool) throws {
+    let deadline = Date().addingTimeInterval(timeout)
     while !condition() {
         if Date() >= deadline { throw Failure(message()) }
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
@@ -225,9 +225,64 @@ func check(_ url: URL) throws {
     print("Explicit Quit exited process \(pid)")
 }
 
+// Use the installed app's own WKWebView and native playback check under its real identity.
+func checkPackagedPlayback(_ url: URL) throws {
+    let env = ProcessInfo.processInfo.environment
+    guard env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted",
+          let bundle = Bundle(url: url), bundle.bundleIdentifier == "com.copilot.desktop",
+          NSRunningApplication.runningApplications(withBundleIdentifier: "com.copilot.desktop").isEmpty else {
+        throw Failure("Packaged playback requires a disposable Mac with no other CoRuby running.")
+    }
+    guard AXIsProcessTrusted() else {
+        print("::notice::Packaged playback unverified: the runner cannot operate the app's accessibility controls.")
+        return
+    }
+    let open = try launch(URL(fileURLWithPath: "/usr/bin/open"), [url.path])
+    open.waitUntilExit()
+    guard open.terminationStatus == 0 else { throw Failure("Launch Services could not open the installed app.") }
+    var instance: NSRunningApplication?
+    try until("Installed CoRuby did not open") {
+        instance = NSRunningApplication.runningApplications(withBundleIdentifier: "com.copilot.desktop")
+            .first { $0.bundleURL?.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }
+        return instance?.isFinishedLaunching == true
+    }
+    guard let running = instance else { throw Failure("The installed app exited.") }
+    defer { _ = running.terminate() }
+    let app = AXUIElementCreateApplication(running.processIdentifier)
+    AXUIElementSetMessagingTimeout(app, 0.5)
+    var playback: AXUIElement?
+    try until("The installed app did not expose its playback Test button") {
+        playback = webButton(app, name: "Plays a short tone on this device to check the app hears it")
+        return playback != nil
+    }
+    guard let button = playback, AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else {
+        throw Failure("Could not press the app's playback Test button.")
+    }
+    try until("The installed app produced no playback verdict", timeout: 65) {
+        webButton(app, name: "Session audio test: Ready") != nil ||
+        webButton(app, name: "Session audio test: Check device") != nil ||
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.SecurityAgent" ||
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.UserNotificationCenter"
+    }
+    if webButton(app, name: "Session audio test: Ready") != nil {
+        print("PACKAGED_AUDIO_VERIFIED: installed CoRuby heard playback after one press of Test.")
+    } else if webButton(app, name: "System audio settings") != nil ||
+                ["com.apple.SecurityAgent", "com.apple.UserNotificationCenter"].contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") {
+        print("::notice::Packaged playback unverified: macOS requires recording permission for the installed app on this runner.")
+    } else {
+        throw Failure("The installed app reported a playback failure.")
+    }
+}
+
 do {
-    guard CommandLine.arguments.count == 2 else { throw Failure("Expected the packaged .app path") }
-    try check(URL(fileURLWithPath: CommandLine.arguments[1]))
+    let args = Array(CommandLine.arguments.dropFirst())
+    if args.count == 2 && args[0] == "--playback" {
+        try checkPackagedPlayback(URL(fileURLWithPath: args[1], isDirectory: true))
+    } else if args.count == 1 {
+        try check(URL(fileURLWithPath: args[0]))
+    } else {
+        throw Failure("Expected [--playback] and the packaged .app path")
+    }
 } catch {
     print("macOS app lifecycle: \(error.localizedDescription)")
     exit(1)

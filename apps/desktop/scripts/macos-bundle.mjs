@@ -146,6 +146,39 @@ export function validateReceipt(receipt, directory, sourceSha) {
   return dmg;
 }
 
+function appleTool(executable, args) {
+  const result = spawnSync(executable, args, { encoding: "utf8" });
+  if (result.status !== 0) fail(result.stderr || result.error?.message || "Apple signature verification failed");
+  return [result.stdout, result.stderr].join("\n").trim();
+}
+
+// TCC remembers the designated requirement of the previously approved application.
+// Reject a different requirement even when another genuine Apple certificate signed the app.
+export function signedMacIdentity(apps, team, run = appleTool) {
+  if (!/^[A-Z0-9]{10}$/.test(team ?? "")) fail("A valid Apple Developer Team ID is required");
+  const id = "com.copilot.desktop";
+  const requirement = [
+    'identifier "' + id + '"', "anchor apple generic",
+    "certificate 1[field.1.2.840.113635.100.6.2.6] exists",
+    "certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+    'certificate leaf[subject.OU] = "' + team + '"',
+  ].join(" and ");
+  const requirements = new Set();
+  for (const app of apps) {
+    const bundleId = run("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", join(app, "Contents/Info.plist")]);
+    if (bundleId !== id) fail("The Mac bundle identifier changed");
+    run("/usr/bin/codesign", ["--verify", "--all-architectures", "--strict", "-R=" + requirement, app]);
+    for (const arch of ["x86_64", "arm64"]) {
+      const details = run("/usr/bin/codesign", ["--display", "--architecture", arch, "-r-", app]);
+      const declared = /^designated => (.+)$/m.exec(details)?.[1]?.trim();
+      if (!declared || /\bcdhash\b/i.test(declared)) fail("The Mac app lacks a stable designated requirement");
+      requirements.add(declared);
+    }
+  }
+  if (requirements.size !== 1) fail("Installer and updater must share one designated requirement on both architectures");
+  return team + "." + createHash("sha256").update([...requirements][0]).digest("hex");
+}
+
 function main(args) {
   const [command, ...rest] = args;
   const options = {};
@@ -161,6 +194,9 @@ function main(args) {
     mkdirSync(dirname(resolve(options.out)), { recursive: true });
     writeFileSync(options.out, JSON.stringify(receipt, null, 2) + "\n");
     console.log(`Verified ${app.images.length} Universal Mach-O image(s), macOS ${MINIMUM} or newer.`);
+  } else if (command === "identity") {
+    const identity = signedMacIdentity([options.app, options["update-app"]], process.env.APPLE_TEAM_ID);
+    writeFileSync(options.out, JSON.stringify({ identity, dmgSha256: digest(options.dmg), updaterSha256: digest(options.archive) }) + "\n");
   } else if (command === "preview") {
     const receipt = JSON.parse(readFileSync(join(options.artifacts, "verification.json"), "utf8"));
     const dmg = validateReceipt(receipt, options.artifacts, options.sha);

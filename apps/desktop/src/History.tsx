@@ -1,6 +1,6 @@
 // The selected workspace's past and active calls, including calls open on another device.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type AudioRecoveryMode, type LiveSession, type HistorySession, type WorkspaceRequestScope } from "./api";
+import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type LiveSession, type HistorySession, type WorkspaceRequestScope } from "./api";
 import { useCatalog } from "./Applications";
 import { sessionDateTime, useOnShow } from "./shared";
 import { InlineInterviewTitle } from "./InlineInterviewTitle";
@@ -53,7 +53,7 @@ export function History({
   running: boolean;
   /** That call's id. */
   liveId: string | null;
-  onOpenLive: (live: LiveSession, recovery?: AudioRecoveryMode) => Promise<void>;
+  onOpenLive: (live: LiveSession, microphoneOnly?: boolean) => Promise<void>;
   onSignIn?: () => void;
   workspaceScope?: WorkspaceRequestScope;
   focusMock?: { id: string; n: number } | null;

@@ -3,6 +3,7 @@ import { api, type AudioPrivacyKind, type MacAudioPermissions } from "./api";
 import { isMac } from "./platform";
 import { Banner, Button } from "./ui";
 import { Icon } from "./ui/Icon";
+import { NotificationOutlet } from "./ui/NotificationScope";
 import { useAudioPermissionRecovery } from "./useAudioPermissionRecovery";
 
 const panes = {
@@ -13,34 +14,28 @@ const panes = {
 /** Only a marker emitted by the native capture backend identifies a denied permission. */
 export function audioPermissionDetails(message: string) {
   const kinds = new Set<AudioPrivacyKind>();
-  const picker = /\bmacos_audio_picker:system_audio\b/.test(message);
-  const pickerDenied = /\bmacos_audio_picker:permission_failed\b/.test(message);
-  const pickerCaptureFailed = /\bmacos_audio_picker:capture_failed\b/.test(message);
-  const cancelled = /\bmacos_audio_picker:cancelled\b/.test(message);
-  if (pickerDenied) kinds.add("system_audio");
-  const text = message
-    .replace(/(?:audio device error:\s*)?\bmacos_audio_picker:(?:system_audio|permission_failed|capture_failed|cancelled)\b[:\t ]*/g, "")
+  // Older native builds also tagged their display-picker recovery on a real denial.
+  const legacyPicker = /\bmacos_audio_picker:(?:system_audio|permission_failed)\b/.test(message);
+  if (/\bmacos_audio_picker:permission_failed\b/.test(message)) kinds.add("system_audio");
+  const plain = message
+    .replace(/(?:audio device error:\s*)?\bmacos_audio_picker:\w+\b[:\t ]*/g, "")
     .replace(/(?:audio device error:\s*)?\bmacos_audio_permission:(microphone|system_audio)\b[:\t ]*/g, (_, kind: AudioPrivacyKind) => {
       kinds.add(kind);
       return "";
     }).trim();
-  const canUseMicrophoneOnly = !cancelled && !kinds.has("microphone") && (kinds.has("system_audio") || pickerCaptureFailed);
-  return {
-    text, kinds: [...kinds], cancelled, pickerDenied, canUseMicrophoneOnly,
-    canChooseAudioSource: canUseMicrophoneOnly && picker && !pickerDenied && !pickerCaptureFailed,
-  };
+  const systemDenied = kinds.has("system_audio");
+  const text = legacyPicker && systemDenied ? "macOS declined call audio for CoRuby." : plain;
+  return { text: kinds.size ? text.replace(/^Error:\s*/, "") : text, kinds: [...kinds], canUseMicrophoneOnly: systemDenied && !kinds.has("microphone") };
 }
 
-export function AudioPrivacyActions({ kinds, onSettingsOpened, onChooseAudioSource, onMicrophoneOnly, showRestoreHelp }: {
-  onChooseAudioSource?: () => void;
-  onMicrophoneOnly?: () => void;
+export function AudioPrivacyActions({ kinds, onSettingsOpened, onMicrophoneOnly }: {
   kinds: readonly AudioPrivacyKind[];
-  showRestoreHelp?: boolean;
   onSettingsOpened?: (kind: AudioPrivacyKind) => void;
+  onMicrophoneOnly?: () => void;
 }) {
   const [error, setError] = useState("");
   const micHint = useId();
-  if ((!kinds.length && !onMicrophoneOnly) || !isMac()) return null;
+  if (!kinds.length || !isMac()) return null;
   async function open(kind: AudioPrivacyKind) {
     setError("");
     try {
@@ -51,39 +46,47 @@ export function AudioPrivacyActions({ kinds, onSettingsOpened, onChooseAudioSour
     }
   }
   return <div className="audio-privacy-actions">
-    {onChooseAudioSource && <Button size="sm" title="Choose a display to capture its audio"
-      onClick={onChooseAudioSource}>Choose display…</Button>}
-    {onMicrophoneOnly && <Button size="sm" aria-describedby={micHint} onClick={onMicrophoneOnly}>Use microphone only</Button>}
-    {kinds.map(kind => <Button type="button" key={kind} size="sm" variant="link"
+    {kinds.map(kind => <Button type="button" key={kind} size="sm"
       title={`System Settings → Privacy & Security → ${panes[kind].pane}`}
       onClick={() => void open(kind)}>{panes[kind].label}</Button>)}
+    {onMicrophoneOnly && <Button size="sm" variant="link" aria-describedby={micHint} onClick={onMicrophoneOnly}>Use microphone only</Button>}
     {onMicrophoneOnly && <p id={micHint} className="ui-field-hint">Audio from other apps won’t be captured.</p>}
-    {showRestoreHelp && <details className="audio-restore-help">
-      <summary>Restore call audio</summary>
-      <ol>
-        <li>Quit CoRuby with ⌘Q.</li>
-        <li>In System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording, remove the Copilot Desktop entry.</li>
-        <li>Add <code>/Applications/Copilot Desktop.app</code> to the same list, enable it, then reopen the app.</li>
-      </ol>
-    </details>}
+    {kinds.includes("system_audio") && <RestoreCallAudio />}
     {error && <p role="alert" className="ui-field-error">{error}</p>}
   </div>;
 }
 
-export function AudioFailureBanner({ message, onPermissionCleared, onChooseAudioSource, onMicrophoneOnly, inlineWhenQuiet = false }: {
-  onChooseAudioSource?: () => void;
+function RestoreCallAudio() {
+  const [bundle, setBundle] = useState<MacAudioPermissions | null>(null);
+  const path = bundle?.app_path;
+  const temporaryCopy = bundle?.app_read_only === true || /\/AppTranslocation\/[a-f\d-]{36}\/d\//i.test(path ?? "");
+  return <details className="audio-restore-help" onToggle={event => {
+    if (event.currentTarget.open && !bundle) void api.getAudioPermissions().then(setBundle).catch(() => {});
+  }}>
+    <summary>Restore call audio</summary>
+    {temporaryCopy
+      ? <p>Quit CoRuby with ⌘Q. Copy the app to Applications, open it there, and enable the installed copy in recording settings.</p>
+      : <>
+        <p>Enable {path ? <code>{path}</code> : "the installed copy of Copilot Desktop"} in recording settings. Quit CoRuby with ⌘Q and reopen that copy.</p>
+        <p>If it is already enabled and capture still fails, remove its entry and add the same app again.</p>
+      </>}
+  </details>;
+}
+
+export function AudioFailureBanner({ message, onPermissionCleared, onMicrophoneOnly, inlineWhenQuiet = false }: {
   onMicrophoneOnly?: () => void;
   message: string;
   onPermissionCleared: () => void;
   inlineWhenQuiet?: boolean;
 }) {
-  const { text, kinds, canChooseAudioSource, canUseMicrophoneOnly, pickerDenied } = audioPermissionDetails(message);
+  const { text, kinds, canUseMicrophoneOnly } = audioPermissionDetails(message);
   const settingsOpened = useAudioPermissionRecovery(kinds, onPermissionCleared);
-  const microphoneAction = canUseMicrophoneOnly ? onMicrophoneOnly : undefined;
-  return <Banner tone="danger" inlineWhenQuiet={inlineWhenQuiet}
-    action={kinds.length || microphoneAction ? <AudioPrivacyActions kinds={kinds} onSettingsOpened={settingsOpened}
-      onChooseAudioSource={canChooseAudioSource ? onChooseAudioSource : undefined}
-      onMicrophoneOnly={microphoneAction} showRestoreHelp={pickerDenied} /> : undefined}>{text}</Banner>;
+  if (!kinds.length || !isMac()) return <Banner tone="danger" inlineWhenQuiet={inlineWhenQuiet}>{text}</Banner>;
+  return <NotificationOutlet.Provider value={null}>
+    <Banner tone="danger" className="audio-recovery-notice" inlineWhenQuiet
+      action={<AudioPrivacyActions kinds={kinds} onSettingsOpened={settingsOpened}
+        onMicrophoneOnly={canUseMicrophoneOnly ? onMicrophoneOnly : undefined} />}>{text}</Banner>
+  </NotificationOutlet.Provider>;
 }
 
 export function MacAudioAccessHint({ active = true }: { active?: boolean }) {
