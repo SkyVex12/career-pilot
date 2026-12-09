@@ -319,6 +319,33 @@
 .devices .ui-field + .ui-field {
   margin-top: 0;
 }
+.audio-access-notice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+}
+.audio-access-notice > .ui-symbol { margin-top: 2px; color: var(--warning); }
+.audio-access-notice strong { color: var(--text); font-weight: 600; }
+.audio-access-notice p { margin: 2px 0 0; }
+.audio-privacy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.audio-privacy-actions > .ui-btn { min-height: 24px; text-align: start; }
+.audio-privacy-actions > .ui-btn-link { padding-inline: 0; }
+.audio-privacy-actions .ui-btn-label { white-space: normal; overflow-wrap: anywhere; }
+.audio-privacy-actions > p { flex-basis: 100%; }
 .device-test {
   display: flex;
   flex-direction: column;

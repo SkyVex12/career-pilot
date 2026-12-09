@@ -29,6 +29,14 @@ pub enum CaptureError {
 }
 
 pub trait AudioSource: Send {
+    /// Detach user-selected output so it can remain open for an entire session.
+    fn take_session_output(&mut self) -> Option<Box<dyn AudioSource>> {
+        None
+    }
+    /// Restrict a candidate to microphone input before opening it alongside a selected stream.
+    fn use_microphone_only(&mut self) -> Result<(), CaptureError> {
+        Err(CaptureError::Other("This capture source cannot switch only the microphone.".into()))
+    }
     /// Start delivering packets; they may arrive in any size and from any thread.
     fn start(&mut self, tx: SyncSender<Packet>) -> Result<(), CaptureError>;
     fn stop(&mut self);

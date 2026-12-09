@@ -95,7 +95,7 @@ export function LiveNow({
 }: {
   running: boolean;
   liveId: string | null;
-  onOpen: (live: LiveSession) => Promise<void>;
+  onOpen: (live: LiveSession, chooseAudioSource?: boolean) => Promise<void>;
   onEnded?: () => void;
 }) {
   const { current } = useContext(ProfileContext);
@@ -104,7 +104,7 @@ export function LiveNow({
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [ending, setEnding] = useState<LiveSession | null>(null);
-  const [openError, setOpenError] = useState<string | null>(null);
+  const [openError, setOpenError] = useState<{ message: string; sessionId: string; profile: typeof current } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -119,19 +119,23 @@ export function LiveNow({
   }, [load, active]);
   usePolling(load, 10_000, active, { timeoutMs: Infinity });
 
-  if (live.length === 0 && openError) return <AudioFailureBanner message={openError} />;
+  const retrySession = openError?.profile === current ? live.find(session => session.id === openError?.sessionId) : undefined;
+  if (live.length === 0 && openError) return <AudioFailureBanner message={openError.message} onPermissionCleared={() => setOpenError(null)} />;
   if (live.length === 0) return message ? <Banner tone="success">{message}</Banner> : null;
 
-  const open = async (l: LiveSession) => {
+  const open = async (l: LiveSession, chooseAudioSource = false) => {
+    if (running || busy !== null) return;
     setBusy(l.id);
     setOpenError(null);
     setMessage(null);
     try {
-      await onOpen(l);
+      if (chooseAudioSource) await onOpen(l, true);
+      else await onOpen(l);
     } catch (e) {
       const error = String(e);
-      if (audioPermissionDetails(error).kinds.length) setOpenError(error);
-      else setMessage(error);
+      const { kinds, cancelled } = audioPermissionDetails(error);
+      if (kinds.length) setOpenError({ message: error, sessionId: l.id, profile: current });
+      else if (!cancelled) setMessage(error);
       setBusy(null);
     }
   };
@@ -173,7 +177,8 @@ export function LiveNow({
           </Banner>
         );
       })}
-      {openError && <AudioFailureBanner message={openError} />}
+      {openError && <AudioFailureBanner message={openError.message} onPermissionCleared={() => setOpenError(null)}
+        onChooseAudioSource={retrySession && !running && !retrySession.no_call ? () => void open(retrySession, true) : undefined} />}
       {message && <p className="ui-field-hint">{message}</p>}
       <ConfirmDialog
         open={ending !== null}

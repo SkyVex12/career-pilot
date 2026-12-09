@@ -162,3 +162,100 @@ fn microphone_frames_keep_a_contiguous_capture_clock_across_a_device_switch() {
         }
     }
 }
+
+struct SeparateDevices {
+    microphone: Device,
+    system: Option<Device>,
+}
+
+impl AudioSource for SeparateDevices {
+    fn take_session_output(&mut self) -> Option<Box<dyn AudioSource>> {
+        self.system.take().map(|device| Box::new(device) as Box<dyn AudioSource>)
+    }
+    fn use_microphone_only(&mut self) -> Result<(), CaptureError> {
+        self.system = None;
+        Ok(())
+    }
+    fn start(&mut self, tx: SyncSender<Packet>) -> Result<(), CaptureError> {
+        assert!(self.system.is_none(), "a combined replacement would reopen the system mix");
+        self.microphone.start(tx)
+    }
+    fn stop(&mut self) {
+        self.microphone.stop();
+    }
+}
+
+#[test]
+fn canceling_the_initial_display_selection_never_opens_the_microphone() {
+    let (respond, selection) = channel();
+    respond.send(false).unwrap();
+    let (mic_started, mic_requests) = channel();
+    let mic = Device { started: mic_started, ready: None, stopped: Arc::new(AtomicBool::new(false)) };
+    let (system_started, system_requests) = channel();
+    let system =
+        Device { started: system_started, ready: Some(selection), stopped: Arc::new(AtomicBool::new(false)) };
+    let combined = SeparateDevices { microphone: mic, system: Some(system) };
+    let (record, _ticks) = channel();
+    let vad = || ChannelVad::new(Box::new(Probability(0.0)), VadParams::default());
+    let pipeline = Pipeline::new(Box::new(Probe(1, record)), vad(), vad());
+    assert!(matches!(AudioThread::start(Box::new(combined), pipeline, |_| {}), Err(CaptureError::Device(_))));
+    assert!(system_requests.try_recv().is_ok());
+    assert!(mic_requests.try_recv().is_err());
+}
+
+#[test]
+fn an_authorized_output_continues_across_successful_and_failed_microphone_changes() {
+    let device = |ready| {
+        let (started, packets) = channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        (Device { started, ready, stopped: stopped.clone() }, packets, stopped)
+    };
+    let (microphone, old_mic, old_stopped) = device(None);
+    let (system, output, output_stopped) = device(None);
+    let combined = SeparateDevices { microphone, system: Some(system) };
+    let (tx, ticks) = channel();
+    let vad = || ChannelVad::new(Box::new(Probability(0.0)), VadParams::default());
+    let pipeline = Pipeline::new(Box::new(Probe(1, tx)), vad(), vad());
+    let mut audio = AudioThread::start(Box::new(combined), pipeline, |_| {}).unwrap();
+    assert!(audio.has_session_output());
+    let mic_packets = old_mic.recv_timeout(TIMEOUT).unwrap();
+    let chosen = output.recv_timeout(TIMEOUT).unwrap();
+    let (unsupported, unopened, _) = device(None);
+    assert!(RunningSource::prepare_replacement(Box::new(unsupported), true).is_err());
+    assert!(unopened.try_recv().is_err());
+
+    // The selected stream and microphone retain independent clocks and FIFOs. Observe
+    // each route before supplying the other: they need not play a marker on the same tick.
+    let confirm_routes = |mic: &SyncSender<Packet>, marker: f32| {
+        chosen.send(Packet::Them(vec![marker; 8 * TICK_SAMPLES])).unwrap();
+        wait_matching(&ticks, |(_, system, _)| system == marker);
+        mic.send(Packet::Me(vec![-marker; 8 * TICK_SAMPLES])).unwrap();
+        wait_matching(&ticks, |(_, _, mic)| mic == -marker);
+    };
+    for (success, marker) in [(false, 0.125), (true, 0.25)] {
+        let (proceed, ready) = channel();
+        let (microphone, incoming, _) = device(Some(ready));
+        let (other, unselected, _) = device(None);
+        let candidate = SeparateDevices { microphone, system: Some(other) };
+        let keep = audio.has_session_output();
+        let opening =
+            std::thread::spawn(move || RunningSource::prepare_replacement(Box::new(candidate), keep));
+        let new_mic = incoming.recv_timeout(TIMEOUT).unwrap();
+        // The original routes still deliver samples while the new mic is opening.
+        confirm_routes(&mic_packets, marker);
+        proceed.send(success).unwrap();
+        let prepared = opening.join().unwrap();
+        assert!(unselected.try_recv().is_err());
+        if success {
+            drop(audio.reconfigure(Some(prepared.unwrap()), None).unwrap());
+            assert!(old_stopped.load(Ordering::SeqCst));
+            confirm_routes(&new_mic, 0.5);
+        } else {
+            assert!(matches!(prepared, Err(CaptureError::Device(_))));
+            assert!(!old_stopped.load(Ordering::SeqCst));
+        }
+        assert!(!output_stopped.load(Ordering::SeqCst));
+    }
+    audio.stop();
+    assert!(output_stopped.load(Ordering::SeqCst));
+}

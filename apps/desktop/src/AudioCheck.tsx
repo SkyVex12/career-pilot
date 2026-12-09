@@ -7,6 +7,7 @@ import { type CheckState, meterFill, partLevel, partLine, partVerdict } from "./
 import { Button, Tooltip } from "./ui";
 import { audioPermissionDetails, AudioPrivacyActions } from "./MacAudioPermissions";
 import { isMac } from "./platform";
+import { useAudioPermissionRecovery } from "./useAudioPermissionRecovery";
 
 export function DeviceTest({
   part,
@@ -46,19 +47,21 @@ export function DeviceTest({
     if (!runningRef.current) setCheck({ state: "idle" });
   }, [micDevice, outputDevice]);
 
-  const run = async () => {
+  const run = async (chooseAudioSource = false) => {
+    if (disabled || runningRef.current) return;
     runningRef.current = true;
     setCheck({ state: "running", meter: null });
     try {
-      const result = await api.audioCheck(micDevice, outputDevice, part);
-      setCheck({ state: "done", result });
+      const result = await api.audioCheck(micDevice, outputDevice, part, chooseAudioSource);
+      setCheck(audioPermissionDetails(partVerdict(part, result).message).cancelled ? { state: "idle" } : { state: "done", result });
     } catch (e) {
-      setCheck({ state: "failed", message: String(e) });
+      setCheck(audioPermissionDetails(String(e)).cancelled ? { state: "idle" } : { state: "failed", message: String(e) });
     } finally {
       runningRef.current = false;
     }
   };
-  const { text: line, kinds } = audioPermissionDetails(partLine(part, check));
+  const { text: line, kinds, canChooseAudioSource } = audioPermissionDetails(partLine(part, check));
+  const settingsOpened = useAudioPermissionRecovery(kinds, () => setCheck({ state: "idle" }));
   const ok = check.state === "done" ? partVerdict(part, check.result).ok : null;
   const tone = ok === true ? "is-ok" : ok === false || check.state === "failed" ? "is-bad" : "";
   const status = running ? (part === "mic" ? "Speak now" : "Listening…") : ok === true ? "Ready" : line ? "Check device" : null;
@@ -72,7 +75,7 @@ export function DeviceTest({
         <div className="device-control">{children}</div>
         <Button
           size="md"
-          onClick={run}
+          onClick={() => void run()}
           disabled={disabled}
           loading={running}
           title={part === "mic" ? "Speak for 3 seconds to check this microphone" : "Plays a short tone on this device to check the app hears it"}
@@ -93,7 +96,8 @@ export function DeviceTest({
           </p>
         )}
       </div>
-      <AudioPrivacyActions kinds={kinds} />
+      <AudioPrivacyActions kinds={kinds} onSettingsOpened={settingsOpened}
+        onChooseAudioSource={part === "call" && canChooseAudioSource && !disabled ? () => void run(true) : undefined} />
       {disabled && disabledNote && <p className="ui-field-hint">{disabledNote}</p>}
     </div>
   );

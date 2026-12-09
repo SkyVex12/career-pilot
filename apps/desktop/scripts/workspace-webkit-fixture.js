@@ -16,6 +16,7 @@
   const responses = {
     "/profiles": { items: [{ id: account, name: "Fixture User", me: true, career_os_user_id: null }] },
     "/career-os/connection": { connected: true, available: true, account_type: "user" },
+    "/profile/call-preferences": { spoken_language: "en" },
     "/applications": { applications: [] }, "/interviews": { interviews: [] },
     "/employers": { employers: [] }, "/sessions/live": { sessions: [] },
     "/sessions": { sessions: [], next_before: null }, "/resumes": { base: null, versions: [] },
@@ -87,6 +88,32 @@
       if (stage === "session") {
         (await waitFor(".guided-tour-skip")).click();
         await waitFor(".ss-launcher .ss-footer");
+      }
+      if (stage === "audio-source") {
+        const bridge = window.__TAURI_INTERNALS__;
+        const invoke = bridge.invoke;
+        const attempts = [];
+        bridge.invoke = async (command, args) => {
+          if (command !== "start_session") return invoke(command, args);
+          const choose = args.request.choose_audio_source === true;
+          attempts.push(choose);
+          if (choose) throw new Error("macos_audio_picker:cancelled Audio source selection canceled.");
+          throw new Error("macos_audio_permission:system_audio macos_audio_picker:system_audio Choose a display to share its audio.");
+        };
+        try {
+          (await waitFor(".ss-launcher .session-start:not(:disabled)")).click();
+          const action = await waitFor('.audio-privacy-actions button[title="Choose a display to capture its audio"]');
+          bounds.chooseDisplay = rect(action);
+          check(within(bounds.chooseDisplay, viewport), "Choose display is outside the window");
+          action.click();
+          await waitFor(".ss-launcher .session-start:not(:disabled)");
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          check(attempts.join() === "false,true", "Expected exactly one explicit picker retry");
+          check(!visible('.audio-privacy-actions button[title="Choose a display to capture its audio"]'), "Canceled selection left a stale retry action");
+          check(!document.body.innerText.includes("macos_audio_"), "Native permission marker appeared in the UI");
+        } finally {
+          bridge.invoke = invoke;
+        }
       }
       if (stage === "audio") {
         document.documentElement.style.setProperty("--app-text-scale", "2");
