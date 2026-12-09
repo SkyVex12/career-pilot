@@ -150,8 +150,6 @@ fn defer_login_retry(error: &AuthError, elapsed: Duration) -> bool {
     matches!(error, AuthError::InteractionRequired) || elapsed < LOGIN_LOOKUP_RETRY
 }
 
-/// Settings and provider selection share the display identity. An actual token
-/// refresh still obtains the credential from the OS.
 type RotationObserver = fn(&str, &str);
 static ROTATION_OBSERVER: std::sync::OnceLock<RotationObserver> = std::sync::OnceLock::new();
 /// Observe only hashed login fingerprints to keep account-local files usable across token rotation.
@@ -159,6 +157,8 @@ pub fn observe_login_rotations(observer: RotationObserver) {
     let _ = ROTATION_OBSERVER.set(observer);
 }
 
+/// Settings and provider selection share the display identity. An actual token
+/// refresh still obtains the credential from the OS.
 pub(crate) struct StoredLogin {
     store: Arc<dyn SecretStore>,
     pub(crate) key: String,

@@ -608,8 +608,6 @@ fn api_error(app: &AppHandle, e: ApiError) -> String {
         outdated(app, &format!("the API needs {min_version} or newer"));
     }
     if let ApiError::Network(_) = &e {
-        support_reports::recorder()
-            .code(support_reports::Code::Network(support_reports::Network::RequestFailed));
         app.state::<AppState>().forget_server();
     }
     e.to_string()
@@ -1055,6 +1053,13 @@ async fn api_call(
     // The Session screen polls the live calls every ten seconds, and the invites to someone
     // else's call (guest seats); that alone does not keep or start the VM (copilotctl idle
     // ignores both too).
+    let diagnostics = support_reports::recorder();
+    let failure = |error: ApiError| {
+        if matches!(&error, ApiError::Network(_)) {
+            diagnostics.code(support_reports::Code::Network(support_reports::Network::RequestFailed));
+        }
+        api_error(&app, error)
+    };
     let is_read = method.eq_ignore_ascii_case("GET");
     let wake = wake.unwrap_or(!(is_read && (path == "/sessions/live" || path == "/seats")));
     if account_scope.is_some() && workspace_scope.is_some() {
@@ -1095,14 +1100,14 @@ async fn api_call(
         if profile_write {
             let _ = app.emit("copilot://data-changed", &path);
         }
-        return result.map_err(|e| api_error(&app, e));
+        return result.map_err(failure);
     }
     if !is_read {
         state.data_cache.invalidate(&path);
         let result = state.api(&app, wake).await?.call(&method, &path, body.as_ref()).await;
         state.data_cache.invalidate(&path);
         let _ = app.emit("copilot://data-changed", &path);
-        return result.map_err(|e| api_error(&app, e));
+        return result.map_err(failure);
     }
     let context = state.data_cache.context();
     let (origin, profile) = {
@@ -1159,7 +1164,7 @@ async fn api_call(
             native.startup_credits.record(revision, native.secrets.as_ref(), &origin, &login, &result);
         }
     }
-    result.map_err(|e| api_error(&app, e))
+    result.map_err(failure)
 }
 
 /// A resume, job description or interview document from the UI. The raw body contains the file

@@ -47,6 +47,7 @@ pub fn setup(root: PathBuf) {
                 2 => Audio::StreamConfigurationFailed,
                 3 => Audio::StreamStartFailed,
                 4 => Audio::StreamStopped,
+                5 => Audio::MicrophoneDenied,
                 _ => return,
             };
             let mut event = Event::new(Code::Audio(stage));

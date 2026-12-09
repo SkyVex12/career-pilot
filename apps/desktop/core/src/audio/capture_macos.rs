@@ -273,10 +273,11 @@ mod native {
             system_audio: bool,
             tx: SyncSender<Packet>,
             errors: Arc<Mutex<Option<String>>>,
+            diagnostics: Option<SupportRecorder>,
         ) -> Result<Self, CaptureError> {
             let uid = microphone.map(uid).transpose()?;
             let mut callbacks = Box::new(Callbacks {
-                diagnostics: SUPPORT.get().map(|factory| factory()),
+                diagnostics,
                 microphone: Mutex::new(Frames::new(tx.clone(), true)),
                 system: Mutex::new(Frames::new(tx, false)),
                 errors,
@@ -368,6 +369,7 @@ mod native {
             self.stop();
             let (mic, output, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
             let changed_output = self.changed_output;
+            let diagnostics = SUPPORT.get().map(|factory| factory());
             let (microphone, system_audio) = (self.microphone, self.system_audio);
             if let Ok(mut slot) = errors.lock() {
                 *slot = None;
@@ -381,7 +383,15 @@ mod native {
                         // Some configurations hide the input list while mic access is off.
                         // Resolve consent on this explicit capture action before enumerating devices.
                         if microphone {
-                            request_microphone()?;
+                            request_microphone().inspect_err(|_| {
+                                if let Some(record) = diagnostics.as_ref() {
+                                    // SAFETY: these scalar preflights never request consent.
+                                    let mic = unsafe { copilot_audio_microphone_authorization() };
+                                    if matches!(mic, 1 | 2) {
+                                        record(5, 0, 0, mic, unsafe { copilot_audio_system_preflight() });
+                                    }
+                                }
+                            })?;
                         }
                         // Output still identifies playback/tone routing. SCK captures the
                         // system mix rather than a single physical output's loopback.
@@ -393,7 +403,7 @@ mod native {
                         } else {
                             None
                         };
-                        NativeCapture::start(mic.as_ref(), system_audio, tx, errors)
+                        NativeCapture::start(mic.as_ref(), system_audio, tx, errors, diagnostics)
                     })();
                     match capture {
                         Ok(capture) => {
