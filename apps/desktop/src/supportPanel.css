@@ -1,0 +1,151 @@
+/* The launcher uses the trailing footer cell, where it stays clear of session controls. */
+.support-launcher {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  pointer-events: auto;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border));
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: pointer;
+}
+.support-launcher:hover, .support-launcher[data-state="open"] { border-color: var(--accent); }
+.support-launcher:focus-visible, .support-panel :is(button, a):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+body:has(.workspace-version .support-launcher):not(:has(.shell-content:not([hidden]) .session-window)) .ui-toast-viewport {
+  bottom: 44px;
+  max-height: calc(100vh - 60px);
+}
+.ui-dialog.support-panel {
+  position: fixed;
+  inset: auto max(12px, env(safe-area-inset-right)) max(44px, env(safe-area-inset-bottom)) auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  width: min(350px, calc(100vw - 24px));
+  min-width: 0;
+  max-height: calc(100vh - 60px);
+  max-height: calc(100dvh - 60px);
+  margin: 0;
+  padding: 0;
+  transform: none;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-2);
+}
+.ui-scrim.support-scrim { background: rgb(12 13 18 / .26); }
+.support-header {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 10px;
+  min-height: 48px;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--border);
+}
+.support-header h2 { flex: 1; margin: 0; font-size: 16px; line-height: 1.25; font-weight: 650; }
+.support-symbol {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 9px;
+}
+.support-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 13px;
+}
+.support-body > * { flex: none; }
+.support-report {
+  display: grid;
+  justify-items: start;
+  gap: 7px;
+  padding: 13px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.support-report h3 { margin: 0; font-size: 14px; line-height: 1.4; }
+.support-report p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-2); }
+.support-report .ui-btn { margin-top: 2px; min-height: 31px; }
+.support-report .support-sent { display: flex; align-items: center; gap: 7px; color: var(--success); font-weight: 650; }
+.support-progress, .support-progress progress { display: block; width: 100%; }
+.support-progress progress { height: 5px; accent-color: var(--accent); }
+.support-another {
+  padding: 4px 0;
+  color: var(--text-2);
+  background: transparent;
+  border: 0;
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.support-resources { display: grid; }
+.support-resource {
+  display: grid;
+  grid-template-columns: 18px minmax(0,1fr) 14px;
+  align-items: center;
+  gap: 9px;
+  min-height: 36px;
+  width: 100%;
+  padding: 6px 8px;
+  text-align: start;
+  text-decoration: none;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.support-resource:is(:hover, :focus-visible), .support-copy:hover { background: var(--surface-2); }
+.support-resource svg { color: var(--text-2); }
+.support-resource small { display: block; color: var(--text-3); font-size: 11px; line-height: 1.45; }
+.support-id {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 7px;
+  width: 100%;
+  color: var(--text-2);
+}
+.support-body > .support-id { padding: 10px 8px 1px; border-top: 1px solid var(--border); }
+.support-id span, .support-id small { display: block; font-size: 11px; line-height: 1.4; color: var(--text-3); }
+.support-id small { grid-column: 1 / -1; }
+.support-id code { font-size: 12px; overflow-wrap: anywhere; user-select: all; }
+.support-copy {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--text-2);
+  background: transparent;
+  cursor: pointer;
+}
+.support-panel p.support-error { margin: 0; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+@media (max-height: 410px) {
+  .ui-dialog.support-panel { bottom: 8px; max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); }
+}

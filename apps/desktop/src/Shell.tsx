@@ -169,6 +169,7 @@ export function Shell({
   showDebug,
   pending,
   onWindowActionsChanged,
+  support,
   children,
 }: {
   tab: Tab;
@@ -188,6 +189,7 @@ export function Shell({
   pending?: number;
   /** Native page navigation restores compact bounds through the mounted call screen. */
   onWindowActionsChanged?: (actions: WorkspaceWindowActions | null) => void;
+  support?: ReactNode;
   children: ReactNode;
 }) {
   useCardWindow();
@@ -336,6 +338,7 @@ export function Shell({
                 void invoke<void>("open_xruby_website").catch(error => setWindowError(String(error)));
               }}>xruby</a>
             </span>
+            {support}
           </footer>
         </div>
       </main>

@@ -44,6 +44,7 @@ fn main() {
         "CoreMedia",
         "CoreGraphics",
         "ScreenCaptureKit",
+        "Security",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

@@ -427,7 +427,18 @@ pub mod updater {
                 if *cur == state {
                     return;
                 }
+                use crate::support_reports::{Code, Updater, recorder};
+                let failure = match (&*cur, &state) {
+                    (_, UpdateState::CheckFailed { .. }) => Some(Updater::Check),
+                    (UpdateState::Installing { .. }, UpdateState::Failed { .. }) => Some(Updater::Install),
+                    (_, UpdateState::Failed { .. }) => Some(Updater::Download),
+                    _ => None,
+                };
                 *cur = state.clone();
+                drop(cur);
+                if let Some(failure) = failure {
+                    recorder().code(Code::Updater(failure));
+                }
             }
             let _ = app.emit(EVENT, state);
         }

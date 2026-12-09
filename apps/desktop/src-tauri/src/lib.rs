@@ -43,6 +43,7 @@ mod shots;
 mod shutdown;
 mod startup_credits;
 mod stealth;
+mod support_reports;
 mod voice;
 mod window_drag;
 mod window_visibility;
@@ -402,6 +403,7 @@ impl AppState {
     }
 
     fn publish_login_change(&self, revision: u64) -> LoginChange<'_> {
+        support_reports::bind(None, "", None);
         work_connector::login_changing(self);
         calendar_reminders::clear(&self.handle);
         #[cfg(windows)]
@@ -715,6 +717,7 @@ fn settings_view(app: &AppHandle, state: &AppState, scope: Option<u64>) -> Setti
         Environment::Local if dev_token_set => state.dev_tokens.stored_login_id(),
         Environment::Local => None,
     };
+    support_reports::bind(scope, api, login.as_deref());
     let last_known_credits =
         login.and_then(|id| state.startup_credits.load(state.secrets.as_ref(), api, &id));
     let warnings = [gateway, api].into_iter().filter_map(insecure_url_warning).collect();
@@ -889,7 +892,20 @@ fn run_audio_check(
     let mut source = DeviceSource::for_check(mic, output.clone(), !speak.is_zero(), play);
     #[cfg(not(target_os = "macos"))]
     let mut source = DeviceSource::new(mic, output.clone());
-    source.start(tx).map_err(|e| e.to_string())?;
+    let diagnostics = support_reports::recorder();
+    source.start(tx).map_err(|error| {
+        use copilot_client::audio::source::CaptureError;
+        use support_reports::{Audio, Code};
+        let kind = match &error {
+            CaptureError::NoDevice(_) => Audio::DeviceUnavailable,
+            CaptureError::Device(message) if message.contains("macos_audio_permission:microphone") => {
+                Audio::MicrophoneDenied
+            }
+            _ => Audio::CheckFailed,
+        };
+        diagnostics.code(Code::Audio(kind));
+        error.to_string()
+    })?;
     let mut result = check::Check::new();
     let started = Instant::now();
     let tone_ms = if play {
@@ -1037,6 +1053,13 @@ async fn api_call(
     // The Session screen polls the live calls every ten seconds, and the invites to someone
     // else's call (guest seats); that alone does not keep or start the VM (copilotctl idle
     // ignores both too).
+    let diagnostics = support_reports::recorder();
+    let failure = |error: ApiError| {
+        if matches!(&error, ApiError::Network(_)) {
+            diagnostics.code(support_reports::Code::Network(support_reports::Network::RequestFailed));
+        }
+        api_error(&app, error)
+    };
     let is_read = method.eq_ignore_ascii_case("GET");
     let wake = wake.unwrap_or(!(is_read && (path == "/sessions/live" || path == "/seats")));
     if account_scope.is_some() && workspace_scope.is_some() {
@@ -1077,14 +1100,14 @@ async fn api_call(
         if profile_write {
             let _ = app.emit("copilot://data-changed", &path);
         }
-        return result.map_err(|e| api_error(&app, e));
+        return result.map_err(failure);
     }
     if !is_read {
         state.data_cache.invalidate(&path);
         let result = state.api(&app, wake).await?.call(&method, &path, body.as_ref()).await;
         state.data_cache.invalidate(&path);
         let _ = app.emit("copilot://data-changed", &path);
-        return result.map_err(|e| api_error(&app, e));
+        return result.map_err(failure);
     }
     let context = state.data_cache.context();
     let (origin, profile) = {
@@ -1141,7 +1164,7 @@ async fn api_call(
             native.startup_credits.record(revision, native.secrets.as_ref(), &origin, &login, &result);
         }
     }
-    result.map_err(|e| api_error(&app, e))
+    result.map_err(failure)
 }
 
 /// A resume, job description or interview document from the UI. The raw body contains the file
@@ -1547,7 +1570,10 @@ const CAREER_OS_REQUIRED: &str = "Please link your HubRuby account to use this a
 
 #[tauri::command]
 async fn start_session(app: AppHandle, state: State<'_, AppState>, request: StartRequest) -> Res<()> {
-    launch(app, state, request, None).await
+    let diagnostics = support_reports::recorder();
+    launch(app, state, request, None).await.inspect_err(|_| {
+        diagnostics.code(support_reports::Code::Session(support_reports::Session::StartFailed))
+    })
 }
 
 /// "Open" on the profile's running call (Session and History, "Live now"; GET /sessions/live):
@@ -1599,7 +1625,10 @@ async fn open_session(app: AppHandle, state: State<'_, AppState>, request: OpenR
         no_call: request.no_call,
         microphone_only: request.microphone_only,
     };
-    launch(app, state, start, Some(adopt)).await
+    let diagnostics = support_reports::recorder();
+    launch(app, state, start, Some(adopt)).await.inspect_err(|_| {
+        diagnostics.code(support_reports::Code::Session(support_reports::Session::ResumeFailed))
+    })
 }
 
 /// "End" on the profile's running call: this app's own live call ends as usual; any other is
@@ -1732,9 +1761,18 @@ async fn launch(
         let app = app.clone();
         let history = state.history.clone();
         let delivery = state.event_delivery.clone();
+        let diagnostics = support_reports::recorder();
         Arc::new(move |event: UiEvent| {
             if history.lock().unwrap().epoch() != epoch {
                 return;
+            }
+            match &event {
+                UiEvent::Connection { state: ConnectionState::Reconnecting { .. } } => {
+                    diagnostics.code(support_reports::Code::Network(support_reports::Network::Reconnecting))
+                }
+                UiEvent::Closed { code, .. } if !matches!(code, Some(1000 | 4410)) => diagnostics
+                    .code(support_reports::Code::Network(support_reports::Network::ConnectionClosed)),
+                _ => {}
             }
             #[cfg(windows)]
             if let Some(sid) = feedback.lock().unwrap().observe(&event) {
@@ -2901,6 +2939,7 @@ pub fn run() {
                     let _ = secrets.delete(OLD_RECORDING_KEY);
                 });
             }
+            support_reports::setup(app.path().app_local_data_dir()?.join("support-journal-v1"));
             app.manage(work_connector::WorkConnector::default());
             app.manage(work_connector::direct::LocalJobs::default());
             app.manage(workspace_window::WorkspaceWindowState::default());
@@ -3047,6 +3086,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            support_reports::record_ui_diagnostic,
+            support_reports::send_support_report,
             work_connector::work_connector_status,
             work_connector::work_connector_local,
             work_connector::direct::work_connector_local_ask,

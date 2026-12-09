@@ -152,6 +152,32 @@
         const selector = { agents: ".agents-workspace [role=tablist]", history: '[data-tour="history-filters"]', settings: "[data-tour-replay]" }[stage];
         await waitFor('.desktop-workspace[data-page="' + stage + '"] ' + selector);
       }
+      if (stage === "support") {
+        const launcher = await waitFor('button[aria-label="Open Support"]');
+        launcher.click();
+        const panel = await waitFor(".support-panel[role=dialog]");
+        const box = bounds.support = rect(panel);
+        check(within(box, viewport), "The Support panel is clipped");
+        check(within(rect(launcher), viewport), "The Support button is clipped");
+        const send = await waitFor(".support-panel button", el => el.textContent.trim() === "Send error logs");
+        let submits = 0;
+        const bridge = window.__TAURI_INTERNALS__;
+        const invoke = bridge.invoke;
+        bridge.invoke = async (command, args) => {
+          if (command !== "send_support_report") return invoke(command, args);
+          submits++;
+          check(args.accountScope === settingsView.account_scope, "Support attempted to send for another account");
+          return { account_scope: settingsView.account_scope, report_id: "87a54a13-7c7c-46c6-b96c-72d73d70132b" };
+        };
+        try {
+          send.click();
+          await waitFor('.support-panel button[aria-label="Copy report id"]');
+          check(submits === 1, "One click must submit exactly one diagnostic report");
+          check(panel.textContent.includes("87a54a13-7c7c-46c6-b96c-72d73d70132b"), "Server receipt is missing");
+        } finally {
+          bridge.invoke = invoke;
+        }
+      }
       if (stage === "account") {
         (await waitFor(".rd-account-trigger")).click();
         await waitFor(".ui-menu [role=menuitem]");
