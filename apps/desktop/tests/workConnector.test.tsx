@@ -85,7 +85,8 @@ describe("work laptop connection", () => {
     page.rerender(<WorkConnectorAsk accountScope="19" requestedQuestion={{ ...card, requestKey: "explicitly resend" }} />);
     await waitFor(() => expect(askRemote).toHaveBeenCalledTimes(2));
     expect(askRemote.mock.calls[1][1]).not.toBe(card.id);
-    expect(askRemote.mock.calls[1][4]).toBeUndefined();
+    expect(askRemote.mock.calls[1][4]).toEqual({ parent_id: askRemote.mock.calls[0][1],
+      history: [{ question: "New shared question", answer: "Shared answer" }] });
   });
 
   it("offers the native folder before the remote list returns and keeps direct delivery when the relay later reports offline", async () => {

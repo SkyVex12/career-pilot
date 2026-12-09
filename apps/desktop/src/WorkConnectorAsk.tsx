@@ -8,7 +8,8 @@ import { ProjectChatComposer, entryQuestion, evidenceQuestion, summaryQuestion }
 import { ProjectChatUsage, reportedLimits } from "./ProjectChatUsage";
 import { ProjectChatRecovery, chatFailure } from "./ProjectChatFailure";
 import { ProjectChatDelivery, ProjectChatTurn } from "./ProjectChatTurn";
-import { createProjectChat, pendingTurn, type ChatTurn } from "./projectChatSession";
+import { createProjectChat, pendingTurn, projectChatRoute, type ChatTurn } from "./projectChatSession";
+import { followupContext } from "./projectChatContext";
 import { Button, ConfirmDialog, IconButton } from "./ui";
 import { Icon } from "./ui/Icon";
 import {
@@ -55,6 +56,25 @@ export function WorkConnectorAsk(props: WorkConnectorAskProps) {
   return <WorkConnectorQuestions key={JSON.stringify([props.accountScope, props.profile, props.sessionId, props.standaloneId])} {...props} />;
 }
 
+function projectTurns(turns: ChatTurn[], id: string, local: boolean) {
+  return turns.filter(turn => turn.connector.id === id && !!turn.connector.local === local);
+}
+
+function latestInThread(turns: ChatTurn[], threadId?: string) {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].threadId === threadId) return turns[i];
+  }
+}
+
+function completedParent(turns: ChatTurn[], focus: ChatTurn | undefined, destination: ChatDestination) {
+  if (!focus || (destination === "server" && focus.destination !== "server")) return null;
+  // A pending or failed follow-up can still share its completed parent. A new
+  // root has no parent, so this never crosses an explicit new conversation.
+  const parent = focus.response?.status === "completed" ? focus : turns.find(turn => turn.jobId === focus.options?.parent_id);
+  return parent?.response?.status === "completed" && !parent.error && parent.response.answer?.trim()
+    && (destination !== "server" || parent.destination === "server") ? parent : null;
+}
+
 function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScopeMismatch, pairedConnectorId, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion }: WorkConnectorAskProps) {
   const storage = useProjectChatStorage(accountScope ? { accountScope, profile } : undefined);
   const [saveFailed, setSaveFailed] = useState<ChatDestination | null>(null);
@@ -62,7 +82,7 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     ? createProjectChatWriter({ accountScope, profile }, sessionId, setSaveFailed, standaloneId) : undefined);
   const [store] = useState(() => createProjectChat(accountScope, sessionId, profile, history?.record));
   useEffect(() => history?.connect(), [history]);
-  const { turns, preferences } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const { turns, preferences, threads } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   useEffect(store.connect, [store]);
   const { project: selectedId, automatic } = preferences;
   const [remoteProjects, setRemoteProjects] = useState<WorkConnector[]>([]);
@@ -84,14 +104,14 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
   const [usageOpen, setUsageOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<WorkConnector | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [replyFocus, setReplyFocus] = useState<{ project: string; key: string | null } | null>(null);
+  const [replyFocus, setReplyFocus] = useState<{ route: string; threadId?: string; key: string | null } | null>(null);
   const removed = useRef(new Set<string>());
   const seenCandidates = useRef(new Set<string>());
   const handledRequest = useRef<string | undefined>(undefined);
   const composer = useRef<HTMLTextAreaElement>(null);
   const feed = useRef<HTMLDivElement>(null);
   const followsLatest = useRef(true);
-  const requestedScroll = useRef<string | null>(null);
+  const [requestedScroll, setRequestedScroll] = useState<string | null>(null);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
 
   useEffect(() => {
@@ -184,13 +204,13 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     labels.set(label, (labels.get(label) ?? 0) + 1);
   }
   const localRoute = missingLocal || !!selected?.local;
-  const visibleTurns = turns.filter(turn => turn.connector.id === selectedId && !!turn.connector.local === localRoute);
-  const latest = visibleTurns[visibleTurns.length - 1];
+  const visibleTurns = projectTurns(turns, selectedId, localRoute);
+  const draftKey = projectChatRoute(selectedId, localRoute);
+  const threadId = threads[draftKey]?.id;
+  const latest = latestInThread(visibleTurns, threadId);
   const failure = latest && chatFailure(latest);
-  const focused = replyFocus?.project === selectedId ? visibleTurns.find(t => t.key === replyFocus.key) : latest;
-  const reply = focused?.response?.status === "completed" && selected && supportsProjectAIFollowups(selected)
-    && (storage.destination !== "server" || focused.destination === "server") ? focused : null;
-  const draftKey = JSON.stringify([selectedId, localRoute]);
+  const focused = replyFocus?.route === draftKey && replyFocus.threadId === threadId ? visibleTurns.find(t => t.key === replyFocus.key) : latest;
+  const reply = selected && supportsProjectAIFollowups(selected) ? completedParent(visibleTurns, focused, storage.destination) : null;
   const text = drafts[draftKey] ?? "";
   const settings = selected ? preferences.options ?? projectAIOptions(selected) : null;
   // Context belongs to a particular request. Changing the selected model must
@@ -201,14 +221,14 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     && (requestedModel ?? null) === settings?.model ? candidate : undefined;
   const limits = reportedLimits(selected, visibleTurns);
   function editDraft(value: string) {
-    if (!text && value) setReplyFocus({ project: selectedId, key: reply?.key ?? null });
+    if (!text && value && focused) setReplyFocus({ route: draftKey, threadId, key: focused.key });
     setDrafts(prev => ({ ...prev, [draftKey]: value }));
   }
 
   function reviseQuestion(turn: ChatTurn) {
     if (!text.trim()) {
       setDrafts(prev => ({ ...prev, [draftKey]: turn.question }));
-      setReplyFocus({ project: selectedId, key: null });
+      setReplyFocus({ route: draftKey, threadId, key: null });
     }
     composer.current?.focus();
   }
@@ -230,7 +250,7 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     setAwayFromLatest(false);
   }
 
-  const submit = useCallback((target: WorkConnector, raw: string, source: ChatTurn["source"], questionId?: string, parent?: ChatTurn | null) => {
+  const submit = useCallback((target: WorkConnector, raw: string, source: ChatTurn["source"], questionId?: string, replyTo?: ChatTurn | null) => {
     const question = raw.trim();
     if (!question) return;
     if (Array.from(question).length > 4000) {
@@ -238,16 +258,16 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
       return;
     }
     setNotice("");
-    const pref = store.getSnapshot().preferences;
+    const snapshot = store.getSnapshot();
+    const pref = snapshot.preferences;
     let options: WorkQuestionOptions | undefined;
     if (supportsProjectAIOptions(target) && target.id === pref.project && pref.options) options = { ...pref.options };
-    if (supportsProjectAIFollowups(target) && parent?.connector.id === target.id && !!parent.connector.local === !!target.local && parent.response?.status === "completed"
-        && parent.response.answer && (storage.destination !== "server" || parent.destination === "server")) {
-      const exchange = {
-        question: Array.from(parent.question).slice(0, 500).join(""),
-        answer: Array.from(parent.response.answer).slice(0, 1500).join(""),
-      };
-      options = { ...options, parent_id: parent.jobId, history: [...(parent.options?.history ?? []).slice(-2), exchange] };
+    if (supportsProjectAIFollowups(target) && replyTo !== null) {
+      const project = projectTurns(snapshot.turns, target.id, !!target.local);
+      const activeId = snapshot.threads[projectChatRoute(target.id, !!target.local)]?.id;
+      const focus = replyTo ? project.find(turn => turn.key === replyTo.key) : latestInThread(project, activeId);
+      const parent = completedParent(project, focus, storage.destination);
+      if (parent) options = { ...options, ...followupContext(parent, storage.destination, project) };
     }
     return store.add({ jobId: questionId ?? crypto.randomUUID(), connector: target, source, question, options, destination: storage.destination });
   }, [store, storage.destination]);
@@ -269,25 +289,31 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     if (!target) return;
     handledRequest.current = requestedQuestion.requestKey;
     if (!selected) store.setPreferences({ project: target.id, projectLocal: !!target.local, options: null, automatic: false });
+    const before = store.getSnapshot();
     const key = submit(target, requestedQuestion.question, "meeting", requestedQuestion.id);
     if (!key) return;
-    setReplyFocus({ project: target.id, key });
-    requestedScroll.current = key;
-  }, [requestedQuestion, selectedId, selected, connectors, loading, localReadFailed, store, submit]);
+    const route = projectChatRoute(target.id, !!target.local);
+    const previous = before.turns.find(turn => turn.key === key);
+    const activeId = before.threads[route]?.id;
+    if (!drafts[route] && (!previous || previous.threadId === activeId)) {
+      setReplyFocus(previous ? { route, threadId: activeId, key } : null);
+    }
+    setRequestedScroll(key);
+  }, [requestedQuestion, selectedId, selected, connectors, loading, localReadFailed, drafts, store, submit]);
 
   useLayoutEffect(() => {
     const list = feed.current;
     if (!list) return;
-    const key = requestedScroll.current;
+    const key = requestedScroll;
     if (key) {
       const item = Array.from(list.querySelectorAll<HTMLElement>("[data-project-turn]")).find(el => el.dataset.projectTurn === key);
       if (!item) return;
-      requestedScroll.current = null;
+      setRequestedScroll(null);
       list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top;
       followsLatest.current = atBottom(list);
       setAwayFromLatest(!followsLatest.current);
     } else if (followsLatest.current) list.scrollTop = list.scrollHeight;
-  }, [turns, selectedId, replyFocus]);
+  }, [turns, selectedId, requestedScroll]);
 
   function sendDraft(question = text, parent = reply, keepDraft = false) {
     if (!selected) return;
@@ -295,7 +321,7 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     if (!key) return;
     if (!keepDraft) {
       setDrafts(prev => ({ ...prev, [draftKey]: "" }));
-      setReplyFocus({ project: selected.id, key });
+      setReplyFocus(null);
     }
     followsLatest.current = true;
     setAwayFromLatest(false);
@@ -382,7 +408,7 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
         </div>}
         {visibleTurns.map(turn => <ProjectChatTurn key={turn.key} turn={turn} activeReply={reply?.key === turn.key}
           hasDraft={Boolean(text.trim()) && text !== turn.question} hasRecovery={turn.key === latest?.key} onRefresh={() => setRefresh(n => n + 1)} onEdit={() => reviseQuestion(turn)} limits={limits.windows} onEvidence={() => sendDraft(evidenceQuestion, turn, Boolean(text))} onSummary={() => sendDraft(summaryQuestion, turn, Boolean(text))}
-          onRetry={() => store.retry(turn)} onReply={() => { setReplyFocus({ project: selectedId, key: turn.key }); composer.current?.focus(); }} />)}
+          onRetry={() => store.retry(turn)} onReply={() => { setReplyFocus({ route: draftKey, threadId, key: turn.key }); composer.current?.focus(); }} />)}
       </div>
       {awayFromLatest && visibleTurns.length > 0 && <button type="button" className="project-chat-latest" onClick={() => {
         if (feed.current) feed.current.scrollTop = feed.current.scrollHeight;
@@ -390,7 +416,7 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
       }}>Jump to latest <Icon name="chevronDown" size={13} /></button>}
       {connectors.length > 0 && <ProjectChatComposer key={selectedId} connector={selected} options={preferences.options}
         onOptionsChange={options => store.setPreferences({ options })} editor={composer} text={text} onTextChange={editDraft}
-        replyTo={reply?.question} onNewQuestion={() => setReplyFocus({ project: selectedId, key: null })}
+        replyTo={reply?.question} onNewQuestion={() => { store.startNewThread(draftKey); setReplyFocus(null); }}
         onSend={(question, asReply, keepDraft) => sendDraft(question, asReply ? reply : null, keepDraft)} notice={notice}
         recovery={latest && failure && <ProjectChatRecovery turn={latest} failure={failure} limits={limits.windows} hasDraft={Boolean(text.trim()) && text !== latest.question}
           onRefresh={() => setRefresh(n => n + 1)} onRetry={() => store.retry(latest)} onEdit={() => reviseQuestion(latest)} onUsage={() => setUsageOpen(true)} />}

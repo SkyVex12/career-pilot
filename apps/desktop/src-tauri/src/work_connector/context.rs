@@ -8,6 +8,7 @@ use cap_std::fs::Dir;
 use ignore::WalkBuilder;
 use serde::Serialize;
 
+use super::agent::HistoryEntry;
 use crate::support_reports::{Code, Project, Recorder};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -144,13 +145,8 @@ fn visible(entry: &ignore::DirEntry) -> bool {
             .any(|s| name.contains(s))
 }
 
-pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, ReadError> {
-    check_granted_folder(root)?;
-    // Relative opens through this directory capability also confine files if a
-    // path component changes between enumeration and open.
-    let directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
-    let mut terms: Vec<_> = question
-        .split(|c: char| !c.is_alphanumeric())
+fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| s.chars().count() >= 3)
         .map(str::to_lowercase)
         .filter(|s| {
@@ -171,12 +167,104 @@ pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, Read
                     | "for"
                     | "does"
                     | "have"
+                    | "where"
+                    | "show"
+                    | "related"
+                    | "files"
+                    | "file"
+                    | "please"
+                    | "those"
+                    | "these"
+                    | "okay"
+                    | "mean"
             )
         })
-        .take(64)
-        .collect();
-    terms.sort_unstable();
-    terms.dedup();
+        .map(|mut term| {
+            // Match a request for “connectors” to a connector's singular filename.
+            if term.is_ascii()
+                && term.len() > 4
+                && term.ends_with('s')
+                && !["ss", "us", "is"].iter().any(|ending| term.ends_with(ending))
+            {
+                term.pop();
+            }
+            term
+        })
+}
+
+struct Search {
+    current: Vec<String>,
+    prior: Vec<String>,
+    cited: std::collections::HashSet<String>,
+}
+
+const CURRENT_MATCH_WEIGHT: usize = 12;
+const MAX_PRIOR_MATCHES: usize = 3;
+
+struct TermMatches {
+    current: u64,
+    score: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    current_terms: u32,
+    score: usize,
+}
+
+impl Search {
+    fn new(question: &str, history: &[HistoryEntry], summary: Option<&str>) -> Self {
+        let mut current: Vec<_> = terms(question).take(u64::BITS as usize).collect();
+        current.sort_unstable();
+        current.dedup();
+        let mut prior = Vec::new();
+        for exchange in history.iter().rev().take(3) {
+            prior.extend(terms(&exchange.question).take(12));
+            // A prior answer can name the subject even when its question only said "why?".
+            prior.extend(terms(&exchange.answer).take(8));
+        }
+        if let Some(summary) = summary {
+            prior.extend(terms(summary).take(64));
+        }
+        let mut cited = std::collections::HashSet::new();
+        for text in history.iter().rev().take(3).map(|e| e.answer.as_str()).chain(summary) {
+            for word in text.split(|c: char| c.is_whitespace() || "`[](){},;\"'<>".contains(c)) {
+                let path = word.split([':', '#']).next().unwrap_or_default().trim_end_matches('.');
+                if eligible(Path::new(path)) {
+                    cited.insert(path.trim_start_matches("./").replace('\\', "/").to_lowercase());
+                }
+            }
+        }
+        prior.sort_unstable();
+        prior.dedup();
+        prior.retain(|term| !current.contains(term));
+        Self { current, prior, cited }
+    }
+
+    fn matches(&self, lower: &str) -> TermMatches {
+        let mut current = 0_u64;
+        for (i, term) in self.current.iter().enumerate() {
+            if lower.contains(term.as_str()) {
+                current |= 1 << i;
+            }
+        }
+        let prior =
+            self.prior.iter().filter(|term| lower.contains(term.as_str())).take(MAX_PRIOR_MATCHES).count();
+        TermMatches { current, score: current.count_ones() as usize * CURRENT_MATCH_WEIGHT + prior }
+    }
+}
+
+pub(super) fn retrieve(
+    root: &Path,
+    question: &str,
+    history: &[HistoryEntry],
+    summary: Option<&str>,
+) -> Result<Vec<Excerpt>, ReadError> {
+    check_granted_folder(root)?;
+    // Relative opens through this directory capability also confine files if a
+    // path component changes between enumeration and open.
+    let directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let search = Search::new(question, history, summary);
     const MAX_BYTES: usize = 32 * 1024 * 1024;
     const MAX_FILE_BYTES: usize = 128 * 1024;
     // A meeting question gets the best evidence found within this foreground budget.
@@ -207,13 +295,24 @@ pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, Read
         let Ok(relative) = path.strip_prefix(root) else { continue };
         let name = relative.to_string_lossy().replace('\\', "/");
         let lower = name.to_lowercase();
-        let path_score = terms.iter().filter(|term| lower.contains(term.as_str())).count() * 4
+        // Citations only rank already-enumerated eligible files inside the authorized root.
+        let filename = lower.rsplit('/').next().unwrap_or(&lower);
+        let cited = search.cited.contains(&lower) || search.cited.contains(filename);
+        let path_matches = search.matches(&lower);
+        let path_score = path_matches.score * 4
+            + usize::from(cited) * 5
             + usize::from(lower.ends_with(".md"))
             + usize::from(lower == "readme.md") * 2;
         let Ok(metadata) = entry.metadata() else { continue };
         let bytes = metadata.len().min(MAX_FILE_BYTES as u64) as usize;
         if bytes > 0 {
-            files.push(Candidate { relative: relative.to_owned(), name, path_score, bytes });
+            files.push(Candidate {
+                relative: relative.to_owned(),
+                name,
+                current_matches: path_matches.current,
+                path_score,
+                bytes,
+            });
         }
     }
     // Spend the bounded read budget on likely matches first, keeping ordering deterministic.
@@ -234,7 +333,7 @@ pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, Read
                 let mut buffer = Vec::new();
                 while Instant::now() < deadline {
                     let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                    if let Some(excerpt) = best_excerpt(&directory, file, &terms, &mut buffer) {
+                    if let Some(excerpt) = best_excerpt(&directory, file, &search, &mut buffer) {
                         best_files.push(excerpt);
                         keep_best(&mut best_files);
                     }
@@ -258,11 +357,12 @@ pub(super) fn retrieve(root: &Path, question: &str) -> Result<Vec<Excerpt>, Read
 struct Candidate {
     relative: PathBuf,
     name: String,
+    current_matches: u64,
     path_score: usize,
     bytes: usize,
 }
 
-fn keep_best(matches: &mut Vec<(usize, Excerpt)>) {
+fn keep_best(matches: &mut Vec<(Rank, Excerpt)>) {
     matches.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
     matches.truncate(10);
 }
@@ -270,9 +370,9 @@ fn keep_best(matches: &mut Vec<(usize, Excerpt)>) {
 fn best_excerpt(
     directory: &Dir,
     file: &Candidate,
-    terms: &[String],
+    search: &Search,
     bytes: &mut Vec<u8>,
-) -> Option<(usize, Excerpt)> {
+) -> Option<(Rank, Excerpt)> {
     // Reopen through the project directory capability even if the enumerated path changed.
     let input = directory.open(&file.relative).ok()?;
     if !input.metadata().ok()?.is_file() {
@@ -303,17 +403,22 @@ fn best_excerpt(
             continue;
         }
         let lower = chunk.to_lowercase();
-        let hits = terms.iter().filter(|term| lower.contains(term.as_str())).count();
-        if selected.as_ref().is_none_or(|(old, _, _)| hits > *old) {
-            selected = Some((hits, start + 1, chunk.clone()));
-            if hits == terms.len() {
+        let hits = search.matches(&lower);
+        // Repeating "connector" in the path and body should rank below a distinct "Jira connector" match.
+        let rank = Rank {
+            current_terms: (file.current_matches | hits.current).count_ones(),
+            score: file.path_score + hits.score * 3,
+        };
+        if selected.as_ref().is_none_or(|(old, _, _)| rank > *old) {
+            selected = Some((rank, start + 1, chunk.clone()));
+            if hits.score
+                == search.current.len() * CURRENT_MATCH_WEIGHT + search.prior.len().min(MAX_PRIOR_MATCHES)
+            {
                 break;
             }
         }
     }
-    selected.map(|(hits, line, text)| {
-        (file.path_score + hits * 3, Excerpt { path: file.name.clone(), line, text })
-    })
+    selected.map(|(rank, line, text)| (rank, Excerpt { path: file.name.clone(), line, text }))
 }
 
 #[cfg(test)]
@@ -325,7 +430,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         assert!(check_granted_folder(&root).is_ok());
-        assert_eq!(retrieve(&root, "overview").err(), Some(ReadError::NoReadableText));
+        assert_eq!(retrieve(&root, "overview", &[], None).err(), Some(ReadError::NoReadableText));
         assert_eq!(check_granted_folder(&root.join("missing")), Err(ReadError::Unavailable));
         assert_eq!(
             ReadError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
@@ -340,12 +445,12 @@ mod tests {
         fs::write(root.join("credentials.json"), "SENSITIVE_MARKER").unwrap();
         fs::write(root.join(".gitignore"), "internal.md\n").unwrap();
         fs::write(root.join("internal.md"), "IGNORED_MARKER").unwrap();
-        let results = retrieve(&root, "What blocks the rollout?").unwrap();
+        let results = retrieve(&root, "What blocks the rollout?", &[], None).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "rollout.md");
         assert_eq!(results[0].line, 1);
         fs::write(root.join("rollout.md"), "Canary ready").unwrap();
-        assert!(retrieve(&root, "rollout").unwrap()[0].text.contains("Canary ready"));
+        assert!(retrieve(&root, "rollout", &[], None).unwrap()[0].text.contains("Canary ready"));
     }
 
     #[test]
@@ -358,10 +463,50 @@ mod tests {
         fs::create_dir(root.join("module")).unwrap();
         fs::write(root.join("module/worker.rs"), "A prelude\n".repeat(18) + "A chargeback threshold")
             .unwrap();
-        let top = &retrieve(&root, "chargeback threshold").unwrap()[0];
+        let top = &retrieve(&root, "chargeback threshold", &[], None).unwrap()[0];
         assert_eq!(top.path, "module/worker.rs");
         assert_eq!(top.line, 19);
         assert!(top.text.contains("chargeback threshold"));
+    }
+
+    #[test]
+    fn followup_retrieval_uses_prior_topics_and_respects_an_explicit_change_of_subject() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for name in ["adp-connector.ts", "aws-connector.ts"] {
+            fs::write(root.join(name), "export const kind = 'integration connector';").unwrap();
+        }
+        fs::write(root.join("worker.ts"), "export const kind = 'Jira integration connector';").unwrap();
+        let previous = HistoryEntry {
+            question: "Is AWS integration complete?".into(),
+            answer: "The adapter exists in `aws-connector.ts:1`.".into(),
+        };
+        let immediate = HistoryEntry {
+            question: "Okay, where are the related files?".into(),
+            answer: "There are several.".into(),
+        };
+        let question = "I mean the connectors on integration";
+        let history = [previous, immediate];
+        assert_eq!(retrieve(&root, question, &history, None).unwrap()[0].path, "aws-connector.ts");
+        let summary = Some("AWS integration was the subject of an earlier turn.");
+        assert_eq!(retrieve(&root, question, &history[1..], summary).unwrap()[0].path, "aws-connector.ts");
+        let new_topic = retrieve(&root, "Show me the Jira connector", &history, summary).unwrap();
+        assert_eq!(new_topic[0].path, "worker.ts");
+    }
+
+    #[test]
+    fn old_citations_rank_only_granted_files_and_use_their_current_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("a.ts"), "unrelated").unwrap();
+        fs::write(root.join("z.ts"), "current code").unwrap();
+        fs::write(root.join("credentials.json"), "excluded").unwrap();
+        let summary = Some("See `z.ts:42`, `../outside.rs:1`, and `credentials.json:1`.");
+        let results = retrieve(&root, "Show me that file", &[], summary).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].path, "z.ts");
+        assert_eq!(results[0].text.trim(), "current code");
+        assert_eq!(results[0].line, 1);
     }
 
     #[cfg(windows)]
@@ -383,7 +528,7 @@ mod tests {
             .unwrap();
         assert!(create.status.success(), "could not create the NTFS fixture");
         assert!(project.join("neighbor/outside.md").is_file());
-        let results = retrieve(&project.canonicalize().unwrap(), "outside private").unwrap();
+        let results = retrieve(&project.canonicalize().unwrap(), "outside private", &[], None).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "visible.md");
     }
@@ -398,6 +543,6 @@ mod tests {
         fs::write(owner.path().join("outside.md"), "private").unwrap();
         std::os::unix::fs::symlink(owner.path().join("outside.md"), root.join("linked.md")).unwrap();
         std::os::unix::fs::symlink(owner.path(), root.join("other")).unwrap();
-        assert_eq!(retrieve(&root, "private").unwrap().len(), 1);
+        assert_eq!(retrieve(&root, "private", &[], None).unwrap().len(), 1);
     }
 }

@@ -35,6 +35,8 @@ pub(crate) struct LocalOptions {
     parent_id: Option<Uuid>,
     #[serde(default)]
     history: Vec<Exchange>,
+    #[serde(default)]
+    context_summary: Option<String>,
 }
 
 impl LocalOptions {
@@ -186,6 +188,10 @@ impl Ledger {
         if question.trim().is_empty() || question.chars().count() > 4000 {
             return Err("The question is empty or too long.".into());
         }
+        agent::validate_context_summary(options.context_summary.as_deref())?;
+        if options.context_summary.is_some() && options.parent_id.is_none() {
+            return Err("A conversation summary needs a previous answer.".into());
+        }
         if options.history.len() > 3
             || options.history.iter().any(|e| {
                 e.question.trim().is_empty()
@@ -233,6 +239,7 @@ impl Ledger {
                 .iter()
                 .map(|e| HistoryEntry { question: e.question.clone(), answer: e.answer.clone() })
                 .collect(),
+            context_summary: options.context_summary.clone(),
             settings: settings.clone(),
         };
         let snapshot = LocalSnapshot {

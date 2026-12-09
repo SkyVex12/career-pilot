@@ -30,6 +30,7 @@ export interface ProjectAIOptions {
 export interface WorkQuestionOptions extends Partial<ProjectAIOptions> {
   parent_id?: string;
   history?: { question: string; answer: string }[];
+  context_summary?: string;
 }
 
 export const projectAIModelCatalog = modelCatalog;

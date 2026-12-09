@@ -6,6 +6,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+pub(super) fn node_binary() -> std::path::PathBuf {
+    let executable = format!("node{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&executable))
+        .find(|path| path.is_file())
+        .expect("the desktop project's Node.js runtime is required")
+}
+
 pub(super) async fn request(socket: &mut TcpStream) -> (String, String, Value) {
     let mut read = BufReader::new(socket);
     let mut first = String::new();
@@ -75,7 +84,7 @@ async fn check_work_laptop(accepts_usage: bool) {
                     assert_eq!(body, json!({"supports_model_settings":true,"supports_streaming":true}));
                     (
                         "200 OK",
-                        json!({"accepts_usage":accepts_usage,"job":{"id":question_id,"lease_token":"lease-1","question":"What blocks rollout?","model":"gpt-6.2-sol","effort":"low","history":[{"question":"Earlier?","answer":"An earlier reply."}]}}),
+                        json!({"accepts_usage":accepts_usage,"job":{"id":question_id,"lease_token":"lease-1","question":"What blocks rollout?","model":"gpt-6.2-sol","effort":"low","context_summary":"The canary was chosen earlier.","history":[{"question":"Earlier?","answer":"An earlier reply."}]}}),
                     )
                 }
                 1 | 2 => {
@@ -121,6 +130,7 @@ async fn check_work_laptop(accepts_usage: bool) {
                 assert_eq!(task.settings.model.as_deref(), Some("gpt-6.2-sol"));
                 assert_eq!(task.settings.effort.as_deref(), Some("low"));
                 assert_eq!(task.history[0].answer, "An earlier reply.");
+                assert_eq!(task.context_summary.as_deref(), Some("The canary was chosen earlier."));
                 let question = task.question;
                 assert_eq!(question, "What blocks rollout?");
                 super::usage::codex_event(
@@ -134,7 +144,8 @@ async fn check_work_laptop(accepts_usage: bool) {
                 publish.send_modify(|snapshot| snapshot.text = "A canary".into());
                 partial_received.notified().await;
                 let excerpts =
-                    context::retrieve(&folder, &question).map_err(|e| e.report(&Default::default()))?;
+                    context::retrieve(&folder, &question, &task.history, task.context_summary.as_deref())
+                        .map_err(|e| e.report(&Default::default()))?;
                 let found = serde_json::to_value(excerpts).unwrap();
                 Ok(format!(
                     "{} ({}:{})",
@@ -376,14 +387,18 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
 #[tokio::test]
 #[ignore = "run via scripts/claude-connector-smoke.py with the pinned CLI and a loopback provider"]
 async fn claude_cli_streams_project_answer() {
-    use super::agent::{AgentQuestion, AgentSettings, answer};
+    use super::agent::{AgentQuestion, AgentSettings, HistoryEntry, answer};
     let signal = std::env::var_os("CORUBY_TEST_PARTIAL_ACK").expect("use the loopback smoke script");
     let project = tempfile::tempdir().unwrap();
     fs::write(project.path().join("rollout.md"), "The canary runs in the synthetic rollout module.").unwrap();
     let (publisher, mut progress) = tokio::sync::watch::channel(super::usage::Progress::default());
     let request = AgentQuestion {
-        question: "Which module runs the canary?".into(),
-        history: Vec::new(),
+        question: "Which module runs it?".into(),
+        history: vec![HistoryEntry {
+            question: "What checks the rollout?".into(),
+            answer: "A canary checks the rollout.".into(),
+        }],
+        context_summary: Some("The earlier release discussion concerned staged deployments.".into()),
         settings: AgentSettings { model: Some("sonnet".into()), effort: Some("low".into()) },
     };
     let query = answer(

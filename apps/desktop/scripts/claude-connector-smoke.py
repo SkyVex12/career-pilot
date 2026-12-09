@@ -77,7 +77,10 @@ def run_smoke(binary, test_binary, expected_version):
                 assert request["model"].startswith("claude-sonnet-")
                 assert request["output_config"]["effort"] == "low"
                 prompt = json.dumps(request["messages"])
-                assert "Which module runs the canary?" in prompt
+                assert "Which module runs it?" in prompt
+                assert "What checks the rollout?" in prompt
+                assert "A canary checks the rollout." in prompt
+                assert "The earlier release discussion concerned staged deployments." in prompt
                 assert "The canary runs in the synthetic rollout module." in prompt
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

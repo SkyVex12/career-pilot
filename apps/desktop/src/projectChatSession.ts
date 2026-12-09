@@ -9,6 +9,7 @@ interface Version {
 
 export interface ChatTurn extends Version {
   key: string;
+  threadId?: string;
   sourceQuestionId?: string;
   jobId: string;
   question: string;
@@ -35,6 +36,7 @@ interface Preferences extends Version {
 interface Snapshot {
   preferences: Preferences;
   turns: ChatTurn[];
+  threads: Record<string, Version & { id: string }>;
 }
 
 type Update = Partial<Snapshot>;
@@ -44,6 +46,8 @@ type Message =
 
 const newer = (a: Version, b: Version) =>
   a.revision > b.revision || (a.revision === b.revision && a.writer > b.writer);
+
+export const projectChatRoute = (id: string, local: boolean) => JSON.stringify([id, local]);
 
 export const pendingTurn = (t: ChatTurn) =>
   !t.error && (!t.response || t.response.status === "queued" || t.response.status === "running");
@@ -57,6 +61,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
   let snapshot: Snapshot = {
     preferences: { project: "", automatic: false, automaticOwner: "", options: null, revision: 0, writer: "" },
     turns: [],
+    threads: {},
   };
   const listeners = new Set<() => void>();
   const peers = new Map<string, number>();
@@ -64,7 +69,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
   const send = (message: Message) => channel?.postMessage(message);
 
   function merge(value: Update) {
-    let { preferences, turns } = snapshot;
+    let { preferences, turns, threads } = snapshot;
     if (value.preferences && newer(value.preferences, preferences)) {
       preferences = value.preferences;
       if (preferences.automaticOwner && preferences.automaticOwner !== peer && !peers.has(preferences.automaticOwner)) peers.set(preferences.automaticOwner, Date.now());
@@ -83,8 +88,13 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       }
       if (changed) turns = [...merged.values()].sort((a, b) => a.started - b.started || a.key.localeCompare(b.key));
     }
-    if (preferences !== snapshot.preferences || turns !== snapshot.turns) {
-      snapshot = { preferences, turns };
+    for (const [route, next] of Object.entries(value.threads ?? {})) {
+      if (threads[route] && !newer(next, threads[route])) continue;
+      threads = { ...threads, [route]: next };
+      clock = Math.max(clock, next.revision);
+    }
+    if (preferences !== snapshot.preferences || turns !== snapshot.turns || threads !== snapshot.threads) {
+      snapshot = { preferences, turns, threads };
       for (const notify of listeners) notify();
     }
   }
@@ -155,12 +165,16 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
     // An explicit send over a different connection has its own delivery and History ID.
     const id = snapshot.turns.some(t => t.key === original) ? crypto.randomUUID() : input.jobId;
     const key = prefix + id;
-    publish({ turns: [{ ...input, key, jobId: id, sourceQuestionId: input.jobId, started: Date.now(), owner: peer, attempt: 0, ...stamp() }] });
+    const route = projectChatRoute(input.connector.id, !!input.connector.local);
+    publish({ turns: [{ ...input, key, threadId: snapshot.threads[route]?.id, jobId: id, sourceQuestionId: input.jobId, started: Date.now(), owner: peer, attempt: 0, ...stamp() }] });
     return key;
   }
 
   return {
     peer, connect, add,
+    startNewThread(route: string) {
+      publish({ threads: { [route]: { id: crypto.randomUUID(), ...stamp() } } });
+    },
     getSnapshot: () => snapshot,
     subscribe(notify: () => void) {
       listeners.add(notify);

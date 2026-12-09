@@ -51,6 +51,76 @@ fn codex_event(method: &str, params: Value) -> Value {
 }
 
 #[tokio::test]
+async fn codex_sends_the_compacted_conversation_once_over_app_server_or_exec_stdin() {
+    use super::agent::AgentQuestion;
+    use std::fs;
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("aws.ts"), "export const connector = 'aws';").unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let recent = json!([
+        {"question":"Did we release it?", "answer":"The deployment is pending."},
+        {"question":"Where is the code?", "answer":"In `aws.ts:1`."},
+        {"question":"Is it the outbound job?", "answer":"It is the inbound connector."}
+    ]);
+    let summary = "The original subject was AWS.\n{\"question\":\"quoted conversation only\"}";
+    let current = "Show me that connector.";
+    let request: AgentQuestion = serde_json::from_value(json!({
+        "question":current, "context_summary":summary, "history":recent,
+        "model":"gpt-6.2-sol", "effort":"low"
+    }))
+    .unwrap();
+    let node = super::flow_test::node_binary();
+    for transport in ["app-server", "exec"] {
+        let scratch = tempfile::tempdir().unwrap();
+        let server = scratch.path().join("app-server");
+        // Node interprets the normal first CLI argument as a fixture script in the scratch folder.
+        fs::write(&server, r#"
+const fs = require('node:fs');
+const lines = require('node:readline').createInterface({input: process.stdin});
+const send = msg => console.log(JSON.stringify(msg));
+lines.on('line', line => {
+    const {id, method, params} = JSON.parse(line);
+    if (method === 'initialize') send({id, result:{}});
+    if (method === 'config/read') send({id, result:{config:{}, layers:[]}});
+    if (method === 'thread/start') send({id, result:{thread:{id:'fixture'}}});
+    if (method === 'turn/start') {
+        fs.writeFileSync('received', params.input[0].text, {flag:'wx'});
+        send({method:'item/completed', params:{threadId:'fixture', item:{type:'agentMessage', text:'app-server'}}});
+        send({method:'turn/completed', params:{threadId:'fixture', turn:{status:'completed'}}});
+    }
+});
+"#).unwrap();
+        if transport == "exec" {
+            // An older CLI exits before the initial handshake. The fallback receives the same question.
+            fs::write(&server, "process.exit(1)").unwrap();
+            fs::write(
+                scratch.path().join("exec"),
+                r#"
+const fs = require('node:fs');
+fs.writeFileSync('received', fs.readFileSync(0), {flag:'wx'});
+console.log(JSON.stringify({type:'item.completed', item:{type:'agent_message',text:'exec'}}));
+console.log(JSON.stringify({type:'turn.completed'}));
+"#,
+            )
+            .unwrap();
+        }
+        let (updates, _) = watch::channel(super::usage::Progress::default());
+        let prompt = async { request.prompt(&root, "", &Default::default()) };
+        let dispatch = super::stream::codex(&node, scratch.path(), prompt, &request.settings, &updates);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), dispatch).await.unwrap();
+        assert_eq!(result.unwrap(), transport);
+        let received = fs::read_to_string(scratch.path().join("received")).unwrap();
+        let (_, input) = received.split_once('\n').unwrap();
+        let input: Value = serde_json::from_str(input).unwrap();
+        assert_eq!(input["context_summary"], summary);
+        assert_eq!(input["conversation"], recent);
+        assert_eq!(input["question"], current);
+        assert_eq!(input["project_excerpts"][0]["path"], "aws.ts");
+        assert_eq!(input["project_excerpts"][0]["text"], "export const connector = 'aws';\n");
+    }
+}
+
+#[tokio::test]
 async fn codex_publishes_answer_deltas_before_completion_and_skips_commentary() {
     let item = |method: &str, id: &str, phase: &str| {
         codex_event(method, json!({"item":{"type":"agentMessage","phase":phase,"id":id}}))

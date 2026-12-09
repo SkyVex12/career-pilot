@@ -171,7 +171,7 @@ async def test_watch_wakes_on_completion_and_recovers_after_broker_failure(api: 
 async def test_private_delivery_keeps_only_handles_in_postgres_and_works_after_parent_eviction(
     api: Api,
 ):
-    _, owner = api.user("private-delivery")
+    uid, owner = api.user("private-delivery")
     path, device = await enroll(api, owner, "Work", **CAPABILITIES)
     private = api.svc.private_delivery
     assert private is not None
@@ -186,6 +186,7 @@ async def test_private_delivery_keeps_only_handles_in_postgres_and_works_after_p
     ).json() == posted.json()
     info = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()["job"]
     assert info["question"] == text
+    assert "context_summary" not in info
     lease = {"lease_token": info["lease_token"]}
     assert (
         await api.client.post(
@@ -199,6 +200,18 @@ async def test_private_delivery_keeps_only_handles_in_postgres_and_works_after_p
     assert saved is not None
     assert saved["question_key_version"] == saved["partial_key_version"] == 0
     assert len(saved["question_enc"]) == len(saved["partial_enc"]) == 24
+    ciphertext, version = await private.get(saved["question_enc"])
+    async with user_tx(api.svc.pool, uid, actor_account_id=uid) as conn:
+        envelope = await api.svc.crypto.decrypt(
+            conn,
+            uid,
+            "work_connectors",
+            f"{saved['connector_id']}:{ident}:question",
+            ciphertext,
+            version,
+        )
+    # Existing queued requests are compared byte-for-byte on replay.
+    assert envelope == '{"question": "Where is the exclusively local marker?", "history": []}'
     final = "It lives in the configuration."
     assert (
         await api.client.post(url + "/complete", headers=device, json={**lease, "answer": final})
@@ -216,18 +229,75 @@ async def test_private_delivery_keeps_only_handles_in_postgres_and_works_after_p
         assert await api.svc.valkey.exists(key) == 0
         await private.client.delete(key)
     assert (await api.client.get(url, headers=owner)).json()["status"] == "expired"
+    summary = "Earlier discussion of the integration " + "📁" * 2362
+    assert len(summary) == 2400
     followup = {
         **question,
         "id": str(uuid4()),
         "parent_id": str(ident),
         "question": "Where exactly?",
         "history": [{"question": text, "answer": final}],
+        "context_summary": summary,
     }
-    assert (
-        await api.client.post(path + "/questions", headers=owner, json=followup)
-    ).status_code == 202
+    queued = await api.client.post(path + "/questions", headers=owner, json=followup)
+    assert queued.status_code == 202, queued.text
+    assert "context_summary" not in queued.json()
+    assert (await api.client.post(path + "/questions", headers=owner, json=followup)).json() == (
+        queued.json()
+    )
+    for replacement in [None, "Different earlier discussion"]:
+        changed = {**followup, "context_summary": replacement}
+        reused = await api.client.post(path + "/questions", headers=owner, json=changed)
+        assert reused.status_code == 409
+    saved = await api.admin.fetchrow(
+        "select question_enc, question_key_version from app.work_connector_questions where id=$1",
+        UUID(followup["id"]),
+    )
+    assert saved is not None
+    assert saved["question_key_version"] == 0
+    handle = saved["question_enc"]
+    assert len(handle) == 24
+    ciphertext, _ = await private.get(handle)
+    assert summary.encode() not in ciphertext
+    assert 0 < await private.client.ttl("body:" + handle.hex()) <= 600
     info = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()["job"]
     assert info["history"] == followup["history"]
+    assert info["context_summary"] == summary
+
+
+async def test_compact_context_requires_memory_delivery_and_an_owned_completed_parent(api: Api):
+    _, owner = api.user("context-summary-owner")
+    _, other = api.user("context-summary-stranger")
+    path, device = await enroll(api, owner, "Project", **CAPABILITIES)
+    second_project, _ = await enroll(api, owner, "Other project", **CAPABILITIES)
+    other_project, _ = await enroll(api, other, "Other account", **CAPABILITIES)
+    queue = path + "/questions"
+    parent = {"id": str(uuid4()), "question": "Earlier question", "delivery": "memory"}
+    assert (await api.client.post(queue, headers=owner, json=parent)).status_code == 202
+    followup = {**parent, "id": str(uuid4()), "parent_id": parent["id"], "context_summary": "AWS"}
+    assert (await api.client.post(queue, headers=owner, json=followup)).status_code == 404
+    job = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()["job"]
+    completed = await api.client.post(
+        queue + "/" + parent["id"] + "/complete",
+        headers=device,
+        json={"lease_token": job["lease_token"], "answer": "Earlier answer"},
+    )
+    assert completed.status_code == 204
+    for project, headers in [(path, other), (other_project, other), (second_project, owner)]:
+        denied = await api.client.post(project + "/questions", headers=headers, json=followup)
+        assert denied.status_code == 404
+    for invalid in [
+        {k: v for k, v in followup.items() if k != "delivery"},
+        {k: v for k, v in followup.items() if k != "parent_id"},
+        {**followup, "context_summary": "📁" * 2401},
+        {**followup, "context_summary": "   "},
+    ]:
+        rejected = await api.client.post(queue, headers=owner, json=invalid)
+        assert rejected.status_code == 422
+    assert not await api.admin.fetchval(
+        "select exists(select 1 from app.work_connector_questions where id=$1)",
+        UUID(followup["id"]),
+    )
 
 
 async def test_private_delivery_refuses_a_persistent_store(api: Api, monkeypatch):
