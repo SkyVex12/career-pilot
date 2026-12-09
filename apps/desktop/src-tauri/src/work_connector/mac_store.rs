@@ -21,12 +21,15 @@ const MAX_RECORD: u64 = 64 * 1024;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
     Value { value: String },
-    Project { grant: Grant, token_slot: Option<Uuid> },
+    Project { grant: Box<Grant>, token_slot: Option<Uuid> },
     Removed,
 }
 type Result<T> = std::result::Result<T, AuthError>;
 fn damaged() -> AuthError {
     AuthError::Store("Couldn't read this Mac’s saved project settings.".into())
+}
+fn occupied() -> AuthError {
+    AuthError::Store("This account already has a project. Refresh its connection before replacing it.".into())
 }
 fn io_error(_: impl std::fmt::Display) -> AuthError {
     AuthError::Store("Couldn't access this Mac’s private project settings.".into())
@@ -91,7 +94,9 @@ impl MacProjectStore {
             return Ok(None);
         }
         match self.secrets.get(key) {
-            Err(AuthError::InteractionRequired) => {
+            // A legacy item is optional. The OS may report either denied interaction
+            // or an unavailable/outdated Keychain backend, including vendor-specific codes.
+            Err(_) => {
                 checks.insert(key.into(), true);
                 Ok(None)
             }
@@ -112,11 +117,10 @@ impl MacProjectStore {
                     && grant.local_only == token_slot.is_none() =>
             {
                 if let Some(slot) = token_slot {
-                    match self.secrets.get(&Self::slot(key, slot)) {
-                        Ok(value) => grant.device_token = value.unwrap_or_default(),
-                        Err(AuthError::InteractionRequired) => {}
-                        Err(error) => return Err(error),
-                    }
+                    // Keep the authorized folder available and pause the relay on any
+                    // protected read failure. Private metadata reads above stay strict.
+                    grant.device_token =
+                        self.secrets.get(&Self::slot(key, slot)).ok().flatten().unwrap_or_default();
                 }
                 serde_json::to_string(&grant).map(Some).map_err(io_error)
             }
@@ -131,7 +135,9 @@ impl MacProjectStore {
         }
         let old = match self.read(key)? {
             Some(Record::Project { grant: old, token_slot }) if old.id == grant.id => token_slot,
-            _ => None,
+            Some(Record::Project { .. }) => return Err(occupied()),
+            Some(Record::Value { .. }) => return Err(damaged()),
+            Some(Record::Removed) | None => None,
         };
         let token = std::mem::take(&mut grant.device_token);
         // New enrollments use their own Keychain slot, independently of older restricted ACLs.
@@ -145,10 +151,10 @@ impl MacProjectStore {
                 return Err(AuthError::InteractionRequired);
             }
             let id = Uuid::new_v4();
-            self.secrets.set(&Self::slot(key, id), &token)?;
+            self.secrets.set(&Self::slot(key, id), &token).map_err(|_| AuthError::InteractionRequired)?;
             Some(id)
         };
-        if let Err(err) = self.write(key, &Record::Project { grant, token_slot: slot }) {
+        if let Err(err) = self.write(key, &Record::Project { grant: Box::new(grant), token_slot: slot }) {
             if old.is_none()
                 && let Some(id) = slot
             {
@@ -204,7 +210,7 @@ impl SecretStore for MacProjectStore {
         Ok(value)
     }
     fn set(&self, key: &str, value: &str) -> Result<()> {
-        let _guard = self.legacy_checks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut checks = self.legacy_checks.lock().unwrap_or_else(|e| e.into_inner());
         if key == PRESENT || key.starts_with(ALIAS) {
             return self.write(key, &Record::Value { value: value.into() });
         }
@@ -212,8 +218,18 @@ impl SecretStore for MacProjectStore {
             return Err(damaged());
         }
         let grant: Grant = serde_json::from_str(value).map_err(|_| damaged())?;
-        if !grant.local_only && self.read(key)?.is_none() && _guard.get(key) == Some(&true) {
-            return Err(AuthError::InteractionRequired);
+        if self.read(key)?.is_none() {
+            // Presence and grant items can have different ACLs. Even if startup found
+            // no connection, an existing readable scoped grant still owns this slot.
+            if let Some(previous) = self.legacy(key, &mut checks)? {
+                let previous: Grant = serde_json::from_str(&previous).map_err(|_| damaged())?;
+                if previous.id != grant.id || previous.owner_namespace != grant.owner_namespace {
+                    return Err(occupied());
+                }
+            }
+            if !grant.local_only && checks.get(key) == Some(&true) {
+                return Err(AuthError::InteractionRequired);
+            }
         }
         self.save_project(key, grant)
     }
@@ -249,6 +265,7 @@ mod tests {
     #[derive(Default)]
     struct Protected {
         denied: AtomicBool,
+        unavailable: AtomicBool,
         denied_key: Mutex<Option<String>>,
         writes: AtomicUsize,
         native: MemorySecretStore,
@@ -260,10 +277,16 @@ mod tests {
     }
     impl SecretStore for Protected {
         fn get(&self, k: &str) -> Result<Option<String>> {
+            if self.unavailable.load(Ordering::Relaxed) {
+                return Err(AuthError::Store("unavailable backend".into()));
+            }
             if self.denies(k) { Err(AuthError::InteractionRequired) } else { self.native.get(k) }
         }
         fn set(&self, k: &str, v: &str) -> Result<()> {
             self.writes.fetch_add(1, Ordering::Relaxed);
+            if self.unavailable.load(Ordering::Relaxed) {
+                return Err(AuthError::Store("unavailable backend".into()));
+            }
             if self.denies(k) { Err(AuthError::InteractionRequired) } else { self.native.set(k, v) }
         }
         fn delete(&self, k: &str) -> Result<()> {
@@ -383,6 +406,46 @@ mod tests {
         pairing::verified(&store, "login", "account").unwrap();
         assert_eq!(pairing::load(&store, "login", "login", "origin").unwrap().unwrap().id, local.id);
         assert_eq!(pairing::load(&store, "account", "other-login", "origin").unwrap().unwrap().id, old.id);
+    }
+    #[test]
+    fn a_denied_presence_flag_preserves_a_readable_canonical_project_during_new_setup() {
+        let root = tempfile::tempdir().unwrap();
+        let native = Arc::new(Protected::default());
+        let remote = grant("account", "existing project", false);
+        native.native.set(&format!("{GRANT}account"), &serde_json::to_string(&remote).unwrap()).unwrap();
+        native.native.set(&format!("{ALIAS}login"), "account").unwrap();
+        *native.denied_key.lock().unwrap() = Some(PRESENT.into());
+        let store = MacProjectStore::new(root.path().into(), native);
+        assert!(!pairing::exists(&store).unwrap());
+        assert!(pairing::save(&store, &grant("account", "new remote", false)).is_err());
+        let cached = pairing::cached_owner(&store, "login").unwrap();
+        let owner = pairing::local_owner(&store, "login", cached).unwrap();
+        assert_eq!(owner, "login");
+        pairing::save(&store, &grant(&owner, "explicit local folder", true)).unwrap();
+        assert_eq!(pairing::load(&store, "account", "login", "origin").unwrap().unwrap().id, remote.id);
+    }
+    #[test]
+    fn an_unavailable_native_backend_allows_direct_setup_and_pauses_an_existing_remote() {
+        let root = tempfile::tempdir().unwrap();
+        let native = Arc::new(Protected::default());
+        let store = MacProjectStore::new(root.path().into(), native.clone());
+        let remote = grant("shared-account", "shared folder", false);
+        pairing::save(&store, &remote).unwrap();
+        native.unavailable.store(true, Ordering::Relaxed);
+        let paused = pairing::load(&store, "shared-account", "login", "origin").unwrap().unwrap();
+        assert_eq!(paused.id, remote.id);
+        assert!(paused.device_token.is_empty());
+        assert!(pairing::load(&store, "local-login", "login", "origin").unwrap().is_none());
+        let local = grant("local-login", "local folder", true);
+        pairing::save(&store, &local).unwrap();
+        assert_eq!(pairing::load(&store, "local-login", "login", "origin").unwrap().unwrap().id, local.id);
+        assert!(pairing::save(&store, &grant("new-share", "other folder", false)).is_err());
+        assert!(pairing::disconnect(&store, "local-login", "origin", Some("local-login")).unwrap());
+        native.unavailable.store(false, Ordering::Relaxed);
+        assert_eq!(
+            pairing::load(&store, "shared-account", "login", "origin").unwrap().unwrap().device_token,
+            remote.device_token
+        );
     }
     #[test]
     fn a_readable_owner_alias_and_global_grant_cannot_mask_an_unreadable_scoped_grant() {

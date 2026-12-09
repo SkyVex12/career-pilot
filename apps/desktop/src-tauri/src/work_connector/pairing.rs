@@ -2,12 +2,21 @@ use super::{GRANT_KEY, Grant};
 use copilot_client::auth::{AuthError, SecretStore};
 
 const PRESENT: &str = "work-project-connectors-v2";
+const CREDENTIAL_UNAVAILABLE: &str = "Remote sharing needs its protected pairing credential. You can connect a project for use on this computer.";
+const SETTINGS_UNAVAILABLE: &str =
+    "Couldn't access the saved project connection on this computer. Retry from Agents.";
 pub(super) fn storage_error(error: AuthError) -> String {
-    crate::support_reports::recorder()
-        .code(crate::support_reports::Code::Project(crate::support_reports::Project::StorageUnavailable));
     match error {
-        AuthError::InteractionRequired => "Remote sharing needs its protected pairing credential. You can connect a project for use on this computer.".into(),
-        _ => "Couldn't access the saved project connection on this computer. Retry from Agents.".into(),
+        AuthError::InteractionRequired => CREDENTIAL_UNAVAILABLE.into(),
+        _ => SETTINGS_UNAVAILABLE.into(),
+    }
+}
+// Best-effort cleanup also calls the storage operations. Only a failure surfaced
+// to a specific operation's owner belongs in their diagnostic journal.
+pub(super) fn note_storage_failure(recorder: &crate::support_reports::Recorder, error: &str) {
+    if matches!(error, CREDENTIAL_UNAVAILABLE | SETTINGS_UNAVAILABLE) {
+        recorder
+            .code(crate::support_reports::Code::Project(crate::support_reports::Project::StorageUnavailable));
     }
 }
 pub(crate) trait ProjectStorage: SecretStore {
@@ -30,6 +39,7 @@ pub(super) fn local_owner(
 ) -> Result<String, String> {
     if let Some(owner) = cached
         && owner != marker
+        && store.get(&key(&owner)).map_err(storage_error)?.is_none()
         && !store.legacy_unavailable(&owner).map_err(storage_error)?
     {
         return Ok(owner);

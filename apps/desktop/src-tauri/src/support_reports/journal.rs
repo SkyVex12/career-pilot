@@ -211,6 +211,9 @@ impl Reports {
             self.bindings.lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|(_, a)| a.clone()),
         )
     }
+    pub fn recorder_for_revision(&self, revision: u64) -> Recorder {
+        Recorder(self.scoped(revision))
+    }
     pub(super) fn scoped(&self, rev: u64) -> Option<Arc<Account>> {
         self.bindings
             .lock()

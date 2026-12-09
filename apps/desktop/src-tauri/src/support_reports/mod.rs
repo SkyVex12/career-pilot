@@ -84,6 +84,10 @@ pub fn recorder() -> Recorder {
     REPORTS.get().map(Reports::recorder).unwrap_or_default()
 }
 
+pub(crate) fn recorder_for_revision(revision: u64) -> Recorder {
+    REPORTS.get().map(|reports| reports.recorder_for_revision(revision)).unwrap_or_default()
+}
+
 #[tauri::command]
 pub(crate) async fn record_ui_diagnostic(
     window: WebviewWindow,

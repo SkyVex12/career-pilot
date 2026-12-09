@@ -30,7 +30,7 @@ fn ring_rotates_and_in_flight_handles_cannot_cross_accounts() {
     let dir = tempdir().unwrap();
     let reports = Reports::new(dir.path());
     reports.bind(Some(10), "local origin", Some("first person"));
-    let old = reports.recorder();
+    let old = reports.recorder_for_revision(10);
     for line in 1..=40 {
         old.event(Event::ui(Ui::RenderError, "main", Some(line), None, None));
     }
@@ -39,14 +39,18 @@ fn ring_rotates_and_in_flight_handles_cannot_cross_accounts() {
     assert!(reports.scoped(10).is_none());
     reports.recorder().code(Code::Network(Network::RequestFailed));
     reports.bind(Some(12), "local origin", Some("second person"));
-    old.code(Code::Audio(Audio::DeviceUnavailable));
+    // A pending command can finish with its original recorder. Looking one up after
+    // the account switch must not attribute a failure to either login.
+    old.code(Code::Project(Project::FolderDenied));
+    reports.recorder_for_revision(10).code(Code::Project(Project::StorageUnavailable));
     let b = reports.scoped(12).unwrap();
     let clean = b.prepare("0.4.14".into()).unwrap();
     assert!(clean.events.iter().all(|e| matches!(e.code, Code::Audio(Audio::StateSnapshot))));
     let events = a.prepare("0.4.14".into()).unwrap().events;
     assert!(events.len() <= MAX_EVENTS);
     assert!(events[0].line.unwrap() > 1);
-    assert!(events.iter().any(|e| matches!(e.code, Code::Audio(Audio::DeviceUnavailable))));
+    assert!(events.iter().any(|e| matches!(e.code, Code::Project(Project::FolderDenied))));
+    assert!(!events.iter().any(|e| matches!(e.code, Code::Project(Project::StorageUnavailable))));
     for file in std::fs::read_dir(dir.path()).unwrap() {
         let file = file.unwrap();
         assert_eq!(file.file_name().len(), 64 + 5);

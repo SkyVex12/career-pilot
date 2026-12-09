@@ -208,6 +208,12 @@ pub(crate) async fn observed_account(account: &AppState, expected: u64, me: &ser
 
 impl Controller {
     fn park(&mut self, error: String) {
+        if self.parked.as_ref() != Some(&error) {
+            pairing::note_storage_failure(
+                &crate::support_reports::recorder_for_revision(self.login_revision),
+                &error,
+            );
+        }
         relay::notice(&self.notice, Some(&error));
         self.parked = Some(error);
     }
@@ -507,7 +513,7 @@ pub(crate) fn resumed(app: &AppHandle) {
 }
 
 async fn validated_local(app: &AppHandle, account: &AppState, expected: u64) -> Result<Grant, String> {
-    let diagnostics = crate::support_reports::recorder();
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let state = app.state::<WorkConnector>();
     let mut c = state.controller.lock().await;
     c.load(account, state.login_changes.subscribe()).await?;
@@ -633,7 +639,7 @@ pub(crate) async fn work_connector_choose_project(
             c.login_revision = expected;
         }
     }
-    let diagnostics = crate::support_reports::recorder();
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let (send, receive) = oneshot::channel();
     window.dialog().file().set_title("Choose the project CoRuby may read").pick_folder(move |chosen| {
         let _ = send.send(chosen);
@@ -673,7 +679,7 @@ pub(crate) async fn work_connector_enable(
     local_window(&window)?;
     let local_only = local_only.unwrap_or(false);
     let expected = revision(&account, account_scope.as_deref())?;
-    let diagnostics = crate::support_reports::recorder();
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let label = label.trim();
     if label.is_empty() || label.chars().count() > 120 {
         return Err("Enter a laptop name of up to 120 characters.".into());
@@ -720,7 +726,10 @@ pub(crate) async fn work_connector_enable(
     if revision(&account, None)? != expected || c.login_revision != expected {
         return Err("Your sign-in changed. Choose the project again.".into());
     }
-    let (owner_namespace, login_alias) = owner(&account, !local_only, local_only).await?;
+    let (owner_namespace, login_alias) = owner(&account, !local_only, local_only)
+        .await
+        .map_err(String::from)
+        .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?;
     let http = relay::client(&account.client)?;
     let (enrolled, api_base, api) = if local_only {
         (relay::Enrollment { id: Uuid::new_v4(), device_token: String::new() }, String::new(), None)
@@ -789,6 +798,7 @@ pub(crate) async fn work_connector_enable(
         Ok(())
     });
     if let Err(error) = saved {
+        pairing::note_storage_failure(&diagnostics, &error);
         if let Some(api) = api {
             let _ = api.delete(&format!("/work-connectors/{enrolled_id}")).await;
         }
@@ -810,6 +820,7 @@ pub(crate) async fn work_connector_update_settings(
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
     let expected = revision(&account, account_scope.as_deref())?;
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let mut c = state.controller.lock().await;
     c.load(&account, state.login_changes.subscribe()).await?;
     if revision(&account, None)? != expected || c.login_revision != expected {
@@ -833,7 +844,8 @@ pub(crate) async fn work_connector_update_settings(
         }
         let mut updated = g.clone();
         updated.settings = settings;
-        pairing::save(account.project_store.as_ref(), &updated)?;
+        pairing::save(account.project_store.as_ref(), &updated)
+            .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?;
         *g = updated;
         Ok(())
     })?;
@@ -879,6 +891,7 @@ pub(crate) async fn work_connector_disable(
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
     let expected = revision(&account, account_scope.as_deref())?;
+    let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let mut c = state.controller.lock().await;
     let restored = c.load(&account, state.login_changes.subscribe()).await;
     if revision(&account, None)? != expected || c.login_revision != expected {
@@ -893,7 +906,11 @@ pub(crate) async fn work_connector_disable(
         let key = match (&c.owner, &marker) {
             (None, Some(login)) => {
                 // A damaged grant can only be cleared through this login's own alias or marker.
-                Some(pairing::cached_owner(store, login)?.unwrap_or_else(|| login.clone()))
+                Some(
+                    pairing::cached_owner(store, login)
+                        .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?
+                        .unwrap_or_else(|| login.clone()),
+                )
             }
             (current, _) => current.clone(),
         };
@@ -905,22 +922,25 @@ pub(crate) async fn work_connector_disable(
         restored?;
         return Ok(c.status());
     };
-    let cleaned = account.startup_credits.with_login(|active| {
-        if active != Some(expected) {
-            return Err("Your sign-in changed. Reopen project settings.".into());
-        }
-        #[cfg(target_os = "macos")]
-        {
-            pairing::disconnect(store, &key, &origin, marker.as_deref())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            // Stores without persistent tombstones must clear the legacy fallback first.
-            pairing::forget_legacy(store, &key, &origin)?;
-            pairing::forget(store, &key)?;
-            Ok::<bool, String>(true)
-        }
-    })?;
+    let cleaned = account
+        .startup_credits
+        .with_login(|active| {
+            if active != Some(expected) {
+                return Err("Your sign-in changed. Reopen project settings.".into());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                pairing::disconnect(store, &key, &origin, marker.as_deref())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Stores without persistent tombstones must clear the legacy fallback first.
+                pairing::forget_legacy(store, &key, &origin)?;
+                pairing::forget(store, &key)?;
+                Ok::<bool, String>(true)
+            }
+        })
+        .inspect_err(|error| pairing::note_storage_failure(&diagnostics, error))?;
     direct::cancel(&app);
     c.suspend().await;
     c.loaded = true;
