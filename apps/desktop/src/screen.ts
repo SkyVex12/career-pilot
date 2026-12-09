@@ -34,6 +34,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { rest } from "./api";
 import { isMac, isWindows } from "./platform";
 import { captureNativeScreen, chooseSharedDisplay, nativeShares, NATIVE_SCREEN_SIZE, type NativeScreenSource } from "./nativeScreen";
+import { newScreenRoom, restrictScreenSubscribers, ScreenRoomConnection, type CurrentRoom } from "./screenRoom";
+import { SCREEN_QUALITIES, screenPublishOptions, ScreenSenderQuality, type ScreenQuality } from "./screenQuality";
+export { ENCODING, SCREEN_CODEC, SCREEN_QUALITIES, type ScreenQuality } from "./screenQuality";
 
 export const HOST = "host";
 
@@ -44,13 +47,6 @@ export interface Person {
 
 export interface ControlRequest extends Person { sessionId: string; requestId: string; expiresAt: number }
 export const CONTROL_REQUEST_MS = 60_000;
-export const SCREEN_QUALITIES = {
-  "720p": { width: 1280, height: 720, bitrate: 3_000_000 },
-  "1080p": { width: 1920, height: 1080, bitrate: 5_000_000 },
-  "1440p": { width: 2560, height: 1440, bitrate: 10_000_000 },
-  "2160p": { width: 3840, height: 2160, bitrate: 18_000_000 },
-} as const;
-export type ScreenQuality = keyof typeof SCREEN_QUALITIES;
 const isQuality = (value: unknown): value is ScreenQuality => typeof value === "string" && Object.prototype.hasOwnProperty.call(SCREEN_QUALITIES, value);
 
 export interface Rect {
@@ -78,6 +74,10 @@ export type InputEvent =
 
 export interface ScreenStatus {
   host: "off" | "starting" | "on";
+  reconnecting?: boolean;
+  qualityCeiling?: ScreenQuality | null;
+  /** False while the sharing window lacks a viewer list for this exact call. */
+  viewAccessReady?: boolean;
   sessionId: string | null;
   /** What the host shares: "monitor" (a whole screen), "window", or null when unknown. */
   surface: string | null;
@@ -95,6 +95,7 @@ export const SCREEN_OFF: ScreenStatus = { host: "off", sessionId: null, surface:
 type ScreenCmd =
   | { cmd: "stop"; sessionId?: string }
   | { cmd: "switch_display"; sessionId: string }
+  | { cmd: "quality_ceiling"; sessionId: string; ceiling: ScreenQuality | null }
   | { cmd: "status" }
   | { cmd: "controllers"; sessionId: string | null; allowed: Person[]; viewers?: Person[] }
   | { cmd: "control"; person: ControlRequest }
@@ -114,15 +115,6 @@ export const TOPIC = { input: "input", ask: "ask", invited: "invited_control", r
 /** At most this many of a guest's events a second; the rest are dropped. */
 export const MAX_EVENTS_PER_S = 600;
 
-/** The shared picture's encoding: sharp text while guests only watch; while a guest controls,
- * twice the frames (and the bits for them), and frames are kept over sharpness when the line
- * is short, so the pointer and what it moves keep up with the guest's hand. */
-export const SCREEN_CODEC = "h264";
-
-export const ENCODING = {
-  watch: { maxBitrate: 5_000_000, maxFramerate: 30, degradation: "maintain-resolution" },
-  control: { maxBitrate: 8_000_000, maxFramerate: 60, degradation: "balanced" },
-} as const;
 
 export interface Grant {
   url: string;
@@ -145,7 +137,7 @@ export interface HostDeps {
 }
 
 export const hostDeps: HostDeps = {
-  newRoom: () => new Room({ adaptiveStream: false, dynacast: false }),
+  newRoom: newScreenRoom,
   chooseDisplay: chooseSharedDisplay,
   capture: (signal, displaysOnly, chosen) => {
     if (isMac() || isWindows()) return captureNativeScreen(signal, displaysOnly ? "control" : "sharing", chosen);
@@ -224,6 +216,7 @@ export class HostScreen {
   private quality: ScreenQuality = "1080p";
   private qualityQueue = Promise.resolve();
   private qualityLast = new Map<string, number>();
+  private qualityHints = new Map<string, ScreenQuality>();
   private queue: Promise<void> = Promise.resolve();
   private pending = 0;
   /** The newest move that came while the app was busy: only where the pointer ends up counts. */
@@ -237,6 +230,8 @@ export class HostScreen {
   private shareEpoch = 0;
   private captureAbort: AbortController | null = null;
   private choosingDisplay = false;
+  private connection: ScreenRoomConnection | null = null;
+  private senderQuality: ScreenSenderQuality | null = null;
 
   constructor(
     private deps: HostDeps,
@@ -263,7 +258,7 @@ export class HostScreen {
 
   /** Call from the click itself: the picker comes first, while the click still counts. */
   async share(sessionId: string, displaysOnly = false, chosen?: NativeScreenSource): Promise<void> {
-    if (this.room || this.status.host === "starting") return;
+    if (this.room || this.status.host !== "off") return;
     if (this.permissionsSessionId && this.permissionsSessionId !== sessionId) {
       this.allowed = []; this.viewers = [];
     }
@@ -274,11 +269,7 @@ export class HostScreen {
     const current = () => !this.stopping && epoch === this.shareEpoch;
     this.set({ host: "starting", sessionId, error: null });
     let tracks: LocalTrack[] = [];
-    let room: Room | null = null;
-    const discard = async () => {
-      for (const track of tracks) track.stop();
-      if (room) await room.disconnect().catch(() => undefined);
-    };
+
     try {
       tracks = await this.deps.capture(captureAbort.signal, displaysOnly, chosen);
     } catch (error) {
@@ -287,71 +278,70 @@ export class HostScreen {
       this.set({ host: "off", sessionId: null, surface: null, error: cancelled ? null : String(error instanceof Error ? error.message : error) });
       return;
     }
-    if (!current()) { await discard(); return; }
+    if (!current()) { for (const track of tracks) track.stop(); return; }
     try {
-      const video = tracks.find((t) => t.kind === Track.Kind.Video);
-      if (!video) throw new Error("No screen was chosen.");
       this.tracks = tracks;
-      const available = () => {
-        if (!current()) return false;
-        if (video.mediaStreamTrack.readyState === "ended") throw new Error(nativeShares.get(video.mediaStreamTrack)?.error || "Screen capture ended before sharing was ready. Try sharing again.");
-        return true;
-      };
-      available();
-      const monitors = await this.deps.monitors();
-      if (!available()) { await discard(); return; }
-      this.target = sharedMonitor(monitors, video.mediaStreamTrack);
-      if (displaysOnly && !this.target) throw new Error("The selected display could not be identified. Choose it again to share with remote control.");
-      const grant = await this.deps.token(sessionId);
-      if (!available()) { await discard(); return; }
-      room = this.deps.newRoom();
-      const activeRoom = room;
-      this.room = room;
-      const ownsRoom = () => current() && this.room === activeRoom;
-      room.on(RoomEvent.Disconnected, () => { if (ownsRoom()) void this.stop("Screen sharing was disconnected."); });
-      room.on(RoomEvent.Reconnecting, () => {
-        if (!ownsRoom()) return;
-        for (const pending of this.status.asking) void this.decline(pending, "Screen connection interrupted");
-        void this.endControl(null);
+      const video = tracks.find(t => t.kind === Track.Kind.Video);
+      if (!video) throw new Error("No screen was chosen.");
+      const media = video.mediaStreamTrack;
+      const surface = nativeShares.get(media)?.kind ?? media.getSettings().displaySurface ?? null;
+      if (media.readyState === "ended") throw new Error(nativeShares.get(media)?.error || "Screen capture ended before sharing was ready.");
+      media.addEventListener("ended", () => {
+        if (current()) void this.stop(nativeShares.get(media)?.error ?? null);
       });
-      room.on(RoomEvent.DataReceived, (payload: Uint8Array, who?: RemoteParticipant, _kind?: unknown, topic?: string) => {
-        if (ownsRoom() && who) void this.data(payload, who, topic);
+      if (nativeShares.has(media)) media.addEventListener(NATIVE_SCREEN_SIZE, () => {
+        if (current()) void this.qualityStatus();
       });
-      room.on(RoomEvent.ParticipantDisconnected, (who: RemoteParticipant) => {
-        if (!ownsRoom()) return;
-        if (this.invited?.identity === who.identity) this.invited = null;
-        if (this.status.controller?.identity === who.identity) void this.endControl(null);
-        const request = this.status.asking.find(p => p.identity === who.identity);
-        if (request) void this.decline(request, "Assistant disconnected");
-        this.qualityLast.delete(who.identity);
+      // Identify control targets alongside ICE; a window never accepts input.
+      const monitor = surface === "monitor"
+        ? this.deps.monitors().then(all => sharedMonitor(all, media)).catch(() => null) : Promise.resolve(null);
+      if (displaysOnly) {
+        const target = await monitor;
+        if (!current()) return;
+        if (!target) throw new Error("The selected display could not be identified. Choose it again to share with remote control.");
+        this.target = target;
+      }
+      this.senderQuality = new ScreenSenderQuality(video);
+      const connection = new ScreenRoomConnection({
+        newRoom: this.deps.newRoom,
+        token: () => this.deps.token(sessionId),
+        listen: (room, owned) => {
+          this.room = room;
+          this.applyViewAccess(room, sessionId);
+          this.listenToViewers(room, () => current() && owned());
+        },
+        connected: async (room, owned) => {
+          if (!current() || !owned()) return;
+          if (media.readyState === "ended") throw new Error("The selected screen is no longer available.");
+          // Send on the connected signal transport before negotiating any track.
+          this.applyViewAccess(room, sessionId);
+          await room.localParticipant.publishTrack(video, screenPublishOptions);
+          if (!current() || !owned()) return;
+          this.senderQuality?.start();
+          this.set({ host: "on", surface, reconnecting: false, error: null });
+          const target = await monitor;
+          if (current() && owned() && target && !this.target) {
+            this.target = target;
+            this.notifyReady(this.viewers);
+          }
+        },
+        interrupted: () => {
+          this.room = null;
+          this.senderQuality?.suspend();
+          this.qualityLast.clear();
+          this.qualityHints.clear();
+          this.approved = null;
+          for (const timer of this.requestTimers.values()) clearTimeout(timer);
+          this.requestTimers.clear();
+          this.set({ reconnecting: true, asking: [] });
+          void this.endControl(null);
+        },
+        failed: error => this.stop(error instanceof Error ? error.message : String(error)),
       });
-      room.on(RoomEvent.ParticipantConnected, (who: RemoteParticipant) => {
-        if (!ownsRoom()) return;
-        void this.qualityStatus(who.identity);
-      });
-      if (nativeShares.has(video.mediaStreamTrack)) video.mediaStreamTrack.addEventListener(NATIVE_SCREEN_SIZE, () => {
-        if (ownsRoom()) void this.qualityStatus();
-      });
-      video.mediaStreamTrack.addEventListener("ended", () => {
-        if (ownsRoom()) void this.stop(nativeShares.get(video.mediaStreamTrack)?.error ?? null);
-      });
-      await room.connect(grant.url, grant.token, { autoSubscribe: false });
-      if (!ownsRoom() || !available()) { await discard(); return; }
-      await room.localParticipant.publishTrack(video, {
-        source: Track.Source.ScreenShare,
-        simulcast: false,
-        videoCodec: SCREEN_CODEC,
-        screenShareEncoding: { maxBitrate: ENCODING.watch.maxBitrate, maxFramerate: ENCODING.watch.maxFramerate },
-        degradationPreference: ENCODING.watch.degradation,
-      });
-      if (!ownsRoom() || !available()) { await discard(); return; }
-      const native = nativeShares.get(video.mediaStreamTrack);
-      const surface = native?.kind ?? video.mediaStreamTrack.getSettings().displaySurface ?? null;
-      this.set({ host: "on", surface, error: null });
-
-    } catch (e) {
-      if (current()) await this.stop(e instanceof Error ? e.message : String(e));
-      else await discard();
+      this.connection = connection;
+      await connection.open();
+    } catch (error) {
+      if (current()) await this.stop(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -375,36 +365,80 @@ export class HostScreen {
     } finally { this.choosingDisplay = false; }
   }
 
+  private applyViewAccess(room: Room, sessionId: string) {
+    const ready = this.permissionsSessionId === sessionId;
+    const permitted = ready ? this.viewers.map(person => person.identity).filter(id => id.startsWith("seat:")) : [];
+    restrictScreenSubscribers(room, permitted);
+    if (this.status.viewAccessReady !== ready) this.set({ viewAccessReady: ready });
+  }
+
+  private listenToViewers(room: Room, current: CurrentRoom) {
+    room.on(RoomEvent.Reconnecting, () => {
+      if (!current()) return;
+      for (const pending of this.status.asking) void this.decline(pending, "Screen connection interrupted");
+      void this.endControl(null);
+    });
+    room.on(RoomEvent.DataReceived, (payload, who, _kind, topic) => {
+      if (current() && who) void this.data(payload, who, topic);
+    });
+    room.on(RoomEvent.ParticipantDisconnected, who => {
+      if (!current()) return;
+      if (this.invited?.identity === who.identity) this.invited = null;
+      if (this.status.controller?.identity === who.identity) void this.endControl(null);
+      const request = this.status.asking.find(p => p.identity === who.identity);
+      if (request) void this.decline(request, "Assistant disconnected");
+      this.qualityLast.delete(who.identity);
+      this.qualityHints.delete(who.identity);
+      this.scheduleQuality();
+    });
+    room.on(RoomEvent.ParticipantConnected, who => {
+      if (!current()) return;
+      void this.qualityStatus(who.identity);
+      this.scheduleQuality();
+    });
+  }
+
   async stop(error: string | null): Promise<void> {
-    this.shareEpoch += 1;
+    const epoch = ++this.shareEpoch;
     for (const timer of this.requestTimers.values()) clearTimeout(timer);
     this.requestTimers.clear(); this.requestCooldown.clear(); this.approved = null;
     this.qualityLast.clear(); this.quality = "1080p";
+    this.qualityHints.clear();
     this.captureAbort?.abort();
     this.captureAbort = null;
     this.stopping = true;
-    await this.endControl(null);
-    const room = this.room;
+    const releasing = this.endControl(null);
+    const connection = this.connection;
+    this.connection = null;
     this.room = null;
+    this.senderQuality?.stop();
+    this.senderQuality = null;
     for (const t of this.tracks) t.stop();
     this.tracks = [];
     this.target = null;
-    if (room) await room.disconnect();
-    if (room || this.status.host !== "off" || error) this.set({ ...SCREEN_OFF, stopped: this.status.stopped, error });
+    if (epoch === this.shareEpoch && (connection || this.status.host !== "off" || error)) this.set({ ...SCREEN_OFF, stopped: this.status.stopped, error });
+    try { await connection?.close(); } finally { await releasing; }
   }
 
   // --- Control ---------------------------------------------------------------------------
 
   /** Eligibility follows the live session roster. Invitation-based control also verifies the stored host decision. */
-  setAllowed(allowed: Person[], viewers: Person[] = allowed, sessionId?: string | null): void {
+  setAllowed(allowed: Person[], viewerList?: Person[], sessionId?: string | null): void {
     if (sessionId !== undefined) {
       if (this.status.sessionId && sessionId !== this.status.sessionId) return;
-      this.permissionsSessionId = sessionId;
     }
+    const viewers = viewerList ?? (sessionId === undefined ? allowed : []);
+    this.permissionsSessionId = viewerList ? sessionId ?? null : null;
     const revoked = this.allowed.filter(p => !allowed.some(q => q.identity === p.identity));
     const added = allowed.filter(p => !this.allowed.some(q => q.identity === p.identity));
     this.allowed = allowed;
     this.viewers = viewers;
+    if (this.room && this.status.sessionId) {
+      try { this.applyViewAccess(this.room, this.status.sessionId); }
+      catch (error) { void this.stop(error instanceof Error ? error.message : String(error)); return; }
+    }
+    for (const identity of this.qualityHints.keys()) if (!viewers.some(person => person.identity === identity)) this.qualityHints.delete(identity);
+    this.scheduleQuality();
     if (this.approved && revoked.some(p => p.identity === this.approved?.identity)) void this.decline(this.approved, "Control permission removed");
     const may = (identity: string) => allowed.some(a => a.identity === identity) && viewers.some(a => a.identity === identity);
     if (this.invited && !may(this.invited.identity)) this.invited = null;
@@ -573,24 +607,8 @@ export class HostScreen {
 
   }
 
-  /** The picture's encoding for watching or for control (ENCODING), changed on the live share. */
-  private async tune(mode: keyof typeof ENCODING): Promise<void> {
-    const video = this.tracks.find((t) => t.kind === Track.Kind.Video);
-    const sender = video?.sender;
-    if (!sender) return;
-    const want = ENCODING[mode];
-    try {
-      const p = sender.getParameters() as RTCRtpSendParameters & { degradationPreference?: string };
-      if (!p.encodings?.length) return;
-      for (const e of p.encodings) {
-        e.maxBitrate = SCREEN_QUALITIES[this.quality].bitrate * (mode === "control" ? 1.6 : 1);
-        e.maxFramerate = want.maxFramerate;
-      }
-      p.degradationPreference = want.degradation;
-      await sender.setParameters(p);
-    } catch {
-      // The share keeps its encoding; control works the same, only less smoothly.
-    }
+  private async tune(mode: "watch" | "control"): Promise<void> {
+    await this.senderQuality?.configure(this.quality, mode === "control");
   }
 
   private async tell(identity: string, on: boolean, requestId?: string, reason?: string): Promise<void> {
@@ -614,20 +632,39 @@ export class HostScreen {
     }).catch(() => undefined);
   }
 
-  private async changeQuality(quality: ScreenQuality, identity: string, shareEpoch: number): Promise<void> {
-    if (shareEpoch !== this.shareEpoch || !this.room || !this.viewers.some(p => p.identity === identity) || !this.present(identity)) return;
-    try {
-      const track = this.tracks.find(t => t.kind === Track.Kind.Video)?.mediaStreamTrack;
-      if (!track) return;
-      const { width, height } = SCREEN_QUALITIES[quality];
-      const native = nativeShares.get(track);
-      if (native?.setQuality) await native.setQuality(height);
-      else await track.applyConstraints({ width: { ideal: width, max: width }, height: { ideal: height, max: height } });
-      if (shareEpoch !== this.shareEpoch) return;
-      this.quality = quality;
-      await this.tune(this.status.controller ? "control" : "watch");
-      await this.qualityStatus();
-    } catch (e) { await this.qualityStatus(identity, e instanceof Error ? e.message : "Resolution could not be changed."); }
+  async setQualityCeiling(ceiling: ScreenQuality | null): Promise<void> {
+    if (ceiling !== null && !isQuality(ceiling)) return;
+    this.set({ qualityCeiling: ceiling });
+    await this.scheduleQuality();
+  }
+
+  private scheduleQuality(requester?: string): Promise<void> {
+    const room = this.room;
+    if (!room) return Promise.resolve();
+    this.qualityQueue = this.qualityQueue.then(async () => {
+      if (room !== this.room) return;
+      const viewers = this.viewers.filter(person => this.present(person.identity));
+      const requests = viewers.map(person => this.qualityHints.get(person.identity) ?? "1080p");
+      // There is one forward layer. Preserve the highest detail an active
+      // viewer needs within the host's ceiling; the sender can still adapt down.
+      let quality = requests.reduce<ScreenQuality>((top, value) =>
+        SCREEN_QUALITIES[value].height > SCREEN_QUALITIES[top].height ? value : top, requests.length ? "720p" : "1080p");
+      const limit = this.status.qualityCeiling;
+      if (limit && SCREEN_QUALITIES[quality].height > SCREEN_QUALITIES[limit].height) quality = limit;
+      if (quality === this.quality) {
+        if (requester) await this.qualityStatus(requester);
+        return;
+      }
+      try {
+        await this.senderQuality?.configure(quality, !!this.status.controller);
+        if (room !== this.room) return;
+        this.quality = quality;
+        await this.qualityStatus();
+      } catch (error) {
+        if (room === this.room) await this.qualityStatus(requester, error instanceof Error ? error.message : "Resolution could not be changed.");
+      }
+    });
+    return this.qualityQueue;
   }
 
   private async data(payload: Uint8Array, who: RemoteParticipant, topic?: string): Promise<void> {
@@ -645,9 +682,8 @@ export class HostScreen {
       const now = this.deps.now();
       if (now - (this.qualityLast.get(who.identity) ?? -Infinity) < 1000) return;
       this.qualityLast.set(who.identity, now);
-      const selected = quality, epoch = this.shareEpoch;
-      this.qualityQueue = this.qualityQueue.then(() => this.changeQuality(selected, who.identity, epoch));
-      await this.qualityQueue;
+      this.qualityHints.set(who.identity, quality);
+      await this.scheduleQuality(who.identity);
       return;
     }
     if (topic === TOPIC.ask || topic === TOPIC.invited) {
@@ -751,6 +787,7 @@ export function startScreenHost(deps: HostDeps = hostDeps): () => void {
     if (!host.sharing && host.status.host === "off") return;
     if (c.cmd === "stop") { if (!c.sessionId || c.sessionId === host.status.sessionId) void host.stop(null); }
     else if (c.cmd === "switch_display") void host.switchDisplay(c.sessionId);
+    else if (c.cmd === "quality_ceiling") { if (c.sessionId === host.status.sessionId) void host.setQualityCeiling(c.ceiling); }
     else if (c.cmd === "control") void host.allow(c.person);
     else if (c.cmd === "decline") void host.decline(c.request);
     else if (c.cmd === "control_off") void host.endControl(null, "host");
@@ -780,8 +817,12 @@ export function stopScreen(sessionId?: string): Promise<void> {
   return emit(CMD, { cmd: "stop", ...(sessionId ? { sessionId } : {}) } satisfies ScreenCmd);
 }
 
+export function setHostQualityCeiling(sessionId: string, ceiling: ScreenQuality | null): Promise<void> {
+  return emit(CMD, { cmd: "quality_ceiling", sessionId, ceiling } satisfies ScreenCmd);
+}
+
 /** Tell the sharing window who may control now (the seats holding `device.control`). */
-export function screenControllers(sessionId: string | null, allowed: Person[], viewers: Person[] = allowed): Promise<void> {
+export function screenControllers(sessionId: string | null, allowed: Person[], viewers: Person[] = []): Promise<void> {
   return emit(CMD, { cmd: "controllers", sessionId, allowed, viewers } satisfies ScreenCmd);
 }
 
@@ -816,7 +857,7 @@ export interface GuestDeps {
 }
 
 export const guestDeps: GuestDeps = {
-  newRoom: () => new Room({ adaptiveStream: false, dynacast: false }),
+  newRoom: newScreenRoom,
   token: (seatId) => rest.guestScreen(seatId),
 };
 
@@ -970,7 +1011,12 @@ export class GuestScreen {
       this.room = null;
       this.track = null;
       if (room) await room.disconnect().catch(() => undefined);
-      this.set({ ...GUEST_OFF, error: e instanceof Error ? e.message : String(e) });
+      const message = e instanceof Error ? e.message : String(e);
+      if (this.retries && (room || /^could not reach /i.test(message) || /\(HTTP 5\d\d\)$/.test(message))) {
+        await this.reopen(null);
+      } else {
+        this.set({ ...GUEST_OFF, error: message });
+      }
     }
   }
 
@@ -1011,7 +1057,7 @@ export class GuestScreen {
     await this.publish(TOPIC.input, { events }, !events.every((e) => e.t === "move"));
   }
 
-  private async reopen(room: Room): Promise<void> {
+  private async reopen(room: Room | null): Promise<void> {
     if (this.closed || this.room !== room) return;
     const epoch = ++this.epoch;
     clearTimeout(this.requestTimer); this.requestId = null;

@@ -378,7 +378,7 @@ impl Client {
                 }
             };
             self.token_expires_at = token.expires_at;
-            let ws = match connect(&self.config.url, &token).await {
+            let ws = match connect(&self.config.url, &token, true).await {
                 Ok(ws) => ws,
                 Err(e) => {
                     self.emit(ClientEvent::Warning { message: format!("connect failed: {e}") });
@@ -777,10 +777,15 @@ impl Client {
     }
 }
 
-pub(crate) async fn connect(url: &str, token: &Token) -> Result<Ws, String> {
+pub(crate) async fn connect(url: &str, token: &Token, host: bool) -> Result<Ws, String> {
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
     let auth = HeaderValue::from_str(&format!("Bearer {}", token.access_token)).map_err(|e| e.to_string())?;
     request.headers_mut().insert("Authorization", auth);
+    if host {
+        let mut proof = HeaderValue::from_static(crate::screen_return::host_proof());
+        proof.set_sensitive(true);
+        request.headers_mut().insert(crate::screen_return::HOST_PROOF_HEADER, proof);
+    }
     // Speech/control frames are latency-sensitive. Set TCP_NODELAY on the underlying socket
     // through the supported connector, before either the WS or WSS handshake.
     match tokio::time::timeout(
@@ -803,7 +808,7 @@ pub async fn end_session(
     session_id: Uuid,
 ) -> Result<Option<u16>, String> {
     let token = tokens.current().await.map_err(|e| e.to_string())?;
-    let mut ws = connect(url, &token).await?;
+    let mut ws = connect(url, &token, true).await?;
     for m in [
         ClientMessage::SessionResume(SessionResume { session_id, last_seq: 0 }),
         ClientMessage::SessionEnd(SessionEnd { summarize: None }),
@@ -878,6 +883,10 @@ mod tests {
                     socket,
                     |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
                         assert_eq!(request.headers()["Authorization"], "Bearer socket-option-test");
+                        assert_eq!(
+                            request.headers()[crate::screen_return::HOST_PROOF_HEADER],
+                            crate::screen_return::host_proof()
+                        );
                         Ok(response)
                     },
                 )
@@ -890,7 +899,7 @@ mod tests {
                 ws.flush().await.unwrap();
             });
             let token = Token { access_token: "socket-option-test".into(), expires_at: None };
-            let mut ws = connect(&format!("ws://{address}/session"), &token).await.unwrap();
+            let mut ws = connect(&format!("ws://{address}/session"), &token, true).await.unwrap();
             let MaybeTlsStream::Plain(socket) = ws.get_ref() else { panic!("local WS must be plain") };
             assert!(socket.nodelay().unwrap());
             ws.send(Message::binary(vec![1, 2, 3, 4])).await.unwrap();

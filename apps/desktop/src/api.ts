@@ -830,6 +830,21 @@ export interface VoiceDevice {
 }
 
 /** A guest seat as the host lists it (GET /sessions/{id}/seats). */
+export interface ScreenReturnGrant {
+  session_id: string;
+  seat_id: string | null;
+  grant_id: string | null;
+  revision: number;
+  quality?: "720p" | "1080p" | "1440p" | "2160p" | null;
+}
+interface ScreenReturnToken {
+  url: string;
+  token: string;
+  identity: string;
+  room: string;
+  grant_id: string;
+  seat_id: string;
+}
 export interface HostSeat {
   seat_id: string;
   name: string;
@@ -1322,7 +1337,7 @@ export const rest = {
   checkInvitedControl: (sessionId: string, seatId: string) =>
     call<{ valid_for_ms: number }>("POST", `/sessions/${sessionId}/seats/${seatId}/control-check`),
   /** The call's seats, and whether this server can carry guests' voice and the host's screen. */
-  seatsOf: (sessionId: string) => call<{ seats: HostSeat[]; voice?: boolean; screen?: boolean }>("GET", `/sessions/${sessionId}/seats`),
+  seatsOf: (sessionId: string) => call<{ seats: HostSeat[]; voice?: boolean; screen?: boolean; screen_return?: boolean }>("GET", `/sessions/${sessionId}/seats`),
   admitGuest: (sessionId: string, seatId: string) => call<HostSeat>("PATCH", `/sessions/${sessionId}/seats/${seatId}`, { admit: true }),
   setGuestCapabilities: (sessionId: string, seatId: string, capabilities: string[], expectedCapabilities?: string[], controlOnShare?: boolean) =>
     call<HostSeat>("PATCH", `/sessions/${sessionId}/seats/${seatId}`, { capabilities, ...(expectedCapabilities ? { expected_capabilities: expectedCapabilities } : {}), ...(controlOnShare !== undefined && { control_on_share: controlOnShare }) }),
@@ -1331,6 +1346,14 @@ export const rest = {
   guestVoice: (seatId: string) => call<{ url: string; token: string }>("POST", `/seats/${seatId}/voice`),
   hostScreen: (sessionId: string) => call<{ url: string; token: string }>("POST", `/sessions/${sessionId}/screen`),
   guestScreen: (seatId: string) => call<{ url: string; token: string; control: boolean; can_request_control?: boolean; control_on_share?: boolean }>("POST", `/seats/${seatId}/screen`),
+  hostReturnGrant: (sid: string) => call<ScreenReturnGrant>("GET", `/sessions/${sid}/screen-return`, undefined, POLL_READ),
+  helperReturnGrant: (seat: string) => call<ScreenReturnGrant>("GET", `/seats/${seat}/screen-return`, undefined, POLL_READ),
+  setReturnPresenter: (sid: string, seat: string | null, revision: number) =>
+    call<ScreenReturnGrant>("PUT", `/sessions/${sid}/screen-return`, { seat_id: seat, expected_revision: revision }),
+  hostReturnToken: (sid: string, grant: string) => call<ScreenReturnToken>("POST", `/sessions/${sid}/screen-return/token`, { grant_id: grant }),
+  setReturnQuality: (sid: string, grant: string, quality: ScreenReturnGrant["quality"]) =>
+    call<ScreenReturnGrant>("POST", `/sessions/${sid}/screen-return/quality`, { grant_id: grant, quality }),
+  helperReturnToken: (seat: string, grant: string) => call<ScreenReturnToken>("POST", `/seats/${seat}/screen-return/token`, { grant_id: grant }),
   mySeats: () => call<{ seats: MySeat[] }>("GET", "/seats", undefined, POLL_READ),
   acceptSeat: (seatId: string) => call<{ status: string }>("POST", `/seats/${seatId}/accept`),
   declineSeat: (seatId: string) => call<{ status: string }>("POST", `/seats/${seatId}/decline`),

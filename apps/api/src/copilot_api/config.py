@@ -78,6 +78,7 @@ class ApiSettings(DataSettings):
     livekit_url: str | None = None  # wss://<project>.livekit.cloud
     livekit_api_key: str | None = None
     livekit_api_secret: SecretStr | None = None
+    screen_return_enabled: bool = False
 
     @field_validator("xruby_support_origin", "xruby_support_chat_origin")
     @classmethod

@@ -10,7 +10,22 @@ import "./capture.css";
 export type NativeScreenSource = { id: number; kind: "monitor" | "window"; title: string; monitor_id?: string };
 type Source = NativeScreenSource;
 export const NATIVE_SCREEN_SIZE = "coruby:native-screen-size";
-export const nativeShares = new WeakMap<MediaStreamTrack, Source & { error?: string; dimensions?: { width: number; height: number }; setQuality?: (height: number) => Promise<void> }>();
+export interface NativeFrameTiming {
+  /** Windows capture and JPEG, or macOS processing from ScreenCaptureKit's sample callback through JPEG. */
+  captureMs: number;
+  ipcMs: number;
+  decodeDrawMs: number;
+  /** Upper bound at canvas draw: includes the entire IPC round trip and excludes RTP encoding. */
+  frameAgeMs: number;
+  skippedFrames: number;
+}
+type SharedSource = Source & {
+  error?: string;
+  dimensions?: { width: number; height: number };
+  timing?: NativeFrameTiming;
+  setQuality?: (height: number, fps?: number) => Promise<void>;
+};
+export const nativeShares = new WeakMap<MediaStreamTrack, SharedSource>();
 const cancelled = () => new DOMException("Share cancelled", "AbortError");
 
 type SourceKind = Source["kind"];
@@ -153,7 +168,10 @@ export function NativeSourceTiles({ sources, selected, onSelect, label }: Source
   </div>;
 }
 
-function SourcePicker({ finish, displaysOnly }: { finish: (source?: Source) => void; displaysOnly: boolean }) {
+type SharePickerMode = "sharing" | "control" | "return";
+
+function SourcePicker({ finish, mode }: { finish: (source?: Source) => void; mode: SharePickerMode }) {
+  const displaysOnly = mode === "control";
   const [sources, setSources] = useState<Source[] | null>(null);
   const [loadError, setLoadError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -191,12 +209,12 @@ function SourcePicker({ finish, displaysOnly }: { finish: (source?: Source) => v
             </Tabs.Content>;
           })}
       </div>
-      {!displaysOnly && sources && sources.length > 0 && <p className="capture-access">{kind === "monitor" ? "Your assistant can view the entire display." : "Your assistant can view the selected window."}</p>}
+      {!displaysOnly && sources && sources.length > 0 && <p className="capture-access">{mode === "return" ? "Only the host can view this source." : kind === "monitor" ? "Your assistant can view the entire display." : "Your assistant can view the selected window."}</p>}
     </Tabs.Root>
   </Dialog>;
 }
 
-function choose(signal?: AbortSignal, displaysOnly = false): Promise<Source> {
+function choose(signal?: AbortSignal, mode: SharePickerMode = "sharing"): Promise<Source> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(cancelled()); return; }
     const host = document.createElement("div");
@@ -214,11 +232,11 @@ function choose(signal?: AbortSignal, displaysOnly = false): Promise<Source> {
     };
     signal?.addEventListener("abort", abort, { once: true });
     window.addEventListener("pagehide", abort, { once: true });
-    root.render(<SourcePicker finish={finish} displaysOnly={displaysOnly} />);
+    root.render(<SourcePicker finish={finish} mode={mode} />);
   });
 }
 
-export const chooseSharedDisplay = (signal?: AbortSignal) => choose(signal, true);
+export const chooseSharedDisplay = (signal?: AbortSignal) => choose(signal, "control");
 
 const RECORDING_FPS = 24;
 
@@ -252,18 +270,22 @@ async function decodeFrame(reply: ArrayBuffer | number[]) {
 
 /** Native capture provides one app-owned picker and stop control on Windows and macOS. Latest-frame polling
  * provides backpressure: a slow renderer never accumulates old video or delays remote input. */
-export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharing" | "recording" | "control" = "sharing", chosen?: NativeScreenSource): Promise<LocalVideoTrack[]> {
+export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharing" | "recording" | "control" | { viewOnly?: boolean } = "sharing", chosen?: NativeScreenSource): Promise<LocalVideoTrack[]> {
   if (signal?.aborted) throw cancelled();
   const canvas = document.createElement("canvas");
   if (typeof canvas.captureStream !== "function") throw new Error("This webview cannot publish screen video. Update the app and its webview runtime.");
   if (purpose === "recording" && !chosen) throw new Error("Choose a display or window to record.");
-  const source = chosen ?? await choose(signal, purpose === "control");
+  const viewOnly = typeof purpose === "object" && purpose.viewOnly === true;
+  const source = chosen ?? await choose(signal, viewOnly ? "return" : purpose === "control" ? "control" : "sharing");
   if (purpose === "control" && source.kind !== "monitor") throw new Error("Choose an entire display for remote control.");
   if (signal?.aborted) throw cancelled();
   const recording = purpose === "recording";
-  const token = await invoke<number>("native_screen_start", { id: source.id, kind: source.kind, ...(recording && { purpose }) });
+  const token = await invoke<number>("native_screen_start", { id: source.id, kind: source.kind, ...(recording && { purpose }), ...(viewOnly && { viewOnly }) });
   let stopped = false;
   let sequence = 0;
+  let frameRate = 30;
+  let useBitmap = typeof createImageBitmap === "function";
+  let timing: NativeFrameTiming | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let video: MediaStreamTrack | undefined;
   let local: LocalVideoTrack | undefined;
@@ -281,13 +303,13 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
   const context = canvas.getContext("2d", { alpha: false });
   let lastPaint = 0;
   async function draw(): Promise<boolean> {
-    const packet = await invoke<ArrayBuffer | number[]>(recording ? "native_recording_frame" : "native_screen_frame", { token, after: sequence });
-    if (stopped) return false;
-    const frame = await decodeFrame(packet);
-    if (!frame) return false;
-    try {
+    if (recording) {
+      const packet = await invoke<ArrayBuffer | number[]>("native_recording_frame", { token, after: sequence });
       if (stopped) return false;
-      if (recording) {
+      const frame = await decodeFrame(packet);
+      if (!frame) return false;
+      try {
+        if (stopped) return false;
         if (sequence === 0) {
           canvas.width = frame.width;
           canvas.height = frame.height;
@@ -302,21 +324,70 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
           context!.fillRect(0, 0, canvas.width, canvas.height);
         }
         context!.drawImage(frame.image, Math.floor((canvas.width - width) / 2), Math.floor((canvas.height - height) / 2), width, height);
-      } else {
-        const resized = canvas.width !== frame.width || canvas.height !== frame.height;
-        if (resized) { canvas.width = frame.width; canvas.height = frame.height; }
-        context!.drawImage(frame.image, 0, 0);
-        // Publish new dimensions only after drawing the requested size.
-        const shared = video && nativeShares.get(video);
-        if (resized && video && shared) {
-          shared.dimensions = { width: frame.width, height: frame.height };
+        sequence = frame.sequence;
+        lastPaint = performance.now();
+        return true;
+      } finally { frame.release(); }
+    }
+    const requestedAt = performance.now();
+    const reply = await invoke<ArrayBuffer | number[]>("native_screen_frame", { token, after: sequence });
+    if (stopped) return false;
+    if (Array.isArray(reply) && reply.length > 8_000_024) throw new Error("Invalid native screen frame length.");
+    const packet = Array.isArray(reply) ? Uint8Array.from(reply).buffer : reply;
+    if (!packet.byteLength) return false;
+    if (packet.byteLength <= 24 || packet.byteLength > 8_000_024) throw new Error("Invalid native screen frame length.");
+    const receivedAt = performance.now();
+    const header = new DataView(packet);
+    const next = Number(header.getBigUint64(0, true));
+    const width = header.getUint32(8, true), height = header.getUint32(12, true);
+    if (!Number.isSafeInteger(next) || next <= sequence || !width || !height || width > 3840 || height > 2160) {
+      throw new Error("Invalid native screen frame dimensions or sequence.");
+    }
+    const jpeg = new Blob([new Uint8Array(packet, 24)], { type: "image/jpeg" });
+    let objectUrl: string | undefined;
+    let bitmap: ImageBitmap | undefined;
+    try {
+      let image: CanvasImageSource;
+      if (useBitmap) {
+        try { bitmap = await createImageBitmap(jpeg); }
+        catch { useBitmap = false; } // Some WebViews expose ImageBitmap without a working JPEG decoder.
+      }
+      if (bitmap) image = bitmap;
+      else {
+        const element = new Image();
+        objectUrl = URL.createObjectURL(jpeg);
+        element.src = objectUrl;
+        await element.decode();
+        image = element;
+      }
+      if (stopped) return false;
+      const resized = canvas.width !== width || canvas.height !== height;
+      if (resized) { canvas.width = width; canvas.height = height; }
+      // Start the track before drawing the first screen change, even on a static desktop.
+      if (!video) {
+        video = canvas.captureStream(30).getVideoTracks()[0];
+        if (!video) throw new Error("Could not create the screen video track.");
+      }
+      context!.drawImage(image, 0, 0);
+      lastPaint = performance.now();
+      const decodeDrawMs = lastPaint - receivedAt;
+      timing = { captureMs: header.getUint32(16, true) / 1000, ipcMs: receivedAt - requestedAt,
+        decodeDrawMs, frameAgeMs: header.getUint32(20, true) / 1000 + receivedAt - requestedAt + decodeDrawMs,
+        skippedFrames: (timing?.skippedFrames ?? 0) + next - sequence - 1 };
+      sequence = next;
+      const shared = nativeShares.get(video);
+      if (shared) {
+        shared.timing = timing;
+        if (resized) {
+          shared.dimensions = { width, height };
           video.dispatchEvent(new Event(NATIVE_SCREEN_SIZE));
         }
       }
-      sequence = frame.sequence;
-      lastPaint = performance.now();
-      return true;
-    } finally { frame.release(); }
+    } finally {
+      bitmap?.close();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+    return true;
   }
   function repeatStillFrame() {
     // A canvas track only emits after a paint. Keep the endpoints of a completely static clip
@@ -336,12 +407,13 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
       if (Date.now() >= deadline) throw new Error("No screen frames arrived. Make sure the display or window is available and screen capture is allowed, then try again.");
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
-    video = canvas.captureStream(recording ? RECORDING_FPS : 30).getVideoTracks()[0];
+    if (recording) video = canvas.captureStream(RECORDING_FPS).getVideoTracks()[0];
     if (!video) throw new Error("Could not create the screen video track.");
     video.contentHint = "detail";
-    nativeShares.set(video, { ...source, dimensions: { width: canvas.width, height: canvas.height }, ...(recording ? {} : { setQuality: (height: number) => {
-      if (stopped) return Promise.reject(new Error("Screen sharing has stopped."));
-      return invoke<void>("native_screen_quality", { token, height });
+    nativeShares.set(video, { ...source, timing, dimensions: { width: canvas.width, height: canvas.height }, ...(recording ? {} : { setQuality: async (height: number, fps?: number) => {
+      if (stopped) throw new Error("Screen sharing has stopped.");
+      await invoke<void>("native_screen_quality", { token, height, ...(fps === undefined ? {} : { fps }) });
+      if (fps) frameRate = fps;
     } }) });
     repeatStillFrame();
     local = new LocalVideoTrack(video, undefined, true);
@@ -354,8 +426,9 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
     };
     const pump = async () => {
       const started = performance.now();
+      let painted = false;
       try {
-        const painted = await draw();
+        painted = await draw();
         if (!painted && !stopped && performance.now() - lastPaint >= 1000) repeatStillFrame();
       }
       catch (error) {
@@ -363,9 +436,10 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
         nativeShares.set(video!, { ...source, error: error instanceof Error ? error.message : String(error) });
         local!.stop(); video!.dispatchEvent(new Event("ended"));
       }
-      // One outstanding read/decode. An expensive frame consumes its time slot rather than
-      // adding another full interval before we ask for the most recent capture.
-      if (!stopped) timer = setTimeout(() => void pump(), Math.max(0, (recording ? 1000 / RECORDING_FPS : 16) - (performance.now() - started)));
+      if (!stopped) {
+        const interval = 1000 / (recording ? RECORDING_FPS : frameRate);
+        timer = setTimeout(() => void pump(), recording || painted ? Math.max(0, interval - (performance.now() - started)) : interval / 2);
+      }
     };
     void pump();
     return [local];

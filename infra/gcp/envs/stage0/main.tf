@@ -198,10 +198,11 @@ locals {
       COPILOT_EMAIL_FROM    = var.email_from
       COPILOT_SMTP_PASSWORD = "{{secret:${local.prefix}-email-smtp-password}}"
       }, var.livekit_url == "" ? {} : {
-      # Guest seats' voice: unset, voice is off and the rest of guest seats works.
-      COPILOT_LIVEKIT_URL        = var.livekit_url
-      COPILOT_LIVEKIT_API_KEY    = var.livekit_api_key
-      COPILOT_LIVEKIT_API_SECRET = "{{secret:${local.prefix}-livekit-api-secret}}"
+      # LiveKit credentials also serve the private helper screen room.
+      COPILOT_LIVEKIT_URL           = var.livekit_url
+      COPILOT_LIVEKIT_API_KEY       = var.livekit_api_key
+      COPILOT_LIVEKIT_API_SECRET    = "{{secret:${local.prefix}-livekit-api-secret}}"
+      COPILOT_SCREEN_RETURN_ENABLED = tostring(var.enable_screen_return)
     })
     worker = merge(local.model_env, local.data_env, {
       HOST                        = "127.0.0.1"

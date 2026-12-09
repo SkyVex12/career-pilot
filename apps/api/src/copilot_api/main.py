@@ -45,6 +45,7 @@ from copilot_api.routes import (
     profiles,
     project_chat_history,
     resumes,
+    screen_returns,
     seats,
     session_audit,
     session_feedback,
@@ -206,7 +207,10 @@ def create_app(services: Services | None = None) -> FastAPI:
         prepare_runner = Runner(app.state.services)
         runner_task = None
         prepare_task = None
+        screen_cleanup = None
         try:
+            if app.state.services.settings.livekit():
+                screen_cleanup = asyncio.create_task(screen_returns.maintain(app.state.services))
             if app.state.services.settings.xruby_preparation_enabled:
                 await validate_release(app.state.services)
                 prepare_task = asyncio.create_task(prepare_runner.run())
@@ -214,6 +218,9 @@ def create_app(services: Services | None = None) -> FastAPI:
                 runner_task = asyncio.create_task(runner.run())
             yield
         finally:
+            if screen_cleanup is not None:
+                screen_cleanup.cancel()
+                await asyncio.gather(screen_cleanup, return_exceptions=True)
             prepare_runner.stop.set()
             if prepare_task is not None:
                 prepare_task.cancel()
@@ -233,6 +240,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     app = FastAPI(title="CoRuby API", version=__version__, lifespan=lifespan)
     app.add_middleware(VersionGuard)
     app.add_middleware(RequestLog)
+    app.add_middleware(screen_returns.PrivateScreenResponses)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
@@ -282,6 +290,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         resumes,
         sessions,
         seats,
+        screen_returns,
         employers,
         ask,
         personal_ai,

@@ -35,6 +35,7 @@ from copilot_core import (
     keys,
     knowledge,
     languages,
+    livekit,
     logs,
     personal_ai,
     profiles,
@@ -2481,6 +2482,8 @@ class Session:
         if self.ending:
             return
         self.ending = True
+        # Media admission closes on the accepted end, before answer and log drains.
+        self.writer.set_state(screen_ending="1")
         self.stop_meter()
         self.turns.cancel()
         self._cancel_warm()
@@ -2711,7 +2714,10 @@ class Session:
             )
             self.ws, self.send_q, self.disconnected_at = ws, q, None
             self.auth_warned = False
-            self.writer.set_state(status="active")
+            self.writer.set_state(
+                status="active",
+                screen_host_hash=livekit.host_proof_hash(ws.headers.get("x-coruby-host-proof")),
+            )
             if replay is None:
                 replay = [(s, m) for s, m in self.ring if s > last_seq]
             # Stream the bounded replay separately; copying it into the socket queue would

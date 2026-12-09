@@ -13,7 +13,9 @@ from copilot_core.livekit import (
     LiveKit,
     LiveKitError,
     guest_identity,
+    host_proof_hash,
     room_of,
+    screen_return_room,
     screen_room_of,
 )
 
@@ -100,3 +102,25 @@ async def test_a_guest_not_in_the_room_is_no_error_and_a_refusal_is() -> None:
                     await LK.remove("r", "i", client)
             else:
                 assert await LK.remove("r", "i", client) is expected
+
+
+def test_private_rooms_and_socket_proofs_are_scoped() -> None:
+    assert screen_return_room(SID, SEAT, "new") != screen_return_room(SID, SEAT, "old")
+    assert screen_return_room(SID, SEAT, "new") != screen_room_of(SID)
+    assert host_proof_hash(None) == host_proof_hash("not a secret") == ""
+    proof = "af" * 32
+    assert host_proof_hash(proof) == host_proof_hash(proof.upper())
+    assert host_proof_hash(proof) not in ("", proof, host_proof_hash("bf" * 32))
+
+
+async def test_revoke_sets_explicit_cutoff_for_disconnected_identities() -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        assert json.loads(request.content) == {
+            "room": "retired",
+            "identity": HOST,
+            "revoke_token_ts": 105,
+        }
+        return httpx2.Response(200, json={})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        assert await LK.remove("retired", HOST, client, revoke_token_ts=105)

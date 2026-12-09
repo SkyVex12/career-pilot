@@ -32,6 +32,7 @@ mod release;
 mod remote;
 #[cfg(any(target_os = "macos", test))]
 mod remote_macos;
+mod screen_return_window;
 mod session_feedback;
 mod session_notifications;
 #[cfg(windows)]
@@ -1058,7 +1059,7 @@ fn is_workspace_mutation(method: &str, path: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn api_call(
     app: AppHandle,
-    webview: tauri::Webview,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     method: String,
     path: String,
@@ -1087,6 +1088,22 @@ async fn api_call(
     }
     let mutates = is_workspace_mutation(&method, &path);
     let wake = wake.unwrap_or(!(is_read && (path == "/sessions/live" || path == "/seats")));
+    // Screen grants always use the current call and bypass cached responses.
+    if copilot_client::screen_return::is_grant_request(&path) {
+        if account_scope.is_some() || workspace_scope.is_some() {
+            return Err("Screen sharing belongs to the active call.".into());
+        }
+        if path.starts_with("/sessions/") {
+            if path.ends_with("/token") {
+                screen_return_window::protect(&window, false).await?;
+            }
+            let requested = path.split('/').nth(2).and_then(|id| Uuid::parse_str(id).ok());
+            if requested != state.active_session_id() {
+                return Err("The host call is no longer active on this desktop.".into());
+            }
+        }
+        return state.api(&app, wake).await?.call(&method, &path, body.as_ref()).await.map_err(failure);
+    }
     if account_scope.is_some() && workspace_scope.is_some() {
         return Err("Choose either an account scope or a workspace scope.".into());
     }
@@ -1111,7 +1128,7 @@ async fn api_call(
             state.data_cache.invalidate(&path);
         }
         let result = if let (Some(progress), Some(turn)) = (support_progress, body.as_ref()) {
-            let progress = progress.channel_on::<_, Value>(webview);
+            let progress = progress.channel_on::<_, Value>(window.as_ref().clone());
             client
                 .support_message(turn, |event| {
                     check().map_err(ApiError::Invalid)?;
@@ -3268,6 +3285,7 @@ pub fn run() {
             recording_audio::recording_audio_start,
             recording_audio::recording_audio_read,
             recording_audio::recording_audio_stop,
+            screen_return_window::open_screen_return_window,
             native_screen::native_screen_sources,
             native_screen::native_screen_thumbnail,
             native_screen::native_recording_monitor,

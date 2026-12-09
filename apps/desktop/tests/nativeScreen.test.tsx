@@ -14,7 +14,7 @@ vi.mock("livekit-client", () => ({
   },
 }));
 const source = { id: 7, kind: "monitor", title: "Main display" } as const;
-const frame = packet(1, 1920, 1080);
+const frame = { sequence: 1, width: 1920, height: 1080 };
 function packet(sequence: number, width: number, height: number) {
   const buffer = new ArrayBuffer(18);
   const header = new DataView(buffer);
@@ -23,6 +23,18 @@ function packet(sequence: number, width: number, height: number) {
   header.setUint32(12, height, true);
   return buffer;
 }
+function sharePacket({ sequence, width, height } = frame) {
+  const buffer = new ArrayBuffer(28);
+  const header = new DataView(buffer);
+  header.setBigUint64(0, BigInt(sequence), true);
+  header.setUint32(8, width, true);
+  header.setUint32(12, height, true);
+  header.setUint32(16, 2_500, true);
+  header.setUint32(20, 3_000, true);
+  new Uint8Array(buffer, 24).set([0xff, 0xd8, 0xff, 0xd9]);
+  return buffer;
+}
+const noFrame = new ArrayBuffer(0);
 let track: MediaStreamTrack;
 beforeEach(() => {
   vi.clearAllMocks();
@@ -35,7 +47,7 @@ beforeEach(() => {
     if (command === "native_screen_sources") return [source];
     if (command === "native_screen_start") return 42;
     if (command === "native_recording_frame") return (args as { after: number }).after === 0 ? packet(1, 2560, 1440) : new ArrayBuffer(0);
-    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? frame : new ArrayBuffer(0);
+    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? sharePacket() : noFrame;
     return undefined;
   });
 });
@@ -76,7 +88,7 @@ it("previews application windows first and shares only the explicitly confirmed 
     if (command === "native_screen_sources") return [source, app, noPreview];
     if (command === "native_screen_thumbnail") return args && "id" in args && args.id === app.id ? bytes : new ArrayBuffer(0);
     if (command === "native_screen_start") return 42;
-    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? frame : new ArrayBuffer(0);
+    if (command === "native_screen_frame") return (args as { after: number }).after === 0 ? sharePacket() : noFrame;
     return undefined;
   });
   const createUrl = vi.fn(() => "blob:project-notes");
@@ -257,7 +269,7 @@ it("stops the video track on a later native frame failure even without an ended 
     if (command === "native_screen_sources") return [source];
     if (command === "native_screen_start") return 42;
     if (command === "native_screen_frame") {
-      if ((args as { after: number }).after === 0) return frame;
+      if ((args as { after: number }).after === 0) return sharePacket();
       throw new Error("Display disconnected");
     }
     return undefined;
@@ -275,8 +287,7 @@ it("publishes dimensions only after the resized native frame has been decoded an
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "native_screen_sources") return [source];
     if (command === "native_screen_start") return 42;
-    if (command === "native_screen_frame") return (args as { after: number }).after < latest.sequence
-      ? packet(latest.sequence, latest.width, latest.height) : new ArrayBuffer(0);
+    if (command === "native_screen_frame") return (args as { after: number }).after < latest.sequence ? sharePacket(latest) : noFrame;
     return undefined;
   });
   const capture = captureNativeScreen();
@@ -375,4 +386,48 @@ it("decodes lossless native text frames through the same recording stream", asyn
     expect(createImageBitmap).toHaveBeenCalledWith(expect.objectContaining({ type: "image/png" }));
     expect(nativeShares.get(track)?.dimensions).toEqual({ width: 1920, height: 1080 });
   } finally { local.stop(); }
+});
+
+it("keeps a return capture view-only, sets native cadence, and exposes bridge timing", async () => {
+  const capture = captureNativeScreen(undefined, { viewOnly: true });
+  await screen.findByText("Only the host can view this source.");
+  await confirmDisplay();
+  const [local] = await capture;
+  try {
+    expect(invoke).toHaveBeenCalledWith("native_screen_start", { id: 7, kind: "monitor", viewOnly: true });
+    const native = nativeShares.get(track);
+    expect(native?.timing).toMatchObject({ captureMs: 2.5, skippedFrames: 0 });
+    await native?.setQuality?.(720, 15);
+    expect(invoke).toHaveBeenCalledWith("native_screen_quality", { token: 42, height: 720, fps: 15 });
+  } finally { local.stop(); }
+});
+
+it("rejects a malformed binary header before creating a canvas video track", async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === "native_screen_sources") return [source];
+    if (command === "native_screen_start") return 42;
+    if (command === "native_screen_frame") return new ArrayBuffer(12);
+    return undefined;
+  });
+  const capture = captureNativeScreen();
+  const rejected = expect(capture).rejects.toThrow("frame length");
+  await confirmDisplay();
+  await rejected;
+  expect(createImageBitmap).not.toHaveBeenCalled();
+  expect(invoke).toHaveBeenCalledWith("native_screen_stop", { token: 42 });
+});
+
+it("releases the binary object URL after JPEG decoding on a WebView without bitmap support", async () => {
+  vi.stubGlobal("createImageBitmap", undefined);
+  const revoke = vi.fn();
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = vi.fn(() => "blob:native-screen");
+    static revokeObjectURL = revoke;
+  });
+  vi.stubGlobal("Image", class { src = ""; decode = async () => undefined; });
+  const capture = captureNativeScreen();
+  await confirmDisplay();
+  const [local] = await capture;
+  try { expect(revoke).toHaveBeenCalledWith("blob:native-screen"); }
+  finally { local.stop(); }
 });

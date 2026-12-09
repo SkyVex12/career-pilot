@@ -1,6 +1,6 @@
 //! Windows capture uses Ruby's explicit source picker and stop controls, rather than a
 //! second WebView2 sharing toolbar. Frames stay in memory and only the newest is retained.
-use super::{CapturePurpose, Source, frame_packet};
+use super::{CapturePurpose, Source, frame_packet, micros, privacy, recording_packet};
 #[path = "recording_frame_windows.rs"]
 mod recording_frame_encoder;
 use std::sync::{
@@ -34,9 +34,10 @@ fn display_title(name: &str, primary: bool, width: u32, height: u32) -> String {
 }
 
 pub fn source_preview(kind: &str, id: u32) -> Result<Vec<u8>, String> {
-    let pixels = match Capture::find(id, kind)? {
-        Capture::Monitor(monitor) => monitor.capture_image().map_err(|e| e.to_string())?,
-        Capture::Window(_) => window_preview::snapshot(id).map_err(|e| e.to_string())?,
+    let capture = Capture::find(id, kind)?;
+    let pixels = match &capture {
+        Capture::Monitor(_) => capture.image(false)?,
+        Capture::Window(_, _) => window_preview::snapshot(id).map_err(|e| e.to_string())?,
     };
     let rgb = image::DynamicImage::ImageRgba8(pixels).thumbnail(320, 180).to_rgb8();
     let mut jpeg = Vec::new();
@@ -47,7 +48,6 @@ pub fn source_preview(kind: &str, id: u32) -> Result<Vec<u8>, String> {
 }
 
 const LEASE: Duration = Duration::from_secs(10);
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
@@ -60,12 +60,16 @@ struct Running {
     latest: Arc<Mutex<Latest>>,
     height: Arc<AtomicU32>,
     purpose: CapturePurpose,
+    fps: Arc<AtomicU32>,
+    view_only: bool,
 }
 #[derive(Default)]
 struct Latest {
     sequence: u64,
     width: u32,
     height: u32,
+    captured: Option<Instant>,
+    capture_us: u32,
     data: Vec<u8>,
     error: Option<String>,
 }
@@ -98,10 +102,13 @@ fn watch_lease(token: u64) {
         if !active.as_ref().is_some_and(|running| running.token == token) {
             return;
         }
+        let may_control = active.as_ref().is_some_and(|r| !r.view_only);
         if expire_current(&mut active, token, Instant::now()) {
             // Keep the registry locked until input is released so an old capture
             // cannot end a newer share's control after its lease has been replaced.
-            crate::remote::end();
+            if may_control {
+                crate::remote::end();
+            }
             return;
         }
     }
@@ -122,7 +129,7 @@ pub fn sources(displays_only: bool) -> Result<Vec<Source>, String> {
         return Ok(result);
     }
     for window in xcap::Window::all().map_err(|e| e.to_string())? {
-        if window.pid().ok() == Some(std::process::id()) || window.is_minimized().unwrap_or(true) {
+        if !window.pid().is_ok_and(|pid| pid != std::process::id()) || window.is_minimized().unwrap_or(true) {
             continue;
         }
         if let (Ok(id), Ok(title)) = (window.id(), window.title())
@@ -136,7 +143,7 @@ pub fn sources(displays_only: bool) -> Result<Vec<Source>, String> {
 
 enum Capture {
     Monitor(xcap::Monitor),
-    Window(xcap::Window),
+    Window(xcap::Window, u32),
 }
 impl Capture {
     fn find(id: u32, kind: &str) -> Result<Self, String> {
@@ -146,30 +153,70 @@ impl Capture {
                 .into_iter()
                 .find(|m| m.id().ok() == Some(id))
                 .map(Self::Monitor),
-            "window" => xcap::Window::all()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|w| {
-                    w.id().ok() == Some(id)
-                        && w.pid().is_ok_and(|pid| pid != 0 && pid != std::process::id())
-                        && !w.is_minimized().unwrap_or(true)
-                        && w.title().is_ok_and(|title| !title.trim().is_empty())
-                })
-                .map(Self::Window),
+            "window" => xcap::Window::all().map_err(|e| e.to_string())?.into_iter().find_map(|w| {
+                let pid = w.pid().ok()?;
+                (w.id().ok() == Some(id)
+                    && pid != 0
+                    && pid != std::process::id()
+                    && !w.is_minimized().unwrap_or(true)
+                    && w.title().is_ok_and(|title| !title.trim().is_empty()))
+                .then_some(Self::Window(w, pid))
+            }),
             _ => return Err("Unknown capture source.".into()),
         }
         .ok_or_else(|| "That display or window is no longer available. Choose another source.".into())
     }
-    fn image(&self) -> Result<image::RgbaImage, String> {
-        match self {
-            Self::Monitor(m) => m.capture_image(),
-            Self::Window(w) => w.capture_image(),
-        }
-        .map_err(|e| e.to_string())
+    fn bounds(&self) -> Option<privacy::Bounds> {
+        let (x, y, width, height) = match self {
+            Self::Monitor(m) => (m.x(), m.y(), m.width(), m.height()),
+            Self::Window(w, _) => (w.x(), w.y(), w.width(), w.height()),
+        };
+        Some(privacy::Bounds { x: x.ok()?, y: y.ok()?, width: width.ok()?, height: height.ok()? })
+    }
+
+    fn image(&self, view_only: bool) -> Result<image::RgbaImage, String> {
+        privacy::read_pixels(
+            view_only,
+            || self.bounds(),
+            || {
+                match self {
+                    Self::Monitor(m) => m.capture_image(),
+                    Self::Window(w, pid) => {
+                        if w.pid().ok() != Some(*pid) {
+                            return Err("The selected window closed or changed owner.".into());
+                        }
+                        let image = w.capture_image();
+                        if w.pid().ok() != Some(*pid) {
+                            return Err("The selected window closed or changed owner.".into());
+                        }
+                        image
+                    }
+                }
+                .map_err(|e| e.to_string())
+            },
+        )
     }
 }
 
-pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> Result<u64, String> {
+pub(crate) fn capture_shot_monitor(monitor: &xcap::Monitor) -> Result<image::RgbaImage, String> {
+    Capture::Monitor(monitor.clone()).image(false)
+}
+
+pub(crate) fn capture_shot_window(window: &xcap::Window) -> Result<image::RgbaImage, String> {
+    let pid = window.pid().map_err(|e| e.to_string())?;
+    if pid == 0 || pid == std::process::id() {
+        return Err("Cannot capture a CoRuby or unidentified window.".into());
+    }
+    Capture::Window(window.clone(), pid).image(false)
+}
+
+pub fn start(
+    owner: String,
+    id: u32,
+    kind: String,
+    purpose: CapturePurpose,
+    view_only: bool,
+) -> Result<u64, String> {
     // Validate before creating the lease. No input permission is granted by capture itself.
     Capture::find(id, &kind)?;
     let mut running = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
@@ -181,6 +228,7 @@ pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> R
     let latest = Arc::new(Mutex::new(Latest::default()));
     let last_frame = Arc::new(Mutex::new(Instant::now()));
     let height = Arc::new(AtomicU32::new(1080));
+    let fps = Arc::new(AtomicU32::new(30));
     *running = Some(Running {
         token,
         owner,
@@ -190,12 +238,13 @@ pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> R
         latest: latest.clone(),
         height: height.clone(),
         purpose,
+        fps: fps.clone(),
+        view_only,
     });
     let started = std::thread::Builder::new().name("ruby-screen-capture".into()).spawn(move || {
         let capture = Capture::find(id, &kind);
         let is_recording = purpose == CapturePurpose::Recording;
         let encoder = recording_frame_encoder::Encoder::new();
-        let interval = if is_recording { Duration::from_nanos(1_000_000_000 / 24) } else { FRAME_INTERVAL };
         let mut previous: Option<image::RgbaImage> = None;
         let mut previous_height = 0;
         let mut last_change = Instant::now();
@@ -221,10 +270,10 @@ pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> R
             }
             let started = Instant::now();
             if let Ok(capture) = &capture {
-                let result = capture.image().and_then(|mut image| {
+                let result = capture.image(view_only).and_then(|mut image| {
                     let encoder = encoder.as_ref().map_err(Clone::clone)?;
                     let target_height = height.load(Ordering::Acquire);
-                    if !is_recording && matches!(capture, Capture::Monitor(_)) {
+                    if !is_recording && !view_only && matches!(capture, Capture::Monitor(_)) {
                         shared_cursor::draw(&mut image, id);
                     }
                     if previous.as_ref().is_some_and(|old| {
@@ -259,6 +308,8 @@ pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> R
                             frame.sequence += 1;
                             frame.width = width;
                             frame.height = height;
+                            frame.captured = Some(started);
+                            frame.capture_us = micros(started.elapsed());
                             frame.data = data;
                             frame.error = None;
                         }
@@ -272,8 +323,10 @@ pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> R
             // The renderer reads the newest frame. Nothing queues behind a slow connection.
             let delay = if is_recording && last_change.elapsed() >= Duration::from_secs(1) {
                 Duration::from_millis(120)
+            } else if is_recording {
+                Duration::from_nanos(1_000_000_000 / 24)
             } else {
-                interval
+                Duration::from_micros(1_000_000 / u64::from(fps.load(Ordering::Acquire)))
             };
             std::thread::sleep(delay.saturating_sub(started.elapsed()));
         }
@@ -294,25 +347,49 @@ pub fn start(owner: String, id: u32, kind: String, purpose: CapturePurpose) -> R
 }
 
 pub fn frame(owner: &str, token: u64, after: u64) -> Result<Vec<u8>, String> {
-    read_frame(owner, token, after, CapturePurpose::Sharing)
+    let mut active = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
+    let running = active
+        .as_mut()
+        .filter(|v| v.owns(owner, token) && v.purpose == CapturePurpose::Sharing)
+        .ok_or("Screen sharing has stopped.")?;
+    running.last_read = Instant::now();
+    let frames = running.latest.clone();
+    drop(active);
+    let mut latest = frames.lock().map_err(|_| "Screen frame is unavailable.")?;
+    if let Some(error) = &latest.error {
+        return Err(error.clone());
+    }
+    if latest.sequence <= after || latest.data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let jpeg = std::mem::take(&mut latest.data);
+    let (seq, w, h, cost, age) = (
+        latest.sequence,
+        latest.width,
+        latest.height,
+        latest.capture_us,
+        latest.captured.map(|t| micros(t.elapsed())).unwrap_or(0),
+    );
+    drop(latest);
+    frame_packet(seq, w, h, cost, age, &jpeg)
 }
 
 pub fn recording_frame(owner: &str, token: u64, after: u64) -> Result<Vec<u8>, String> {
-    read_frame(owner, token, after, CapturePurpose::Recording)
-}
-
-fn read_frame(owner: &str, token: u64, after: u64, purpose: CapturePurpose) -> Result<Vec<u8>, String> {
     let mut active = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
-    let running = active.as_mut().filter(|v| v.owns(owner, token) && v.purpose == purpose).ok_or(
-        if purpose == CapturePurpose::Recording {
-            "Screen recording has stopped."
-        } else {
-            "Screen sharing has stopped."
-        },
-    )?;
+    let running = active
+        .as_mut()
+        .filter(|v| v.owns(owner, token) && v.purpose == CapturePurpose::Recording)
+        .ok_or("Screen recording has stopped.")?;
     running.last_read = Instant::now();
     let latest = running.latest.lock().map_err(|_| "Screen frame is unavailable.")?;
-    frame_packet(latest.sequence, latest.width, latest.height, &latest.data, after, latest.error.as_deref())
+    recording_packet(
+        latest.sequence,
+        latest.width,
+        latest.height,
+        &latest.data,
+        after,
+        latest.error.as_deref(),
+    )
 }
 
 pub fn stop(owner: Option<&str>, token: u64) -> Result<(), String> {
@@ -322,18 +399,23 @@ pub fn stop(owner: Option<&str>, token: u64) -> Result<(), String> {
     }
     if let Some(running) = active.take() {
         running.cancel.store(true, Ordering::Release);
+        if !running.view_only {
+            crate::remote::end();
+        }
     }
-    crate::remote::end();
     Ok(())
 }
 
-pub fn quality(owner: &str, token: u64, height: u32) -> Result<(), String> {
+pub fn quality(owner: &str, token: u64, height: u32, fps: Option<u32>) -> Result<(), String> {
     let active = RUNNING.lock().map_err(|_| "Screen capture state is unavailable.")?;
     let running = active
         .as_ref()
         .filter(|v| v.owns(owner, token) && v.purpose == CapturePurpose::Sharing)
         .ok_or("Screen sharing has stopped.")?;
     running.height.store(height, Ordering::Release);
+    if let Some(rate) = fps {
+        running.fps.store(rate, Ordering::Release);
+    }
     Ok(())
 }
 
@@ -416,7 +498,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
         };
 
-        let Capture::Window(window) = Capture::find(id, "window").unwrap() else { unreachable!() };
+        let Capture::Window(window, _) = Capture::find(id, "window").unwrap() else { unreachable!() };
         assert_eq!(window.pid().unwrap(), fixture.0.id());
         let painted = Instant::now() + Duration::from_secs(6);
         loop {
@@ -432,13 +514,13 @@ mod tests {
             assert!(Instant::now() < painted, "The test window never returned its red and blue panels.");
             std::thread::sleep(Duration::from_millis(200));
         }
-        let image = Capture::find(id, "window").unwrap().image().unwrap();
+        let image = Capture::find(id, "window").unwrap().image(false).unwrap();
         let (width, height) = image.dimensions();
         let left = image.get_pixel(width / 4, height / 2);
         let right = image.get_pixel(width * 3 / 4, height / 2);
         assert!(left[0] > 180 && left[2] < 70 && right[2] > 180 && right[0] < 70);
 
-        let token = start("overlay".into(), id, "window".into(), CapturePurpose::Recording).unwrap();
+        let token = start("overlay".into(), id, "window".into(), CapturePurpose::Recording, false).unwrap();
         let until = Instant::now() + Duration::from_secs(6);
         let packet = loop {
             let packet = recording_frame("overlay", token, 0).unwrap();
@@ -450,7 +532,7 @@ mod tests {
         };
         assert!(recording_frame("main", token, 0).is_err());
         assert!(frame("overlay", token, 0).is_err());
-        assert!(quality("overlay", token, 720).is_err());
+        assert!(quality("overlay", token, 720, None).is_err());
         stop(Some("overlay"), token).unwrap();
         let decoded = image::load_from_memory(&packet[16..]).unwrap().into_rgb8();
         assert_eq!(decoded.dimensions(), (width & !1, height & !1));
@@ -463,6 +545,8 @@ mod tests {
     fn capture_lease_is_bound_to_the_window_and_generation() {
         let now = Instant::now();
         let active = Running {
+            fps: Arc::new(AtomicU32::new(30)),
+            view_only: false,
             token: 8,
             owner: "overlay".into(),
             last_read: now,
@@ -484,6 +568,8 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let latest = Arc::new(Mutex::new(Latest::default()));
         let mut active = Some(Running {
+            fps: Arc::new(AtomicU32::new(30)),
+            view_only: false,
             token: 8,
             owner: "overlay".into(),
             last_read: now,
@@ -505,6 +591,8 @@ mod tests {
         let now = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut active = Some(Running {
+            fps: Arc::new(AtomicU32::new(30)),
+            view_only: false,
             token: 9,
             owner: "main".into(),
             last_read: now,
@@ -527,6 +615,8 @@ mod tests {
         let now = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut active = Some(Running {
+            fps: Arc::new(AtomicU32::new(30)),
+            view_only: false,
             token: 10,
             owner: "overlay".into(),
             last_read: now + LEASE,

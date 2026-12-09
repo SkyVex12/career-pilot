@@ -162,7 +162,7 @@ impl Seat {
             let connected = tokio::select! {
                 biased;
                 _ = self.leaving.wait_for(|left| *left) => break StopReason::Left,
-                result = connect(&self.params.url, &token) => result,
+                result = connect(&self.params.url, &token, false) => result,
             };
             let code = match connected {
                 Ok(ws) => {
@@ -299,6 +299,34 @@ mod tests {
 
     fn msg(json: &str) -> ServerMessage {
         parse_server(json).unwrap()
+    }
+
+    // Tungstenite's server handshake callback uses its unboxed ErrorResponse type.
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn guest_seat_joins_without_the_host_desktop_proof() {
+        use tokio_tungstenite::tungstenite::handshake::server::Request;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let params = SeatParams {
+                url: format!("ws://{}/v1/seat", listener.local_addr().unwrap()),
+                session_id: Uuid::now_v7(),
+                seat_id: Uuid::now_v7(),
+                client_version: "test".into(),
+            };
+            let (seat, task) = spawn(params, Arc::new(crate::auth::StaticTokens::one("guest")), Arc::new(|_| {}));
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(socket, |request: &Request, response| {
+                assert_eq!(request.headers()["Authorization"], "Bearer guest");
+                assert!(!request.headers().contains_key(crate::screen_return::HOST_PROOF_HEADER));
+                Ok(response)
+            }).await.unwrap();
+            let join = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&join).unwrap()["type"], "seat.join");
+            seat.leave();
+            assert_eq!(task.await.unwrap(), StopReason::Left);
+        }).await.unwrap();
     }
 
     #[tokio::test]

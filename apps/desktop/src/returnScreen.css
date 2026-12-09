@@ -1,0 +1,25 @@
+.return-controls, .return-view-window > header, .return-view-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .6rem;
+}
+.return-controls p { margin: .25rem 0 0; }
+.return-controls label { display: grid; gap: .4rem; }
+.return-controls { padding: .6rem 0; }
+.return-view-window {
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: #17191d;
+  color: #f5f6f8;
+}
+.return-view-window > header, .return-view-actions { padding: .5rem .75rem; }
+.return-video-stage {
+  flex: 1; min-height: 0; display: grid; place-items: center;
+  overflow: hidden; background: #101114;
+}
+.return-video-stage video { width: 100%; height: 100%; object-fit: contain; min-height: 0; }
+.return-video-stage.actual-pixels { display: block; overflow: auto; }
+.return-video-stage.actual-pixels video { display: block; width: auto; height: auto; max-width: none; max-height: none; }

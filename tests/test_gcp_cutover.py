@@ -31,6 +31,7 @@ spec.loader.exec_module(stage)
         ("released", True, None),
         ("preview", True, None),
         ("review-preview", True, None),
+        ("setup-preview-0072", True, None),
         ("corrupt", True, "Cannot safely renumber"),
         ("occupied", True, "Cannot safely renumber"),
         ("corrupt-review", True, "Cannot safely renumber"),
@@ -47,15 +48,19 @@ def test_candidate_preflight_checks_preview_and_release_receipts(
     migrations = migrate.load_migrations(ROOT / "migrations")
     support = next(m for m in migrations if m.name == "0070_desktop_support_reports")
     documents = next(m for m in migrations if m.name == "0071_interview_document_replacements")
-    setup = next(m for m in migrations if m.name == "0072_application_session_setup")
+    returns = next(m for m in migrations if m.name == "0072_screen_returns")
+    setup = next(m for m in migrations if m.name == "0076_application_session_setup")
     review = next(m for m in migrations if m.name == "0075_session_review_outputs")
     rows = [
-        {"version": m.version, "name": m.name, "checksum": m.checksum} for m in (support, documents)
+        {"version": m.version, "name": m.name, "checksum": m.checksum}
+        for m in (support, documents, returns)
     ]
     if receipts in {"preview", "corrupt", "occupied"}:
         rows[0].update(name="0070_application_session_setup", checksum=setup.checksum)
     if receipts in {"preview", "review-preview", "corrupt-review", "occupied-review"}:
         rows[1].update(name="0071_session_review_outputs", checksum=review.checksum)
+    if receipts == "setup-preview-0072":
+        rows[2].update(name="0072_application_session_setup", checksum=setup.checksum)
     if receipts in {"changed", "corrupt"}:
         rows[0]["checksum"] = "modified SQL"
     if receipts == "occupied":

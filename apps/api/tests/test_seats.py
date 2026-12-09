@@ -2,6 +2,7 @@
 remove, and the limits, against the docker compose stack. A live call is the gateway's state
 in Valkey, written here as the gateway writes it."""
 
+import asyncio
 import json
 import uuid
 from collections.abc import Iterator
@@ -11,8 +12,10 @@ import jwt as pyjwt
 import pytest
 from pydantic import SecretStr
 
+from copilot_api.routes import screen_returns
 from copilot_api.testing import Api
 from copilot_core import keys, seats
+from copilot_core.livekit import LiveKit, LiveKitError, host_proof_hash
 
 pytestmark = [pytest.mark.stack, pytest.mark.asyncio(loop_scope="session")]
 
@@ -271,10 +274,14 @@ async def test_the_screen_is_granted_only_where_livekit_is_set_up(api: Api) -> N
 async def test_explicit_invited_control_is_scoped_to_a_live_admitted_seat(
     api: Api, voice_on: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def drop_screen(*_args: object) -> None:
-        return None
+    cutoffs: list[int] = []
 
-    monkeypatch.setattr("copilot_api.routes.seats._drop_screen", drop_screen)
+    async def remove(_self: LiveKit, room: str, identity: str, *, revoke_token_ts: int) -> bool:
+        assert (room, identity) == (f"screen-{sid}", f"seat:{seat['seat_id']}")
+        cutoffs.append(revoke_token_ts)
+        return True
+
+    monkeypatch.setattr(LiveKit, "remove", remove)
     host, hh, _ = await account(api, "Alex")
     _, gh, email = await account(api, "Blair")
     sid = await live_call(api, host)
@@ -287,7 +294,9 @@ async def test_explicit_invited_control_is_scoped_to_a_live_admitted_seat(
     assert seat["control_on_share"] is True
     url = f"/v1/sessions/{sid}/seats/{seat['seat_id']}"
     screen = f"/v1/seats/{seat['seat_id']}/screen"
-    assert (await api.client.post(screen, headers=gh)).json()["control_on_share"] is True
+    joined = (await api.client.post(screen, headers=gh)).json()
+    assert joined["control_on_share"] is True
+    original_nbf = lk_claims(joined["token"])["nbf"]
     check = await api.client.post(url + "/control-check", headers=hh)
     assert check.status_code == 200
     assert 0 < check.json()["valid_for_ms"] <= seats.SEAT_MAX_S * 1000
@@ -301,13 +310,20 @@ async def test_explicit_invited_control_is_scoped_to_a_live_admitted_seat(
     ).status_code == 200
     # A legacy hand-approved capability change must not silently restore the invitation.
     assert (await api.client.patch(url, headers=hh, json={"capabilities": caps})).status_code == 200
-    assert (await api.client.post(screen, headers=gh)).json()["control_on_share"] is False
+    renewed = (await api.client.post(screen, headers=gh)).json()
+    assert renewed["control_on_share"] is False
+    (revoked,) = cutoffs
+    assert original_nbf < revoked <= lk_claims(renewed["token"])["nbf"]
     assert (await api.client.post(url + "/control-check", headers=hh)).status_code == 403
     assert (
         await api.client.patch(
             url, headers=hh, json={"capabilities": caps, "control_on_share": True}
         )
     ).status_code == 200
+    granted = (await api.client.post(screen, headers=gh)).json()
+    assert granted["control_on_share"] is True
+    assert len(cutoffs) == 2
+    assert lk_claims(renewed["token"])["nbf"] < cutoffs[1] <= lk_claims(granted["token"])["nbf"]
     await api.admin.execute(
         "update app.session_seats set expires_at=now() where id=$1", uuid.UUID(seat["seat_id"])
     )
@@ -435,3 +451,263 @@ async def test_mobile_host_voice_does_not_replace_desktop_and_is_receive_only(
     assert (
         await api.client.post(f"/v1/sessions/{sid}/voice?device_id=invalid", headers=hh)
     ).status_code == 422
+
+
+async def test_private_screen_return(
+    api: Api, voice_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api.svc.settings, "screen_return_enabled", True)
+    host, hh, _ = await account(api, "Host")
+    _, ah, first_email = await account(api, "First helper")
+    _, bh, second_email = await account(api, "Second helper")
+    sid = await live_call(api, host)
+    proof = "a2" * 32
+    await api.svc.valkey.hset(
+        keys.sess_state(sid),
+        mapping={
+            "account_id": str(host),
+            "task_id": "test",
+            "screen_host_hash": host_proof_hash(proof),
+        },
+    )
+    await api.svc.valkey.set(keys.sess_lease(sid), "test", ex=120)
+    assert (await invite(api, hh, sid, first_email)).status_code == 202
+    assert (await invite(api, hh, sid, second_email)).status_code == 202
+    first, second = [
+        s["seat_id"]
+        for s in (await api.client.get(f"/v1/sessions/{sid}/seats", headers=hh)).json()["seats"]
+    ]
+    host_url = f"/v1/sessions/{sid}/screen-return"
+    a_url, b_url = (f"/v1/seats/{seat}/screen-return" for seat in (first, second))
+    denied = await api.client.get(host_url, headers=hh)
+    assert denied.status_code == 403
+    assert denied.headers["Cache-Control"] == "private, no-store"
+    assert (await api.client.get(host_url, headers=ah)).status_code == 404
+    hh = hh | {"X-CoRuby-Host-Proof": proof}
+    assert (await api.client.get(host_url, headers=hh)).json()["revision"] == 0
+    # Concurrent host windows cannot both select a presenter at the same revision.
+    choices = await asyncio.gather(
+        *(
+            api.client.put(host_url, headers=hh, json={"seat_id": seat, "expected_revision": 0})
+            for seat in (first, second)
+        )
+    )
+    assert sorted(r.status_code for r in choices) == [200, 409]
+    selected = next(r.json() for r in choices if r.status_code == 200)
+    if selected["seat_id"] != first:
+        first, second, a_url, b_url, ah, bh = second, first, b_url, a_url, bh, ah
+    gid = {"grant_id": selected["grant_id"]}
+    discovery = await api.client.get(a_url, headers=ah)
+    assert discovery.json() == selected
+    assert discovery.headers["Cache-Control"] == "private, no-store"
+    assert (await api.client.get(b_url, headers=bh)).json()["grant_id"] is None
+    # The same isolation holds in Postgres if the endpoint's identity filter is removed.
+    unselected = api.verifier.principals[bh["Authorization"].removeprefix("Bearer ")]
+    async with api.svc.tx(unselected) as conn:
+        assert not await conn.fetchval(
+            "select exists(select 1 from app.screen_returns where session_id=$1)", sid
+        )
+    assert (await api.client.post(b_url + "/token", headers=bh, json=gid)).status_code == 403
+    assert (await api.client.post(a_url + "/token", headers=bh, json=gid)).status_code == 404
+    host_join = await api.client.post(host_url + "/token", headers=hh, json=gid)
+    assert host_join.headers["Cache-Control"] == "private, no-store"
+    viewer = host_join.json()
+    publisher = (await api.client.post(a_url + "/token", headers=ah, json=gid)).json()
+    assert viewer["room"] == publisher["room"] == f"screen-return-{sid}-{first}-{gid['grant_id']}"
+    for result, identity, send in ((viewer, "host", False), (publisher, f"seat:{first}", True)):
+        claims = lk_claims(result["token"])
+        rights = claims["video"]
+        assert (claims["sub"], rights["canPublish"], rights["canSubscribe"]) == (
+            identity,
+            send,
+            not send,
+        )
+        assert rights["canPublishData"] is False
+        assert rights.get("canPublishSources", []) == (["screen_share"] if send else [])
+    response = await api.client.post(
+        host_url + "/quality", headers=hh, json=gid | {"quality": "720p"}
+    )
+    assert response.json() == selected | {"quality": "720p"}
+    assert (await api.client.get(a_url, headers=ah)).json() == response.json()
+    assert (
+        await api.client.put(host_url, headers=hh, json={"seat_id": first, "expected_revision": 0})
+    ).json() == response.json()
+    replaced = (
+        await api.client.put(host_url, headers=hh, json={"seat_id": second, "expected_revision": 1})
+    ).json()
+    assert replaced["grant_id"] != gid["grant_id"]
+    assert replaced["quality"] is None
+    assert (await api.client.post(a_url + "/token", headers=ah, json=gid)).status_code == 403
+    assert (await api.client.post(host_url + "/token", headers=hh, json=gid)).status_code == 409
+    evictions = await api.admin.fetch(
+        "select identity from app.screen_room_evictions where room=$1",
+        viewer["room"],
+    )
+    assert {r["identity"] for r in evictions} == {"host", f"seat:{first}"}
+    # Losing the host desktop binding prevents any more media joins in that grant.
+    await api.svc.valkey.hset(keys.sess_state(sid), "screen_host_hash", host_proof_hash("b3" * 32))
+    assert (await api.client.get(host_url, headers=hh)).status_code == 403
+    assert (await api.client.get(b_url, headers=bh)).json()["grant_id"] is None
+    # Seat removal and finalization retire participants even without a connected client.
+    await api.admin.execute(
+        "update app.session_seats set status='removed' where id=$1", uuid.UUID(second)
+    )
+    assert await api.admin.fetchval(
+        "select grant_id is null and revision=3 from app.screen_returns where session_id=$1", sid
+    )
+    new_headers = hh | {"X-CoRuby-Host-Proof": "b3" * 32}
+    fourth = (
+        await api.client.put(
+            host_url, headers=new_headers, json={"seat_id": first, "expected_revision": 3}
+        )
+    ).json()
+    fourth_room = f"screen-return-{sid}-{first}-{fourth['grant_id']}"
+    # Make the captured grant deadline due. A disconnected helper cannot delay expiry.
+    await api.admin.execute(
+        "update app.screen_returns set expires_at=now()-interval '1 second' where session_id=$1",
+        sid,
+    )
+    removals: set[tuple[str, str]] = set()
+
+    async def remove(_self: LiveKit, room: str, identity: str, *, revoke_token_ts: int) -> bool:
+        assert revoke_token_ts > 0
+        if room == fourth_room and identity == "host" and (room, identity) not in removals:
+            removals.add((room, identity))
+            raise LiveKitError("temporarily unavailable")
+        removals.add((room, identity))
+        return True
+
+    monkeypatch.setattr(LiveKit, "remove", remove)
+    await screen_returns.retire_invalid_grants(api.svc)
+    await screen_returns.drain_evictions(api.svc)
+    assert (await api.client.get(host_url, headers=new_headers)).json()["grant_id"] is None
+    assert (
+        await api.admin.fetchval(
+            "select count(*) from app.screen_room_evictions where room=$1", fourth_room
+        )
+        == 1
+    )
+    await api.admin.execute(
+        "update app.screen_room_evictions set retry_after=now() where room=$1", fourth_room
+    )
+    await screen_returns.drain_evictions(api.svc)
+    assert (
+        await api.admin.fetchval(
+            "select count(*) from app.screen_room_evictions where room=$1", fourth_room
+        )
+        == 0
+    )
+    await api.admin.execute("update app.sessions set ended_at=now() where id=$1", sid)
+    assert (
+        await api.admin.fetchval(
+            "select count(*) from app.screen_room_evictions where room=$1",
+            f"screen-{sid}",
+        )
+        == 3
+    )
+
+
+async def test_forward_screen_regrant_fences_delayed_eviction(
+    api: Api, voice_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, hh, _ = await account(api, "Owner")
+    _, gh, email = await account(api, "Viewer")
+    sid = await live_call(api, host)
+    assert (await invite(api, hh, sid, email, capabilities=["device.view"])).status_code == 202
+    seats_url = f"/v1/sessions/{sid}/seats"
+    seat = (await api.client.get(seats_url, headers=hh)).json()["seats"][0]["seat_id"]
+    joins = f"/v1/seats/{seat}/screen"
+    edit = f"{seats_url}/{seat}"
+    original = lk_claims((await api.client.post(joins, headers=gh)).json()["token"])
+    cutoffs: list[int] = []
+    admin_down = True
+
+    async def remove(_self: LiveKit, room: str, identity: str, *, revoke_token_ts: int) -> bool:
+        assert (room, identity) == (f"screen-{sid}", f"seat:{seat}")
+        if admin_down:
+            raise LiveKitError("LiveKit unavailable")
+        cutoffs.append(revoke_token_ts)
+        return True
+
+    monkeypatch.setattr(LiveKit, "remove", remove)
+    assert (await api.client.patch(edit, headers=hh, json={"capabilities": []})).status_code == 200
+    assert (await api.client.post(joins, headers=gh)).status_code == 403
+    assert (
+        await api.client.patch(edit, headers=hh, json={"capabilities": ["device.view"]})
+    ).status_code == 200
+    assert (await api.client.post(joins, headers=gh)).status_code == 503
+    admin_down = False
+    # A worker that already claimed this identity can wake after its regrant.
+    # Only one RPC occurs and it precedes the new credential.
+    renewed, _ = await asyncio.gather(
+        api.client.post(joins, headers=gh),
+        screen_returns.evict_if_due(api.svc, f"screen-{sid}", f"seat:{seat}"),
+    )
+    assert renewed.status_code == 200, renewed.text
+    (cutoff,) = cutoffs
+    assert original["nbf"] < cutoff <= lk_claims(renewed.json()["token"])["nbf"]
+    await screen_returns.evict_if_due(api.svc, f"screen-{sid}", f"seat:{seat}")
+    assert cutoffs == [cutoff]
+
+
+async def test_screen_return_rollout_retires_grants_but_preserves_forward_and_voice(
+    api: Api, voice_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert type(api.svc.settings).model_fields["screen_return_enabled"].default is False
+    monkeypatch.setattr(api.svc.settings, "screen_return_enabled", False)
+    host, hh, _ = await account(api, "Host")
+    _, gh, email = await account(api, "Helper")
+    sid = await live_call(api, host)
+    proof = "d4" * 32
+    hh = hh | {"X-CoRuby-Host-Proof": proof}
+    await api.svc.valkey.hset(
+        keys.sess_state(sid),
+        mapping={
+            "account_id": str(host),
+            "task_id": "rollout",
+            "screen_host_hash": host_proof_hash(proof),
+        },
+    )
+    await api.svc.valkey.set(keys.sess_lease(sid), "rollout", ex=120)
+    assert (
+        await invite(api, hh, sid, email, capabilities=["device.view", "voice"])
+    ).status_code == 202
+    seats_url = f"/v1/sessions/{sid}/seats"
+    media = (await api.client.get(seats_url, headers=hh)).json()
+    assert (media["screen_return"], media["screen"], media["voice"]) == (False, True, True)
+    seat = media["seats"][0]["seat_id"]
+    host_url = f"/v1/sessions/{sid}/screen-return"
+    guest_url = f"/v1/seats/{seat}/screen-return"
+    choice = {"expected_revision": 0, "seat_id": seat}
+    assert (await api.client.put(host_url, headers=hh, json=choice)).status_code == 404
+
+    monkeypatch.setattr(api.svc.settings, "screen_return_enabled", True)
+    assert (await api.client.get(seats_url, headers=hh)).json()["screen_return"] is True
+    grant = (await api.client.put(host_url, headers=hh, json=choice)).json()
+    gid = {"grant_id": grant["grant_id"]}
+    join = (await api.client.post(guest_url + "/token", headers=gh, json=gid)).json()
+    assert (await api.client.post(host_url + "/token", headers=hh, json=gid)).status_code == 200
+
+    monkeypatch.setattr(api.svc.settings, "screen_return_enabled", False)
+    for url, h in ((host_url, hh), (guest_url, gh)):
+        assert (await api.client.get(url, headers=h)).status_code == 404
+        assert (await api.client.post(url + "/token", headers=h, json=gid)).status_code == 404
+    assert (
+        await api.client.post(host_url + "/quality", headers=hh, json=gid | {"quality": "720p"})
+    ).status_code == 404
+    removed: set[str] = set()
+
+    async def remove(_self: LiveKit, room: str, identity: str, *, revoke_token_ts: int) -> bool:
+        if room == join["room"]:
+            removed.add(identity)
+        return True
+
+    monkeypatch.setattr(LiveKit, "remove", remove)
+    await screen_returns.retire_invalid_grants(api.svc)
+    await screen_returns.drain_evictions(api.svc)
+    assert removed == {"host", f"seat:{seat}"}
+    for feature in ("screen", "voice"):
+        assert (await api.client.post(f"/v1/seats/{seat}/{feature}", headers=gh)).status_code == 200
+    monkeypatch.setattr(api.svc.settings, "screen_return_enabled", True)
+    assert (await api.client.get(host_url, headers=hh)).json()["grant_id"] is None
+    assert (await api.client.post(host_url + "/token", headers=hh, json=gid)).status_code == 409

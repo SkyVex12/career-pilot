@@ -7,7 +7,8 @@ use windows::{
         Graphics::Imaging::{
             CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
             GUID_WICPixelFormat32bppRGBA, IWICBitmapSource, IWICImagingFactory, WICBitmapEncoderNoCache,
-            WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICJpegYCrCbSubsampling444, WICRect,
+            WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICJpegYCrCbSubsampling420,
+            WICJpegYCrCbSubsampling444, WICJpegYCrCbSubsamplingOption, WICRect,
         },
         System::{
             Com::{
@@ -105,7 +106,7 @@ impl Encoder {
         let bytes = if native_size && flat_ui(image) {
             lossless_ui(image, width, height)?
         } else {
-            self.jpeg(image, width, height).map_err(|e| e.to_string())?
+            self.jpeg(image, width, height, 0.95, WICJpegYCrCbSubsampling444).map_err(|e| e.to_string())?
         };
         Ok((bytes, width, height))
     }
@@ -124,11 +125,24 @@ impl Encoder {
             .min(f64::from(max_height) / f64::from(h));
         let width = ((f64::from(w) * scale).round() as u32).max(1);
         let height = ((f64::from(h) * scale).round() as u32).max(1);
-        let bytes = self.jpeg(image, width, height).map_err(|e| e.to_string())?;
-        Ok((bytes, width, height))
+        for (quality, subsampling) in [(0.95, WICJpegYCrCbSubsampling444), (0.75, WICJpegYCrCbSubsampling420)]
+        {
+            let bytes = self.jpeg(image, width, height, quality, subsampling).map_err(|e| e.to_string())?;
+            if bytes.len() <= crate::native_screen::MAX_JPEG {
+                return Ok((bytes, width, height));
+            }
+        }
+        Err("This screen frame is too large for the capture bridge.".into())
     }
 
-    fn jpeg(&self, image: &RgbaImage, width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
+    fn jpeg(
+        &self,
+        image: &RgbaImage,
+        width: u32,
+        height: u32,
+        quality: f32,
+        subsampling: WICJpegYCrCbSubsamplingOption,
+    ) -> windows::core::Result<Vec<u8>> {
         // The image owns the source buffer for the entire synchronous WIC conversion.
         unsafe {
             let source = self.factory.CreateBitmapFromMemory(
@@ -169,7 +183,7 @@ impl Encoder {
                     ..Default::default()
                 },
             ];
-            let values = [VARIANT::from(0.95_f32), VARIANT::from(WICJpegYCrCbSubsampling444.0 as u8)];
+            let values = [VARIANT::from(quality), VARIANT::from(subsampling.0 as u8)];
             options.Write(properties.len() as u32, properties.as_ptr(), values.as_ptr())?;
             frame.Initialize(&options)?;
             frame.SetSize(width, height)?;
@@ -244,5 +258,23 @@ mod tests {
         let (bytes, w, h) = Encoder::new().unwrap().encode(&pixels).unwrap();
         assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Jpeg);
         assert_eq!((w, h), pixels.dimensions());
+    }
+
+    #[test]
+    fn noisy_uhd_screen_shares_fit_the_binary_bridge_without_downscaling() {
+        let mut random = 0x194c_e861_u32;
+        let image = RgbaImage::from_fn(3840, 2160, |_, _| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let [r, g, b, _] = random.to_le_bytes();
+            Rgba([r, g, b, 255])
+        });
+        let encoder = Encoder::new().unwrap();
+        let budget = crate::native_screen::MAX_JPEG;
+        assert!(encoder.jpeg(&image, 3840, 2160, 0.95, WICJpegYCrCbSubsampling444).unwrap().len() > budget);
+        let (bytes, w, h) = encoder.encode_share(&image, 2160).unwrap();
+        assert!(bytes.len() <= budget);
+        assert_eq!((w, h), image.dimensions());
     }
 }

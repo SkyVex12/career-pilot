@@ -42,6 +42,7 @@ function fakeRoom() {
     connect: vi.fn(async (): Promise<void> => undefined),
     disconnect: vi.fn(async () => undefined),
     localParticipant: {
+      setTrackSubscriptionPermissions: vi.fn(),
       publishTrack: vi.fn(async () => undefined),
       publishData: vi.fn(async (data: Uint8Array, o: { topic: string; destinationIdentities: string[] }) => {
         sent.push({ topic: o.topic, to: o.destinationIdentities, body: JSON.parse(new TextDecoder().decode(data)) });
@@ -238,6 +239,55 @@ describe("the host's screen", () => {
     await t.h.share("s1");
     expect(t.track.stop).toHaveBeenCalled();
     expect(t.h.status).toMatchObject({ host: "off", error: "Screen sharing is not set up on this server." });
+  });
+
+  it("installs a session-bound subscriber allowlist before publish and immediately removes revoked viewers", async () => {
+    const t = host();
+    t.h.setAllowed([BLAIR], [BLAIR], "old-call");
+    await t.h.share("s1");
+    const acl = t.room.localParticipant.setTrackSubscriptionPermissions;
+    expect(acl).toHaveBeenNthCalledWith(1, false, []);
+    expect(acl).toHaveBeenNthCalledWith(2, false, []);
+    expect(acl.mock.invocationCallOrder[1]).toBeLessThan(t.room.localParticipant.publishTrack.mock.invocationCallOrder[0]);
+    expect(t.h.status.viewAccessReady).toBe(false);
+    t.h.setAllowed([BLAIR], [PAVLO], "s1");
+    expect(acl).toHaveBeenLastCalledWith(false, [{ participantIdentity: PAVLO.identity, allowAll: true }]);
+    expect(t.h.status.viewAccessReady).toBe(true);
+    t.h.setAllowed([], [], "s1");
+    expect(acl).toHaveBeenLastCalledWith(false, []);
+    t.h.setAllowed([], [PAVLO], "old-call");
+    expect(acl).toHaveBeenLastCalledWith(false, []);
+    await t.h.stop(null);
+  });
+
+  it("stops instead of publishing with an unavailable subscriber ACL", async () => {
+    const t = host();
+    t.room.localParticipant.setTrackSubscriptionPermissions.mockImplementation(() => { throw new Error("not implemented"); });
+    await t.h.share("s1");
+    expect(t.h.status).toMatchObject({ host: "off", error: expect.stringContaining("restrict who can watch") });
+    expect(t.track.stop).toHaveBeenCalled();
+    expect(t.room.localParticipant.publishTrack).not.toHaveBeenCalled();
+  });
+
+  it("reauthorizes a lost host transport without reselecting the display or preserving control", async () => {
+    const later = fakeRoom(), first = fakeRoom();
+    const newRoom = vi.fn<HostDeps["newRoom"]>().mockReturnValueOnce(first as never).mockReturnValueOnce(later as never);
+    const t = host({ newRoom });
+    t.h.setAllowed([PAVLO], [PAVLO], "s1"); await t.h.share("s1");
+    const request = { requestId: "test-rejoin" };
+    first.emit("dataReceived", data(request), PAVLO, 0, TOPIC.ask);
+    await t.h.allow(t.h.status.asking[0]);
+    expect(t.h.status.controller).toEqual(PAVLO);
+    first.emit("disconnected");
+    expect(t.h.status).toMatchObject({ host: "on", reconnecting: true, controller: null });
+    await vi.waitFor(() => expect(later.localParticipant.publishTrack).toHaveBeenCalledWith(t.track, expect.anything()), { timeout: 2000 });
+    expect(t.h.status).toMatchObject({ reconnecting: false, controller: null, asking: [] });
+    expect(t.deps.token).toHaveBeenCalledTimes(2);
+    expect(t.deps.capture).toHaveBeenCalledTimes(1);
+    expect(later.localParticipant.setTrackSubscriptionPermissions).toHaveBeenLastCalledWith(false, [{ participantIdentity: PAVLO.identity, allowAll: true }]);
+    first.emit("participantDisconnected", PAVLO);
+    expect(t.h.room).toBe(later);
+    await t.h.stop(null);
   });
 
   it("stops when the system's own stop ends the capture, and on Stop", async () => {
@@ -514,6 +564,23 @@ describe("screen resolution and consent races", () => {
     t.room.emit("dataReceived", data({ quality: "720p" }), { identity: PAVLO.identity }, 0, TOPIC.quality);
     await vi.waitFor(() => expect(setQuality).toHaveBeenLastCalledWith(720));
     expect(sender.setParameters).toHaveBeenLastCalledWith(expect.objectContaining({ encodings: [expect.objectContaining({ maxBitrate: 3_000_000 })] }));
+    await t.h.stop(null);
+  });
+
+  it("arbitrates both forward viewers' quality hints within the host's ceiling", async () => {
+    const track = fakeScreenTrack(), setQuality = vi.fn(async () => undefined);
+    nativeShares.set(track.mediaStreamTrack as unknown as MediaStreamTrack, { id: 7, kind: "monitor", title: "Display", setQuality });
+    const t = host({}, track);
+    t.h.setAllowed([], [PAVLO, BLAIR]); await t.h.share("s1");
+    t.room.emit("dataReceived", data({ quality: "720p" }), PAVLO, 0, TOPIC.quality);
+    await vi.waitFor(() => expect(t.room.sent.some(p => p.topic === TOPIC.qualityStatus)).toBe(true));
+    expect(setQuality).not.toHaveBeenCalled();
+    t.room.emit("dataReceived", data({ quality: "2160p" }), BLAIR, 0, TOPIC.quality);
+    await vi.waitFor(() => expect(setQuality).toHaveBeenLastCalledWith(2160));
+    await t.h.setQualityCeiling("720p");
+    expect(setQuality).toHaveBeenLastCalledWith(720);
+    await t.h.setQualityCeiling(null);
+    expect(setQuality).toHaveBeenLastCalledWith(2160);
     await t.h.stop(null);
   });
 

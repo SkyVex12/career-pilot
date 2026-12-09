@@ -17,6 +17,7 @@ say who uses Copilot; the host's own seat list then shows the invite only if the
 Invites are limited per call and per hour.
 """
 
+import asyncio
 import logging
 import time
 from datetime import UTC, datetime, timedelta
@@ -29,6 +30,7 @@ from pydantic import BaseModel, Field, StrictBool, field_validator, model_valida
 from valkey.exceptions import ValkeyError
 
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
+from copilot_api.routes.screen_returns import evict_if_due
 from copilot_core import keys, livekit, seats
 from copilot_core.auth import Principal
 from copilot_core.ids import uuid7
@@ -148,7 +150,7 @@ async def _hosts_live_call(svc: Services, user: Principal, sid: UUID) -> dict[st
         raise HTTPException(404, "No such session")
     if state.get("private_context_account_id"):
         raise HTTPException(409, "This session uses private AI context and cannot be shared")
-    if state.get("status") in (None, "ended"):
+    if state.get("status") in (None, "ended") or state.get("screen_ending"):
         raise HTTPException(409, "The session is no longer live")
     return state
 
@@ -204,7 +206,7 @@ async def _drop_screen(svc: Services, session_id: UUID, seat_id: UUID) -> None:
     if lk is None:
         return
     try:
-        await lk.remove(livekit.screen_room_of(session_id), livekit.guest_identity(seat_id))
+        await evict_if_due(svc, livekit.screen_room_of(session_id), livekit.guest_identity(seat_id))
     except livekit.LiveKitError as e:
         log.warning("seat %s: screen not removed from LiveKit now: %s", seat_id, e)
 
@@ -301,7 +303,12 @@ async def list_seats(session_id: UUID, svc: SvcDep, user: UserDep) -> dict[str, 
     # `voice`, `screen`: this server can carry guests' voice and the host's screen (LiveKit is
     # set up), so the app offers them.
     media = svc.settings.livekit() is not None
-    return {"seats": [_host_view(r) for r in rows], "voice": media, "screen": media}
+    return {
+        "seats": [_host_view(r) for r in rows],
+        "voice": media,
+        "screen": media,
+        "screen_return": media and svc.settings.screen_return_enabled,
+    }
 
 
 @router.patch("/sessions/{session_id}/seats/{seat_id}")
@@ -540,34 +547,63 @@ async def decline(seat_id: UUID, svc: SvcDep, account: AccountDep) -> dict[str, 
 
 @router.post("/seats/{seat_id}/screen")
 async def guest_screen(seat_id: UUID, svc: SvcDep, account: AccountDep) -> dict[str, Any]:
-    """A guest's way into the call's screen room: viewers send quality/consent requests;
-    input additionally needs device.control and explicit host approval. Only for an admitted seat
-    with `device.view`, on a call that is live."""
+    """Join the host's forward screen as an admitted viewer. Input also requires
+    device.control and the host's approval, given in the invitation or during sharing."""
     lk = svc.settings.livekit()
     if lk is None:
         raise HTTPException(404, "Screen sharing is not set up on this server.")
-    async with svc.tx(account) as conn:
-        row = await conn.fetchrow(
-            f"select {SEAT_COLUMNS} from app.session_seats where id = $1 and guest_id = $2"
-            " and status = 'admitted' and expires_at > now()",
-            seat_id,
-            account.user_id,
-        )
-    if row is None:
-        raise HTTPException(404, "no open seat with that id")
-    if "device.view" not in row["capabilities"]:
-        raise HTTPException(403, "The host has not let you see their screen.")
-    state = await _live_state(svc, row["session_id"])
-    if state.get("user_id") != str(row["user_id"]) or state.get("status") in (None, "ended"):
-        raise HTTPException(409, "The session is no longer live")
-    room = livekit.screen_room_of(row["session_id"])
     identity = livekit.guest_identity(seat_id)
-    control = "device.control" in row["capabilities"]
-    # Viewers send bounded quality/control requests; only the host can authorize input.
-    # Keeping the same room for control-only changes preserves the pending consent request.
-    token = lk.token(room, identity, row["guest_name"], subscribe=True, data=True)
-    return _screen(lk, room, identity, token) | {
-        "control": control,
-        "can_request_control": True,
-        "control_on_share": control and row["control_on_share"],
-    }
+    for attempt in range(2):
+        async with svc.tx(account) as conn:
+            await conn.execute(
+                "select pg_advisory_xact_lock(hashtextextended($1,0))", f"screen-forward:{seat_id}"
+            )
+            row = await conn.fetchrow(
+                f"select {SEAT_COLUMNS} from app.session_seats where id=$1 and guest_id=$2"
+                " and status='admitted' and expires_at>clock_timestamp()",
+                seat_id,
+                account.user_id,
+            )
+            if row is None:
+                raise HTTPException(404, "no open seat with that id")
+            if "device.view" not in row["capabilities"]:
+                raise HTTPException(403, "The host has not let you see their screen.")
+            sid = row["session_id"]
+            state = await _live_state(svc, sid)
+            if (
+                state.get("user_id") != str(row["user_id"])
+                or state.get("private_context_account_id")
+                or state.get("screen_ending")
+                or state.get("status") in (None, "ended")
+            ):
+                raise HTTPException(409, "The session is no longer live")
+            room = livekit.screen_room_of(sid)
+            fence = await conn.fetchrow(
+                "select * from app.forward_screen_barrier($1,$2)", sid, seat_id
+            )
+            if not fence or not fence["pending"]:
+                cutoff = fence["cutoff"] if fence else 0
+                remaining = cutoff - time.time()
+                if remaining > 2:
+                    raise HTTPException(503, "Waiting for screen permissions to synchronize.")
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                token = lk.token(
+                    room, identity, row["guest_name"], subscribe=True, data=True, valid_after=cutoff
+                )
+                control = "device.control" in row["capabilities"]
+                return _screen(lk, room, identity, token) | {
+                    "control": control,
+                    "can_request_control": True,
+                    "control_on_share": control and row["control_on_share"],
+                }
+        if attempt == 0:
+            # A regrant can arrive while the old token still works. Acknowledge the
+            # removal first, then recheck the seat before signing a new join.
+            try:
+                await evict_if_due(svc, room, identity)
+            except livekit.LiveKitError as e:
+                raise HTTPException(
+                    503, "Screen permission cleanup is pending. Retry shortly."
+                ) from e
+    raise HTTPException(503, "Screen permissions changed. Retry shortly.")

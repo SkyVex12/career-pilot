@@ -19,8 +19,9 @@ import "./ui/scrollAffordances.css";
 import "./redesign.css";
 
 const isSuggestion = new URLSearchParams(window.location.search).has("call-suggestion");
+const isReturnViewer = window.location.hash === "#screen-return";
 const isOverlay = window.location.hash === "#overlay";
-document.documentElement.dataset.window = isSuggestion ? "suggestion" : isOverlay ? "overlay" : "main";
+document.documentElement.dataset.window = isReturnViewer ? "screen-return" : isSuggestion ? "suggestion" : isOverlay ? "overlay" : "main";
 if (inTauri) {
   const uninstall = installUiDiagnostics();
   if (import.meta.hot) import.meta.hot.dispose(uninstall);
@@ -32,7 +33,7 @@ if (import.meta.hot) import.meta.hot.dispose(stopScrollAffordances);
 
 // Clicks, keys and scrolls in either window tell the updater the user is here, so an
 // automatic update waits for a quiet moment (src-tauri/src/release.rs, schedule).
-if (inTauri && !isSuggestion) {
+if (inTauri && !isSuggestion && !isReturnViewer) {
   const stopClickThroughRegions = installClickThroughRegions();
   if (import.meta.hot) import.meta.hot.dispose(stopClickThroughRegions);
   const stopDragging = installWindowDragging();
@@ -45,7 +46,7 @@ if (inTauri && !isSuggestion) {
 
 // A login-only launch must not mount App hooks that fetch private data or wake the VM.
 // Subscribe before reading state so an Open action cannot be lost during startup.
-if (inTauri && !isOverlay && !isSuggestion) {
+if (inTauri && !isOverlay && !isSuggestion && !isReturnViewer) {
   const [{ invoke }, { listen }] = await Promise.all([import("@tauri-apps/api/core"), import("@tauri-apps/api/event")]);
   await new Promise<void>((resolve) => {
     let done = false;
@@ -61,6 +62,10 @@ if (inTauri && !isOverlay && !isSuggestion) {
 }
 
 async function loadWindow() {
+  if (isReturnViewer) {
+    const { PrivateReturnWindow } = await import("./returnScreenUI");
+    return <PrivateReturnWindow />;
+  }
   if (isSuggestion) {
     const { BackgroundSuggestion } = await import("./BackgroundSuggestion");
     return <BackgroundSuggestion />;
@@ -75,7 +80,7 @@ async function loadWindow() {
   return <App settingsStore={settings} />;
 }
 
-const workspace = !isSuggestion && !isOverlay;
+const workspace = !isSuggestion && !isOverlay && !isReturnViewer;
 const content = await loadWindow().catch(error => {
   recordUiFailure("window_load_failed", error);
   return <WindowRecovery workspace={workspace} />;

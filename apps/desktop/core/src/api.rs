@@ -27,6 +27,9 @@ const CALENDAR_IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
 const PRACTICE_AUDIO_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn json_timeout(method: &Method, path: &str) -> Duration {
+    if method == Method::GET && crate::screen_return::is_grant_request(path) {
+        return Duration::from_secs(5);
+    }
     let route = path.split('?').next().unwrap_or(path);
     if method == Method::POST && route == "/support/messages" {
         return Duration::from_secs(60);
@@ -231,12 +234,19 @@ impl ApiClient {
     ) -> Result<reqwest::Response, ApiError> {
         let url = format!("{}{path}", self.base);
         let timeout = json_timeout(&method, path);
+        let host_return = path.starts_with("/sessions/") && crate::screen_return::is_grant_request(path);
+        let http = if host_return { transport(false)? } else { self.http.clone() };
         for attempt in 0..2 {
             let mut req = self
-                .named(self.http.request(method.clone(), &url))
+                .named(http.request(method.clone(), &url))
                 .bearer_auth(self.token(attempt > 0).await?)
                 .header(reqwest::header::ACCEPT, accept)
                 .timeout(timeout);
+            if host_return {
+                let mut proof = reqwest::header::HeaderValue::from_static(crate::screen_return::host_proof());
+                proof.set_sensitive(true);
+                req = req.header(crate::screen_return::HOST_PROOF_HEADER, proof);
+            }
             if let Some(body) = body {
                 req = req.json(body);
             }

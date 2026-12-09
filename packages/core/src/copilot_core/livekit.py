@@ -28,6 +28,8 @@ Changing a guest's screen grants takes them out of the screen room at once; thei
 back with a token for what they may do now.
 """
 
+import hashlib
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -48,6 +50,17 @@ def screen_room_of(sid: UUID | str) -> str:
     return f"screen-{sid}"
 
 
+def screen_return_room(sid: UUID | str, seat: UUID | str, grant: UUID | str) -> str:
+    return f"screen-return-{sid}-{seat}-{grant}"
+
+
+def host_proof_hash(proof: str | None) -> str:
+    """Only the authenticated host socket supplies this digest to session state."""
+    if proof is None or re.fullmatch(r"[0-9a-fA-F]{64}", proof) is None:
+        return ""
+    return hashlib.sha256(bytes.fromhex(proof)).hexdigest()
+
+
 def guest_identity(seat_id: UUID | str) -> str:
     return f"seat:{seat_id}"
 
@@ -65,6 +78,7 @@ class LiveKit:
     def token(
         self, room: str, identity: str, name: str, *, publish: tuple[str, ...] = (),
         subscribe: bool, data: bool = False, ttl_s: int = TOKEN_TTL_S, now: float | None = None,
+        valid_after: int = 0,
     ) -> str:  # fmt: skip
         """`publish`: the track sources this participant may send (`microphone`,
         `screen_share`), none by default; `data`: whether it may send data messages."""
@@ -81,7 +95,7 @@ class LiveKit:
             video["canPublishSources"] = list(publish)
         claims = {
             "iss": self.api_key, "sub": identity, "name": name,
-            "nbf": t - 10, "iat": t, "exp": t + ttl_s, "jti": f"{identity}:{t}",
+            "nbf": max(t - 10, valid_after), "iat": t, "exp": t + ttl_s, "jti": f"{identity}:{t}",
             "video": video,
         }  # fmt: skip
         return jwt.encode(claims, self.api_secret, algorithm="HS256")
@@ -103,7 +117,12 @@ class LiveKit:
         return url
 
     async def remove(
-        self, room: str, identity: str, client: httpx2.AsyncClient | None = None
+        self,
+        room: str,
+        identity: str,
+        client: httpx2.AsyncClient | None = None,
+        *,
+        revoke_token_ts: int | None = None,
     ) -> bool:
         """Take one participant out of the room now. False when they were not in it."""
         own = client is None
@@ -111,7 +130,8 @@ class LiveKit:
         try:
             r = await client.post(
                 f"{self.http_url}/twirp/livekit.RoomService/RemoveParticipant",
-                json={"room": room, "identity": identity},
+                json={"room": room, "identity": identity}
+                | ({"revoke_token_ts": revoke_token_ts} if revoke_token_ts is not None else {}),
                 headers={"Authorization": f"Bearer {self._admin(room)}"},
             )
         except httpx2.HTTPError as e:

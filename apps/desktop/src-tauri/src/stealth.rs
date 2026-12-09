@@ -65,7 +65,9 @@ impl Default for CapturePolicy {
 
 impl CapturePolicy {
     fn request(&self, label: &str) -> (bool, &'static str) {
-        if label == "overlay" && !self.screenshot_leases.is_empty() {
+        if label == crate::screen_return_window::LABEL {
+            (true, "private screen viewer")
+        } else if label == "overlay" && !self.screenshot_leases.is_empty() {
             (true, "screenshot")
         } else if self.stealth {
             (true, "stealth")
@@ -609,23 +611,38 @@ unsafe extern "system" {
 }
 
 #[cfg(target_os = "macos")]
+fn apply_macos_protection(window: &WebviewWindow, label: &str, ns_window: *mut std::ffi::c_void) {
+    // Read on the window thread. Screenshot release and a global Stealth toggle can
+    // change the ordinary windows while the private viewer stays excluded.
+    let (enabled, reason) = policy().lock().unwrap().request(label);
+    let legacy_error = window.set_content_protected(enabled).err();
+    let mask_enabled = enabled && std::env::var("COPILOT_DISABLE_CAPTURE_MASK").as_deref() != Ok("1");
+    let result = unsafe { copilot_capture_mask_set(ns_window, u8::from(mask_enabled)) };
+    let error = if result != 0 {
+        Some(format!("The experimental capture mask failed ({result})."))
+    } else {
+        legacy_error.map(|error| format!("Content protection failed: {error}"))
+    };
+    // This is additional OS protection. CoRuby's display capture enforces its own
+    // process exclusion in ScreenCaptureKit, including during AppKit transitions.
+    report(window.app_handle(), label, enabled, reason, None, error);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_private_viewer(window: &WebviewWindow) -> Result<(), String> {
+    // The viewer is created and prepared on AppKit's main thread before show.
+    let ns_window = window.ns_window().map_err(|error| error.to_string())?;
+    apply_macos_protection(window, window.label(), ns_window);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn set_window(app: &AppHandle, label: &str, window: &WebviewWindow) {
     let label = label.to_string();
     let native_label = label.clone();
     let native_window = window.clone();
-    let handle = app.clone();
     let queued = window.with_webview(move |webview| {
-        let (enabled, reason) = policy().lock().unwrap().request(&native_label);
-        let legacy_error = native_window.set_content_protected(enabled).err();
-        let mask_enabled = enabled && std::env::var("COPILOT_DISABLE_CAPTURE_MASK").as_deref() != Ok("1");
-        let result = unsafe { copilot_capture_mask_set(webview.ns_window(), u8::from(mask_enabled)) };
-        let error = if result != 0 {
-            Some(format!("The experimental capture mask failed ({result})."))
-        } else {
-            legacy_error.map(|error| format!("Content protection failed: {error}"))
-        };
-        // macOS has no API here that verifies what a meeting capture client sees.
-        report(&handle, &native_label, enabled, reason, None, error);
+        apply_macos_protection(&native_window, &native_label, webview.ns_window());
     });
     if let Err(error) = queued {
         let (enabled, reason) = policy().lock().unwrap().request(&label);
@@ -717,6 +734,25 @@ mod tests {
         assert_eq!(policy.request("overlay"), (true, "screenshot"));
         policy.release(capture);
         assert_eq!(policy.request("overlay"), (false, "off"));
+    }
+
+    #[test]
+    fn private_viewer_exclusion_survives_stealth_and_screenshot_transitions() {
+        let mut policy = super::CapturePolicy::default();
+        let private = crate::screen_return_window::LABEL;
+        let capture = uuid::Uuid::from_u128(1);
+        let protected = (true, "private screen viewer");
+        assert_eq!(policy.request(private), protected);
+        policy.screenshot_leases.insert(capture);
+        for on in [true, false] {
+            policy.stealth = on;
+            assert_eq!(policy.request(private), protected);
+            assert_eq!(policy.request("main").0, on);
+            assert_eq!(policy.request("overlay"), (true, "screenshot"));
+        }
+        policy.release(capture);
+        assert_eq!(policy.request("overlay"), (false, "off"));
+        assert_eq!(policy.request(private), protected);
     }
 
     #[test]

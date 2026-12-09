@@ -13,10 +13,12 @@ pytestmark = pytest.mark.stack
 
 REPORTS = "0070_desktop_support_reports"
 DOCUMENTS = "0071_interview_document_replacements"
-SETUP = "0072_application_session_setup"
+RETURNS = "0072_screen_returns"
 CONTROL = "0073_invited_screen_control"
 AGENTS = "0074_work_connector_chat_agents"
 REVIEW = "0075_session_review_outputs"
+SETUP = "0076_application_session_setup"
+CONTROL_CHANGES = "0077_forward_control_changes"
 
 
 @pytest.mark.parametrize(
@@ -24,14 +26,25 @@ REVIEW = "0075_session_review_outputs"
     [
         [(REPORTS, "0070")],
         [(REPORTS, "0070"), (DOCUMENTS, "0071")],
+        [(REPORTS, "0070"), (DOCUMENTS, "0071"), (RETURNS, "0072")],
         [(SETUP, "0070"), (REVIEW, "0071")],
         [(REPORTS, "0070"), (REVIEW, "0071"), (SETUP, "0072"), (CONTROL, "0073"), (AGENTS, "0074")],
+        [
+            (REPORTS, "0070"),
+            (DOCUMENTS, "0071"),
+            (SETUP, "0072"),
+            (CONTROL, "0073"),
+            (AGENTS, "0074"),
+            (REVIEW, "0075"),
+        ],
     ],
     ids=[
         "released-through-0070",
         "released-through-0071",
+        "released-through-0072",
         "early-tracker-preview",
         "desktop-preview-through-0074",
+        "desktop-preview-through-0075",
     ],
 )
 async def test_desktop_support_and_tracker_upgrade(
@@ -54,9 +67,18 @@ async def test_desktop_support_and_tracker_upgrade(
             previous = await conn.fetch(receipt_sql)
             pending = await apply(url, migrations, status_only=True)
             existing = {name for name, _ in history}
-            assert [name for name in pending if name[:4] <= "0075"] == [
+            assert [name for name in pending if name[:4] <= "0077"] == [
                 name
-                for name in (REPORTS, DOCUMENTS, SETUP, CONTROL, AGENTS, REVIEW)
+                for name in (
+                    REPORTS,
+                    DOCUMENTS,
+                    RETURNS,
+                    CONTROL,
+                    AGENTS,
+                    REVIEW,
+                    SETUP,
+                    CONTROL_CHANGES,
+                )
                 if name not in existing
             ]
             assert await conn.fetch(receipt_sql) == previous
@@ -71,7 +93,8 @@ async def test_desktop_support_and_tracker_upgrade(
             assert await conn.fetchval(
                 "select to_regclass('app.desktop_support_reports') is not null "
                 "and to_regclass('app.application_setup_selections') is not null "
-                "and to_regclass('app.documents_interview_revisions') is not null"
+                "and to_regclass('app.documents_interview_revisions') is not null "
+                "and to_regclass('app.screen_returns') is not null"
             )
         finally:
             await conn.close()
