@@ -134,6 +134,11 @@
   gap: 6px;
   flex-wrap: wrap;
 }
+.agent-row-text small[title] {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .agent-default,
 .agent-installed {
   font-weight: 550;

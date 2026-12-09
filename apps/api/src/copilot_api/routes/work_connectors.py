@@ -11,13 +11,14 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import asyncpg
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from copilot_api import work_connector_wake as wake
 from copilot_api.deps import AccountDep, Services, SvcDep, require_link
 from copilot_api.private_delivery import MEMORY_VERSION, DeliveryExpired, PrivateDelivery
 from copilot_core.auth import bearer_token
+from copilot_core.crypto import DecryptError, open_sealed
 from copilot_core.db import Conn, user_tx
 
 router = APIRouter(prefix="/work-connectors", tags=["Work connectors"])
@@ -49,6 +50,7 @@ class Enrollment(Settings, Capabilities):
     project_label: str = Field(min_length=1, max_length=120)
     agent: Agent
     agent_label: str | None = Field(default=None, min_length=1, max_length=80)
+    supports_pairing_ticket: bool = False
 
     @field_validator("agent_label")
     @classmethod
@@ -56,6 +58,11 @@ class Enrollment(Settings, Capabilities):
         if label is not None and not label.isprintable():
             raise ValueError("use a single-line display name for the local agent")
         return label
+
+
+class PairingResume(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    pairing_ticket: str = Field(max_length=512, pattern=r"^wkpt1\.([0-9a-f]{2})+$")
 
 
 class PriorExchange(Input):
@@ -210,6 +217,36 @@ async def unseal(
     return await svc.crypto.decrypt(conn, account_id, "work_connectors", record_key, data, version)
 
 
+def pairing_record_key(connector_id: UUID) -> str:
+    return f"pairing-ticket:v1:{connector_id}"
+
+
+def unavailable_pairing() -> HTTPException:
+    return HTTPException(
+        404,
+        "This project connection is no longer available. Connect this project again.",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def read_pairing_ticket(request: Request) -> tuple[int, bytes]:
+    # Keep even invalid tickets out of validation responses. Bound the request before parsing it.
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > 1024 - len(raw):
+            raise unavailable_pairing()
+        raw.extend(chunk)
+    try:
+        ticket = PairingResume.model_validate_json(raw).pairing_ticket
+        envelope = bytes.fromhex(ticket.removeprefix("wkpt1."))
+    except ValueError:
+        raise unavailable_pairing() from None
+    version = int.from_bytes(envelope[:4], "big")
+    if len(envelope) <= 4 or not 1 <= version < 2**31:
+        raise unavailable_pairing()
+    return version, envelope[4:]
+
+
 async def question_view(
     svc: Services, conn: Conn, account_id: UUID, row: asyncpg.Record
 ) -> dict[str, Any]:
@@ -280,6 +317,13 @@ async def enroll(
             supports_settings,
             body.supports_streaming,
         )
+        credentials = {"device_token": token}
+        if body.supports_pairing_ticket:
+            sealed_token, key_version = await seal(
+                svc, conn, account.user_id, pairing_record_key(connector_id), token
+            )
+            envelope = key_version.to_bytes(4, "big") + sealed_token
+            credentials["pairing_ticket"] = "wkpt1." + envelope.hex()
     response.headers["Cache-Control"] = "no-store"
     return {
         "id": connector_id,
@@ -293,8 +337,43 @@ async def enroll(
         "rate_limits_observed_at": None,
         "online": False,
         "last_seen_at": None,
-        "device_token": token,
+        **credentials,
     }
+
+
+@router.post("/{connector_id}/resume", dependencies=[Depends(require_link)])
+async def resume_pairing(
+    connector_id: UUID, request: Request, account: AccountDep, svc: SvcDep, response: Response
+) -> dict[str, str]:
+    version, ciphertext = await read_pairing_ticket(request)
+    uid = account.user_id
+    async with svc.tx(account) as conn:
+        digest = await conn.fetchval(
+            """select c.device_token_hash from app.work_connectors c
+               join app.account_keys k on k.account_id=c.account_id
+               where c.id=$1 and c.account_id=$2 and k.version=$3 and k.destroyed_at is null
+               for share of c, k""",
+            connector_id,
+            uid,
+            version,
+        )
+        if digest is None:
+            raise unavailable_pairing()
+        # An unavailable KMS must leave an otherwise valid pairing recoverable on the next try.
+        try:
+            key = await svc.crypto.key(conn, uid, version, account_private=True)
+        except DecryptError:
+            raise HTTPException(503, "Project pairing is temporarily unavailable.") from None
+        try:
+            token = open_sealed(
+                key, "work_connectors", pairing_record_key(connector_id), ciphertext
+            )
+        except (DecryptError, UnicodeError):
+            raise unavailable_pairing() from None
+        if not secrets.compare_digest(digest, token_hash(token)):
+            raise unavailable_pairing()
+    response.headers["Cache-Control"] = "no-store"
+    return {"device_token": token}
 
 
 @router.get("")

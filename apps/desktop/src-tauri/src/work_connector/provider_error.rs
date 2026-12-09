@@ -47,7 +47,7 @@ impl Cause {
             }
             Self::Unavailable => "The AI provider is temporarily unavailable. Wait a moment and retry.",
             Self::CliVersion => {
-                "The installed agent CLI does not recognize a required option. Update the CLI on the work laptop, then retry."
+                "The installed agent CLI does not recognize a required option. Check the executable shown in Agents on the computer running it."
             }
             Self::NodeRuntime => {
                 "The installed agent CLI could not find Node.js. Repair its installation or install its native CLI on the work laptop, then reopen CoRuby."
@@ -70,7 +70,10 @@ pub(super) fn diagnostic_code(guidance: &str) -> crate::support_reports::Agent {
     if [Cause::Auth, Cause::Permission].iter().any(|c| c.guidance() == guidance) {
         return Agent::AuthenticationFailed;
     }
-    if [Cause::Unavailable, Cause::Network, Cause::CliVersion, Cause::NodeRuntime, Cause::Model]
+    if is_cli_rejection(guidance) {
+        return Agent::LaunchOptionRejected;
+    }
+    if [Cause::Unavailable, Cause::Network, Cause::NodeRuntime, Cause::Model]
         .iter()
         .any(|c| c.guidance() == guidance)
     {
@@ -329,6 +332,46 @@ pub(super) fn is_guidance(text: &str) -> bool {
     .any(|cause| cause.guidance() == text)
 }
 
+// Report only flags CoRuby itself uses. A CLI can include paths, arguments or prompt text
+// in nearby stderr lines, and a meeting on another device must never receive those.
+fn known_launch_option(value: &str) -> Option<&'static str> {
+    super::agent::Provider::Claude
+        .args()
+        .iter()
+        .chain(super::agent::Provider::Codex.args())
+        .chain(&["--effort", "--model", "--json", "--listen", "--disable"])
+        .copied()
+        .find(|flag| flag.starts_with('-') && *flag == value)
+}
+
+pub(super) fn is_cli_rejection(guidance: &str) -> bool {
+    let base = Cause::CliVersion.guidance();
+    guidance == base
+        || guidance
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix(" Rejected option "))
+            .and_then(|s| s.strip_suffix('.'))
+            .and_then(known_launch_option)
+            .is_some()
+}
+
+pub(super) fn diagnostic_message(text: &str) -> Option<String> {
+    let guidance = from_diagnostic(text)?;
+    if guidance == Cause::CliVersion.guidance() {
+        if let Some(flag) = text.lines().rev().take(80).find_map(|line| {
+            let line = line.trim();
+            let raw = line
+                .strip_prefix("error: unknown option ")
+                .or_else(|| line.strip_prefix("error: unexpected argument "))?;
+            let flag = raw.split_ascii_whitespace().next()?.trim_matches(['\'', '"', '`']);
+            known_launch_option(flag)
+        }) {
+            return Some(format!("{guidance} Rejected option {flag}."));
+        }
+    }
+    Some(guidance.into())
+}
+
 pub(super) fn from_diagnostic(text: &str) -> Option<&'static str> {
     // Legacy CLIs may echo the prompt. Restrict classification to diagnostic lines.
     text.lines().rev().take(80).find_map(|line| {
@@ -369,6 +412,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reports_launch_rejections_separately_from_agent_availability() {
+        use crate::support_reports::Agent;
+        assert_eq!(diagnostic_code(Cause::CliVersion.guidance()), Agent::LaunchOptionRejected);
+        assert_eq!(diagnostic_code(Cause::Unavailable.guidance()), Agent::Unavailable);
+        assert_eq!(diagnostic_code(Cause::NodeRuntime.guidance()), Agent::Unavailable);
+        assert_eq!(diagnostic_code("error: unknown option '/private/project'"), Agent::RequestFailed);
+    }
+
+    #[test]
     fn region_guidance_requires_an_explicit_location_failure() {
         let region = json!({"error":{"type":"permission_error","message":"Request forbidden","details":{"error_code":"region_not_supported"}}});
         let denied = json!({"method":"turn/completed","params":{"turn":{"error":{"message":"Forbidden","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}}}}}});
@@ -380,6 +432,17 @@ mod tests {
     fn classifies_cli_launch_diagnostics_without_forwarding_unknown_arguments_or_paths() {
         let options = "error: unknown option '--private-value'";
         assert_eq!(from_diagnostic(options), Some(Cause::CliVersion.guidance()));
+        assert_eq!(diagnostic_message(options).as_deref(), Some(Cause::CliVersion.guidance()));
+        let precise =
+            diagnostic_message("error: unknown option '--safe-mode'\n(did you mean --private-text?)")
+                .unwrap();
+        assert!(precise.ends_with("Rejected option --safe-mode."));
+        assert!(is_cli_rejection(&precise));
+        assert!(!precise.contains("private"));
+        assert!(!is_cli_rejection(&format!(
+            "{} Rejected option --private-text.",
+            Cause::CliVersion.guidance()
+        )));
         assert_eq!(
             from_diagnostic("env: node: No such file or directory"),
             Some(Cause::NodeRuntime.guidance())

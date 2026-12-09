@@ -37,6 +37,7 @@ choices!(Agent {
     RegionRestricted,
     AuthenticationFailed,
     Unavailable,
+    LaunchOptionRejected,
     Interrupted
 });
 choices!(Ui { WindowError, UnhandledRejection, RenderError, WindowLoadFailed, RecordingError, AgentError });

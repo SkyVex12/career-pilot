@@ -112,6 +112,15 @@ def test_project_diagnostics_accept_only_codes_without_a_folder_path(code: str) 
         )
 
 
+def test_agent_launch_rejection_accepts_only_the_fixed_code() -> None:
+    event = {"component": "agent", "code": "launch_option_rejected", "at": "2026-12-09T01:02:03Z"}
+    saved = DiagnosticReport.model_validate_json(json.dumps(report() | {"events": [event]}))
+    assert saved.events[0].code == "launch_option_rejected"
+    for extra in [{"stderr": "unknown option /private/project"}, {"component": "project"}]:
+        with pytest.raises(ValidationError):
+            DiagnosticReport.model_validate_json(json.dumps(report() | {"events": [event | extra]}))
+
+
 @pytest.mark.stack
 async def test_authenticated_submission_and_staff_receipt(api: Api, monkeypatch) -> None:
     owner, auth = api.user()

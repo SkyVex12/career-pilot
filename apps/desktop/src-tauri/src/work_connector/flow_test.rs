@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
-async fn request(socket: &mut TcpStream) -> (String, String, Value) {
+pub(super) async fn request(socket: &mut TcpStream) -> (String, String, Value) {
     let mut read = BufReader::new(socket);
     let mut first = String::new();
     read.read_line(&mut first).await.unwrap();
@@ -57,6 +57,7 @@ async fn check_work_laptop(accepts_usage: bool) {
         api_base: url,
         owner_namespace: "test-owner".into(),
         device_token: "device-only".into(),
+        pairing_ticket: None,
     };
     let partial_received = std::sync::Arc::new(tokio::sync::Notify::new());
     let signal = partial_received.clone();
@@ -169,6 +170,7 @@ async fn changing_account_stops_work_and_preserves_only_the_original_owners_perm
         api_base: "https://test.example/v1".into(),
         owner_namespace: "prior-user".into(),
         device_token: "device credential".into(),
+        pairing_ticket: None,
     };
     let origin = prior.api_base.clone();
     let old_id = prior.id;
@@ -228,6 +230,59 @@ fn start_on_test_relay(
 }
 
 #[tokio::test]
+async fn refreshing_a_ticketed_project_wakes_its_worker_and_disconnect_stops_it() {
+    use copilot_client::auth::MemorySecretStore;
+    let store = MemorySecretStore::default();
+    let grant = Grant {
+        local_only: false,
+        id: Uuid::new_v4(),
+        label: "Mac".into(),
+        provider: Provider::Claude,
+        settings: Default::default(),
+        launch_pin: None,
+        agent_label: None,
+        agent_profile_id: None,
+        project_path: "selected project".into(),
+        api_base: "https://test.example/v1".into(),
+        owner_namespace: "owner".into(),
+        device_token: String::new(),
+        pairing_ticket: Some("wkpt1.00000001aabb".into()),
+    };
+    super::pairing::save(&store, &grant).unwrap();
+    let (_account, login) = tokio::sync::watch::channel(());
+    let (woke, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+    let mut controller = super::Controller { loaded: true, ..Default::default() };
+    controller.start(
+        grant.clone(),
+        login,
+        move |_, _, retry| async move {
+            loop {
+                retry.notified().await;
+                woke.send(()).unwrap();
+            }
+        },
+        || {},
+    );
+    let original_worker = controller.task.as_ref().unwrap().id();
+    for _ in 0..2 {
+        controller.retry_restore();
+        assert!(!controller.should_load().unwrap());
+        assert_eq!(controller.task.as_ref().unwrap().id(), original_worker);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), wakes.recv()).await.unwrap(), Some(()));
+    }
+    assert_eq!(
+        super::pairing::load(&store, "owner", "login", &grant.api_base).unwrap().unwrap().id,
+        grant.id
+    );
+    assert!(super::pairing::disconnect(&store, "owner", &grant.api_base, None).unwrap());
+    controller.suspend().await;
+    assert!(!controller.status().enabled);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), wakes.recv()).await.unwrap(), None);
+    assert!(!controller.revoked.load(std::sync::atomic::Ordering::Acquire));
+    assert!(super::pairing::load(&store, "owner", "login", &grant.api_base).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn retiring_login_cancels_the_running_project_worker() {
     let (change, login) = tokio::sync::watch::channel(());
     let root = tempfile::tempdir().unwrap();
@@ -244,6 +299,7 @@ async fn retiring_login_cancels_the_running_project_worker() {
         api_base: "http://127.0.0.1:9/v1".into(),
         owner_namespace: "owner".into(),
         device_token: "fixture-token".into(),
+        pairing_ticket: None,
     };
     let mut controller = super::Controller::default();
     start_on_test_relay(&mut controller, grant, login);
@@ -274,6 +330,7 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
         api_base: origin.clone(),
         owner_namespace: key.into(),
         device_token: if local_only { String::new() } else { format!("secret-{key}") },
+        pairing_ticket: None,
     };
     let a = grant_for("account-a", false);
     let b = grant_for("account-b", false);

@@ -64,18 +64,21 @@ pub struct ReadResponse {
     pub workspace: Option<String>,
 }
 
-fn transport() -> Result<reqwest::Client, ApiError> {
+fn transport(follow_redirects: bool) -> Result<reqwest::Client, ApiError> {
     // Credentials and profile headers are applied to requests, never to this shared pool.
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(http) = HTTP.get() {
+    static NO_REDIRECTS: OnceLock<reqwest::Client> = OnceLock::new();
+    let pool = if follow_redirects { &HTTP } else { &NO_REDIRECTS };
+    if let Some(http) = pool.get() {
         return Ok(http.clone());
     }
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| ApiError::Invalid(e.to_string()))?;
-    let _ = HTTP.set(http);
-    Ok(HTTP.get().expect("transport was initialized").clone())
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    let http = builder.build().map_err(|e| ApiError::Invalid(e.to_string()))?;
+    let _ = pool.set(http);
+    Ok(pool.get().expect("transport was initialized").clone())
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -166,7 +169,7 @@ impl ApiClient {
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err(ApiError::Invalid("the API URL needs http:// or https://".into()));
         }
-        let http = transport()?;
+        let http = transport(true)?;
         Ok(Self { base, http, tokens, client: None, profile: None })
     }
 
@@ -174,6 +177,12 @@ impl ApiClient {
     pub fn with_client(mut self, client: impl Into<String>) -> Self {
         self.client = Some(client.into());
         self
+    }
+
+    /// Bind credential-bearing request bodies to the configured endpoint, including on 307/308.
+    pub fn without_redirects(mut self) -> Result<Self, ApiError> {
+        self.http = transport(false)?;
+        Ok(self)
     }
 
     /// Act for one of the account's profiles; None (or empty) is the account itself.

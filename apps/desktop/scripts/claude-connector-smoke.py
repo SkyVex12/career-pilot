@@ -58,7 +58,7 @@ def isolated_home():
                 time.sleep(0.1)
 
 
-def run_smoke(binary, test_binary):
+def run_smoke(binary, test_binary, expected_version):
     with isolated_home() as directory:
         home = Path(directory)
         ack = home / "first-delta"
@@ -161,7 +161,7 @@ def run_smoke(binary, test_binary):
                 version = subprocess.check_output(
                     [binary, "--version"], cwd=directory, env=env, timeout=15, text=True
                 )
-                if version.split()[0] != "2.1.220":
+                if version.split()[0] != expected_version:
                     raise RuntimeError(f"Unexpected Claude Code version: {version.strip()}")
                 if Path(binary).name not in ("claude", "claude.exe"):
                     raise ValueError(
@@ -185,6 +185,7 @@ def run_smoke(binary, test_binary):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("claude_binary", type=Path)
+    cli.add_argument("--expected-version", default="2.1.220", help="Pinned Claude Code version under test.")
     cli.add_argument(
         "--test-binary", type=Path, help="Use an already-built copilot_desktop_lib test executable."
     )
@@ -192,4 +193,5 @@ if __name__ == "__main__":
     run_smoke(
         args.claude_binary.resolve(strict=True),
         (args.test_binary or desktop_test_binary()).resolve(strict=True),
+        args.expected_version,
     )

@@ -98,6 +98,7 @@ fn wire_contains_allowlisted_metadata_and_no_renderer_strings() {
             Event::new(Code::Project(Project::FolderUnavailable)),
             Event::new(Code::Project(Project::NoReadableText)),
             Event::new(Code::Project(Project::ScanInterrupted)),
+            Event::new(Code::Agent(Agent::LaunchOptionRejected)),
         ],
     };
     assert!(snapshot.validate());
@@ -119,6 +120,11 @@ fn wire_contains_allowlisted_metadata_and_no_renderer_strings() {
         assert!(event["at"].is_string());
         assert_eq!(event.as_object().unwrap().len(), 3);
     }
+    let launch_rejection = snapshot.events.last().unwrap();
+    assert_eq!(
+        serialized["events"].as_array().unwrap().last().unwrap(),
+        &json!({ "component": "agent", "code": "launch_option_rejected", "at": launch_rejection.at })
+    );
     assert!(bytes.len() < 12 * 1024);
     println!("SUPPORT_WIRE_FIXTURE={text}");
 }

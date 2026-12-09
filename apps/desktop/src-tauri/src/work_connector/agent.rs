@@ -166,22 +166,43 @@ impl Provider {
     }
 }
 
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .collect();
+    // A Finder launch typically omits Homebrew from PATH. Search the native
+    // prefix before a leftover per-user installation when neither was on PATH.
+    #[cfg(target_os = "macos")]
+    dirs.extend(if cfg!(target_arch = "aarch64") {
+        [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]
+    } else {
+        [PathBuf::from("/usr/local/bin"), PathBuf::from("/opt/homebrew/bin")]
+    });
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    dirs
+}
+
 pub(super) fn executable(provider: Provider) -> Result<PathBuf, String> {
     if matches!(provider, Provider::Acp) {
         return Err("Select a registered agent on the work laptop.".into());
     }
     let name = provider.name();
-    let mut dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|p| p.is_absolute())
-        .collect();
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
-    }
+    let dirs = search_dirs();
     #[cfg(target_os = "macos")]
-    dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
-    #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        dirs.push(PathBuf::from(appdata).join("npm"));
+    if matches!(provider, Provider::Claude) {
+        let installs = claude_installs::find(&dirs);
+        if let Some(path) =
+            claude_installs::cached(&installs).or_else(|| installs.first().map(|i| i.path.clone()))
+        {
+            return Ok(path);
+        }
+        return Err("Install the claude CLI on this laptop, sign in, and reopen CoRuby.".into());
     }
     for dir in dirs {
         let direct = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
@@ -287,7 +308,11 @@ pub(super) async fn answer(
             super::stream::codex(&executable(provider)?, scratch.path(), prompt, &settings, &partial).await
         }
         Provider::Claude => {
-            super::stream::claude(&executable(provider)?, scratch.path(), prompt, &settings, &partial).await
+            #[cfg(target_os = "macos")]
+            let binary = claude_installs::select(&search_dirs(), scratch.path()).await?;
+            #[cfg(not(target_os = "macos"))]
+            let binary = executable(provider)?;
+            super::stream::claude(&binary, scratch.path(), prompt, &settings, &partial).await
         }
     }
     }.await;
@@ -295,6 +320,151 @@ pub(super) async fn answer(
         diagnostics.code(crate::support_reports::Code::Agent(super::provider_error::diagnostic_code(error)));
     }
     attempt
+}
+
+#[cfg(any(test, target_os = "macos"))]
+mod claude_installs {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[derive(Clone, PartialEq)]
+    pub(super) struct Install {
+        pub(super) path: PathBuf,
+        target: PathBuf,
+        modified: Option<SystemTime>,
+        len: u64,
+    }
+
+    pub(super) fn find(dirs: &[PathBuf]) -> Vec<Install> {
+        let mut installs = Vec::new();
+        for dir in dirs {
+            let path = dir.join("claude");
+            let Ok(target) = path.canonicalize() else { continue };
+            if installs.iter().any(|i: &Install| i.target == target) {
+                continue;
+            }
+            let Ok(meta) = target.metadata() else { continue };
+            #[cfg(unix)]
+            if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
+                continue;
+            }
+            if meta.is_file() {
+                installs.push(Install { path, target, modified: meta.modified().ok(), len: meta.len() });
+            }
+        }
+        installs
+    }
+
+    static LOCATION: Mutex<Option<(Vec<Install>, PathBuf)>> = Mutex::new(None);
+
+    pub(super) fn cached(installs: &[Install]) -> Option<PathBuf> {
+        let choice = LOCATION.lock().unwrap_or_else(|e| e.into_inner());
+        choice.as_ref().filter(|(known, _)| known == installs).map(|(_, path)| path.clone())
+    }
+
+    // Unlike a version comparison, the CLI's own help describes this installation.
+    // Probe only ambiguous installs and send the meeting prompt to exactly one CLI.
+    pub(super) async fn select(dirs: &[PathBuf], scratch: &Path) -> Result<PathBuf, String> {
+        let installs = find(dirs);
+        let first =
+            installs.first().ok_or("Install the claude CLI on this laptop, sign in, and reopen CoRuby.")?;
+        if installs.len() == 1 {
+            return Ok(first.path.clone());
+        }
+        if let Some(path) = cached(&installs) {
+            return Ok(path);
+        }
+        for install in &installs {
+            let mut cmd = command(&install.path, scratch)?;
+            cmd.arg("--help").stdin(Stdio::null()).stderr(Stdio::null());
+            let Ok(Ok(help)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
+                continue;
+            };
+            if help.status.success() && supports_meeting(&String::from_utf8_lossy(&help.stdout)) {
+                let path = install.path.clone();
+                *LOCATION.lock().unwrap_or_else(|e| e.into_inner()) = Some((installs, path.clone()));
+                return Ok(path);
+            }
+        }
+        // Help can be incomplete on older releases. Let the preferred CLI's parser
+        // name its own rejected option rather than guessing at missing controls.
+        Ok(first.path.clone())
+    }
+
+    fn supports_meeting(help: &str) -> bool {
+        let flags: std::collections::HashSet<_> = help
+            .lines()
+            .filter_map(|line| {
+                let declaration = line.trim_start();
+                declaration.starts_with('-').then(|| declaration.split("  ").next().unwrap_or_default())
+            })
+            .flat_map(|s| s.split([',', ' ', '=']))
+            .collect();
+        Provider::Claude
+            .args()
+            .iter()
+            .chain(&["--model", "--effort"])
+            .filter(|arg| arg.starts_with('-'))
+            .all(|arg| flags.contains(arg))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+
+        fn help() -> String {
+            Provider::Claude
+                .args()
+                .iter()
+                .copied()
+                .filter(|arg| arg.starts_with('-'))
+                .chain(["--model", "--effort"])
+                .map(|arg| format!("  {arg}  Option help."))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        #[test]
+        fn checks_option_declarations_instead_of_examples_or_prefix_matches() {
+            assert!(supports_meeting(&help().replace("  -p  ", "  -p, --print  ")));
+            assert!(!supports_meeting(
+                &help().replace("--safe-mode  Option help.", "--safe-mode-x  Try --safe-mode.")
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_single_install_needs_no_probe() {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("claude");
+            fs::write(&binary, b"no help implementation").unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            assert_eq!(select(&[dir.path().into(), dir.path().into()], dir.path()).await.unwrap(), binary);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn compatible_install_replaces_stale_cli_and_is_cached_until_an_update() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let dirs: Vec<_> = ["older", "brew"].iter().map(|name| dir.path().join(name)).collect();
+            let install = |folder: &Path, flags: &str| {
+                fs::create_dir_all(folder).unwrap();
+                let cli = folder.join("claude");
+                fs::write(&cli, format!("#!/bin/sh\n[ \"$1\" = --help ] || exit 19\necho help >> probes\ncat <<'END'\n{flags}\nEND\n")).unwrap();
+                fs::set_permissions(cli, fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            install(&dirs[0], "  --model  Option help.");
+            install(&dirs[1], &help());
+            let supported = dirs[1].join("claude");
+            assert_eq!(select(&dirs, dir.path()).await.unwrap(), supported);
+            assert_eq!(select(&dirs, dir.path()).await.unwrap(), supported);
+            assert_eq!(fs::read_to_string(dir.path().join("probes")).unwrap().lines().count(), 2);
+            install(&dirs[0], &help());
+            assert_eq!(select(&dirs, dir.path()).await.unwrap(), dirs[0].join("claude"));
+        }
+    }
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -369,9 +539,7 @@ impl Diagnostic {
         // child pipe must never hold up delivery of a terminal failure.
         let _ = tokio::time::timeout(std::time::Duration::from_millis(100), &mut self.task).await;
         let tail = self.tail.lock().unwrap_or_else(|p| p.into_inner());
-        super::provider_error::from_diagnostic(&String::from_utf8_lossy(&tail))
-            .map(str::to_owned)
-            .unwrap_or(fallback)
+        super::provider_error::diagnostic_message(&String::from_utf8_lossy(&tail)).unwrap_or(fallback)
     }
 }
 

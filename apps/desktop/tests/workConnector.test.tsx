@@ -377,6 +377,29 @@ describe("work laptop connection", () => {
     expect(transport.disableWorkConnector).toHaveBeenCalledOnce();
   });
 
+  it("keeps a failed enrollment visible beside Connect through status checks and clears it after a successful retry", async () => {
+    vi.useFakeTimers();
+    const message = "Could not register this laptop with your account.";
+    vi.mocked(transport.chooseWorkProject).mockResolvedValue("/work/orders");
+    const enable = vi.mocked(transport.enableWorkConnector)
+      .mockRejectedValueOnce(new Error(message)).mockResolvedValueOnce(connected);
+    await act(async () => { render(<WorkConnectorSettings accountScope="19" />); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Choose project folder" })); });
+    const connect = screen.getByRole("button", { name: "Connect this project" });
+    await act(async () => { fireEvent.click(connect); });
+    expect(connect).toHaveAccessibleDescription(message);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(transport.getWorkConnectorStatus).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(connect).toHaveAccessibleDescription(message);
+    await act(async () => { fireEvent.click(connect); });
+    expect(enable).toHaveBeenCalledTimes(2);
+    expect(transport.chooseWorkProject).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Disconnect this project" })).toBeVisible();
+  });
+
   it("saves an existing connection's model defaults without disconnecting, retaining edits on a failed save", async () => {
     vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
     const save = vi.mocked(transport.updateWorkConnectorSettings)

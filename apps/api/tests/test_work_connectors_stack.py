@@ -9,6 +9,7 @@ from httpx2 import Response
 
 from copilot_api import work_connector_wake as wake
 from copilot_api.testing import Api
+from copilot_core.crypto import DecryptError
 from copilot_core.db import user_tx
 
 pytestmark = [pytest.mark.stack, pytest.mark.asyncio(loop_scope="session")]
@@ -25,6 +26,91 @@ async def enroll(api, owner, label, **settings):
     connector = response.json()
     device = {"Authorization": "Bearer " + connector["device_token"]}
     return BASE + "/" + connector["id"], device
+
+
+async def test_pairing_ticket_only_recovers_the_original_live_enrollment(api: Api, monkeypatch):
+    uid, owner = api.user("pairing-ticket-owner")
+    _, other = api.user("pairing-ticket-other")
+    body = {"label": "Mac", "project_label": "Project", "agent": "claude"}
+    old = await api.client.post(BASE, headers=owner, json=body)
+    assert old.status_code == 201
+    assert "pairing_ticket" not in old.json()
+    old_path = f"{BASE}/{old.json()['id']}"
+    enrolled = await api.client.post(
+        BASE, headers=owner, json={**body, "supports_pairing_ticket": True}
+    )
+    assert enrolled.status_code == 201
+    assert enrolled.headers["Cache-Control"] == "no-store"
+    new = enrolled.json()
+    path = f"{BASE}/{new['id']}"
+    ticket = new["pairing_ticket"]
+    token = new["device_token"]
+    request = {"pairing_ticket": ticket}
+    assert ticket.startswith("wkpt1.")
+    assert len(ticket) <= 512
+    assert token not in ticket
+    assert all(
+        "pairing_ticket" not in c and "device_token" not in c
+        for c in (await api.client.get(BASE, headers=owner)).json()["connectors"]
+    )
+    assert (await api.client.post(path + "/resume", json=request)).status_code == 401
+    device = {"Authorization": f"Bearer {token}"}
+    assert (
+        await api.client.post(path + "/resume", headers=device, json=request)
+    ).status_code == 401
+    assert (
+        await api.client.post(path + "/poll", headers={"Authorization": f"Bearer {ticket}"})
+    ).status_code == 401
+
+    async def inaccessible_key(*args, **kwargs):
+        raise DecryptError("KMS temporarily unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api.svc.crypto, "key", inaccessible_key)
+        assert (
+            await api.client.post(path + "/resume", headers=owner, json=request)
+        ).status_code == 503
+
+    # Rotate the current encryption key: an existing ticket still opens with its original DEK.
+    _, wrapped = await api.svc.crypto.provider.generate_data_key(uid)
+    await api.admin.execute(
+        "insert into app.account_keys (account_id,version,encrypted_dek) values($1,2,$2)",
+        uid,
+        wrapped,
+    )
+    resumed = await api.client.post(path + "/resume", headers=owner, json=request)
+    assert resumed.status_code == 200
+    assert resumed.json() == {"device_token": token}
+    assert resumed.headers["Cache-Control"] == "no-store"
+    assert (await api.client.post(path + "/poll", headers=device)).status_code == 200
+
+    async def rejected(url, headers, candidate):
+        result = await api.client.post(
+            url + "/resume", headers=headers, json={"pairing_ticket": candidate}
+        )
+        assert result.status_code == 404
+        assert result.json() == {
+            "detail": "This project connection is no longer available. Connect this project again."
+        }
+        assert result.headers["Cache-Control"] == "no-store"
+
+    await rejected(path, other, ticket)
+    await rejected(old_path, owner, ticket)
+    await rejected(old_path, owner, old.json()["device_token"])
+    await rejected(path, owner, ticket[:-2] + ("00" if ticket[-2:] != "00" else "ff"))
+    await rejected(path, owner, "wkpt1.ffffffff" + ticket[14:])
+    await rejected(path, owner, "wkpt1." + "00" * 262)
+    await rejected(path, owner, "a" * 5000)
+
+    # Even an authentic ticket loses its authority if the registered bearer hash changes.
+    await api.admin.execute(
+        "update app.work_connectors set device_token_hash=$2 where id=$1",
+        UUID(new["id"]),
+        b"replaced",
+    )
+    await rejected(path, owner, ticket)
+    assert (await api.client.delete(path, headers=owner)).status_code == 204
+    await rejected(path, owner, ticket)
 
 
 async def test_watch_wakes_on_completion_and_recovers_after_broker_failure(api: Api, monkeypatch):

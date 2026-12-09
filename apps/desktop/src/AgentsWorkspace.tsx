@@ -173,11 +173,11 @@ export function AgentsWorkspace({
                   <strong>{profile.name}</strong>
                   {profile.id === hub.default_id && <span className="agent-default">Default</span>}
                 </div>
-                <small>
+                <small title={profile.program ?? undefined}>
                   {profile.available
                     ? profile.provider === "acp"
                       ? "Custom ACP agent"
-                      : "Detected on this computer"
+                      : profile.program ?? "Detected on this computer"
                     : "Executable not found"}
                 </small>
               </div>
