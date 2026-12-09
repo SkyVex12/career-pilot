@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { inspectMachO, makeReceipt, validateReceipt, verifyApp } from "./macos-bundle.mjs";
+import { inspectMachO, makeReceipt, signedMacIdentity, validateReceipt, verifyApp } from "./macos-bundle.mjs";
 
 function image(arch, minimum = 13 << 16, { legacy = false, platform = 1, dependency } = {}) {
   const cpu = arch === "aarch64" ? 0x100000c : 0x1000007;
@@ -114,6 +114,30 @@ test("preview reuse requires the verified Universal metadata, exact source SHA a
   assert.throws(() => validateReceipt({ ...receipt, dmg: "../other.dmg" }, dir, sha), /filename/);
   writeFileSync(dmg, "different disk image");
   assert.throws(() => validateReceipt(receipt, dir, sha), /does not match/);
+});
+
+test("official DMG and updater must share their verified Apple signing identity", () => {
+  const team = "A123456789", apps = ["/dmg/work.app", "/update/work.app"];
+  const calls = [];
+  const verify = (exe, args) => {
+    calls.push([exe, args]);
+    if (exe.endsWith("/plutil")) return "com.copilot.desktop";
+    if (args[0] === "--verify") {
+      assert.ok(args.includes("--all-architectures"));
+      const req = args.find(arg => arg.startsWith("-R="));
+      for (const value of ["anchor apple generic", "com.copilot.desktop", "100.6.2.6", "100.6.1.13", team]) assert.ok(req.includes(value));
+      return "";
+    }
+    return 'designated => identifier "com.copilot.desktop" and anchor apple generic';
+  };
+  assert.match(signedMacIdentity(apps, team, verify), /^A123456789\.[a-f0-9]{64}$/);
+  assert.deepEqual(calls.filter(([, args]) => args[0] === "--display").map(([, args]) => [args[2], args.at(-1)]),
+    [["x86_64", apps[0]], ["arm64", apps[0]], ["x86_64", apps[1]], ["arm64", apps[1]]]);
+  assert.throws(() => signedMacIdentity(apps, "", verify), /Team ID/);
+  assert.throws(() => signedMacIdentity(apps, team, (exe, args) => args[0] === "--verify" ? assert.fail("Rejected Apple signature") : verify(exe, args)), /Rejected Apple signature/);
+  assert.throws(() => signedMacIdentity(apps, team, (exe, args) => exe.endsWith("/plutil") ? "com.another.app" : verify(exe, args)), /bundle identifier/);
+  assert.throws(() => signedMacIdentity(apps, team, (exe, args) => args[0] === "--display" && args.at(-1) === apps[1] ? "designated => other" : verify(exe, args)), /share one designated/);
+  assert.throws(() => signedMacIdentity(apps, team, (exe, args) => args[0] === "--display" ? "designated => cdhash H\"abcd\"" : verify(exe, args)), /stable designated/);
 });
 
 test("preview staging produces one Universal download and identical compatibility aliases", t => {

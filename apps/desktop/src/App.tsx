@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 // Ctrl+Shift+D). Signing in and the Career-OS link, when the stage requires one, come first:
 // the Call screen walks through them, and the other screens wait.
 import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { accessRejected, api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type AudioRecoveryMode, type LiveSession, type UpdateState } from "./api";
+import { accessRejected, api, inTauri, onOpenCall, onOpenSettings, onUpdate, onWorkspaceWindowPrefs, rest, type CareerOsConnection, type LiveSession, type UpdateState } from "./api";
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { QuitNotification, ServerNotification, UpdateNotification } from "./AppNotifications";
 import { Applications, CatalogProvider, type LinkedTrackerSelection } from "./Applications";
@@ -30,6 +30,7 @@ import { startVoice } from "./voice";
 import { startScreenHost } from "./screen";
 import { HostControlRequests } from "./screenui";
 import { Shell, type Tab, type WorkspaceWindowActions } from "./Shell";
+import { SupportPanel } from "./SupportPanel";
 import { ProfileContext, accountOf, isLocked, useProfiles } from "./profiles";
 import { Button, Dialog, EmptyState, SkeletonList, ToastProvider } from "./ui";
 import { PageHeadingActive } from "./ui/Layout";
@@ -368,12 +369,12 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   }
 
   // "Open" on the profile's running call (Call and History, "Live now"): take it over here.
-  const openLive = async (live: LiveSession, recovery?: AudioRecoveryMode) => {
+  const openLive = async (live: LiveSession, microphoneOnly = false) => {
     const release = holdSessionNotifications();
     try {
       await prepareForRealCall();
       if (contextKey.current !== owner) return;
-      await api.openSession(live, recovery);
+      await api.openSession(live, microphoneOnly);
       if (contextKey.current === owner) setTab("start");
     } finally { release(); }
   };
@@ -458,6 +459,12 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           setTab(next);
         }}
         onWindowActionsChanged={registerWindowActions}
+        support={<SupportPanel
+          accountScope={tokenSet && !view?.account_changing ? view?.account_scope : null}
+          accountId={tokenSet && !view?.account_changing ? primaryId : null}
+          onSignIn={!tokenSet ? () => setTab("start") : undefined}
+          onGuide={tourScope && tourEnabled && !tourPaused ? () => tourRef.current?.replay() : undefined}
+        />}
         session={session}
         profiles={profiles.state}
         onSwitchProfile={switchProfile}

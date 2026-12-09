@@ -588,37 +588,39 @@ describe("Call", () => {
     } finally { platform.mockRestore(); }
   });
 
-  it("retries the original Mac session choices once and returns to setup when display selection is canceled", async () => {
+  it("starts a granted Mac session directly and never opens display selection or settings", async () => {
     const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     try {
       callRoutes();
-      ipc.handle("start_session", ({ request }) => {
-        if ((request as { choose_audio_source?: boolean }).choose_audio_source) throw "audio device error: macos_audio_picker:cancelled Audio source selection canceled.";
-        throw "audio device error: macos_audio_permission:system_audio macos_audio_picker:system_audio System audio is unavailable.";
-      });
+      ipc.handle("get_audio_permissions", () => ({ microphone: "granted", system_audio: "granted" }));
+      ipc.handle("start_session", () => null);
       wrap(<CallScreen {...callProps()} />);
       await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
       await userEvent.click(screen.getByRole("button", { name: "Start session" }));
-      const choose = await screen.findByRole("button", { name: "Choose display…" });
-      const starts = () => ipc.calls.filter(call => call.cmd === "start_session").map(call => call.args.request as Record<string, unknown>);
-      expect(starts()).toHaveLength(1);
-      const [original] = starts();
-      expect(original).not.toHaveProperty("choose_audio_source");
-      const failure = choose.closest('[role="alert"]');
-      expect(failure).toHaveTextContent("System audio is unavailable.");
-      expect(failure).not.toHaveTextContent("macos_audio_");
-      await userEvent.click(choose);
-      await waitFor(() => expect(starts()).toEqual([original, { ...original, choose_audio_source: true }]));
-      expect(screen.queryByText("System audio is unavailable.")).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Choose display…" })).not.toBeInTheDocument();
+      const starts = ipc.calls.filter(call => call.cmd === "start_session");
+      expect(starts).toHaveLength(1);
+      expect(starts[0].args.request).toMatchObject({ job_id: "a1", no_call: false });
+      expect(starts[0].args.request).not.toHaveProperty("choose_audio_source");
+      expect(starts[0].args.request).not.toHaveProperty("microphone_only");
+      expect(ipc.calls.some(call => call.cmd === "open_audio_privacy_settings")).toBe(false);
+      expect(screen.queryByRole("button", { name: /choose display|use microphone only|system audio settings/i })).not.toBeInTheDocument();
+    } finally { platform.mockRestore(); }
+  });
+
+  it("retires a pending microphone-only retry when transcript consent changes", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      callRoutes();
+      ipc.handle("start_session", () => { throw "macos_audio_permission:system_audio System audio is unavailable."; });
+      wrap(<CallScreen {...callProps()} />);
+      await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
       await userEvent.click(screen.getByRole("button", { name: "Start session" }));
-      await screen.findByRole("button", { name: "Choose display…" });
-      expect(starts()[2]).toEqual(original);
+      expect(await screen.findByRole("button", { name: "Use microphone only" })).toBeVisible();
       await userEvent.click(screen.getByRole("button", { name: "Change transcript settings" }));
       await userEvent.click(screen.getByRole("checkbox", { name: "Save transcript" }));
       await userEvent.keyboard("{Escape}");
-      expect(screen.queryByRole("button", { name: "Choose display…" })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Use microphone only" })).not.toBeInTheDocument();
+      expect(ipc.calls.filter(call => call.cmd === "start_session")).toHaveLength(1);
     } finally { platform.mockRestore(); }
   });
 
@@ -627,10 +629,8 @@ describe("Call", () => {
     try {
       callRoutes();
       ipc.handle("start_session", ({ request }) => {
-        const attempt = request as { microphone_only?: boolean; choose_audio_source?: boolean };
-        if (attempt.microphone_only) return;
-        if (attempt.choose_audio_source) throw "audio device error: macos_audio_picker:permission_failed macOS blocked call audio after you selected a display.";
-        throw "audio device error: macos_audio_permission:system_audio macos_audio_picker:system_audio System audio is unavailable.";
+        if (!(request as { microphone_only?: boolean }).microphone_only)
+          throw "audio device error: macos_audio_permission:system_audio macOS declined call audio.";
       });
       wrap(<CallScreen {...callProps()} />);
       await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
@@ -638,22 +638,22 @@ describe("Call", () => {
       await userEvent.click(screen.getByRole("checkbox", { name: "Save transcript" }));
       await userEvent.keyboard("{Escape}");
       await userEvent.click(screen.getByRole("button", { name: "Start session" }));
-      const choose = await screen.findByRole("button", { name: "Choose display…" });
+      const mic = await screen.findByRole("button", { name: "Use microphone only" });
       const requests = () => ipc.calls.filter(call => call.cmd === "start_session").map(call => call.args.request as Record<string, unknown>);
       const [original] = requests();
       expect(original).toMatchObject({ job_id: "a1", store_transcript: false, no_call: false });
       expect(original).not.toHaveProperty("microphone_only");
-      expect(screen.getByRole("button", { name: "Use microphone only" })).toHaveAccessibleDescription("Audio from other apps won’t be captured.");
-      await userEvent.click(choose);
-      expect(await screen.findByText("macOS blocked call audio after you selected a display.")).toBeVisible();
+      expect(mic).toHaveAccessibleDescription("Audio from other apps won’t be captured.");
+      expect(mic.closest(".ss-launcher")).not.toBeNull();
+      expect(mic.closest(".ui-toast-viewport")).toBeNull();
       expect(screen.queryByRole("button", { name: "Choose display…" })).not.toBeInTheDocument();
       const help = screen.getByText("Restore call audio");
       expect(help.closest("details")).not.toHaveAttribute("open");
       await userEvent.click(help);
-      expect(screen.getByText("/Applications/Copilot Desktop.app")).toBeVisible();
-      expect(requests()).toEqual([original, { ...original, choose_audio_source: true }]);
-      await userEvent.click(screen.getByRole("button", { name: "Use microphone only" }));
-      await waitFor(() => expect(requests()).toEqual([original, { ...original, choose_audio_source: true }, { ...original, microphone_only: true }]));
+      expect(screen.getByText(/quit coruby with ⌘q/i)).toBeVisible();
+      expect(requests()).toEqual([original]);
+      await userEvent.click(mic);
+      await waitFor(() => expect(requests()).toEqual([original, { ...original, microphone_only: true }]));
       expect(screen.queryByRole("button", { name: "Use microphone only" })).not.toBeInTheDocument();
     } finally { platform.mockRestore(); }
   });

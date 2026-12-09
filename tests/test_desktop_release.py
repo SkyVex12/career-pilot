@@ -2,6 +2,7 @@
 against a throwaway git repository shaped like this one (a dry run of the workflow's logic)."""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -271,6 +272,18 @@ def staged_update(directory: Path, *, preview: bool) -> argparse.Namespace:
     (directory / "Copilot-setup.exe").write_bytes((dest / windows).read_bytes())
     for name in pub.DMGS:
         (directory / name).write_bytes(b"universal disk image")
+    if not preview:
+        dmg = b"universal disk image"
+        (dest / f"Copilot-Desktop_{version}_universal.dmg").write_bytes(dmg)
+        (directory / "mac-release-identity.json").write_text(
+            json.dumps(
+                {
+                    "identity": "A123456789." + "1" * 64,
+                    "dmgSha256": hashlib.sha256(dmg).hexdigest(),
+                    "updaterSha256": hashlib.sha256((dest / mac).read_bytes()).hexdigest(),
+                }
+            )
+        )
     return argparse.Namespace(
         bucket=bucket,
         directory=directory,
@@ -327,7 +340,55 @@ def test_publish_writes_one_complete_manifest_last(
     assert "desktop/Copilot-setup.exe" in bucket.data
     for name in pub.DMGS:
         assert ("desktop/" + name in bucket.data) is (not preview)
-        assert ("desktop/previews/" + name in bucket.data) is preview
+        assert bucket.data["desktop/previews/" + name] == b"universal disk image"
+
+
+def test_official_promotion_protects_public_downloads_updates_and_legacy_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    official = tmp_path / "release"
+    official.mkdir()
+    args = staged_update(official, preview=False)
+    bucket = ReleaseBucket()
+    monkeypatch.setattr(pub, "storage_object", bucket.read)
+    monkeypatch.setattr(pub, "upload", bucket.write)
+    pub.publish_release(args)
+    identity = json.loads((official / "mac-release-identity.json").read_text())["identity"]
+    for key in ["desktop/latest.json", *(f"desktop/previews/{name}" for name in pub.DMGS)]:
+        assert bucket.info[key]["metadata"]["mac-signing-identity"] == identity
+    preview = tmp_path / "preview"
+    preview.mkdir()
+    preview_args = staged_update(preview, preview=True)
+    before = dict(bucket.data)
+    (preview / pub.DMGS[0]).write_bytes(b"an unsigned preview")
+    # CI previews keep immutable URLs; an old marketing link retains the official DMG.
+    pub.publish_preview(args.bucket, preview, "b" * 40, "456-1", "0.0.0-ci")
+    assert all(bucket.data[k] == data for k, data in before.items())
+    assert bucket.data[f"desktop/previews/{'b' * 40}/456-1/{pub.DMGS[0]}"] == b"an unsigned preview"
+    with pytest.raises(ValueError, match=r"designated requirement|notarized"):
+        pub.publish_release(preview_args)
+    # A previously signed installer also survives a failed promotion of the updater manifest.
+    del bucket.info["desktop/latest.json"]
+    with pytest.raises(ValueError, match="notarized"):
+        pub.publish_release(preview_args)
+    path = official / "mac-release-identity.json"
+    receipt = json.loads(path.read_text())
+    receipt["identity"] = "B123456789." + "1" * 64
+    path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="designated requirement"):
+        pub.publish_release(args)
+
+
+def test_rejects_an_updater_or_dmg_swapped_after_signature_checks(tmp_path: Path) -> None:
+    args = staged_update(tmp_path, preview=False)
+    manifest = pub.verify_release(tmp_path, args.bucket, args.version, False)
+    archive = tmp_path / args.version / manifest["platforms"][pub.MACS[0]]["url"].rsplit("/", 1)[1]
+    for file in [archive, tmp_path / pub.DMGS[0]]:
+        original = file.read_bytes()
+        file.write_bytes(b"a different artifact")
+        with pytest.raises(ValueError, match="differs from the verified"):
+            pub.signed_mac_identity(tmp_path, manifest)
+        file.write_bytes(original)
 
 
 def test_interrupted_upload_keeps_prior_signed_bytes(
@@ -362,6 +423,8 @@ def test_release_rejects_downgrade_and_missing_platform_before_upload(
         pub.verify_advance(
             manifest, {"metadata": {"source-sha": "b" * 40}}, args.version, args.sha, True
         )
+    with pytest.raises(ValueError, match="higher version"):
+        pub.verify_advance(manifest, {}, args.version, args.sha, False)
     manifest["platforms"][pub.MACS[0]]["url"] = "https://example.com/CoRuby_universal.app.tar.gz"
     with pytest.raises(ValueError, match="notarized"):
         pub.verify_advance(manifest, {}, args.version, args.sha, True)

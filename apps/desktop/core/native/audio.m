@@ -6,6 +6,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <Security/Security.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -14,6 +15,33 @@
 
 typedef void (*SamplesFn)(void *, bool, const float *, size_t, uint32_t, uint16_t);
 typedef void (*ErrorFn)(void *, const char *);
+// Only numerics cross this diagnostic boundary: stage, known domain, code, mic status, screen preflight.
+typedef void (*DiagnosticFn)(void *, int, int, int32_t, int, bool);
+enum { StageDiscovery = 1, StageOutput, StageStart, StageStop };
+enum { DomainNone, DomainScreenCaptureKit, DomainOSStatus, DomainCocoa, DomainPOSIX, DomainAuthorization, DomainOther };
+
+void copilot_audio_support_environment(uint32_t version[3], int *signing) {
+    @autoreleasepool {
+        NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+        version[0] = (uint32_t)os.majorVersion;
+        version[1] = (uint32_t)os.minorVersion;
+        version[2] = (uint32_t)os.patchVersion;
+        *signing = 0;
+        // Read the signature embedded in this executable, without opening a Keychain or checking trust.
+        NSURL *exe = NSBundle.mainBundle.executableURL;
+        SecStaticCodeRef binary = NULL;
+        if (!exe || SecStaticCodeCreateWithPath((__bridge CFURLRef)exe, kSecCSDefaultFlags, &binary) != errSecSuccess) return;
+        CFDictionaryRef information = NULL;
+        if (SecCodeCopySigningInformation(binary, kSecCSSigningInformation, &information) == errSecSuccess && information) {
+            CFNumberRef flags = CFDictionaryGetValue(information, kSecCodeInfoFlags);
+            int value = 0;
+            if (flags && CFGetTypeID(flags) == CFNumberGetTypeID() && CFNumberGetValue(flags, kCFNumberIntType, &value))
+                *signing = (value & kSecCodeSignatureAdhoc) ? 1 : 2;
+            CFRelease(information);
+        }
+        CFRelease(binary);
+    }
+}
 static const int64_t StartWait = 30 * NSEC_PER_SEC;
 static const int64_t StopWait = 5 * NSEC_PER_SEC;
 
@@ -27,37 +55,57 @@ int copilot_audio_microphone_authorization(void) {
 }
 bool copilot_audio_system_preflight(void) { return CGPreflightScreenCaptureAccess(); }
 
-static NSString *AudioConsentDenied(void) {
-    if (@available(macOS 14.0, *)) {
-        return @"macos_audio_permission:system_audio macos_audio_picker:system_audio macOS declined system audio capture for CoRuby.";
+// Report the actual installed copy. A development executable may have no application bundle.
+char *copilot_audio_bundle_path(int *readOnly) {
+    @autoreleasepool {
+        *readOnly = -1;
+        NSURL *bundle = NSBundle.mainBundle.bundleURL;
+        if (![bundle.pathExtension.lowercaseString isEqualToString:@"app"]) return NULL;
+        NSNumber *volumeReadOnly = nil;
+        if ([bundle getResourceValue:&volumeReadOnly forKey:NSURLVolumeIsReadOnlyKey error:NULL] && volumeReadOnly)
+            *readOnly = volumeReadOnly.boolValue ? 1 : 0;
+        return strdup(bundle.path.UTF8String);
     }
-    return @"macos_audio_permission:system_audio macOS declined audio recording. In recording settings, select the Copilot Desktop app in Applications. If it is already enabled, quit and reopen that copy.";
 }
-static BOOL IsAudioAuthorizationError(NSError *error, NSUInteger depth) {
-    if (!error || depth >= 8) return NO;
-    if ([error.domain isEqualToString:SCStreamErrorDomain] && error.code == SCStreamErrorUserDeclined) return YES;
-    // Sonoma can report a permission request as an NSError domain with code 0,
-    // or wrap that diagnostic in a stream-start error. Zero alone has no meaning.
-    if (error.code == 0 && [error.domain caseInsensitiveCompare:@"Error requesting user permission"] == NSOrderedSame) return YES;
+
+static NSError *AudioAuthorizationError(NSError *error, NSUInteger depth) {
+    if (!error || depth >= 8) return nil;
+    if ([error.domain isEqualToString:SCStreamErrorDomain] && error.code == SCStreamErrorUserDeclined) return error;
+    // Some Sonoma releases wrap a permission request in a generic NSError with code zero.
+    if (error.code == 0 && [error.domain caseInsensitiveCompare:@"Error requesting user permission"] == NSOrderedSame) return error;
     if ([error.localizedDescription rangeOfString:@"Error requesting user permission error 0\\b"
-                                          options:NSCaseInsensitiveSearch | NSRegularExpressionSearch].location != NSNotFound) return YES;
+                                          options:NSCaseInsensitiveSearch | NSRegularExpressionSearch].location != NSNotFound) return error;
     for (NSError *underlying in error.underlyingErrors) {
-        if (IsAudioAuthorizationError(underlying, depth + 1)) return YES;
+        NSError *cause = AudioAuthorizationError(underlying, depth + 1);
+        if (cause) return cause;
     }
-    return NO;
+    return nil;
 }
-static NSString *PickerCaptureFailure(NSString *operation, NSError *problem) {
-    NSString *detail = problem ? [NSString stringWithFormat:@"%@: %@ (%@, %ld)", operation,
-                                   problem.localizedDescription, problem.domain, (long)problem.code] : operation;
-    return [@"macos_audio_picker:capture_failed " stringByAppendingString:detail];
-}
-static NSString *SystemAudioFailure(NSString *operation, NSError *problem, BOOL selectedDisplay) {
-    if (IsAudioAuthorizationError(problem, 0)) {
-        if (selectedDisplay) return @"macos_audio_picker:permission_failed macOS blocked call audio after you selected a display.";
-        return AudioConsentDenied();
+static void CaptureDiagnostic(DiagnosticFn callback, void *context, int stage, NSError *error) {
+    if (!callback) return;
+    NSError *cause = AudioAuthorizationError(error, 0) ?: error;
+    int domain = DomainNone;
+    if (cause && cause.code >= INT32_MIN && cause.code <= INT32_MAX) {
+        if ([cause.domain isEqualToString:SCStreamErrorDomain]) domain = DomainScreenCaptureKit;
+        else if ([cause.domain isEqualToString:NSOSStatusErrorDomain]) domain = DomainOSStatus;
+        else if ([cause.domain isEqualToString:NSCocoaErrorDomain]) domain = DomainCocoa;
+        else if ([cause.domain isEqualToString:NSPOSIXErrorDomain]) domain = DomainPOSIX;
+        else if ([cause.domain caseInsensitiveCompare:@"Error requesting user permission"] == NSOrderedSame) domain = DomainAuthorization;
+        else domain = DomainOther;
     }
-    if (selectedDisplay) return PickerCaptureFailure(operation, problem);
-    return problem ? [NSString stringWithFormat:@"%@: %@", operation, problem.localizedDescription] : operation;
+    callback(context, stage, domain, domain ? (int32_t)cause.code : 0, copilot_audio_microphone_authorization(), copilot_audio_system_preflight());
+}
+static NSString *SystemAudioFailure(NSString *operation, NSError *problem) {
+    if (!problem) return operation;
+    NSError *authorization = AudioAuthorizationError(problem, 0);
+    NSError *cause = authorization ?: problem.underlyingErrors.firstObject;
+    NSBundle *bundle = NSBundle.mainBundle;
+    // Keep diagnostic metadata local. Never log window names, media, or NSError.userInfo.
+    NSLog(@"CoRuby system audio: %@; error=%@ (%ld); underlying=%@ (%ld); screen preflight=%d; bundle=%@; path=%@",
+          operation, problem.domain, (long)problem.code, cause.domain ?: @"none", (long)cause.code,
+          copilot_audio_system_preflight(), bundle.bundleIdentifier, bundle.bundlePath.stringByAbbreviatingWithTildeInPath);
+    if (authorization) return @"macos_audio_permission:system_audio macOS blocked system audio for this copy of CoRuby.";
+    return [NSString stringWithFormat:@"%@: %@ (%@, %ld)", operation, problem.localizedDescription, problem.domain, (long)problem.code];
 }
 static NSString *Status(NSString *operation, OSStatus status) {
     return [NSString stringWithFormat:@"%@ (Core Audio error %d).", operation, (int)status];
@@ -120,18 +168,16 @@ char *copilot_audio_devices(bool output) {
 }
 void copilot_audio_free(char *value) { free(value); }
 
-@class CoRubyAudioPicker;
 @interface CopilotAudio : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (atomic, assign) BOOL active;
-@property BOOL selectedDisplay;
 @property (strong) dispatch_queue_t queue;
 @property (strong) dispatch_source_t monitor;
 @property (strong) SCStream *stream;
-@property (strong) CoRubyAudioPicker *picker API_AVAILABLE(macos(14.0));
 @property AudioQueueRef microphone;
 @property void *context;
 @property SamplesFn samples;
 @property ErrorFn error;
+@property DiagnosticFn diagnostic;
 @property (strong) NSMutableData *interleaved;
 @end
 
@@ -141,7 +187,11 @@ void copilot_audio_free(char *value) { free(value); }
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     // Serialize errors with data delivery. Late completions after stop see inactive.
-    dispatch_async(self.queue, ^{ [self fail:SystemAudioFailure(@"System audio capture stopped", error, self.selectedDisplay)]; });
+    dispatch_async(self.queue, ^{
+        if (!self.active) return;
+        CaptureDiagnostic(self.diagnostic, self.context, StageStop, error);
+        [self fail:SystemAudioFailure(@"System audio capture stopped", error)];
+    });
 }
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     if (!self.active || type != SCStreamOutputTypeAudio || !CMSampleBufferIsValid(sample) || !CMSampleBufferDataIsReady(sample)) return;
@@ -193,7 +243,6 @@ void copilot_audio_free(char *value) { free(value); }
 }
 @end
 
-#import "audio-picker.h"
 
 // Poll on the callback queue: a device can disappear without producing another buffer.
 // The weak capture avoids a timer/owner cycle; Stop drains this queue before disposal.
@@ -237,7 +286,6 @@ static BOOL MonitorMicrophone(CopilotAudio *owner, AudioDeviceID device) {
 // This always runs on the Rust capture worker, never the stream callback queue or main.
 static void Stop(CopilotAudio *owner) {
     owner.active = NO;
-    if (@available(macOS 14.0, *)) CloseAudioPicker(owner);
     if (owner.monitor) {
         dispatch_source_cancel(owner.monitor);
         owner.monitor = nil;
@@ -339,7 +387,7 @@ static BOOL PrepareMicrophone(CopilotAudio *owner, const char *microphoneUID, Au
     return YES;
 }
 
-static SCContentFilter *DefaultAudioFilter(char **failure) {
+static SCContentFilter *DefaultAudioFilter(CopilotAudio *owner, char **failure) {
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block SCShareableContent *content = nil;
     __block NSError *problem = nil;
@@ -347,26 +395,25 @@ static SCContentFilter *DefaultAudioFilter(char **failure) {
         content = value; problem = err; dispatch_semaphore_signal(ready);
     }];
     if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait)) != 0) {
+        CaptureDiagnostic(owner.diagnostic, owner.context, StageDiscovery, nil);
         Failure(failure, @"macOS is still checking system audio access. Finish any permission request, then try again."); return nil;
+    }
+    if (problem) {
+        CaptureDiagnostic(owner.diagnostic, owner.context, StageDiscovery, problem);
+        Failure(failure, SystemAudioFailure(@"Could not find a system audio source", problem)); return nil;
     }
     SCDisplay *display = content.displays.firstObject;
     for (SCDisplay *candidate in content.displays) if (candidate.displayID == CGMainDisplayID()) { display = candidate; break; }
     if (!display) {
-        Failure(failure, problem ? SystemAudioFailure(@"Could not find a system audio source", problem, NO) : @"No display is available for system audio capture.");
+        CaptureDiagnostic(owner.diagnostic, owner.context, StageDiscovery, nil);
+        Failure(failure, @"No display is available for system audio capture.");
         return nil;
     }
     return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
 }
-static BOOL StartSystemAudio(CopilotAudio *owner, BOOL chooseSource, char **failure) {
-    SCContentFilter *filter = nil;
-    if (chooseSource) {
-        if (@available(macOS 14.0, *)) filter = ChooseAudioFilter(owner, failure);
-        else Failure(failure, @"Choosing an audio source requires macOS Sonoma or later.");
-    } else {
-        filter = DefaultAudioFilter(failure);
-    }
+static BOOL StartSystemAudio(CopilotAudio *owner, char **failure) {
+    SCContentFilter *filter = DefaultAudioFilter(owner, failure);
     if (!filter) return NO;
-    owner.selectedDisplay = chooseSource;
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block NSError *problem = nil;
     SCStreamConfiguration *config = [SCStreamConfiguration new];
@@ -374,55 +421,48 @@ static BOOL StartSystemAudio(CopilotAudio *owner, BOOL chooseSource, char **fail
     config.excludesCurrentProcessAudio = NO; // Preserve guest voice and audio-check tone capture.
     config.sampleRate = 48000;
     config.channelCount = 2;
-    // Only an audio output is registered; no screen frames leave this stream.
-    config.width = 2; config.height = 2;
-    config.minimumFrameInterval = CMTimeMake(1, 1);
-    config.showsCursor = NO;
+    // A stream with only SCStreamOutputTypeAudio uses the system defaults for all
+    // video settings. Setting video dimensions or frame timing can require a screen output.
     owner.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:owner];
     if (![owner.stream addStreamOutput:owner type:SCStreamOutputTypeAudio sampleHandlerQueue:owner.queue error:&problem]) {
-        Failure(failure, SystemAudioFailure(@"Could not configure system audio capture", problem, chooseSource)); return NO;
+        CaptureDiagnostic(owner.diagnostic, owner.context, StageOutput, problem);
+        Failure(failure, SystemAudioFailure(@"Could not configure system audio capture", problem)); return NO;
     }
     SCStream *stream = owner.stream;
-    void (^started)(NSError *) = ^(NSError *err) {
+    [stream startCaptureWithCompletionHandler:^(NSError *err) {
         problem = err;
         if (!owner.active && !err) [stream stopCaptureWithCompletionHandler:^(NSError *ignored) {}];
         dispatch_semaphore_signal(ready);
-    };
-    if (chooseSource) {
-        if (@available(macOS 14.0, *)) {
-            CoRubyAudioPicker *request = owner.picker;
-            dispatch_async(dispatch_get_main_queue(), ^{ [request startStream:stream completion:started]; });
-        }
-    } else {
-        [stream startCaptureWithCompletionHandler:started];
-    }
+    }];
     long startResult = dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, StartWait));
     if (startResult != 0) {
         // The completion may still write problem. Read it only after its signal.
-        Failure(failure, SystemAudioFailure(@"System audio capture timed out. Try starting the call again.", nil, chooseSource));
+        CaptureDiagnostic(owner.diagnostic, owner.context, StageStart, nil);
+        Failure(failure, @"System audio capture timed out. Try starting the call again.");
         return NO;
     }
     if (problem) {
-        Failure(failure, SystemAudioFailure(@"Could not capture system audio", problem, chooseSource));
+        CaptureDiagnostic(owner.diagnostic, owner.context, StageStart, problem);
+        Failure(failure, SystemAudioFailure(@"Could not start system audio capture", problem));
         return NO;
     }
     return YES;
 }
 
-static void *StartAudioCapture(const char *microphoneUID, bool systemAudio, BOOL chooseSource,
-                              void *context, SamplesFn samples, ErrorFn error, char **failure) {
+void *copilot_audio_start_observed(const char *microphoneUID, bool systemAudio, void *context,
+                          SamplesFn samples, ErrorFn error, DiagnosticFn diagnostic, char **failure) {
     @autoreleasepool {
         if ((!microphoneUID && !systemAudio) || !context || !samples || !error) {
             Failure(failure, @"Invalid audio capture request."); return NULL;
         }
         CopilotAudio *owner = [CopilotAudio new];
-        owner.context = context; owner.samples = samples; owner.error = error;
+        owner.context = context; owner.samples = samples; owner.error = error; owner.diagnostic = diagnostic;
         owner.queue = dispatch_queue_create("com.copilot.audio.capture", DISPATCH_QUEUE_SERIAL);
         owner.interleaved = [NSMutableData data];
         owner.active = YES;
         AudioDeviceID device = kAudioObjectUnknown;
         if ((microphoneUID && !PrepareMicrophone(owner, microphoneUID, &device, failure))
-            || (systemAudio && !StartSystemAudio(owner, chooseSource, failure))) {
+            || (systemAudio && !StartSystemAudio(owner, failure))) {
             Stop(owner); return NULL;
         }
         if (owner.microphone) {
@@ -436,11 +476,7 @@ static void *StartAudioCapture(const char *microphoneUID, bool systemAudio, BOOL
     }
 }
 void *copilot_audio_start(const char *microphoneUID, bool systemAudio, void *context, SamplesFn samples, ErrorFn error, char **failure) {
-    return StartAudioCapture(microphoneUID, systemAudio, NO, context, samples, error, failure);
-}
-void *copilot_audio_start_with_picker(const char *microphoneUID, bool systemAudio, void *context, SamplesFn samples, ErrorFn error, char **failure) {
-    if (!systemAudio) { Failure(failure, @"Audio source selection requires system audio capture."); return NULL; }
-    return StartAudioCapture(microphoneUID, true, YES, context, samples, error, failure);
+    return copilot_audio_start_observed(microphoneUID, systemAudio, context, samples, error, NULL, failure);
 }
 void copilot_audio_stop(void *handle) {
     if (!handle) return;

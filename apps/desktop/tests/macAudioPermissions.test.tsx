@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { DeviceTest } from "../src/AudioCheck";
 import { LiveNow } from "../src/calls";
-import { MacAudioAccessHint } from "../src/MacAudioPermissions";
+import { AudioFailureBanner, MacAudioAccessHint } from "../src/MacAudioPermissions";
 import { ipc } from "./ipc";
 
 afterEach(() => vi.restoreAllMocks());
@@ -68,6 +69,25 @@ it("opens microphone settings for a denied resumed session", async () => {
   expect(alert).not.toHaveTextContent("macos_audio_permission");
   fireEvent.click(within(alert).getByRole("button", { name: "Microphone settings" }));
   expect(ipc.calls).toContainEqual({ cmd: "open_audio_privacy_settings", args: { kind: "microphone" } });
+});
+
+it.each([
+  ["/Applications/CoRuby Work.app", false, false],
+  ["/Volumes/Work Apps/CoRuby Work.app", false, false],
+  ["/Volumes/CoRuby Install/Copilot Desktop.app", true, true],
+  ["/private/var/folders/zz/tmp/T/AppTranslocation/12121212-abab-3434-cdcd-565656565656/d/Copilot Desktop.app", false, true],
+] as const)("reveals the repair for the running copy only after opening help: %s", async (path, readOnly, mustInstall) => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  ipc.handle("get_audio_permissions", () => ({ microphone: "granted", system_audio: "granted", app_path: path, app_read_only: readOnly }));
+  render(<AudioFailureBanner message="macos_audio_permission:system_audio macOS blocked call audio." onPermissionCleared={() => {}} />);
+  const summary = screen.getByText("Restore call audio");
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  expect(ipc.calls.some(call => call.cmd === "get_audio_permissions")).toBe(false);
+  await userEvent.click(summary);
+  if (mustInstall) expect(await screen.findByText(/copy the app to applications/i)).toBeVisible();
+  else expect(await screen.findByText(path)).toBeVisible();
+  expect(ipc.calls.filter(call => call.cmd === "get_audio_permissions")).toHaveLength(1);
+  expect(ipc.calls.some(call => call.cmd === "open_audio_privacy_settings" || call.cmd === "start_session" || call.cmd === "audio_check")).toBe(false);
 });
 
 it("gives the settings action for a denied device test without treating device errors as denied", async () => {

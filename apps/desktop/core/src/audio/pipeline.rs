@@ -132,7 +132,6 @@ pub struct AudioThread {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     source: Option<RunningSource>,
-    session_output: Option<RunningSource>,
     microphone_only: bool,
     changes: SyncSender<AudioChange>,
     pub levels: Arc<Mutex<Levels>>,
@@ -182,28 +181,17 @@ struct AudioChange {
 impl AudioThread {
     /// `on_tick` runs on the audio thread for every tick with output.
     pub fn start(
-        mut source: Box<dyn AudioSource>,
+        source: Box<dyn AudioSource>,
         mut pipeline: Pipeline,
         mut on_tick: impl FnMut(TickOutput) + Send + 'static,
     ) -> Result<Self, CaptureError> {
         let microphone_only = source.microphone_only();
-        let output = if microphone_only {
+        if microphone_only {
             // A missing output is never input to VAD, echo cancellation or the gateway.
             pipeline.them_vad = None;
-            None
-        } else {
-            source.take_session_output()
-        };
-        // Resolve the explicit display choice before opening the microphone.
-        let (session_output, output_packets) = output.map(RunningSource::start).transpose()?.unzip();
-        let (source, devices) = RunningSource::start(source)?;
-        if let Some(output_rx) = &output_packets {
-            // Discard audio buffered while waiting for the second device to become ready.
-            for _ in devices.try_iter().take(PACKET_QUEUE) {}
-            for _ in output_rx.try_iter().take(PACKET_QUEUE) {}
         }
-        let device_output = !microphone_only && output_packets.is_none();
-        let rx = CapturePackets { devices, output: output_packets, device_output };
+        let (source, devices) = RunningSource::start(source)?;
+        let rx = CapturePackets { devices, system_audio: !microphone_only };
         let (changes, incoming_changes) = sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let levels = Arc::new(Mutex::new(Levels::default()));
@@ -218,19 +206,7 @@ impl AudioThread {
                 })
                 .map_err(|e| CaptureError::Other(e.to_string()))?
         };
-        Ok(Self {
-            stop,
-            handle: Some(handle),
-            source: Some(source),
-            session_output,
-            microphone_only,
-            changes,
-            levels,
-        })
-    }
-
-    pub(crate) fn requires_microphone_only_replacement(&self) -> bool {
-        self.microphone_only || self.session_output.is_some()
+        Ok(Self { stop, handle: Some(handle), source: Some(source), microphone_only, changes, levels })
     }
 
     pub(crate) fn microphone_only(&self) -> bool {
@@ -258,7 +234,6 @@ impl AudioThread {
             let _ = h.join();
         }
         self.source.take();
-        self.session_output.take();
     }
 }
 
@@ -274,8 +249,7 @@ fn rms(x: &[f32]) -> f32 {
 
 struct CapturePackets {
     devices: Receiver<Packet>,
-    output: Option<Receiver<Packet>>,
-    device_output: bool,
+    system_audio: bool,
 }
 impl CapturePackets {
     fn read(&self, wait: Duration, them: &mut Fifo, me: &mut Fifo) -> bool {
@@ -286,16 +260,9 @@ impl CapturePackets {
         };
         for packet in first.into_iter().chain(self.devices.try_iter()) {
             match packet {
-                Packet::Them(samples) if self.device_output => them.push(&samples),
+                Packet::Them(samples) if self.system_audio => them.push(&samples),
                 Packet::Them(_) => {}
                 Packet::Me(samples) => me.push(&samples),
-            }
-        }
-        if let Some(output) = &self.output {
-            for packet in output.try_iter() {
-                if let Packet::Them(samples) = packet {
-                    them.push(&samples);
-                }
             }
         }
         true
@@ -325,9 +292,7 @@ fn run(
                 // Discard them along with the old FIFO; keep the session's ticker and framers.
                 for _ in packets.try_iter().take(PACKET_QUEUE) {}
                 rx.devices = packets;
-                if rx.output.is_none() {
-                    them.clear();
-                }
+                them.clear();
                 me.clear();
                 level_acc = (0.0, 0.0, 0);
             }

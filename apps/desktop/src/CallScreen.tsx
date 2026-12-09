@@ -26,7 +26,7 @@ import { useInterviewMinutesExhausted } from "./Wallet";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
-import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type Employer, type AudioRecoveryMode, type LiveSession, type PackState, type ResumeVersion, type Settings, type StartRequest, type WorkspaceRequestScope } from "./api";
+import { api, rest, POLL_READ, type ApplicationDetail, type CareerOsConnection, type Employer, type LiveSession, type PackState, type ResumeVersion, type Settings, type StartRequest, type WorkspaceRequestScope } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { parseTarget, upcoming } from "./catalog";
 import { AddApplication, useCatalog } from "./Applications";
@@ -142,7 +142,7 @@ export interface CallProps {
   onWork?: () => void;
   onMcpContextChange?: (context: SessionMcpContext) => void;
   onHistory?: () => void;
-  onOpenLive: (live: LiveSession, recovery?: AudioRecoveryMode) => Promise<void>;
+  onOpenLive: (live: LiveSession, microphoneOnly?: boolean) => Promise<void>;
   /** An interview to start a call for, chosen elsewhere (Applications' "Start"). */
   preset?: CallPreset | null;
   claimCalendarStart?: (id: number) => boolean;
@@ -358,7 +358,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const toast = useToast();
   const [message, setMessage] = useState<string | null>(null);
   const scope = guestScope(settings, signedInAs, environment);
-  const [audioRetry, setAudioRetry] = useState<{ plan: SessionStartPlan; pickerTried: boolean } | null>(null);
+  const [audioRetry, setAudioRetry] = useState<SessionStartPlan | null>(null);
   const [guests, setGuests] = useState<PlannedGuest[]>(initialContext?.guests ?? []);
   const guestOwner = useRef(scope);
   const [pendingCall, setPendingCall] = useState<{ beforeId: string | null; scope: string; guests: PlannedGuest[]; answers?: SessionAnswers } | null>(null);
@@ -467,12 +467,12 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
       },
     };
   };
-  const start = async (calendar?: CalendarCallContext, retry?: { plan: SessionStartPlan; mode: AudioRecoveryMode }) => {
+  const start = async (calendar?: CalendarCallContext, microphoneRetry?: SessionStartPlan) => {
     if (editor || starting.current || busy || joining || running || (!calendar && (documentsPending || addingApplication))) return;
-    if (retry && (retry.plan.scope !== scope || !active)) return;
-    const launchMode = retry?.plan.request.mode ?? calendar?.mode ?? (mode === "standup" ? "standup" : setupMode);
+    if (microphoneRetry && (microphoneRetry.scope !== scope || !active)) return;
+    const launchMode = microphoneRetry?.request.mode ?? calendar?.mode ?? (mode === "standup" ? "standup" : setupMode);
     if (launchMode === "interview" && minutesExhausted) return;
-    if (!retry && (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage))) {
+    if (!microphoneRetry && (!languageReady || (calendar?.spoken_language && calendar.spoken_language !== spokenLanguage))) {
       if (preferencesRef.current) {
         preferencesRef.current.open = true;
         preferencesRef.current.querySelector("summary")?.focus();
@@ -485,7 +485,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     const beforeId = session.sessionId;
     let attempted: SessionStartPlan | null = null;
     try {
-      const plan = retry?.plan ?? planStart(launchMode, calendar);
+      const plan = microphoneRetry ?? planStart(launchMode, calendar);
       if (plan.request.employer_id) write(LAST_COMPANY, plan.request.employer_id);
       if (mini.mode !== "full" && !await mini.change("full")) return;
       await prepareForRealCall();
@@ -493,7 +493,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           (launchMode === "interview" && launchState.current.minutesExhausted)) return;
       if (launchMode === "interview") prepareSessionApplication(plan.request.job_id);
       attempted = plan;
-      await api.startSession(retry ? { ...plan.request, [retry.mode]: true } : plan.request);
+      await api.startSession(microphoneRetry ? { ...plan.request, microphone_only: true } : plan.request);
       if (plan.generalInterview) {
         setInterviewRole(value => value.trim() === (plan.request.interview_role ?? "") ? "" : value);
         setInterviewCompany(value => value.trim() === (plan.request.interview_company ?? "") ? "" : value);
@@ -503,10 +503,10 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     } catch (error) {
       const failure = audioPermissionDetails(String(error));
       if (!mounted.current || (attempted && attempted.scope !== guestOwner.current)) return;
-      if (attempted && !attempted.request.no_call && failure.canUseMicrophoneOnly && retry?.mode !== "microphone_only") {
-        setAudioRetry({ plan: attempted, pickerTried: retry?.mode === "choose_audio_source" });
+      if (attempted && !attempted.request.no_call && failure.canUseMicrophoneOnly && !microphoneRetry) {
+        setAudioRetry(attempted);
       }
-      if (!failure.cancelled) setMessage(String(error));
+      setMessage(String(error));
     } finally { releaseNotifications(); starting.current = false; if (mounted.current) setBusy(false); }
   };
   const saveCalendar = async (remove = false) => {
@@ -569,14 +569,13 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
     {interviewBlocked ? "No minutes left" : "Start session"}<Icon name="arrow" size={full ? 17 : 16} />
   </Button>;
   const canSave = !addingApplication && (creating || languageReady) && (!local || !!slot) && (!atWork ? !target || Boolean(application) : !employerId || Boolean(employer));
-  const retry = audioRetry?.plan.scope === scope && active ? audioRetry : null;
+  const retry = audioRetry?.scope === scope && active ? audioRetry : null;
   const notices = <div className="call-notices" hidden={!full || mini.busy}>
     {mini.error && <Banner tone="danger">{mini.error}</Banner>}
     {!editor && tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
     {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other session</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
     {message && <AudioFailureBanner message={message} onPermissionCleared={() => { setMessage(null); setAudioRetry(null); }}
-      onChooseAudioSource={retry && !retry.pickerTried ? () => void start(undefined, { plan: retry.plan, mode: "choose_audio_source" }) : undefined}
-      onMicrophoneOnly={retry ? () => void start(undefined, { plan: retry.plan, mode: "microphone_only" }) : undefined} />}
+      onMicrophoneOnly={retry ? () => void start(undefined, retry) : undefined} />}
   </div>;
   const selection = <div className="call-context-top">
     <CallTypePicker value={setupMode} onChange={changeMode} disabled={disabled} />

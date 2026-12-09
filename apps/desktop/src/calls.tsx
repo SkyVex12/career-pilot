@@ -1,7 +1,7 @@
 // Calls in words, and the profile's calls still running elsewhere ("Live now"), shared by the
 // Call screen and History.
 import { useCallback, useContext, useEffect, useState } from "react";
-import { api, rest, POLL_READ, type HistorySession, type InterviewIdentity, type AudioRecoveryMode, type LiveSession, type SessionItem } from "./api";
+import { api, rest, POLL_READ, type HistorySession, type InterviewIdentity, type LiveSession, type SessionItem } from "./api";
 import { useDataActivity, usePolling } from "./usePolling";
 import { sessionDateTime } from "./shared";
 import { audioPermissionDetails, AudioFailureBanner } from "./MacAudioPermissions";
@@ -95,7 +95,7 @@ export function LiveNow({
 }: {
   running: boolean;
   liveId: string | null;
-  onOpen: (live: LiveSession, recovery?: AudioRecoveryMode) => Promise<void>;
+  onOpen: (live: LiveSession, microphoneOnly?: boolean) => Promise<void>;
   onEnded?: () => void;
 }) {
   const { current } = useContext(ProfileContext);
@@ -104,7 +104,7 @@ export function LiveNow({
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [ending, setEnding] = useState<LiveSession | null>(null);
-  const [openError, setOpenError] = useState<{ message: string; sessionId: string | null; profile: typeof current; recovery?: AudioRecoveryMode } | null>(null);
+  const [openError, setOpenError] = useState<{ message: string; sessionId: string | null; profile: typeof current; microphoneOnly: boolean } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -124,19 +124,19 @@ export function LiveNow({
   if (live.length === 0 && openError && openError.profile === current) return <AudioFailureBanner message={openError.message} onPermissionCleared={() => setOpenError(null)} />;
   if (live.length === 0) return message ? <Banner tone="success">{message}</Banner> : null;
 
-  const open = async (l: LiveSession, recovery?: AudioRecoveryMode) => {
+  const open = async (l: LiveSession, microphoneOnly = false) => {
     if (running || busy !== null) return;
     setBusy(l.id);
     setOpenError(null);
     setMessage(null);
     try {
-      if (recovery) await onOpen(l, recovery);
+      if (microphoneOnly) await onOpen(l, true);
       else await onOpen(l);
     } catch (e) {
       const error = String(e);
-      const { kinds, cancelled, canUseMicrophoneOnly } = audioPermissionDetails(error);
-      if (kinds.length || canUseMicrophoneOnly) setOpenError({ message: error, sessionId: l.no_call ? null : l.id, profile: current, recovery });
-      else if (!cancelled) setMessage(error);
+      const { kinds } = audioPermissionDetails(error);
+      if (kinds.length) setOpenError({ message: error, sessionId: l.no_call ? null : l.id, profile: current, microphoneOnly });
+      else setMessage(error);
       setBusy(null);
     }
   };
@@ -179,8 +179,7 @@ export function LiveNow({
         );
       })}
       {openError && openError.profile === current && <AudioFailureBanner message={openError.message} onPermissionCleared={() => setOpenError(null)}
-        onChooseAudioSource={retrySession && !openError.recovery ? () => void open(retrySession, "choose_audio_source") : undefined}
-        onMicrophoneOnly={retrySession && openError.recovery !== "microphone_only" ? () => void open(retrySession, "microphone_only") : undefined} />}
+        onMicrophoneOnly={retrySession && !openError.microphoneOnly ? () => void open(retrySession, true) : undefined} />}
       {message && <p className="ui-field-hint">{message}</p>}
       <ConfirmDialog
         open={ending !== null}

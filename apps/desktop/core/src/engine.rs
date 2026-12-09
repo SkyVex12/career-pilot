@@ -228,8 +228,7 @@ impl Engine {
             return Err(CaptureError::Other("This session started with audio capture off.".into()));
         }
         let stopped = || CaptureError::Other("Audio capture has stopped.".into());
-        let microphone_only =
-            self.audio.lock().unwrap().as_ref().ok_or_else(stopped)?.requires_microphone_only_replacement();
+        let microphone_only = self.audio.lock().unwrap().as_ref().ok_or_else(stopped)?.microphone_only();
         // Opening a device may wait on the OS. End/Quit can stop the current source while
         // this runs. The stopped worker can never receive the prepared replacement.
         let replacement =

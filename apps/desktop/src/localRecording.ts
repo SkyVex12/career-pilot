@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { recordUiFailure } from "./diagnosticEvents";
 import { captureNativeScreen, nativeShares, type NativeScreenSource } from "./nativeScreen";
 
 export type RecordingMode = "audio" | "screen";
@@ -344,6 +345,7 @@ export async function startLocalRecording(sessionId: string, source: NativeScree
   if (current) throw new Error("A recording is already starting or in progress.");
   const recorder = new LocalRecorder(sessionId, source, result => {
     if (current === recorder) current = null;
+    if (result.error) recordUiFailure("recording_error");
     onStopped?.(result);
   });
   current = recorder;
@@ -352,6 +354,7 @@ export async function startLocalRecording(sessionId: string, source: NativeScree
     await recorder.opening;
   } catch (error) {
     if (current === recorder) current = null;
+    if (!(error instanceof DOMException && error.name === "AbortError")) recordUiFailure("recording_error", error);
     throw error;
   }
 }

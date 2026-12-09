@@ -347,9 +347,9 @@
 .audio-privacy-actions .ui-btn-label { white-space: normal; overflow-wrap: anywhere; }
 .audio-privacy-actions > p, .audio-restore-help { flex-basis: 100%; }
 .audio-restore-help > summary { cursor: pointer; }
-.audio-restore-help ol { margin: 6px 0 0; padding-inline-start: 18px; }
-.audio-restore-help li + li { margin-top: 4px; }
+.audio-restore-help p { margin: 5px 0 0; }
 .audio-restore-help code { overflow-wrap: anywhere; }
+.audio-recovery-notice { margin-block-end: var(--space-3); }
 .device-test {
   display: flex;
   flex-direction: column;

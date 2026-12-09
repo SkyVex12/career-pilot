@@ -101,6 +101,32 @@ def verify_release(directory: Path, bucket: str, version: str, preview: bool) ->
     return manifest
 
 
+def signed_mac_identity(directory: Path, manifest: dict) -> str:
+    """Bind the Mac runner's Apple identity checks to the files being promoted."""
+    receipt = json.loads((directory / "mac-release-identity.json").read_text(encoding="utf-8"))
+    identity = receipt["identity"]
+    if not isinstance(identity, str) or not re.fullmatch(r"[A-Z0-9]{10}\.[0-9a-f]{64}", identity):
+        raise ValueError("Invalid Developer ID signing identity receipt")
+    version = manifest["version"]
+    mac_name = manifest["platforms"][MACS[0]]["url"].rsplit("/", 1)[1]
+    dmg = directory / version / f"Copilot-Desktop_{version}_universal.dmg"
+    for path, wanted in [
+        (directory / version / mac_name, receipt["updaterSha256"]),
+        (dmg, receipt["dmgSha256"]),
+        *((directory / name, receipt["dmgSha256"]) for name in DMGS),
+    ]:
+        with path.open("rb") as artifact:
+            if hashlib.file_digest(artifact, "sha256").hexdigest() != wanted:
+                raise ValueError(f"{path.name} differs from the verified Developer ID build")
+    return identity
+
+
+def preserve_identity(info: dict, identity: str | None) -> None:
+    prior = (info.get("metadata") or {}).get("mac-signing-identity")
+    if prior and prior != identity:
+        raise ValueError("Cannot change the published Mac team's designated requirement")
+
+
 def verify_advance(current: dict, metadata: dict, version: str, sha: str, preview: bool) -> None:
     if not current:
         return
@@ -110,10 +136,14 @@ def verify_advance(current: dict, metadata: dict, version: str, sha: str, previe
     prior_source = (metadata.get("metadata") or {}).get("source-sha")
     if version == live_version and prior_source and sha != prior_source:
         raise ValueError("This version is already published from a different commit")
-    if preview and any(
-        item and not item["url"].endswith("_universal-preview.app.tar.gz")
-        for item in (current["platforms"].get(platform) for platform in MACS)
+    mac_urls = [entry["url"] for platform in MACS if (entry := current["platforms"].get(platform))]
+    if (
+        not preview
+        and version == live_version
+        and any(url.endswith("_universal-preview.app.tar.gz") for url in mac_urls)
     ):
+        raise ValueError("Publish a higher version to migrate existing previews to Developer ID")
+    if preview and any(not url.endswith("_universal-preview.app.tar.gz") for url in mac_urls):
         raise ValueError(
             "A Developer ID Mac update is live; publish a notarized release to advance"
         )
@@ -123,8 +153,18 @@ def publish_release(args: argparse.Namespace) -> None:
     bucket, version, directory = args.bucket, args.version, args.directory
     preview = bool(args.preview_dmgs)
     manifest = verify_release(directory, bucket, version, preview)
+    identity = None if preview else signed_mac_identity(directory, manifest)
+    identity_metadata = {"mac-signing-identity": identity} if identity else {}
     key = "desktop/latest.json"
     observed = storage_object(bucket, key)
+    preserve_identity(observed, identity)
+    # A signed download can already be public after a partially completed promotion.
+    # Protect it even if the shared updater document still advertises a preview.
+    for name in DMGS:
+        signed_alias = storage_object(bucket, "desktop/" + name)
+        if preview and str(signed_alias["generation"]) != "0":
+            raise ValueError("A Developer ID Mac installer is live; publish a notarized release")
+        preserve_identity(signed_alias, identity)
     generation = str(observed["generation"])
     current = storage_object(bucket, key, generation) if generation != "0" else {}
     verify_advance(current, observed, version, args.sha, preview)
@@ -153,24 +193,30 @@ def publish_release(args: argparse.Namespace) -> None:
         publish_preview(bucket, args.preview_dmgs, args.sha, args.run, version)
     else:
         aliases.extend(DMGS)
+        aliases.extend("previews/" + name for name in DMGS)
     for name in aliases:
         alias = "desktop/" + name
         info = storage_object(bucket, alias)
+        preserve_identity(info, identity)
         prior = (info.get("metadata") or {}).get("release-version")
         if prior and newer(prior, version):
             raise ValueError(f"{alias} already points to {prior}")
         upload(
             bucket,
             alias,
-            directory / name,
+            directory / Path(name).name,
             FRESH,
             str(info["generation"]),
             **{"release-version": version, "source-sha": args.sha},
+            **(identity_metadata if name.endswith(".dmg") else {}),
+            **({"preview-version": version} if name.startswith("previews/") else {}),
         )
 
     candidate = directory / "publish-latest.json"
     candidate.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    upload(bucket, key, candidate, FRESH, generation, **{"source-sha": args.sha})
+    upload(
+        bucket, key, candidate, FRESH, generation, **{"source-sha": args.sha}, **identity_metadata
+    )
     print(f"Published {version} for Windows, Apple Silicon and Intel")
 
 

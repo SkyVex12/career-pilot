@@ -51,6 +51,8 @@ const paths = {
   history: <><path d="M3 11a9 9 0 1 1 2.6 7M3 5v6h6M12 7v5l3 2" /></>,
   settings: <><path d="m9 3-.6 2-2 1-2-.5-2 3.5 1.5 1.5v3L2.4 15l2 3.5 2-.5 2 1L9 21h6l.6-2 2-1 2 .5 2-3.5-1.5-1.5v-3L21.6 9l-2-3.5-2 .5-2-1L15 3Z" /><circle cx="12" cy="12" r="3" /></>,
   mic: <><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6" /></>,
+  support: <><path d="M4 13v-2a8 8 0 0 1 16 0v6a4 4 0 0 1-4 4h-3" /><rect x="3" y="11" width="4" height="7" rx="2" /><rect x="17" y="11" width="4" height="7" rx="2" /></>,
+  message: <path d="M21 12a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-4.2-1L3 21l1.4-4.7a8.5 8.5 0 1 1 16.6-4.3Z" />,
   headphones: <><path d="M4 14v-3a8 8 0 0 1 16 0v3" /><rect x="3" y="12" width="4" height="8" rx="2" /><rect x="17" y="12" width="4" height="8" rx="2" /></>,
   arrow: <path d="M4 12h16m-6-6 6 6-6 6" />,
   check: <path d="m5 12 4 4L19 6" />,

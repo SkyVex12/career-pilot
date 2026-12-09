@@ -142,10 +142,10 @@ jobs:
           done
       - name: Check Core Audio device data and independent input and output access
         run: |
-          for check in audio-checks audio-picker-checks; do
+          for check in audio-checks audio-stream-checks; do
             xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 "apps/desktop/core/native/$check.m" \
               -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio \
-              -framework CoreMedia -framework CoreGraphics -framework ScreenCaptureKit -o "$RUNNER_TEMP/$check"
+              -framework CoreMedia -framework CoreGraphics -framework ScreenCaptureKit -framework Security -o "$RUNNER_TEMP/$check"
             "$RUNNER_TEMP/$check"
           done
       - name: Native Rust tests (also compiles the Apple bridges)
@@ -233,6 +233,7 @@ jobs:
         working-directory: apps/desktop
         env:
           SIGNED_RELEASE: ${{ inputs.version != '' }}
+          APPLE_TEAM_ID: ${{ inputs.version != '' && secrets.APPLE_TEAM_ID || '' }}
           SIGNED_UPDATER: ${{ inputs.version != '' || inputs.preview_version != '' }}
         run: |
           shopt -s nullglob
@@ -244,10 +245,6 @@ jobs:
           trap 'hdiutil detach "$mount" -quiet' EXIT
           app="$mount/Copilot Desktop.app"
           codesign --verify --deep --strict "$app"
-          if [ "$SIGNED_RELEASE" = true ]; then
-            codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
-            xcrun stapler validate "$app"
-          fi
           node scripts/macos-bundle.mjs verify --app "$app" --version "$VERSION" \
             --dmg "${dmgs[0]}" --sha "$(git rev-parse HEAD)" --out ../../dist-preview/verification.json
           if [ "$SIGNED_UPDATER" = true ]; then
@@ -257,6 +254,13 @@ jobs:
             tar -xzf "$archive" -C "$unpacked"
             codesign --verify --deep --strict "$unpacked/Copilot Desktop.app"
             diff -qr "$app/Contents" "$unpacked/Copilot Desktop.app/Contents"
+            if [ "$SIGNED_RELEASE" = true ]; then
+              xcrun stapler validate "$app"
+              xcrun stapler validate "$unpacked/Copilot Desktop.app"
+              mkdir -p ../../dist-release
+              node scripts/macos-bundle.mjs identity --app "$app" --update-app "$unpacked/Copilot Desktop.app" \
+                --dmg "${dmgs[0]}" --archive "$archive" --out ../../dist-release/mac-release-identity.json
+            fi
           fi
           cp "${dmgs[0]}" ../../dist-preview/
           hdiutil detach "$mount" -quiet
@@ -270,6 +274,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/workspace-reopen"
           ditto "../../target/universal-apple-darwin/release/bundle/macos/$bundle" "$installed"
           python3 scripts/macos-lifecycle-keychain.py "$installed"
+      - name: Check playback through the installed app in Finder
+        working-directory: apps/desktop
+        timeout-minutes: 4
+        run: swift scripts/macos-reopen.swift --playback "$RUNNER_TEMP/workspace-reopen/Copilot Desktop.app"
       - name: Save the verified installer for diagnosing a failed lifecycle check
         if: failure() && steps.verify-dmg.outcome == 'success'
         uses: actions/upload-artifact@v4

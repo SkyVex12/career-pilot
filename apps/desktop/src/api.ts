@@ -254,8 +254,6 @@ export interface LiveStatus {
   stats: ClientStats | null;
 }
 
-export type AudioRecoveryMode = "choose_audio_source" | "microphone_only";
-
 export interface StartRequest {
   spoken_language?: string;
   mode: Mode;
@@ -277,7 +275,6 @@ export interface StartRequest {
   response_length?: ResponseLength;
   /** An online test with no call (coding mode): no audio, nothing transcribed. */
   no_call?: boolean;
-  choose_audio_source?: boolean;
   microphone_only?: boolean;
 }
 
@@ -317,6 +314,8 @@ export type AudioPrivacyKind = "microphone" | "system_audio";
 export interface MacAudioPermissions {
   microphone: "granted" | "not_determined" | "denied" | "restricted" | "unknown";
   system_audio: "granted" | "unknown";
+  app_path?: string | null;
+  app_read_only?: boolean | null;
 }
 export interface AudioCheckResult {
   mic: AudioVerdict;
@@ -380,8 +379,8 @@ export const api = {
   /** "mic" listens only, "call" plays the test tone only; without a part, both in turn. */
   getAudioPermissions: () => invoke<MacAudioPermissions | null>("get_audio_permissions"),
   openAudioPrivacySettings: (kind: AudioPrivacyKind) => invoke<void>("open_audio_privacy_settings", { kind }),
-  audioCheck: (micDevice: string | null, outputDevice: string | null, part?: AudioPart, chooseAudioSource = false) =>
-    invoke<AudioCheckResult>("audio_check", { micDevice, outputDevice, part: part ?? null, ...(chooseAudioSource && { chooseAudioSource }) }),
+  audioCheck: (micDevice: string | null, outputDevice: string | null, part?: AudioPart) =>
+    invoke<AudioCheckResult>("audio_check", { micDevice, outputDevice, part: part ?? null }),
   /** `target`: a tailored resume's application, a version whose content it replaces, a label;
    * or the application a job description belongs to. */
   uploadDocument: (kind: DocumentKind, file: File, target?: UploadTarget) =>
@@ -407,7 +406,7 @@ export const api = {
   endSession: (summarize = true) => invoke<void>("end_session", { summarize }),
   endOtherSession: () => invoke<string>("end_other_session"),
   /** Take over the profile's running call in this app (Session and History, "Live now"). */
-  openSession: (live: LiveSession, recovery?: AudioRecoveryMode) =>
+  openSession: (live: LiveSession, microphoneOnly = false) =>
     invoke<void>("open_session", {
       request: {
         session_id: live.id,
@@ -416,7 +415,7 @@ export const api = {
         next_frame: [Math.max(0, live.next_frame.them), Math.max(0, live.next_frame.me)],
         me_audio: live.me_audio,
         no_call: live.no_call ?? false,
-        ...(recovery && { [recovery]: true }),
+        ...(microphoneOnly && { microphone_only: true }),
         elapsed_ms: live.started_at ? Math.max(0, Date.now() - Date.parse(live.started_at)) : 0,
       },
     }),

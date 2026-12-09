@@ -50,11 +50,16 @@ minimum OS versions before publication. These checks do not replace tests on old
 
 ## Permissions and feature checks
 
-Grant Microphone and Screen Recording when starting the first call. ScreenCaptureKit uses
-Screen Recording permission for system audio on Ventura and Sonoma, even when no video is
-being shared. If denied, change Copilot Desktop under System Settings > Privacy & Security,
-then relaunch. Use the installed app for permission testing; a development process launched
-from Terminal can have different permissions.
+**Start session** opens the microphone and captures other speakers through ScreenCaptureKit.
+CoRuby selects the audio source automatically. On Ventura and Sonoma, macOS may ask for
+Microphone and Screen Recording access the first time. After granting access, quit CoRuby
+with Command-Q and reopen the installed copy if macOS requests a restart. Closing the
+window can leave the app running in the background.
+
+The ad-hoc Mac preview has a different code-signing identity after each rebuild. macOS can
+therefore require a fresh grant after an update even if an older entry in Privacy & Security
+is enabled. Test the installed app in Applications. The playback **Test** button plays a
+tone and checks that the running copy can hear it. [Apple’s code-signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)
 
 Before claiming runtime acceptance, test the Universal app on macOS 13, macOS 14.1.2,
 and a current macOS release, covering both Apple Silicon and Intel:
@@ -149,17 +154,23 @@ Workload Identity and release service account.
 
 The public endpoint supports GET and HEAD. It redirects to the Universal DMG in release storage. [Public Mac download](https://coruby.xruby.tech/download/mac)
 
-The preview also has a direct download alias in the release bucket. [Universal preview DMG](https://storage.googleapis.com/copilot-stage0-releases-career-pilot-512115/desktop/previews/Copilot-universal.dmg)
-
-The older `Copilot-aarch64.dmg` and `Copilot-x86_64.dmg` preview links remain aliases of the
-same Universal app. Immutable DMG paths retain the source commit and run ID. Manual preview
-builds publish the download aliases separately from the numbered release feed.
+The older direct Universal, Apple Silicon and Intel download links serve the preview until
+the first Developer ID release. From that point all three links serve the official Universal
+installer. For a specific test build, use its immutable preview link containing the source
+commit and workflow run ID.
 
 Apple Developer ID releases use `MACOS_RELEASE_ENABLED=true` and these repository secrets:
 
-- `APPLE_CERTIFICATE`: base64 Developer ID Application certificate (`.p12`).
+- `APPLE_CERTIFICATE` holds the base64-encoded Developer ID Application certificate and its private key exported together as a password-protected `.p12`.
 - `APPLE_CERTIFICATE_PASSWORD` and `APPLE_SIGNING_IDENTITY`.
 - `APPLE_ID`, `APPLE_PASSWORD` (app-specific password), and `APPLE_TEAM_ID` for notarization.
+
+The Apple Developer Program Account Holder can issue the Developer ID Application certificate.
+When switching from ad hoc previews, publish a higher version so installed copies can update.
+macOS may ask users to approve recording once for the new identity. The release checks the
+team, bundle identifier and designated requirement on both architectures in the installer
+and updater. Future releases must keep that identity for existing privacy grants to carry
+across updates. [Apple certificate setup](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/) · [How macOS recognizes an updated app](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)
 
 Every numbered Mac release, including previews, uses `TAURI_SIGNING_PRIVATE_KEY` and
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` to sign its update archive. The release workflow
