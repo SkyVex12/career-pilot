@@ -1,11 +1,11 @@
 // The selected workspace's past and active calls, including calls open on another device.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { rest, type Employer, type HistoryCounts, type HistoryOptions, type ReadPolicy, type LiveSession, type HistorySession, type WorkspaceRequestScope } from "./api";
 import { useCatalog } from "./Applications";
 import { sessionDateTime, useOnShow } from "./shared";
 import { InlineInterviewTitle } from "./InlineInterviewTitle";
 import { SessionDetail } from "./SessionDetail";
-import { ProjectChatLibrary } from "./ProjectChatHistory";
+import { HistoryProjectChats } from "./ProjectChatHistory";
 import { MockInterviewDetail } from "./MockInterviewDetail";
 import { canEditInterviewIdentity, historyStatus, InterviewContext, LiveNow, minutes, hasIncompleteInterviewIdentity, SESSION_TYPES, sessionIdentity, sessionLabels, SessionTypeBadge } from "./calls";
 import { Button, EmptyState, Input, List, ListRow, ListState, PageHeader, SegmentedControl, Select } from "./ui";
@@ -58,7 +58,14 @@ export function History({
   workspaceScope?: WorkspaceRequestScope;
   focusMock?: { id: string; n: number } | null;
 }) {
-  const [localChats, setLocalChats] = useState(false);
+  const [chatFilter, setChatFilter] = useState(false);
+  const showChats = chatFilter && !!workspaceScope;
+  const typeId = useId();
+  const restoreTypeFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (restoreTypeFocus.current) document.getElementById(typeId)?.focus({ preventScroll: true });
+    restoreTypeFocus.current = false;
+  }, [showChats, typeId]);
   const [sessions, setSessions] = useState<HistorySession[] | null>(null);
   const [next, setNext] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -71,8 +78,8 @@ export function History({
   const missingCatalog = !catalog.applications || !catalog.interviews;
   const needsCatalog = sessions?.some(needsInterviewLookup);
   useEffect(() => {
-    if (active && ready && needsCatalog && missingCatalog) void catalog.reload();
-  }, [active, ready, needsCatalog, missingCatalog, catalog.reload]);
+    if (active && ready && !showChats && needsCatalog && missingCatalog) void catalog.reload();
+  }, [active, ready, showChats, needsCatalog, missingCatalog, catalog.reload]);
   const identityFor = useMemo(() => {
     const applications = new Map(catalog.applications?.map(item => [item.id, item]));
     const interviews = new Map(catalog.interviews?.map(item => [item.id, item]));
@@ -107,10 +114,11 @@ export function History({
   useEffect(() => () => { ++reviewIntent.current; }, [active]);
   const handledFocus = useRef<number | null>(null);
   // Returning to this tab always starts at the list; cached data and filters stay ready.
-  useEffect(() => { if (!active) { setOpen(null); setLocalChats(false); } }, [active]);
+  useEffect(() => { if (!active) setOpen(null); }, [active]);
   useEffect(() => {
     if (active && ready && focusMock && handledFocus.current !== focusMock.n) {
       handledFocus.current = focusMock.n;
+      setChatFilter(false);
       setOpen({ id: focusMock.id, mock: true });
     }
   }, [active, ready, focusMock]);
@@ -128,7 +136,7 @@ export function History({
   }
 
   const read = useCallback(async (policy?: ReadPolicy) => {
-    if (!ready) return;
+    if (!ready || showChats) return;
     const ticket = ++revision.current;
     setRefreshing(true);
     setLoadingMore(false);
@@ -151,7 +159,7 @@ export function History({
     } catch (e) {
       if (ticket === revision.current) setError(String(e));
     } finally { if (ticket === revision.current) setRefreshing(false); }
-  }, [ready, serverView]);
+  }, [ready, showChats, serverView]);
   const load = useCallback(() => read(), [read]);
   useEffect(() => {
     if (serverView !== previousView.current) {
@@ -247,10 +255,6 @@ export function History({
     );
   }
 
-  if (localChats && workspaceScope) return <ProjectChatLibrary
-    key={JSON.stringify([workspaceScope.accountScope, workspaceScope.profile])}
-    workspaceScope={workspaceScope} onClose={() => setLocalChats(false)} />;
-
   if (open) {
     const close = () => setOpen(null);
     const deleted = () => { close(); void read({ refresh: true }); };
@@ -279,9 +283,25 @@ export function History({
     );
   }
 
+  const typeFilter = <Select id={typeId} aria-label="Session type" value={showChats ? "project_ai" : view.kind} onChange={e => {
+    const kind = e.target.value;
+    restoreTypeFocus.current = showChats !== (kind === "project_ai");
+    setChatFilter(kind === "project_ai");
+    if (kind !== "project_ai" && kind !== view.kind) changeView({ kind: kind as HistoryView["kind"] });
+  }}>
+    <option value="all">All types</option><option value="interview">Live job interviews</option><option value="mock_interview">Mock interviews</option><option value="work">Work</option>
+    {workspaceScope && <option value="project_ai">Project AI chats</option>}
+  </Select>;
+  const sortButton = <Button size="sm" variant="ghost" aria-label={`Sort by date: ${view.order} first`}
+    icon={<Icon name={view.order === "newest" ? "chevronDown" : "chevronUp"} size={14} />}
+    onClick={() => changeView({ order: view.order === "newest" ? "oldest" : "newest" })}>
+    {view.order === "newest" ? "Newest" : "Oldest"}
+  </Button>;
   return (
     <div className="history-workspace feature-page">
       <PageHeader title="Session history" hideTitle />
+      {showChats && workspaceScope ? active && <HistoryProjectChats key={JSON.stringify([workspaceScope.accountScope, workspaceScope.profile])}
+        workspaceScope={workspaceScope} typeFilter={typeFilter} order={view.order} sortButton={sortButton} /> : <>
       <div className="history-summary-line">
         <div className="history-counts ui-num" role="group" aria-label={loadedOnly ? "Loaded session summary" : "Session summary"}>
           {total !== undefined && <>
@@ -290,7 +310,6 @@ export function History({
             <span><strong>{activeCount.toLocaleString()}</strong> active</span>
           </>}
         </div>
-        {workspaceScope && <Button size="sm" variant="ghost" icon={<Icon name="bot" size={15} />} onClick={() => setLocalChats(true)}>Project AI chats</Button>}
         <Button size="sm" variant="ghost" icon={<Icon name="refresh" size={15} />} loading={refreshing} disabled={loadingMore} onClick={() => void read({ refresh: true })}>Refresh</Button>
       </div>
       <div className="history-controls">
@@ -301,14 +320,7 @@ export function History({
         <div className="history-filters">
           <SegmentedControl label="Session status" size="sm" value={view.state} options={STATES} onChange={state => changeView({ state })} />
           <div className="history-options">
-            <Select aria-label="Session type" value={view.kind} onChange={e => changeView({ kind: e.target.value as HistoryView["kind"] })}>
-              <option value="all">All types</option><option value="interview">Live job interviews</option><option value="mock_interview">Mock interviews</option><option value="work">Work</option>
-            </Select>
-            <Button size="sm" variant="ghost" aria-label={`Sort by date: ${view.order} first`}
-              icon={<Icon name={view.order === "newest" ? "chevronDown" : "chevronUp"} size={14} />}
-              onClick={() => changeView({ order: view.order === "newest" ? "oldest" : "newest" })}>
-              {view.order === "newest" ? "Newest" : "Oldest"}
-            </Button>
+            {typeFilter}{sortButton}
           </div>
         </div>
       </div>
@@ -373,6 +385,7 @@ export function History({
           </Button>
         </div>
       )}
+      </>}
     </div>
   );
 }

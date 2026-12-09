@@ -258,7 +258,6 @@ export function SessionDetail({
     value: index === 0 ? "primary" : kind,
     label: kind === "follow_up_email" ? "Follow-up" : OUTPUT_TITLES[kind],
     content: kind === "summary" && isSummaryNotice(text) ? <section className="sd-reading sd-unavailable">
-      <Icon name="document" size={28} />
       <div><h2>{stored ? "No conversation was captured" : "No written summary"}</h2>
         <p>{stored ? "CoRuby did not receive a transcript for this session. Check microphone and system audio before your next session." : "The transcript wasn't saved, so a written summary isn't available. You can still keep your own notes."}</p>
         <Button size="sm" onClick={() => setTab("notes")}>Add session notes</Button>
@@ -348,7 +347,7 @@ export function SessionDetail({
             onDeleted();
           }}
         >
-          Its notes, transcript and outputs are deleted. Local recording files stay on this device. You can find them later in Settings → General → Open recordings folder. Local Project AI chats remain available in History → Project AI chats. Facts already approved into your memory stay.
+          Its notes, transcript and outputs are deleted. Local recording files stay on this device. You can find them later in Settings → General → Open recordings folder. To find saved local chats, open History and choose Project AI chats in the Session type filter. Facts already approved into your memory stay.
         </ConfirmDialog>
       )}
     </article>

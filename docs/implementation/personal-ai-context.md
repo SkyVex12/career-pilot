@@ -24,7 +24,7 @@ Signing out pauses remote sharing. Signing back in to the account that shared th
 
 ## Project AI history and meeting knowledge
 
-On the meeting laptop, open **Agents → Behavior → Project AI chat storage**. **On this device** is the default. Questions and replies from the selected project agent appear in **History → Project AI chats** on the meeting laptop, including standalone conversations. A meeting’s History also has a Project AI chat view alongside its recordings. With updated clients, the connector relays the exchange through short-lived encrypted memory and keeps chat content out of its delivery database.
+On the meeting laptop, open **Agents → Behavior → Project AI chat storage**. **On this device** is the default. To open saved questions and replies, including standalone conversations, go to **History** and choose **Project AI chats** in the **Session type** filter. A meeting’s History also has a Project AI chat view alongside its recordings. With updated clients, the connector relays the exchange through short-lived encrypted memory and keeps chat content out of its delivery database.
 
 Choose **In my server History and knowledge** to archive new local-agent exchanges in your account’s server History. Changing this setting applies to future questions. Earlier device-only conversations stay on that device. Regular meeting assistant replies and transcripts follow the meeting’s existing retention settings.
 

@@ -1232,8 +1232,7 @@
 .session-detail .sd-output-toolbar > .ui-btn:last-child { margin-left: auto; }
 .session-detail .sd-transcript-panel .sd-output-toolbar { margin-bottom: var(--space-2); }
 .session-detail .sd-output { line-height: 1.65; }
-.sd-unavailable { display: flex; align-items: flex-start; gap: 16px; padding: 24px 0; }
-.sd-unavailable > svg { flex: none; margin-top: 0; color: var(--text-2); }
+.sd-unavailable { padding: 24px 0; }
 .sd-unavailable h2 { margin: 0 0 8px; font-size: var(--text-lg); font-weight: 600; }
 .sd-unavailable p { margin: 0; color: var(--text-2); max-width: 60ch; line-height: 1.6; }
 .sd-unavailable .ui-btn { margin-top: 16px; }

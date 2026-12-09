@@ -95,7 +95,6 @@
 .project-chat-body p code { padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, var(--chat-ink) 10%, transparent); }
 .project-chat-sources { color: var(--chat-muted); font-size: var(--text-xs); }
 .project-chat-sources summary { cursor: pointer; width: fit-content; }
-.project-chat-sources summary svg { vertical-align: -.2em; margin-right: 3px; }
 .project-chat-sources ul { margin: 4px 0 0; padding-inline-start: 18px; }
 .project-chat-text-btn { justify-self: start; background: transparent; border-color: transparent; color: var(--chat-ink); padding: 2px 3px; }
 .project-chat-error { color: var(--danger); }

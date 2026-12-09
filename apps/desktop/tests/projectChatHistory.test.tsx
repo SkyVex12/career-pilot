@@ -21,6 +21,10 @@ const saved: SavedProjectTurn = {
 };
 const group = { sessionId: recording, standalone: true, project: saved.project, question: saved.question, startedAt: saved.startedAt, updatedAt: saved.startedAt, count: 1 };
 const last = <T,>(items: T[]) => items[items.length - 1];
+async function chooseType(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await user.click(screen.getByRole("combobox", { name: "Session type" }));
+  await user.click(await screen.findByRole("option", { name }));
+}
 
 it("records only the destination pinned at submission and flushes the latest partial at handoff", async () => {
   const fail = vi.fn();
@@ -117,7 +121,9 @@ it("can open a device-only chat when cloud history is unavailable and signed-out
   ipc.api("GET", /^\/sessions/, () => {throw Error("Server offline");});
   const tree = (ready: boolean) => <ToastProvider><History workspaceScope={scope} ready={ready} running={false} liveId={null} onOpenLive={async()=>{}} /></ToastProvider>;
   const {rerender}=render(tree(true));
-  await user.click(screen.getByRole("button",{name:"Project AI chats"}));
+  expect(screen.queryByRole("button", { name: "Project AI chats" })).toBeNull();
+  expect(ipc.calls.some(call => call.cmd === "project_chat_groups")).toBe(false);
+  await chooseType(user, "Project AI chats");
   await user.click(await screen.findByRole("button",{name:/What changed in Ledger/}));
   expect(await screen.findByText("Partial archived text")).toBeVisible();
   expect(screen.getByText("Partial answer · Failed")).toBeVisible();
@@ -138,8 +144,9 @@ it("loads cross-device server exchanges and submits a correction against the sel
   ipc.api("GET", /^\/employers\/e1\/memory$/,()=>({memory:[{id:"fact",status:"active",title:"Retention policy"}]}));
   ipc.api("POST", /\/knowledge$/,()=>({proposalId:"proposal"}));
   render(<ToastProvider><History ready workspaceScope={scope} running={false} liveId={null} onOpenLive={async()=>{}} /></ToastProvider>);
-  await user.click(screen.getByRole("button",{name:"Project AI chats"}));
+  await chooseType(user, "Project AI chats");
   await user.click(screen.getByRole("radio",{name:"Server History"}));
+  expect(screen.getByRole("radio", { name: "Server History" })).toHaveFocus();
   await user.click(await screen.findByRole("button",{name:/What changed in Ledger/}));
   await user.click(await screen.findByRole("button",{name:"Use as knowledge evidence"}));
   await user.click(screen.getByRole("combobox",{name:"Workplace"}));
@@ -150,6 +157,85 @@ it("loads cross-device server exchanges and submits a correction against the sel
   expect(await screen.findByText("Submitted for knowledge review.")).toBeVisible();
   expect(last(ipc.apiCalls("POST"))?.body).toEqual({connectorId:connector.id,employerId:"e1",targetNodeId:"fact"});
   expect(ipc.calls.filter(c=>c.cmd==="api_call"&&String(c.args.path).includes("project-chat-history")).every(c=>(c.args.workspaceScope as typeof scope)?.accountScope===scope.accountScope)).toBe(true);
+});
+
+it("searches and orders chats within History and restores the selected list row on back", async () => {
+  const user = userEvent.setup();
+  const newer = { ...group, sessionId: crypto.randomUUID(), project: "Beacon", question: "Find the lighthouse", updatedAt: group.updatedAt + 1000, standalone: false };
+  ipc.api("GET", /^\/sessions/, () => ({ sessions: [], next_before: null }));
+  ipc.handle("project_chat_groups", () => [group, newer]);
+  ipc.handle("project_chat_list", () => [saved]);
+  ipc.handle("recording_list", args => {
+    expect(args.sessionId).toBe(newer.sessionId);
+    return [{ id: "clip", mode: "audio", session_id: newer.sessionId, started_at_ms: newer.startedAt, duration_ms: 12000, size_bytes: 10000 }];
+  });
+  render(<ToastProvider><History workspaceScope={scope} running={false} liveId={null} onOpenLive={async () => {}} /></ToastProvider>);
+  await chooseType(user, "Project AI chats");
+  const list = within(await screen.findByRole("list", { name: "Saved Project AI chats" }));
+  expect(screen.getByRole("combobox", { name: "Session type" })).toHaveFocus();
+  const asked = () => list.getAllByRole("button").map(button => button.querySelector("strong")?.textContent);
+  expect(asked()).toEqual([newer.question, group.question]);
+  expect(screen.queryByRole("radiogroup", { name: "Session status" })).toBeNull();
+  expect(ipc.calls.some(call => call.cmd === "project_chat_list")).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Sort by date: newest first" }));
+  expect(asked()).toEqual([group.question, newer.question]);
+  const search = screen.getByRole("searchbox", { name: "Search chats" });
+  await user.type(search, "absent");
+  expect(await screen.findByText("No matching chats")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Clear search" }));
+  await user.type(search, "Beacon meeting");
+  await user.click(await screen.findByRole("button", { name: /Find the lighthouse/ }));
+  const back = screen.getByRole("button", { name: "Back to chat list" });
+  expect(back).toHaveFocus();
+  expect(screen.getByRole("combobox", { name: "Session type" })).toHaveTextContent("Project AI chats");
+  const recordings = await screen.findByRole("button", { name: "Show meeting recordings" });
+  await user.click(recordings);
+  expect(recordings).toHaveAttribute("aria-expanded", "true");
+  expect(await screen.findByText("Audio recording")).toBeVisible();
+  await user.click(back);
+  expect(await screen.findByRole("button", { name: /Find the lighthouse/ })).toHaveFocus();
+  expect(screen.getByRole("searchbox", { name: "Search chats" })).toHaveValue("Beacon meeting");
+  expect(screen.queryByRole("button", { name: /What changed in Ledger/ })).toBeNull();
+  await chooseType(user, "All types");
+  expect(screen.getByRole("combobox", { name: "Session type" })).toHaveFocus();
+  expect(screen.getByRole("searchbox", { name: "Search sessions" })).toBeVisible();
+  expect(ipc.apiCalls("GET").some(call => call.path.includes("project_ai"))).toBe(false);
+});
+
+it("retries device reads, deletes the chosen chat and clears results on a profile change", async () => {
+  const user = userEvent.setup();
+  let failed = true, exists = true;
+  const otherScope = { ...scope, profile: "engineering" };
+  let finish: ((rows: typeof group[]) => void) | undefined;
+  ipc.api("GET", /^\/sessions/, () => ({ sessions: [], next_before: null }));
+  ipc.handle("project_chat_groups", args => {
+    if ((args.workspaceScope as typeof scope).profile === otherScope.profile) return new Promise<typeof group[]>(resolve => { finish = resolve; });
+    if (failed) throw Error("Disk busy");
+    return exists ? [group] : [];
+  });
+  ipc.handle("project_chat_list", () => [saved]);
+  ipc.handle("project_chat_delete", args => { expect(args).toEqual({ workspaceScope: scope, sessionId: recording }); exists = false; });
+  const tree = (workspaceScope: typeof scope) => <ToastProvider><History workspaceScope={workspaceScope} running={false} liveId={null} onOpenLive={async () => {}} /></ToastProvider>;
+  const page = render(tree(scope));
+  await chooseType(user, "Project AI chats");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t read these chats");
+  failed = false;
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  await user.click(await screen.findByRole("button", { name: /What changed in Ledger/ }));
+  await user.click(await screen.findByRole("button", { name: "Delete chat" }));
+  const dialog = within(await screen.findByRole("alertdialog", { name: "Delete this local chat?" }));
+  await user.click(dialog.getByRole("button", { name: "Delete chat" }));
+  expect(await screen.findByText("No local Project AI chats yet")).toBeVisible();
+  expect(ipc.apiCalls("DELETE")).toHaveLength(0);
+  exists = true;
+  await user.click(screen.getByRole("button", { name: "Refresh chats" }));
+  await user.click(await screen.findByRole("button", { name: /What changed in Ledger/ }));
+  expect(await screen.findByText(saved.answer!)).toBeVisible();
+  page.rerender(tree(otherScope));
+  expect(screen.queryByText(saved.answer!)).toBeNull();
+  await waitFor(() => expect(finish).toBeDefined());
+  finish!([]);
+  expect(await screen.findByText("No local Project AI chats yet")).toBeVisible();
 });
 
 it("defaults new traffic to device storage and enables server recording only through a scoped choice", async () => {
