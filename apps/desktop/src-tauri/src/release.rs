@@ -429,11 +429,9 @@ pub mod updater {
                 }
                 use crate::support_reports::{Code, Updater, recorder};
                 let failure = match (&*cur, &state) {
-                    (_, UpdateState::CheckFailed { .. }) => Some(Updater::CheckFailed),
-                    (UpdateState::Installing { .. }, UpdateState::Failed { .. }) => {
-                        Some(Updater::InstallFailed)
-                    }
-                    (_, UpdateState::Failed { .. }) => Some(Updater::DownloadFailed),
+                    (_, UpdateState::CheckFailed { .. }) => Some(Updater::Check),
+                    (UpdateState::Installing { .. }, UpdateState::Failed { .. }) => Some(Updater::Install),
+                    (_, UpdateState::Failed { .. }) => Some(Updater::Download),
                     _ => None,
                 };
                 *cur = state.clone();

@@ -21,7 +21,15 @@ choices!(Audio {
 });
 choices!(Session { StartFailed, ResumeFailed });
 choices!(Network { Reconnecting, ConnectionClosed, RequestFailed });
-choices!(Updater { CheckFailed, DownloadFailed, InstallFailed });
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum Updater {
+    #[serde(rename = "check_failed")]
+    Check,
+    #[serde(rename = "download_failed")]
+    Download,
+    #[serde(rename = "install_failed")]
+    Install,
+}
 choices!(Agent {
     RequestFailed,
     UsageLimit,
