@@ -163,6 +163,17 @@ async def test_attachments_are_sealed_and_change_the_logs_content(api: Api) -> N
     [job] = api.take("worklog.extract")
     entry = (await api.client.get(f"/v1/employers/{eid}/logs/{DAY}", headers=h)).json()
     assert [a["name"] for a in entry["attachments"]] == ["incident.md"]
+    knowledge = await upload(api, h, f"/v1/employers/{eid}/documents", b"# Guide", "guide.md")
+    assert knowledge.status_code == 201, knowledge.text
+    [index_job] = api.take("knowledge.index")
+    assert index_job["payload"]["document_id"] == knowledge.json()["id"]
+    progress = (await api.client.get(f"/v1/employers/{eid}/status", headers=h)).json()
+    assert {row["id"]: row["work_log_id"] for row in progress["documents"]} == {
+        doc["id"]: entry["id"],
+        knowledge.json()["id"]: None,
+    }
+    replace = f"/v1/employers/{eid}/documents/{doc['id']}/replace"
+    assert (await upload(api, h, replace, b"not a company document")).status_code == 404
     # Removing it extracts the log again, without the file.
     r = await api.client.delete(f"/v1/employers/{eid}/documents/{doc['id']}", headers=h)
     assert r.status_code == 204
@@ -211,6 +222,103 @@ async def test_company_documents_are_indexed_and_stay_with_their_company(api: Ap
     )
     assert pdf.status_code == 415
     assert "Markdown and text" in pdf.json()["detail"]
+
+
+async def test_edit_company_document_from_its_original_text(api: Api) -> None:
+    _, owner = api.user()
+    _, outsider = api.user("Other account")
+    company_id = await company(api, owner)
+    other_company = await company(api, owner, "Other company")
+    path = f"/v1/employers/{company_id}/documents"
+    initial = "# Queue\r\n  preserves indent and Unicode ω\n"
+    original = (await upload(api, owner, path, initial.encode(), "dispatch.md")).json()
+    source_path = f"{path}/{original['id']}/source"
+    for headers, resource in (
+        (outsider, source_path),
+        (owner, source_path.replace(company_id, other_company)),
+    ):
+        assert (await api.client.get(resource, headers=headers)).status_code == 404
+        refused = await api.client.post(resource, headers=headers, content=b"edit")
+        assert refused.status_code == 404
+    source = await api.client.get(source_path, headers=owner)
+    assert source.json() == {"text": initial}
+    assert source.headers["cache-control"] == "no-store"
+    assert (await api.client.post(source_path, headers=owner, content=b"\xff")).status_code == 422
+    edited = await api.client.post(source_path, headers=owner, content=b"# Revised")
+    assert edited.status_code == 201, edited.text
+    doc = edited.json()
+    assert (doc["name"], doc["content_type"], doc["replaces"], doc["status"]) == (
+        "dispatch.md", "text/markdown", original["id"], "ingesting",
+    )  # fmt: skip
+    assert (await api.client.get(f"{path}/{doc['id']}/source", headers=owner)).json() == {
+        "text": "# Revised"
+    }
+    assert (await api.client.post(source_path, headers=owner, content=b"stale")).status_code == 409
+    assert (await api.client.get(source_path, headers=owner)).json() == {"text": initial}
+    assert api.take("knowledge.index")[-1]["payload"] == {"document_id": doc["id"]}
+
+
+async def test_replace_company_file_by_id_with_new_name_and_retry(api: Api) -> None:
+    _, owner = api.user()
+    _, outsider = api.user("Other account")
+    eid = await company(api, owner)
+    path = f"/v1/employers/{eid}/documents"
+    original = (await upload(api, owner, path, b"Current context", "notes.md")).json()["id"]
+    await upload(api, owner, path, b"Keep this too", "other.md")
+    target = f"{path}/{original}/replace"
+    assert (await upload(api, outsider, target, b"new", "renamed.txt")).status_code == 404
+    other_company = await company(api, owner, "Other company")
+    assert (await upload(api, owner, target.replace(eid, other_company), b"new")).status_code == 404
+    assert (await upload(api, owner, target, b"new", "OTHER.md")).status_code == 409
+    assert (await upload(api, owner, target, b"", "empty.txt")).status_code == 422
+    assert (
+        await api.client.post(
+            target, headers={**owner, "content-type": "application/pdf"}, content=b"%PDF"
+        )
+    ).status_code == 415
+
+    headers = {**owner, "content-type": "text/plain", "x-file-name": "updated%20notes.txt"}
+    first = await api.client.post(target, headers=headers, content=b"Updated context")
+    assert first.status_code == 201, first.text
+    doc = first.json()
+    assert (doc["name"], doc["content_type"], doc["replaces"]) == (
+        "updated notes.txt",
+        "text/plain",
+        original,
+    )
+    assert (await upload(api, owner, target, b"overlapping", "third.md")).status_code == 409
+    # Other upload entry points must not fork a revision when the name is changing.
+    assert (await upload(api, owner, path, b"overlapping", "notes.md")).status_code == 409
+    stale = await api.client.post(f"{path}/{original}/source", headers=owner, content=b"x")
+    assert stale.status_code == 409
+    edit_path = f"{path}/{doc['id']}/source"
+    editing_candidate = await api.client.post(edit_path, headers=owner, content=b"x")
+    assert editing_candidate.status_code == 409
+    # Existing uploads can already have a chain of failed revisions.
+    middle = doc["id"]
+    newer = await upload(api, owner, path, b"another attempt", doc["name"])
+    assert newer.status_code == 201
+    assert newer.json()["replaces"] == middle
+    await api.admin.execute(
+        "update app.company_documents set status='failed' where id=$1", uuid.UUID(middle)
+    )
+    doc = newer.json()
+    # Retry from either row after a failed job, including another change of filename.
+    for retry_from in (original, None):
+        await api.admin.execute(
+            "update app.company_documents set status='failed' where id=$1", uuid.UUID(doc["id"])
+        )
+        retry_path = f"{path}/{retry_from or doc['id']}/replace"
+        retry = await upload(api, owner, retry_path, b"retry", "retry.md")
+        assert retry.status_code == 201, retry.text
+        doc = retry.json()
+        assert doc["replaces"] == original
+        listed = (await api.client.get(path, headers=owner)).json()["documents"]
+        assert {d["name"] for d in listed} == {"notes.md", "other.md", "retry.md"}
+        assert (await api.client.get(f"{path}/{original}/source", headers=owner)).json() == {
+            "text": "Current context"
+        }
+    api.take("knowledge.index")
 
 
 def drain(api: Api) -> list[dict[str, Any]]:

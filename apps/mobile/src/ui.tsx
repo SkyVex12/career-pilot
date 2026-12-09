@@ -161,6 +161,7 @@ export function Txt({
 }
 export function Button({
   label,
+  accessibilityLabel = label,
   onPress,
   disabled = false,
   secondary = false,
@@ -171,6 +172,7 @@ export function Button({
   style,
 }: {
   label: string;
+  accessibilityLabel?: string;
   onPress: () => void;
   disabled?: boolean;
   secondary?: boolean;
@@ -185,7 +187,7 @@ export function Button({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={accessibilityLabel}
       accessibilityState={{ disabled: disabled || loading, busy: loading }}
       disabled={disabled || loading}
       onPress={onPress}

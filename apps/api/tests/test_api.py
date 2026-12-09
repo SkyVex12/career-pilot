@@ -145,6 +145,61 @@ async def test_interview_documents_stay_in_their_setup_and_can_be_removed(api: A
     assert (await api.client.get("/v1/documents", headers=owner)).json()["documents"] == []
 
 
+async def test_interview_replacement_requires_the_same_owner_scope_and_logical_file(
+    api: Api,
+) -> None:
+    _, owner = api.user()
+    _, other = api.user()
+    role = await api.client.post(
+        "/v1/applications",
+        headers=owner,
+        json={"company": "Acme", "role": "Designer", "jd_text": "Design new products."},
+    )
+    assert role.status_code == 201, role.text
+    role_id = role.json()["id"]
+    api.take("pack.build")
+    slot = await upload_document(
+        api, owner, b"Original", "interview_document", application_id=role_id
+    )
+    general = await upload_document(api, owner, b"General", "interview_document")
+    metadata = {
+        "kind": "interview_document",
+        "replace_document_id": slot,
+        "content_type": "text/plain",
+        "size_bytes": 1,
+        "sha256": "0" * 64,
+    }
+    for headers, updates, expected in [
+        (owner, {}, 404),
+        (owner, {"replace_document_id": general, "application_id": role_id}, 404),
+        (other, {"replace_document_id": general}, 404),
+        (owner, {"kind": "resume"}, 422),
+    ]:
+        r = await api.client.post("/v1/documents", headers=headers, json={**metadata, **updates})
+        assert r.status_code == expected, r.text
+    accepted = await api.client.post(
+        "/v1/documents", headers=owner, json={**metadata, "application_id": role_id}
+    )
+    assert accepted.status_code == 201, accepted.text
+    candidate = accepted.json()["document_id"]
+    nested = await api.client.post(
+        "/v1/documents",
+        headers=owner,
+        json={**metadata, "application_id": role_id, "replace_document_id": candidate},
+    )
+    assert nested.status_code == 404
+    assert (await api.client.delete(f"/v1/documents/{candidate}", headers=owner)).status_code == 404
+    removed = await api.client.delete(f"/v1/applications/{role_id}", headers=owner)
+    assert removed.status_code == 204, removed.text
+    assert (
+        await api.admin.fetchval(
+            "select count(*) from app.documents where id=any($1::uuid[])",
+            [uuid.UUID(slot), uuid.UUID(candidate)],
+        )
+        == 0
+    )
+
+
 @pytest.mark.parametrize(("content_type", "extension"), [(DOC_TYPE, "doc"), (DOCX_TYPE, "docx")])
 async def test_word_interview_upload_preserves_file_type_and_schedules_extraction(
     api: Api, content_type: str, extension: str

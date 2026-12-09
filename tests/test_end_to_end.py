@@ -28,7 +28,7 @@ import pytest_asyncio
 from copilot_api.config import ApiSettings
 from copilot_api.deps import Services as ApiServices
 from copilot_api.main import create_app
-from copilot_core import jobs, keys
+from copilot_core import interview_documents, jobs, keys
 from copilot_core.auth import Principal, StaticVerifier
 from copilot_core.crypto import DevKeyProvider, UserCrypto
 from copilot_core.db import create_pool
@@ -183,13 +183,13 @@ async def world() -> AsyncIterator[World]:
             await db.__aexit__(None, None, None)
 
 
-async def upload(w: World, kind: str, path: Path) -> str:
+async def upload(w: World, kind: str, path: Path, **metadata: str) -> str:
     body = await asyncio.to_thread(path.read_bytes)
     r = await w.api.post(
         "/v1/documents",
         headers=w.headers,
         json={"kind": kind, "content_type": "text/markdown", "size_bytes": len(body),
-              "sha256": hashlib.sha256(body).hexdigest()},
+              "sha256": hashlib.sha256(body).hexdigest(), **metadata},
     )  # fmt: skip
     assert r.status_code == 201, r.text
     target = r.json()["upload"]
@@ -199,6 +199,83 @@ async def upload(w: World, kind: str, path: Path) -> str:
     doc = r.json()["document_id"]
     assert (await w.api.post(f"/v1/documents/{doc}/ingest", headers=w.headers)).status_code == 202
     return doc
+
+
+async def test_replacing_interview_upload_keeps_selection_and_pins_each_call(
+    world: World, tmp_path: Path
+) -> None:
+    w = world
+    uid = uuid.UUID((await w.api.get("/v1/me", headers=w.headers)).json()["id"])
+    source = tmp_path / "notes.md"
+    source.write_bytes(b"First edition")
+    slot = await upload(w, "interview_document", source, label="Old.md")
+    await w.work()
+
+    async def select_file() -> tuple[str, list[uuid.UUID]]:
+        return await w.gateway.manager.selected_interview_documents(
+            uid, None, None, [uuid.UUID(slot)]
+        )
+
+    async def listed() -> dict[str, Any]:
+        [document] = (await w.api.get("/v1/documents", headers=w.headers)).json()["documents"]
+        assert document["id"] == slot
+        return document
+
+    first_call = await select_file()
+    assert first_call == ("Old.md\nFirst edition", [uuid.UUID(slot)])
+    source.write_bytes(b"\xff")
+    await upload(w, "interview_document", source, label="Bad.md", replace_document_id=slot)
+    pending = await listed()
+    assert (pending["status"], pending["label"]) == ("ingested", "Old.md")
+    assert (pending["replacement_status"], pending["replacement_label"]) == ("ingesting", "Bad.md")
+    assert await select_file() == first_call
+    await w.work()
+    assert (await listed())["replacement_status"] == "failed"
+    assert await select_file() == first_call
+
+    # The second accepted upload supersedes the first one's still-queued extraction.
+    source.write_bytes(b"Superseded edition")
+    await upload(w, "interview_document", source, label="Stale.md", replace_document_id=slot)
+    source.write_bytes(b"Second edition")
+    revision = await upload(
+        w,
+        "interview_document",
+        source,
+        label="Revised.txt",
+        content_type="text/plain",
+        replace_document_id=slot,
+    )
+    await w.work()
+    active = await listed()
+    assert (active["label"], active["content_type"], active["replacement_status"]) == (
+        "Revised.txt",
+        "text/plain",
+        None,
+    )
+    second_call = await select_file()
+    assert second_call == ("Revised.txt\nSecond edition", [uuid.UUID(revision)])
+    assert (await w.api.delete(f"/v1/documents/{revision}", headers=w.headers)).status_code == 404
+
+    # Expiry repairs the new physical upload, even if an old revision's text is still cached.
+    await w.ctx.valkey.delete(keys.interview_document(uid, revision))
+    with pytest.raises(interview_documents.DocumentsPreparing):
+        await select_file()
+    await w.work()
+    assert await select_file() == second_call
+    assert await w.ctx.valkey.get(keys.interview_document(uid, slot)) == b"First edition"
+    source.write_bytes(b"Third edition")
+    latest = await upload(
+        w, "interview_document", source, label="Latest.md", replace_document_id=slot
+    )
+    await w.work()
+    # An extraction that already read the second revision before promotion finishes late.
+    await documents.publish_interview_document(
+        w.ctx, uid, uuid.UUID(revision), uuid.UUID(slot), "Second edition"
+    )
+    assert await select_file() == ("Latest.md\nThird edition", [uuid.UUID(latest)])
+    assert (await w.api.delete(f"/v1/documents/{slot}", headers=w.headers)).status_code == 204
+    assert (await w.api.get("/v1/documents", headers=w.headers)).json()["documents"] == []
+    assert await w.ctx.valkey.get(keys.interview_document(uid, revision)) is None
 
 
 async def test_resume_to_interview_to_summary(world: World) -> None:

@@ -67,7 +67,7 @@ async def knowledge_index(job: Job, ctx: Ctx) -> None:
     async with ctx.user(uid) as conn:
         doc = await conn.fetchrow(
             "select d.employer_id, d.s3_key, d.sha256, d.status, d.content_type, d.name_enc,"
-            " d.key_version, d.work_log_id, d.indexed_sha256, e.name, u.display_name"
+            " d.key_version, d.work_log_id, d.indexed_sha256, d.replaces, e.name, u.display_name"
             " from app.company_documents d join app.employers e on e.id = d.employer_id"
             " join app.users u on u.id = d.user_id where d.id = $1",
             doc_id,
@@ -97,25 +97,34 @@ async def knowledge_index(job: Job, ctx: Ctx) -> None:
     if not sections:
         await _fail(ctx, uid, doc_id, "The file has no text.")
         return
-    if not await write_sections(ctx, uid, eid, doc_id, name, sections):
-        return
+    replacing = doc["replaces"] is not None
+    if not replacing:
+        async with ctx.user(uid) as conn:
+            if not await write_sections(ctx, conn, uid, eid, doc_id, name, sections):
+                return
     try:
         data = await extract(ctx, uid, eid, str(doc["display_name"]), str(doc["name"]), sections)
     except Exception as e:
-        # The sections are searchable already. Failed is shown on the file; a bad answer is
-        # final, anything else is raised so the queue tries again.
         log.warning("company document %s: extraction failed (%s)", doc_id, type(e).__name__)
         await _fail(
             ctx,
             uid,
             doc_id,
-            "Its sections are searchable; its facts could not be read.",
-            employer_id=eid,
+            "The replacement could not be indexed. The previous file is still available."
+            if replacing
+            else "Its sections are searchable; its facts could not be read.",
+            employer_id=None if replacing else eid,
         )
         if isinstance(e, ModelOutputError):
             return
         raise
     async with ctx.user(uid) as conn:
+        if replacing:
+            # Serialize promotion with file selection and retry. Readers see the new
+            # sections and facts only when the entire replacement transaction commits.
+            await conn.fetchval("select id from app.employers where id=$1 for no key update", eid)
+            if not await write_sections(ctx, conn, uid, eid, doc_id, name, sections):
+                return
         row = await conn.fetchrow(
             "select sha256, replaces from app.company_documents where id = $1 for update", doc_id
         )
@@ -144,7 +153,8 @@ async def _fail(
 ) -> None:
     async with ctx.user(uid) as conn:
         await conn.execute(
-            "update app.company_documents set status = 'failed', error = $2 where id = $1",
+            "update app.company_documents set status = 'failed', error = $2 "
+            "where id = $1 and status <> 'ingested'",
             doc_id,
             error,
         )
@@ -162,38 +172,43 @@ async def _after(ctx: Ctx, uid: UUID, eid: UUID, conn: Conn) -> None:
 
 
 async def write_sections(
-    ctx: Ctx, uid: UUID, eid: UUID, doc_id: UUID, name: str, sections: Sequence[knowledge.Section]
+    ctx: Ctx,
+    conn: Conn,
+    uid: UUID,
+    eid: UUID,
+    doc_id: UUID,
+    name: str,
+    sections: Sequence[knowledge.Section],
 ) -> bool:
     """Replace the document's sections, each sealed with the user's data key."""
-    async with ctx.user(uid) as conn:
-        # A newer index job can retire this document after the original file was read.
-        # Lock the document before its chunks, in the same order as replacement cleanup.
-        if not await conn.fetchval(
-            "select 1 from app.company_documents where id=$1 and employer_id=$2 "
-            "and (indexed_sha256 is distinct from sha256 or status <> 'ingested') for update",
-            doc_id,
-            eid,
-        ):
-            return False
-        await conn.execute("delete from app.knowledge_chunks where document_id = $1", doc_id)
-        rows: list[tuple[UUID, UUID, UUID, UUID, int, bytes, int]] = []
-        for s in sections:
-            chunk_id = uuid7()
-            sealed, version = await ctx.crypto.encrypt(
-                conn, uid, "knowledge_chunks", str(chunk_id), knowledge.seal_body(name, s)
-            )
-            rows.append((chunk_id, uid, eid, doc_id, s.ord, sealed, version))
-        await conn.executemany(
-            "insert into app.knowledge_chunks (id, user_id, employer_id, document_id, ord,"
-            " body_enc, key_version) values ($1, $2, $3, $4, $5, $6, $7)",
-            rows,
+    # A newer index job can retire this document after the original file was read.
+    # Lock the document before its chunks, in the same order as replacement cleanup.
+    if not await conn.fetchval(
+        "select 1 from app.company_documents where id=$1 and employer_id=$2 "
+        "and (indexed_sha256 is distinct from sha256 or status <> 'ingested') for update",
+        doc_id,
+        eid,
+    ):
+        return False
+    await conn.execute("delete from app.knowledge_chunks where document_id = $1", doc_id)
+    rows: list[tuple[UUID, UUID, UUID, UUID, int, bytes, int]] = []
+    for s in sections:
+        chunk_id = uuid7()
+        sealed, version = await ctx.crypto.encrypt(
+            conn, uid, "knowledge_chunks", str(chunk_id), knowledge.seal_body(name, s)
         )
-        await conn.execute(
-            "update app.company_documents set chunk_count = $2, status = 'ingesting',"
-            " error = null where id = $1",
-            doc_id,
-            len(rows),
-        )
+        rows.append((chunk_id, uid, eid, doc_id, s.ord, sealed, version))
+    await conn.executemany(
+        "insert into app.knowledge_chunks (id, user_id, employer_id, document_id, ord,"
+        " body_enc, key_version) values ($1, $2, $3, $4, $5, $6, $7)",
+        rows,
+    )
+    await conn.execute(
+        "update app.company_documents set chunk_count = $2, status = 'ingesting',"
+        " error = null where id = $1",
+        doc_id,
+        len(rows),
+    )
     return True
 
 

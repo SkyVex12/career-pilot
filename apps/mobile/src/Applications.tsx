@@ -5,6 +5,7 @@ import type { Api } from "./api";
 import { HTTP_TEST_BUILD } from "./transport";
 import { FloatingNotice } from "./FloatingNotice";
 import { HubRuby } from "./HubRuby";
+import { InterviewFiles } from "./InterviewFiles";
 import { pickWorkspaceFile, type WorkspaceFile } from "./workspaceFiles";
 import {
   useWorkspaceRequests,
@@ -127,6 +128,7 @@ export function Applications({
     [time, setTime] = useState("09:00");
   const [success, setSuccess] = useState(""),
     [upload, setUpload] = useState<UploadJob | null>(null);
+  const [interviewFilesRevision, setInterviewFilesRevision] = useState(0);
   const [pendingDocuments, setPendingDocuments] = useState<
     Record<string, string>
   >({});
@@ -759,6 +761,19 @@ export function Applications({
         },
       }),
     );
+    if (job.target.kind === "interview_document") {
+      setInterviewFilesRevision((value) => value + 1);
+      if (result) {
+        uploadRef.current = null;
+        setUpload(null);
+        setSuccess(
+          job.target.replace_document_id
+            ? `Reading ${job.file.name} as the replacement.`
+            : `Reading ${job.file.name}.`,
+        );
+      }
+      return;
+    }
     if (!result) return;
     if (job.target.kind === "job_description" && job.target.application_id)
       dirtyApplications.current.delete(job.target.application_id);
@@ -854,6 +869,27 @@ export function Applications({
       ),
   );
   const base = resumes.find((r) => r.kind === "base");
+  const interviewFiles = (applicationId: string | null) => (
+    <InterviewFiles
+      key={applicationId ?? "general"}
+      api={api}
+      applicationId={applicationId}
+      visible={visible}
+      disabled={busy || !!upload}
+      revision={interviewFilesRevision}
+      onUpload={(file, replaceId) =>
+        sendFile({
+          file,
+          target: {
+            kind: "interview_document",
+            label: file.name.slice(0, 200),
+            ...(applicationId ? { application_id: applicationId } : {}),
+            ...(replaceId ? { replace_document_id: replaceId } : {}),
+          },
+        })
+      }
+    />
+  );
   const hubAvailable =
     !resumeEditor &&
     !editing &&
@@ -1313,6 +1349,7 @@ export function Applications({
                     </Txt>
                   ) : null}
                 </Card>
+                {interviewFiles(detail.id)}
                 <Card>
                   <Row>
                     <Txt style={heading}>Interviews</Txt>
@@ -1404,11 +1441,12 @@ export function Applications({
               options={[
                 { value: "applications", label: "Applications" },
                 { value: "resumes", label: "Resumes" },
+                { value: "files", label: "Files" },
               ]}
               disabled={busy}
               onChange={setSection}
             />
-            {catalog.loading && !loaded ? (
+            {section === "files" ? interviewFiles(null) : catalog.loading && !loaded ? (
               <Loading label="Loading applications and resumes" />
             ) : loaded ? (
               section === "applications" ? (

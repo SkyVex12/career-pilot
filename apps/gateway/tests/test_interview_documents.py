@@ -39,9 +39,9 @@ async def test_interview_uses_selected_files_as_reference_only(env, monkeypatch,
     env.providers = [provider]
     job_id, interview_id = (uuid4(), uuid4()) if role_specific else (None, None)
     target = {"job_id": str(job_id), "interview_id": str(interview_id)} if role_specific else {}
-    doc = uuid4()
+    doc, revision = uuid4(), uuid4()
     async with GatewayServer(env.services(env.settings(deep_pass_auto=False))) as server:
-        lookup = AsyncMock(return_value=DOCUMENT)
+        lookup = AsyncMock(return_value=(DOCUMENT, [revision]))
         monkeypatch.setattr(server.manager, "selected_interview_documents", lookup)
         client = ProtocolClient(server.url)
         await client.start(material_ids=[str(doc), str(doc)], **target)
@@ -54,7 +54,7 @@ async def test_interview_uses_selected_files_as_reference_only(env, monkeypatch,
             for _, fields in entries
             if (entry := json.loads(fields[b"e"])).get("kind") == "session.started"
         )
-        assert started["material_ids"] == str(doc)
+        assert started["material_ids"] == str(revision)
         assert FACT not in json.dumps(started)
         await client.send({"type": "session.end"})
         assert await client.closed() == 1000
@@ -72,7 +72,7 @@ async def test_cold_resume_restores_selected_files_and_scopes_them_to_the_interv
     ):
         doc = uuid4()
         monkeypatch.setattr(
-            first.manager, "selected_interview_documents", AsyncMock(return_value=DOCUMENT)
+            first.manager, "selected_interview_documents", AsyncMock(return_value=(DOCUMENT, [doc]))
         )
         client = ProtocolClient(first.url)
         await client.start(material_ids=[str(doc)])

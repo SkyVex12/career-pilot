@@ -11,6 +11,7 @@ import {
 } from "../src/dataCache.ts";
 import { ProtectedResponseCache } from "../src/protectedCache.ts";
 import { preparationPending } from "../src/applicationData.ts";
+import { saveCompanyDocumentText } from "../src/workspaceData.ts";
 
 const tokens = {
   access_token: "access",
@@ -69,6 +70,43 @@ function disk() {
     },
   };
 }
+test("company document edits send the original revision raw UTF-8, and never retry a stale or cancelled save", async () => {
+  const calls: Array<{
+    path: string;
+    body: BodyInit | null | undefined;
+    headers: Headers;
+  }> = [];
+  let status = 201;
+  const api = await client(async (url, options) => {
+    calls.push({
+      path: String(url),
+      body: options?.body,
+      headers: new Headers(options?.headers),
+    });
+    return new Response(JSON.stringify({ detail: "Revision changed" }), {
+      status,
+    });
+  });
+  api.profile = "profile-a";
+  const path = "/employers/company/documents/revision/source";
+  const draft = "# Revised\n  utf-8 ω";
+  const controller = new AbortController();
+  const save = () =>
+    saveCompanyDocumentText(api, path, draft, controller.signal, api.profile);
+  assert.equal(await save(), "saved");
+  for (status of [409, 404]) assert.equal(await save(), "conflict");
+  assert.equal(calls.length, 3);
+  for (const call of calls) {
+    assert.equal(call.path, "https://example.invalid/v1" + path);
+    assert.equal(call.body, draft);
+    assert.equal(call.headers.get("content-type"), "text/plain");
+    assert.equal(call.headers.get("x-copilot-profile"), "profile-a");
+  }
+  controller.abort();
+  await assert.rejects(save);
+  assert.equal(calls.length, 3);
+  assert.equal(cacheLifetime(path), null);
+});
 test("repeat visits and simultaneous readers share one response without sharing mutable objects", async () => {
   let calls = 0,
     finish!: (response: Response) => void;

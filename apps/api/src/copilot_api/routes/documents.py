@@ -12,7 +12,9 @@ enqueues `resume.extract`. A job description upload with `application_id` fills 
 application's JD; without, it becomes a new application. Interview documents retain their
 filename. Uploads attached to an application can be selected for that role's interviews.
 General uploads can be selected for any interview in the same workspace. They can be removed
-with `DELETE /documents/{id}`.
+with `DELETE /documents/{id}`. To replace the file, pass its ID as `replace_document_id` when
+creating an upload and ingest the returned upload ID. The selected attachment serves the
+new revision after its text has been extracted.
 
 `GET /documents` also says what the documents have produced so far: the base resume's hot
 digest, and for each job description the application it became. Packs are on
@@ -51,6 +53,7 @@ class DocumentIn(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     application_id: UUID | None = None
     resume_version_id: UUID | None = None
+    replace_document_id: UUID | None = None
     label: str | None = Field(default=None, min_length=1, max_length=200)
 
 
@@ -62,6 +65,8 @@ def _doc(row: Any) -> dict[str, Any]:
         "content_type": row["content_type"],
         "label": row.get("label"),
         "status": row["status"],
+        "replacement_status": row.get("replacement_status"),
+        "replacement_label": row.get("replacement_label"),
         "created_at": row["created_at"].isoformat(),
         "job_id": str(job_id) if job_id else None,
         "application_id": str(job_id) if job_id else None,
@@ -90,13 +95,15 @@ async def create_document(body: DocumentIn, svc: SvcDep, user: UserDep) -> dict[
         raise HTTPException(422, "this document kind cannot be attached to an application")
     if body.resume_version_id and body.kind != "resume":
         raise HTTPException(422, "only a resume can supply a resume version's content")
+    if body.replace_document_id and body.kind != "interview_document":
+        raise HTTPException(422, "only interview documents can be replaced here")
     doc_id = uuid7()
     key = document_key(user.user_id, doc_id, body.content_type)
     async with svc.tx(user) as conn:
         if (
             body.application_id is not None
             and await conn.fetchval(
-                "select 1 from app.applications where id = $1", body.application_id
+                "select 1 from app.applications where id = $1 for key share", body.application_id
             )
             is None
         ):
@@ -113,12 +120,28 @@ async def create_document(body: DocumentIn, svc: SvcDep, user: UserDep) -> dict[
                 raise HTTPException(404, "no such resume version")
             if body.application_id is not None and owner != body.application_id:
                 raise HTTPException(422, "that resume version belongs to another application")
+        if body.replace_document_id is not None:
+            parent = await conn.fetchval(
+                "select id from app.documents where id=$1 and user_id=$2"
+                " and application_id is not distinct from $3::uuid and kind='interview_document'"
+                " and interview_parent_id is null for update",
+                body.replace_document_id, user.user_id, body.application_id,
+            )  # fmt: skip
+            if parent is None:
+                raise HTTPException(404, "no such interview document in this application")
+            # A fresh attempt supersedes an unfinished upload, including an abandoned PUT.
+            # The parent lock also orders worker promotion and deletion of this attachment.
+            await conn.execute(
+                "delete from app.documents where interview_parent_id=$1"
+                " and interview_revision_state='pending'", parent,
+            )  # fmt: skip
         await conn.execute(
             "insert into app.documents (id, user_id, kind, s3_key, sha256, content_type,"
-            " application_id, resume_version_id, label) values ($1, $2, $3, $4, $5, $6, $7,"
-            " $8, $9)",
+            " application_id, resume_version_id, label, interview_parent_id,"
+            " interview_revision_state) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             doc_id, user.user_id, body.kind, key, body.sha256, body.content_type,
-            body.application_id, body.resume_version_id, body.label,
+            body.application_id, body.resume_version_id, body.label, body.replace_document_id,
+            "pending" if body.replace_document_id is not None else None,
         )  # fmt: skip
     upload = await svc.store.presign_put(key, body.content_type, svc.settings.upload_url_ttl_s)
     return {"document_id": str(doc_id), "upload": upload}
@@ -128,10 +151,17 @@ async def create_document(body: DocumentIn, svc: SvcDep, user: UserDep) -> dict[
 async def list_documents(svc: SvcDep, user: UserDep) -> dict[str, Any]:
     async with svc.tx(user) as conn:
         rows = await conn.fetch(
-            "select d.id, d.kind, d.content_type, d.status, d.created_at, d.label,"
+            "select d.id, d.kind, coalesce(r.content_type,d.content_type) as content_type,"
+            " coalesce(r.status,d.status) as status, d.created_at,"
+            " case when r.id is null then d.label else r.label end as label,"
+            " p.status as replacement_status, p.label as replacement_label,"
             " coalesce(a.id, d.application_id) as job_id, d.resume_version_id"
             " from app.documents d left join app.applications a on a.id = d.id"
-            " where d.user_id = $1 order by d.id desc",
+            " left join app.documents r on r.interview_parent_id=d.id"
+            " and r.interview_revision_state='current'"
+            " left join app.documents p on p.interview_parent_id=d.id"
+            " and p.interview_revision_state='pending' and p.status in ('ingesting','failed')"
+            " where d.user_id=$1 and d.interview_parent_id is null order by d.id desc",
             user.user_id,
         )
     raw = await svc.valkey.get(keys.digest(user.user_id))
@@ -145,15 +175,21 @@ async def list_documents(svc: SvcDep, user: UserDep) -> dict[str, Any]:
 @router.delete("/documents/{document_id}", status_code=204)
 async def delete_interview_document(document_id: UUID, svc: SvcDep, user: UserDep) -> Response:
     async with svc.tx(user) as conn:
-        result = await conn.execute(
-            "delete from app.documents where id=$1 and user_id=$2 and kind='interview_document'",
+        parent = await conn.fetchval(
+            "select id from app.documents where id=$1 and user_id=$2 and kind='interview_document'"
+            " and interview_parent_id is null for update",
             document_id, user.user_id,
         )  # fmt: skip
-        if result != "DELETE 1":
+        if parent is None:
             raise HTTPException(404, "no such interview document")
-        # Serialize with worker publication. The SQL delete also queues the underlying
-        # object for removal through the existing document retention trigger.
-        await svc.valkey.delete(keys.interview_document(user.user_id, document_id))
+        revisions = await conn.fetch(
+            "select id from app.documents where interview_parent_id=$1", document_id
+        )
+        await conn.execute("delete from app.documents where id=$1", document_id)
+        await svc.valkey.delete(
+            keys.interview_document(user.user_id, document_id),
+            *(keys.interview_document(user.user_id, row["id"]) for row in revisions),
+        )
     return Response(status_code=204)
 
 
@@ -194,8 +230,15 @@ async def ingest(document_id: UUID, svc: SvcDep, user: UserDep) -> dict[str, Any
             "update app.documents set status = 'ingesting' where id = $1 and status = 'uploaded'",
             document_id,
         )
+        if updated != "UPDATE 1":
+            actual = await conn.fetchrow("select * from app.documents where id=$1", document_id)
+            if actual is None:
+                raise HTTPException(404, "no such document")
+            if actual["status"] == "failed":
+                raise HTTPException(409, "this document could not be read; upload it again")
+            return _doc(actual)
         version = None
-        if row["kind"] == "resume" and updated == "UPDATE 1":
+        if row["kind"] == "resume":
             # The file becomes its version's content; resume.extract reads it from there.
             version = await resumes.attach_document(
                 conn, user.user_id, document_id, row["sha256"], row["application_id"],
@@ -203,7 +246,7 @@ async def ingest(document_id: UUID, svc: SvcDep, user: UserDep) -> dict[str, Any
             )  # fmt: skip
             if not deferred:
                 await svc.extract_resume(conn, user.user_id, version, row["sha256"])
-        elif row["kind"] != "resume" and updated == "UPDATE 1":
+        else:
             key = f"memory.extract:{user.user_id}:{document_id}:{row['sha256']}"
             await svc.enqueue(
                 "memory.extract", key, user.user_id, {"document_id": str(document_id)}, conn=conn
