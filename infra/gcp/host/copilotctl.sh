@@ -308,24 +308,30 @@ import asyncio, os, sys
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 import asyncpg
-from copilot_core.migrate import apply, load_migrations
+from copilot_core import migrate
 async def main():
     url = urlunsplit(urlsplit(os.environ['COPILOT_DATABASE_URL'])._replace(path='/'+sys.argv[2]))
-    migrations = load_migrations(Path('/app/migrations'))
+    migrations = migrate.load_migrations(Path('/app/migrations'))
     expected = {m.version:m.checksum for m in migrations}
     conn = await asyncpg.connect(url)
     try:
         exists = await conn.fetchval("select to_regclass('public.schema_migrations') is not null")
-        rows = await conn.fetch('select version,checksum from public.schema_migrations') if exists else []
-        for row in rows:
-            if expected.get(row['version']) != row['checksum']:
-                raise SystemExit('candidate image is incompatible with applied migration '+row['version'])
+        rows = await conn.fetch('select version,name,checksum from public.schema_migrations') if exists else []
+        applied = {row['version']:dict(row) for row in rows}
+        # The candidate image specifies the exact receipts it can safely relocate.
+        # Older images retain strict version and checksum verification.
+        normalize = getattr(migrate, 'renumber_tracker_preview', None)
+        if normalize:
+            await normalize(conn, migrations, applied, status_only=True)
+        for version, row in applied.items():
+            if expected.get(version) != row['checksum']:
+                raise SystemExit('candidate image is incompatible with applied migration '+version)
     finally:
         await conn.close()
     if sys.argv[1] == 'migrate':
-        await apply(url, Path('/app/migrations'))
+        await migrate.apply(url, Path('/app/migrations'))
     else:
-        print(len(expected)-len(rows))
+        print(len(expected)-len(applied))
 asyncio.run(main())
 PY
 }

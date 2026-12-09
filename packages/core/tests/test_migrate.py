@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from copilot_core.migrate import Migration, _renumber_tracker_preview, load_migrations
+from copilot_core.migrate import Migration, load_migrations, renumber_tracker_preview
 
 REPO_MIGRATIONS = Path(__file__).resolve().parents[3] / "migrations"
 
@@ -37,7 +37,7 @@ async def test_renumbered_preview_does_not_reapply_its_sql(
     }
     conn = MagicMock()
     conn.executemany = AsyncMock()
-    await _renumber_tracker_preview(conn, migrations, applied, status_only=status_only)
+    await renumber_tracker_preview(conn, migrations, applied, status_only=status_only)
     assert {version: row["name"] for version, row in applied.items()} == {
         "0067": baseline.name,
         "0068": placement.name,
@@ -58,7 +58,7 @@ async def test_preview_checksum_mismatch_preserves_migration_history() -> None:
     conn.executemany = AsyncMock()
     applied = {"0062": {"name": "0062_hubruby_application_baseline", "checksum": "different"}}
     with pytest.raises(SystemExit, match="Cannot safely renumber"):
-        await _renumber_tracker_preview(conn, [baseline], applied, status_only=False)
+        await renumber_tracker_preview(conn, [baseline], applied, status_only=False)
     conn.executemany.assert_not_awaited()
 
 
@@ -96,7 +96,7 @@ async def test_main_history_is_untouched_and_conflicting_preview_is_rejected_ato
         if "0062" <= m.version <= "0066"
     }
     unchanged = main.copy()
-    await _renumber_tracker_preview(conn, migrations, main, status_only=False)
+    await renumber_tracker_preview(conn, migrations, main, status_only=False)
     assert main == unchanged
     conn.executemany.assert_not_awaited()
     corrupt = {
@@ -110,6 +110,6 @@ async def test_main_history_is_untouched_and_conflicting_preview_is_rejected_ato
     for receipts in (corrupt, occupied):
         original = receipts.copy()
         with pytest.raises(SystemExit, match="Cannot safely renumber"):
-            await _renumber_tracker_preview(conn, migrations, receipts, status_only=False)
+            await renumber_tracker_preview(conn, migrations, receipts, status_only=False)
         assert receipts == original
         conn.executemany.assert_not_awaited()

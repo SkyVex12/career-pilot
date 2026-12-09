@@ -7,10 +7,14 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
+import asyncpg
 import pytest
+
+from copilot_core import migrate
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / "infra/gcp/host/copilotctl.sh"
@@ -19,6 +23,57 @@ assert spec is not None
 assert spec.loader is not None
 stage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stage)
+
+
+@pytest.mark.parametrize(
+    ("receipts", "modern_image", "error"),
+    [
+        ("released", True, None),
+        ("preview", True, None),
+        ("corrupt", True, "Cannot safely renumber"),
+        ("occupied", True, "Cannot safely renumber"),
+        ("unknown", True, "incompatible with applied migration"),
+        ("changed", True, "incompatible with applied migration"),
+        ("released", False, None),
+        ("preview", False, "incompatible with applied migration"),
+    ],
+)
+def test_candidate_preflight_checks_preview_and_release_receipts(
+    monkeypatch, capsys, receipts, modern_image, error
+):
+    migrations = migrate.load_migrations(ROOT / "migrations")
+    support = next(m for m in migrations if m.name == "0070_desktop_support_reports")
+    setup = next(m for m in migrations if m.name == "0072_application_session_setup")
+    rows = [{"version": support.version, "name": support.name, "checksum": support.checksum}]
+    if receipts in {"preview", "corrupt", "occupied"}:
+        rows[0].update(name="0070_application_session_setup", checksum=setup.checksum)
+    if receipts in {"changed", "corrupt"}:
+        rows[0]["checksum"] = "modified SQL"
+    if receipts == "occupied":
+        rows.append({"version": setup.version, "name": setup.name, "checksum": setup.checksum})
+    if receipts == "unknown":
+        rows.append({"version": "9999", "name": "9999_unknown", "checksum": "unknown"})
+
+    conn = AsyncMock()
+    conn.fetchval.return_value = True
+    conn.fetch.return_value = rows
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=conn))
+    monkeypatch.setattr(migrate, "load_migrations", lambda _: migrations)
+    if not modern_image:
+        monkeypatch.delattr(migrate, "renumber_tracker_preview")
+    monkeypatch.setenv("COPILOT_DATABASE_URL", "postgresql://localhost/copilot")
+    monkeypatch.setattr(sys, "argv", ["-", "status", "copilot"])
+    candidate = HOST.read_text().split("candidate_database() {", 1)[1]
+    script = candidate.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    if error:
+        with pytest.raises(SystemExit, match=error):
+            exec(compile(script, str(HOST), "exec"), {})
+    else:
+        exec(compile(script, str(HOST), "exec"), {})
+        assert int(capsys.readouterr().out) == len(migrations) - len(rows)
+    conn.execute.assert_not_awaited()
+    conn.executemany.assert_not_awaited()
+    conn.close.assert_awaited_once()
 
 
 def metadata(script: bytes) -> str:

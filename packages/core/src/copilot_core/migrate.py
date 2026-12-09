@@ -54,14 +54,14 @@ def load_migrations(directory: Path) -> list[Migration]:
     return migrations
 
 
-async def _renumber_tracker_preview(
+async def renumber_tracker_preview(
     conn: asyncpg.Connection,
     migrations: list[Migration],
     applied: dict[str, dict[str, str]],
     *,
     status_only: bool,
 ) -> None:
-    """Recognize checksum-matching Tracker preview receipts displaced by released migrations."""
+    """Normalize recognized Tracker receipts in memory. Persist moves only when applying."""
     by_name = {migration.name: migration for migration in migrations}
     updated = applied.copy()
     moves: list[tuple[str, str, str]] = []
@@ -119,7 +119,7 @@ async def apply(database_url: str, directory: Path, *, status_only: bool = False
                 "select version, name, checksum from public.schema_migrations"
             )
         }
-        await _renumber_tracker_preview(conn, migrations, applied, status_only=status_only)
+        await renumber_tracker_preview(conn, migrations, applied, status_only=status_only)
         done: list[str] = []
         for m in migrations:
             row = applied.get(m.version)
