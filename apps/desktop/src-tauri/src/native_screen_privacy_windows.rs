@@ -206,6 +206,36 @@ impl Masks {
     }
 }
 
+/// Apply the same physical-pixel guard to local coding screenshots, recordings,
+/// picker previews and live video before any image data leaves its capture thread.
+pub(super) fn read_pixels(
+    hide_app: bool,
+    bounds: impl Fn() -> Option<Bounds>,
+    read: impl FnOnce() -> Result<image::RgbaImage, String>,
+) -> Result<image::RgbaImage, String> {
+    let before = snapshot(hide_app);
+    let geometry = before.as_ref().ok().filter(|m| !m.is_empty()).and_then(|_| bounds());
+    let mut pixels = read()?;
+    // Query again after the read. Never emit raw pixels across a protection or
+    // monitor-layout transition, even when the image was already in flight.
+    if let (Ok(before), Ok(after)) = (before, snapshot(hide_app))
+        && before == after
+    {
+        if before.is_empty() {
+            return Ok(pixels);
+        }
+        if let Some(surface) = geometry
+            && geometry == bounds()
+            && (surface.width, surface.height) == pixels.dimensions()
+        {
+            before.apply(surface, &mut pixels);
+            return Ok(pixels);
+        }
+    }
+    pixels.fill(0);
+    Ok(pixels)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,10 +286,38 @@ mod tests {
             SetWindowPos(hwnd, None, 120, 160, 200, 190, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
             assert_eq!(window_bounds(hwnd), original);
             assert_eq!(private_snapshot().unwrap().1, original);
+            // Use the same reader as a coding display/window shot with a deterministic
+            // source. The reserved HWND is hidden, so no real screen pixels are needed.
+            let viewer = original.unwrap();
+            let surface = Bounds {
+                x: viewer.x - 1,
+                y: viewer.y - 1,
+                width: viewer.width + 2,
+                height: viewer.height + 2,
+            };
+            let screenshot = || {
+                read_pixels(
+                    false,
+                    || Some(surface),
+                    || {
+                        Ok(image::RgbaImage::from_pixel(
+                            surface.width,
+                            surface.height,
+                            image::Rgba([175, 25, 60, 255]),
+                        ))
+                    },
+                )
+                .unwrap()
+            };
+            let shot = screenshot();
+            assert_eq!(shot.get_pixel(1, 1).0, [0; 4]);
+            assert_eq!(shot.get_pixel(viewer.width, viewer.height).0, [0; 4]);
+            assert_eq!(shot.get_pixel(0, 0).0, [175, 25, 60, 255]);
             // Simulate a forced window-manager layout which skips WM_WINDOWPOSCHANGING.
             SetWindowPos(hwnd, None, 96, 96, 98, 70, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING)
                 .unwrap();
             assert!(private_snapshot().is_err());
+            assert!(screenshot().as_raw().iter().all(|byte| *byte == 0));
             DestroyWindow(hwnd).unwrap();
             let (retired_revision, rect) = private_snapshot().unwrap();
             assert_eq!(rect, None);

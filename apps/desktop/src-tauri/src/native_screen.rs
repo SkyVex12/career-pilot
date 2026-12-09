@@ -249,6 +249,9 @@ pub async fn native_screen_quality(
 #[path = "native_screen_windows.rs"]
 mod native;
 
+#[cfg(windows)]
+pub(crate) use native::{capture_shot_monitor, capture_shot_window};
+
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;

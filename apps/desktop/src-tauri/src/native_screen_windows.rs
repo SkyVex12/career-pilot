@@ -170,41 +170,39 @@ impl Capture {
     }
 
     fn image(&self, view_only: bool) -> Result<image::RgbaImage, String> {
-        let before = privacy::snapshot(view_only);
-        let geometry = before.as_ref().ok().filter(|m| !m.is_empty()).and_then(|_| self.bounds());
-        let mut pixels = match self {
-            Self::Monitor(m) => m.capture_image(),
-            Self::Window(w, pid) => {
-                if w.pid().ok() != Some(*pid) {
-                    return Err("The selected window closed or changed owner.".into());
+        privacy::read_pixels(
+            view_only,
+            || self.bounds(),
+            || {
+                match self {
+                    Self::Monitor(m) => m.capture_image(),
+                    Self::Window(w, pid) => {
+                        if w.pid().ok() != Some(*pid) {
+                            return Err("The selected window closed or changed owner.".into());
+                        }
+                        let image = w.capture_image();
+                        if w.pid().ok() != Some(*pid) {
+                            return Err("The selected window closed or changed owner.".into());
+                        }
+                        image
+                    }
                 }
-                let image = w.capture_image();
-                if w.pid().ok() != Some(*pid) {
-                    return Err("The selected window closed or changed owner.".into());
-                }
-                image
-            }
-        }
-        .map_err(|e| e.to_string())?;
-        // Query again after the read. Never emit raw pixels across a protection or
-        // monitor-layout transition, even when the image was already in flight.
-        if let (Ok(before), Ok(after)) = (before, privacy::snapshot(view_only))
-            && before == after
-        {
-            if before.is_empty() {
-                return Ok(pixels);
-            }
-            if let Some(surface) = geometry
-                && geometry == self.bounds()
-                && (surface.width, surface.height) == pixels.dimensions()
-            {
-                before.apply(surface, &mut pixels);
-                return Ok(pixels);
-            }
-        }
-        pixels.fill(0);
-        Ok(pixels)
+                .map_err(|e| e.to_string())
+            },
+        )
     }
+}
+
+pub(crate) fn capture_shot_monitor(monitor: &xcap::Monitor) -> Result<image::RgbaImage, String> {
+    Capture::Monitor(monitor.clone()).image(false)
+}
+
+pub(crate) fn capture_shot_window(window: &xcap::Window) -> Result<image::RgbaImage, String> {
+    let pid = window.pid().map_err(|e| e.to_string())?;
+    if pid == 0 || pid == std::process::id() {
+        return Err("Cannot capture a CoRuby or unidentified window.".into());
+    }
+    Capture::Window(window.clone(), pid).image(false)
 }
 
 fn encode(image: image::RgbaImage, height: u32) -> Result<(Vec<u8>, u32, u32), String> {
@@ -530,7 +528,7 @@ mod tests {
         let right = image.get_pixel(width * 3 / 4, height / 2);
         assert!(left[0] > 180 && left[2] < 70 && right[2] > 180 && right[0] < 70);
 
-        let token = start("overlay".into(), id, "window".into(), CapturePurpose::Recording).unwrap();
+        let token = start("overlay".into(), id, "window".into(), CapturePurpose::Recording, false).unwrap();
         let until = Instant::now() + Duration::from_secs(6);
         let packet = loop {
             let packet = recording_frame("overlay", token, 0).unwrap();
@@ -542,7 +540,7 @@ mod tests {
         };
         assert!(recording_frame("main", token, 0).is_err());
         assert!(frame("overlay", token, 0).is_err());
-        assert!(quality("overlay", token, 720).is_err());
+        assert!(quality("overlay", token, 720, None).is_err());
         stop(Some("overlay"), token).unwrap();
         let decoded = image::load_from_memory(&packet[16..]).unwrap().into_rgb8();
         assert_eq!(decoded.dimensions(), (width & !1, height & !1));

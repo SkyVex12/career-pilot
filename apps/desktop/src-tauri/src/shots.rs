@@ -262,7 +262,8 @@ impl FullDisplay for xcap::Monitor {
         self.friendly_name().or_else(|_| self.name()).ok()
     }
     fn full_image(&self) -> Result<RgbaImage, String> {
-        self.capture_image().map_err(|e| format!("Could not capture the display: {e}"))
+        crate::native_screen::capture_shot_monitor(self)
+            .map_err(|e| format!("Could not capture the display: {e}"))
     }
 }
 
@@ -325,7 +326,8 @@ pub fn grab_window(own_pid: u32, _keep_out: &dyn Fn(bool)) -> Result<Shot, Strin
     let window = problem_window(own_pid)?.ok_or("Open the window you want to capture first.")?;
     let width = window.width().map_err(|e| format!("Could not read the window width: {e}"))?;
     let height = window.height().map_err(|e| format!("Could not read the window height: {e}"))?;
-    let image = window.capture_image().map_err(|e| format!("Could not capture the window: {e}"))?;
+    let image = crate::native_screen::capture_shot_window(&window)
+        .map_err(|e| format!("Could not capture the window: {e}"))?;
     if !complete_window((width, height), image.dimensions()) || mostly_black(&image) {
         return Err("The window did not provide a complete image.".into());
     }
