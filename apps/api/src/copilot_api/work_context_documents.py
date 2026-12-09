@@ -118,26 +118,11 @@ async def get_work_document(
         conn,
         profile,
     ):
-        row = await conn.fetchrow(
-            "select id, name_enc, key_version, content_type, s3_key, sha256, status "
-            "from app.company_documents where id=$1 and employer_id=$2 and work_log_id is null",
-            arguments.document_id,
-            arguments.employer_id,
+        row = await employers.knowledge_document_row(
+            conn, arguments.employer_id, arguments.document_id
         )
-        if row is None:
-            raise HTTPException(404, "No such company document.")
-        if row["content_type"] not in employers.KNOWLEDGE_TYPES:
-            raise HTTPException(415, "Only Markdown and plain text company documents can be read.")
-        sealed = await svc.store.get(row["s3_key"])
-        if sealed is None:
-            raise HTTPException(409, "The original file is unavailable.")
-        body = await svc.crypto.decrypt_bytes(
-            conn, profile.user_id, "company_documents", str(row["id"]), sealed, row["key_version"]
-        )
-        if hashlib.sha256(body).hexdigest() != row["sha256"]:
-            raise HTTPException(409, "The original file differs from the stored document.")
+        text = await employers.knowledge_document_text(svc, conn, profile, row)
         name = await employers.company_document_name(svc, conn, profile, row)
-    text = body.decode("utf-8")
     if arguments.offset > len(text):
         raise HTTPException(422, "The character offset is beyond the end of this document.")
     end = min(arguments.offset + arguments.limit, len(text))

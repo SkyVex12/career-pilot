@@ -23,9 +23,11 @@ import { useWorkspaceRequests } from "./useWorkspaceRequests";
 import { pickWorkspaceFile } from "./workspaceFiles";
 import { FloatingNotice } from "./FloatingNotice";
 import {
+  companyDocumentsChanged,
   employerBody,
   list,
   localDay,
+  nullableText,
   parseDocument,
   parseEmployer,
   parseEmployers,
@@ -35,6 +37,8 @@ import {
   parseProposal,
   parseWorkFile,
   record,
+  saveCompanyDocumentText,
+  text,
   validDay,
   type Employer,
   type MemoryItem,
@@ -47,6 +51,8 @@ import {
 const strong = { fontSize: 17, lineHeight: 24, fontWeight: "600" as const };
 const pathOf = (company: Employer) =>
   `/employers/${encodeURIComponent(company.id)}`;
+const companyDocumentProcessing = (file: WorkFile) =>
+  ["uploaded", "ingesting", "indexing", "pending"].includes(file.status);
 function confirm(title: string, detail: string, action: () => void) {
   Alert.alert(title, detail, [
     { text: "Cancel", style: "cancel" },
@@ -344,6 +350,12 @@ function CompanyWorkspace({
     [proposals, setProposals] = useState<Proposal[]>([]);
   const [document, setDocument] = useState<WorkDocument | null>(null),
     [editing, setEditing] = useState<MemoryItem | null>(null);
+  const [fileToEdit, setFileToEdit] = useState<WorkFile | null>(null);
+  const uploadView = useRef(0);
+  useEffect(
+    () => () => { uploadView.current++; },
+    [api, company.id, pane, visible],
+  );
   const [docName, setDocName] = useState(""),
     [docText, setDocText] = useState(""),
     [confirmName, setConfirmName] = useState("");
@@ -453,9 +465,7 @@ function CompanyWorkspace({
   }
   const processing =
     logs.some((log) => ["extracting", "pending"].includes(log.status)) ||
-    documents.some((doc) =>
-      ["ingesting", "indexing", "pending"].includes(doc.status),
-    );
+    documents.some(companyDocumentProcessing);
   const pollStarted = useRef(0),
     pollFailures = useRef(0);
   async function refreshProcessing() {
@@ -466,7 +476,13 @@ function CompanyWorkspace({
           const state = record(item);
           if (typeof state.id !== "string" || typeof state.status !== "string")
             throw new Error("Invalid processing status.");
-          return { id: state.id, status: state.status };
+          return {
+            id: state.id,
+            status: state.status,
+            ...(state.work_log_id === undefined
+              ? {}
+              : { work_log_id: nullableText(state.work_log_id) }),
+          };
         });
       const logStates = states(status.work_logs),
         docStates = states(status.documents);
@@ -475,11 +491,7 @@ function CompanyWorkspace({
           (state) => state.id === log.id && state.status !== log.status,
         ),
       );
-      const docsChanged = documents.some((doc) =>
-        docStates.some(
-          (state) => state.id === doc.id && state.status !== doc.status,
-        ),
-      );
+      const docsChanged = companyDocumentsChanged(documents, docStates);
       if (!changedLogs.length && !docsChanged)
         return {
           changedLogs: [] as WorkLog[],
@@ -516,7 +528,12 @@ function CompanyWorkspace({
                 undefined,
                 "GET",
                 "reload",
-              ).then(parseDocument)
+            )
+              .then(parseDocument)
+              .catch((error) => {
+                if (error instanceof ApiError && error.status === 404) return null;
+                throw error;
+              })
             : null,
         ]);
       return {
@@ -552,9 +569,9 @@ function CompanyWorkspace({
     if (result.documents) setDocuments(result.documents);
     if (result.memory) setMemory(result.memory);
     if (result.proposals) setProposals(result.proposals);
-    if (result.activeDocument)
+    if (result.documents && document)
       setDocument((old) =>
-        old?.id === result.activeDocument!.id ? result.activeDocument : old,
+        old?.id === document.id ? result.activeDocument : old,
       );
   }
   useEffect(() => {
@@ -691,27 +708,48 @@ function CompanyWorkspace({
       setMessage("Work log saved.");
     }
   }
-  async function upload(attachment = false) {
+  async function upload(attachment = false, replace?: WorkFile) {
+    const ticket = uploadView.current;
+    const path = attachment
+      ? `${base}/logs/${day}/attachments`
+      : replace
+        ? `${base}/documents/${encodeURIComponent(replace.id)}/replace`
+        : `${base}/documents`;
     const result = await work.mutate(async (_request, signal) => {
       const file = await pickWorkspaceFile(attachment);
-      if (!file) return false;
-      await api.upload(
-        attachment ? `${base}/logs/${day}/attachments` : `${base}/documents`,
-        file.bytes,
-        file.contentType,
-        file.name,
-        signal,
-        work.profile,
-      );
-      return true;
+      if (!file || ticket !== uploadView.current) return false;
+      try {
+        await api.upload(
+          path,
+          file.bytes,
+          file.contentType,
+          file.name,
+          signal,
+          work.profile,
+        );
+        return { name: file.name };
+      } catch (error) {
+        if (
+          replace && error instanceof ApiError && [404, 409].includes(error.status)
+        )
+          return { conflict: error.message };
+        throw error;
+      }
     });
     if (result?.value) {
+      if (result.value.conflict !== undefined) {
+        await refresh(false, true);
+        work.setError(result.value.conflict);
+        return;
+      }
       setMessage(
         attachment
           ? "Attachment added."
-          : "Document uploaded. Its content is being indexed.",
+          : replace
+            ? `Reading ${result.value.name} as the replacement for ${replace.name}.`
+            : "Document uploaded. Its content is being indexed.",
       );
-      await refresh();
+      await refresh(false, true);
     }
   }
   async function pasteDocument() {
@@ -761,6 +799,31 @@ function CompanyWorkspace({
       await refresh();
     }
   }
+  const pendingReplacements = new Map(
+    documents
+      .filter((file) => file.replaces && companyDocumentProcessing(file))
+      .map((file) => [file.replaces, file.name]),
+  );
+  if (fileToEdit)
+    return (
+      <CompanyDocumentEditor
+        key={fileToEdit.id}
+        api={api}
+        base={base}
+        file={fileToEdit}
+        visible={visible}
+        onCancel={(reload) => {
+          setFileToEdit(null);
+          if (reload) void refresh(false, true);
+        }}
+        onSaved={() => {
+          setFileToEdit(null);
+          if (document?.id === fileToEdit.id) setDocument(null);
+          setMessage("Changes saved. The document is being indexed.");
+          void refresh(false, true);
+        }}
+      />
+    );
   return (
     <View style={{ flex: 1 }}>
       <Screen>
@@ -1065,6 +1128,11 @@ function CompanyWorkspace({
                 <Txt style={strong}>{file.name}</Txt>
                 <Badge label={file.status} />
                 {file.error ? <Notice tone="error">{file.error}</Notice> : null}
+                {pendingReplacements.has(file.id) ? (
+                  <Txt muted>
+                    Reading {pendingReplacements.get(file.id)} as a replacement.
+                  </Txt>
+                ) : null}
                 <Row>
                   <Button
                     label="View details"
@@ -1086,7 +1154,31 @@ function CompanyWorkspace({
                     }
                   />
                   <Button
+                    label="Edit text"
+                    secondary
+                    compact
+                    disabled={
+                      work.busy ||
+                      companyDocumentProcessing(file) ||
+                      documents.some((item) => item.replaces === file.id)
+                    }
+                    onPress={() => setFileToEdit(file)}
+                  />
+                  <Button
+                    label="Replace file"
+                    accessibilityLabel={`Replace ${file.name}`}
+                    secondary
+                    compact
+                    disabled={
+                      work.busy ||
+                      companyDocumentProcessing(file) ||
+                      pendingReplacements.has(file.id)
+                    }
+                    onPress={() => void upload(false, file)}
+                  />
+                  <Button
                     label="Delete document"
+                    accessibilityLabel={`Delete ${file.name}`}
                     secondary
                     danger
                     compact
@@ -1356,5 +1448,110 @@ function CompanyWorkspace({
       </Screen>
       <FloatingNotice message={message} onDismiss={() => setMessage("")} />
     </View>
+  );
+}
+
+function CompanyDocumentEditor({
+  api,
+  base,
+  file,
+  visible,
+  onCancel,
+  onSaved,
+}: {
+  api: Api;
+  base: string;
+  file: WorkFile;
+  visible: boolean;
+  onCancel: (reload: boolean) => void;
+  onSaved: () => void;
+}) {
+  const work = useWorkspaceRequests(api);
+  const path = `${base}/documents/${encodeURIComponent(file.id)}/source`;
+  const [original, setOriginal] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [conflicted, setConflicted] = useState(false);
+  const load = async () => {
+    const source = await work.read(async (request) =>
+      text(record(await request(path, undefined, "GET", "no-store")).text),
+    );
+    if (source !== undefined) {
+      setOriginal(source);
+      setDraft(source);
+    }
+  };
+  useEffect(() => {
+    if (visible && work.foreground && original === null) void load();
+    else work.cancelRead();
+  }, [visible, work.foreground, original, path]);
+  const save = async () => {
+    if (original === null || draft === original || !draft.trim() || conflicted)
+      return;
+    const result = await work.mutate((_request, signal) =>
+      saveCompanyDocumentText(api, path, draft, signal, work.profile),
+    );
+    if (result?.value === "conflict") setConflicted(true);
+    if (result?.value === "saved") onSaved();
+  };
+  function cancel() {
+    const close = () => onCancel(conflicted || (original === null && !!work.error));
+    if (original === null || original === draft) {
+      close();
+      return;
+    }
+    Alert.alert("Discard document changes?", file.name, [
+      { text: "Keep editing", style: "cancel" },
+      { text: "Discard", style: "destructive", onPress: close },
+    ]);
+  }
+  return (
+    <Screen>
+      <ScreenTitle eyebrow="Company document" title={file.name} />
+      <Card>
+        {original !== null ? (
+          <Field label="Document text">
+            <Input
+              multiline
+              accessibilityLabel="Document text"
+              value={draft}
+              editable={!work.busy}
+              onChangeText={setDraft}
+              style={{ minHeight: 220 }}
+            />
+          </Field>
+        ) : (
+          work.loading && <Loading label="Loading original document" />
+        )}
+        {work.error ? <Notice tone="error">{work.error}</Notice> : null}
+        {conflicted ? (
+          <Notice tone="error">
+            This document changed or was removed. Copy any edits you want to
+            keep, then open the latest version.
+          </Notice>
+        ) : null}
+        {original === null && work.error ? (
+          <Button label="Retry" secondary onPress={() => void load()} />
+        ) : null}
+        <Row>
+          <Button
+            label="Cancel"
+            secondary
+            disabled={work.busy}
+            onPress={cancel}
+          />
+          <Button
+            label="Save changes"
+            loading={work.busy}
+            disabled={
+              original === null ||
+              original === draft ||
+              !draft.trim() ||
+              conflicted
+            }
+            onPress={() => void save()}
+          />
+        </Row>
+      </Card>
+    </Screen>
   );
 }

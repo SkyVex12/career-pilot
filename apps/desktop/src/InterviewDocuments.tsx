@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useOverlayPopover } from "./overlayPopover";
 import { api, POLL_READ, rest, type DocumentItem, type ReadPolicy } from "./api";
-import { ACCEPT } from "./shared";
+import { ACCEPT, useReplacementPicker } from "./shared";
 import { Button, Checkbox, ConfirmDialog, IconButton, Input, middleTruncate } from "./ui";
 import { Icon } from "./ui/Icon";
 import { useDataActivity, usePolling } from "./usePolling";
@@ -32,7 +32,7 @@ export function InterviewDocuments({ applicationId, selectedIds, onSelectionChan
   const visible = useDataActivity(active);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [uploading, setUploading] = useState("");
+  const [uploading, setUploading] = useState<{ name: string; replaces?: string } | null>(null);
   const [uploadErrors, setUploadErrors] = useState<string[]>([]);
   const [loadError, setLoadError] = useState("");
   const [deleting, setDeleting] = useState<DocumentItem | null>(null);
@@ -85,40 +85,55 @@ export function InterviewDocuments({ applicationId, selectedIds, onSelectionChan
     }
   }, [applicationId, select]);
   useEffect(() => { if (visible) void load(); }, [visible, load]);
-  const processing = documents.some(doc => doc.status === "uploaded" || doc.status === "ingesting");
+  const processing = documents.some(doc => doc.status === "uploaded" || doc.status === "ingesting" || doc.replacement_status === "ingesting");
   usePolling(() => load(POLL_READ), 2500, visible && !uploading && processing, {
     key: String(pollAttempt),
     onTimeout: () => setLoadError("Reading is taking longer than expected."),
   });
 
   const waitingForSelection = selectedIds.some(id => documents.find(doc => doc.id === id)?.status !== "ingested");
-  useEffect(() => { onBusyChange(Boolean(uploading) || waitingForSelection); }, [uploading, waitingForSelection, onBusyChange]);
+  const adding = Boolean(uploading && !uploading.replaces);
+  useEffect(() => { onBusyChange(adding || waitingForSelection); }, [adding, waitingForSelection, onBusyChange]);
 
-  const upload = async (files: File[]) => {
+  const upload = async (files: File[], original?: DocumentItem) => {
     if (!files.length || uploading || disabled) return;
-    if (selection.current.length + files.length > SELECTION_LIMIT) {
+    const replaces = original?.id;
+    if (!replaces && selection.current.length + files.length > SELECTION_LIMIT) {
       setUploadErrors([`Select up to ${SELECTION_LIMIT} documents for this interview.`]);
       return;
     }
     setUploadErrors([]);
     for (const file of files) {
       if (!mounted.current) break;
-      setUploading(file.name);
+      setUploading({ name: file.name, replaces });
       try {
-        const doc = await api.uploadDocument("interview_document", file, { application_id: applicationId, label: middleTruncate(file.name, 200) });
+        const label = middleTruncate(file.name, 200);
+        const doc = await api.uploadDocument("interview_document", file, {
+          application_id: original ? documentApplication(original) : applicationId,
+          label, ...(replaces && { replace_document_id: replaces }),
+        });
         if (!mounted.current) break;
         readVersion.current++;
-        setDocuments(current => [{ ...doc, label: doc.label || file.name }, ...current.filter(item => item.id !== doc.id)]);
-        select([...selection.current, doc.id]);
+        if (replaces) {
+          setDocuments(current => current.map(item => item.id === replaces
+            ? { ...item, replacement_status: "ingesting", replacement_label: label } : item));
+        } else {
+          setDocuments(current => [{ ...doc, label: doc.label || file.name }, ...current.filter(item => item.id !== doc.id)]);
+          select([...selection.current, doc.id]);
+        }
       } catch (error) {
         if (mounted.current) setUploadErrors(previous => [...previous, `${file.name} — ${error}`]);
       }
     }
     if (mounted.current) {
-      setUploading("");
+      setUploading(null);
       void load(POLL_READ);
     }
   };
+  const replacement = useReplacementPicker(INTERVIEW_DOCUMENT_ACCEPT, (id, file) => {
+    const original = documents.find(doc => doc.id === id);
+    if (original) void upload([file], original);
+  });
 
   const remove = async () => {
     if (!deleting) return;
@@ -158,11 +173,12 @@ export function InterviewDocuments({ applicationId, selectedIds, onSelectionChan
             e.target.value = "";
             void upload(files);
           }} />
-        <Button ref={addButton} className="call-row-action" size="sm" aria-label="Add documents" loading={Boolean(uploading)} disabled={disabled}
+        {replacement.input}
+        <Button ref={addButton} className="call-row-action" size="sm" aria-label="Add documents" loading={adding} disabled={locked}
           onClick={() => { close(); input.current?.click(); }}>Add</Button>
       </div>
       <p className="call-row-hint">Word (.doc or .docx), text-based PDF (up to 25 pages), Markdown or plain text.</p>
-      {uploading && <p className="call-row-hint" role="status">Uploading {uploading}…</p>}
+      {uploading && <p className="call-row-hint" role="status">Uploading {uploading.name}…</p>}
       {chosen.some(doc => doc.status !== "ingested") && <p className="call-row-hint" role="status">{chosen.filter(doc => doc.status !== "ingested").map(doc => `${doc.label || "Untitled document"} · ${statusLabels[doc.status]}`).join(", ")}</p>}
       {present && createPortal(<div ref={panel} data-rd-open={open} inert={!open || undefined} aria-hidden={!open || undefined} role="dialog" aria-label="Saved materials" id={pickerId + "-materials"}
         className="call-popover interview-materials-picker" style={position} onKeyDown={event => {
@@ -188,7 +204,18 @@ export function InterviewDocuments({ applicationId, selectedIds, onSelectionChan
                   hint={applicationId ? (documentApplication(doc) ? "This application" : "General") : undefined}
                   onChange={checked => select(checked ? [...selection.current, doc.id] : selection.current.filter(id => id !== doc.id))} />
                 <span className={unreadable ? "interview-document-error" : "call-row-hint"}>{statusLabels[doc.status]}</span>
-                <IconButton size="sm" icon={<Icon name="trash" size={15} />} label={`Delete ${name}`} disabled={locked} onClick={() => { close(); setDeleting(doc); }} />
+                <div className="interview-document-actions">
+                  <Button size="sm" variant="ghost" aria-label={`Replace file for ${name}`}
+                    loading={uploading?.replaces === doc.id} disabled={locked}
+                    onClick={() => replacement.open(doc.id)}>Replace file…</Button>
+                  <IconButton size="sm" icon={<Icon name="trash" size={15} />} label={`Delete ${name}`} disabled={locked} onClick={() => { close(); setDeleting(doc); }} />
+                </div>
+                {doc.replacement_status === "ingesting" && <span className="interview-document-replacement call-row-hint" role="status">
+                  Reading replacement {doc.replacement_label || "file"}…
+                </span>}
+                {doc.replacement_status === "failed" && <span className="interview-document-replacement interview-document-error" role="alert">
+                  Couldn’t read {doc.replacement_label || "the replacement"}. Choose Replace file to try again.
+                </span>}
               </li>
             );
           })}

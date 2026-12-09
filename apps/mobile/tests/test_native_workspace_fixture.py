@@ -42,6 +42,37 @@ def test_workspace_mutations_are_scoped_and_readable_in_native_fixture():
         )
         did = document.json()["id"]
         assert client.get(f"{base}/documents/{did}", headers=HEADERS).json()["headings"]
+        source_path = f"{base}/documents/{did}/source"
+        assert client.get(source_path, headers=HEADERS).json() == {"text": "# Fictional notes"}
+        edited = client.post(source_path, headers=HEADERS, content="Revised Ω".encode())
+        assert edited.status_code == 201
+        assert edited.json()["name"] == "notes.md"
+        assert client.post(source_path, headers=HEADERS, content=b"stale").status_code == 404
+        did = edited.json()["id"]
+        assert client.get(f"{base}/documents/{did}/source", headers=HEADERS).json() == {
+            "text": "Revised Ω"
+        }
+        other_name = {
+            **HEADERS,
+            "x-file-name": "another%20file.md",
+            "content-type": "text/markdown",
+        }
+        client.post(f"{base}/documents", headers=other_name, content=b"Other saved document")
+        replace_path = f"{base}/documents/{did}/replace"
+        collision = client.post(replace_path, headers=other_name, content=b"Collision")
+        assert collision.status_code == 409
+        saved = client.get(f"{base}/documents/{did}/source", headers=HEADERS).json()
+        assert saved["text"] == "Revised Ω"
+        renamed = client.post(
+            replace_path,
+            headers={**other_name, "x-file-name": "new%20name.md"},
+            content=b"Replacement",
+        )
+        assert renamed.status_code == 201
+        assert renamed.json()["name"] == "new name.md"
+        assert renamed.json()["replaces"] == did
+        assert client.get(f"{base}/documents/{did}", headers=HEADERS).status_code == 404
+        did = renamed.json()["id"]
         assert client.delete(f"{base}/documents/{did}", headers=HEADERS).status_code == 204
         assert client.get(f"{base}/documents/{did}", headers=HEADERS).status_code == 404
         assert client.delete(base, headers=HEADERS).status_code == 422

@@ -238,22 +238,50 @@ export function afterResumeDeletion(
       }
     : { ...application, versions };
 }
-export function parseDocumentStatuses(
+function documentStatus(value: unknown) {
+  const r = record(value);
+  if (
+    !["uploaded", "ingesting", "ingested", "failed"].includes(String(r.status))
+  )
+    throw new Error("Unrecognized document processing status.");
+  return {
+    id: text(r.id),
+    status: r.status as "uploaded" | "ingesting" | "ingested" | "failed",
+  };
+}
+export function parseDocumentStatuses(value: unknown) {
+  return list(record(value).documents, documentStatus);
+}
+export type InterviewFile = ReturnType<typeof documentStatus> & {
+  name: string;
+  replacementStatus: "ingesting" | "failed" | null;
+  replacementName: string | null;
+};
+export function parseInterviewFiles(
   value: unknown,
-): { id: string; status: "uploaded" | "ingesting" | "ingested" | "failed" }[] {
-  return list(record(value).documents, (value) => {
-    const r = record(value);
-    if (
-      !["uploaded", "ingesting", "ingested", "failed"].includes(
-        String(r.status),
-      )
+  applicationId: string | null,
+): InterviewFile[] {
+  return list(record(value).documents, record)
+    .filter(
+      (file) =>
+        file.kind === "interview_document" &&
+        (file.application_id ?? file.job_id ?? null) === applicationId,
     )
-      throw new Error("Unrecognized document processing status.");
-    return {
-      id: text(r.id),
-      status: r.status as "uploaded" | "ingesting" | "ingested" | "failed",
-    };
-  });
+    .map((file) => {
+      const replacement = file.replacement_status ?? null;
+      if (
+        replacement !== null &&
+        replacement !== "ingesting" &&
+        replacement !== "failed"
+      )
+        throw new Error("Unrecognized file replacement status.");
+      return {
+        ...documentStatus(file),
+        name: nullableText(file.label) || "Untitled document",
+        replacementStatus: replacement,
+        replacementName: nullableText(file.replacement_label),
+      };
+    });
 }
 export function fieldsOf(app: Application): ApplicationFields {
   return {
@@ -371,10 +399,15 @@ export type DocumentFile = {
   bytes: Uint8Array;
 };
 export type DocumentTarget = {
-  kind: "resume" | "job_description";
+  kind: "resume" | "job_description" | "interview_document";
   application_id?: string;
   resume_version_id?: string;
   label?: string;
+  replace_document_id?: string;
+};
+export const WORD_TYPES = {
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 };
 export type DocumentTransfer = {
   documentId: string;
@@ -400,16 +433,22 @@ export async function uploadApplicationDocument(options: {
   progress: (transfer: DocumentTransfer) => void;
 }): Promise<unknown> {
   const { file, request, target, signal } = options;
+  const allowedTypes = ["application/pdf", "text/plain", "text/markdown"];
+  if (target.kind === "interview_document")
+    allowedTypes.push(...Object.values(WORD_TYPES));
+  const binaryInterviewFile =
+    target.kind === "interview_document" &&
+    !file.contentType.startsWith("text/");
+  if (binaryInterviewFile && file.bytes.byteLength > 8 * 1024 * 1024)
+    throw new Error("Choose a Word document or PDF of at most 8 MB.");
   if (
     !file.bytes.byteLength ||
     file.bytes.byteLength > 10 * 1024 * 1024 ||
-    !["application/pdf", "text/plain", "text/markdown"].includes(
-      file.contentType,
-    )
+    !allowedTypes.includes(file.contentType)
   )
     throw new Error("Choose a PDF, text or Markdown file of 1 byte to 10 MB.");
   if (target.label && target.label.length > 200)
-    throw new Error("Resume labels must be at most 200 characters.");
+    throw new Error("File labels must be at most 200 characters.");
   signal.throwIfAborted();
   let transfer = options.pending;
   if (!transfer) {

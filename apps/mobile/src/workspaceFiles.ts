@@ -1,5 +1,6 @@
 import * as DocumentPicker from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
+import { WORD_TYPES } from "./applicationData";
 
 export type WorkspaceFile = {
   name: string;
@@ -8,12 +9,13 @@ export type WorkspaceFile = {
 };
 /** Reads only a file explicitly selected in the system picker. No library-wide access. */
 export async function pickWorkspaceFile(
-  pdf = false,
+  formats: boolean | "interview" = false,
 ): Promise<WorkspaceFile | null> {
+  const types = ["text/plain", "text/markdown"];
+  if (formats) types.push("application/pdf");
+  if (formats === "interview") types.push(...Object.values(WORD_TYPES));
   const picked = await DocumentPicker.getDocumentAsync({
-    type: pdf
-      ? ["text/plain", "text/markdown", "application/pdf"]
-      : ["text/plain", "text/markdown"],
+    type: types,
     multiple: false,
     copyToCacheDirectory: true,
   });
@@ -24,17 +26,21 @@ export async function pickWorkspaceFile(
     if (!file.exists || file.size <= 0 || file.size > 10 * 1024 * 1024)
       throw new Error("Choose a nonempty file of at most 10 MB.");
     const extension = asset.name.split(".").pop()?.toLowerCase();
-    const contentType =
-      extension === "md" || extension === "markdown"
-        ? "text/markdown"
-        : extension === "txt"
-          ? "text/plain"
-          : extension === "pdf" && pdf
-            ? "application/pdf"
-            : null;
-    if (!contentType)
+    const contentTypes: Record<string, string> = {
+      md: "text/markdown",
+      markdown: "text/markdown",
+      txt: "text/plain",
+      pdf: "application/pdf",
+      ...WORD_TYPES,
+    };
+    const contentType = contentTypes[extension ?? ""];
+    if (!types.includes(contentType))
       throw new Error(
-        pdf ? "Choose a .txt, .md or .pdf file." : "Choose a .txt or .md file.",
+        formats === "interview"
+          ? "Choose a Word, PDF, Markdown or plain text file."
+          : formats
+            ? "Choose a .txt, .md or .pdf file."
+            : "Choose a .txt or .md file.",
       );
     const bytes = await file.bytes();
     if (!bytes.byteLength || bytes.byteLength > 10 * 1024 * 1024)

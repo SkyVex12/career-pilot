@@ -489,12 +489,20 @@ async def employer_status(
             "select id,status from app.work_logs where employer_id=$1", employer_id
         )
         documents = await conn.fetch(
-            "select id,status from app.company_documents where employer_id=$1", employer_id
+            "select id,status,work_log_id from app.company_documents where employer_id=$1",
+            employer_id,
         )
     return {
         "revision": rev,
         "work_logs": [{"id": str(r["id"]), "status": r["status"]} for r in logs],
-        "documents": [{"id": str(r["id"]), "status": r["status"]} for r in documents],
+        "documents": [
+            {
+                "id": str(r["id"]),
+                "status": r["status"],
+                "work_log_id": str(r["work_log_id"]) if r["work_log_id"] else None,
+            }
+            for r in documents
+        ],
         "pending": any(r["status"] in ("saved", "extracting") for r in logs)
         or any(r["status"] in ("uploaded", "ingesting") for r in documents),
     }
@@ -799,6 +807,107 @@ async def upload_document(
         return await store_knowledge_document(svc, conn, user, employer_id, upload, kind, name)
 
 
+async def knowledge_document_row(conn: Conn, employer_id: UUID, document_id: UUID) -> Any:
+    row = await conn.fetchrow(
+        "select id, name_enc, key_version, content_type, s3_key, sha256, status "
+        "from app.company_documents where id=$1 and employer_id=$2 and work_log_id is null",
+        document_id,
+        employer_id,
+    )
+    if row is None:
+        raise HTTPException(404, "No such company document.")
+    if row["content_type"] not in KNOWLEDGE_TYPES:
+        raise HTTPException(415, "Only Markdown and plain text company documents can be read.")
+    return row
+
+
+async def knowledge_document_text(svc: Services, conn: Conn, user: Principal, row: Any) -> str:
+    sealed = await svc.store.get(row["s3_key"])
+    if sealed is None:
+        raise HTTPException(409, "The original file is unavailable.")
+    body = await svc.crypto.decrypt_bytes(
+        conn, user.user_id, "company_documents", str(row["id"]), sealed, row["key_version"]
+    )
+    if hashlib.sha256(body).hexdigest() != row["sha256"]:
+        raise HTTPException(409, "The original file differs from the stored document.")
+    return body.decode("utf-8")
+
+
+@router.get("/employers/{employer_id}/documents/{document_id}/source")
+async def get_document_source(
+    employer_id: UUID, document_id: UUID, response: Response, svc: SvcDep, user: UserDep
+) -> dict[str, str]:
+    async with svc.tx(user) as conn:
+        row = await knowledge_document_row(conn, employer_id, document_id)
+        source = await knowledge_document_text(svc, conn, user, row)
+    response.headers["Cache-Control"] = "no-store"
+    return {"text": source}
+
+
+@router.post("/employers/{employer_id}/documents/{document_id}/source", status_code=201)
+async def edit_document_source(
+    employer_id: UUID, document_id: UUID, request: Request, svc: SvcDep, user: UserDep
+) -> dict[str, Any]:
+    # The edit supplies UTF-8 bytes. The existing revision owns the filename and type.
+    upload, _, _ = await _read_upload(request, svc, "text/plain", None)
+    async with svc.tx(user) as conn:
+        await _require_employer(conn, employer_id, write=True)
+        row = await knowledge_document_row(conn, employer_id, document_id)
+        name = await company_document_name(svc, conn, user, row)
+        return await store_knowledge_document(
+            svc, conn, user, employer_id, upload, row["content_type"], name, replace=document_id
+        )
+
+
+@router.post("/employers/{employer_id}/documents/{document_id}/replace", status_code=201)
+async def replace_document_file(
+    employer_id: UUID,
+    document_id: UUID,
+    request: Request,
+    svc: SvcDep,
+    user: UserDep,
+    content_type: Annotated[str | None, Header()] = None,
+    x_file_name: Annotated[str | None, Header()] = None,
+) -> dict[str, Any]:
+    upload, kind, name = await _read_upload(request, svc, content_type, x_file_name)
+    if kind not in KNOWLEDGE_TYPES:
+        raise HTTPException(415, "Markdown and text files only for now (.md, .txt)")
+    async with svc.tx(user) as conn:
+        await _require_employer(conn, employer_id, write=True)
+        # Same-name uploads can produce several revisions before indexing catches up.
+        # Resolve the family from either row so an old failed attempt cannot block retry.
+        revisions = await conn.fetch(
+            "with recursive family(id, replaces, status) as ("
+            " select id, replaces, status from app.company_documents where employer_id=$1"
+            " and id=$2 and work_log_id is null union"
+            " select d.id, d.replaces, d.status from app.company_documents d join family f"
+            " on d.replaces=f.id or d.id=f.replaces"
+            " where d.employer_id=$1 and d.work_log_id is null"
+            ") select id, replaces, status from family",
+            employer_id,
+            document_id,
+        )
+        if not revisions:
+            raise HTTPException(404, "No such company document.")
+        ids = {row["id"] for row in revisions}
+        original = next(row["id"] for row in revisions if row["replaces"] not in ids)
+        successors = [row for row in revisions if row["id"] != original]
+        if any(row["status"] != "failed" for row in successors):
+            raise HTTPException(409, "A replacement is already in progress. Refresh the file list.")
+        named = await _same_name(svc, conn, user, employer_id, name)
+        if named is not None and named not in ids:
+            raise HTTPException(409, "Another company document already uses this filename.")
+        if successors:
+            await conn.execute(
+                "delete from app.company_documents where employer_id=$1 and id=any($2::uuid[])",
+                employer_id,
+                [row["id"] for row in successors],
+            )
+        return await _stage_knowledge_document(
+            svc, conn, user, employer_id, upload, kind, name, original
+        )
+
+
 async def store_knowledge_document(
     svc: Services,
     conn: Conn,
@@ -815,8 +924,33 @@ async def store_knowledge_document(
     older = await _same_name(svc, conn, user, employer_id, name)
     if replace != "latest" and older != replace:
         raise HTTPException(
-            409, "The document for this filename changed. Read work context before replacing it."
+            409, "This document has a newer version. Open the latest version before saving."
         )
+    if older is not None and await conn.fetchval(
+        "select exists(select 1 from app.company_documents where employer_id=$1 and "
+        "(replaces=$2 or ($3 and id=$2 and replaces is not null and status='ingesting')))",
+        employer_id,
+        older,
+        replace != "latest",
+    ):
+        raise HTTPException(409, "This document has a newer version. Open the latest version.")
+    return await _stage_knowledge_document(
+        svc, conn, user, employer_id, upload, kind, name, older, storage_id=storage_id
+    )
+
+
+async def _stage_knowledge_document(
+    svc: Services,
+    conn: Conn,
+    user: Principal,
+    employer_id: UUID,
+    upload: bytes,
+    kind: str,
+    name: str,
+    older: UUID | None,
+    *,
+    storage_id: UUID | None = None,
+) -> dict[str, Any]:
     doc = await _store_document(
         svc, conn, user, employer_id, upload, kind, name, None, storage_id=storage_id
     )
@@ -870,6 +1004,7 @@ async def delete_document(
     """Delete a document or an attachment. A document's sections go with it, and so do its
     facts, except those the user edited; an attachment's log is extracted again without it."""
     async with svc.tx(user) as conn:
+        await _require_employer(conn, employer_id, write=True)
         row = await conn.fetchrow(
             "delete from app.company_documents where id = $1 and employer_id = $2"
             " returning s3_key, work_log_id",

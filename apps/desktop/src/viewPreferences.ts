@@ -1,3 +1,5 @@
+import { readingColor, type ReadingColor } from "../../mobile/shared/readingColors";
+export { READING_COLORS } from "../../mobile/shared/readingColors";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { AnswerStyle, ResponseLength } from "@copilot/protocol";
 import { api } from "./api";
@@ -36,6 +38,34 @@ export function useViewPrefs() {
   return { textScale, layout, stepText, setLayout };
 }
 export type ViewPrefs = ReturnType<typeof useViewPrefs>;
+
+const TEXT_COLOR_KEY = "overlay.answerTextColor";
+const HIGHLIGHT_KEY = "overlay.answerHighlight";
+const CONTRAST_KEY = "overlay.highContrast";
+
+function loadReadingColor(key: string): ReadingColor {
+  try {
+    return readingColor(localStorage.getItem(key));
+  } catch { return "theme"; }
+}
+const loadTextColor = () => loadReadingColor(TEXT_COLOR_KEY);
+const loadHighlight = () => loadReadingColor(HIGHLIGHT_KEY);
+function loadHighContrast() {
+  try { return localStorage.getItem(CONTRAST_KEY) === "true"; } catch { return false; }
+}
+
+export function useAnswerAppearance() {
+  const text = useSyncExternalStore(subscribe, loadTextColor);
+  const highlight = useSyncExternalStore(subscribe, loadHighlight);
+  const contrast = useSyncExternalStore(subscribe, loadHighContrast);
+  return {
+    text, highlight, contrast,
+    setText: (color: ReadingColor) => savePref(TEXT_COLOR_KEY, color),
+    setHighlight: (color: ReadingColor) => savePref(HIGHLIGHT_KEY, color),
+    setContrast: (on: boolean) => savePref(CONTRAST_KEY, String(on)),
+    attributes: { "data-answer-text": text, "data-answer-highlight": highlight, "data-high-contrast": contrast || undefined },
+  };
+}
 
 function loadAnswerStyle(): AnswerStyle {
   try { return localStorage.getItem(ANSWER_STYLE_KEY) === "paragraph" ? "paragraph" : "bullets"; }

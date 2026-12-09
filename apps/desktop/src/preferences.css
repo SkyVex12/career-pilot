@@ -46,8 +46,8 @@
   & .prefs-compact-value { display:inline-flex; align-items:center; gap:9px; }
 }
 
-#root .desktop-workspace[data-design] .prefs-workspace .prefs-appearance {
-  & .settings-field { display:block; }
+#root .desktop-workspace[data-design] .prefs-workspace .prefs-appearance .prefs-theme {
+  display:block;
   & .ui-field-control { margin-block-start:8px; width:100%; }
   & .ui-segmented { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; width:100%; max-width:580px; padding:0; margin:0; border:0; border-radius:0; background:transparent; box-shadow:none; }
   & .ui-segment { display:block; min-width:0; height:auto; padding:5px; border:1px solid var(--border); border-radius:7px; background:var(--surface); color:var(--text-2); box-shadow:none; }
