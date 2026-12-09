@@ -22,6 +22,7 @@ import { useGuestInvitations } from "./GuestInvitations";
 import { VOICE_OFF, onVoiceStatus, voiceCommand, type VoiceStatus } from "./voice";
 import { MODE_LABEL } from "./calls";
 import { GuestScreenView, HostScreenSection, STOP_CONTROL_KEY } from "./screenui";
+import { HostReturnControls, HelperReturnControls } from "./returnScreenUI";
 import type { SentNote, SessionView } from "./session";
 import { Banner, Button, IconButton, Input, MenuList, Select, Switch, cx, type MenuItem } from "./ui";
 
@@ -181,7 +182,7 @@ export const PERMS: { cap: string; label: string; icon: string; title: string; n
   },
 ];
 
-type Media = { voice: boolean; screen: boolean };
+type Media = { voice: boolean; screen: boolean; screenReturn?: boolean };
 
 /** The capabilities among `caps` this server can grant. */
 function grantable(caps: string[], media: Media): string[] {
@@ -326,7 +327,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
     rest.seatsOf(sid).then(
       (r) => {
         if (disposed) return;
-        setMedia({ voice: r.voice === true, screen: r.screen === true });
+        setMedia({ voice: r.voice === true, screen: r.screen === true, screenReturn: r.screen_return === true });
         setMediaReady(true);
         if (scope) learnGuestNames(scope, r.seats);
       },
@@ -478,6 +479,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
 
       <div className="ha-sharing">
         <HostScreenSection s={s} />
+        {media.screenReturn && <HostReturnControls s={s} />}
         {activeSeats.some(seat => seat.status === "admitted") && <div className="ha-session-sharing">
           <Icon name="document" size={17} />
           <Switch label="Share transcript and answers" checked={s.sharing} disabled={busy}
@@ -571,6 +573,7 @@ export function Watching({ s, dispatch }: { s: SessionView; dispatch: Dispatcher
     {!seat.hostConnected && <Banner tone="warning">{seat.hostName} is reconnecting.</Banner>}
     {!seat.sharing && <Banner tone="warning">{seat.hostName} paused the session transcript and answers.</Banner>}
     <GuestScreenView s={s} window="main" />
+    <HelperReturnControls host={seat.hostName} />
     <section className="assistant-communication" aria-label={`Private communication with ${seat.hostName}`}><div className="assistant-communication-head"><span><Icon name="shield" size={14} />Only {seat.hostName} hears you and sees your notes</span><GuestTalk s={s} /></div><GuestNoteBox s={s} dispatch={dispatch} /></section>
   </div>;
 }
