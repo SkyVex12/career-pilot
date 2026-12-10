@@ -8,7 +8,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    E_FAIL, ERROR_NO_MORE_FILES, ERROR_RETRY, FILETIME, HANDLE, PROPERTYKEY, S_FALSE, S_OK, WAIT_TIMEOUT,
+    E_FAIL, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_FOUND, ERROR_RETRY, FILETIME, HANDLE,
+    PROPERTYKEY, S_FALSE, S_OK, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
@@ -462,6 +463,20 @@ fn session_id(pid: u32) -> Result<u32> {
     Ok(session)
 }
 
+// Windows can still label a former PID's audio session active. Keep explicit
+// process-not-found results distinct from a live renderer with inaccessible identity.
+fn allow_gone_pid<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(error)
+            if error.code() == ERROR_INVALID_PARAMETER.to_hresult()
+                || error.code() == ERROR_NOT_FOUND.to_hresult() =>
+        {
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct SelectedProcess {
     pub(super) pid: u32,
@@ -470,14 +485,26 @@ pub(super) struct SelectedProcess {
 }
 
 impl SelectedProcess {
-    fn pin(pid: u32) -> Result<Self> {
-        let handle = OwnedHandle(unsafe {
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid)?
-        });
+    fn pin(pid: u32) -> Result<Option<Self>> {
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        let Some(handle) = allow_gone_pid(unsafe { OpenProcess(rights, false, pid) })? else {
+            return Ok(None);
+        };
+        let handle = Rc::new(OwnedHandle(handle));
         let birth = born(handle.0)?;
-        let selected = Self { pid, handle: Rc::new(handle), birth };
-        selected.validate()?;
-        Ok(selected)
+        let selected = Self { pid, handle, birth };
+        Ok(allow_gone_pid(selected.validate())?.map(|()| selected))
+    }
+
+    fn in_session(pid: u32, session: u32) -> Result<Option<Self>> {
+        let Some(selected) = Self::pin(pid)? else {
+            return Ok(None);
+        };
+        match allow_gone_pid(session_id(pid))? {
+            Some(id) if id == session => Ok(Some(selected)),
+            None => Ok(None),
+            Some(_) => Err(Error::new(E_FAIL, UNKNOWN)),
+        }
     }
 
     pub(super) fn same_instance(&self, other: &Self) -> bool {
@@ -485,10 +512,12 @@ impl SelectedProcess {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        if unsafe { WaitForSingleObject(self.handle.0, 0) } != WAIT_TIMEOUT {
-            return Err(Error::new(E_FAIL, GONE));
+        match unsafe { WaitForSingleObject(self.handle.0, 0) } {
+            WAIT_TIMEOUT => Ok(()),
+            WAIT_OBJECT_0 => Err(Error::new(ERROR_NOT_FOUND.to_hresult(), GONE)),
+            WAIT_FAILED => Err(Error::from_thread()),
+            _ => Err(Error::new(E_FAIL, UNKNOWN)),
         }
-        Ok(())
     }
 }
 
@@ -619,13 +648,19 @@ fn select_processes(owners: &Owners) -> Result<BTreeMap<u32, SelectedProcess>> {
         if pid == own {
             continue;
         }
-        if pid > 4
-            && session_id(pid).ok() == Some(session)
-            && let Ok(process) = SelectedProcess::pin(pid)
-        {
-            pinned.insert(pid, process);
-        } else if active {
-            unidentified.push(pid);
+        if pid <= 4 {
+            if active {
+                unidentified.push(pid);
+            }
+            continue;
+        }
+        match SelectedProcess::in_session(pid, session) {
+            Ok(Some(process)) => {
+                pinned.insert(pid, process);
+            }
+            Ok(None) => (),
+            Err(_) if active => unidentified.push(pid),
+            Err(_) => (),
         }
     }
     if pinned.is_empty() && unidentified.is_empty() {
@@ -633,6 +668,17 @@ fn select_processes(owners: &Owners) -> Result<BTreeMap<u32, SelectedProcess>> {
     }
     // One ancestry snapshot for all candidates. Steady-state checks reuse these
     // handles until session membership/activity or a process lifetime changes.
+    let mut elsewhere = owners.elsewhere.clone();
+    let mut off_output_processes = Vec::new();
+    for &pid in &owners.elsewhere {
+        match SelectedProcess::pin(pid) {
+            Ok(Some(process)) => off_output_processes.push(process),
+            Ok(None) => {
+                elsewhere.remove(&pid);
+            }
+            Err(_) => (), // Keep unknown owners in the exclusion checks.
+        }
+    }
     let mut tree = ProcessTree::snapshot()?;
     for pid in unidentified {
         if tree.parents.contains_key(&pid) {
@@ -640,7 +686,7 @@ fn select_processes(owners: &Owners) -> Result<BTreeMap<u32, SelectedProcess>> {
         }
     }
     tree.births.insert(own, Some(born(unsafe { GetCurrentProcess() })?));
-    for proc in pinned.values() {
+    for proc in pinned.values().chain(off_output_processes.iter()) {
         tree.births.insert(proc.pid, Some(proc.birth));
     }
     for (&pid, &active) in &owners.selected {
@@ -665,7 +711,7 @@ fn select_processes(owners: &Owners) -> Result<BTreeMap<u32, SelectedProcess>> {
                 continue;
             }
         }
-        if !tree.permitted(pid, active, &owners.elsewhere)? {
+        if !tree.permitted(pid, active, &elsewhere)? {
             pinned.remove(&pid);
         }
     }
@@ -702,6 +748,28 @@ mod tests {
         assert!(selected.is_empty());
         let launcher = Owners { selected: [(parent, true)].into(), ..Owners::default() };
         assert_eq!(select_processes(&launcher).err().unwrap().code(), ERROR_RETRY.to_hresult());
+    }
+
+    #[test]
+    fn an_exited_renderer_is_ignored_while_its_pid_is_still_pinned() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let pin = SelectedProcess::pin(pid).unwrap().unwrap();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(pin.validate().unwrap_err().code(), ERROR_NOT_FOUND.to_hresult());
+        assert!(SelectedProcess::pin(pid).unwrap().is_none());
+        let active = Owners { selected: [(pid, true)].into(), elsewhere: [pid].into() };
+        assert!(select_processes(&active).unwrap().is_empty());
+        assert!(allow_gone_pid::<()>(Err(ERROR_INVALID_PARAMETER.to_hresult().into())).unwrap().is_none());
+        let denied = windows::Win32::Foundation::E_ACCESSDENIED;
+        assert_eq!(allow_gone_pid::<()>(Err(denied.into())).unwrap_err().code(), denied);
     }
 
     #[test]

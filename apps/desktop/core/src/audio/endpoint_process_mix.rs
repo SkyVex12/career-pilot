@@ -56,6 +56,7 @@ impl MeetingMix {
         if mix.inputs.is_empty() && mix.sole.is_none() {
             drop(Stream::open(std::process::id(), PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)?);
         }
+        mix.next_tick = Instant::now() + TICK;
         Ok(mix)
     }
 
@@ -150,8 +151,16 @@ impl MeetingMix {
         }
         let now = Instant::now();
         if now.saturating_duration_since(self.next_tick) > Duration::from_millis(250) {
-            // On resume, rebuild from current sessions instead of playing a stale backlog.
-            self.clear();
+            // Reset the clock after a scheduling stall. Reopening otherwise valid streams
+            // can take longer than this window and cause repeated silence under load.
+            self.pending.clear();
+            if let Some(stream) = &mut self.sole {
+                stream.fifo.clear();
+            }
+            for input in self.inputs.values_mut() {
+                input.stream.fifo.clear();
+            }
+            self.next_tick = now + TICK;
             self.next_check = now;
             return Ok(());
         }

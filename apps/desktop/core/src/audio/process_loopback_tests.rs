@@ -43,12 +43,14 @@ struct TonePeaks {
     coruby: f32,
     other: f32,
     diverted: f32,
+    packets: usize,
     windows: usize,
 }
 
 impl TonePeaks {
     fn push(&mut self, packet: Packet) {
         let Packet::Them(samples) = packet else { panic!("unexpected microphone packet") };
+        self.packets += 1;
         self.pending.extend(samples);
         let length = SAMPLE_RATE as usize / 10;
         while self.pending.len() >= length {
@@ -144,11 +146,23 @@ fn collect(
     filtered: &std::sync::mpsc::Receiver<Packet>,
     selected: &std::sync::mpsc::Receiver<Packet>,
     other: &std::sync::mpsc::Receiver<Packet>,
+    isolation: &Isolation,
     duration: Duration,
 ) -> [TonePeaks; 3] {
     let mut peaks: [TonePeaks; 3] = Default::default();
-    let until = Instant::now() + duration;
-    while Instant::now() < until {
+    let start = Instant::now();
+    let mut revision = None;
+    while start.elapsed() < duration {
+        let current = isolation.revision();
+        if revision != Some(current) {
+            eprintln!(
+                "After {} ms: isolation revision {current}, {:?}, needs fallback {}",
+                start.elapsed().as_millis(),
+                isolation.status(),
+                isolation.needs_fallback()
+            );
+            revision = Some(current);
+        }
         for (receiver, result) in [filtered, selected, other].into_iter().zip(&mut peaks) {
             for packet in receiver.try_iter() {
                 result.push(packet);
@@ -156,6 +170,14 @@ fn collect(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    eprintln!(
+        "{} ms: filtered {} packets ({} windows), selected {} packets, other {} packets",
+        start.elapsed().as_millis(),
+        peaks[0].packets,
+        peaks[0].windows,
+        peaks[1].packets,
+        peaks[2].packets
+    );
     peaks
 }
 
@@ -172,9 +194,10 @@ fn measure_multiple_outputs(id: String, other_id: String) {
     let _selected_reference = open(&selected, true, selected_tx, Arc::new(Mutex::new(None))).unwrap();
     let _other_reference = open(&other, true, other_tx, Arc::new(Mutex::new(None))).unwrap();
     let _local = play(&selected, CORUBY);
+    let measure = |duration| collect(&filtered_rx, &selected_rx, &other_rx, &isolation, duration);
 
     for round in 1..=2 {
-        let [quiet, selected, other] = collect(&filtered_rx, &selected_rx, &other_rx, Duration::from_secs(1));
+        let [quiet, selected, other] = measure(Duration::from_secs(1));
         assert!(selected.coruby > 0.0001, "CoRuby never reached the selected endpoint");
         assert!(other.other > 0.0001, "unrelated process never reached the other endpoint");
         assert!(selected.other < selected.coruby * 0.04, "test playback routes are mixed");
@@ -186,8 +209,7 @@ fn measure_multiple_outputs(id: String, other_id: String) {
 
         println!("{START_MEETING}");
         std::io::stdout().flush().unwrap();
-        let [filtered, selected, other] =
-            collect(&filtered_rx, &selected_rx, &other_rx, Duration::from_secs(3));
+        let [filtered, selected, other] = measure(Duration::from_secs(3));
         println!(
             "Round {round}: endpoint interviewer {:.5}, CoRuby {:.5}; other endpoint {:.5}; captured interviewer {:.5}, CoRuby {:.5}, other {:.5}",
             selected.interviewer,
@@ -197,7 +219,14 @@ fn measure_multiple_outputs(id: String, other_id: String) {
             filtered.coruby,
             filtered.other
         );
-        assert!(selected.windows >= 8 && filtered.windows >= 8);
+        assert!(
+            selected.windows >= 8 && filtered.windows >= 8,
+            "selected windows {}, filtered windows {}, route {:?}, needs fallback {}",
+            selected.windows,
+            filtered.windows,
+            isolation.status(),
+            isolation.needs_fallback()
+        );
         assert!(selected.interviewer > 0.0001 && selected.coruby > 0.0001 && other.other > 0.0001);
         assert!(filtered.interviewer > selected.interviewer * 0.1, "lost the interviewer");
         assert!(filtered.coruby < filtered.interviewer * 0.04, "CoRuby reached transcription");
@@ -212,8 +241,7 @@ fn measure_multiple_outputs(id: String, other_id: String) {
             // begins rendering a second stream elsewhere, its packets lose their scope.
             println!("{OPEN_SECOND_ROUTE}");
             std::io::stdout().flush().unwrap();
-            let [filtered, selected, other] =
-                collect(&filtered_rx, &selected_rx, &other_rx, Duration::from_secs(2));
+            let [filtered, selected, other] = measure(Duration::from_secs(2));
             println!("Interviewer's second output {:.5}, captured {:.5}", other.diverted, filtered.diverted);
             assert!(selected.interviewer > 0.0001 && other.diverted > 0.0001);
             assert!(filtered.diverted < other.diverted * 0.04, "other output leaked during the route change");
@@ -221,7 +249,7 @@ fn measure_multiple_outputs(id: String, other_id: String) {
         println!("{END_MEETING}");
         std::io::stdout().flush().unwrap();
         // Drain the packet in flight at process exit before measuring the idle interval.
-        collect(&filtered_rx, &selected_rx, &other_rx, Duration::from_millis(650));
+        measure(Duration::from_millis(650));
     }
 }
 
@@ -234,6 +262,11 @@ fn concurrent_outputs_automatically_isolate_selected_endpoint() {
     let selected = std::env::var(DEVICE).expect("set CORUBY_TEST_OUTPUT");
     let other = std::env::var("CORUBY_TEST_OTHER_OUTPUT").expect("set CORUBY_TEST_OTHER_OUTPUT");
     assert_ne!(selected, other);
+    eprintln!(
+        "Test role {} PID {}",
+        std::env::var(MULTI_ROLE).as_deref().unwrap_or("coordinator"),
+        std::process::id()
+    );
     match std::env::var(MULTI_ROLE).as_deref() {
         Ok("CoRuby") => return measure_multiple_outputs(selected, other),
         Ok(role @ ("interviewer" | "other")) => {
