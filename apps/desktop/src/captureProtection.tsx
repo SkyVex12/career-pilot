@@ -13,7 +13,7 @@ export interface CaptureExclusionStatus {
   reason: "off" | "stealth" | "screenshot";
 }
 
-/** The saved preference is distinct from Windows actually applying capture exclusion. */
+/** Show the native window's capture status alongside the saved preference. */
 export function CaptureProtectionStatus({ active, enabled }: { active: boolean; enabled: boolean | null }) {
   const [status, setStatus] = useState<Record<string, CaptureExclusionStatus>>({});
   useEffect(() => {
@@ -37,7 +37,9 @@ export function CaptureProtectionStatus({ active, enabled }: { active: boolean; 
   const statuses = Object.values(status);
   const failed = statuses.find(s => s.error || (s.effective !== null && s.requested !== s.effective));
   if (failed) return <p className="capture-status-note is-error" role="alert">
-    {failed.requested ? "Windows could not hide this app from capture." : "Windows could not restore capture visibility."} {failed.error || "Try the setting again."}
+    {failed.error || (failed.requested
+      ? "CoRuby couldn’t verify that this window is hidden from capture."
+      : "CoRuby couldn’t verify that other apps can capture this window.")}
   </p>;
   return null;
 }

@@ -3,12 +3,15 @@
 // Actual receiver-side meeting tests are required before claiming compatibility.
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <stdint.h>
 #include <string.h>
 
 static char CopilotCaptureMaskKey;
+static char PrivateViewerKey;
+static BOOL private_viewer_sharing_matches(NSWindow *viewer, NSWindowSharingType requested);
 
 @interface CopilotCaptureMask : NSObject
 @property (weak) NSWindow *window;
@@ -141,6 +144,9 @@ static char CopilotCaptureMaskKey;
             // Recover usability, not a false guarantee of capture protection.
             NSLog(@"Copilot: experimental capture mask failed (%@); restoring visible content. Stop screen sharing and retry Stealth mode.", renderError);
             [self remove];
+            if (objc_getAssociatedObject(window, &PrivateViewerKey) &&
+                !private_viewer_sharing_matches(window, NSWindowSharingNone))
+                [window orderOut:nil];
             return;
         }
     }
@@ -194,4 +200,112 @@ int32_t copilot_capture_mask_set(void *handle, uint8_t enabled) {
     if (![mask install:window]) return -2;
     objc_setAssociatedObject(window, &CopilotCaptureMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return 0;
+}
+
+// A minimized window's default Dock tile reproduces the window contents. Give
+// this window its own static icon before it can show or receive private video.
+static void set_private_viewer_dock_tile(NSWindow *viewer) {
+    NSDockTile *tile = viewer.dockTile;
+    NSImage *icon = NSApp.applicationIconImage ?: [NSImage imageNamed:NSImageNameApplicationIcon];
+    if ([tile.contentView isKindOfClass:NSImageView.class] && ((NSImageView *)tile.contentView).image == icon)
+        return;
+    NSImageView *image = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, tile.size.width, tile.size.height)];
+    image.image = icon;
+    image.imageScaling = NSImageScaleProportionallyUpOrDown;
+    image.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    tile.contentView = image;
+    [tile display];
+}
+
+// A restricted window can disappear from this list. A missing record or one
+// without a sharing field is unknown, never a positive read-only confirmation.
+static NSNumber *private_viewer_server_sharing(NSWindow *viewer) {
+    NSInteger windowNumber = viewer.windowNumber;
+    if (windowNumber <= 0) return nil;
+    NSArray *info = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,
+                                                                 (CGWindowID)windowNumber));
+    NSDictionary *entry = info.firstObject;
+    NSNumber *number = entry[(__bridge NSString *)kCGWindowNumber];
+    NSNumber *pid = entry[(__bridge NSString *)kCGWindowOwnerPID];
+    if (number.integerValue != windowNumber || pid.intValue != NSProcessInfo.processInfo.processIdentifier)
+        return nil;
+    return entry[(__bridge NSString *)kCGWindowSharingState];
+}
+
+static BOOL private_viewer_sharing_matches(NSWindow *viewer, NSWindowSharingType requested) {
+    NSNumber *observed = private_viewer_server_sharing(viewer);
+    if (observed) return observed.unsignedIntegerValue == (NSUInteger)requested;
+    return viewer.sharingType == requested;
+}
+
+static int32_t private_viewer_visibility_status(NSWindow *viewer, BOOL stealth, BOOL mask) {
+    NSWindowSharingType sharing = stealth ? NSWindowSharingNone : NSWindowSharingReadOnly;
+    if (private_viewer_sharing_matches(viewer, sharing)) return 0;
+    [CATransaction flush];
+    if (private_viewer_sharing_matches(viewer, sharing)) return 0;
+    if (stealth && !mask) {
+        [viewer orderOut:nil];
+        return -2;
+    }
+    // 1: release unconfirmed. 2: AV mask installed but legacy flag unconfirmed.
+    return stealth ? 2 : 1;
+}
+
+// A null opener rechecks protection for a token request or settings change. Only
+// the explicit Open action may change Spaces, raise the viewer or take focus.
+int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t stealth, uint8_t useExperimentalMask) {
+    if (![NSThread isMainThread] || !handle || handle == openerHandle) return -1;
+    NSWindow *viewer = (__bridge NSWindow *)handle;
+    objc_setAssociatedObject(viewer, &PrivateViewerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    set_private_viewer_dock_tile(viewer);
+    NSWindowSharingType sharing = stealth ? NSWindowSharingNone : NSWindowSharingReadOnly;
+    // After switching None -> ReadOnly, AppKit can continue to return None
+    // even when WindowServer reports ReadOnly. Write on every transition,
+    // including re-enabling protection after that stale readback.
+    viewer.sharingType = sharing;
+    // CoRuby's sharing, recording and screenshot paths independently exclude
+    // this process using their SCContentFilter.
+    BOOL mask = stealth && useExperimentalMask;
+    if (copilot_capture_mask_set(handle, mask) != 0) return -3;
+    if (mask) {
+        CopilotCaptureMask *installed = objc_getAssociatedObject(viewer, &CopilotCaptureMaskKey);
+        if (!installed.active || !installed.shield.preventsCapture || installed.view.layer.mask != installed.shield)
+            return -3;
+    }
+    if (!mask) {
+        if (!viewer.opaque) viewer.opaque = YES;
+        if (![viewer.backgroundColor isEqual:NSColor.windowBackgroundColor])
+            viewer.backgroundColor = NSColor.windowBackgroundColor;
+    }
+    int32_t visibilityStatus = private_viewer_visibility_status(viewer, stealth, mask);
+    if (!openerHandle || visibilityStatus < 0) return visibilityStatus;
+
+    NSWindow *opener = (__bridge NSWindow *)openerHandle;
+    NSScreen *screen = opener.screen;
+    if (!screen || NSIsEmptyRect(screen.visibleFrame)) return -4;
+    NSRect visible = screen.visibleFrame;
+    BOOL needsPlacement = !viewer.visible || viewer.miniaturized || !viewer.isOnActiveSpace ||
+                          viewer.screen != screen || !NSIntersectsRect(viewer.frame, visible);
+    NSWindowCollectionBehavior behavior = viewer.collectionBehavior;
+    behavior &= ~(NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenPrimary |
+                  NSWindowCollectionBehaviorFullScreenNone);
+    viewer.collectionBehavior = behavior | NSWindowCollectionBehaviorMoveToActiveSpace |
+                                NSWindowCollectionBehaviorFullScreenAuxiliary;
+    if (viewer.miniaturized) [viewer deminiaturize:nil];
+    if (needsPlacement) {
+        NSRect frame = viewer.frame;
+        frame.size.width = MIN(NSWidth(frame), NSWidth(visible));
+        frame.size.height = MIN(NSHeight(frame), NSHeight(visible));
+        frame.origin.x = MAX(NSMinX(visible), MIN(NSMaxX(visible) - NSWidth(frame),
+                             NSMidX(opener.frame) - NSWidth(frame) / 2));
+        frame.origin.y = MAX(NSMinY(visible), MIN(NSMaxY(visible) - NSHeight(frame),
+                             NSMidY(opener.frame) - NSHeight(frame) / 2));
+        [viewer setFrame:frame display:NO];
+    }
+    if (@available(macOS 14.0, *)) [NSApp activate];
+    else [NSApp activateIgnoringOtherApps:YES];
+    [viewer makeKeyAndOrderFront:nil];
+    if (!viewer.visible || !NSIntersectsRect(viewer.frame, visible)) return -5;
+    // A hidden window may have been absent from the WindowServer list earlier.
+    return private_viewer_visibility_status(viewer, stealth, mask);
 }

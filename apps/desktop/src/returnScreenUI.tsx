@@ -6,7 +6,7 @@ import { api, inTauri, onEvent, rest, type ScreenReturnGrant } from "./api";
 import { ReturnPublisher, ReturnViewer, type ReturnState } from "./returnScreen";
 import { SCREEN_QUALITIES, type ScreenQuality } from "./screen";
 import { statsLine, useViewStats } from "./screenui";
-import { isMac } from "./platform";
+import { installWindowDragging } from "./windowDrag";
 import type { SessionView } from "./session";
 import { Banner, Button, Select } from "./ui";
 import { notifyReturnGrant, useScreenReturnGrant } from "./useScreenReturnGrant";
@@ -64,7 +64,7 @@ export function HelperReturnControls({ host }: { host: string }) {
   return <section className="return-controls" aria-label="Share your screen with the host">
     <div><strong>Your screen</strong><p role="status">{state.phase === "live" ? `Sharing with ${host}`
       : state.phase === "reconnecting" ? "Reconnecting your share…" : state.phase === "starting" ? "Starting your share…"
-      : `Only ${host} can see your share.`}</p></div>
+      : `Only ${host} receives your screen in CoRuby. They can include it in another app’s screen share.`}</p></div>
     <Button size="sm" variant={active ? "danger" : "secondary"} onClick={action}>
       {active ? "Stop sharing" : "Share with host"}
     </Button>
@@ -78,7 +78,6 @@ export function HostReturnControls({ s }: { s: SessionView }) {
   const { grant, error, refresh } = useScreenReturnGrant(admitted.length ? sid : null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [width, setWidth] = useState(640);
   if (!sid || !admitted.length || !inTauri) return null;
   const change = async (seatId: string | null) => {
     if (!grant || busy) return;
@@ -97,14 +96,9 @@ export function HostReturnControls({ s }: { s: SessionView }) {
         {admitted.map(seat => <option value={seat.seat_id} key={seat.seat_id}>{seat.name}</option>)}
       </Select>
     </label>
-    {grant?.grant_id && !isMac() && <label>Viewer size
-      <Select aria-label="Private viewer size" value={String(width)} onChange={e => setWidth(Number(e.target.value))}>
-        <option value="480">Compact</option><option value="640">Standard</option><option value="960">Large</option>
-      </Select>
-    </label>}
     {grant?.grant_id && <Button size="sm" onClick={() => {
       setActionError(null);
-      void invoke("open_screen_return_window", { width }).catch(e => setActionError(String(e)));
+      void invoke("open_screen_return_window").catch(e => setActionError(String(e)));
     }}>Open private viewer</Button>}
     {(actionError || error) && <Banner tone="danger">{actionError || error}</Banner>}
   </section>;
@@ -174,6 +168,7 @@ export function PrivateReturnWindow() {
   const { grant, error, refresh } = useScreenReturnGrant(sid);
   useEffect(() => {
     if (!inTauri || getCurrentWindow().label !== "screen-return") return;
+    const stopDragging = installWindowDragging();
     let live = true, version = 0;
     const off = onEvent(({ event }) => {
       if (!live) return;
@@ -191,10 +186,13 @@ export function PrivateReturnWindow() {
       const status = await api.liveStatus();
       if (live && version === current) setSid(status.running ? status.session_id : null);
     }).catch(() => undefined);
-    return () => { live = false; void off.then(stop => stop()).catch(() => undefined); };
+    return () => { live = false; stopDragging(); void off.then(stop => stop()).catch(() => undefined); };
   }, []);
   return <main className="return-view-window">
-    <header><strong>Assistant’s screen</strong><Button size="sm" onClick={() => void getCurrentWindow().close()}>Close viewer</Button></header>
+    <header data-native-drag-region="header">
+      <strong>Assistant’s screen</strong>
+      <Button size="sm" onClick={() => void getCurrentWindow().close()}>Close viewer</Button>
+    </header>
     {sid && grant?.seat_id && grant.grant_id
       ? <SelectedViewer key={grant.grant_id} sid={sid} seatId={grant.seat_id} grantId={grant.grant_id} quality={grant.quality} refresh={refresh} />
       : <div className="return-video-stage"><p role="status">{error || "No assistant is authorized to share."}</p></div>}

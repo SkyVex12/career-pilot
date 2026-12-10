@@ -16,6 +16,7 @@
   color: #f5f6f8;
 }
 .return-view-window > header, .return-view-actions { padding: .5rem .75rem; }
+.return-view-window > header { -webkit-user-select: none; user-select: none; }
 .return-video-stage {
   flex: 1; min-height: 0; display: grid; place-items: center;
   overflow: hidden; background: #101114;

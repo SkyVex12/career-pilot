@@ -96,6 +96,32 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.sha || github.sha }}
+      - name: Open and reopen the protected private viewer on the host display
+        timeout-minutes: 2
+        run: |
+          app="$RUNNER_TEMP/CoRubyViewerCheck.app"
+          mkdir -p "$app/Contents/MacOS"
+          info="$app/Contents/Info.plist"
+          plutil -create xml1 "$info"
+          plutil -insert CFBundleIdentifier -string com.copilot.desktop.viewer-check "$info"
+          plutil -insert CFBundleExecutable -string ViewerCheck "$info"
+          plutil -insert CFBundlePackageType -string APPL "$info"
+          xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 \
+            apps/desktop/scripts/macos-private-viewer-check.m apps/desktop/src-tauri/native/capture_mask.m \
+            -framework AppKit -framework Foundation -framework AVFoundation -framework QuartzCore -framework CoreMedia \
+            -framework CoreVideo -framework CoreGraphics -framework ScreenCaptureKit -o "$app/Contents/MacOS/ViewerCheck"
+          # Launch Services brings the host to the front, as when the user clicks Open.
+          output="$RUNNER_TEMP/viewer-out.log"
+          errors="$RUNNER_TEMP/viewer-err.log"
+          touch "$output" "$errors"
+          open -n --stdout "$output" --stderr "$errors" "$app"
+          # open -W can miss an app that already exited before its kevent wait.
+          for attempt in {1..240}; do
+            if grep -q '^Verified viewer' "$output" || grep -Eq 'Private viewer:|active=[01] visible=' "$errors"; then break; fi
+            sleep 0.25
+          done
+          cat "$output" "$errors"
+          grep -Fqx 'Verified viewer placement, resize, reopen, and Stealth on/off' "$output"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:

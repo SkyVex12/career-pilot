@@ -58,15 +58,14 @@ mod share_packet_tests {
 }
 
 /// Call on the GUI thread after placement and before permitting private video to render.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn protect_return_viewer(window: &tauri::WebviewWindow) -> Result<(), String> {
     if window.label() != "screen-return" {
         return Err("A private viewer requires its own window.".into());
     }
     #[cfg(windows)]
     return privacy::protect(window);
-    #[cfg(target_os = "macos")]
-    return crate::stealth::prepare_private_viewer(window);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     Err("Private screen viewing is unavailable on this platform.".into())
 }
 
