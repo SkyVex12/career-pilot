@@ -19,7 +19,7 @@ def fixture(**options):
     started, released = asyncio.Event(), asyncio.Event()
     decision = {"value": "answer"}
 
-    def detect(text):
+    def detect(text, capture_start_ms):
         detected.append(text)
         future = asyncio.get_running_loop().create_future()
         future.set_result(Detection(decision["value"], "technical"))

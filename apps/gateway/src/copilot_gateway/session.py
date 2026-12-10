@@ -1128,7 +1128,9 @@ class Session:
 
     # TurnHost.
 
-    def detect(self, utterance: str) -> "asyncio.Future[Detection]":
+    def detect(
+        self, utterance: str, capture_start_ms: int | None = None
+    ) -> "asyncio.Future[Detection]":
         duplicate = self._duplicate_question(utterance)
         if duplicate is not None:
             self.log_entry({"kind": "question_duplicate", "question_id": str(duplicate.qid)})
@@ -1136,7 +1138,9 @@ class Session:
             skipped.set_result(Detection("duplicate", duplicate.qtype))
             return skipped
         self._snapshot_question(utterance)
-        transcript = self.conv.recent(self.settings.detector_context_tokens)
+        transcript = self.conv.recent(
+            self.settings.detector_context_tokens, before_ms=capture_start_ms
+        )
         turns = ""
         if self.info.mode in prompts.GROUP_MODES:
             turns = prompts.turn_taking(

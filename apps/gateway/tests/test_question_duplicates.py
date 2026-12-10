@@ -206,6 +206,39 @@ async def test_the_same_short_question_after_a_different_question_is_new(env) ->
         assert len(cards(client)) == 3
 
 
+async def test_project_cards_keep_independent_questions_after_topic_introductions(env) -> None:
+    def project_reply(job: str, req: LLMRequest) -> Reply:
+        if job == "detector":
+            return Reply([json.dumps({"answer": "technical", "source": "project"})])
+        return default_reply(job, req)
+
+    env.providers = [ScriptedProvider("anthropic", project_reply)]
+    first = "Which service owns the Finch connector?"
+    second = "Switching topics. Who owns Marmot retries?"
+    third = "Moving to audit. Which job writes the Drift ledger?"
+    clarifier = "For the canary deployment. Which region?"
+    async with GatewayServer(env.services(env.settings(deep_pass_auto=False))) as gw:
+        client = ProtocolClient(gw.url)
+        await client.start(mode="meeting")
+        seen: set[str] = set()
+        for index, (spoken, expected) in enumerate(
+            [(first, first), (second, second), (third, third), (clarifier, f"{third} {clarifier}")]
+        ):
+            await client.say(spoken, capture_ms=index * 1000)
+            card = await client.wait(
+                lambda m: (
+                    m["type"] == "question.detected"
+                    and not m["speculative"]
+                    and m["question_id"] not in seen
+                )
+            )
+            seen.add(card["question_id"])
+            assert card["text"] == expected
+            assert card["requires_project_context"] is True
+            await client.wait_type("answer.done", question_id=card["question_id"], pass_="fast")
+        assert cards(client) == seen
+
+
 async def test_a_question_outside_the_capture_window_is_not_suppressed(env) -> None:
     env.providers = [ScriptedProvider("anthropic", replying)]
     async with GatewayServer(env.services(env.settings(deep_pass_auto=False))) as gw:

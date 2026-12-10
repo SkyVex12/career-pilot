@@ -427,7 +427,7 @@ class NoTurnModel:
 class TurnHost(Protocol):
     """What the turn detector needs from its session."""
 
-    def detect(self, utterance: str) -> Awaitable[Detection]: ...
+    def detect(self, utterance: str, capture_start_ms: int | None) -> Awaitable[Detection]: ...
 
     def start_match(self, utterance: str) -> "asyncio.Task[object] | None": ...
 
@@ -834,7 +834,7 @@ class TurnDetector:
 
         self.early_at = now
         self.early_starts += 1
-        detection = asyncio.ensure_future(self.host.detect(text))
+        detection = asyncio.ensure_future(self.host.detect(text, self._capture_start_ms))
         duplicate = detection.done() and detection.result().decision == "duplicate"
         match = None if duplicate else self.host.start_match(text)
         held = None
@@ -1212,13 +1212,13 @@ class TurnDetector:
     def _redetect(self, turn: _Turn, text: str, match: "asyncio.Task[object] | None") -> _Candidate:
         """The detector on the longer text; the held pass and its prepared match stay."""
         self.held_kept += 1
-        detection = asyncio.ensure_future(self.host.detect(text))
+        detection = asyncio.ensure_future(self.host.detect(text, turn.capture_start_ms))
         turn.cand = _Candidate(text, detection, match)
         return turn.cand
 
     def _start(self, turn: _Turn, text: str) -> _Candidate:
         """Step 1 on this text: the detector, the prepared match and a held fast pass."""
-        detection = asyncio.ensure_future(self.host.detect(text))
+        detection = asyncio.ensure_future(self.host.detect(text, turn.capture_start_ms))
         duplicate = detection.done() and detection.result().decision == "duplicate"
         match = None if duplicate else self.host.start_match(text)
         if not duplicate:

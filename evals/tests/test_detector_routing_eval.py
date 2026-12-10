@@ -7,20 +7,28 @@ from copilot_evals.detector_eval import Case, cases, eval_model
 
 def test_project_routing_replays_independent_contexts_for_the_same_followup():
     benchmark = cases(load_script(BENCH_DIR / "project_routing.toml"), "Morgan Reed")
-    assert [c.expected_source for c in benchmark] == [
-        "regular",
-        "project",
-        "project",
-        "regular",
-        "regular",
-        "project",
-    ]
+    assert {c.id: c.expected_source for c in benchmark} == {
+        "general": "regular",
+        "project": "project",
+        "project_followup": "project",
+        "general_followup": "regular",
+        "answered_in_meeting": "regular",
+        "verify_against_record": "project",
+        "implementation_explained": "regular",
+        "implementation_file_missing": "project",
+        "locate_private_check": "project",
+        "follow_internal_name": "project",
+        "already_named_screen_action": "regular",
+        "private_ui_location": "project",
+    }
     assert all(c.should_fire and "Morgan" in c.turns for c in benchmark)
     project, general = benchmark[2:4]
     assert project.text == general.text == "How does that work?"
     assert "private Finch" in project.transcript
     assert "for training" in general.transcript
     assert "Finch" not in general.transcript
+    explained, missing_file = benchmark[6:8]
+    assert explained.transcript == missing_file.transcript
     assert all(c.expected_source is None for c in cases(load_script(), "Alex Rivera"))
 
 

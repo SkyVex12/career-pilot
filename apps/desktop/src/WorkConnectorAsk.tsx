@@ -102,8 +102,9 @@ function latestInThread(turns: ChatTurn[], threadId?: string) {
   }
 }
 
-function completedParent(turns: ChatTurn[], focus: ChatTurn | undefined, destination: ChatDestination) {
+function replyParent(turns: ChatTurn[], focus: ChatTurn | undefined, destination: ChatDestination, waitForAnswer: boolean) {
   if (!focus || (destination === "server" && focus.destination !== "server")) return null;
+  if (waitForAnswer && pendingTurn(focus)) return focus;
   // A pending or failed follow-up can still share its completed parent. A new
   // root has no parent, so this never crosses an explicit new conversation.
   const parent = focus.response?.status === "completed" ? focus : turns.find(turn => turn.jobId === focus.options?.parent_id);
@@ -120,6 +121,9 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
   useEffect(() => history?.connect(), [history]);
   const { turns, preferences, threads } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   useEffect(store.connect, [store]);
+  useEffect(() => {
+    for (const turn of turns) if (turn.waitingForTurn) store.prepareFollowup(turn);
+  }, [store, turns]);
   const { project: selectedId, automatic } = preferences;
   const [remoteProjects, setRemoteProjects] = useState<WorkConnector[]>([]);
   const [localProjects, setLocalProjects] = useState<WorkConnector[]>([]);
@@ -285,7 +289,8 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
   const latest = latestInThread(visibleTurns, threadId);
   const failure = latest && chatFailure(latest);
   const focused = replyFocus?.route === draftKey && replyFocus.threadId === threadId ? visibleTurns.find(t => t.key === replyFocus.key) : latest;
-  const reply = chatProject && supportsProjectAIFollowups(chatProject) ? completedParent(visibleTurns, focused, storage.destination) : null;
+  const reply = chatProject && supportsProjectAIFollowups(chatProject)
+    ? replyParent(visibleTurns, focused, storage.destination, true) : null;
   const text = drafts[draftKey] ?? "";
   const settings = chatProject ? preferences.options ?? projectAIOptions(chatProject) : null;
   // Context belongs to a particular request. Changing the selected model must
@@ -357,14 +362,16 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
       store.setPreferences({ agents: { ...pref.agents, [project.id]: route.agentId } });
     }
     if (supportsProjectAIOptions(target) && target.id === pref.project && pref.options) options = { ...options, ...pref.options };
+    let waitingForTurn: string | undefined;
     if (supportsProjectAIFollowups(target) && replyTo !== null) {
       const recent = projectTurns(snapshot.turns, target.id, !!target.local);
       const activeId = snapshot.threads[projectChatRoute(target.id, !!target.local)]?.id;
       const focus = replyTo ? recent.find(turn => turn.key === replyTo.key) : latestInThread(recent, activeId);
-      const parent = completedParent(recent, focus, storage.destination);
-      if (parent) options = { ...options, ...followupContext(parent, storage.destination, recent) };
+      const parent = replyParent(recent, focus, storage.destination, source === "user" && !!replyTo);
+      if (parent && pendingTurn(parent)) waitingForTurn = parent.key;
+      else if (parent) options = { ...options, ...followupContext(parent, storage.destination, recent) };
     }
-    return store.add({ jobId: questionId ?? crypto.randomUUID(), connector: target, source, question, options, destination: storage.destination });
+    return store.add({ jobId: questionId ?? crypto.randomUUID(), connector: target, source, question, options, destination: storage.destination, waitingForTurn });
   }, [store, storage.destination, sessionId]);
 
   useEffect(() => {
@@ -509,7 +516,7 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
   </>;
   return (
     <section className="work-connector-ask project-chat" aria-label="Project AI conversation">
-      {turns.filter(turn => turn.owner === store.peer && pendingTurn(turn)).map(turn =>
+      {turns.filter(turn => turn.owner === store.peer && !turn.waitingForTurn && pendingTurn(turn)).map(turn =>
         <ProjectChatDelivery key={turn.key + "/" + turn.jobId + "/" + turn.attempt} turn={turn} store={store} accountScope={accountScope} />)}
       {overlay ? <ProjectChatPanelHeader overlay onClose={onOverlayClose}>
         {projectPicker}

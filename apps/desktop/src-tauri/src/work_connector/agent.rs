@@ -317,12 +317,14 @@ impl AgentQuestion {
         diagnostics: &crate::support_reports::Recorder,
     ) -> Result<String, String> {
         let history = &self.history[self.history.len().saturating_sub(3)..];
+        let discussion = self.meeting_context.as_deref();
+        let before_question = discussion.and_then(super::meeting_context::before_selected_question);
         let excerpts = match context::retrieve(
             root,
             &self.question,
             history,
             self.context_summary.as_deref(),
-            self.meeting_context.as_deref(),
+            before_question.or(discussion),
         ) {
             Ok(excerpts) => excerpts,
             Err(context::ReadError::NoReadableText) => Vec::new(),
@@ -330,12 +332,18 @@ impl AgentQuestion {
         };
         let mut input = json!({"question":self.question,"conversation":history,
             "context_summary":self.context_summary,"project_excerpts":excerpts});
-        let discussion_hint = if let Some(discussion) = self.meeting_context.as_deref() {
+        let discussion_hint = if let Some(discussion) = discussion {
             let excerpt = super::meeting_context::preview(discussion);
             let long = matches!(excerpt, std::borrow::Cow::Owned(_));
             input["meeting_context"] = json!(excerpt);
             if long {
-                " The meeting_context contains the opening and latest discussion. Resolve references using what the speakers were discussing. Search or page through the complete snapshot with read_meeting_context when you need an earlier statement."
+                if let Some(before) = before_question {
+                    input["discussion_at_selected_question"] =
+                        json!(super::meeting_context::tail(before, 3000));
+                }
+                " The meeting_context contains the opening and latest discussion. Use discussion_at_selected_question when provided to identify the topic of the selected card. Search or page through the complete snapshot with read_meeting_context when you need an earlier statement."
+            } else if before_question.is_some() {
+                " The [Selected meeting question] marker locates the question in the timeline. Resolve references using the topic at that point. Later discussion can supply evidence but may be about a different topic."
             } else {
                 " Resolve references in the current question using the speaker-labelled meeting_context discussion."
             }
@@ -445,9 +453,9 @@ pub(super) async fn answer(
             // may name the service only in the preceding discussion ("which are mine?").
             let mut tool_topics = request.question.clone();
             if let Some(text) = request.meeting_context.as_deref() {
-                let start = text.char_indices().nth_back(1199).map_or(0, |(byte, _)| byte);
+                let focused = super::meeting_context::before_selected_question(text).unwrap_or(text);
                 tool_topics.push('\n');
-                tool_topics.push_str(&text[start..]);
+                tool_topics.push_str(super::meeting_context::tail(focused, 1200));
             }
             (tool_topics, &approvals)
         });
@@ -835,6 +843,30 @@ pub(super) async fn codex_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_card_uses_its_topic_for_retrieval_even_when_it_is_outside_the_inline_preview() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        std::fs::write(root.join("finch.md"), "Finch deployed on Tuesday.").unwrap();
+        std::fs::write(root.join("marmot.md"), "Marmot validation is blocked.").unwrap();
+        let topic = "Speaker 1: How is Finch doing?";
+        let discussion = format!(
+            "{}\n{topic}\n[Selected meeting question]\n{}",
+            "Speaker 1: Waiting.\n".repeat(1750),
+            "Speaker 2: Revisiting Marmot.\n".repeat(1900)
+        );
+        let request: AgentQuestion = serde_json::from_value(json!({
+            "question":"Did it ship?", "meeting_context":discussion
+        }))
+        .unwrap();
+        let prompt = request.prompt(&root, "", &Default::default(), &Default::default()).unwrap();
+        let (_, input) = prompt.rsplit_once('\n').unwrap();
+        let input: serde_json::Value = serde_json::from_str(input).unwrap();
+        assert!(!input["meeting_context"].as_str().unwrap().contains(topic));
+        assert!(input["discussion_at_selected_question"].as_str().unwrap().ends_with(topic));
+        assert_eq!(input["project_excerpts"][0]["path"], "finch.md");
+    }
 
     #[test]
     fn meeting_and_project_chat_keep_speaker_and_grants_separate_from_prior_answers() {

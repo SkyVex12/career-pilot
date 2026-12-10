@@ -68,6 +68,38 @@ async def test_default_budget_is_3000_tokens() -> None:
     assert (b.total, b.summary, b.answers, b.recent) == (3000, 500, 600, 1900)
 
 
+def test_detector_keeps_speaker_and_latest_words_within_budget_even_before_the_next_final():
+    conv = Conversation("Alex", Budget())
+    speech = "Planning notes. " * 100 + "The project decision is 金曜日."
+    conv.add(Line("them", 1000, 4000, speech, speaker_id=3))
+    for budget in range(40):
+        excerpt = conv.recent(budget, before_ms=5000)
+        assert tokens(excerpt) <= budget
+        if "… " in excerpt:
+            suffix = excerpt.split("… ", 1)[1]
+            assert speech.endswith(" " + suffix)
+    excerpt = conv.recent(24, before_ms=5000)
+    assert excerpt.startswith("[00:01] Them (Speaker 3): … ")
+    assert excerpt.endswith("The project decision is 金曜日.")
+    assert conv.lines[0].text == speech
+
+
+def test_detector_keeps_identical_prior_speech_and_excludes_only_the_current_turn():
+    conv = Conversation("Alex", Budget())
+    conv.add(Line("me", 0, 1000, "We are checking the Finch connector."))
+    conv.add(Line("them", 1000, 1900, "How does that work?", speaker_id=1))
+    expected = (
+        "[00:00] Alex: We are checking the Finch connector.\n"
+        "[00:01] Them (Speaker 1): How does that work?"
+    )
+    assert conv.recent(100, before_ms=2000) == expected  # provisional repeat from another speaker
+    conv.add(Line("them", 2000, 3500, "How does", speaker_id=2))
+    conv.add(Line("them", 3500, 4000, "that work?", speaker_id=2))
+    assert conv.recent(100, before_ms=2000) == expected  # same repeat is now final
+    conv.add(Line("me", 5000, 6000, "We changed subjects after that question."))
+    assert conv.recent(100, before_ms=2000) == expected  # detached earlier turn
+
+
 async def test_summary_runs_only_when_lines_leave_the_window() -> None:
     summarize = FakeSummary()
     conv = Conversation("Alex", SMALL, summarize)

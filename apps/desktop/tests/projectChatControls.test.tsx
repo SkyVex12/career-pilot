@@ -58,6 +58,14 @@ it("streams and copies a meeting reply without coaching, keeping the evidence av
     fireEvent.click(screen.getByRole("button", { name: "Copy answer" }));
     await screen.findByRole("button", { name: "Copied answer" });
     expect(copy).toHaveBeenCalledWith(reply);
+    const markdownDraft = "**You can say:**\n\n> " + reply + "\n\nSources:\n- release.ts:14";
+    page.rerender(card({ ...done, answer: markdownDraft }, "meeting_typed"));
+    const spoken = screen.getByRole("group", { name: "Meeting reply" });
+    expect(spoken.textContent).toBe(reply);
+    expect(screen.getByText("Supporting evidence").closest("details")!.open).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /copied answer|copy answer/i }));
+    expect(copy).toHaveBeenLastCalledWith(reply);
+    page.rerender(card({ ...done, answer: full }, "meeting_typed"));
     fireEvent.click(screen.getByText("Supporting evidence"));
     expect(within(details).getByText("See source.ts:12.")).toBeVisible();
     page.rerender(card({ ...done, answer: full }, "standalone"));
@@ -87,6 +95,18 @@ it("keeps literal labels, code, and unstructured answers intact", () => {
   expect(meetingAnswerParts(preface + "We shipped it.", true).reply).toBe("We shipped it.");
   expect(meetingAnswerParts("You should say goodbye.", true).reply).toBe("You should say goodbye.");
   expect(meetingAnswerParts("Short answer").reply).toBe("Short answer");
+  const answer = "I can take the rerun.";
+  for (const marker of ["Sources:", "**Sources:**", "## Supporting details"]) {
+    for (let end = 1; end <= marker.length; end++) {
+      expect(meetingAnswerParts(answer + "\r\n\r\n" + marker.slice(0, end), true).reply).toBe(answer);
+    }
+    expect(meetingAnswerParts(answer + "\r\n\r\n" + marker + "\r\nrunbook.ts:4")).toEqual({ reply: answer, evidence: "runbook.ts:4" });
+  }
+  const quoted = "> The original claim.\n\nI disagree with it.";
+  expect(meetingAnswerParts(quoted).reply).toBe(quoted);
+  expect(meetingAnswerParts("Short answer: >= 10 is valid.").reply).toBe(">= 10 is valid.");
+  expect(meetingAnswerParts("\n**Suggested answer:**\n> " + answer + "\n> The rerun takes an hour.").reply).toBe(answer + "\nThe rerun takes an hour.");
+  expect(meetingAnswerParts("**You can say:**\n> " + answer + "\n\n> I'd allow an hour.").reply).toBe(answer + "\n\nI'd allow an hour.");
 });
 
 it("distinguishes missing, partial, and zero usage, then restores keyboard focus on Escape", () => {

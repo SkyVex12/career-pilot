@@ -810,6 +810,49 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
 }
 
 #[tokio::test]
+#[ignore = "requires signed-in Codex and CORUBY_TEST_PROJECT_TOOLS_BINARY pointing to the built CoRuby executable"]
+async fn live_codex_answers_the_selected_occurrence_of_a_repeated_meeting_question() {
+    use super::agent::{AgentQuestion, AgentSettings, AnswerMode, Provider};
+    assert!(std::env::var_os("CORUBY_TEST_PROJECT_TOOLS_BINARY").is_some(), "set the native MCP helper path");
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("release.md"),
+        "Billing Finch: deployed to production on Tuesday.\nReporting Marmot: blocked on staging validation; not deployed.",
+    ).unwrap();
+    let billing = "Speaker 1: Let's review the Billing Finch migration.\nParticipant: I own the billing deployment.\nSpeaker 1: Did it ship?";
+    let reporting = "Participant: I'll check.\nSpeaker 2: Moving to the Reporting Marmot rollout.\nParticipant: I can check its status too.\nSpeaker 2: Did it ship?";
+    for (marker, expected, other) in
+        [("\n[Selected meeting question]", "tuesday", "marmot"), ("", "staging", "finch")]
+    {
+        let request = AgentQuestion {
+            question: "Did it ship?".into(),
+            answer_mode: AnswerMode::Meeting,
+            settings: AgentSettings { model: Some("gpt-6.2-sol".into()), effort: Some("low".into()) },
+            history: vec![],
+            context_summary: None,
+            meeting_context: Some(format!("{billing}{marker}\n{reporting}")),
+        };
+        let (publisher, _updates) = tokio::sync::watch::channel(super::usage::Progress::default());
+        let reply = super::agent::answer(
+            Provider::Codex,
+            workspace.path().canonicalize().unwrap(),
+            request,
+            publisher,
+            None,
+            String::new(),
+            super::ProjectAccess::default(),
+            super::approvals::WorkApprovals::fixed(false),
+        )
+        .await
+        .unwrap();
+        let spoken = reply.split("### Evidence").next().unwrap().trim().to_lowercase();
+        println!("Spoken reply (expected {expected}): {spoken}");
+        assert!(spoken.contains(expected) && !spoken.contains(other), "wrong selected topic");
+        assert!(!spoken.starts_with("short answer") && !spoken.contains("you should say"));
+    }
+}
+
+#[tokio::test]
 #[ignore = "run via scripts/claude-connector-smoke.py with the pinned CLI and a loopback provider"]
 async fn claude_cli_streams_project_answer() {
     use super::agent::{AgentQuestion, AgentSettings, HistoryEntry, answer};
@@ -823,6 +866,20 @@ async fn claude_cli_streams_project_answer() {
     }
     fs::write(project.join("rollout.md"), "The canary runs in the synthetic rollout module.").unwrap();
     let (publisher, mut progress) = tokio::sync::watch::channel(super::usage::Progress::default());
+    let opening = "Participant: We reviewed the proposed sequence.\n".repeat(150);
+    let middle = format!(
+        "Jo: The earlier milestone was agreed for Juniper-83.\n{}",
+        "Participant: We continued with other topics.\n".repeat(1150)
+    );
+    let jira_topic = "Alex: We're using Jira to track everyone's issues.";
+    let discussion = if allowed {
+        // Jira is only named at the selected card in the middle of a long meeting.
+        format!(
+            "Alex: Synthetic meeting opening.\n{opening}{jira_topic}\n[Selected meeting question]\n{middle}Alex: Back to rollout."
+        )
+    } else {
+        format!("Alex: Synthetic meeting opening.\n{opening}{middle}{jira_topic} Back to rollout.")
+    };
     let request = AgentQuestion {
         question,
         answer_mode: super::agent::AnswerMode::Meeting,
@@ -831,11 +888,7 @@ async fn claude_cli_streams_project_answer() {
             answer: "A canary checks the rollout.".into(),
         }],
         context_summary: Some("The earlier release discussion concerned staged deployments.".into()),
-        meeting_context: Some(format!(
-            "Alex: Synthetic meeting opening.\n{}Jo: The earlier milestone was agreed for Juniper-83.\n{}Alex: We're using Jira to track everyone's issues. Back to rollout.",
-            "Participant: We reviewed the proposed sequence.\n".repeat(150),
-            "Participant: We continued with other topics.\n".repeat(1150)
-        )),
+        meeting_context: Some(discussion),
         settings: AgentSettings { model: Some("sonnet".into()), effort: Some("low".into()) },
     };
     let query = answer(

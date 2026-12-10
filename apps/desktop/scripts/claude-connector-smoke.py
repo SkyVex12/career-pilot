@@ -296,6 +296,8 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                 if work_context:
                     assert "Which unfinished issues are assigned to me?" in prompt
                     assert "We're using Jira to track everyone's issues." in prompt
+                    if permit_read:
+                        assert "discussion_at_selected_question" in prompt
                 assert "outside-fixture.md" in prompt
                 assert "What checks the rollout?" in prompt
                 assert "A canary checks the rollout." in prompt

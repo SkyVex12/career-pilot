@@ -75,7 +75,7 @@ export function ProjectChatTurn({ turn, onReply, onRetry, onEdit, onRefresh, has
   const references = complete && answer && !spoken?.evidence ? fileReferences(answer) : [];
   const meta = [response?.model ?? turn.options?.model, response?.effort ?? turn.options?.effort].filter(Boolean).join(" · ");
   const waiting = turn.connector.local ? "Waiting for the local agent…" : "Waiting for the work laptop…";
-  const phase = response?.pending_approval ? "Waiting for permission…" : status === "queued" ? waiting : status === "running"
+  const phase = turn.waitingForTurn ? "Waiting for the previous answer…" : response?.pending_approval ? "Waiting for permission…" : status === "queued" ? waiting : status === "running"
     ? answer ? "Answering…" : "Checking the project…" : complete ? "Answer ready" : "Sending…";
   return (
     <article className="project-chat-turn" data-project-turn={turn.key}>
