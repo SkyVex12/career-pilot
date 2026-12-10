@@ -52,6 +52,19 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
   const [moving, setMoving] = useState<ReadonlyMap<string, string>>(new Map());
   const columns = new Map(panels.map(panel => [panel.id, [] as TrackerItem[]]));
   for (const row of applications) columns.get(moving.get(focusKey(row)) ?? panelForApplication(row, board))?.push(row);
+  // Paint a full screen in every lane before mounting the offscreen shortcuts on a large board.
+  // Even the smallest card is 38px high. The whole window is an upper bound on the scrollport.
+  const firstScreen = Math.ceil(window.innerHeight / 38) + 1;
+  const [allRows, setAllRows] = useState(false);
+  const staged = !allRows && [...columns.values()].some(items => items.length > firstScreen);
+  const revealRows = staged ? () => setAllRows(true) : undefined;
+  useEffect(() => {
+    if (!staged) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => setAllRows(true));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [staged]);
   const strip = useRef<HTMLDivElement>(null);
   const helpId = useId();
   const [collapsed, setCollapsed] = useState(() => readCollapsed(storageKey, panels));
@@ -224,7 +237,8 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
       offsetY: event.clientY - rect.top, width: rect.width, dragging: false };
   }
 
-  return <div className="tracker-panels">
+  return <div className="tracker-panels" onFocusCapture={revealRows} onKeyDownCapture={revealRows}
+    onWheelCapture={revealRows} onPointerDownCapture={revealRows} onScrollCapture={revealRows}>
     {dragCard && pointer.current && createPortal(<div ref={ghost} className="tracker-drag-preview" aria-hidden="true"
       style={{ width: pointer.current.width, transform: `translate3d(${pointer.current.x - pointer.current.offsetX}px, ${pointer.current.y - pointer.current.offsetY}px, 0)` }}>
       <strong>{dragCard.company}</strong><span>{dragCard.role}</span>
@@ -257,6 +271,7 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
       onLostPointerCapture={() => { if (pointer.current) resetDrag(); }} onPointerCancel={resetDrag}>
       {panels.map((panel, index) => {
         const cards = columns.get(panel.id)!;
+        const visible = staged ? cards.slice(0, firstScreen) : cards;
         const folded = collapsed.has(panel.id);
         const action = (folded ? "Expand " : "Collapse ") + panel.title + " panel";
         const bodyId = helpId + "-panel-" + index;
@@ -285,7 +300,7 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
           <TrackerPanelCards id={bodyId} panel={panel} folded={folded} hasCards={!!cards.length} query={query}
             loading={!!feed?.loading || (initializing && !feed)}
             feed={feed} unavailable={unavailable} onMore={onApproachEnd} onRetry={onRetry} onAdd={onAdd}>
-          <ul aria-label={panel.title + " applications"}>{cards.map(app => <li className="tracker-card" key={focusKey(app)}
+          <ul aria-label={panel.title + " applications"}>{visible.map(app => <li className="tracker-card" key={focusKey(app)}
             data-dragging={dragCard && focusKey(dragCard) === focusKey(app) ? true : undefined}
             data-settling={moving.has(focusKey(app)) || undefined} onPointerDown={event => startPointer(event, app)}>
             <button type="button" className="tracker-open" data-card={focusKey(app)} disabled={pending.has(app.id)}
@@ -303,7 +318,10 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
             <div className="tracker-card-tools" onClick={event => onActionClick?.(app, event)}>
               {actions(app)}
             </div>
-          </li>)}</ul>
+          </li>)}
+            {visible.length < cards.length && <li aria-hidden="true" className="tracker-paint-spacer"
+              style={{ "--tracker-deferred-rows": cards.length - visible.length } as CSSProperties} />}
+          </ul>
           </TrackerPanelCards>
         </section>;
       })}

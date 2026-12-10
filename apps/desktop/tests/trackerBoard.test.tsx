@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vitest";
@@ -13,6 +13,37 @@ const props: Props = { applications: [role], board: null, pending: new Set(),
   preferenceScope: "account-a/member", onOpen: vi.fn(), onMove: vi.fn(), onAdd: vi.fn(), actions: () => null };
 const lane = (title: string) => screen.getByRole("region", { name: title });
 const toggle = (title: string, folded = false) => screen.getByRole("button", { name: (folded ? "Expand " : "Collapse ") + title + " panel" });
+
+it("paints the top of every large lane first and automatically exposes the entire opening response", () => {
+  const rows = defaultTrackerPanels.flatMap(panel => Array.from({ length: 106 }, (_, i) => ({
+    ...role, id: panel.id + i, stage: panel.on_enter_stage!, company: panel.title + " " + i,
+  })));
+  vi.useFakeTimers();
+  try {
+    const page = render(<TrackerBoard {...props} applications={rows} />);
+    for (const panel of defaultTrackerPanels) {
+      const cards = within(lane(panel.title)).getByRole("list");
+      expect(within(cards).getByRole("button", { name: panel.title + " 0 Researcher" })).toBeVisible();
+      expect(cards.querySelector(".tracker-paint-spacer")).toHaveAttribute("aria-hidden", "true");
+    }
+    expect(page.container.querySelectorAll(".tracker-open").length).toBeLessThan(rows.length);
+    act(() => vi.advanceTimersByTime(64));
+    expect(page.container.querySelectorAll(".tracker-open")).toHaveLength(rows.length);
+    expect(page.container.querySelector(".tracker-paint-spacer")).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
+it("reveals offscreen rows on an early scroll and keeps subsequent pages immediately accessible", () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ ...role, id: String(i), company: "Fixture " + i }));
+  const page = render(<TrackerBoard {...props} applications={rows} />);
+  const cards = within(lane("Applied")).getByRole("group", { name: "Applied cards" });
+  expect(cards.querySelector(".tracker-paint-spacer")).toBeInTheDocument();
+  fireEvent.scroll(cards);
+  expect(within(cards).getByRole("button", { name: "Fixture 99 Researcher" })).toBeVisible();
+  page.rerender(<TrackerBoard {...props} applications={[...rows, { ...role, id: "next", company: "Next page" }]} />);
+  expect(within(cards).getByRole("button", { name: "Next page Researcher" })).toBeVisible();
+  expect(cards.querySelector(".tracker-paint-spacer")).toBeNull();
+});
 
 it("keeps Add at the end of every open panel and exposes a compact rail with a live count", async () => {
   const add = vi.fn();

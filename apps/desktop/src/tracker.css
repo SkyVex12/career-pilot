@@ -134,7 +134,13 @@
   display:grid; place-items:center; min-height:3rem; margin:0;
   border:1px dashed var(--panel-border); border-radius:6px; text-align:center;
 }
-.tracker-lane ul { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.tracker-lane { --tracker-row-gap:4px; }
+.tracker-lane ul { display: grid; gap:var(--tracker-row-gap); margin: 0; padding: 0; list-style: none; }
+/* Keep the scrollbar in the same place during the opening frame, including at larger text sizes. */
+.tracker-paint-spacer {
+  --card-content-height: max(var(--control-h-sm), calc(2 * var(--lh-xs) + 1px));
+  height:calc(var(--tracker-deferred-rows) * (var(--card-content-height) + 10px + var(--tracker-row-gap)) - var(--tracker-row-gap));
+}
 .tracker-card {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px;
   min-width: 0; padding: 4px 4px 4px 7px;
@@ -155,10 +161,10 @@
 }
 
 .tracker-card-tools { display: flex; align-items: center; gap: 0; }
-.tracker-card-tools .prep-row-action { width: 26px; height: 28px; }
+.tracker-card-tools .prep-row-action { width: 26px; height: var(--control-h-sm); }
 .tracker-open[aria-keyshortcuts] { cursor: grab; touch-action: pan-y pinch-zoom; }
 .tracker-open[aria-keyshortcuts]:active { cursor: grabbing; }
 .prep-row-interview { color: var(--accent); }
 @media (pointer: coarse) {
-  .tracker-card-tools .prep-row-action { width: 36px; height: 40px; }
+  .tracker-card-tools .prep-row-action { width: 36px; }
 }
