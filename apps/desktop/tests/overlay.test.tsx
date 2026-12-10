@@ -63,7 +63,7 @@ describe("the overlay's answers", () => {
     await user.selectOptions(screen.getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
     await user.click(screen.getByRole("checkbox", { name: /send new meeting questions/i }));
     await user.click(opener);
-    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path.endsWith("/laptop/questions"));
+    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/laptop/questions?interactive_approvals=true");
     await act(() => emit("copilot://event", srv({
       type: "question.detected", question_id: "new", text: "Possible question",
       question_type: "other", confidence: 0.8, speculative: true,
@@ -106,7 +106,8 @@ describe("the overlay's answers", () => {
     await waitFor(() => expect(reply).toHaveTextContent(first));
     expect(within(reply).getByRole("status")).toHaveTextContent("Answering");
     expect(older).not.toHaveTextContent(first);
-    expect(ipc.apiCalls("POST").filter(call => call.path.endsWith("/questions")).map(call => call.body))
+    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/project/questions?interactive_approvals=true");
+    expect(projectPosts().map(call => call.body))
       .toEqual([expect.objectContaining({ id: "q1", question: "Tell me about an outage." })]);
     finished = true;
     await waitFor(() => expect(reply).toHaveTextContent(final), { timeout: 2500 });
@@ -117,7 +118,7 @@ describe("the overlay's answers", () => {
     expect(ask).toHaveFocus();
     await user.click(ask);
     expect(await screen.findByRole("region", { name: "Codex answer" })).toHaveTextContent(final);
-    expect(ipc.apiCalls("POST").filter(call => call.path.endsWith("/questions"))).toHaveLength(1);
+    expect(projectPosts()).toHaveLength(1);
   });
 
   it("keeps invitations off the live overlay and leaves its explicit end-session confirmation usable", async () => {

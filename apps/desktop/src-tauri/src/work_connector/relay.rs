@@ -1,5 +1,6 @@
 use super::{
     Grant, agent,
+    approvals::{ApprovalRequest, WorkApprovals},
     usage::{Progress, Publisher},
 };
 use reqwest::{Client, StatusCode};
@@ -35,6 +36,8 @@ struct Job {
     lease_token: String,
     #[serde(default)]
     agent_id: Option<String>,
+    #[serde(default)]
+    accepts_approvals: bool,
     #[serde(flatten)]
     request: agent::AgentQuestion,
 }
@@ -74,11 +77,11 @@ pub(super) async fn work(
     grant: Grant,
     info: Notice,
     retry: Arc<tokio::sync::Notify>,
-    computer_owned: Arc<std::sync::atomic::AtomicBool>,
+    runtime: super::ProjectPolicy,
     app: tauri::AppHandle,
 ) {
     let host = app.clone();
-    let mode = computer_owned.clone();
+    let mode = runtime.computer_owned.clone();
     let roster = move || {
         let enabled = mode.load(std::sync::atomic::Ordering::Acquire);
         let app = host.clone();
@@ -95,17 +98,34 @@ pub(super) async fn work(
         }
     };
     let policy = grant.clone();
-    work_with(http, grant, info, retry, roster, move |agent_id, folder, request, updates| {
+    work_with(http, grant, info, retry, roster, move |agent_id, folder, request, updates, approvals| {
         let mut policy = policy.clone();
-        policy.computer_owned = computer_owned.load(std::sync::atomic::Ordering::Acquire);
+        policy.computer_owned = runtime.computer_owned.load(std::sync::atomic::Ordering::Acquire);
+        let sources = runtime.sources.clone();
         let app = app.clone();
         async move {
-            let (provider, (launch, behavior)) = tokio::task::spawn_blocking(move || {
+            let profile = tokio::task::spawn_blocking(move || {
                 super::resolve_project_agent(&app, &policy, agent_id.as_deref())
             })
             .await
             .map_err(|_| "Couldn't read the project computer’s agents.")??;
-            agent::answer(provider, folder, request, updates, launch, behavior).await
+            let approvals = approvals.for_registration(profile.launch_pin.as_deref());
+            super::workspace_tools::with_access(
+                sources.channel(&super::source_key(&profile.id, profile.launch_pin.as_deref())).subscribe(),
+                |access| {
+                    agent::answer(
+                        profile.provider,
+                        folder,
+                        request,
+                        updates,
+                        profile.launch,
+                        profile.behavior,
+                        access,
+                        approvals,
+                    )
+                },
+            )
+            .await
         }
     })
     .await;
@@ -120,7 +140,7 @@ pub(super) async fn work_with<F, Fut, R>(
     answer_question: F,
 ) where
     R: std::future::Future<Output = Option<crate::agent_hub::ProjectAgents>>,
-    F: Fn(Option<String>, std::path::PathBuf, agent::AgentQuestion, Publisher) -> Fut,
+    F: Fn(Option<String>, std::path::PathBuf, agent::AgentQuestion, Publisher, WorkApprovals) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     let endpoint = format!("{}/work-connectors/{}", grant.api_base, grant.id);
@@ -184,7 +204,13 @@ pub(super) async fn work_with<F, Fut, R>(
         {
             Err("The question is empty or too long.".into())
         } else {
-            let answer = answer_question(job.agent_id, grant.project_path.clone(), job.request, publish);
+            let approvals = if job.accepts_approvals {
+                remote_approvals(&http, &path, &grant.device_token, &job.lease_token)
+            } else {
+                WorkApprovals::default()
+            };
+            let answer =
+                answer_question(job.agent_id, grant.project_path.clone(), job.request, publish, approvals);
             let progress = send_progress(
                 &http,
                 &path,
@@ -239,6 +265,53 @@ pub(super) async fn work_with<F, Fut, R>(
             }
         }
     }
+}
+
+fn remote_approvals(client: &Client, path: &str, token: &str, lease: &str) -> WorkApprovals {
+    let endpoint = format!("{path}/approval");
+    let (client, token, lease) = (client.clone(), token.to_owned(), lease.to_owned());
+    WorkApprovals::new(move |request: ApprovalRequest| {
+        let (client, endpoint, token, lease) =
+            (client.clone(), endpoint.clone(), token.clone(), lease.clone());
+        async move {
+            #[derive(Deserialize)]
+            struct Receipt {
+                approval_id: Uuid,
+                decision: String,
+            }
+            let mut data = json!(request);
+            data["lease_token"] = json!(lease);
+            let mut wait = false;
+            loop {
+                let result = client
+                    .post(&endpoint)
+                    .bearer_auth(&token)
+                    .query(&[("wait", wait)])
+                    .json(&data)
+                    .send()
+                    .await;
+                match result {
+                    Ok(response) if response.status().is_success() => {
+                        let Ok(receipt) = response.json::<Receipt>().await else { return false };
+                        if receipt.approval_id != request.approval_id {
+                            return false;
+                        }
+                        match receipt.decision.as_str() {
+                            "allow" => return true,
+                            "pending" => {}
+                            _ => return false,
+                        }
+                        if wait {
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                    Ok(response) if response.status().is_client_error() => return false,
+                    _ => sleep(Duration::from_secs(1)).await,
+                }
+                wait = true;
+            }
+        }
+    })
 }
 
 /// A rolling deployment may route the completion to an older API than the poll.
@@ -306,6 +379,10 @@ async fn send_progress(
     }
     std::future::pending().await
 }
+
+#[cfg(test)]
+#[path = "relay_approval_test.rs"]
+mod approval_tests;
 
 #[cfg(test)]
 mod tests {

@@ -163,6 +163,25 @@ class Progress(BaseModel):
         return self
 
 
+ToolIdentifier = Annotated[str, Field(min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_.-]+$")]
+
+
+class ToolApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lease_token: UUID
+    approval_id: UUID
+    server: ToolIdentifier
+    tool: ToolIdentifier
+    grant_scope: str | None = Field(
+        default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"
+    )
+
+
+class ApprovalDecision(Input):
+    approval_id: UUID
+    decision: Literal["allow", "deny"]
+
+
 def validate_options(agent: str, model: str | None, effort: str | None, supported: bool) -> None:
     if agent == "acp":
         if model is not None or effort is not None:
@@ -318,6 +337,19 @@ async def question_view(
                 row["partial_enc"],
                 row["partial_key_version"],
             )
+    approval = None
+    if (
+        status == "running"
+        and row["approval_lease"] is not None
+        and row["approval_lease"] == row["lease_token"]
+        and row["approval_decision"] is None
+        and row["lease_until"] > datetime.now(UTC)
+    ):
+        with suppress(DeliveryExpired):
+            server, tool, *scope = await approval_labels(svc, conn, account_id, row)
+            approval = {"approval_id": row["approval_ids"][-1], "server": server, "tool": tool}
+            if scope:
+                approval["grant_scope"] = scope[0]
     return {
         "id": row["id"],
         **({"agent_id": row["agent_id"]} if row["agent_id"] is not None else {}),
@@ -325,6 +357,7 @@ async def question_view(
         "model": row["model"],
         "effort": row["effort"],
         **({"usage": row["usage"]} if row["usage"] is not None and status != "expired" else {}),
+        **({"pending_approval": approval} if approval else {}),
         "partial_answer": partial,
         "answer": result if status == "completed" else None,
         "error": result if status == "failed" else None,
@@ -533,7 +566,12 @@ async def revoke(connector_id: UUID, account: AccountDep, svc: SvcDep) -> Respon
 
 @router.post("/{connector_id}/questions", status_code=202, dependencies=[Depends(require_link)])
 async def enqueue(
-    connector_id: UUID, body: Question, account: AccountDep, svc: SvcDep, response: Response
+    connector_id: UUID,
+    body: Question,
+    account: AccountDep,
+    svc: SvcDep,
+    response: Response,
+    interactive_approvals: bool = False,
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     uid = account.user_id
@@ -553,7 +591,8 @@ async def enqueue(
         ):
             raise HTTPException(422, "Prior conversation requires a private follow-up question.")
         payload = body.question
-        if memory:
+        use_envelope = memory or interactive_approvals
+        if use_envelope:
             envelope: dict[str, Any] = {
                 "question": body.question,
                 "history": [h.model_dump() for h in body.history],
@@ -561,9 +600,13 @@ async def enqueue(
             # Preserve the serialized form of requests already in flight for idempotent retries.
             if body.context_summary is not None:
                 envelope["context_summary"] = body.context_summary
+            if interactive_approvals:
+                envelope["accepts_approvals"] = True
             payload = json.dumps(envelope, ensure_ascii=False)
         if existing:
-            if (existing["question_key_version"] == MEMORY_VERSION) != memory:
+            if (existing["question_key_version"] == MEMORY_VERSION) != memory or (
+                existing["question_envelope"] or memory
+            ) != use_envelope:
                 raise HTTPException(409, "this question ID is already in use")
             try:
                 original = await unseal(
@@ -655,8 +698,9 @@ async def enqueue(
         encrypted, version = await seal(svc, conn, uid, record_key, payload, memory=memory)
         row = await conn.fetchrow(
             """insert into app.work_connector_questions
-               (connector_id,account_id,id,question_enc,question_key_version,model,effort,parent_id,agent_id)
-               values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *""",
+               (connector_id,account_id,id,question_enc,question_key_version,model,effort,parent_id,
+                question_envelope,agent_id)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning *""",
             connector_id,
             uid,
             body.id,
@@ -665,6 +709,7 @@ async def enqueue(
             model,
             effort,
             body.parent_id,
+            use_envelope,
             agent_id,
         )
         assert row is not None
@@ -763,7 +808,7 @@ async def question_history(
             )
         except DeliveryExpired:
             continue
-        if row["question_key_version"] == MEMORY_VERSION:
+        if row["question_key_version"] == MEMORY_VERSION or row["question_envelope"]:
             question = json.loads(question)["question"]
         history.append({"question": question[:500], "answer": answer[:1500]})
     return history
@@ -853,6 +898,8 @@ async def claim(
         row = await conn.fetchrow(
             """update app.work_connector_questions set status='running', lease_token=$2,
                      partial_enc=null, partial_key_version=null, usage=null,
+                     approval_lease=null, approval_enc=null, approval_key_version=null,
+                     approval_decision=null,
                      lease_until=least(expires_at, now() + interval '180 seconds')
                where connector_id=$1 and id=(
                    select id from app.work_connector_questions where connector_id=$1
@@ -864,7 +911,8 @@ async def claim(
                           where connector_id=$1 and status='running'
                             and lease_until>now() and expires_at>now())
                    order by created_at,id limit 1)
-               returning id,question_enc,question_key_version,model,effort,parent_id,agent_id""",
+               returning id,question_enc,question_key_version,question_envelope,
+                         model,effort,parent_id,agent_id""",
             connector_id,
             lease,
             supports_settings or caps.agents is not None,
@@ -886,24 +934,198 @@ async def claim(
                 row["id"],
             )
             return None, None
-        private = json.loads(text) if row["question_key_version"] == MEMORY_VERSION else None
+        memory = row["question_key_version"] == MEMORY_VERSION
+        envelope = json.loads(text) if memory or row["question_envelope"] else None
         job = {
             "id": row["id"],
+            "question": envelope["question"] if envelope else text,
             **({"agent_id": row["agent_id"]} if row["agent_id"] is not None else {}),
-            "question": private["question"] if private else text,
             "lease_token": lease,
         }
+        if envelope and envelope.get("accepts_approvals") is True:
+            job["accepts_approvals"] = True
         if supports_history:
             job.update(
                 model=row["model"],
                 effort=row["effort"],
-                history=private["history"]
-                if private
+                history=envelope["history"]
+                if memory and envelope
                 else await question_history(svc, conn, uid, connector_id, row["parent_id"]),
             )
-            if private and "context_summary" in private:
-                job["context_summary"] = private["context_summary"]
+            if envelope and "context_summary" in envelope:
+                job["context_summary"] = envelope["context_summary"]
         return job, None
+
+
+async def approval_labels(svc: Services, conn: Conn, uid: UUID, row: asyncpg.Record) -> list[str]:
+    key = f"{row['connector_id']}:{row['id']}:approval:{row['approval_ids'][-1]}"
+    return json.loads(
+        await unseal(svc, conn, uid, key, row["approval_enc"], row["approval_key_version"])
+    )
+
+
+async def live_approval_question(
+    conn: Conn, connector_id: UUID, question_id: UUID, uid: UUID, lease: UUID | None = None
+) -> asyncpg.Record:
+    # Both callers already hold the enrollment lock. This orders each decision
+    # against device progress, lease takeover, completion and connector revocation.
+    row = await conn.fetchrow(
+        """select connector_id,id,lease_token,question_key_version,question_enc,question_envelope,
+                  approval_ids,approval_lease,approval_enc,approval_key_version,approval_decision
+           from app.work_connector_questions
+           where connector_id=$1 and id=$2 and account_id=$3 and status='running'
+             and ($4::uuid is null or lease_token=$4)
+             and least(lease_until,expires_at)>clock_timestamp()""",
+        connector_id,
+        question_id,
+        uid,
+        lease,
+    )
+    if row is None:
+        raise HTTPException(409, "this question lease is no longer current")
+    return row
+
+
+@router.post("/{connector_id}/questions/{question_id}/approval")
+async def request_approval(
+    connector_id: UUID,
+    question_id: UUID,
+    body: ToolApproval,
+    svc: SvcDep,
+    response: Response,
+    authorization: Bearer = None,
+    wait: bool = False,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    channel = wake.key(connector_id, question_id)
+    # Existing builtin approvals have two fields. A custom launch fingerprint is
+    # private delivery metadata held under the same account and question key.
+    identity = [body.server, body.tool]
+    if body.grant_scope is not None:
+        identity.append(body.grant_scope)
+
+    async def inspect(*, subscribe: bool) -> tuple[str, bool, str | None]:
+        async with device_tx(svc, connector_id, authorization) as (conn, uid, _):
+            row = await live_approval_question(
+                conn, connector_id, question_id, uid, body.lease_token
+            )
+            ids = row["approval_ids"]
+            active = row["approval_lease"] == body.lease_token
+            if body.approval_id in ids:
+                if not active or ids[-1] != body.approval_id:
+                    raise HTTPException(409, "this approval is no longer current")
+                try:
+                    labels = await approval_labels(svc, conn, uid, row)
+                except DeliveryExpired as exc:
+                    raise HTTPException(409, "this approval delivery has expired") from exc
+                if labels != identity:
+                    raise HTTPException(409, "this approval ID is already in use")
+                decision = row["approval_decision"] or "pending"
+                # Fetching private delivery or the account key can take time. Recheck
+                # the lease after that I/O before releasing an affirmative decision.
+                if decision == "allow":
+                    await live_approval_question(
+                        conn, connector_id, question_id, uid, body.lease_token
+                    )
+                # Capture the stream cursor under the same lock as the owner decision.
+                since = (
+                    await wake.cursor(svc.valkey, channel)
+                    if subscribe and decision == "pending"
+                    else None
+                )
+                return decision, False, since
+            if active and row["approval_decision"] is None:
+                raise HTTPException(409, "another approval is still pending")
+            if len(ids) >= 64:
+                raise HTTPException(409, "this question has reached its approval request limit")
+            # Old meeting clients cannot present a challenge. The capability belongs to
+            # this question's encrypted envelope and cannot be inferred from question text.
+            supports_approvals = False
+            if row["question_envelope"]:
+                try:
+                    payload = await unseal(
+                        svc,
+                        conn,
+                        uid,
+                        f"{connector_id}:{question_id}:question",
+                        row["question_enc"],
+                        row["question_key_version"],
+                    )
+                    supports_approvals = json.loads(payload).get("accepts_approvals") is True
+                except DeliveryExpired as exc:
+                    raise HTTPException(409, "this question delivery has expired") from exc
+            if not supports_approvals:
+                raise HTTPException(409, "this meeting client does not accept approval requests")
+            key = f"{connector_id}:{question_id}:approval:{body.approval_id}"
+            encrypted, version = await seal(
+                svc,
+                conn,
+                uid,
+                key,
+                json.dumps(identity),
+                memory=row["question_key_version"] == MEMORY_VERSION,
+            )
+            await conn.execute(
+                """update app.work_connector_questions
+                   set approval_ids=array_append(approval_ids,$3), approval_lease=$4,
+                       approval_enc=$5,approval_key_version=$6,approval_decision=null
+                   where connector_id=$1 and id=$2""",
+                connector_id,
+                question_id,
+                body.approval_id,
+                body.lease_token,
+                encrypted,
+                version,
+            )
+            return "pending", True, None
+
+    decision, created, since = await inspect(subscribe=wait)
+    if created:
+        await wake.notify(svc.valkey, channel)
+    elif since is not None:
+        await wake.wait(svc.valkey, channel, since)
+        decision, _, _ = await inspect(subscribe=False)
+    return {"approval_id": body.approval_id, "decision": decision}
+
+
+@router.post(
+    "/{connector_id}/questions/{question_id}/approval/decision",
+    dependencies=[Depends(require_link)],
+)
+async def decide_approval(
+    connector_id: UUID,
+    question_id: UUID,
+    body: ApprovalDecision,
+    account: AccountDep,
+    svc: SvcDep,
+    response: Response,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    async with svc.tx(account) as conn:
+        await locked_connector(conn, connector_id, account.user_id)
+        row = await live_approval_question(conn, connector_id, question_id, account.user_id)
+        if (
+            row["approval_lease"] != row["lease_token"]
+            or row["approval_ids"][-1] != body.approval_id
+        ):
+            raise HTTPException(409, "this approval is no longer current")
+        previous = row["approval_decision"]
+        if previous is not None and previous != body.decision:
+            raise HTTPException(409, "this approval already has a different decision")
+        if previous is None:
+            changed = await conn.fetchval(
+                """update app.work_connector_questions set approval_decision=$3
+                   where connector_id=$1 and id=$2
+                     and least(lease_until,expires_at)>clock_timestamp() returning true""",
+                connector_id,
+                question_id,
+                body.decision,
+            )
+            if not changed:
+                raise HTTPException(409, "this question lease is no longer current")
+    if previous is None:
+        await wake.notify(svc.valkey, wake.key(connector_id, question_id))
+    return {"approval_id": body.approval_id, "decision": body.decision}
 
 
 async def record_usage(
@@ -1037,7 +1259,9 @@ async def complete(
             await conn.execute(
                 """update app.work_connector_questions
                    set status=$3, result_enc=$4, result_key_version=$5,
-                       partial_enc=null,partial_key_version=null
+                       partial_enc=null,partial_key_version=null,
+                       approval_lease=null,approval_enc=null,approval_key_version=null,
+                       approval_decision=null
                    where connector_id=$1 and id=$2""",
                 connector_id,
                 question_id,

@@ -28,6 +28,281 @@ async def enroll(api, owner, label, **settings):
     return BASE + "/" + connector["id"], device
 
 
+async def test_remote_tool_approval_wakes_both_laptops_and_scopes_each_decision(
+    api: Api, monkeypatch
+):
+    uid, owner = api.user("approval-owner")
+    _, stranger = api.user("approval-stranger")
+    path, device = await enroll(api, owner, "Agent laptop")
+    question_id = uuid4()
+    url = f"{path}/questions/{question_id}"
+    challenge_url = url + "/approval"
+    decision_url = challenge_url + "/decision"
+    question = {"id": str(question_id), "question": "Check our tracker", "delivery": "memory"}
+    assert (
+        await api.client.post(
+            path + "/questions?interactive_approvals=true", headers=owner, json=question
+        )
+    ).status_code == 202
+    lease = (await api.client.post(path + "/poll", headers=device)).json()["job"]["lease_token"]
+    request = {
+        "approval_id": str(uuid4()),
+        "lease_token": lease,
+        "server": "tracker",
+        "tool": "get_issue",
+        "grant_scope": "0123456789abcdef" * 4,
+    }
+    decision = {"approval_id": request["approval_id"], "decision": "allow"}
+    pending = {**decision, "decision": "pending"}
+    view = (await api.client.get(url + "?watch=true", headers=owner)).json()
+    assert "pending_approval" not in view
+    for bad_fields in (
+        {"arguments": {"id": 12}},
+        {"server": "bad\nserver"},
+        {"tool": "x" * 97},
+        {"tool": "api/key"},
+        {"grant_scope": "AB" * 32},
+        {"grant_scope": "a" * 63},
+        {"grant_scope": "x" * 64},
+    ):
+        bad = await api.client.post(challenge_url, headers=device, json=request | bad_fields)
+        assert bad.status_code == 422
+    assert (await api.client.post(challenge_url, headers=owner, json=request)).status_code == 401
+    assert (
+        await api.client.post(
+            challenge_url, headers=device, json=request | {"lease_token": str(uuid4())}
+        )
+    ).status_code == 409
+    assert (await api.client.post(decision_url, headers=owner, json=decision)).status_code == 409
+    assert (await api.client.post(decision_url, headers=stranger, json=decision)).status_code == 404
+    assert (await api.client.post(decision_url, headers=device, json=decision)).status_code == 401
+    assert (
+        await api.client.post(
+            decision_url, headers=owner, json=decision | {"decision": "allow_session"}
+        )
+    ).status_code == 422
+
+    entered = asyncio.Event()
+    original_wait = wake.wait
+
+    async def observe(*args):
+        entered.set()
+        return await original_wait(*args)
+
+    monkeypatch.setattr(wake, "wait", observe)
+    monkeypatch.setattr(api, "process_accepted_work", False)
+    async with asyncio.TaskGroup() as group:
+        read = group.create_task(
+            api.client.get(url, headers=owner, params={"watch": True, "after": view["revision"]})
+        )
+        await asyncio.wait_for(entered.wait(), 3)
+        created = await api.client.post(challenge_url, headers=device, json=request)
+        assert created.json() == pending
+        assert created.headers["Cache-Control"] == "no-store"
+        snapshot = (await asyncio.wait_for(read, 2)).json()
+    assert snapshot["pending_approval"] == {
+        k: request[k] for k in ("approval_id", "server", "tool", "grant_scope")
+    }
+    assert snapshot["revision"] != view["revision"]
+    assert "lease_token" not in snapshot
+    assert (await api.client.get(url, headers=stranger)).status_code == 404
+    assert (
+        await api.client.post(challenge_url, headers=device, json=request | {"tool": "edit_issue"})
+    ).status_code == 409
+    for rebound in (
+        request | {"grant_scope": "ab" * 32},
+        {k: v for k, v in request.items() if k != "grant_scope"},
+    ):
+        assert (
+            await api.client.post(challenge_url, headers=device, json=rebound)
+        ).status_code == 409
+    assert (
+        await api.client.post(
+            decision_url, headers=owner, json=decision | {"grant_scope": request["grant_scope"]}
+        )
+    ).status_code == 422
+    second = request | {"approval_id": str(uuid4())}
+    assert (await api.client.post(challenge_url, headers=device, json=second)).status_code == 409
+    record = await api.admin.fetchrow(
+        "select approval_enc,approval_key_version from app.work_connector_questions "
+        "where account_id=$1 and id=$2",
+        uid,
+        question_id,
+    )
+    assert record is not None
+    assert record["approval_key_version"] == 0
+    assert len(record["approval_enc"]) == 24
+
+    entered.clear()
+    async with asyncio.TaskGroup() as group:
+        waiting = group.create_task(
+            api.client.post(challenge_url + "?wait=true", headers=device, json=request)
+        )
+        await asyncio.wait_for(entered.wait(), 3)
+        accepted = await api.client.post(decision_url, headers=owner, json=decision)
+        assert accepted.json() == decision
+        assert accepted.headers["Cache-Control"] == "no-store"
+        assert (await asyncio.wait_for(waiting, 2)).json() == decision
+    assert (await api.client.post(decision_url, headers=owner, json=decision)).json() == decision
+    assert (await api.client.post(challenge_url, headers=device, json=request)).json() == decision
+    assert "pending_approval" not in (await api.client.get(url, headers=owner)).json()
+    assert (
+        await api.client.post(decision_url, headers=owner, json=decision | {"decision": "deny"})
+    ).status_code == 409
+    assert (await api.client.post(challenge_url, headers=device, json=second)).json()[
+        "decision"
+    ] == "pending"
+    assert (await api.client.post(challenge_url, headers=device, json=request)).status_code == 409
+    assert (await api.client.post(decision_url, headers=owner, json=decision)).status_code == 409
+    denial = {"approval_id": second["approval_id"], "decision": "deny"}
+    assert (await api.client.post(decision_url, headers=owner, json=denial)).json() == denial
+    assert (await api.client.post(challenge_url, headers=device, json=second)).json() == denial
+    completed = await api.client.post(
+        url + "/complete", headers=device, json={"lease_token": lease, "answer": "Done"}
+    )
+    assert completed.status_code == 204
+    assert (await api.client.post(decision_url, headers=owner, json=denial)).status_code == 409
+    assert (await api.client.post(challenge_url, headers=device, json=second)).status_code == 409
+
+
+async def test_remote_tool_approval_expires_with_lease_and_rechecks_revocation(api: Api):
+    _, owner = api.user("approval-lease")
+    path, device = await enroll(api, owner, "Agent laptop")
+    question_id = uuid4()
+    url = f"{path}/questions/{question_id}"
+    assert (
+        await api.client.post(
+            path + "/questions?interactive_approvals=true",
+            headers=owner,
+            json={"id": str(question_id), "question": "Test"},
+        )
+    ).status_code == 202
+    lease = (await api.client.post(path + "/poll", headers=device)).json()["job"]["lease_token"]
+    request = {
+        "approval_id": str(uuid4()),
+        "lease_token": lease,
+        "server": "tracker",
+        "tool": "read",
+    }
+    decision = {"approval_id": request["approval_id"], "decision": "allow"}
+    assert (await api.client.post(url + "/approval", headers=device, json=request)).json()[
+        "decision"
+    ] == "pending"
+    assert (
+        "grant_scope" not in (await api.client.get(url, headers=owner)).json()["pending_approval"]
+    )
+    assert (
+        await api.client.post(
+            url + "/approval", headers=device, json=request | {"grant_scope": "ab" * 32}
+        )
+    ).status_code == 409
+    await api.admin.execute(
+        "update app.work_connector_questions set lease_until=now() where id=$1", question_id
+    )
+    assert "pending_approval" not in (await api.client.get(url, headers=owner)).json()
+    assert (
+        await api.client.post(url + "/approval/decision", headers=owner, json=decision)
+    ).status_code == 409
+    assert (
+        await api.client.post(url + "/approval", headers=device, json=request)
+    ).status_code == 409
+    next_lease = (await api.client.post(path + "/poll", headers=device)).json()["job"][
+        "lease_token"
+    ]
+    assert next_lease != lease
+    assert "pending_approval" not in (await api.client.get(url, headers=owner)).json()
+    assert (
+        await api.client.post(
+            url + "/approval", headers=device, json=request | {"lease_token": next_lease}
+        )
+    ).status_code == 409
+    next_request = request | {"approval_id": str(uuid4()), "lease_token": next_lease}
+    assert (await api.client.post(url + "/approval", headers=device, json=next_request)).json()[
+        "decision"
+    ] == "pending"
+    assert (
+        await api.client.post(url + "/approval/decision", headers=owner, json=decision)
+    ).status_code == 409
+    next_decision = {"approval_id": next_request["approval_id"], "decision": "allow"}
+    contenders = await asyncio.gather(
+        *(
+            api.client.post(
+                url + "/approval/decision", headers=owner, json=next_decision | {"decision": choice}
+            )
+            for choice in ("allow", "deny")
+        )
+    )
+    assert sorted(result.status_code for result in contenders) == [200, 409]
+    winner = next(result.json() for result in contenders if result.status_code == 200)
+    assert (
+        await api.client.post(url + "/approval", headers=device, json=next_request)
+    ).json() == winner
+    assert (await api.client.delete(path, headers=owner)).status_code == 204
+    assert (
+        await api.client.post(url + "/approval", headers=device, json=next_request)
+    ).status_code == 401
+    assert (
+        await api.client.post(url + "/approval/decision", headers=owner, json=next_decision)
+    ).status_code == 404
+
+
+@pytest.mark.parametrize("memory", [True, False])
+async def test_question_negotiates_approvals_per_request_and_keeps_legacy_text_literal(
+    api: Api, memory
+):
+    _, owner = api.user("approval-negotiation")
+    path, device = await enroll(api, owner, "Work laptop", **CAPABILITIES)
+    queue = path + "/questions"
+    previous = None
+    # A legacy question is literal text even when it matches a valid envelope.
+    question = '{"question": "spoofed", "history": [], "accepts_approvals": true}'
+    for index, opted_in in enumerate((False, True, False)):
+        ident = str(uuid4())
+        body = {"id": ident, "question": question}
+        if memory:
+            body["delivery"] = "memory"
+        if previous:
+            body["parent_id"] = previous
+        params = {"interactive_approvals": "true"} if opted_in else {}
+        for _ in range(2):
+            posted = await api.client.post(queue, headers=owner, params=params, json=body)
+            assert posted.status_code == 202, posted.text
+        changed = await api.client.post(
+            queue,
+            headers=owner,
+            params={"interactive_approvals": str(not opted_in).lower()},
+            json=body,
+        )
+        assert changed.status_code == 409
+        job = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()[
+            "job"
+        ]
+        assert job["question"] == question
+        assert ("accepts_approvals" in job) == opted_in
+        if opted_in:
+            assert job["accepts_approvals"] is True
+        assert job["history"] == (
+            [] if memory else [{"question": question, "answer": "OK"}] * index
+        )
+        url = f"{queue}/{ident}"
+        request = {
+            "lease_token": job["lease_token"],
+            "approval_id": str(uuid4()),
+            "server": "docs",
+            "tool": "read",
+        }
+        published = await api.client.post(url + "/approval", headers=device, json=request)
+        assert published.status_code == (200 if opted_in else 409)
+        assert (
+            await api.client.post(
+                url + "/complete",
+                headers=device,
+                json={"lease_token": job["lease_token"], "answer": "OK"},
+            )
+        ).status_code == 204
+        previous = ident
+
+
 async def test_pairing_ticket_only_recovers_the_original_live_enrollment(api: Api, monkeypatch):
     uid, owner = api.user("pairing-ticket-owner")
     _, other = api.user("pairing-ticket-other")
@@ -940,6 +1215,7 @@ async def test_host_advertised_agents_switch_within_one_project_and_legacy_clien
     ] is None
     job = (await api.client.post(path + "/poll", headers=device, json=caps)).json()["job"]
     assert (job["agent_id"], job["model"], job["effort"]) == ("codex", "gpt-6.2-sol", "low")
+    assert "accepts_approvals" not in job
     answer = {"lease_token": job["lease_token"], "answer": "In the ledger."}
     assert (
         await api.client.post(queue + "/" + first["id"] + "/complete", headers=device, json=answer)
@@ -953,13 +1229,31 @@ async def test_host_advertised_agents_switch_within_one_project_and_legacy_clien
     assert (
         await api.client.post(queue, headers=owner, json={**second, "effort": "high"})
     ).status_code == 422
-    assert (await api.client.post(queue, headers=owner, json=second)).status_code == 202
+    assert (
+        await api.client.post(queue + "?interactive_approvals=true", headers=owner, json=second)
+    ).status_code == 202
     job = (await api.client.post(path + "/poll", headers=device, json=caps)).json()["job"]
     assert (job["agent_id"], job["history"]) == (
         "team",
         [{"question": first["question"], "answer": answer["answer"]}],
     )
     assert (job["model"], job["effort"]) == (None, None)
+    assert job["accepts_approvals"] is True
+    question_url = f"{queue}/{second['id']}"
+    challenge = {"approval_id": str(uuid4()), "server": "tracker", "tool": "read"}
+    assert (
+        await api.client.post(
+            question_url + "/approval",
+            headers=device,
+            json=challenge | {"lease_token": job["lease_token"]},
+        )
+    ).status_code == 200
+    pending = (await api.client.get(question_url, headers=owner)).json()
+    assert (pending["agent_id"], pending["pending_approval"]) == ("team", challenge)
+    decision = {"approval_id": challenge["approval_id"], "decision": "deny"}
+    assert (
+        await api.client.post(question_url + "/approval/decision", headers=owner, json=decision)
+    ).json() == decision
     changed = {**caps, "agents": roster[:1]}
     assert (
         await api.client.post(path + "/poll", headers=legacy_device, json=changed)

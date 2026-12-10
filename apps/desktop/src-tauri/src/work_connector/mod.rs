@@ -1,5 +1,7 @@
 mod acp;
 mod agent;
+mod approvals;
+mod claude_mcp;
 mod context;
 pub(crate) mod direct;
 #[cfg(test)]
@@ -7,14 +9,20 @@ mod flow_test;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod mac_store;
 mod pairing;
+mod project_files;
+mod project_history;
 pub(crate) use pairing::ProjectStorage;
 mod provider_error;
 mod relay;
+mod repository;
 mod resume;
 mod stream;
 #[cfg(test)]
 mod stream_test;
 mod usage;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_store;
+pub(crate) mod workspace_tools;
 
 use crate::AppState;
 pub(crate) use acp::fingerprint as launch_fingerprint;
@@ -22,6 +30,7 @@ use agent::AgentSettings;
 pub(crate) use agent::Provider;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
@@ -32,6 +41,70 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const GRANT_KEY: &str = "work-project-connector-v1";
+
+#[derive(Clone, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct ProjectAccess {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github_repository: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    work_context: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_approve: bool,
+}
+
+type AgentAccess = BTreeMap<String, ProjectAccess>;
+
+fn builtin_profile(id: &str) -> bool {
+    matches!(id, "claude" | "codex")
+}
+
+fn source_key(id: &str, launch_pin: Option<&str>) -> String {
+    // Registered profile IDs cannot contain a colon.
+    launch_pin.map_or_else(|| id.to_owned(), |pin| format!("{id}:{pin}"))
+}
+
+#[derive(Clone, Default)]
+struct AccessChannels(Arc<std::sync::Mutex<BTreeMap<String, watch::Sender<ProjectAccess>>>>);
+
+impl AccessChannels {
+    fn from_grant(grant: &Grant) -> Self {
+        let channels = Self::default();
+        channels.replace(grant);
+        channels
+    }
+
+    fn replace(&self, grant: &Grant) {
+        let mut sources: AgentAccess = grant
+            .sources_by_agent()
+            .into_iter()
+            .filter_map(|(id, sources)| {
+                let pin = grant.source_pin(&id);
+                (builtin_profile(&id) || pin.is_some()).then(|| (source_key(&id, pin), sources))
+            })
+            .collect();
+        let mut channels = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, channel) in channels.iter() {
+            let next = sources.remove(id).unwrap_or_default();
+            channel.send_if_modified(|current| {
+                if *current == next {
+                    return false;
+                }
+                *current = next;
+                true
+            });
+        }
+        channels.extend(sources.into_iter().map(|(id, access)| (id, watch::channel(access).0)));
+    }
+
+    fn channel(&self, id: &str) -> watch::Sender<ProjectAccess> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_owned())
+            .or_insert_with(|| watch::channel(ProjectAccess::default()).0)
+            .clone()
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Grant {
@@ -51,6 +124,12 @@ struct Grant {
     #[serde(flatten, default)]
     settings: AgentSettings,
     project_path: PathBuf,
+    #[serde(flatten, default)]
+    access: ProjectAccess,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agent_access: AgentAccess,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    source_pins: BTreeMap<String, String>,
     api_base: String,
     owner_namespace: String,
     device_token: String,
@@ -59,8 +138,86 @@ struct Grant {
 }
 
 impl Grant {
+    fn original_profile(&self) -> &str {
+        self.agent_profile_id.as_deref().unwrap_or(self.provider.name())
+    }
+
+    fn sources_by_agent(&self) -> AgentAccess {
+        let mut sources = self.agent_access.clone();
+        sources.insert(self.original_profile().to_owned(), self.access.clone());
+        sources
+    }
+
+    fn source_pin(&self, id: &str) -> Option<&str> {
+        if builtin_profile(id) {
+            return None;
+        }
+        self.source_pins
+            .get(id)
+            .map(String::as_str)
+            .or_else(|| (id == self.original_profile()).then_some(self.launch_pin.as_deref()).flatten())
+    }
+
+    fn sources_for(&self, id: &str) -> ProjectAccess {
+        if id == self.original_profile() {
+            self.access.clone()
+        } else {
+            self.agent_access.get(id).cloned().unwrap_or_default()
+        }
+    }
+
+    fn set_sources(&mut self, id: &str, sources: ProjectAccess, launch_pin: Option<String>) {
+        if let Some(pin) = launch_pin.filter(|_| sources != ProjectAccess::default()) {
+            self.source_pins.insert(id.to_owned(), pin);
+        } else {
+            self.source_pins.remove(id);
+        }
+        if id == self.original_profile() {
+            self.access = sources;
+        } else if sources == ProjectAccess::default() {
+            self.agent_access.remove(id);
+        } else {
+            self.agent_access.insert(id.to_owned(), sources);
+        }
+    }
+
+    fn change_sources(
+        &mut self,
+        profile: &str,
+        source: AccessSource,
+        enabled: bool,
+        repository: Option<String>,
+        selected_pin: Option<String>,
+    ) -> Result<bool, String> {
+        let old = self.sources_for(profile);
+        let old_pin = self.source_pin(profile).map(str::to_owned);
+        let pin = if enabled { selected_pin } else { old_pin.clone() };
+        // Re-approving a changed registration starts a fresh source grant.
+        let mut next = if pin == old_pin { old.clone() } else { ProjectAccess::default() };
+        match source {
+            AccessSource::Github => next.github_repository = repository,
+            AccessSource::WorkContext => {
+                next.work_context = enabled;
+                if !enabled {
+                    next.auto_approve = false;
+                }
+            }
+            AccessSource::AutoApprove => {
+                if enabled && !next.work_context {
+                    return Err("Enable work agent context for this project and agent first.".into());
+                }
+                next.auto_approve = enabled;
+            }
+        }
+        if next == old && pin == old_pin {
+            return Ok(false);
+        }
+        self.set_sources(profile, next, pin);
+        Ok(true)
+    }
+
     fn fixed_profile(&self, requested: Option<&str>) -> Result<&str, String> {
-        let id = self.agent_profile_id.as_deref().unwrap_or(self.provider.name());
+        let id = self.original_profile();
         if requested.is_some_and(|requested| requested != id) {
             return Err("This project is authorized for its original agent only.".into());
         }
@@ -107,11 +264,17 @@ struct Controller {
 
 struct Project {
     grant: Grant,
+    policy: ProjectPolicy,
     task: Option<JoinHandle<()>>,
     notice: relay::Notice,
     retry: Arc<tokio::sync::Notify>,
     revoked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone)]
+struct ProjectPolicy {
     computer_owned: Arc<std::sync::atomic::AtomicBool>,
+    sources: AccessChannels,
 }
 
 #[derive(Serialize)]
@@ -128,6 +291,12 @@ pub(crate) struct ConnectorStatus {
     #[serde(flatten)]
     settings: AgentSettings,
     project_path: Option<PathBuf>,
+    github_repository: Option<String>,
+    work_context: bool,
+    auto_approve: bool,
+    agent_access: BTreeMap<String, serde_json::Value>,
+    #[serde(skip)]
+    source_pins: BTreeMap<String, Option<String>>,
     last_error: Option<String>,
 }
 
@@ -408,7 +577,9 @@ impl Controller {
                             self.attach(grant, http.clone(), login.clone(), account.handle.clone());
                             continue;
                         }
+                        project.policy.sources.replace(&grant);
                         project
+                            .policy
                             .computer_owned
                             .store(grant.computer_owned, std::sync::atomic::Ordering::Release);
                         project.grant = grant;
@@ -434,7 +605,7 @@ impl Controller {
         self.start(
             grant,
             login,
-            move |mut grant, info, retry, computer_owned| async move {
+            move |mut grant, info, retry, policy| async move {
                 let account = app.state::<AppState>();
                 let origin = account.settings.lock().unwrap().active_urls().1.to_owned();
                 if grant.device_token.is_empty() && grant.pairing_ticket.is_some() {
@@ -489,7 +660,7 @@ impl Controller {
                         }
                     }
                 }
-                relay::work(http, grant, info, retry, computer_owned, app).await;
+                relay::work(http, grant, info, retry, policy, app).await;
             },
             move || {
                 let account = notify_app.state::<AppState>();
@@ -510,12 +681,15 @@ impl Controller {
         &mut self,
         grant: Grant,
         mut login: watch::Receiver<()>,
-        work: impl FnOnce(Grant, relay::Notice, Arc<tokio::sync::Notify>, Arc<std::sync::atomic::AtomicBool>) -> F,
+        work: impl FnOnce(Grant, relay::Notice, Arc<tokio::sync::Notify>, ProjectPolicy) -> F,
         on_revoked: impl FnOnce() + Send + 'static,
     ) {
-        let computer_owned = Arc::new(std::sync::atomic::AtomicBool::new(grant.computer_owned));
+        let policy = ProjectPolicy {
+            computer_owned: Arc::new(std::sync::atomic::AtomicBool::new(grant.computer_owned)),
+            sources: AccessChannels::from_grant(&grant),
+        };
         let mut project = Project {
-            computer_owned: computer_owned.clone(),
+            policy: policy.clone(),
             grant,
             task: None,
             notice: Arc::default(),
@@ -534,8 +708,7 @@ impl Controller {
             );
         } else if !project.grant.local_only {
             let revoked = project.revoked.clone();
-            let worker =
-                work(project.grant.clone(), project.notice.clone(), project.retry.clone(), computer_owned);
+            let worker = work(project.grant.clone(), project.notice.clone(), project.retry.clone(), policy);
             project.task = Some(tokio::spawn(async move {
                 tokio::select! {
                     biased;
@@ -585,7 +758,7 @@ impl Project {
         updated.computer_owned = true;
         pairing::save(store, &updated)?;
         self.grant = updated;
-        self.computer_owned.store(true, std::sync::atomic::Ordering::Release);
+        self.policy.computer_owned.store(true, std::sync::atomic::Ordering::Release);
         self.retry.notify_one();
         Ok(())
     }
@@ -615,8 +788,60 @@ impl ConnectorStatus {
             agent_label: g.and_then(|g| g.agent_label.clone()),
             settings: g.map(|g| g.settings.clone()).unwrap_or_default(),
             project_path: g.map(|g| g.project_path.clone()),
+            github_repository: g.and_then(|g| g.access.github_repository.clone()),
+            work_context: g.is_some_and(|g| g.access.work_context),
+            auto_approve: g.is_some_and(|g| g.access.work_context && g.access.auto_approve),
+            agent_access: g
+                .into_iter()
+                .flat_map(Grant::sources_by_agent)
+                .map(|(id, access)| {
+                    (
+                        id,
+                        json!({"githubRepository":access.github_repository, "workContext":access.work_context,
+                    "autoApprove":access.work_context && access.auto_approve}),
+                    )
+                })
+                .collect(),
+            source_pins: g
+                .into_iter()
+                .flat_map(|grant| {
+                    grant.sources_by_agent().into_iter().filter_map(move |(id, access)| {
+                        if builtin_profile(&id) || access == ProjectAccess::default() {
+                            return None;
+                        }
+                        let pin = grant.source_pin(&id).map(str::to_owned);
+                        Some((id, pin))
+                    })
+                })
+                .collect(),
             last_error: notice.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
+    }
+    fn check_custom_sources(mut self, mut fingerprint: impl FnMut(&str) -> Option<String>) -> Self {
+        for (id, saved) in &self.source_pins {
+            if saved.is_some() && fingerprint(id) == *saved {
+                continue;
+            }
+            self.agent_access
+                .insert(id.clone(), json!({"githubRepository":null,"workContext":false,"autoApprove":false}));
+            if self.agent_profile_id.as_deref().or_else(|| self.provider.map(|p| p.name()))
+                == Some(id.as_str())
+            {
+                self.github_repository = None;
+                self.work_context = false;
+                self.auto_approve = false;
+            }
+        }
+        self
+    }
+
+    fn on_host(self, app: &AppHandle) -> Self {
+        // Display current registration state from the local profile file. Execution also
+        // requires the separately protected launch approval on the project computer.
+        self.check_custom_sources(|id| {
+            let (mut launch, _, _) = crate::agent_hub::binding(app, Some(id), "acp").ok()?;
+            acp::fingerprint(launch.as_mut()?).ok()
+        })
     }
 }
 
@@ -705,7 +930,7 @@ async fn validated_local(
     account: &AppState,
     expected: u64,
     connector_id: Uuid,
-) -> Result<Grant, String> {
+) -> Result<(Grant, AccessChannels), String> {
     let diagnostics = crate::support_reports::recorder_for_revision(expected);
     let state = app.state::<WorkConnector>();
     let mut c = state.controller.lock().await;
@@ -714,9 +939,11 @@ async fn validated_local(
         return Err("Your sign-in changed. Choose the project again.".into());
     }
     let grant = c.active_grant(expected, connector_id)?.clone();
+    let index = c.project_index(Some(connector_id))?.ok_or("Choose a connected project.")?;
+    let sources = c.projects[index].policy.sources.clone();
     drop(c);
     grant.check_folder(&diagnostics).await?;
-    Ok(grant)
+    Ok((grant, sources))
 }
 
 #[tauri::command]
@@ -791,30 +1018,55 @@ fn local_descriptors(c: &Controller) -> Vec<serde_json::Value> {
         }).collect()
 }
 
-type LocalProfile = (Option<crate::agent_hub::AgentLaunch>, String);
+struct LocalProfile {
+    id: String,
+    launch_pin: Option<String>,
+    provider: Provider,
+    launch: Option<crate::agent_hub::AgentLaunch>,
+    behavior: String,
+}
 
 fn resolve_project_agent(
     app: &AppHandle,
     grant: &Grant,
     requested: Option<&str>,
-) -> Result<(Provider, LocalProfile), String> {
+) -> Result<LocalProfile, String> {
     if grant.computer_owned {
         let roster = crate::agent_hub::project_agents(app, false)?;
         let selected = roster
             .selected(requested.or(grant.agent_profile_id.as_deref()))
             .ok_or("The selected agent is unavailable on the project computer. Choose an available agent.")?;
-        return Ok((selected.provider, (selected.launch.clone(), roster.behavior)));
+        return Ok(LocalProfile {
+            id: selected.id.clone(),
+            launch_pin: selected.launch.clone().as_mut().map(acp::fingerprint).transpose()?,
+            provider: selected.provider,
+            launch: selected.launch.clone(),
+            behavior: roster.behavior,
+        });
     }
     let id = grant.fixed_profile(requested)?;
     if !matches!(grant.provider, Provider::Acp) {
-        return Ok((grant.provider, (None, crate::agent_hub::behavior(app, id)?)));
+        return Ok(LocalProfile {
+            id: id.into(),
+            launch_pin: None,
+            provider: grant.provider,
+            launch: None,
+            behavior: crate::agent_hub::behavior(app, id)?,
+        });
     }
     let (launch, _, behavior) = crate::agent_hub::binding(app, Some(id), "acp")?;
     let mut launch = launch.ok_or("Choose a registered agent on the work laptop.")?;
-    if grant.launch_pin.as_deref() != Some(acp::fingerprint(&mut launch)?.as_str()) {
+    let pin = acp::fingerprint(&mut launch)?;
+    if grant.launch_pin.as_deref() != Some(pin.as_str()) {
         return Err("The registered agent's launch settings changed. Reconnect the project on the work laptop to use them.".into());
     }
-    Ok((grant.provider, (Some(launch), behavior)))
+    Ok(LocalProfile {
+        id: id.into(),
+        launch_pin: Some(pin),
+        provider: grant.provider,
+        launch: Some(launch),
+        behavior,
+    })
 }
 
 pub(crate) fn installed_program(provider: &str) -> Option<PathBuf> {
@@ -844,7 +1096,7 @@ pub(crate) async fn work_connector_status(
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
     let c = read_status(&state, &account, account_scope.as_deref(), retry).await?;
-    Ok(c.status())
+    Ok(c.status().on_host(window.app_handle()))
 }
 
 #[tauri::command]
@@ -857,7 +1109,7 @@ pub(crate) async fn work_connector_statuses(
 ) -> Result<Vec<ConnectorStatus>, String> {
     local_window(&window)?;
     let c = read_status(&state, &account, account_scope.as_deref(), retry).await?;
-    Ok(c.projects.iter().map(Project::status).collect())
+    Ok(c.projects.iter().map(|p| p.status().on_host(window.app_handle())).collect())
 }
 
 async fn read_status<'a>(
@@ -959,6 +1211,7 @@ pub(crate) async fn work_connector_enable(
     model: Option<String>,
     effort: Option<String>,
     local_only: Option<bool>,
+    work_context: Option<bool>,
     account_scope: Option<String>,
 ) -> Result<ConnectorStatus, String> {
     local_window(&window)?;
@@ -1008,7 +1261,12 @@ pub(crate) async fn work_connector_enable(
     let roster = if computer_owned { Some(crate::agent_hub::project_agents(&app, true)?) } else { None };
     let (provider, profile_id, agent_label, launch_pin) = if let Some(roster) = &roster {
         match roster.selected(None) {
-            Some(agent) => (agent.provider, Some(agent.id.clone()), Some(agent.name.clone()), None),
+            Some(agent) => (
+                agent.provider,
+                Some(agent.id.clone()),
+                Some(agent.name.clone()),
+                agent.launch.clone().as_mut().map(acp::fingerprint).transpose()?,
+            ),
             None => (Provider::Codex, None, None, None),
         }
     } else {
@@ -1092,6 +1350,7 @@ pub(crate) async fn work_connector_enable(
             serde_json::from_value(response).map_err(|_| "Invalid pairing response.")?;
         (enrolled, api_base, Some(api))
     };
+    let initial_work_context = profile_id.is_some() && work_context.unwrap_or(false);
     let grant = Grant {
         computer_owned,
         local_only,
@@ -1103,6 +1362,9 @@ pub(crate) async fn work_connector_enable(
         agent_label,
         settings,
         project_path: root,
+        access: ProjectAccess { work_context: initial_work_context, ..Default::default() },
+        agent_access: Default::default(),
+        source_pins: Default::default(),
         api_base,
         owner_namespace,
         device_token: enrolled.device_token,
@@ -1139,7 +1401,7 @@ pub(crate) async fn work_connector_enable(
         return Err(error);
     }
     paired_event(&app, expected, Some(enrolled_id));
-    Ok(c.projects.last().expect("newly attached project").status())
+    Ok(c.projects.last().expect("newly attached project").status().on_host(window.app_handle()))
 }
 
 #[tauri::command]
@@ -1192,7 +1454,7 @@ pub(crate) async fn work_connector_update_settings(
         *g = updated;
         Ok(())
     })?;
-    Ok(project.status())
+    Ok(project.status().on_host(window.app_handle()))
 }
 
 #[tauri::command]
@@ -1221,7 +1483,73 @@ pub(crate) async fn work_connector_allow_agent_switching(
             project.allow_agent_switching(account.project_store.as_ref())?;
             paired_event(window.app_handle(), expected, None);
         }
-        Ok(project.status())
+        Ok(project.status().on_host(window.app_handle()))
+    })
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AccessSource {
+    Github,
+    WorkContext,
+    AutoApprove,
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn work_connector_set_access(
+    window: WebviewWindow,
+    state: State<'_, WorkConnector>,
+    account: State<'_, AppState>,
+    account_scope: String,
+    connector_id: Uuid,
+    agent_id: Option<String>,
+    source: AccessSource,
+    enabled: bool,
+) -> Result<ConnectorStatus, String> {
+    local_window(&window)?;
+    let expected = revision(&account, Some(&account_scope))?;
+    let changed = "Project access changed. Reopen the settings for this project.";
+    let grant = {
+        let mut controller = state.controller.lock().await;
+        controller.load(&account, state.login_changes.subscribe()).await?;
+        controller.active_grant(expected, connector_id)?.clone()
+    };
+    let profile = agent_id.unwrap_or_else(|| grant.original_profile().to_owned());
+    let selected_pin = if enabled {
+        let app = window.app_handle().clone();
+        let (host_grant, requested) = (grant.clone(), profile.clone());
+        // Resolve against the approved roster on the owner computer, including custom launch pins.
+        tokio::task::spawn_blocking(move || resolve_project_agent(&app, &host_grant, Some(&requested)))
+            .await
+            .map_err(|_| "Couldn't check this computer's agents.")??
+            .launch_pin
+    } else {
+        None
+    };
+    let repository = if source == AccessSource::Github && enabled {
+        Some(repository::github_origin(&grant.project_path).await?)
+    } else {
+        None
+    };
+    let mut c = state.controller.lock().await;
+    account.startup_credits.with_login(|active| {
+        if active != Some(expected) {
+            return Err(changed.into());
+        }
+        let current = c.active_grant(expected, connector_id)?;
+        if current.project_path != grant.project_path {
+            return Err(changed.into());
+        }
+        let index = c.project_index(Some(connector_id))?.ok_or(changed)?;
+        let project = &mut c.projects[index];
+        let mut updated = project.grant.clone();
+        if updated.change_sources(&profile, source, enabled, repository, selected_pin)? {
+            pairing::save(account.project_store.as_ref(), &updated)?;
+            project.policy.sources.replace(&updated);
+            project.grant = updated;
+        }
+        Ok(project.status().on_host(window.app_handle()))
     })
 }
 
@@ -1294,11 +1622,11 @@ pub(crate) async fn work_connector_disable(
             );
         }
         paired_event(&app, expected, None);
-        return Ok(c.status());
+        return Ok(c.status().on_host(window.app_handle()));
     }
     restored?;
     let Some(index) = c.project_index(connector_id)? else {
-        return Ok(c.status());
+        return Ok(c.status().on_host(window.app_handle()));
     };
     let grant = c.projects[index].grant.clone();
     account.startup_credits.with_login(|active| -> Result<(), String> {

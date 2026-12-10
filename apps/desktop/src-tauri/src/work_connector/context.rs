@@ -68,7 +68,7 @@ pub(super) struct Excerpt {
     text: String,
 }
 
-fn eligible(path: &Path) -> bool {
+pub(super) fn eligible(path: &Path) -> bool {
     let extension = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_lowercase();
     matches!(
         extension.as_str(),
@@ -107,7 +107,7 @@ fn eligible(path: &Path) -> bool {
     )
 }
 
-fn visible(entry: &ignore::DirEntry) -> bool {
+pub(super) fn visible(entry: &ignore::DirEntry) -> bool {
     if entry.depth() == 0 {
         return true;
     }

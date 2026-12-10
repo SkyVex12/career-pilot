@@ -4,7 +4,8 @@ import { Icon } from "./ui/Icon";
 import { useStandaloneProjectChat, WorkConnectorAsk } from "./WorkConnectorAsk";
 import { folderName, savedProject, type ComputerProject, type ProjectInventory } from "./useComputerProjects";
 import {
-  allowWorkProjectAgentSwitching, chooseWorkProject, disableWorkConnector, enableWorkConnector, openWorkProjectFolder,
+  allowWorkProjectAgentSwitching, chooseWorkProject, disableWorkConnector,
+  enableWorkConnector, openWorkProjectFolder,
 } from "./workConnector";
 import "./workConnector.css";
 
@@ -143,7 +144,7 @@ function ProjectDraft({ path, inventory, accountScope, accountLabel, localOnly, 
   return <div className="project-draft">
     <h5 tabIndex={-1} ref={draftHeading}>Connect {folderName(path)}</h5>
     <code className="work-connector-path">{path}</code>
-    <p>Choose which approved agent reads this folder in Project AI.</p>
+    <p>Choose an agent for this folder in Project AI. To connect its work tools or saved project chats, open Agents → Behavior.</p>
     <Checkbox label="Also allow my other computers" checked={share} disabled={busy} onChange={setShare}
       hint={share ? "Available while this computer is awake and signed in" + (accountLabel ? " as " + accountLabel + "." : ".") : undefined} />
     {share && <Field label="Computer name"><Input maxLength={120} value={label} disabled={busy} onChange={e => setLabel(e.target.value)} /></Field>}

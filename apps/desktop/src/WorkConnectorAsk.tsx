@@ -8,6 +8,7 @@ import { ProjectChatComposer, entryQuestion, evidenceQuestion, summaryQuestion }
 import { ProjectChatUsage, reportedLimits } from "./ProjectChatUsage";
 import { ProjectChatRecovery, chatFailure } from "./ProjectChatFailure";
 import { ProjectChatDelivery, ProjectChatTurn } from "./ProjectChatTurn";
+import { ProjectChatApproval } from "./ProjectChatApproval";
 import { createProjectChat, pendingTurn, projectChatRoute, type ChatTurn } from "./projectChatSession";
 import { followupContext } from "./projectChatContext";
 import { Button, ConfirmDialog, IconButton } from "./ui";
@@ -57,6 +58,7 @@ interface WorkConnectorAskProps {
   sessionId?: string;
   standaloneId?: string;
   requestedQuestion?: WorkQuestionRequest | null;
+  onApprovalPending?: () => void;
 }
 
 /** Keep a standalone conversation attached to this surface across temporary account reads. */
@@ -94,7 +96,7 @@ function completedParent(turns: ChatTurn[], focus: ChatTurn | undefined, destina
     && (destination !== "server" || parent.destination === "server") ? parent : null;
 }
 
-function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScopeMismatch, pairedConnectorId, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion }: WorkConnectorAskProps) {
+function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScopeMismatch, pairedConnectorId, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion, onApprovalPending }: WorkConnectorAskProps) {
   const storage = useProjectChatStorage(accountScope ? { accountScope, profile } : undefined);
   const [saveFailed, setSaveFailed] = useState<ChatDestination | null>(null);
   const [history] = useState(() => inTauri && accountScope
@@ -484,6 +486,10 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
         if (feed.current) feed.current.scrollTop = feed.current.scrollHeight;
         followsLatest.current = true; setAwayFromLatest(false);
       }}>Jump to latest <Icon name="chevronDown" size={13} /></button>}
+      {accountScope && turns.map(turn => pendingTurn(turn) && turn.response?.pending_approval &&
+        <ProjectChatApproval key={turn.jobId + "/" + turn.response.pending_approval.approval_id}
+          turn={turn} read={turn.response.pending_approval} store={store} accountScope={accountScope}
+          meeting={Boolean(sessionId)} onAttention={onApprovalPending} />)}
       {connectors.length > 0 && <ProjectChatComposer key={selectedId} connector={chatProject} options={preferences.options}
         onOptionsChange={options => store.setPreferences({ options, ...(route?.agentId && { agents: { ...preferences.agents, [selectedId]: route.agentId } }) })} editor={composer} text={text} onTextChange={editDraft}
         replyTo={reply?.question} onNewQuestion={() => { store.startNewThread(draftKey); setReplyFocus(null); }}

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Button, ConfirmDialog, Dialog, Field, IconButton, Input, Tabs, Textarea, Tooltip } from "./ui";
 import { Icon, type IconName } from "./ui/Icon";
 import { AgentMcpServers } from "./AgentMcpServers";
+import { AgentApprovalSetting } from "./AgentApprovalSetting";
 import { MyAgentList, type ProjectSetupRequest } from "./MyAgentList";
 import { AgentCatalog } from "./AgentCatalog";
 import type { AgentProfile as Profile, CatalogEntry as Entry } from "./agentProviders";
@@ -204,6 +205,9 @@ export function AgentsWorkspace({
         </Button>
       </div>
       {saved && <p role="status">Meeting instructions saved.</p>}
+      <AgentApprovalSetting key={workspaceScope?.accountScope ?? "signed-out"}
+        accountScope={workspaceScope?.accountScope} profiles={hub?.profiles ?? []}
+        defaultAgentId={hub?.default_id} onProjectSettings={() => setTab("agents")} />
       <ProjectChatStorageSetting workspaceScope={workspaceScope} />
     </section>
   );

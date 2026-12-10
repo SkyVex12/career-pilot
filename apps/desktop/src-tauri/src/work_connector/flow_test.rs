@@ -6,6 +6,117 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+#[test]
+fn pairing_remembers_work_context_only_when_the_owner_has_granted_it() {
+    let previous = json!({
+        "id":Uuid::new_v4(),"label":"Work Mac","provider":"claude",
+        "project_path":"/projects/pioneer","api_base":"https://example.test",
+        "owner_namespace":"owner","device_token":"fixture"
+    });
+    let mut grant: Grant = serde_json::from_value(previous).unwrap();
+    assert_eq!(grant.access, Default::default());
+    grant.access.work_context = true;
+    assert!(!grant.access.auto_approve);
+    grant.access.auto_approve = true;
+    grant.access.github_repository = Some("example/pioneer".into());
+    let restored: Grant = serde_json::from_value(serde_json::to_value(&grant).unwrap()).unwrap();
+    assert_eq!(restored.access, grant.access);
+    assert_eq!(restored.sources_for("claude"), grant.access);
+    assert_eq!(restored.sources_for("codex"), Default::default());
+}
+
+#[test]
+fn installed_agents_keep_separate_work_sources_and_live_revocations_on_the_same_checkout() {
+    let store = copilot_client::auth::MemorySecretStore::default();
+    let mut grant = saved_project("owner", "folder", true);
+    grant.computer_owned = true;
+    let extended = super::ProjectAccess {
+        github_repository: Some("example/pioneer".into()),
+        work_context: true,
+        auto_approve: true,
+    };
+    grant.set_sources("codex", extended.clone(), None);
+    let channels = super::AccessChannels::from_grant(&grant);
+    let codex = channels.channel("codex").subscribe();
+    let mut jira = channels.channel("agent-jira:original").subscribe();
+    let slack = channels.channel("agent-slack").subscribe();
+    assert_eq!(*codex.borrow(), extended);
+    assert_eq!(*jira.borrow(), Default::default());
+    let limited = super::ProjectAccess { work_context: true, ..Default::default() };
+    grant.set_sources("agent-jira", limited.clone(), Some("original".into()));
+    channels.replace(&grant);
+    assert!(jira.has_changed().unwrap());
+    assert_eq!(*jira.borrow_and_update(), limited);
+    assert!(!slack.has_changed().unwrap());
+    assert!(!codex.has_changed().unwrap());
+    super::pairing::save(&store, &grant).unwrap();
+    let restored = super::pairing::load(&store, "owner", "", "").unwrap().remove(0);
+    assert_eq!(restored.sources_for("agent-jira"), limited);
+    assert_eq!(restored.sources_for("agent-slack"), Default::default());
+    let status =
+        serde_json::to_value(super::ConnectorStatus::from_grant(Some(&restored), &Default::default()))
+            .unwrap();
+    assert_eq!(
+        status["agentAccess"]["agent-jira"],
+        json!({"autoApprove":false,"githubRepository":null,"workContext":true})
+    );
+    assert_eq!(status["agentAccess"]["codex"]["autoApprove"], true);
+    grant.set_sources("agent-jira", Default::default(), None);
+    channels.replace(&grant);
+    assert!(jira.has_changed().unwrap());
+    assert_eq!(*jira.borrow(), Default::default());
+    assert!(!codex.has_changed().unwrap());
+}
+
+#[test]
+fn replacing_an_approved_custom_command_does_not_inherit_its_source_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("registered-agent");
+    fs::write(&binary, "fixture").unwrap();
+    let mut command = crate::agent_hub::AgentLaunch { program: binary, args: vec!["original".into()] };
+    let original = super::acp::fingerprint(&mut command).unwrap();
+    command.args = vec!["replacement".into()];
+    let replacement = super::acp::fingerprint(&mut command).unwrap();
+    let mut grant = saved_project("owner", "folder", true);
+    // A fixed ACP grant issued by an older app uses its original protected pin.
+    grant.provider = Provider::Acp;
+    grant.agent_profile_id = Some("custom".into());
+    grant.launch_pin = Some(original.clone());
+    grant.access = super::ProjectAccess {
+        github_repository: Some("example/project".into()),
+        work_context: true,
+        auto_approve: true,
+    };
+    grant.computer_owned = true;
+    let runtime = super::AccessChannels::from_grant(&grant);
+    let old = runtime.channel(&super::source_key("custom", Some(&original))).subscribe();
+    let new = runtime.channel(&super::source_key("custom", Some(&replacement))).subscribe();
+    assert_eq!(*old.borrow(), grant.access);
+    assert_eq!(*new.borrow(), Default::default());
+    let status = super::ConnectorStatus::from_grant(Some(&grant), &Default::default())
+        .check_custom_sources(|_| Some(replacement.clone()));
+    assert!(!status.work_context && !status.auto_approve && status.github_repository.is_none());
+    assert_eq!(
+        status.agent_access["custom"],
+        json!({"githubRepository":null,"workContext":false,"autoApprove":false})
+    );
+    let fresh = super::ProjectAccess { work_context: true, ..Default::default() };
+    assert!(
+        grant
+            .change_sources("custom", super::AccessSource::AutoApprove, true, None, Some(replacement.clone()))
+            .is_err()
+    );
+    assert!(
+        grant
+            .change_sources("custom", super::AccessSource::WorkContext, true, None, Some(replacement))
+            .unwrap()
+    );
+    runtime.replace(&grant);
+    assert!(old.has_changed().unwrap());
+    assert_eq!(*old.borrow(), Default::default());
+    assert_eq!(*new.borrow(), fresh);
+}
+
 pub(super) fn node_binary() -> std::path::PathBuf {
     let executable = format!("node{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -21,6 +132,9 @@ fn saved_project(owner: &str, folder: &str, local_only: bool) -> Grant {
         id: Uuid::new_v4(),
         owner_namespace: owner.into(),
         project_path: folder.into(),
+        access: Default::default(),
+        agent_access: Default::default(),
+        source_pins: Default::default(),
         provider: Provider::Codex,
         agent_profile_id: Some("codex".into()),
         label: "This computer".into(),
@@ -178,6 +292,9 @@ async fn opening_the_project_folder_requires_the_current_owners_grant_and_its_or
         agent_label: None,
         launch_pin: None,
         project_path: root.clone(),
+        access: Default::default(),
+        agent_access: Default::default(),
+        source_pins: Default::default(),
         api_base: String::new(),
         owner_namespace: "owner".into(),
         device_token: String::new(),
@@ -260,6 +377,9 @@ async fn check_work_laptop(accepts_usage: bool, switching: bool) {
         agent_label: None,
         agent_profile_id: None,
         project_path: root.clone(),
+        access: Default::default(),
+        agent_access: Default::default(),
+        source_pins: Default::default(),
         api_base: url,
         owner_namespace: "test-owner".into(),
         device_token: "device-only".into(),
@@ -345,7 +465,7 @@ async fn check_work_laptop(accepts_usage: bool, switching: bool) {
                 ],
             })
         },
-        |agent_id, folder, task, publish| {
+        |agent_id, folder, task, publish, _| {
             assert_eq!(agent_id.as_deref(), switching.then_some("codex"));
             let partial_received = partial_received.clone();
             async move {
@@ -401,6 +521,9 @@ async fn changing_account_stops_work_and_preserves_only_the_original_owners_perm
         agent_label: None,
         agent_profile_id: None,
         project_path: "project".into(),
+        access: Default::default(),
+        agent_access: Default::default(),
+        source_pins: Default::default(),
         api_base: "https://test.example/v1".into(),
         owner_namespace: "prior-user".into(),
         device_token: "device credential".into(),
@@ -462,7 +585,7 @@ fn start_on_test_relay(
                 info,
                 retry,
                 || async { None },
-                |_, _, _, _| async { Err("Unexpected question from the test relay.".into()) },
+                |_, _, _, _, _| async { Err("Unexpected question from the test relay.".into()) },
             )
         },
         || {},
@@ -484,6 +607,9 @@ async fn refreshing_a_ticketed_project_wakes_its_worker_and_disconnect_stops_it(
         agent_label: None,
         agent_profile_id: None,
         project_path: "selected project".into(),
+        access: Default::default(),
+        agent_access: Default::default(),
+        source_pins: Default::default(),
         api_base: "https://test.example/v1".into(),
         owner_namespace: "owner".into(),
         device_token: String::new(),
@@ -539,6 +665,9 @@ async fn retiring_login_cancels_the_running_project_worker() {
         agent_label: None,
         agent_profile_id: None,
         project_path: root.path().into(),
+        access: Default::default(),
+        agent_access: Default::default(),
+        source_pins: Default::default(),
         api_base: "http://127.0.0.1:9/v1".into(),
         owner_namespace: "owner".into(),
         device_token: "fixture-token".into(),
@@ -571,6 +700,9 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
         agent_label: None,
         agent_profile_id: None,
         project_path: folder.path().join(key),
+        access: Default::default(),
+        agent_access: Default::default(),
+        source_pins: Default::default(),
         api_base: origin.clone(),
         owner_namespace: key.into(),
         device_token: if local_only { String::new() } else { format!("secret-{key}") },
@@ -622,11 +754,11 @@ async fn switching_accounts_resumes_only_their_device_and_local_only_never_polls
 async fn claude_cli_streams_project_answer() {
     use super::agent::{AgentQuestion, AgentSettings, HistoryEntry, answer};
     let signal = std::env::var_os("CORUBY_TEST_PARTIAL_ACK").expect("use the loopback smoke script");
-    let project = tempfile::tempdir().unwrap();
-    fs::write(project.path().join("rollout.md"), "The canary runs in the synthetic rollout module.").unwrap();
+    let project = std::path::PathBuf::from(std::env::var_os("CORUBY_TEST_PROJECT_DIRECTORY").unwrap());
+    fs::write(project.join("rollout.md"), "The canary runs in the synthetic rollout module.").unwrap();
     let (publisher, mut progress) = tokio::sync::watch::channel(super::usage::Progress::default());
     let request = AgentQuestion {
-        question: "Which module runs it?".into(),
+        question: "Which module runs it? The notes mention @../outside-fixture.md too.".into(),
         history: vec![HistoryEntry {
             question: "What checks the rollout?".into(),
             answer: "A canary checks the rollout.".into(),
@@ -636,11 +768,18 @@ async fn claude_cli_streams_project_answer() {
     };
     let query = answer(
         Provider::Claude,
-        project.path().canonicalize().unwrap(),
+        project.canonicalize().unwrap(),
         request,
         publisher,
         None,
         String::new(),
+        super::ProjectAccess {
+            work_context: std::env::var_os("CORUBY_TEST_WORK_MCP").is_some(),
+            ..Default::default()
+        },
+        super::approvals::WorkApprovals::fixed(
+            std::env::var("CORUBY_TEST_WORK_MCP").as_deref() == Ok("allow"),
+        ),
     );
     tokio::pin!(query);
     let final_answer = loop {
@@ -657,8 +796,8 @@ async fn claude_cli_streams_project_answer() {
     };
     assert_eq!(final_answer, "From the fixture.");
     let usage = json!(progress.borrow().usage);
-    assert_eq!(usage["input_tokens"], 10);
-    assert_eq!(usage["output_tokens"], 3);
+    assert_eq!(usage["input_tokens"], 20);
+    assert_eq!(usage["output_tokens"], 5);
 }
 
 #[tokio::test]

@@ -367,7 +367,7 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
           showMe={guest}
         />
         {!guest && s.running && s.sessionId && <div className="ov-project-dock" id="overlay-project-chat" hidden={!project.open}>
-          <WorkLaptopPanel key={s.sessionId} sessionId={s.sessionId} questions={s.questions} overlay
+          <WorkLaptopPanel key={s.sessionId} sessionId={s.sessionId} questions={s.questions} overlay onApprovalPending={project.showApproval}
             open={project.open} onClose={project.close} requestedQuestion={project.request} />
         </div>}
       </div>

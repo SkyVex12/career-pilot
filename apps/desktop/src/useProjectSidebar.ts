@@ -29,5 +29,8 @@ export function useProjectSidebar(sessionId: string | null) {
     trigger.current = button;
     setPanel({ sessionId, open: true, request: { id: question.id, question: question.text, requestKey: crypto.randomUUID() } });
   }, [sessionId]);
-  return { open, close, toggle, ask, request: panel.sessionId === sessionId ? panel.request : null };
+  const showApproval = useCallback(() => {
+    if (sessionId) setPanel(current => ({ sessionId, open: true, request: current.sessionId === sessionId ? current.request : null }));
+  }, [sessionId]);
+  return { open, close, toggle, ask, showApproval, request: panel.sessionId === sessionId ? panel.request : null };
 }

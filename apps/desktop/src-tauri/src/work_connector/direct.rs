@@ -1,6 +1,7 @@
 //! Same-device Project AI jobs. No relay or disk I/O is used for delivery.
 
 use super::agent::{self, AgentQuestion, AgentSettings, HistoryEntry};
+use super::approvals::{ApprovalRequest, Decision, WorkApprovals};
 use super::usage::{Progress, Publisher, Usage};
 use super::{resolve_project_agent, revision, validated_local};
 use crate::AppState;
@@ -79,6 +80,9 @@ pub(crate) struct LocalSnapshot {
     answer: Option<String>,
     error: Option<String>,
     usage: Option<Usage>,
+    pending_approval: Option<ApprovalRequest>,
+    #[serde(skip)]
+    decision: Option<(Uuid, Decision)>,
     #[serde(flatten)]
     settings: AgentSettings,
     revision: String,
@@ -116,6 +120,7 @@ impl Drop for ActiveRun {
                 return false;
             }
             s.status = Status::Failed;
+            s.pending_approval = None;
             s.error = Some("The local project agent stopped before returning an answer.".into());
             s.revision = Uuid::new_v4().to_string();
             true
@@ -135,6 +140,7 @@ struct Record {
     options: LocalOptions,
     history: Vec<Exchange>,
     state: watch::Receiver<LocalSnapshot>,
+    decisions: watch::Sender<LocalSnapshot>,
     task: JoinHandle<()>,
 }
 
@@ -201,7 +207,7 @@ impl Ledger {
         answer: F,
     ) -> Result<LocalSnapshot, String>
     where
-        F: FnOnce(AgentQuestion, Publisher) -> Fut + Send + 'static,
+        F: FnOnce(AgentQuestion, Publisher, WorkApprovals) -> Fut + Send + 'static,
         Fut: Future<Output = Result<String, String>> + Send + 'static,
     {
         if let Some(old) = self.find(binding, id) {
@@ -274,10 +280,13 @@ impl Ledger {
             error: None,
             partial_answer: None,
             usage: None,
+            pending_approval: None,
+            decision: None,
             settings,
             revision: Uuid::new_v4().to_string(),
         };
         let (send, state) = watch::channel(snapshot.clone());
+        let decisions = send.clone();
         let gate = self.project(binding.connector).gate.clone();
         let deadline = Instant::now() + QUEUE_LIFETIME;
         let task = tokio::spawn(async move {
@@ -294,7 +303,11 @@ impl Ledger {
                 s.revision = Uuid::new_v4().to_string();
             });
             let (publish, mut progress) = watch::channel(Progress::default());
-            let result = timeout_at(deadline.min(Instant::now() + ANSWER_TIMEOUT), answer(request, publish));
+            let approvals = local_approvals(send.clone());
+            let result = timeout_at(
+                deadline.min(Instant::now() + ANSWER_TIMEOUT),
+                answer(request, publish, approvals),
+            );
             tokio::pin!(result);
             let mut listening = true;
             let outcome = loop {
@@ -311,6 +324,7 @@ impl Ledger {
                 }
             };
             send.send_modify(|state| {
+                state.pending_approval = None;
                 state.update_progress(&progress.borrow());
                 match outcome {
                     Ok(answer) => {
@@ -326,9 +340,67 @@ impl Ledger {
                 state.revision = Uuid::new_v4().to_string();
             });
         });
-        self.records.push_back(Record { binding, question, options, history, state, task });
+        self.records.push_back(Record { binding, question, options, history, state, decisions, task });
         Ok(snapshot)
     }
+}
+
+struct PendingRead(watch::Sender<LocalSnapshot>, Uuid);
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|s| {
+            if s.pending_approval.as_ref().map(|p| p.approval_id) != Some(self.1) {
+                return false;
+            }
+            s.pending_approval = None;
+            s.revision = Uuid::new_v4().to_string();
+            true
+        });
+    }
+}
+
+fn local_approvals(send: watch::Sender<LocalSnapshot>) -> WorkApprovals {
+    WorkApprovals::new(move |request| {
+        let send = send.clone();
+        async move {
+            let id = request.approval_id;
+            let mut state = send.subscribe();
+            if !send.send_if_modified(|s| {
+                if s.status != Status::Running || s.pending_approval.is_some() {
+                    return false;
+                }
+                s.pending_approval = Some(request);
+                s.revision = Uuid::new_v4().to_string();
+                true
+            }) {
+                return false;
+            }
+            let _cleanup = PendingRead(send, id);
+            state
+                .wait_for(|s| !s.active() || s.decision.is_some_and(|(request, _)| request == id))
+                .await
+                .is_ok_and(|s| s.status == Status::Running && s.decision == Some((id, Decision::Allow)))
+        }
+    })
+}
+
+fn decide(record: &Record, id: Uuid, decision: Decision) -> Result<(), String> {
+    let mut accepted = false;
+    record.decisions.send_if_modified(|s| {
+        if s.decision == Some((id, decision)) {
+            accepted = true;
+            return false;
+        }
+        if s.status != Status::Running || s.pending_approval.as_ref().map(|p| p.approval_id) != Some(id) {
+            return false;
+        }
+        s.pending_approval = None;
+        s.decision = Some((id, decision));
+        s.revision = Uuid::new_v4().to_string();
+        accepted = true;
+        true
+    });
+    if accepted { Ok(()) } else { Err("This access request is no longer pending.".into()) }
 }
 
 #[derive(Default)]
@@ -370,7 +442,7 @@ pub(crate) async fn work_connector_local_ask(
     check_window(&window)?;
     let expected = revision(&account, Some(&account_scope))?;
     let permission = jobs.0.lock().unwrap_or_else(|e| e.into_inner()).watch_grant(connector_id);
-    let grant = validated_local(&app, &account, expected, connector_id).await?;
+    let (grant, sources) = validated_local(&app, &account, expected, connector_id).await?;
     let options = options.unwrap_or_default();
     let fallback = grant.agent_profile_id.as_deref().unwrap_or_else(|| grant.provider.name());
     let settings = if grant.computer_owned && options.agent_id.as_deref().is_some_and(|id| id != fallback) {
@@ -387,15 +459,40 @@ pub(crate) async fn work_connector_local_ask(
         if permission.has_changed().is_err() || active != Some(expected) {
             return Err(CHANGED.into());
         }
-        ledger.start(binding, question_id, question, options, settings, move |request, publish| async move {
-            let (folder, provider, (launch, behavior)) = tokio::task::spawn_blocking(move || {
-                let (provider, local) = resolve_project_agent(&app, &grant, requested_agent.as_deref())?;
-                Ok::<_, String>((grant.project_path, provider, local))
-            })
-            .await
-            .map_err(|_| "Couldn't read the registered project agent.")??;
-            agent::answer(provider, folder, request, publish, launch, behavior).await
-        })
+        ledger.start(
+            binding,
+            question_id,
+            question,
+            options,
+            settings,
+            move |request, publish, approvals| async move {
+                let (folder, profile) = tokio::task::spawn_blocking(move || {
+                    let profile = resolve_project_agent(&app, &grant, requested_agent.as_deref())?;
+                    Ok::<_, String>((grant.project_path, profile))
+                })
+                .await
+                .map_err(|_| "Couldn't read the registered project agent.")??;
+                let approvals = approvals.for_registration(profile.launch_pin.as_deref());
+                super::workspace_tools::with_access(
+                    sources
+                        .channel(&super::source_key(&profile.id, profile.launch_pin.as_deref()))
+                        .subscribe(),
+                    |access| {
+                        agent::answer(
+                            profile.provider,
+                            folder,
+                            request,
+                            publish,
+                            profile.launch,
+                            profile.behavior,
+                            access,
+                            approvals,
+                        )
+                    },
+                )
+                .await
+            },
+        )
     })
 }
 
@@ -447,3 +544,28 @@ pub(crate) async fn work_connector_local_get(
 #[cfg(test)]
 #[path = "direct_test.rs"]
 mod tests;
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn work_connector_local_decide(
+    window: WebviewWindow,
+    account: State<'_, AppState>,
+    jobs: State<'_, LocalJobs>,
+    account_scope: String,
+    connector_id: Uuid,
+    question_id: Uuid,
+    approval_id: Uuid,
+    decision: Decision,
+) -> Result<(), String> {
+    check_window(&window)?;
+    let login_revision = revision(&account, Some(&account_scope))?;
+    account.startup_credits.with_login(|active| {
+        if active != Some(login_revision) {
+            return Err(CHANGED.into());
+        }
+        let ledger = jobs.0.lock().unwrap_or_else(|e| e.into_inner());
+        let record =
+            ledger.find(Binding { login_revision, connector: connector_id }, question_id).ok_or(CHANGED)?;
+        decide(record, approval_id, decision)
+    })
+}

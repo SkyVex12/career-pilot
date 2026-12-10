@@ -332,14 +332,28 @@ pub(super) fn is_guidance(text: &str) -> bool {
     .any(|cause| cause.guidance() == text)
 }
 
-// Report only flags CoRuby itself uses. A CLI can include paths, arguments or prompt text
+// Report only flags used by current or older paired clients. A CLI can include paths, arguments or prompt text
 // in nearby stderr lines, and a meeting on another device must never receive those.
 fn known_launch_option(value: &str) -> Option<&'static str> {
     super::agent::Provider::Claude
         .args()
         .iter()
         .chain(super::agent::Provider::Codex.args())
-        .chain(&["--effort", "--model", "--json", "--listen", "--disable"])
+        .chain(&[
+            "--effort",
+            "--model",
+            "--json",
+            "--listen",
+            "--disable",
+            "--mcp-config",
+            "--safe-mode",
+            "--setting-sources",
+            "--settings",
+            "--strict-mcp-config",
+            "--input-format",
+            "--permission-mode",
+            "--permission-prompt-tool",
+        ])
         .copied()
         .find(|flag| flag.starts_with('-') && *flag == value)
 }
@@ -437,6 +451,11 @@ mod tests {
             diagnostic_message("error: unknown option '--safe-mode'\n(did you mean --private-text?)")
                 .unwrap();
         assert!(precise.ends_with("Rejected option --safe-mode."));
+        assert!(
+            diagnostic_message("error: unknown option '--mcp-config'")
+                .unwrap()
+                .ends_with("Rejected option --mcp-config.")
+        );
         assert!(is_cli_rejection(&precise));
         assert!(!precise.contains("private"));
         assert!(!is_cli_rejection(&format!(
