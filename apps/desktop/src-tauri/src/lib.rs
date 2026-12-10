@@ -3062,7 +3062,10 @@ pub fn run() {
             // Production retains its com.copilot.desktop Keychain service. Independently
             // identified app bundles must never read or create each other's credentials.
             let native = Arc::new(OsSecretStore::new(&app.config().identifier));
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            let project_store: Arc<dyn work_connector::ProjectStorage> =
+                Arc::new(work_connector::windows_store::WindowsProjectStore::new(native.clone()));
+            #[cfg(not(any(windows, target_os = "macos")))]
             let project_store: Arc<dyn work_connector::ProjectStorage> = native.clone();
             let secrets: Arc<dyn SecretStore> = native;
             #[cfg(target_os = "macos")]

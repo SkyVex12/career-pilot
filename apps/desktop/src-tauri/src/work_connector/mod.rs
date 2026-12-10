@@ -20,6 +20,8 @@ mod stream;
 #[cfg(test)]
 mod stream_test;
 mod usage;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_store;
 pub(crate) mod workspace_tools;
 
 use crate::AppState;
