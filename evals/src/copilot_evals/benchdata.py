@@ -18,6 +18,7 @@ WAV = AUDIO_DIR / "mock_interview.wav"
 TIMELINE = AUDIO_DIR / "mock_interview.timeline.json"
 
 Expect = Literal["answer", "none", "either"]
+EvidenceSource = Literal["regular", "project"]
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,10 @@ class Utterance:
     # "me": a line of the user's own, which goes into the transcript but is not scored (the
     # group standup script; the TTS benchmark has none).
     speaker: str = "them"
+    # Independent detector examples can supply the context before this utterance explicitly.
+    detector_transcript: str | None = None
+    detector_turns: str | None = None
+    expected_source: EvidenceSource | None = None
 
     @property
     def text(self) -> str:
@@ -87,6 +92,9 @@ def load_script(path: Path = SCRIPT) -> list[Utterance]:
     out: list[Utterance] = []
     for raw in cast(list[dict[str, Any]], data["utterance"]):
         u = {**defaults, **raw}
+        source = u.get("expected_source")
+        if source is not None and source not in ("regular", "project"):
+            raise ValueError(f"{path}: invalid expected_source for {u['id']}: {source!r}")
         out.append(
             Utterance(
                 id=str(u["id"]),
@@ -101,6 +109,9 @@ def load_script(path: Path = SCRIPT) -> list[Utterance]:
                 force_after_s=u.get("force_after_s"),
                 case=str(u.get("case", "")),
                 speaker=str(u.get("speaker", "them")),
+                detector_transcript=u.get("detector_transcript"),
+                detector_turns=u.get("detector_turns"),
+                expected_source=source,
             )
         )
     ids = [u.id for u in out]

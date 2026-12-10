@@ -4,6 +4,8 @@
     uv run copilot-detector-eval --model gpt-5.4-nano --model gpt-6-luna --reps 3
     uv run copilot-detector-eval --system candidate_prompt.txt  # try a detector prompt
     uv run copilot-detector-eval --script evals/bench/group_standup.toml --mode standup
+    uv run copilot-detector-eval --script evals/bench/project_routing.toml --mode meeting \
+        --user-name "Morgan Reed"
 
 Each utterance of evals/bench/mock_interview.toml goes to the detector as the gateway sends it:
 the detector prompt, the transcript of the 60 s before it (the interviewer's lines, and the
@@ -29,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from copilot_evals.benchdata import Utterance, load_profile, load_script
+from copilot_evals.benchdata import EvidenceSource, Utterance, load_profile, load_script
 
 # Reasoning setting per model family: GPT-5.6 and later and the GPT-5.4 small models take
 # "none"; gpt-5-nano starts at "minimal"; gpt-4.1 models have no reasoning.
@@ -55,6 +57,7 @@ class Case:
     should_fire: bool | None  # None: not scored
     qtype: str | None
     turns: str = ""  # the gateway's <turn_taking> block (group calls only)
+    expected_source: EvidenceSource | None = None
 
 
 def cases(script: list[Utterance], user_name: str) -> list[Case]:
@@ -86,13 +89,16 @@ def cases(script: list[Utterance], user_name: str) -> list[Case]:
             for s, e, line in history
             if e >= start - 60
         ]
-        transcript = "\n".join(lines)
+        transcript = (
+            u.detector_transcript if u.detector_transcript is not None else "\n".join(lines)
+        )
+        turn_context = u.detector_turns if u.detector_turns is not None else turns(start)
         expect = {"answer": True, "none": False, "either": None}[u.expect]
         if len(u.parts) > 1:
             # Not scored: the first half of a paused question is often a complete question on
             # its own, and only the speaker going on shows it was not; that is turn-taking.
-            out.append(Case(f"{u.id}:first_half", u.parts[0], transcript, None, None, turns(start)))
-        out.append(Case(u.id, u.text, transcript, expect, u.qtype, turns(start)))
+            out.append(Case(f"{u.id}:first_half", u.parts[0], transcript, None, None, turn_context))
+        out.append(Case(u.id, u.text, transcript, expect, u.qtype, turn_context, u.expected_source))
         t += length
         history.append((start, t, f"Them: {u.text}"))
     return out
@@ -139,6 +145,10 @@ async def eval_model(
     false_fires: dict[str, int] = {}
     misses: dict[str, int] = {}
     wrong_types: dict[str, list[str]] = {}  # case id: the types it got instead of its own
+    false_project_sends: dict[str, int] = {}
+    missed_project_lookups: dict[str, int] = {}
+    absent_source: dict[str, int] = {}
+    routing_scored = 0
     type_right = type_total = errors = 0
     scored = 0
     for _ in range(reps):
@@ -154,6 +164,17 @@ async def eval_model(
                 continue
             scored += 1
             fired = detection.fires()
+            if case.expected_source is not None:
+                routing_scored += 1
+                sent = fired and detection.requires_project_context is True
+                if sent and case.expected_source == "regular":
+                    false_project_sends[case.id] = false_project_sends.get(case.id, 0) + 1
+                elif not sent and case.expected_source == "project":
+                    missed_project_lookups[case.id] = missed_project_lookups.get(case.id, 0) + 1
+                # A missing source on an accepted question suppresses auto-send. It can also
+                # explain a missed project lookup; non-answers have no source by design.
+                if fired and detection.requires_project_context is None:
+                    absent_source[case.id] = absent_source.get(case.id, 0) + 1
             if fired and not case.should_fire:
                 false_fires[case.id] = false_fires.get(case.id, 0) + 1
             elif case.should_fire and not fired:
@@ -164,7 +185,7 @@ async def eval_model(
                 if detection.qtype != case.qtype:
                     wrong_types.setdefault(case.id, []).append(detection.qtype)
     wrong = sum(false_fires.values()) + sum(misses.values())
-    return {
+    result: dict[str, Any] = {
         "model": model,
         "reasoning": reasoning_for(model),
         "calls": len(latencies),
@@ -178,6 +199,14 @@ async def eval_model(
         "latency_p95_ms": round(float(np.percentile(latencies, 95))) if latencies else None,
         "latency_mean_ms": round(statistics.mean(latencies)) if latencies else None,
     }
+    if any(c.expected_source is not None for c in all_cases):
+        result["project_routing"] = {
+            "scored": routing_scored,
+            "false_project_sends": false_project_sends,
+            "missed_project_lookups": missed_project_lookups,
+            "absent_source": absent_source,
+        }
+    return result
 
 
 async def main(argv: list[str] | None = None) -> int:
@@ -192,6 +221,7 @@ async def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", type=Path)
     p.add_argument("--script", type=Path, help="labeled utterances (default: the mock interview)")
     p.add_argument("--mode", default="interview", choices=["interview", "standup", "meeting"])
+    p.add_argument("--user-name", help="participant addressed by the script (default: profile)")
     args = p.parse_args(argv)
 
     from copilot_core.config import CoreSettings
@@ -205,13 +235,11 @@ async def main(argv: list[str] | None = None) -> int:
     await provider.warm("")
     models = args.model or [settings.openai_route("detector")[0]]
     system = args.system.read_text("utf-8") if args.system else None
-    profile = load_profile()
-    all_cases = cases(load_script(args.script) if args.script else load_script(), profile.user_name)
+    user_name = args.user_name or load_profile().user_name
+    all_cases = cases(load_script(args.script) if args.script else load_script(), user_name)
     results: list[dict[str, Any]] = []
     for model in models:
-        r = await eval_model(
-            provider, model, all_cases, args.reps, profile.user_name, system, args.mode
-        )
+        r = await eval_model(provider, model, all_cases, args.reps, user_name, system, args.mode)
         results.append(r)
         print(json.dumps(r))
     print(f"\n{'model':<14} {'reason':<8} {'acc':>5} {'type':>5} {'p50':>6} {'p95':>6}  wrong")
@@ -223,6 +251,13 @@ async def main(argv: list[str] | None = None) -> int:
             f"{c!s:<{-w}}" if w < 0 else f"{c!s:>{w}}" for c, w in zip(cells, widths, strict=True)
         )
         print(f"{line}  false fires {r['false_fires']}, misses {r['misses']}")
+        if routing := r.get("project_routing"):
+            print(
+                f"  Project routing ({routing['scored']} scored): "
+                f"false sends {routing['false_project_sends']}, "
+                f"missed lookups {routing['missed_project_lookups']}, "
+                f"absent source {routing['absent_source']}"
+            )
     if args.json:
         args.json.write_text(
             json.dumps({"cases": len(all_cases), "results": results}, indent=2), "utf-8"
