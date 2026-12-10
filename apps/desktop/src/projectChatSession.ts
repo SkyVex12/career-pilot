@@ -1,4 +1,5 @@
 import { recordUiFailure } from "./diagnosticEvents";
+import { followupContext } from "./projectChatContext";
 import type { ChatDestination } from "./ProjectChatStorage";
 import type { ProjectAIOptions, WorkApproval, WorkConnector, WorkQuestion, WorkQuestionOptions } from "./workConnector";
 
@@ -17,6 +18,7 @@ export interface ChatTurn extends Version {
   source: "meeting" | "user";
   destination?: ChatDestination;
   options?: WorkQuestionOptions;
+  waitingForTurn?: string;
   hasMeetingContext?: true;
   owner: string;
   started: number;
@@ -176,7 +178,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
     };
   }
 
-  function add(input: Pick<ChatTurn, "jobId" | "question" | "connector" | "source" | "options" | "destination">) {
+  function add(input: Pick<ChatTurn, "jobId" | "question" | "connector" | "source" | "options" | "destination" | "waitingForTurn">) {
     const prefix = input.connector.id + "/";
     const original = prefix + input.jobId;
     const earlier = snapshot.turns.find(t => t.connector.id === input.connector.id && !!t.connector.local === !!input.connector.local
@@ -200,6 +202,17 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
 
   return {
     peer, connect, add,
+    prepareFollowup(turn: ChatTurn) {
+      if (!turn.waitingForTurn || turn.owner !== peer || !pendingTurn(turn)) return;
+      const parent = snapshot.turns.find(candidate => candidate.key === turn.waitingForTurn);
+      if (parent && pendingTurn(parent)) return;
+      const context = parent && followupContext(parent, turn.destination ?? "local", snapshot.turns);
+      if (context?.parent_id) {
+        changeTurn(turn.key, { waitingForTurn: undefined, options: { ...turn.options, ...context } });
+      } else {
+        changeTurn(turn.key, { error: "The previous answer is unavailable for this follow-up." });
+      }
+    },
     deliveryOptions(turn: ChatTurn): WorkQuestionOptions | undefined {
       if (!turn.hasMeetingContext) return turn.options;
       const context = meetingContexts.get(turn.key);

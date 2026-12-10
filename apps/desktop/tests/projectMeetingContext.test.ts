@@ -26,8 +26,24 @@ it("takes the discussion in meeting order with participant, diarized and in-prog
   };
   expect(meetingDiscussion(meeting, "latest")).toBe([
     "Participant: We are reviewing the staging rollout.", "Earlier question: What failed in staging?",
-    "Speaker 3 (in progress): When is it due?", "Speaker 1 (in progress): Next Friday.", "Them: I can take the rerun.",
+    "Speaker 3 (in progress): When is it due?", "Speaker 1 (in progress): Next Friday.",
+    "[Selected meeting question]", "Them: I can take the rerun.",
   ].join("\n"));
+});
+
+it("distinguishes identical question cards across a topic change without losing subsequent discussion", () => {
+  const words = ["Reviewing Billing Finch.", "Did it ship?", "Moving to Reporting Marmot.", "Did it ship?"];
+  const transcript = words.map((text, i) => line(String(i), "them", text));
+  const questions = [question("billing", words[1]), question("reporting", words[3])];
+  const meeting: ProjectMeeting = { sessionId: "release", transcript, questions, timeline: [
+    { kind: "line", key: "0" }, { kind: "line", key: "1" }, { kind: "question", id: "billing" },
+    { kind: "line", key: "2" }, { kind: "line", key: "3" }, { kind: "question", id: "reporting" },
+  ] };
+  const spoken = words.map(word => "Them: " + word);
+  expect(meetingDiscussion(meeting, "billing")).toBe([
+    ...spoken.slice(0, 2), "[Selected meeting question]", ...spoken.slice(2),
+  ].join("\n"));
+  expect(meetingDiscussion(meeting, "reporting")).toBe(spoken.join("\n"));
 });
 
 it("includes accepted questions and excludes duplicate speech detections, tentative and cancelled questions, and screen content", () => {

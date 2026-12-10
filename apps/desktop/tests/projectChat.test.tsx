@@ -310,6 +310,62 @@ it("lets a typed draft follow the pending meeting question once its answer arriv
   });
 });
 
+it("keeps the parent and frozen meeting discussion when a typed follow-up is sent mid-stream", async () => {
+  const first = { id: "first", question: "Which two retry policies did we ship?", requestKey: "first" };
+  const meeting: ProjectMeeting = { sessionId: "live", questions: [], transcript: [
+    { key: "me", channel: "me", text: "This discussion is about the delivery service.", final: true },
+  ], timeline: [{ kind: "line", key: "me" }] };
+  const send = vi.mocked(transport.createWorkQuestion)
+    .mockResolvedValueOnce({ ...closed(first.id, ""), status: "running", partial_answer: "The second policy", revision: "1" })
+    .mockImplementation(async (_, id) => closed(id, "The second policy retries twice."));
+  let finish!: (answer: WorkQuestion) => void;
+  vi.mocked(transport.getWorkQuestion).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const page = render(<WorkConnectorAsk sessionId="live" accountScope="alice" requestedQuestion={first} meeting={meeting} />);
+  await screen.findByText("The second policy");
+  const field = screen.getByLabelText("Project question");
+  fireEvent.change(field, { target: { value: "How about the second one?" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("How about the second one?")).toBeVisible();
+  expect(screen.getByText("Waiting for the previous answer…")).toBeVisible();
+  page.rerender(<WorkConnectorAsk sessionId="live" accountScope="alice" requestedQuestion={first}
+    meeting={{ ...meeting, transcript: [{ ...meeting.transcript[0], text: "We've moved on to search." }] }} />);
+  const answer = "We shipped immediate retry and exponential backoff.";
+  await act(async () => finish(closed(first.id, answer)));
+  await screen.findByText("The second policy retries twice.");
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(send.mock.calls[1].slice(2)).toEqual(["How about the second one?", "alice", {
+    answer_mode: "meeting_typed", parent_id: first.id, history: [{ question: first.question, answer }],
+    meeting_context: "Participant: This discussion is about the delivery service.",
+  }]);
+});
+
+it("keeps a queued follow-up attached to a retried parent after an interrupted answer", async () => {
+  let finish!: (value: WorkQuestion) => void;
+  const send = vi.mocked(transport.createWorkQuestion)
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockImplementation(async (_, id, prompt) => closed(id, "Answer to " + prompt));
+  render(<WorkConnectorAsk accountScope="alice" requestedQuestion={{ ...question, requestKey: "first" }} />);
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  const field = screen.getByLabelText("Project question");
+  fireEvent.change(field, { target: { value: "Which file?" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await act(async () => finish({ id: question.id, status: "failed", answer: null, error: "Stream interrupted." }));
+  expect(await screen.findByText("Follow-up paused")).toBeVisible();
+  expect(send).toHaveBeenCalledOnce();
+  const original = within(screen.getByText(question.question).closest("article")!);
+  fireEvent.click(original.getByText("Recovery options"));
+  fireEvent.click(original.getByRole("button", { name: "Retry" }));
+  await screen.findByText("Answer to " + question.question);
+  fireEvent.click(within(screen.getByRole("region", { name: "Question recovery" })).getByRole("button", { name: "Retry" }));
+  await screen.findByText("Answer to Which file?");
+  const retriedId = send.mock.calls[1][1];
+  expect(retriedId).not.toBe(question.id);
+  expect(send.mock.calls[2][4]).toMatchObject({
+    parent_id: retriedId, history: [{ question: question.question, answer: "Answer to " + question.question }],
+  });
+});
+
 it("respects an explicit reply to an older turn and a new conversation when more meeting questions arrive", async () => {
   const send = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id, prompt) => closed(id, "Answer to " + prompt));
   const first = { id: "first", question: "Where is the AWS adapter?", requestKey: "first" };
@@ -494,14 +550,14 @@ it("hydrates a later-opening window, auto-forwards once, and continues the same 
   });
   await overlayUI.findByText("Waiting for the work laptop…");
   expect(send).toHaveBeenCalledTimes(1);
-  main.unmount();
-  await overlayUI.findByText("Confirmed by the project.", {}, { timeout: 5000 });
-  expect(send).toHaveBeenCalledTimes(1);
-  expect(read).toHaveBeenCalledWith("office", question.id, "alice", { after: undefined });
-  const field = overlayUI.getByLabelText("Project question");
+  const field = within(main.container).getByLabelText("Project question");
   fireEvent.change(field, { target: { value: "Show its connector." } });
   fireEvent.keyDown(field, { key: "Enter" });
+  await overlayUI.findByText("Waiting for the previous answer…");
+  expect(send).toHaveBeenCalledTimes(1);
+  main.unmount();
   await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(read).toHaveBeenCalledWith("office", question.id, "alice", { after: undefined });
   expect(send.mock.calls[1][4]).toEqual({
     answer_mode: "meeting_typed", parent_id: question.id, history: [{ question: question.question, answer: "Confirmed by the project." }],
   });

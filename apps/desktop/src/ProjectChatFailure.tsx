@@ -36,6 +36,9 @@ function relayFailure(message: string): ChatFailure {
     case "This local project question is no longer available.":
       return { summary: detail, title: "Start a new question",
         detail: "Open the question in the composer and send it again.", icon: "restore", action: "edit" };
+    case "The previous answer is unavailable for this follow-up.":
+      return { summary: detail, title: "Follow-up paused",
+        detail: "Retry the previous answer, then retry this follow-up.", icon: "restore" };
     case "this work connector already has eight pending questions":
       return { summary: "The work laptop already has eight questions in its queue.", title: "Queue full",
         detail: "Retry after one of the pending questions finishes.", icon: "clock" };

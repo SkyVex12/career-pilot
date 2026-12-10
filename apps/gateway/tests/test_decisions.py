@@ -258,6 +258,39 @@ async def test_a_session_decides_on_the_decisions_api_alone(env) -> None:
     assert decided[0]["confidence"] == 0.9
 
 
+async def test_followup_reaches_the_decisions_route_with_the_end_of_a_long_speaker_turn(env):
+    topic = "our private Finch connector"
+    speech = "We walked through several design alternatives earlier in this meeting. " * 22
+    speech += f"The next thing I will explain is {topic}."
+
+    class ContextDecider(OpenAIScripted):
+        async def decide(self, model, input, questions) -> Decided:
+            result = await super().decide(model, input, questions)
+            user_input = input[1]["content"][0]["text"]
+            transcript = user_input.split("<transcript>")[1].split("</transcript>")[0]
+            source = "project" if topic in transcript else "regular"
+            return Decided(
+                [*result.answers, {"type": "choice", "name": "source", "choice": source}],
+                result.usage,
+                result.provider,
+                result.model,
+            )
+
+    provider = ContextDecider()
+    env.providers = [provider]
+    async with GatewayServer(env.services(env.settings(**OPENAI_SETTINGS))) as gw:
+        c = ProtocolClient(gw.url)
+        await c.start(mode="meeting")
+        await c.say_me(speech, capture_ms=0, end_ms=4000)
+        await c.wait_type("transcript.final", channel="me", text=speech)
+        await c.say("How does that work?", capture_ms=5000)
+        card = await c.wait_type("question.detected", speculative=False)
+        await c.send({"type": "session.end"})
+        await c.closed()
+    assert card["requires_project_context"] is True
+    assert provider.decisions == ["How does that work?"]
+
+
 def test_the_depth_question_says_which_model_writes_the_detailed_answer() -> None:
     """2026-11-16: gpt-6-luna's detailed answer was done in 3.0 s against 8.0 s on gpt-6.1-sol,
     as complete on stories and less so on technical depth, design and the job questions. The

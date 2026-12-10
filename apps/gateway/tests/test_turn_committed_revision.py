@@ -29,7 +29,7 @@ class Host:
         self.matches: list[asyncio.Task[object]] = []
         self.pending_matches = False
 
-    def detect(self, utterance: str) -> Awaitable[Detection]:
+    def detect(self, utterance: str, capture_start_ms: int | None) -> Awaitable[Detection]:
         call = (utterance, asyncio.get_running_loop().create_future())
         self.calls.append(call)
         self.requests.put_nowait(call)

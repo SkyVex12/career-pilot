@@ -1,4 +1,4 @@
-# Six independent meeting questions for the Responses detector. All scenarios are fictional.
+# Independent meeting questions for the Responses detector. All scenarios are fictional.
 # uv run copilot-detector-eval --script evals/bench/project_routing.toml --mode meeting --user-name "Morgan Reed"
 [defaults]
 voice = "cedar"
@@ -41,4 +41,40 @@ expected_source = "regular"
 id = "verify_against_record"
 detector_transcript = "Them: Someone said the Finch change merged Tuesday but nobody has checked the pull request.\nMorgan: I can check it."
 parts = ["Morgan, can you verify the merge status against the pull request?"]
+expected_source = "project"
+
+[[utterance]]
+id = "implementation_explained"
+detector_transcript = "Morgan: The next thing I will explain is our private Finch connector, specifically the rules in its implementation. The connector checks each invoice number against today's ledger, skips rows it already imported, and adds the rest to the queue."
+parts = ["Morgan, how does that work?"]
+expected_source = "regular"
+
+[[utterance]]
+id = "implementation_file_missing"
+detector_transcript = "Morgan: The next thing I will explain is our private Finch connector, specifically the rules in its implementation. The connector checks each invoice number against today's ledger, skips rows it already imported, and adds the rest to the queue."
+parts = ["Morgan, which file implements those rules?"]
+expected_source = "project"
+
+[[utterance]]
+id = "locate_private_check"
+detector_transcript = "Them: Validation usually happens before saving.\nMorgan: That's a common design, yes."
+parts = ["Morgan, can you find where our importer checks for a duplicate manifest in the code?"]
+expected_source = "project"
+
+[[utterance]]
+id = "follow_internal_name"
+detector_transcript = "Them: We're tracing the two private shipment importers. One goes through the old manifest gate.\nMorgan: I follow."
+parts = ["And the other one, Morgan, what's that gate called in ours?"]
+expected_source = "project"
+
+[[utterance]]
+id = "already_named_screen_action"
+detector_transcript = "Morgan: I have the menu open.\nThem: Great. Choose the top entry, Monday, when I give the signal."
+parts = ["Morgan, which one did I ask you to click?"]
+expected_source = "regular"
+
+[[utterance]]
+id = "private_ui_location"
+detector_transcript = "Them: Customers configure shipment holds in our Finch console.\nMorgan: It's one of our custom controls."
+parts = ["Morgan, which screen in our console actually has the control that clears that hold?"]
 expected_source = "project"

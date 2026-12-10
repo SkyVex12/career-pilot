@@ -11,13 +11,18 @@ export function meetingDiscussion(meeting: ProjectMeeting, currentQuestionId?: s
   const questions = new Map(meeting.questions.map(question => [question.id, question]));
   const discussion: string[] = [];
   let lastSpeech = "";
+  let selectedAt: number | undefined;
   for (const entry of meeting.timeline) {
     if (entry.kind === "question") {
       const question = questions.get(entry.id);
-      if (!question || question.id === currentQuestionId || question.cancelled || question.speculative || isScreenQuestion(question)) continue;
+      if (!question || question.cancelled || question.speculative || isScreenQuestion(question)) continue;
+      if (question.id === currentQuestionId) {
+        selectedAt = discussion.length;
+        continue;
+      }
       const text = question.text.trim();
       // Spoken detections usually repeat what the transcript already says.
-      if (text && text !== lastSpeech) discussion.push("Earlier question: " + text);
+      if (text && text !== lastSpeech) discussion.push((selectedAt === undefined ? "Earlier question: " : "Later question: ") + text);
       continue;
     }
     const line = lines.get(entry.key);
@@ -29,6 +34,10 @@ export function meetingDiscussion(meeting: ProjectMeeting, currentQuestionId?: s
       discussion.push(who + (line.final ? ": " : " (in progress): ") + text);
       lastSpeech = text;
     }
+  }
+  // A card may be opened after the subject changes. Preserve its position while retaining later speech.
+  if (selectedAt !== undefined && selectedAt < discussion.length) {
+    discussion.splice(selectedAt, 0, "[Selected meeting question]");
   }
   const text = discussion.join("\n");
   // Count Unicode scalars when UTF-16 length alone can't establish that the snapshot fits.

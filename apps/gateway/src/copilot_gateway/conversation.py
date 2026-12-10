@@ -25,13 +25,14 @@ import contextlib
 import logging
 import re
 import time
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from copilot_core.prompts import CallContext
-from copilot_gateway.turn import ASK_VERBS, LEAD_INS, REQUEST_CUES
+from copilot_gateway.turn import ASK_VERBS, LEAD_INS, REQUEST_CUES, recoverable_question
 from copilot_gateway.turn import QUESTION_WORDS as ASK_WORDS
 
 log = logging.getLogger(__name__)
@@ -288,6 +289,15 @@ class Conversation:
         ("for the big set of services, yes"), and one answered the topic before."""
         if not self.asked or gap_ms <= 0 or starts_question(text) or starts_brief_reply(text):
             return text
+        # An introductory sentence can precede a fresh ask ("Changing topics. Who owns
+        # the ledger?"). Preserve the actual turn, including that introduction. The
+        # detector's direct-question check also recognizes very short follow-ups like
+        # "why?" and "how so?"; those still need the subject of the earlier question.
+        if any(
+            len(words(sentence)) >= 3 and recoverable_question(sentence) == "other"
+            for sentence in re.split(r"[.!?;]\s+|\n+", text)[1:]
+        ):
+            return text
         prev = self.asked[-1]
         if any(ln.channel == "me" and ln.end_ms > prev.at_ms for ln in self.lines):
             return text
@@ -333,22 +343,50 @@ class Conversation:
     def _lines_tokens(self, lines: Iterable[Line]) -> int:
         return sum(tokens(self.render(ln)) + 1 for ln in lines)
 
-    def recent_lines(self, max_tokens: int) -> list[Line]:
-        """The newest lines that fit in `max_tokens`, oldest first."""
-        out: list[Line] = []
-        used = 0
-        for line in reversed(self.lines):
-            cost = tokens(self.render(line)) + 1
-            if used + cost > max_tokens:
+    def _recent_start(self, end: int, budget: int) -> tuple[int, int]:
+        """Whole lines before `end` that fit, plus the unused token budget."""
+        start = end
+        while start > 0:
+            cost = tokens(self.render(self.lines[start - 1])) + 1
+            if cost > budget:
                 break
-            out.append(line)
-            used += cost
-        out.reverse()
-        return out
+            budget -= cost
+            start -= 1
+        return start, budget
 
-    def recent(self, max_tokens: int | None = None) -> str:
+    def recent_lines(self, max_tokens: int) -> list[Line]:
+        """The newest complete lines that fit in `max_tokens`, oldest first."""
+        start, _ = self._recent_start(len(self.lines), max_tokens)
+        return self.lines[start:]
+
+    def recent(self, max_tokens: int | None = None, *, before_ms: int | None = None) -> str:
+        """Speaker-labelled recent speech, retaining the tail of a long speaker turn."""
         budget = self.budget.recent if max_tokens is None else max_tokens
-        return "\n".join(self.render(ln) for ln in self.recent_lines(budget))
+        # A partial and its final see the same preceding turns, including an earlier speaker
+        # repeating the exact words. A delayed detector also cannot see later turns.
+        end = (
+            len(self.lines)
+            if before_ms is None
+            else bisect_left(self.lines, before_ms, key=lambda line: line.start_ms)
+        )
+        start, spare = self._recent_start(end, budget)
+        lines = [self.render(line) for line in self.lines[start:end]]
+        if start and spare:
+            older = self.lines[start - 1]
+            if older.text:
+                header = self.render(older).removesuffix(older.text) + "… "
+                room = (spare - 1) * 4 - len(header)
+                if room > 0:
+                    cut = max(0, len(older.text) - room)
+                    tail = older.text[cut:]
+                    if cut and not older.text[cut - 1].isspace() and not tail[0].isspace():
+                        # Drop the incomplete word, preserving combining marks and contractions.
+                        # Sentence punctuation is also a boundary in unspaced transcripts.
+                        boundary = re.search(r"[\s\u3001\u3002\uff0c\uff01\uff1f]", tail)
+                        tail = tail[boundary.end() :] if boundary else ""
+                    if tail := tail.lstrip():
+                        lines.insert(0, header + tail)
+        return "\n".join(lines)
 
     def answers_text(self, since_ms: int | None) -> str:
         """Earlier questions that have left the recent window (asked before `since_ms`), with

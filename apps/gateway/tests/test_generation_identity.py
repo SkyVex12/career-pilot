@@ -213,7 +213,7 @@ async def test_material_revision_withdraws_card_shown_before_detector():
     old_id, new_id = uuid4(), uuid4()
     lifecycle = []
 
-    async def detect(text):
+    async def detect(text, capture_start_ms):
         return Detection("answer", "technical", depth="deep")
 
     def hold(text, t0, match):

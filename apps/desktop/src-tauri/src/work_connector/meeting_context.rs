@@ -39,6 +39,19 @@ fn long(text: &str) -> bool {
     text.chars().nth(INLINE_CHARS).is_some()
 }
 
+/// Older cards have a position marker in the frozen discussion, even when two cards have the same text.
+pub(super) fn before_selected_question(text: &str) -> Option<&str> {
+    if text.starts_with("[Selected meeting question]\n") {
+        Some("")
+    } else {
+        text.split_once("\n[Selected meeting question]\n").map(|(before, _)| before)
+    }
+}
+
+pub(super) fn tail(text: &str, chars: usize) -> &str {
+    text.char_indices().nth_back(chars).map_or(text, |(byte, ch)| &text[byte + ch.len_utf8()..])
+}
+
 pub(super) fn preview(text: &str) -> Cow<'_, str> {
     if !long(text) {
         return Cow::Borrowed(text);

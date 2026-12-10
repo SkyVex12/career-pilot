@@ -30,7 +30,7 @@ class Host:
         self.match: asyncio.Task[object] | None = None
         self.matches: list[asyncio.Task[object]] = []
 
-    async def detect(self, utterance: str) -> Detection:
+    async def detect(self, utterance: str, capture_start_ms: int | None) -> Detection:
         self.calls.append(utterance)
         self.detect_started.set()
         try:
@@ -709,7 +709,7 @@ async def test_inner_timeout_is_not_misreported_as_recovery_horizon_expiry(
 ) -> None:
     env = Harness()
 
-    async def failing_detector(text: str) -> Detection:
+    async def failing_detector(text: str, capture_start_ms: int | None) -> Detection:
         raise TimeoutError("authored detector failure before recovery deadline")
 
     monkeypatch.setattr(env.host, "detect", failing_detector)

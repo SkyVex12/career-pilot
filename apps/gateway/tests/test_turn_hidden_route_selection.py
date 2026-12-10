@@ -32,7 +32,7 @@ class Host:
         self.replace_route = True
         self.immediate: Detection | None = None
 
-    def detect(self, utterance: str) -> Awaitable[Detection]:
+    def detect(self, utterance: str, capture_start_ms: int | None) -> Awaitable[Detection]:
         future: asyncio.Future[Detection] = asyncio.get_running_loop().create_future()
         if self.immediate is not None:
             future.set_result(self.immediate)
