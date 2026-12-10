@@ -95,6 +95,12 @@ it("requests all panels together and independently appends one panel without cha
   act(() => { result.current.more("offer"); result.current.more("offer"); });
   await waitFor(() => expect(finish).toBeTypeOf("function"));
   expect(calls).toHaveLength(2);
+  expect(calls[0].get("progressive")).toBe("true");
+  expect(calls[0].get("complete_if_small")).toBe("true");
+  expect(calls[0].get("card_view")).toBe("true");
+  expect(calls[1].has("progressive")).toBe(false);
+  expect(calls[1].has("complete_if_small")).toBe(false);
+  expect(calls.map(call => call.get("limit"))).toEqual(["25", "25"]);
   expect(calls[1].get("cursor")).toBe("o2");
   expect(result.current.panels.offer).toMatchObject({ loading: true, total: 4 });
   expect(result.current.panels.applied).toMatchObject({ loading: false, cursor: "a2" });
@@ -102,6 +108,79 @@ it("requests all panels together and independently appends one panel without cha
   expect(result.current.items.map(r => r.id)).toEqual(["A", "O", "O2"]);
   expect(result.current.panels.offer).toMatchObject({ complete: true, total: 4, loading: false });
   expect(calls).toHaveLength(2);
+});
+
+it("follows each signed lane cursor at its advertised size and retains that size when a marker is omitted", async () => {
+  const requests: URLSearchParams[] = [];
+  ipc.api("GET", path, url => {
+    const q = lookup(url); requests.push(q);
+    if (!q.has("list_id")) return board({
+      applied: { ...batch([row("A1")], 100, "applied-2"), next_page_limit: 50 },
+      offer: batch([row("O1", "offer")], 2, "offer-2"),
+    });
+    if (q.get("list_id") === "offer") return board({ offer: batch([row("O2", "offer")], 2) });
+    return board({ applied: q.get("cursor") === "applied-2" ? batch([row("A2")], 100, "applied-3") : batch([row("A3")], 100) });
+  });
+  const { result } = renderHook(() => useTrackerBoardInventory(true, connection, scope, "", noChange, catalog));
+  await waitFor(() => expect(result.current.panels.applied?.cursor).toBe("applied-2"));
+  act(() => { result.current.more("applied"); result.current.more("offer"); });
+  await waitFor(() => expect(result.current.panels.offer.complete).toBe(true));
+  await waitFor(() => expect(result.current.panels.applied.cursor).toBe("applied-3"));
+  act(() => result.current.more("applied"));
+  await waitFor(() => expect(result.current.panels.applied.complete).toBe(true));
+  expect(requests.map(q => [q.get("cursor"), q.get("limit")])).toEqual([
+    [null, "25"], ["applied-2", "50"], ["offer-2", "25"], ["applied-3", "50"],
+  ]);
+  expect(new Set(result.current.items.map(r => r.id))).toEqual(new Set(["A1", "A2", "A3", "O1", "O2"]));
+});
+
+it("shows every row from a complete unfiltered board immediately and requests no additional pages", async () => {
+  const lanes: Stage[] = ["applied", "interview", "offer", "rejected"];
+  const expected = lanes.map((stage, i) => Array.from({ length: [54, 4, 2, 1][i] }, (_, n) => row(stage + n, stage)));
+  const requests: URLSearchParams[] = [];
+  ipc.api("GET", path, url => {
+    requests.push(lookup(url));
+    return { ...board(Object.fromEntries(lanes.map((key, i) => [key, batch(expected[i])]))), complete_board: true };
+  });
+  const { result, rerender } = renderHook(({ query }) => useTrackerBoardInventory(true, connection, scope, query, noChange, catalog),
+    { initialProps: { query: "" } });
+  await waitFor(() => expect(result.current.items.map(r => r.id)).toEqual(expected.flat().map(r => r.id)));
+  expect(requests[0].get("complete_if_small")).toBe("true");
+  expect(["q", "cursor", "list_id", "stage", "user_id"].every(key => !requests[0].has(key))).toBe(true);
+  for (const lane of lanes) {
+    expect(result.current.panels[lane]).toMatchObject({ complete: true, cursor: null, loading: false });
+    act(() => result.current.more(lane));
+  }
+  expect(requests).toHaveLength(1);
+  rerender({ query: "Applied" });
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[1].get("q")).toBe("Applied");
+  expect(requests[1].has("complete_if_small")).toBe(false);
+});
+
+it("publishes the first authorized cards and starts all visible stages while count hints and other lanes are still pending", async () => {
+  let releaseHints!: (value: ArrayBuffer) => void;
+  vi.stubGlobal("crypto", { subtle: { digest: () => new Promise<ArrayBuffer>(resolve => { releaseHints = resolve; }) } });
+  try {
+    const lanes = new Map<string, (value: unknown) => void>();
+    ipc.api("GET", path, url => {
+      const params = lookup(url);
+      if (params.get("progressive") === "true") return { items: [row("First card")], next_cursor: "25" };
+      const stage = params.get("stage");
+      if (!stage) throw new Error("Unexpected duplicate first page");
+      return new Promise(resolve => { lanes.set(stage, resolve); });
+    });
+    const { result } = renderHook(() => useTrackerBoardInventory(true, connection, scope, "", noChange, { ...catalog, hintScope: "example" }));
+    await waitFor(() => expect([...lanes.keys()].sort()).toEqual(["applied", "interview", "offer", "rejected"]));
+    expect(result.current.items.map(item => item.id)).toEqual(["First card"]);
+    expect(result.current.panels.applied).toMatchObject({ loading: false, total: null });
+    expect(result.current.panels.interview.loading).toBe(true);
+    await act(async () => { lanes.get("interview")!({ items: [row("Second card", "interview")], next_cursor: null }); });
+    expect(result.current.items.map(item => item.id)).toContain("Second card");
+    expect(result.current.panels.interview).toMatchObject({ loading: false, total: 1 });
+    expect(result.current.panels.offer.loading).toBe(true);
+    await act(async () => { releaseHints(new ArrayBuffer(32)); });
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it("seeds rare stages independently and privately finishes legacy counts without mounting all 115 source rows", async () => {
@@ -117,7 +196,10 @@ it("seeds rare stages independently and privately finishes legacy counts without
       case "applied":
         if (q.get("cursor") === "s3") return new Promise(resolve => { release = resolve; });
         return q.has("cursor") ? { items: all.slice(50, 100), next_cursor: "s3" } : { items: all.slice(0, 50), next_cursor: "s2" };
-      default: throw new Error("the original flat board response must be used as the first page");
+      default:
+        if (q.get("cursor") === "global2") return { items: all.slice(50, 100), next_cursor: "global3" };
+        if (q.get("cursor") === "global3") return { items: [...all.slice(100), row("Rare", "offer")], next_cursor: null };
+        throw new Error("the original flat board response must be used as the first page");
     }
   });
   const { result } = renderHook(() => useTrackerBoardInventory(true, connection, scope, "", noChange, catalog));
@@ -286,9 +368,9 @@ it("searches a counted legacy board without reading its pages again, including a
     const q = lookup(link); reads.push(link);
     if (q.get("q")) throw Error("Expected a search of the complete local corpus");
     if (q.has("view")) return { board: layout, items: all.slice(0, 50), next_cursor: "50" };
-    if (q.get("stage") !== "applied") return { board: layout, items: [], next_cursor: null };
-    const offset = Number(q.get("cursor") || 0);
-    return { board: layout, items: all.slice(offset, offset + 50), next_cursor: offset + 50 < all.length ? String(offset + 50) : null };
+    if (q.has("stage") && q.get("stage") !== "applied") return { board: layout, items: [], next_cursor: null };
+    const offset = Number(q.get("cursor") || 0), size = Number(q.get("limit"));
+    return { board: layout, items: all.slice(offset, offset + size), next_cursor: offset + size < all.length ? String(offset + size) : null };
   });
   const selected = { local: [prepared], here: "me" };
   const hook = renderHook(({ q }) => useTrackerBoardInventory(true, connection, scope, q, noChange, selected), { initialProps: { q: "" } });
@@ -398,6 +480,31 @@ it.each(["board tab", "search"])("on returning via %s, expires old rows and layo
   } finally { time.mockRestore(); }
 });
 
+it("finishes a short second page once and serves every card and exact lane count from those reads", async () => {
+  vi.useFakeTimers();
+  const stages: Stage[] = ["applied", "interview", "offer", "rejected"];
+  const items = stages.flatMap((stage, index) => Array.from(
+    { length: [54, 4, 2, 1][index] }, (_, i) => row(stage + i, stage),
+  ));
+  const reads: URLSearchParams[] = [];
+  ipc.api("GET", path, url => {
+    const params = lookup(url); reads.push(params);
+    const stage = params.get("stage"), start = Number(params.get("cursor")), end = start + Number(params.get("limit"));
+    const rows = stage ? items.filter(r => r.stage === stage) : items;
+    return { items: rows.slice(start, end), next_cursor: end < rows.length ? String(end) : null };
+  });
+  const hook = renderHook(() => useTrackerBoardInventory(true, connection, scope, "", noChange, catalog));
+  await tick(200);
+  expect(stages.map(stage => hook.result.current.panels[stage]?.total)).toEqual([55, 4, 2, 1]);
+  expect(stages.every(stage => !hook.result.current.panels[stage].counting)).toBe(true);
+  expect(reads).toHaveLength(7); // The global seed, four stage heads, the next Applied page and the global total check.
+  act(() => hook.result.current.more("applied"));
+  act(() => hook.result.current.more("applied"));
+  await tick(200);
+  expect(hook.result.current.items.map(r => r.id)).toEqual(items.map(r => r.id));
+  expect(reads).toHaveLength(7);
+});
+
 it("counts 6,603 canonical source roles using numeric offsets, then pages the cards in source order", async () => {
   vi.useFakeTimers();
   const size = 6603, reads: URLSearchParams[] = [];
@@ -422,7 +529,8 @@ it("counts 6,603 canonical source roles using numeric offsets, then pages the ca
   for (let i = 0; i < 6; ++i) { act(() => hook.result.current.more("applied")); await tick(10); }
   expect(hook.result.current.items.map(r => r.id)).toEqual(Array.from({ length: 175 }, (_, i) => "Role " + i));
   expect(hook.result.current.panels.applied.total).toBe(6604);
-  expect(reads.slice(counted).map(q => q.get("cursor"))).toEqual(["50", "100", "150"]);
+  expect(reads.filter(q => q.get("stage") === "applied" && q.get("cursor") === "50")).toHaveLength(1);
+  expect(reads.slice(counted).map(q => q.get("cursor"))).toEqual(["100", "150"]);
   const source = hook.result.current.items[0];
   const copy = { ...app("prepared", source.company, source.role), career_os: { application_id: source.id, pulled_at: "" } } as typeof local[number];
   act(() => hook.result.current.saved(source, copy, true));
@@ -434,7 +542,7 @@ it("counts 6,603 canonical source roles using numeric offsets, then pages the ca
   expect(hook.result.current.panels.applied.total).toBe(6603);
   expect(hook.result.current.panels.offer.total).toBe(1);
   await tick(1000);
-  expect(reads).toHaveLength(counted + 3);
+  expect(reads).toHaveLength(counted + 2);
   const unknown = { ...moved, id: "unverified", career_os: { ...moved.career_os!, application_id: "unknown" } };
   hook.rerender({ localRows: [...local, moved, unknown] });
   expect(hook.result.current.panels.applied.total).toBeNull();
@@ -459,6 +567,7 @@ it("keeps visible rows on 429 and resumes at the same cursor after the provider 
   ipc.api("GET", path, url => {
     const q = lookup(url); reads.push(url);
     if (q.has("view")) return { items: [row("Visible")], next_cursor: "global" };
+    if (!q.has("stage") && q.get("cursor") === "global") return { items: [row("Later")], next_cursor: null };
     if (q.get("stage") !== "applied") return { items: [], next_cursor: null };
     if (!q.has("cursor")) return { items: [row("Visible")], next_cursor: "next-page" };
     if (limited) throw "Too many requests; try again in a minute (HTTP 429)";
@@ -486,7 +595,7 @@ it("seeds visible lanes after an exhausted proxy budget and defers optional read
   ipc.api("GET", path, url => {
     const q = lookup(url); reads.push(url);
     if (q.has("view")) throw "HubRuby count budget reached. Retry background counts in 60 seconds. (HTTP 501)";
-    if (!q.has("stage")) return { items: [row("Visible")], next_cursor: "global" };
+    if (!q.has("stage")) return q.has("cursor") ? { items: [row("Another")], next_cursor: null } : { items: [row("Visible")], next_cursor: "global" };
     if (q.get("stage") !== "applied") return { items: [], next_cursor: null };
     return q.has("cursor") ? { items: [row("Another")], next_cursor: null } : { items: [row("Visible")], next_cursor: "next" };
   });
@@ -554,17 +663,21 @@ it("reauthorizes deep prepared membership and a stored count after restart, incl
   } finally { clock.mockRestore(); vi.unstubAllGlobals(); }
 });
 
-it("uses a complete authorized inventory if stage totals do not account for globally visible applications", async () => {
+it.each([[37, false], [91, false], [37, true]] as const)("keeps unassigned applications in order on a %i-row legacy board (opaque cursor %s)", async (size, opaque) => {
   vi.useFakeTimers();
-  const raw = Array.from({ length: 91 }, (_, i) => row("Data " + i));
-  raw[85] = { ...raw[85], stage: "unknown" };
+  const raw = Array.from({ length: size }, (_, i) => row("Data " + i));
+  raw[size - 2] = { ...raw[size - 2], stage: "unknown" };
   ipc.api("GET", path, url => {
-    const q = lookup(url), start = Number(q.get("cursor") || 0), size = Number(q.get("limit"));
+    const q = lookup(url), cursor = q.get("cursor"), size = Number(q.get("limit"));
+    if (opaque && cursor && !cursor.startsWith("page-")) throw Error("Unsupported cursor");
+    const start = Number(cursor?.replace(/^page-/, "") || 0);
     const subset = q.has("stage") ? raw.filter(r => r.stage === q.get("stage")) : raw;
-    return { items: subset.slice(start, start + size), next_cursor: start + size < subset.length ? String(start + size) : null };
+    return { items: subset.slice(start, start + size), next_cursor: start + size < subset.length ? (opaque ? "page-" : "") + (start + size) : null };
   });
   const emptyCatalog = { here: "me", local: [] };
   const hook = renderHook(() => useTrackerBoardInventory(true, connection, scope, "", noChange, emptyCatalog));
   await tick(60_050);
-  expect(hook.result.current.panels.applied.total).toBe(91);
+  expect(hook.result.current.panels.applied.total).toBe(size);
+  for (let cap = 25; cap < size; cap += 25) act(() => hook.result.current.more("applied"));
+  expect(hook.result.current.items.map(item => item.id)).toEqual(raw.map(item => item.id));
 });

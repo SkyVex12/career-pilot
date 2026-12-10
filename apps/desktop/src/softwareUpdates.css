@@ -1,12 +1,21 @@
 .desktop-upgrade {
-  position: relative; overflow: hidden; display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 5px;
-  min-height: 27px; padding: 2px 8px; border: 1px solid transparent; border-radius: 6px;
-  background: var(--action); color: var(--on-action); font: inherit; font-size: var(--text-sm);
+  display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 5px;
+  min-height: 27px; padding: 2px 9px; border: 1px solid #57575b; border-radius: 9px;
+  background: #202023; color: #fff; font: inherit; font-size: var(--text-sm);
   font-weight: var(--weight-heading); line-height: 1.1; white-space: nowrap; cursor: pointer;
 }
-.desktop-upgrade:hover, .desktop-upgrade[aria-expanded="true"] { background: var(--action-hover); }
-.desktop-upgrade-meter { position: absolute; inset: auto auto 0 0; height: 2px; background: var(--on-action); opacity: .8; }
-.desktop-upgrade:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.desktop-upgrade:hover, .desktop-upgrade[aria-expanded="true"] { background: #353539; }
+.desktop-upgrade:focus-visible, .workspace-update-check:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.workspace-version-number { display: inline-flex; align-items: center; justify-self: start; gap: 3px; }
+.workspace-update-check {
+  display: inline-grid; place-items: center; width: 24px; height: 24px; margin-block: -4px; padding: 0;
+  border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; pointer-events: auto;
+}
+.workspace-update-check:is(:hover, [aria-expanded="true"]) { background: var(--surface-2); color: var(--text); }
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-update-check[data-checking="true"] svg { animation: workspace-update-spin 1s linear infinite; }
+}
+@keyframes workspace-update-spin { to { transform: rotate(1turn); } }
 .desktop-upgrade-panel {
   z-index: 65; display: grid; align-content: start; gap: 12px; width: 286px; overflow: auto;
   overscroll-behavior: contain; padding: 12px; border: 1px solid var(--border);
@@ -22,11 +31,12 @@
 .desktop-upgrade-notes p { max-height: 8em; overflow: auto; margin-top: 6px; white-space: pre-wrap; color: var(--text-2); }
 .desktop-upgrade-actions { justify-content: flex-end; }
 @media (max-width: 520px) {
-  .desktop-upgrade { gap: 0; min-height: 30px; padding-inline: 5px; }
-  .desktop-upgrade > svg { display: none; }
+  .desktop-upgrade { gap: 4px; min-height: 28px; padding-inline: 6px; }
 }
 @media (pointer: coarse) { .desktop-upgrade { min-height: 40px; } }
 @media (max-width: 440px) {
+  .desktop-upgrade { width: 28px; padding: 0; }
+  .desktop-upgrade > span { display: none; }
   #root .desktop-workspace[data-design] .desktop-titlebar:has(.desktop-upgrade) .rd-page-jump {
     flex: 0 1 auto;
     min-width: 44px;

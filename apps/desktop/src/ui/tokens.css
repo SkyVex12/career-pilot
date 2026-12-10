@@ -6,7 +6,7 @@
   color-scheme: light;
   --canvas-rgb: 255 255 255;
   --bg: rgb(var(--canvas-rgb));
-  --titlebar: #e4e4e9;
+  --titlebar-rgb: 228 228 233;
   --sidebar: #efeff1;
   --sidebar-border: #e2e2e5;
   --nav-selected: #e1e1e3;
@@ -53,7 +53,7 @@
   color-scheme: dark;
   --canvas-rgb: 24 24 24;
   --bg: rgb(var(--canvas-rgb));
-  --titlebar: #2e2e33;
+  --titlebar-rgb: 46 46 51;
   --sidebar: #252525;
   --sidebar-border: #353535;
   --nav-selected: #363636;
@@ -97,6 +97,7 @@
 }
 
 :root {
+  --titlebar: rgb(var(--titlebar-rgb) / var(--window-opacity, 1));
   accent-color: var(--accent);
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-display: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;

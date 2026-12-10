@@ -93,6 +93,7 @@ export function ConfirmDialog({
   returnFocusRef,
   cancelLabel = "Cancel",
   danger = true,
+  allowWindowDrag = false,
   typed,
   onConfirm,
   extra,
@@ -106,6 +107,8 @@ export function ConfirmDialog({
   returnFocusRef?: RefObject<HTMLElement | null>;
   cancelLabel?: string;
   danger?: boolean;
+  /** Keep a frameless window movable while the modal covers its usual drag handle. */
+  allowWindowDrag?: boolean;
   typed?: string;
   /** May return a promise: the dialog stays open and busy until it settles, and shows its error. */
   onConfirm: () => unknown;
@@ -148,10 +151,10 @@ export function ConfirmDialog({
   return (
     <AlertDialog.Root open={open} onOpenChange={change}>
       <AlertDialog.Portal>
-        <AlertDialog.Overlay className="ui-scrim" />
+        <AlertDialog.Overlay className="ui-scrim" data-native-drag-region={allowWindowDrag ? "" : undefined} />
         <AlertDialog.Content className={cx("ui-dialog", "ui-confirm", extra || secondaryAction ? "ui-dialog-md" : "ui-dialog-sm")} onCloseAutoFocus={returnFocus} onEscapeKeyDown={handleDialogEscape}>
           <NotificationScope>
-          <AlertDialog.Title className="ui-dialog-title">{title}</AlertDialog.Title>
+          <AlertDialog.Title className="ui-dialog-title" data-native-drag-region={allowWindowDrag ? "header" : undefined}>{title}</AlertDialog.Title>
           <AlertDialog.Description asChild>
             <div className="ui-dialog-desc">{children}</div>
           </AlertDialog.Description>

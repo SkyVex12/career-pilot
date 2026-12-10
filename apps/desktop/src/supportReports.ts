@@ -37,6 +37,6 @@ export async function sendSupportReport(accountScope: string, onUploading?: () =
 
 export const supportResources = {
   help: "https://xruby.tech/resources/help/",
-  feedback: "https://github.com/SkyVex12/career-pilot/issues/new",
+  feedback: "https://feedback.xruby.com/",
   contact: "https://xruby.tech/contact/",
 } as const;

@@ -1,5 +1,5 @@
 import { mockWindows } from "@tauri-apps/api/mocks";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -46,6 +46,18 @@ async function openApplication() {
 }
 
 describe("Interview prep workspace", () => {
+  it("shows local application cards while the interview schedule is pending and keeps them if it fails", async () => {
+    routes();
+    let failSchedule!: (reason: Error) => void;
+    ipc.api("GET", /^\/interviews$/, () => new Promise((_resolve, reject) => { failSchedule = reject; }));
+    wrap();
+    const card = await screen.findByRole("button", { name: /^Northwind Backend engineer/ });
+    expect(card).toBeVisible();
+    await act(async () => { failSchedule(new Error("Interview schedule offline")); });
+    expect(await screen.findByText(/Interview schedule offline/)).toBeVisible();
+    expect(card).toBeVisible();
+  });
+
   const interviewSession = {
     id: "mock-1", status: "answering", setup: { topic: "General interview preparation" },
     questions: [{ id: "q1", text: "Which project are you proudest of?", kind: "experience", attempts: [], assistance: [], saved_for_later: false }],
@@ -81,7 +93,30 @@ describe("Interview prep workspace", () => {
     for (const glyph of glyphs) expect(glyph).toHaveAttribute("aria-hidden", "true");
     expect(mock).toHaveAccessibleDescription(/practice with a simulated interviewer/i);
     expect(live).toHaveAccessibleDescription(/open session setup/i);
-    expect(screen.getByRole("button", { name: generalMock }).querySelector("svg")).toHaveAttribute("data-icon", "practiceTarget");
+    const general = screen.getByRole("button", { name: generalMock });
+    expect(general.querySelector("svg")).toHaveAttribute("data-icon", "practiceTarget");
+    expect(general.getAttribute("aria-describedby")).toBe(mock.getAttribute("aria-describedby"));
+    const actionPopovers = () => [...document.querySelectorAll('[role="tooltip"]')].filter(node => node.textContent?.includes("simulated interviewer"));
+    expect(actionPopovers()).toHaveLength(0);
+    act(() => mock.focus());
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/practice with a simulated interviewer/i);
+    await userEvent.keyboard("{Escape}");
+    expect(actionPopovers()).toHaveLength(0);
+    expect(mock).toHaveFocus();
+    expect(mock).toHaveAccessibleDescription(/practice with a simulated interviewer/i);
+  });
+
+  it("starts the current interview action from an already focused tracker shortcut", async () => {
+    routes();
+    const first = vi.fn(), current = vi.fn();
+    const view = wrap({ onStartInterview: first });
+    const shortcut = await screen.findByRole("button", { name: "Start interview for Backend engineer at Northwind" });
+    act(() => shortcut.focus());
+    view.rerender(<ToastProvider><Applications onStartInterview={current} /></ToastProvider>);
+    expect(shortcut).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(current).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "a1" })));
+    expect(first).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -113,6 +148,9 @@ describe("Interview prep workspace", () => {
     wrap({ running: true });
     const launch = await screen.findByRole("button", { name: withRole ? roleMock : generalMock });
     expect(launch).toBeDisabled();
+    expect(launch).toHaveAccessibleDescription(/finish the current session to start a mock interview/i);
+    await userEvent.hover(launch);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/finish the current session to start a mock interview/i);
     await userEvent.click(launch);
     expect(ipc.apiCalls("POST")).toHaveLength(0);
   });

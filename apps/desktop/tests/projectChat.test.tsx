@@ -111,6 +111,11 @@ it("remembers a tool separately for each project in a chat and requires a new se
   const list = vi.mocked(transport.listWorkConnectors).mockResolvedValue([first, other]);
   render(<WorkConnectorAsk accountScope="19" />);
   const folders = await screen.findByRole("combobox", { name: "Work laptop and project" });
+  const emptyComposer = screen.getByRole("textbox", { name: "Project question" });
+  expect(emptyComposer).toBeDisabled();
+  expect(emptyComposer).toHaveAttribute("placeholder", "Select a project first");
+  expect(screen.getByRole("button", { name: "Project commands" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Ask work laptop" })).toBeDisabled();
   fireEvent.change(folders, { target: { value: first.id } });
   const tools = screen.getByRole("combobox", { name: "Chat agent" });
   fireEvent.change(tools, { target: { value: "team" } });
@@ -118,13 +123,18 @@ it("remembers a tool separately for each project in a chat and requires a new se
   expect(tools).toHaveValue("codex");
   fireEvent.change(folders, { target: { value: first.id } });
   expect(tools).toHaveValue("team");
+  const draft = screen.getByRole("textbox", { name: "Project question" });
+  fireEvent.change(draft, { target: { value: "Keep this draft" } });
   list.mockResolvedValue([{ ...first, agents: agents.slice(0, 1) }, other]);
   fireEvent.click(screen.getByRole("button", { name: "Refresh work laptops" }));
   await waitFor(() => expect(tools).toHaveValue(""));
-  expect(screen.getByRole("textbox", { name: "Project question" })).toBeDisabled();
+  expect(draft).toBeDisabled();
+  expect(draft).toHaveAttribute("placeholder", "An available project agent is required");
+  expect(draft).toHaveValue("");
   expect(transport.createWorkQuestion).not.toHaveBeenCalled();
   fireEvent.change(tools, { target: { value: "codex" } });
-  expect(screen.getByRole("textbox", { name: "Project question" })).toBeEnabled();
+  expect(draft).toBeEnabled();
+  expect(draft).toHaveValue("Keep this draft");
 });
 
 it("delivers and streams a local project question through native IPC while the relay is unavailable", async () => {

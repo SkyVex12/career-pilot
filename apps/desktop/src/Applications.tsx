@@ -10,7 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 // Applications: what the user applied to (company, role, stage, JD), each paired with a resume
 // version (ARCHITECTURE.md, "Resume versions"); created in CoRuby or linked through HubRuby. The
 // application workspace keeps each role, resume and interview context together.
-import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { api, rest, POLL_READ, accessRejected, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage, type TrackerPanel } from "./api";
 import { STAGES, defaultTrackerPanels, filterApplications, localTrackerItem, trackerItems, panelForApplication, type TrackerItem, isTextFile, stageLabel } from "./pairing";
 import { upcoming } from "./catalog";
@@ -83,22 +83,26 @@ function useOwnedCatalog(active: boolean): Catalog {
   const [error, setError] = useState<string | null>(null);
   const revision = useRef(0);
   const inFlight = useRef<Promise<void> | null>(null);
-  const changedDuringRead = useRef(new Map<string, ApplicationItem>());
+  const currentRead = useRef<{ edits: Map<string, ApplicationItem> | null } | null>(null);
   const load = useCallback((policy?: ReadPolicy): Promise<void> => {
     if (inFlight.current) return inFlight.current;
     const request = ++revision.current;
-    changedDuringRead.current.clear();
+    const edits = new Map<string, ApplicationItem>();
+    const read: NonNullable<typeof currentRead.current> = { edits };
+    currentRead.current = read;
     const operation = (async () => { try {
-      const [a, i] = await Promise.all([rest.applications(policy), rest.interviews(policy)]);
-      // A slow list read can race an explicit Tracker selection. Keep its newer row and
-      // still accept the other applications and interviews from this read.
-      const changes = changedDuringRead.current;
-      const rows = a.applications.map(item => {
-        const updated = changes.get(item.id);
-        changes.delete(item.id);
-        return updated ?? item;
-      });
-      setApplications([...Array.from(changes.values()).reverse(), ...rows]);
+      const applicationRead = rest.applications(policy).then(({ applications }) => {
+        if (currentRead.current !== read) return;
+        // Publish cards independently of the interview schedule, preserving newer explicit selections.
+        const rows = applications.map(item => {
+          const updated = edits.get(item.id);
+          edits.delete(item.id);
+          return updated ?? item;
+        });
+        setApplications([...Array.from(edits.values()).reverse(), ...rows]);
+      }).finally(() => { read.edits = null; });
+      const [, i] = await Promise.all([applicationRead, rest.interviews(policy)]);
+      if (currentRead.current !== read) return;
       setInterviews(i.interviews);
       setError(null);
     } catch (e) {
@@ -112,7 +116,7 @@ function useOwnedCatalog(active: boolean): Catalog {
   const reload = useCallback(() => load().catch(() => {}), [load]);
   const includeApplication = useCallback((application: ApplicationItem) => {
     ++revision.current;
-    if (inFlight.current) changedDuringRead.current.set(application.id, application);
+    currentRead.current?.edits?.set(application.id, application);
     setApplications(items => items?.some(item => item.id === application.id)
       ? items.map(item => item.id === application.id ? application : item)
       : [application, ...(items ?? [])]);
@@ -126,6 +130,7 @@ function useOwnedCatalog(active: boolean): Catalog {
     const off = listen<string>("copilot://data-changed", event => {
       if (!/^\/(applications|interviews|resumes|documents|jobs|career-os)(\/|$)/.test(event.payload)) return;
       ++revision.current; // A read begun before the write cannot restore its old catalog.
+      currentRead.current = null;
       clearTimeout(timer);
       timer = setTimeout(() => {
         void (async () => {
@@ -136,7 +141,7 @@ function useOwnedCatalog(active: boolean): Catalog {
     });
     return () => { stopped = true; clearTimeout(timer); void off.then(unlisten => unlisten()); };
   }, [enabled, load]);
-  useEffect(() => () => { ++revision.current; }, []);
+  useEffect(() => () => { ++revision.current; currentRead.current = null; inFlight.current = null; }, []);
   const building =
     (applications ?? []).some((a) => ["queued", "running"].includes(a.pack?.operation_state ?? "") || a.resume?.status === "extracting") ||
     upcoming(interviews ?? []).some((i) => ["queued", "running"].includes(i.pack?.operation_state ?? ""));
@@ -163,30 +168,42 @@ export { filterApplications } from "./pairing";
 
 const mockInterviewNotice = "Practice with a simulated interviewer. Microphone audio is discarded after transcription. Your transcript and feedback stay in Session history until you delete the interview.";
 
-function InterviewButton({ kind, running, disabled, loading, onStart, iconLabel }: {
-  kind: "interview" | "mock";
+const interviewHelp = {
+  interview: { label: "Start interview", ready: "Open session setup with this application selected.",
+    running: "Finish the current session to start an interview.", loading: "Preparing interview setup…" },
+  mock: { label: "Mock interview", ready: mockInterviewNotice,
+    running: "Finish the current session to start a mock interview.", loading: "Preparing interview setup…" },
+};
+
+function InterviewDescriptions({ prefix }: { prefix: string }) {
+  return <div hidden>{(["interview", "mock"] as const).map(kind => (["ready", "running", "loading"] as const).map(state => {
+    const id = `${prefix}-${kind}-${state}`;
+    return <span key={id} id={id}>{interviewHelp[kind].label}. <span id={id + "-hint"}>{interviewHelp[kind][state]}</span></span>;
+  }))}</div>;
+}
+
+const InterviewButton = memo(function InterviewButton({ kind, running, disabled, loading, onStart, iconLabel, descriptionPrefix }: {
+  kind: keyof typeof interviewHelp;
+  descriptionPrefix: string;
   disabled?: boolean;
   loading?: boolean;
   running: boolean;
-  onStart: () => void;
+  onStart?: () => void;
   iconLabel?: string;
 }) {
-  const noticeId = useId();
   const mock = kind === "mock";
-  const label = mock ? "Mock interview" : "Start interview";
-  const hint = loading ? "Preparing interview setup…" : running ? "Finish the current session to start " + (mock ? "a mock interview." : "an interview.")
-    : mock ? mockInterviewNotice : "Open session setup with this application selected.";
+  const state = loading ? "loading" : running ? "running" : "ready";
+  const { label, [state]: hint } = interviewHelp[kind];
+  const id = `${descriptionPrefix}-${kind}-${state}`;
   const icon = <Icon name={mock ? "practiceTarget" : "video"} size={16} />;
-  return iconLabel ? <Tooltip content={<><strong>{label}.</strong> {hint}</>}>
+  return iconLabel ? <Tooltip descriptionId={id} content={<><strong>{label}.</strong> {hint}</>}>
     <IconButton className={"prep-row-action prep-row-" + kind} label={iconLabel} title="" icon={loading ? <Spinner size="sm" label={null} /> : icon}
-      aria-busy={loading || undefined} disabled={running || disabled} onClick={onStart} />
-  </Tooltip> : <>
-    <Button size="sm" variant={mock ? "secondary" : "primary"} title={label + ". " + hint} icon={icon} loading={loading}
-      disabled={running || disabled} aria-label={mock ? "Practice mock interview" : "Start interview"} aria-describedby={noticeId}
-      onClick={onStart}>{mock ? "Practice" : "Interview"}</Button>
-    <span id={noticeId} hidden>{hint}</span>
-  </>;
-}
+      aria-busy={loading || undefined} disabled={running || disabled} onClick={onStart}
+      data-shortcut-kind={onStart ? undefined : kind} />
+  </Tooltip> : <Button size="sm" variant={mock ? "secondary" : "primary"} title={label + ". " + hint} icon={icon} loading={loading}
+    disabled={running || disabled} aria-label={mock ? "Practice mock interview" : "Start interview"} aria-describedby={id + "-hint"}
+    onClick={onStart}>{mock ? "Practice" : "Interview"}</Button>;
+});
 
 function missingOpenRoute(error: unknown) {
   return /^(?:Error:\s*)?Not Found\s*\(HTTP 404\)\s*$/i.test(String(error)) ||
@@ -248,6 +265,7 @@ export function Applications({
   /** An application to show, selected from call setup. */
   focus?: { id: string; n: number; sourceId?: string; action?: "interview" } | null;
 }) {
+  const interviewDescriptions = useId();
   const [practice, setPractice] = useState<{ visible: boolean; entry: PracticeEntry | null } | null>(null);
   const entrySequence = useRef(0);
   const practicing = practice?.visible === true;
@@ -419,7 +437,7 @@ export function Applications({
           setPending(preparedId, action);
         }
         if (detail && action !== "interview") {
-          if (!savedSourceId && row.remote && (!row.remote.pulled || row.remote.pulled.changed || row.remote.pulled.application_id !== detail.id)) {
+          if (!savedSourceId && row.remote && (!row.remote.pulled || row.remote.pulled.changed !== false || row.remote.pulled.application_id !== detail.id)) {
             hub.saved(row.remote, detail, !detail.source_detail_pending);
           }
           includeApplication(detail);
@@ -510,12 +528,20 @@ export function Applications({
     const suffix = " for " + row.role + " at " + row.company;
     const busy = pending.has(row.id);
     return <>
-      <InterviewButton kind="interview" running={running} loading={pending.get(row.id) === "interview"} disabled={busy || !(row.otherProfile ? onHubRubyOpen : onStartInterview)}
-        iconLabel={compact ? "Start interview" + suffix : undefined} onStart={() => void activate(row, "interview")} />
-      <InterviewButton kind="mock" running={running} disabled={busy || (row.otherProfile && !onHubRubyOpen)}
-        iconLabel={compact ? "Start mock interview" + suffix : undefined} onStart={() => void activate(row, "mock")} />
+      <InterviewButton descriptionPrefix={interviewDescriptions} kind="interview" running={running} loading={pending.get(row.id) === "interview"} disabled={busy || !(row.otherProfile ? onHubRubyOpen : onStartInterview)}
+        iconLabel={compact ? "Start interview" + suffix : undefined}
+        onStart={compact ? undefined : () => void activate(row, "interview")} />
+      <InterviewButton descriptionPrefix={interviewDescriptions} kind="mock" running={running} disabled={busy || (row.otherProfile && !onHubRubyOpen)}
+        iconLabel={compact ? "Start mock interview" + suffix : undefined}
+        onStart={compact ? undefined : () => void activate(row, "mock")} />
     </>;
   };
+  // The row supplies the current application when clicked, so unchanged icon buttons can skip page updates.
+  function startRowShortcut(row: TrackerItem, event: MouseEvent<HTMLDivElement>) {
+    const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("button[data-shortcut-kind]:enabled") : null;
+    const kind = button?.dataset.shortcutKind;
+    if (kind === "interview" || kind === "mock") void activate(row, kind);
+  }
   const drawerActions = (row: TrackerItem) => (
     <div className="application-drawer-actions" role="group" aria-label="Application shortcuts">
       {interviewActions(row)}
@@ -531,11 +557,12 @@ export function Applications({
       onRetry={hub.retry} onApproachEnd={hub.more}
       preferenceScope={trackerPreferenceScope} onAdd={panel => setAdding({ panel, boardId: hub.board?.id ?? null })}
       onMove={moveToPanel} onOpen={(row, button) => void activate(row, "detail", button)}
-      actions={app => interviewActions(app, true)} />
+      actions={app => interviewActions(app, true)} onActionClick={startRowShortcut} />
   );
 
   return (
     <div className={`apps prep-workspace${practicing ? " is-practicing" : ""}`}>
+      <InterviewDescriptions prefix={interviewDescriptions} />
       {practicing && <h1 className="ui-visually-hidden">Interview Tracker</h1>}
       {practicing && <div className="prep-return"><Button variant="ghost" onClick={closePractice}>Back to applications</Button></div>}
       {!practicing && error && (boardView || !!applications?.length) && <Banner tone="danger" title="Could not refresh applications" action={<Button size="sm" onClick={reload}>Retry</Button>}>{error}</Banner>}
@@ -549,7 +576,7 @@ export function Applications({
           <div className="prep-library-heading">
             <h1>Interview Tracker {!q && (linkedBoard ? boardTotal !== null : !!shown) && <span aria-hidden="true">{linkedBoard ? boardTotal?.toLocaleString() : visible.length.toLocaleString() + (hub.cursor ? "+" : "")}</span>}</h1>
             <div className="ui-row-inline">
-              <InterviewButton kind="mock" running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />
+              <InterviewButton descriptionPrefix={interviewDescriptions} kind="mock" running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />
               <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding("general")}>Add application</Button>
             </div>
           </div>
@@ -579,7 +606,7 @@ export function Applications({
                   <span className="prep-index-resume"><Icon name="document" size={15} /><span>{a.resumeLabel}</span></span>
                   <span className="prep-index-stage" data-stage={a.stage}>{hub.board?.lists.find(panel => panel.id === panelForApplication(a, hub.board))?.title ?? stageLabel(a.stage)}</span>
                 </button>
-                <div className="prep-index-actions">{interviewActions(a, true)}</div>
+                <div className="prep-index-actions" onClick={event => startRowShortcut(a, event)}>{interviewActions(a, true)}</div>
               </li>)}</ul>
             </div>}
           </ListState>}

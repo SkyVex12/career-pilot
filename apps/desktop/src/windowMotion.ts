@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { currentMonitor, cursorPosition, getCurrentWindow } from "@tauri-apps/api/window";
+import { currentMonitor, cursorPosition, getCurrentWindow, primaryMonitor } from "@tauri-apps/api/window";
 import { LogicalSize, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/dpi";
 
 let pending: Promise<unknown> = Promise.resolve();
@@ -8,6 +8,36 @@ export function withWindowResize<T>(operation: () => Promise<T>): Promise<T> {
   const result = pending.then(operation);
   pending = result.catch(() => {});
   return result;
+}
+
+/** Bring a partially parked window onto its display before showing a modal that blocks its header. */
+export function ensureWindowFitsWorkArea(): Promise<void> {
+  return withWindowResize(async () => {
+    const win = getCurrentWindow();
+    const monitor = await currentMonitor() ?? await primaryMonitor();
+    if (!monitor) throw new Error("Window display bounds are unavailable.");
+    const { position: work, size: room } = monitor.workArea;
+    const [position, frame] = await Promise.all([win.outerPosition(), win.outerSize()]);
+    const width = Math.min(frame.width, room.width);
+    const height = Math.min(frame.height, room.height);
+    const x = Math.max(work.x, Math.min(position.x, work.x + room.width - width));
+    const y = Math.max(work.y, Math.min(position.y, work.y + room.height - height));
+    const shrink = width !== frame.width || height !== frame.height;
+    const move = x !== position.x || y !== position.y;
+    if (!move && !shrink) return;
+
+    const [maximized, fullscreen] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
+    if (maximized || fullscreen) return;
+    if (shrink) {
+      // Tauri sets the client size. Subtract the excess from the client to keep the outer frame inside.
+      const client = await win.innerSize();
+      await win.setSize(new PhysicalSize(
+        Math.max(1, client.width - (frame.width - width)),
+        Math.max(1, client.height - (frame.height - height)),
+      ));
+    }
+    if (move) await win.setPosition(new PhysicalPosition(x, y));
+  });
 }
 
 /** Apply a mode's bounds once. Animating native bounds or cloned DOM makes WebView2

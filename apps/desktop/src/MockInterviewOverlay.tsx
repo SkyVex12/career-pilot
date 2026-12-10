@@ -166,12 +166,13 @@ export function MockInterviewOverlay({ snapshot, onCommand, embedded = false, co
       {!compact && <PaneDivider pane="transcript" label="Resize interview transcript and current turn" />}
       <InterviewPrompt snapshot={snapshot} question={question} onCommand={onCommand} />
     </div>
-    {!finished && <footer className="mock-footer">
+    {!finished && <>{!embedded && <PaneDivider pane="composer" label="Resize interview controls" />}
+    <footer className="mock-footer">
       <TurnControls key={turnKey} snapshot={snapshot} onCommand={onCommand} />
       <div className="mock-session-actions">
         {snapshot.status !== "failed" && <button type="button" className="mock-button" disabled={snapshot.busy} onClick={() => onCommand({ type: paused ? "resume" : "pause" })}>{paused ? "Resume" : "Pause"}</button>}
         <button type="button" className="mock-button mock-end" disabled={snapshot.busy} onClick={() => onCommand({ type: "finish" })}><Icon name="power" size={14} />End interview</button>
       </div>
-    </footer>}
+    </footer></>}
   </section>;
 }

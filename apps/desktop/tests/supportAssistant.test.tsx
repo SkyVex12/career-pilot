@@ -221,6 +221,44 @@ it("prevents sending to the old conversation while a new chat is being created",
   expect(turns()[0].conversationId).toBe(newId);
 });
 
+it("shows one recovery action and retries the operation that failed after a support outage", async () => {
+  let online = false;
+  const creates: string[] = [];
+  const listRequests: string[] = [];
+  ipc.api("GET", sessionRoute, () => {
+    if (!online) throw new Error("503 Ask XRuby is temporarily unavailable");
+    return history([], creates[0]);
+  });
+  ipc.api("POST", threadsRoute, (_path, body) => {
+    const { conversationId } = body as { conversationId: string };
+    creates.push(conversationId);
+    if (!online) throw new Error("503");
+    return history([], conversationId);
+  });
+  ipc.api("GET", threadsRoute, path => {
+    listRequests.push(path);
+    if (!online) throw new Error("503");
+    return { conversations: [], nextCursor: null };
+  });
+  render(panel()); open();
+  const retry = () => screen.findByRole("button", { name: "Try again" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Ask XRuby is temporarily unavailable.");
+  fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+  await retry();
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Your chats" }));
+  await retry();
+  online = true;
+  fireEvent.click(await retry());
+  await screen.findByText("Your saved conversations will appear here.");
+  expect(listRequests).toHaveLength(2);
+  expect(creates).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+  await screen.findByRole("button", { name: question });
+  expect(creates).toEqual([creates[0], creates[0]]);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 it("opens another saved chat, loads its earlier messages and restores the original chat's draft", async () => {
   const second = "20000000-0000-4000-8000-000000000002";
   const conversation = (id: string, title: string) => ({

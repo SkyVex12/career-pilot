@@ -18,23 +18,27 @@ export type CalendarConnection = {
 export const accountKey = (c: CalendarConnection) => c.connection_id ?? c.provider;
 export const providerName = (provider: CalendarConnection["provider"]) => provider === "google" ? "Google Calendar" : "Outlook Calendar";
 
-function connectionStatus(account: CalendarConnection, waiting: boolean, syncIssue: boolean) {
-  if (waiting) return "Waiting for sign-in";
-  if (account.status === "reauth_required") return "Reconnect needed";
-  if (account.status === "error" || syncIssue || (account.connected && account.last_error && !account.outlook_shared_consent_required)) return "Sync needs attention";
-  if (account.connected) return "Connected";
-  return account.available ? "Not connected" : "Setup needed";
+type AccountStatus = { text: string; state: "connected" | "disconnected" | "attention" };
+
+function connectionStatus(account: CalendarConnection, waiting: boolean, syncIssue: boolean): AccountStatus {
+  if (waiting) return { text: "Waiting for sign-in", state: "attention" };
+  if (account.status === "reauth_required") return { text: "Reconnect needed", state: "disconnected" };
+  if (account.status === "error" || syncIssue || (account.connected && account.last_error && !account.outlook_shared_consent_required)) {
+    return { text: "Sync needs attention", state: "attention" };
+  }
+  if (account.connected) return { text: "Connected", state: "connected" };
+  return { text: account.available ? "Not connected" : "Setup needed", state: "disconnected" };
 }
 
 type Props = {
-  connections: CalendarConnection[]; active: boolean; busy: boolean; confirming: boolean;
+  connections: CalendarConnection[]; compact: boolean; active: boolean; busy: boolean; confirming: boolean;
   isWaiting: (account: CalendarConnection) => boolean;
   hasSyncIssue: (account: CalendarConnection) => boolean;
   onAdd: (account: CalendarConnection, additional: boolean) => void;
   controls: (account: CalendarConnection) => ReactNode;
 };
 
-export function CalendarConnectionCards({ connections, active, busy, confirming, isWaiting, hasSyncIssue, onAdd, controls }: Props) {
+export function CalendarConnectionCards({ connections, compact, active, busy, confirming, isWaiting, hasSyncIssue, onAdd, controls }: Props) {
   const titleId = useId();
   const accounts = connections.filter(c => c.connection_id || c.connected || c.last_error ||
     isWaiting(c) || c.status === "reauth_required" || c.status === "error");
@@ -112,14 +116,17 @@ export function CalendarConnectionCards({ connections, active, busy, confirming,
         const status = connectionStatus(c, isWaiting(c), hasSyncIssue(c));
         const descriptionId = `${titleId}-status-${key}`;
         const manageLabel = "Manage " + [name, c.account_label].filter(Boolean).join(" · ");
-        const tileStatus = status === "Connected" && c.selected_calendars.length === 0 ? "Choose calendars" : status;
-        return <button className="calendar-account-tile" key={key} type="button" aria-haspopup="dialog"
-          aria-label={manageLabel} title={manageLabel} aria-describedby={descriptionId} onClick={() => setManagedKey(key)}>
-          <CalendarProviderIcon provider={c.provider} account />
+        const tileStatus: AccountStatus = status.state === "connected" && c.selected_calendars.length === 0
+          ? { text: "Choose calendars", state: "attention" } : status;
+        const indicator = compact && tileStatus.state !== "connected" ? tileStatus.state : undefined;
+        return <button className="calendar-account-tile" key={key} type="button" aria-haspopup="dialog" data-indicator={indicator}
+          aria-label={manageLabel} title={indicator ? `${manageLabel} · ${tileStatus.text}` : manageLabel}
+          aria-describedby={descriptionId} onClick={() => setManagedKey(key)}>
+          <span className="calendar-account-mark" aria-hidden="true"><CalendarProviderIcon provider={c.provider} account /></span>
           <span className="calendar-account-text">
             <span className="calendar-account-label">{c.account_label || name}</span>
-            {tileStatus === "Connected" ? <span id={descriptionId} hidden>{tileStatus}</span> :
-              <span id={descriptionId} className="calendar-account-status" data-state="attention">{tileStatus}</span>}
+            {compact || tileStatus.state === "connected" ? <span id={descriptionId} hidden>{tileStatus.text}</span> :
+              <span id={descriptionId} className="calendar-account-status" data-state="attention">{tileStatus.text}</span>}
           </span>
         </button>;
       })}
@@ -137,8 +144,8 @@ export function CalendarConnectionCards({ connections, active, busy, confirming,
     {active && managed && <Dialog open size="sm" title={`Manage ${providerName(managed.provider)}`} description={managed.account_label || undefined}
       onOpenChange={open => { if (!open) setManagedKey(null); }}>
       <div className="calendar-account-settings">
-        <span className="calendar-account-status" role="status" data-state={managedStatus === "Connected" ? "connected" : "attention"}>
-          {managedStatus}
+        <span className="calendar-account-status" role="status" data-state={managedStatus?.state}>
+          {managedStatus?.text}
         </span>
         {controls(managed)}
       </div>

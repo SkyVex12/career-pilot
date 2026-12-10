@@ -233,6 +233,8 @@ def create_app(services: Services | None = None) -> FastAPI:
                 await app.state.services.email.drain()  # a code's mail on its way out
             if owned:
                 await app.state.services.close_model_providers()
+                if app.state.services.career_os is not None:
+                    await app.state.services.career_os.aclose()
                 await app.state.services.pool.close()
                 await app.state.services.valkey.aclose()
                 if app.state.services.private_delivery is not None:

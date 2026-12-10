@@ -218,6 +218,9 @@ export function Shell({
   const [quickSettingsOpen, setQuickSettingsOpen] = useState(false);
   const [updateAnchor, setUpdateAnchor] = useState<HTMLButtonElement | null>(null);
   const closeUpdatePreferences = useCallback(() => setUpdateAnchor(null), []);
+  const updatesEnabled = softwareUpdates?.view?.updates.enabled;
+  const updater = updatesEnabled ? softwareUpdates : null;
+  useEffect(() => { if (!updatesEnabled || !version) setUpdateAnchor(null); }, [updatesEnabled, version]);
   const openQuickSettings = useCallback(() => setQuickSettingsOpen(true), []);
   const [windowError, setWindowError] = useState<string | null>(null);
   const [windowActions, setWindowActions] = useState<WorkspaceWindowActions | null>(null);
@@ -297,11 +300,10 @@ export function Shell({
               {!showSidebar && <WorkspaceMenu key={onSignOut ? "authenticated" : "other"} currentPage={currentPage}>{account}</WorkspaceMenu>}
               {usageAccount && <WalletBadge onOpen={() => onTab("credits")} current={tab === "credits"} />}
               <div className="desktop-title-actions">
-                {softwareUpdates && <SoftwareUpdates {...softwareUpdates} running={live || callBusy} manualAnchor={updateAnchor} onManualClose={closeUpdatePreferences} />}
                 <div className="desktop-command-tools">
+                  {updater && <SoftwareUpdates {...updater} running={live || callBusy} manualAnchor={updateAnchor} onManualClose={closeUpdatePreferences} />}
                   <WorkspaceQuickSettings running={live} sessionId={session.sessionId} guest={Boolean(session.seat)}
-                    open={quickSettingsOpen} onOpenChange={setQuickSettingsOpen}
-                    onSoftwareUpdates={softwareUpdates?.view?.updates.enabled ? setUpdateAnchor : undefined} />
+                    open={quickSettingsOpen} onOpenChange={setQuickSettingsOpen} />
                 </div>
                 <div className="rd-window-options">
                   <Menu label="Window controls" trigger={<Icon name="menu" size={18} />} items={windowControls.map(control => ({
@@ -337,7 +339,14 @@ export function Shell({
             </ProfileSwitchContext.Provider>
           </div>
           <footer className="workspace-version">
-            {version && <span className="workspace-version-number" aria-label={`App version ${version}`}>v{version}</span>}
+            {version && <span className="workspace-version-number">
+              {updater && <button type="button" className="workspace-update-check" aria-label="Check for updates"
+                title="Check for updates" aria-haspopup="dialog" aria-expanded={Boolean(updateAnchor)} data-checking={updater.check.busy}
+                onClick={event => { setUpdateAnchor(event.currentTarget); updater.check.start(); }}>
+                <Icon name="refresh" size={14} />
+              </button>}
+              <span aria-label={`App version ${version}`}>v{version}</span>
+            </span>}
             <span className="workspace-powered-by">
               Powered by <a href="https://xruby.tech/" target="_blank" rel="noopener noreferrer" onClick={event => {
                 if (!inTauri) return;

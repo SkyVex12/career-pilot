@@ -123,7 +123,7 @@ export function NotesLane({ s, dispatch }: { s: SessionView; dispatch: Dispatche
     );
   };
   return (
-    <section className="ov-notes" aria-label="Notes from assistants">
+    <section className="ov-assistant-messages" aria-label="Notes from assistants">
       <h2 className="ov-notes-head">Notes from assistants · only you see them</h2>
       <ol
         className="ov-notes-body"
@@ -526,12 +526,13 @@ export function GuestLeaveButton({ s, compact = false }: { s: SessionView; compa
     {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}</span>;
 }
 /** The guest's notes to the host, when the host allows them. */
-export function GuestNoteBox({ s, dispatch }: { s: SessionView; dispatch: Dispatcher }) {
+export function GuestNoteBox({ s, dispatch, multiline = false }: { s: SessionView; dispatch: Dispatcher; multiline?: boolean }) {
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
   if (!s.seat || !s.running || !s.seat.capabilities.includes("note")) return null;
   const live = s.connection?.state === "live";
   const last = s.sentNotes[s.sentNotes.length - 1];
+  const Field = multiline ? "textarea" : "input";
   const send = () => {
     const value = text.trim();
     if (!value) return;
@@ -552,8 +553,15 @@ export function GuestNoteBox({ s, dispatch }: { s: SessionView; dispatch: Dispat
         send();
       }}
     >
-      <input
+      <Field
         className="ov-ask-input"
+        rows={multiline ? 1 : undefined}
+        onKeyDown={event => {
+          if (multiline && event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }}
         aria-label={`Note to ${s.seat.hostName}`}
         value={text}
         maxLength={1000}

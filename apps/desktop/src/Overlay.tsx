@@ -23,6 +23,7 @@ import { api, inTauri, onOverlayPrefs, rest, type OverlayPrefs, type SessionDeta
 import { Icon } from "./ui/Icon";
 import { CodingBar, useScreenshotTray } from "./CodingBar";
 import { ConversationView } from "./ConversationView";
+import { PaneDivider } from "./PaneDivider";
 import { prettyKey } from "./hotkeys";
 import { GuestLeaveButton, GuestNoteBox, GuestNotice, GuestTalk, GuestsButton, NotesLane } from "./seats";
 import { startScreenHost } from "./screen";
@@ -36,6 +37,7 @@ import { RubyMark } from "./ui/RubyMark";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { useProjectSidebar } from "./useProjectSidebar";
 import { WorkLaptopPanel } from "./WorkLaptopPanel";
+import type { MeetingAutoSendControl } from "./WorkConnectorAsk";
 import { OverlayNotes } from "./OverlayNotes";
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { LiveAnswerReading } from "./LiveAnswerReading";
@@ -45,6 +47,7 @@ import { OverlayQuickSettings } from "./OverlayQuickSettings";
 import { isMac } from "./platform";
 import { RecordingControl } from "./RecordingControl";
 import { startWindowResize } from "./windowDrag";
+import { ensureWindowFitsWorkArea } from "./windowMotion";
 
 import { MockInterviewOverlay } from "./MockInterviewOverlay";
 import type { MockInterviewCommand, MockInterviewSnapshot } from "./mockInterview";
@@ -279,6 +282,9 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
   // Watching someone else's call (a guest seat): read only, nothing acts on the call.
   const guest = s.seat !== null;
   const project = useProjectSidebar(s.running && !guest ? s.sessionId : null);
+  const [projectSettingsOpen, setProjectSettingsOpen] = useState(false);
+  const [meetingAutoSend, setMeetingAutoSend] = useState<MeetingAutoSendControl | null>(null);
+  const autoSend = meetingAutoSend?.sessionId === activeSessionId ? meetingAutoSend : null;
   const host = s.seat?.hostName ?? "";
   const canViewScreen = !guest || s.seat?.capabilities.includes("device.view");
   useEffect(() => { setTab("conversation"); }, [s.sessionId, guest]);
@@ -292,7 +298,8 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
       aria-controls={notesOpen ? "overlay-notes" : undefined} aria-expanded={notesOpen}
       onClick={() => setNotesView(current => current === "open" ? "closed" : "open")} />
     <IconButton label={compact ? "Expand overlay" : practice ? "Compact interview" : "Compact: answers only"} icon={<Icon name={compact ? "expand" : "compact"} size={15} />} size="sm" pressed={compact} onClick={() => setCompact(!compact)} />
-    <OverlayQuickSettings opacity={opacity} onOpacity={setOpacityLive} onTop={onTop} onToggleOnTop={setOnTop} clickThrough={clickThrough} hotkeys={hotkeys} running={s.running} guest={guest} sessionId={s.sessionId} view={view} compact={compact} onCompact={setCompact} />
+    <OverlayQuickSettings opacity={opacity} onOpacity={setOpacityLive} onTop={onTop} onToggleOnTop={setOnTop} clickThrough={clickThrough} hotkeys={hotkeys} running={s.running} guest={guest} sessionId={s.sessionId} view={view} compact={compact} onCompact={setCompact}
+      meetingAutoSend={autoSend} onProjectSettingsOpen={!guest && activeSessionId ? setProjectSettingsOpen : undefined} />
   </>;
   const minimize = <IconButton label="Minimize overlay" icon={<Icon name="minus" size={16} />} size="sm" onClick={() => inTauri && void api.minimizeOverlay().catch(() => undefined)} />;
   const clickThroughNotice = clickThrough && <div className="ov-clickthrough" role="status">Click-through on · <Kbd>{offKey}</Kbd> turns it off</div>;
@@ -366,19 +373,26 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
           emptyTranscript={s.running ? "Nothing heard yet." : "No session."}
           showMe={guest}
         />
+        {!guest && s.running && s.sessionId && project.open && <PaneDivider pane="project" label="Resize Project AI" />}
         {!guest && s.running && s.sessionId && <div className="ov-project-dock" id="overlay-project-chat" hidden={!project.open}>
           <WorkLaptopPanel key={s.sessionId} sessionId={s.sessionId} questions={s.questions} overlay onApprovalPending={project.showApproval}
+            prepareAutoSend={projectSettingsOpen} onMeetingAutoSendChange={setMeetingAutoSend}
             open={project.open} onClose={project.close} requestedQuestion={project.request} />
         </div>}
       </div>
       {guest ? (
-        <footer className="ov-guest-footer">
-          <GuestTalk s={s} />
-          <GuestNoteBox s={s} dispatch={dispatch} />
-        </footer>
+        s.running && s.seat?.capabilities.some(capability => capability === "note" || capability === "voice") && <>
+          <PaneDivider pane="composer" label="Resize assistant input" />
+          <footer className="ov-guest-footer">
+            <GuestTalk s={s} />
+            <GuestNoteBox s={s} dispatch={dispatch} multiline />
+          </footer>
+        </>
       ) : (
         <>
+          {s.notes.length > 0 && <PaneDivider pane="messages" label="Resize notes from assistants" />}
           <NotesLane s={s} dispatch={dispatch} />
+          <PaneDivider pane="composer" label="Resize question input" />
           <AskBox key={composer.generation} disabled={!s.running} connected={s.connection?.state === "live" && !s.socketClosed} sessionId={activeSessionId} />
         </>
       )}
@@ -415,6 +429,8 @@ function OverlayPower({ running, sessionId }: { running: boolean; sessionId: str
     if (running) {
       setSummary(true);
       setEnding(true);
+      // A partially off-screen overlay is fine until its centered confirmation covers the header.
+      if (inTauri) void ensureWindowFitsWorkArea().catch(e => console.warn("Could not bring the session confirmation on-screen:", e));
       return;
     }
     try {
@@ -438,6 +454,7 @@ function OverlayPower({ running, sessionId }: { running: boolean; sessionId: str
         key={sessionId ?? "inactive"}
         open={ending}
         onOpenChange={setEnding}
+        allowWindowDrag
         title="End this session?"
         danger={false}
         cancelLabel="Keep talking"
@@ -494,7 +511,12 @@ function AskBox({ disabled, connected, sessionId }: { disabled: boolean; connect
       <RecordingControl sessionId={sessionId} />
       <input hidden ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="Choose images"
         onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ""; attachImages(files); }} />
-      <input className="ov-ask-input" aria-label="Question" onPaste={event => {
+      <textarea className="ov-ask-input" rows={1} aria-label="Question" onKeyDown={event => {
+        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.currentTarget.form?.requestSubmit();
+        }
+      }} onPaste={event => {
         const files = Array.from(event.clipboardData.files ?? []);
         if (!files.length) {
           for (const item of Array.from(event.clipboardData.items ?? [])) {

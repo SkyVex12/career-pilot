@@ -69,6 +69,11 @@ export class StageOffsetCount {
       // A small window still needs a single authoritative read after a few applications are added or removed.
       return [{ offset: Math.max(0, hint - 4), size: 9 }];
     }
+    // One more ordinary page can finish both the count and the card inventory for this lane.
+    // When it fills, its cursor advances the lower bound before we probe large offsets.
+    if (!this.bounded && this.lower === legacyPageSize + 1) {
+      return [{ offset: legacyPageSize, size: legacyPageSize }];
+    }
     const span = this.upper - this.lower + 1;
     if (span <= slots * legacyPageSize) {
       return Array.from({ length: Math.ceil(span / legacyPageSize) }, (_, i) =>

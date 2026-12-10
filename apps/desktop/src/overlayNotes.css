@@ -39,16 +39,16 @@
 .ov-notes-content {
   flex: 1;
   min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(100px, min(31%, 208px)) minmax(0, 1fr);
+  display: flex;
 }
-.ov-notes-content.is-editor-only { grid-template-columns: minmax(0, 1fr); }
+.ov-notes-content > :is(.ov-notes-editor, .ov-notes-empty) { flex: 1; }
 .ov-notes-sidebar {
   display: flex;
+  flex: 0 0 var(--ov-note-list-size, clamp(100px, 31%, 208px));
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   padding: 8px;
-  border-right: 1px solid var(--ov-line);
 }
 .ov-notes-sidebar[hidden] { display: none; }
 .ov-notes-new { flex: none; }

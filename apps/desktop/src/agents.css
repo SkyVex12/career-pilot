@@ -1,8 +1,11 @@
 .agents-chat-storage { margin-block-start: var(--space-4); }
 .agents-chat-storage > .ui-check { margin-block: var(--space-3); }
 .agents-chat-storage fieldset { display: grid; gap: 8px; margin: 10px 0; padding: 0; border: 0; }
+.agents-chat-storage .chat-storage-choices { display: block; min-inline-size: 0; }
 .agents-chat-storage legend { margin-bottom: 7px; font-size: var(--text-sm); }
+.chat-storage-choices > legend { box-sizing: border-box; inline-size: 100%; padding: 0; }
 .agents-chat-storage label { display: flex; align-items: center; gap: 8px; font-size: var(--text-sm); }
+.chat-storage-choices > label + label { margin-block-start: 8px; }
 .agents-workspace {
   --agent-tone: var(--accent);
   display: grid;

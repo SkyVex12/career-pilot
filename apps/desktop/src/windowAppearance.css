@@ -1,0 +1,40 @@
+/* Resolve the theme colors above the workspace so floating controls can reuse their solid backings. */
+html[data-window="main"][data-window-translucent] {
+  --window-surface: var(--surface);
+  --window-secondary: var(--surface-2);
+  --window-sunken: var(--surface-sunken);
+  --window-sidebar: var(--sidebar);
+  --window-panel: var(--panel);
+  --window-panel-header: var(--panel-header);
+  --window-fill: calc(var(--window-opacity) * 100%);
+  --window-text-edge: color-mix(in srgb, var(--window-surface) calc(100% - var(--window-fill)), transparent);
+  background: transparent;
+
+  & body { background: transparent; }
+
+  & #root .desktop-workspace[data-design] {
+    --bg: rgb(var(--canvas-rgb) / var(--window-opacity));
+    --surface: rgb(var(--surface-rgb) / var(--window-opacity));
+    --surface-2: rgb(var(--surface-2-rgb) / var(--window-opacity));
+    --surface-sunken: color-mix(in srgb, var(--window-sunken) var(--window-fill), transparent);
+    --sidebar: color-mix(in srgb, var(--window-sidebar) var(--window-fill), transparent);
+    --panel: color-mix(in srgb, var(--window-panel) var(--window-fill), transparent);
+    --panel-header: color-mix(in srgb, var(--window-panel-header) var(--window-fill), transparent);
+    /* The title bar, navigation, page and footer each paint once onto the native window. */
+    background: transparent;
+    text-shadow: 0 0 1px var(--window-text-edge), 0 0 2px var(--window-text-edge), 0 1px 1px var(--window-text-edge);
+
+    &:not(:has(.shell-content:not([hidden]) .session-window:not([data-mini="full"]))) > .workspace-card-body {
+      background: var(--bg);
+    }
+    /* The month grid normally paints one solid rectangle behind every date to color its gaps. */
+    & .synced-grid { background: transparent; }
+    & .synced-grid > :is(.synced-cell, .synced-weekday) { outline: 1px solid var(--border); }
+    & :is(.ui-btn, .ui-input, .tracker-card, [role="dialog"], [role="menu"], [role="listbox"], .workspace-menu-panel) {
+      --surface: var(--window-surface);
+      --surface-2: var(--window-secondary);
+      --surface-sunken: var(--window-sunken);
+      text-shadow: none;
+    }
+  }
+}

@@ -71,7 +71,7 @@ function AccountNotes({ open, accountScope, onClose }: Props) {
       <span>Your account has reached its note limit.</span>
       <Button size="sm" variant="ghost" disabled={library.loading} onClick={() => void library.load()}>Refresh notes</Button>
     </div>}
-    <div className={`ov-notes-content${showList ? "" : " is-editor-only"}`}>
+    <div className="ov-notes-content">
       <div className="ov-notes-sidebar" id="overlay-notes-list" hidden={!showList}>
         <Button className="ov-notes-new" size="sm" disabled={!library.loaded || library.creating || atLimit}
           title={atLimit ? `All ${library.limit} notes are in use` : undefined} onClick={() => void create()}>
@@ -86,6 +86,7 @@ function AccountNotes({ open, accountScope, onClose }: Props) {
           })}
         </ul>
       </div>
+      {showList && <PaneDivider pane="note-list" label="Resize saved notes list" />}
       {selected ? <div className="ov-notes-editor">
         <input ref={title} aria-label="Note title" placeholder="Untitled note" maxLength={160} disabled={selected.deleting || selected.loadingSaved} value={selected.title}
           onChange={e => library.edit(selected, "title", e.target.value)} onBlur={() => void library.flush(selected)} />

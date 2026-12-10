@@ -153,7 +153,12 @@ export function Kbd({ children }: { children: ReactNode }) {
 }
 
 /** A hint shown on hover and on keyboard focus of its trigger. */
-export function Tooltip({ content, children }: { content: ReactNode; children: ReactElement<{ "aria-describedby"?: string }> }) {
+export function Tooltip({ content, descriptionId, children }: {
+  content: ReactNode;
+  /** An existing accessible description shared by triggers with the same hint. */
+  descriptionId?: string;
+  children: ReactElement<{ "aria-describedby"?: string }>;
+}) {
   const id = useId();
   const trigger = useRef<HTMLSpanElement>(null);
   const tip = useRef<HTMLSpanElement>(null);
@@ -197,13 +202,13 @@ export function Tooltip({ content, children }: { content: ReactNode; children: R
       document.removeEventListener("keydown", escape, true);
     };
   }, [open, content]);
-  const describedBy = [children.props["aria-describedby"], id].filter(Boolean).join(" ");
+  const describedBy = [children.props["aria-describedby"], descriptionId ?? id].filter(Boolean).join(" ");
   return (
     <span ref={trigger} className="ui-tooltip-wrap" onPointerEnter={enter} onPointerLeave={exit}
       onFocus={() => { setDismissed(false); setFocused(true); }}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false); }}>
       {isValidElement(children) ? cloneElement(children, { "aria-describedby": describedBy }) : children}
-      {createPortal(<span ref={tip} role="tooltip" id={id} className="ui-tooltip" hidden={!open} style={position ?? { visibility: "hidden" }} onPointerEnter={enter} onPointerLeave={exit}>
+      {(!descriptionId || open) && createPortal(<span ref={tip} role="tooltip" id={id} className="ui-tooltip" hidden={!open} style={position ?? { visibility: "hidden" }} onPointerEnter={enter} onPointerLeave={exit}>
         {content}
       </span>, document.body)}
     </span>

@@ -84,6 +84,30 @@ html[data-window="overlay"] #root {
 .ov-head .ov-power:hover:not(:disabled) {
   color: var(--ov-bad);
 }
+html[data-window="overlay"] :is(.ui-scrim, .ui-dialog-title)[data-native-drag-region] {
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+/* Keep the choices in view even at the overlay's 240 × 180 minimum. */
+@media (max-height: 320px), (max-width: 320px) {
+  html[data-window="overlay"] .ui-confirm {
+    width: calc(100vw - 12px);
+    max-height: calc(100vh - 12px);
+    padding: 12px;
+    gap: 8px;
+    overflow-y: auto;
+  }
+  html[data-window="overlay"] .ui-confirm > .ui-dialog-desc {
+    min-height: 0;
+    overflow-y: auto;
+  }
+  html[data-window="overlay"] .ui-confirm > .ui-dialog-foot {
+    flex: none;
+    margin: 0 -12px -12px;
+    padding: 8px 12px;
+  }
+}
 .ov-power-error {
   position: absolute;
   top: 100%;
@@ -608,8 +632,8 @@ html[data-window="overlay"] #root {
   flex: 1;
 }
 .ov-now-pinned {
-  flex: none;
-  max-height: 55%;
+  flex: 0 0 var(--ov-pinned-size, auto);
+  max-height: var(--ov-pinned-size, 55%);
   overflow-y: auto;
   padding: var(--space-3) var(--space-4);
   border-top: 1px solid var(--ov-line);
@@ -618,7 +642,7 @@ html[data-window="overlay"] #root {
 /* Keep the first sentence at a fixed top while an adaptive answer grows or completes.
    The legacy card retains its original content-sized behavior. */
 .ov-now-pinned.is-adaptive {
-  flex: 0 0 55%;
+  flex-basis: var(--ov-pinned-size, 55%);
 }
 
 /* Compact: the answers only, with less chrome. The type keeps its size. */
@@ -750,10 +774,14 @@ html[data-window="overlay"] #root {
 .ov-guests .seat-status.is-watching {
   color: var(--ov-live);
 }
-.ov-notes {
+.ov-assistant-messages {
   display: flex;
+  flex: 0 1 var(--ov-messages-size, auto);
   flex-direction: column;
-  border-top: 1px solid var(--ov-line);
+  min-height: 0;
+  max-height: var(--ov-messages-size, min(170px, 35%));
+  overflow: hidden;
+  background: var(--ov-reading-surface);
 }
 .ov-notes-head {
   margin: 0;
@@ -766,7 +794,8 @@ html[data-window="overlay"] #root {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  max-height: calc(132px * var(--ov-scale));
+  min-height: 0;
+  flex: 1 1 auto;
   margin: 0;
   padding: var(--space-2) var(--space-3) var(--space-3);
   overflow-y: auto;
@@ -1250,7 +1279,10 @@ html[data-window="overlay"] .ov :is(.ov-empty, .mock-transcript-empty) {
 }
 
 /* Screenshot attachments float above the composer without shifting the conversation. */
-.ov-composer { position:relative;flex:none; }
+.ov-composer { position: relative; display: flex; flex-direction: column; flex: 0 1 var(--ov-composer-size, auto); min-height: 0; }
+.ov-composer > .ov-ask, .ov-guest-footer > .ov-ask { flex: 1 1 auto; min-height: 0; align-items: flex-end; overflow-y: auto; }
+.ov :is(.ov-composer, .ov-guest-footer) textarea.ov-ask-input { align-self: stretch; resize: none; padding-block: 5px; line-height: 20px; }
+.ov-guest-footer { display: flex; flex-direction: column; flex: 0 1 var(--ov-composer-size, auto); min-height: 0; overflow-y: auto; }
 .ov-screenshot-tray { position:absolute;left:12px;bottom:calc(100% + 8px);z-index:8;display:flex;gap:8px;max-width:calc(100% - 24px);margin:0;padding:8px;list-style:none;overflow-x:auto;background:rgb(var(--ov-panel));border:1px solid var(--ov-line);border-radius:8px;box-shadow:var(--shadow-2); }
 .ov-screenshot-tray .ov-shot { flex:0 0 104px;width:104px;height:64px;margin:0; }
 .ov-screenshot-tray .ov-shot img { border-radius:4px; }
@@ -1283,20 +1315,22 @@ html[data-window="overlay"] .ov :is(.ov-empty, .mock-transcript-empty) {
 .ov .ov-question-heading .question { flex: 1 1 11rem; min-width: 0; }
 .ov .ov-question-heading .project-card-action { margin-block: 1px 6px; }
 .ov-conversation-workarea { position: relative; }
-.ov-conversation-workarea.has-project-chat {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(300px, 36%, 430px);
-}
-.ov-project-dock { min-width: 0; min-height: 0; overflow: hidden; }
+.ov-project-dock { flex: 0 0 var(--ov-project-size, clamp(300px, 36%, 430px)); min-width: 0; min-height: 0; overflow: hidden; }
 .ov-project-dock[hidden] { display: none; }
 .ov-project-dock > .project-chat-panel { height: 100%; }
 @container overlay (max-width: 779px) {
-  .ov-conversation-workarea.has-project-chat { display: flex; }
+  .ov-divider-project {
+    position: absolute;
+    inset-block: 0;
+    right: min(calc(100% - 5px), var(--ov-project-size, min(100%, 370px)));
+    width: 5px;
+    z-index: 4;
+  }
   .ov-project-dock {
     position: absolute;
     inset: 0 0 0 auto;
     z-index: 3;
-    width: min(100%, 370px);
+    width: var(--ov-project-size, min(100%, 370px));
     box-shadow: -9px 0 22px rgb(0 0 0 / 22%);
   }
 }

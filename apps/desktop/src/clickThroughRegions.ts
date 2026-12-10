@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 // Menus are often portaled to document.body, outside their toolbar's DOM tree.
 const surfaces = [
   ".workspace-card-header", ".session-commandbar", ".session-compact-ruby", ".ov-head", ".ov-toolbar",
+  ".ov .ov-divider", ".ov:has(.ov-divider[data-pane-resizing])",
   ".workspace-menu[open] > .workspace-menu-panel", ".workspace-quick-settings", ".ov-menu",
   ".ui-select-menu", '[role="menu"]', '[role="dialog"]', '[role="alertdialog"]', "dialog[open]",
 ].join(",");
@@ -83,7 +84,7 @@ export function installClickThroughRegions() {
     }
   });
   mutations.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
-    attributeFilter: ["class", "style", "open", "hidden", "inert", "aria-hidden", "data-state", "data-rd-open", "data-shape", "data-mini"] });
+    attributeFilter: ["class", "style", "open", "hidden", "inert", "aria-hidden", "data-state", "data-rd-open", "data-shape", "data-mini", "data-pane-resizing"] });
   window.addEventListener("resize", schedule);
   window.addEventListener("scroll", schedule, true);
   window.addEventListener("pagehide", clear);

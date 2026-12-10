@@ -14,7 +14,7 @@ import "./workspaceQuickSettings.css";
 const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), [href], [tabindex="0"]';
 
 /** Shared settings, edited from the workspace or its compact toolbar. */
-export function WorkspaceQuickSettings({ running, sessionId, guest = false, open: controlledOpen, onOpenChange, onSoftwareUpdates, compact = false }: {
+export function WorkspaceQuickSettings({ running, sessionId, guest = false, open: controlledOpen, onOpenChange, compact = false }: {
   running: boolean;
   sessionId?: string | null;
   guest?: boolean;
@@ -22,7 +22,6 @@ export function WorkspaceQuickSettings({ running, sessionId, guest = false, open
   compact?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
-  onSoftwareUpdates?: (anchor: HTMLButtonElement) => void;
 }) {
   const [localOpen, setLocalOpen] = useState(false);
   const open = controlledOpen ?? localOpen;
@@ -259,11 +258,6 @@ export function WorkspaceQuickSettings({ running, sessionId, guest = false, open
             await loadSettings();
           })} />}
         <CaptureProtectionStatus active={open} enabled={stealth} />
-        {onSoftwareUpdates && <Button size="sm" variant="ghost" onClick={() => {
-          if (!gear.current) return;
-          changeOpen(false);
-          onSoftwareUpdates(gear.current);
-        }}>Software updates…</Button>}
         {settingsError && <Banner tone="danger">{settingsError}</Banner>}
         {(prefsError || settingsError) && <Button size="sm" variant="ghost" onClick={retry} disabled={busy}>Retry settings</Button>}
       </section>

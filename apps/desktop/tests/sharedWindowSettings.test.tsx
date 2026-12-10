@@ -4,14 +4,14 @@ import { emit } from "@tauri-apps/api/event";
 import { expect, it, vi } from "vitest";
 import { TransparencyControl, ReadingSettings } from "../src/WindowSettingControls";
 import { useViewPrefs, useAnswerStyle, useResponseLength, useTextScaleKeys } from "../src/viewPreferences";
-import { useCompactWindowOpacity } from "../src/App";
+import { useWorkspaceWindowOpacity } from "../src/App";
 import { TEXT_SCALE_KEY } from "../src/transcript";
 import { ipc } from "./ipc";
 
 it("moves left to ninety percent transparent and right to solid without numeric labels", () => {
   const change = vi.fn();
   const view = render(<TransparencyControl opacity={1} onChange={change} />);
-  const slider = screen.getByRole("slider", { name: "Floating window transparency" });
+  const slider = screen.getByRole("slider", { name: "Window transparency" });
   expect(slider).toHaveValue("100");
   fireEvent.change(slider, { target: { value: "10" } });
   expect(change).toHaveBeenLastCalledWith(0.1);
@@ -22,12 +22,12 @@ it("moves left to ninety percent transparent and right to solid without numeric 
   expect(change).toHaveBeenLastCalledWith(1);
 });
 
-it("the compact control accepts the full floating background range, including events from a hidden overlay", async () => {
+it("the workspace accepts the full background range, including events from a hidden overlay", async () => {
   ipc.handle("window_prefs", () => ({ opacity: 1 }));
-  renderHook(useCompactWindowOpacity);
-  await waitFor(() => expect(document.documentElement.style.getPropertyValue("--compact-opacity")).toBe("1"));
+  renderHook(useWorkspaceWindowOpacity);
+  await waitFor(() => expect(document.documentElement.style.getPropertyValue("--window-opacity")).toBe("1"));
   await act(() => emit("copilot://workspace-window", { opacity: 0.1 }));
-  expect(document.documentElement.style.getPropertyValue("--compact-opacity")).toBe("0.1");
+  expect(document.documentElement.style.getPropertyValue("--window-opacity")).toBe("0.1");
 });
 
 it("updates every mounted reading control and restores saved values when reopened", async () => {

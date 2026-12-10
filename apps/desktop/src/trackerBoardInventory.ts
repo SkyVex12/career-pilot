@@ -110,8 +110,9 @@ class BoardInventory {
   private totalChanges = new Map<string, number>();
   private lanes: Record<string, TrackerPanelFeed> = {};
   private linked = new Set<string>();
-  private panelCursors = new Map<string, Stream>();
+  private panelCursors = new Map<string, Stream & { pageLimit: number }>();
   private global = stream(null);
+  private firstFlatKeys: string[] = [];
   private stageFeeds: Stream[] = [];
   private limits = new Map<string, number>();
   private waiting = new Map<string, number>();
@@ -229,7 +230,7 @@ class BoardInventory {
     this.rows = new Map(); this.sharedRows = false; this.projection = undefined; this.verifiedAt = 0; this.unconfirmedCopies.clear(); this.knownCopies.clear();
     this.inFlight = 0; this.checkingTotal = false; this.checkedTotal = null; this.checkedCopies.clear(); this.copyFlights = 0; this.checkedHint = false; this.globalHintConfirmed = null; this.hintKey = null; this.hints = {};
     this.rowChanges.clear(); this.totalChanges.clear(); this.lanes = {}; this.panelCursors.clear(); this.linked = new Set();
-    this.global = stream(null); this.stageFeeds = []; this.waiting.clear(); this.limits.clear();
+    this.global = stream(null); this.firstFlatKeys = []; this.stageFeeds = []; this.waiting.clear(); this.limits.clear();
     this.layout = null; this.failure = null; this.initialBusy = false; this.mode = "new";
   }
   retire() { this.pause(); this.clear(); }
@@ -252,7 +253,9 @@ class BoardInventory {
     try {
       let legacySeed: CareerOsPage | undefined;
       if (!this.cache.flatOnly()) try {
-        const result = await rest.trackerBoard({ q: this.query, limit: PAGE }, this.scope, refresh);
+        const result = await rest.trackerBoard({
+          limit: PAGE, progressive: true, ...(this.query ? { q: this.query } : { complete_if_small: true }),
+        }, this.scope, refresh);
         if (epoch !== this.epoch) return;
         if (result && "panels" in result && result.panels) {
           this.setLayout(result.board?.lists.length ? result.board : null);
@@ -288,14 +291,20 @@ class BoardInventory {
       if (epoch !== this.epoch) return;
       this.setLayout(first.board?.lists.length ? first.board : null);
       this.merge(first.items, requestedAt); advance(this.global, first.next_cursor ?? null);
-      if (!this.query && this.catalog?.hintScope && this.numericWorkspace()) {
-        this.hintKey = await countHintKey(JSON.stringify([this.catalog.hintScope, this.scope.profile, this.connection.account_type, this.connection.user?.id]));
-        if (epoch !== this.epoch) return;
-        this.hints = readCountHints(this.hintKey);
-      }
+      this.firstFlatKeys = first.items.map(item => this.key(item));
       this.mode = this.global.complete ? "complete" : "stages";
       this.verifiedAt = Date.now();
-      if (this.mode === "stages") this.stageFeeds = stages.map(stream);
+      if (this.mode === "stages") {
+        this.stageFeeds = stages.map(stream);
+        this.schedule(0);
+      }
+      this.emit();
+      if (this.mode === "stages" && !this.query && this.catalog?.hintScope && this.numericWorkspace()) {
+        const hintKey = await countHintKey(JSON.stringify([this.catalog.hintScope, this.scope.profile, this.connection.account_type, this.connection.user?.id]));
+        if (epoch !== this.epoch) return;
+        this.hintKey = hintKey;
+        this.hints = readCountHints(hintKey);
+      }
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (revoked(error)) { this.accessFailure(error); return; }
@@ -320,8 +329,10 @@ class BoardInventory {
   private applyPanel(id: string, result: TrackerBoardPage, requestedAt: number) {
     const page = result.panels[id];
     if (!page || !Array.isArray(page.items) || !Number.isInteger(page.total) || page.total < 0 || (page.next_cursor !== null && typeof page.next_cursor !== "string")) throw new Error("HubRuby returned an invalid panel.");
-    const feed = this.panelCursors.get(id) ?? stream(null);
+    const feed = this.panelCursors.get(id) ?? { ...stream(null), pageLimit: PAGE };
     advance(feed, page.next_cursor ?? null);
+    // Each signed cursor belongs to one lane and page size. Older APIs retain the size just requested.
+    if (page.next_page_limit === 25 || page.next_page_limit === 50) feed.pageLimit = page.next_page_limit;
     this.panelCursors.set(id, feed);
     this.merge(page.items, requestedAt);
     if (result.linked_local_ids) this.linked = new Set(result.linked_local_ids);
@@ -334,7 +345,7 @@ class BoardInventory {
     const epoch = this.epoch, requestedAt = this.change;
     feed.busy = true; this.lanes[id] = { ...old, loading: true, error: null }; this.emit();
     try {
-      const result = await rest.trackerBoard({ q: this.query, list_id: id, limit: PAGE, cursor: feed.cursor }, this.scope, refresh);
+      const result = await rest.trackerBoard({ q: this.query, list_id: id, limit: feed.pageLimit, cursor: feed.cursor }, this.scope, refresh);
       if (epoch !== this.epoch) return;
       if (!result || !("panels" in result) || boardIdentity(result.board) !== boardIdentity(this.layout)) { this.restart(); return; }
       this.applyPanel(id, result, requestedAt);
@@ -424,7 +435,12 @@ class BoardInventory {
     }).finally(() => { if (epoch === this.epoch) { --this.inFlight; this.schedule(0); } });
   }
   private verifyTotal() {
-    if (this.checkingTotal || !this.canCountOffsets() || !this.stageFeeds.some(s => s.offsets?.valid && s.offsets.result != null)) return;
+    if (this.checkingTotal) return;
+    const allRead = this.stageFeeds.every(s => s.complete);
+    if (!allRead && (!this.canCountOffsets() || !this.stageFeeds.some(s => s.offsets?.valid && s.offsets.result != null))) return;
+    // A flat provider may omit unassigned applications from every stage filter. Follow its actual
+    // cursor if its first page does not support a numeric check against the global inventory.
+    if (allRead && this.global.cursor !== String(this.firstFlatKeys.length)) { this.useGlobalScan(); this.emit(); return; }
     const counts: Record<string, number> = {};
     for (const stage of this.stageFeeds) {
       const n = stage.complete ? stage.read : stage.offsets?.valid ? stage.offsets.result : null;
@@ -432,9 +448,15 @@ class BoardInventory {
       counts[stage.stage] = n;
     }
     const sum = Object.values(counts).reduce((a, b) => a + b, 0);
-    if (this.checkedTotal === sum) return;
+    if (this.checkedTotal === sum) {
+      if (allRead) { this.mode = "complete"; this.emit(); }
+      return;
+    }
     if (this.globalHintConfirmed === sum) {
-      this.checkedTotal = sum; saveCountHints(this.hintKey, counts); this.emit(); return;
+      this.checkedTotal = sum;
+      if (allRead) this.mode = "complete";
+      if (!this.query) saveCountHints(this.hintKey, counts);
+      this.emit(); return;
     }
     if (!sum || sum > 1_000_000) { this.useGlobalScan(); return; }
     const delay = this.cache.budget.reserve(true);
@@ -446,6 +468,7 @@ class BoardInventory {
       if (boardIdentity(page.board) !== boardIdentity(this.layout)) { this.restart(); return; }
       if (page.items.length !== 1 || page.next_cursor !== null) { this.useGlobalScan(true); return; }
       this.checkedTotal = sum;
+      if (allRead) this.mode = "complete";
       if (!this.query) saveCountHints(this.hintKey, counts);
     }).catch(error => {
       if (epoch !== this.epoch) return;
@@ -519,17 +542,21 @@ class BoardInventory {
       if (feed.stage && page.items.some(item => item.stage !== feed.stage)) { this.useGlobalScan(); return; }
       this.verifiedAt = Date.now(); this.cache.rememberLayout(this, this.layout);
       if (probe) {
-        for (const row of page.items) if (row.pulled && this.confirmCopy(row)) this.merge([row], requestedAt);
         feed.offsets?.accept(probe, page.items.length, page.next_cursor ?? null);
+        if (feed.offsets?.valid && cursor === feed.cursor) {
+          advance(feed, page.next_cursor ?? null);
+          feed.read += page.items.length;
+          this.merge(page.items, requestedAt);
+        } else {
+          for (const row of page.items) if (row.pulled && this.confirmCopy(row)) this.merge([row], requestedAt);
+        }
         return;
       }
       advance(feed, page.next_cursor ?? null); feed.read += page.items.length; this.merge(page.items, requestedAt);
       if (initial && feed.stage && page.items.length === legacyPageSize && page.next_cursor === String(legacyPageSize)) {
         feed.offsets = new StageOffsetCount();
       }
-      if ((mode === "scan" && feed.complete) || (mode === "stages" && this.stageFeeds.every(s => s.complete))) {
-        this.mode = "complete";
-      }
+      if (mode === "scan" && feed.complete) { this.projection = undefined; this.mode = "complete"; }
     } catch (error) {
       if (epoch !== this.epoch || this.mode !== mode) return;
       if (throttled(error)) { this.cache.budget.throttled(error); return; }
@@ -543,6 +570,11 @@ class BoardInventory {
     if (fresh) {
       this.rows = new Map(); this.projection = undefined; this.global = stream(null);
       this.knownCopies.clear(); this.unconfirmedCopies.clear();
+    } else {
+      // Keep the visible stage previews until the last global page establishes membership and order.
+      const ordered = new Map<string, CareerOsItem>();
+      for (const key of this.firstFlatKeys) { const item = this.rows.get(key); if (item) ordered.set(key, item); }
+      this.rows = ordered;
     }
     this.mode = "scan"; this.stageFeeds = []; this.schedule(0);
   }
@@ -562,7 +594,7 @@ class BoardInventory {
       const cap = this.limits.get(panel.id) ?? PAGE;
       const canonical = !this.layout && singleProfile;
       const source = this.mode === "scan" ? this.global : canonical ? this.stageFeeds.find(s => s.stage === panel.id) : undefined;
-      const counted = this.mode === "complete" || (!!source?.complete && !group?.unresolved);
+      const counted = this.mode === "complete" || (!!source?.complete && !group?.unresolved && (panel.id !== "applied" || this.checkedTotal !== null));
       const error = source?.error ?? (this.mode === "stages" && !canonical ? this.stageFeeds.find(s => s.error)?.error : null) ?? null;
       const offsetTotal = !counted && this.checkedTotal !== null && this.canCountOffsets() ? source?.offsets?.result : null;
       const total = offsetTotal != null ? offsetTotal + (group?.total ?? 0) - available + this.offsetAdjustment(panel.id)
@@ -606,7 +638,7 @@ class BoardInventory {
     this.knownCopies.set(local.id, { key, sourceId: row.id, originalStage: row.stage, company: local.company, role: local.role, stage: local.stage, localSignature: JSON.stringify([local.company, local.role, local.stage]) });
     this.rowChanges.set(key, ++this.change);
     this.rows.set(key, { ...row, pulled: { application_id: local.id, pulled_at: local.career_os?.pulled_at ?? row.pulled?.pulled_at ?? null,
-      changed: !refreshed && !!row.pulled?.changed, tracker: { company: local.company, role: local.role, stage: local.stage,
+      changed: refreshed ? false : row.pulled?.changed ?? null, tracker: { company: local.company, role: local.role, stage: local.stage,
         tracker_placement: local.tracker_placement } } });
     this.projection?.source(this.rows.get(key)!);
     if (this.mode === "grouped" && !this.linked.has(local.id)) this.linked = new Set([...this.linked, local.id]);

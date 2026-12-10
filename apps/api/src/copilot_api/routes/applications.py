@@ -12,6 +12,7 @@ until migration 0009.
 
 import asyncio
 import logging
+from itertools import batched
 from typing import Any, Literal
 from uuid import UUID
 from weakref import WeakValueDictionary
@@ -112,11 +113,14 @@ async def pack_info(
             "availability": "current" if available else "expired",
         }
     raw = await svc.valkey.get(keys.pack(uid, pack_id))
+    return {**base, **_pack_content_summary(raw)}
+
+
+def _pack_content_summary(raw: bytes | str | None) -> dict[str, Any]:
     if raw is None:
-        return {**base, "available": False, "availability": "expired"}
+        return {"available": False, "availability": "expired"}
     pack = SessionPack.model_validate_json(raw)
     return {
-        **base,
         "available": True,
         "availability": "current",
         "built_at": pack.built_at,
@@ -124,6 +128,31 @@ async def pack_info(
         "prepared_answers": len(pack.prepared_answers),
         "ranked_stories": len(pack.ranked_stories),
         "resume_version_id": str(pack.resume_version_id) if pack.resume_version_id else None,
+    }
+
+
+async def list_pack_summaries(
+    svc: Services, uid: UUID, contexts: dict[str, str | None], durable: dict[str, str]
+) -> dict[str, dict[str, Any]]:
+    operations = await pack_operations.states(
+        svc.valkey, uid, [c for c in contexts if c not in durable]
+    )
+    operations.update(durable)
+    contents: dict[str, dict[str, Any]] = {}
+    # A pack can contain a full set of prepared answers. Keep at most one small batch of
+    # those documents per read and retain only the shared projection for duplicate pack IDs.
+    pack_ids = dict.fromkeys(pack_id for pack_id in contexts.values() if pack_id)
+    for batch in batched(pack_ids, 32):
+        values = await svc.valkey.mget([keys.pack(uid, pack_id) for pack_id in batch])
+        for pack_id, value in zip(batch, values, strict=True):
+            contents[pack_id] = _pack_content_summary(value)
+    return {
+        context: {
+            "pack_id": pack_id,
+            "operation_state": operations[context],
+            **(contents[pack_id] if pack_id else {"available": False, "availability": "missing"}),
+        }
+        for context, pack_id in contexts.items()
     }
 
 
@@ -286,21 +315,17 @@ async def list_applications(svc: SvcDep, account: AccountDep, user: UserDep) -> 
     async with svc.tx(user) as conn:
         await recover_calendar_selections(svc, conn, user.user_id, account.user_id)
         rows = await conn.fetch(APPLICATION_SQL + " order by created_at desc nulls last, a.id desc")
-        states = await durable_pack_states(conn, [f"job:{r['id']}" for r in rows])
-    index = await svc.valkey.hgetall(keys.pack_index(user.user_id))
-    by_field = {text(k): text(v) for k, v in index.items()}
-    out: list[dict[str, Any]] = []
-    for r in rows:
-        item = _application(r)
-        item["pack"] = await pack_info(
-            svc,
-            user.user_id,
-            by_field.get(f"job:{r['id']}"),
-            f"job:{r['id']}",
-            operation_state=states.get(f"job:{r['id']}"),
-        )
-        out.append(item)
-    return {"applications": out}
+        contexts = [f"job:{r['id']}" for r in rows]
+        if not contexts:
+            return {"applications": []}
+        states = await durable_pack_states(conn, contexts)
+    pack_ids = await svc.valkey.hmget(keys.pack_index(user.user_id), contexts)
+    by_context = {
+        context: text(value) if value is not None else None
+        for context, value in zip(contexts, pack_ids, strict=True)
+    }
+    packs = await list_pack_summaries(svc, user.user_id, by_context, states)
+    return {"applications": [{**_application(r), "pack": packs[f"job:{r['id']}"]} for r in rows]}
 
 
 async def lock_tracker_link(conn: Conn, link: dict[str, Any]) -> None:
@@ -805,16 +830,9 @@ async def list_interviews(svc: SvcDep, user: UserDep) -> dict[str, Any]:
             " where i.user_id = $1 order by i.starts_at desc",
             user.user_id,
         )
-        states = await durable_pack_states(conn, [f"interview:{r['id']}" for r in rows])
-    out: list[dict[str, Any]] = []
-    for r in rows:
-        item = _interview(r)
-        item["pack"] = await pack_info(
-            svc,
-            user.user_id,
-            item["pack_id"],
-            f"interview:{r['id']}",
-            operation_state=states.get(f"interview:{r['id']}"),
-        )
-        out.append(item)
-    return {"interviews": out}
+        by_context = {
+            f"interview:{r['id']}": str(r["pack_id"]) if r["pack_id"] else None for r in rows
+        }
+        states = await durable_pack_states(conn, list(by_context))
+    packs = await list_pack_summaries(svc, user.user_id, by_context, states)
+    return {"interviews": [{**_interview(r), "pack": packs[f"interview:{r['id']}"]} for r in rows]}

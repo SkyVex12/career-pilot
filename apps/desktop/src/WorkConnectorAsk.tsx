@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { accessRejected, api, inTauri } from "./api";
 import { useProjectChatStorage, type ChatDestination } from "./ProjectChatStorage";
 import { createProjectChatWriter } from "./localProjectChat";
+import { PaneDivider } from "./PaneDivider";
+import { ProjectChatPanelHeader } from "./ProjectChatPanelHeader";
 import { ProjectChatComposer, entryQuestion, evidenceQuestion, summaryQuestion } from "./ProjectChatComposer";
 import { ProjectChatUsage, reportedLimits } from "./ProjectChatUsage";
 import { ProjectChatRecovery, chatFailure } from "./ProjectChatFailure";
@@ -47,7 +49,16 @@ export interface WorkQuestionCandidate {
 export interface WorkQuestionRequest extends WorkQuestionCandidate {
   requestKey: string;
 }
+export interface MeetingAutoSendControl {
+  sessionId: string;
+  checked: boolean;
+  canChange: boolean;
+  projectLabel?: string;
+  setEnabled: (enabled: boolean) => void;
+}
 interface WorkConnectorAskProps {
+  overlay?: boolean;
+  onOverlayClose?: () => void;
   candidates?: readonly WorkQuestionCandidate[];
   accountScope?: string;
   accountLabel?: string | null;
@@ -59,6 +70,7 @@ interface WorkConnectorAskProps {
   standaloneId?: string;
   requestedQuestion?: WorkQuestionRequest | null;
   onApprovalPending?: () => void;
+  onMeetingAutoSendChange?: (control: MeetingAutoSendControl | null) => void;
 }
 
 /** Keep a standalone conversation attached to this surface across temporary account reads. */
@@ -96,7 +108,7 @@ function completedParent(turns: ChatTurn[], focus: ChatTurn | undefined, destina
     && (destination !== "server" || parent.destination === "server") ? parent : null;
 }
 
-function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScopeMismatch, pairedConnectorId, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion, onApprovalPending }: WorkConnectorAskProps) {
+function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, accountScope, accountLabel, onScopeMismatch, pairedConnectorId, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion, onApprovalPending, onMeetingAutoSendChange }: WorkConnectorAskProps) {
   const storage = useProjectChatStorage(accountScope ? { accountScope, profile } : undefined);
   const [saveFailed, setSaveFailed] = useState<ChatDestination | null>(null);
   const [history] = useState(() => inTauri && accountScope
@@ -132,6 +144,8 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
   const [replyFocus, setReplyFocus] = useState<{ route: string; threadId?: string; key: string | null } | null>(null);
   const removed = useRef(new Set<string>());
   const seenCandidates = useRef(new Set<string>());
+  const currentCandidates = useRef(candidates);
+  useLayoutEffect(() => { currentCandidates.current = candidates; }, [candidates]);
   const handledRequest = useRef<string | undefined>(undefined);
   const composer = useRef<HTMLTextAreaElement>(null);
   const feed = useRef<HTMLDivElement>(null);
@@ -212,6 +226,18 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
   const selected = selectedLocal ?? (!missingLocal && remoteReady ? connectors.find(item => item.id === selectedId) : undefined);
   const route = chatRoute(selected, preferences.agents?.[selectedId]);
   const chatProject = route?.connector;
+  const targetId = chatProject?.id;
+  const projectLabel = chatProject?.project_label || chatProject?.label;
+  const setAutomaticQuestions = useCallback((enabled: boolean) => {
+    if (enabled && (!targetId || store.getSnapshot().preferences.project !== targetId)) return;
+    for (const question of currentCandidates.current ?? []) seenCandidates.current.add(question.id);
+    store.setPreferences({ automatic: enabled });
+  }, [store, targetId]);
+  useLayoutEffect(() => {
+    if (!sessionId || !onMeetingAutoSendChange) return;
+    onMeetingAutoSendChange({ sessionId, checked: automatic, canChange: automatic || !!targetId, projectLabel, setEnabled: setAutomaticQuestions });
+    return () => onMeetingAutoSendChange(null);
+  }, [sessionId, automatic, targetId, projectLabel, setAutomaticQuestions, onMeetingAutoSendChange]);
   const agentNames = new Map<string, number>();
   for (const agent of selected?.agents ?? []) {
     agentNames.set(agent.name, (agentNames.get(agent.name) ?? 0) + 1);
@@ -403,73 +429,94 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     const status = item.local ? "" : listError ? " (status unknown)" : item.online ? "" : " (offline)";
     return <option key={item.id} value={item.id}>{text}{sameName ? " · " + onHost : ""}{sameHost ? " · " + item.id.slice(-8) : ""}{status}</option>;
   }
+  const projectPicker = connectors.length > 0 ? <select className="project-chat-select" aria-label="Work laptop and project" value={selected ? selectedId : ""}
+      onChange={event => {
+        if (event.target.value === localSetupOption) openLocalSetup();
+        else pickProject(event.target.value);
+      }}>
+      <option value="">Select a project</option>
+      {(localProjects.length > 0 || (selected && allowLocalSetup)) && <optgroup label="This computer">
+        {connectors.filter(item => item.local).map(projectOption)}
+        {selected && allowLocalSetup && <option value={localSetupOption}>Set up a project on this computer…</option>}
+      </optgroup>}
+      {Array.from(hosts, ([host, projects]) => <optgroup key={host} label={host === "This computer" ? host + " (shared)" : host}>
+        {projects.map(projectOption)}
+      </optgroup>)}
+    </select> : <span className="project-chat-picker-placeholder">{loading ? "Finding projects…" : "No projects"}</span>;
+  const agentOptions = selected?.agents?.map(agent => <option key={agent.id} value={agent.id}>
+      {agent.name}{(agentNames.get(agent.name) ?? 0) > 1 ? " · " + agent.id.slice(-8) : ""}
+    </option>);
+  function chooseAgent(agentId: string) {
+    if (selected) store.setPreferences({ agents: { ...preferences.agents, [selected.id]: agentId }, options: null });
+  }
+  const refreshProjects = () => setRefresh(n => n + 1);
+  const refreshButton = <IconButton size="sm" label="Refresh work laptops" icon={<Icon name="refresh" size={14} />} onClick={refreshProjects} />;
+  const connectionFeedback = <>
+    {listError && <p role={localProjects.length ? "status" : "alert"} className={localProjects.length ? "project-chat-hint" : "project-chat-error"}>
+      {localProjects.length ? "Couldn’t refresh other computers." : listError}</p>}
+    {localReadFailed && <p className="project-chat-hint" role="status">Couldn’t check this computer’s project access. Refresh projects or select a shared project to use it.</p>}
+    {missingLocal && !localReadFailed && !readingLocal && <p className="project-chat-hint" role="status">Your local project is unavailable. Choose its folder again or select a shared connection.</p>}
+    {selected && !chatProject && <p className="project-chat-hint" role="status">{selected.agents?.length
+      ? "Choose an available agent to continue this chat." : "Add an agent on the project computer to ask a question."}</p>}
+    {!selected && allowLocalSetup && <div>
+      <Button size="sm" onClick={openLocalSetup}>{localProjects.length ? "Add another project on this computer" : "Choose a project on this computer"}</Button>
+    </div>}
+    {setupError && <p role="alert" className="project-chat-error">{setupError}</p>}
+    {storage.error && <p role="status" className="project-chat-hint">{storage.error} <button className="project-chat-text-btn" onClick={storage.reload}>Refresh</button></p>}
+    {saveFailed && <div role="status" className="project-chat-hint">Couldn’t save this chat to {saveFailed === "server" ? "server" : "device"} History.{" "}
+      <button type="button" className="project-chat-text-btn" onClick={history?.retry}>Retry saving</button></div>}
+    {!listError && selected && !selected.local && !selected.online && <p className="project-chat-hint" role="status">
+      Open CoRuby on {selected.label} with the same account. In Agents → My agents, check that {selected.project_label} is listed under Projects on this computer.
+      {" "}{lastConnectorCheckIn(selected)} Questions can wait up to five minutes.
+    </p>}
+    {selectedId && suggestedLocal && selectedId !== suggestedLocal.id && (missingLocal || freshPair === suggestedLocal.id || !selected?.online) &&
+      <Button size="sm" onClick={() => pickProject(suggestedLocal.id)}>Use this computer · {suggestedLocal.project_label}</Button>}
+  </>;
   return (
     <section className="work-connector-ask project-chat" aria-label="Project AI conversation">
       {turns.filter(turn => turn.owner === store.peer && pendingTurn(turn)).map(turn =>
         <ProjectChatDelivery key={turn.key + "/" + turn.jobId + "/" + turn.attempt} turn={turn} store={store} accountScope={accountScope} />)}
-      <div className="project-chat-connections">
+      {overlay ? <ProjectChatPanelHeader overlay onClose={onOverlayClose}>
+        {projectPicker}
+        {selected?.agents?.length ? <label className="project-chat-header-options" title="Project options">
+          <Icon name="settings" size={14} />
+          <select aria-label="Project options" value={route?.agentId ?? ""} onChange={event => {
+            if (event.target.selectedOptions[0]?.dataset.action === "refresh") refreshProjects();
+            else chooseAgent(event.target.value);
+          }}>
+            {!route && <option value="" disabled>Choose an available agent</option>}
+            <optgroup label="Chat agent">{agentOptions}</optgroup>
+            <option value="action:refresh-projects" data-action="refresh">Refresh projects</option>
+          </select>
+        </label> : refreshButton}
+      </ProjectChatPanelHeader> : <div className="project-chat-connections">
         <div className="project-chat-connection-row">
           <Icon name="monitor" size={16} />
-          {connectors.length > 0 ? <select className="project-chat-select" aria-label="Work laptop and project" value={selected ? selectedId : ""}
-            onChange={event => {
-              if (event.target.value === localSetupOption) openLocalSetup();
-              else pickProject(event.target.value);
-            }}>
-            <option value="">Select a project</option>
-            {(localProjects.length > 0 || (selected && allowLocalSetup)) && <optgroup label="This computer">
-              {connectors.filter(item => item.local).map(projectOption)}
-              {selected && allowLocalSetup && <option value={localSetupOption}>Set up a project on this computer…</option>}
-            </optgroup>}
-            {Array.from(hosts, ([host, projects]) => <optgroup key={host} label={host === "This computer" ? host + " (shared)" : host}>
-              {projects.map(projectOption)}
-            </optgroup>)}
-          </select> : <strong>{loading ? "Finding projects…" : "Projects"}</strong>}
-          <IconButton size="sm" label="Refresh work laptops" icon={<Icon name="refresh" size={14} />} onClick={() => setRefresh(n => n + 1)} />
+          {projectPicker}
+          {refreshButton}
         </div>
         {accountLabel && <p className="project-chat-hint">Projects for {accountLabel}</p>}
-        {listError && <p role={localProjects.length ? "status" : "alert"} className={localProjects.length ? "project-chat-hint" : "project-chat-error"}>
-          {localProjects.length ? "Couldn’t refresh other computers." : listError}</p>}
-        {localReadFailed && <p className="project-chat-hint" role="status">Couldn’t check this computer’s project access. Refresh projects or select a shared project to use it.</p>}
-        {missingLocal && !localReadFailed && !readingLocal && <p className="project-chat-hint" role="status">Your local project is unavailable. Choose its folder again or select a shared connection.</p>}
         {selected?.agents && <label className="project-chat-agent">Chat agent
           <select className="project-chat-select" aria-label="Chat agent" value={route?.agentId ?? ""} disabled={!selected.agents.length}
-            onChange={event => store.setPreferences({ agents: { ...preferences.agents, [selected.id]: event.target.value }, options: null })}>
+            onChange={event => chooseAgent(event.target.value)}>
             {!route && <option value="">{selected.agents.length ? "Choose an available agent" : "No agents available"}</option>}
-            {selected.agents.map(agent => <option key={agent.id} value={agent.id}>
-              {agent.name}{(agentNames.get(agent.name) ?? 0) > 1 ? " · " + agent.id.slice(-8) : ""}
-            </option>)}
+            {agentOptions}
           </select>
         </label>}
-        {selected && !chatProject && <p className="project-chat-hint" role="status">{selected.agents?.length
-          ? "Choose an available agent to continue this chat." : "Add an agent on the project computer to ask a question."}</p>}
         {chatProject && <p className="project-chat-hint project-chat-route">
           {chatProject.local ? "Questions run on this computer." : `Questions go to ${projectAIAgentLabel(chatProject)} on ${chatProject.label}.`}
         </p>}
-        {!selected && allowLocalSetup && <div>
-          <Button size="sm" onClick={openLocalSetup}>{localProjects.length ? "Add another project on this computer" : "Choose a project on this computer"}</Button>
-        </div>}
-        {setupError && <p role="alert" className="project-chat-error">{setupError}</p>}
         <p className="project-chat-hint">New questions · {storage.destination === "server" ? "Server History and knowledge" : "Device History"}</p>
-        {storage.error && <p role="status" className="project-chat-hint">{storage.error} <button className="project-chat-text-btn" onClick={storage.reload}>Refresh</button></p>}
-        {saveFailed && <div role="status" className="project-chat-hint">Couldn’t save this chat to {saveFailed === "server" ? "server" : "device"} History.{" "}
-          <button type="button" className="project-chat-text-btn" onClick={history?.retry}>Retry saving</button></div>}
-        {!listError && selected && !selected.local && !selected.online && <p className="project-chat-hint" role="status">
-          Open CoRuby on {selected.label} with the same account. In Agents → My agents, check that {selected.project_label} is listed under Projects on this computer.
-          {" "}{lastConnectorCheckIn(selected)} Questions can wait up to five minutes.
-        </p>}
-        {selectedId && suggestedLocal && selectedId !== suggestedLocal.id && (missingLocal || freshPair === suggestedLocal.id || !selected?.online) &&
-          <Button size="sm" onClick={() => pickProject(suggestedLocal.id)}>Use this computer · {suggestedLocal.project_label}</Button>}
+        {connectionFeedback}
         {manageConnections && selected && !selected.local && <Button size="sm" variant="danger-ghost" onClick={() => setRemoveTarget(selected)}>Remove from account…</Button>}
         {candidates !== undefined && selected && <label className="project-chat-auto">
-          <input type="checkbox" checked={automatic} aria-label="Send new meeting questions to this project automatically" onChange={e => {
-            for (const q of candidates) seenCandidates.current.add(q.id);
-            store.setPreferences({ automatic: e.target.checked });
-          }} />
+          <input type="checkbox" checked={automatic} aria-label="Send new meeting questions to this project automatically" onChange={e => setAutomaticQuestions(e.target.checked)} />
           Auto-send meeting questions
         </label>}
-      </div>
+      </div>}
       <div className="project-chat-feed" ref={feed} aria-label="Project conversation" role="region"
         onScroll={e => { followsLatest.current = atBottom(e.currentTarget); setAwayFromLatest(!followsLatest.current); }}>
+        {overlay && connectionFeedback}
         {visibleTurns.length === 0 && !loading && <div className="project-chat-empty">
           <span className="project-chat-empty-mark"><Icon name="layers" size={23} /></span>
           <h3>{waitingForTarget ? "Choose a project for this question" : selected ? "Ask about " + selected.project_label : "Choose a project"}</h3>
@@ -493,7 +540,8 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
         <ProjectChatApproval key={turn.jobId + "/" + turn.response.pending_approval.approval_id}
           turn={turn} read={turn.response.pending_approval} store={store} accountScope={accountScope}
           meeting={Boolean(sessionId)} onAttention={onApprovalPending} />)}
-      {connectors.length > 0 && <ProjectChatComposer key={selectedId} connector={chatProject} options={preferences.options}
+      {overlay && <PaneDivider pane="project-input" label="Resize Project AI message input" />}
+      {(overlay || connectors.length > 0) && <ProjectChatComposer key={selectedId} disabledHint={selected ? "An available project agent is required" : "Select a project first"} connector={chatProject} options={preferences.options}
         onOptionsChange={options => store.setPreferences({ options, ...(route?.agentId && { agents: { ...preferences.agents, [selectedId]: route.agentId } }) })} editor={composer} text={text} onTextChange={editDraft}
         replyTo={reply?.question} onNewQuestion={() => { store.startNewThread(draftKey); setReplyFocus(null); }}
         onSend={(question, asReply, keepDraft) => sendDraft(question, asReply ? reply : null, keepDraft)} notice={notice}

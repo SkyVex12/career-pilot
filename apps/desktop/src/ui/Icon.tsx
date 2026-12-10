@@ -39,6 +39,7 @@ const paths = {
   link: <path d="m10 14 4-4m-5.5.5L6 13a3.5 3.5 0 0 0 5 5l2.5-2.5m-3-7L13 6a3.5 3.5 0 0 1 5 5l-2.5 2.5" />,
   unlink: <path d="m9 14-2 2a2.8 2.8 0 0 0 4 4l2-2m-2-12 2-2a2.8 2.8 0 0 1 4 4l-2 2M3 3l18 18" />,
   refresh: <><path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v6h-6" /></>,
+  upgrade: <><path d="M13.7 5.2a5.7 5.7 0 1 0 .6 7.3M15 2.8v4.3h-4.3" /><path d="M10.3 18.8a5.7 5.7 0 1 0 6.8-8.6M9 21.2v-4.3h4.3" /></>,
   repeat: <path d="m16 2 4 4-4 4M20 6H8a5 5 0 0 0-5 5m5 11-4-4 4-4m-4 4h12a5 5 0 0 0 5-5" />,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 6v6l4 2" /></>,
   calendar: <><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M7 3v4M17 3v4M3 11h18M7 15h3m4 0h3M7 18h3" /></>,

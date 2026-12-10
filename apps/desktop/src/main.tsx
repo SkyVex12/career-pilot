@@ -17,6 +17,7 @@ import { startTheme } from "./ui/theme";
 import { installScrollAffordances } from "./ui/scrollAffordances";
 import "./ui/scrollAffordances.css";
 import "./redesign.css";
+import "./windowAppearance.css";
 
 const isSuggestion = new URLSearchParams(window.location.search).has("call-suggestion");
 const isReturnViewer = window.location.hash === "#screen-return";
