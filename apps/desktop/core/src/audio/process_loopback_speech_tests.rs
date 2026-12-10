@@ -122,34 +122,53 @@ fn measure(id: &str, read_answer: bool) {
 }
 
 #[test]
-#[ignore = "renders overlapping sentences; CORUBY_TEST_OUTPUT must be the only enabled render endpoint, with Windows English recognition installed"]
+#[ignore = "renders overlapping sentences on CORUBY_TEST_OUTPUT with Windows English recognition installed"]
 fn windows_interviewer_interrupts_narration_and_helper() {
+    const TEST: &str = "windows_interviewer_interrupts_narration_and_helper";
+    const ROLE: &str = "CORUBY_SPEECH_TEST_ROLE";
     let output = std::env::var("CORUBY_TEST_OUTPUT").unwrap();
-    let role = "CORUBY_SPEECH_TEST_CHILD";
-    if std::env::var_os(role).is_some() {
-        measure(&output, true);
-        measure(&output, false);
-        return;
+    match std::env::var(ROLE).as_deref() {
+        Ok("CoRuby") => {
+            measure(&output, true);
+            measure(&output, false);
+            return;
+        }
+        Ok("interviewer") => {
+            for command in std::io::stdin().lock().lines() {
+                assert_eq!(command.unwrap(), START);
+                playback::speak(&output, QUESTION, "", &playback::ReadingControl::new(1.05)).unwrap();
+            }
+            return;
+        }
+        Ok(role) => panic!("unknown speech test role {role}"),
+        Err(_) => (),
     }
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["windows_interviewer_interrupts_narration_and_helper", "--ignored", "--nocapture"])
-        .env(role, "1")
+    // An independent meeting app never owns CoRuby or its playback. Start it silently,
+    // then let it speak while the selected endpoint is already carrying each local voice.
+    let exe = std::env::current_exe().unwrap();
+    let mut interviewer = Command::new(&exe)
+        .args([TEST, "--ignored", "--nocapture"])
+        .env(ROLE, "interviewer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut capture = Command::new(&exe)
+        .args([TEST, "--ignored", "--nocapture"])
+        .env(ROLE, "CoRuby")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+    for line in BufReader::new(capture.stdout.take().unwrap()).lines() {
         let line = line.unwrap();
         if line == START {
             std::thread::sleep(Duration::from_millis(240));
-            std::thread::scope(|s| {
-                s.spawn(|| playback::speak(&output, QUESTION, "", &playback::ReadingControl::new(1.05)))
-                    .join()
-                    .unwrap()
-                    .unwrap();
-            });
+            writeln!(interviewer.stdin.as_mut().unwrap(), "{START}").unwrap();
         } else {
             println!("{line}");
         }
     }
-    assert!(child.wait().unwrap().success());
+    drop(interviewer.stdin.take());
+    assert!(interviewer.wait().unwrap().success());
+    assert!(capture.wait().unwrap().success());
 }

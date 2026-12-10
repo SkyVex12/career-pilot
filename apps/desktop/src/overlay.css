@@ -1383,8 +1383,6 @@ html[data-window="overlay"] .ov :is(.ov-empty, .mock-transcript-empty) {
   background: var(--reading-highlight);
 }
 
-.ov-interviewer-source { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--ov-line); }
-.ov-interviewer-source > button { justify-self: start; }
 .ov-reading-trigger .ui-btn-label { display: inline-flex; align-items: center; gap: 5px; }
 .ov-reading-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ov-text-2); }
 .ov-reading-dot.is-on { background: var(--accent); }

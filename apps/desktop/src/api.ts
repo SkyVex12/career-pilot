@@ -267,15 +267,11 @@ export interface LiveStatus {
 
 export interface LiveAudioStatus {
   captures_audio?: boolean;
-  can_select_meeting_app?: boolean;
-  meeting_app?: MeetingAudioApp | null;
   isolated: boolean;
   reason: string | null;
   /** Concrete native output, even when the call follows the system default. */
   output_id: string | null;
 }
-
-export interface MeetingAudioApp { id: string; name: string }
 
 export interface NarrationVoice {
   id: string;
@@ -497,8 +493,6 @@ export const api = {
   snapshot: () => invoke<[Numbered[], boolean, number, number?]>("snapshot"),
   liveStatus: () => invoke<LiveStatus>("live_status"),
   liveAudioStatus: (sessionId: string) => invoke<LiveAudioStatus>("live_audio_status", { sessionId }),
-  liveMeetingApps: (sessionId: string) => invoke<MeetingAudioApp[]>("live_meeting_apps", { sessionId }),
-  setLiveMeetingApp: (sessionId: string, appId: string | null) => invoke<LiveAudioStatus>("set_live_meeting_app", { sessionId, appId }),
   liveNarrationVoices: () => invoke<NarrationVoice[]>("live_narration_voices"),
   speakLiveAnswer: (sessionId: string, text: string, voiceId: string | null, rate: number, requestId: string, outputId: string) =>
     invoke<void>("speak_live_answer", { sessionId, text, voiceId, rate, requestId, outputId }),

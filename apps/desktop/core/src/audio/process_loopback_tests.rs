@@ -4,11 +4,13 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use std::sync::Mutex;
 use std::time::Instant;
 
-// The parent process plays the interviewer. The child is CoRuby, playing another tone
-// on the exact same endpoint while its production process-loopback capture is running.
-// Run explicitly on a controlled endpoint. Only two amplitudes are retained per stream.
+// Independent processes play the interviewer and CoRuby on the exact same endpoint
+// while the production capture is running.
+// Run explicitly on controlled endpoints. Only marker amplitudes are retained.
 const INTERVIEWER: f32 = 730.;
 const CORUBY: f32 = 1230.;
+const OTHER: f32 = 1870.;
+const DIVERTED: f32 = 2670.;
 const DEVICE: &str = "CORUBY_TEST_OUTPUT";
 const ROLE: &str = "CORUBY_LOOPBACK_TEST_CHILD";
 
@@ -39,12 +41,16 @@ struct TonePeaks {
     pending: Vec<f32>,
     interviewer: f32,
     coruby: f32,
+    other: f32,
+    diverted: f32,
+    packets: usize,
     windows: usize,
 }
 
 impl TonePeaks {
     fn push(&mut self, packet: Packet) {
         let Packet::Them(samples) = packet else { panic!("unexpected microphone packet") };
+        self.packets += 1;
         self.pending.extend(samples);
         let length = SAMPLE_RATE as usize / 10;
         while self.pending.len() >= length {
@@ -61,6 +67,8 @@ impl TonePeaks {
             };
             self.interviewer = self.interviewer.max(amplitude(INTERVIEWER));
             self.coruby = self.coruby.max(amplitude(CORUBY));
+            self.other = self.other.max(amplitude(OTHER));
+            self.diverted = self.diverted.max(amplitude(DIVERTED));
             self.windows += 1;
             self.pending.drain(..length);
         }
@@ -70,15 +78,29 @@ impl TonePeaks {
 #[test]
 #[ignore = "plays two brief tones; CORUBY_TEST_OUTPUT must be the only enabled Windows render endpoint"]
 fn selected_output_overlapping_two_processes() {
+    use std::process::{Command, Stdio};
+    const TEST: &str = "selected_output_overlapping_two_processes";
     let id = std::env::var(DEVICE).expect("set CORUBY_TEST_OUTPUT to a specific output");
     let device = find(Some(&id), true, true).unwrap();
-    if std::env::var_os(ROLE).is_none() {
+    if std::env::var(ROLE).as_deref() == Ok("interviewer") {
         let _interviewer = play(&device, INTERVIEWER);
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["selected_output_overlapping_two_processes", "--ignored", "--nocapture"])
-            .env(ROLE, "1")
-            .status()
+        let mut end = String::new();
+        std::io::stdin().read_line(&mut end).unwrap();
+        return;
+    }
+    if std::env::var_os(ROLE).is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let mut interviewer = Command::new(&exe)
+            .args([TEST, "--ignored", "--nocapture"])
+            .env(ROLE, "interviewer")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
             .unwrap();
+        let child =
+            Command::new(&exe).args([TEST, "--ignored", "--nocapture"]).env(ROLE, "CoRuby").status().unwrap();
+        drop(interviewer.stdin.take());
+        assert!(interviewer.wait().unwrap().success());
         assert!(child.success(), "CoRuby process failed the overlap check");
         return;
     }
@@ -114,112 +136,191 @@ fn selected_output_overlapping_two_processes() {
     assert!(filtered.coruby < filtered.interviewer * 0.04, "CoRuby audible in process capture");
 }
 
-#[test]
-#[ignore = "plays two tones; set CORUBY_TEST_OUTPUT and CORUBY_TEST_OTHER_OUTPUT to distinct controlled endpoints"]
-fn concurrent_outputs_keep_ordinary_transcription_on_the_chosen_endpoint() {
-    use crate::audio::capture::DeviceSource;
-    use crate::audio::source::AudioSource;
+const MULTI_TEST: &str = "concurrent_outputs_automatically_isolate_selected_endpoint";
+const MULTI_ROLE: &str = "CORUBY_TEST_TONE_ROLE";
+const START_MEETING: &str = "start selected interviewer";
+const END_MEETING: &str = "stop selected interviewer";
+const OPEN_SECOND_ROUTE: &str = "open second interviewer output";
 
-    let id = std::env::var(DEVICE).unwrap();
-    let other_id = std::env::var("CORUBY_TEST_OTHER_OUTPUT").unwrap();
-    assert_ne!(id, other_id);
+fn collect(
+    filtered: &std::sync::mpsc::Receiver<Packet>,
+    selected: &std::sync::mpsc::Receiver<Packet>,
+    other: &std::sync::mpsc::Receiver<Packet>,
+    isolation: &Isolation,
+    duration: Duration,
+) -> [TonePeaks; 3] {
+    let mut peaks: [TonePeaks; 3] = Default::default();
+    let start = Instant::now();
+    let mut revision = None;
+    while start.elapsed() < duration {
+        let current = isolation.revision();
+        if revision != Some(current) {
+            eprintln!(
+                "After {} ms: isolation revision {current}, {:?}, needs fallback {}",
+                start.elapsed().as_millis(),
+                isolation.status(),
+                isolation.needs_fallback()
+            );
+            revision = Some(current);
+        }
+        for (receiver, result) in [filtered, selected, other].into_iter().zip(&mut peaks) {
+            for packet in receiver.try_iter() {
+                result.push(packet);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "{} ms: filtered {} packets ({} windows), selected {} packets, other {} packets",
+        start.elapsed().as_millis(),
+        peaks[0].packets,
+        peaks[0].windows,
+        peaks[1].packets,
+        peaks[2].packets
+    );
+    peaks
+}
+
+fn measure_multiple_outputs(id: String, other_id: String) {
+    use std::io::Write;
     let selected = find(Some(&id), true, true).unwrap();
     let other = find(Some(&other_id), true, true).unwrap();
+    let (tx, filtered_rx) = sync_channel(256);
+    let (selected_tx, selected_rx) = sync_channel(256);
+    let (other_tx, other_rx) = sync_channel(256);
     let isolation = Isolation::default();
-    let mut capture = DeviceSource::live(None, Some(id), None, isolation.clone());
-    let (tx, rx) = sync_channel(256);
-    capture.start(tx).unwrap();
-    assert!(isolation.status().unwrap_err().contains("another playback device"));
-    let _selected_audio = play(&selected, INTERVIEWER);
-    let _other_audio = play(&other, CORUBY);
-    let until = Instant::now() + Duration::from_secs(2);
-    let mut peaks = TonePeaks::default();
-    while Instant::now() < until {
-        if let Ok(packet @ Packet::Them(_)) = rx.recv_timeout(Duration::from_millis(50)) {
-            peaks.push(packet);
+    let _capture = ProcessCapture::start(id.clone(), false, tx, isolation.clone()).unwrap();
+    assert_eq!(isolation.status().unwrap(), id, "isolation should start before an interviewer speaks");
+    let _selected_reference = open(&selected, true, selected_tx, Arc::new(Mutex::new(None))).unwrap();
+    let _other_reference = open(&other, true, other_tx, Arc::new(Mutex::new(None))).unwrap();
+    let _local = play(&selected, CORUBY);
+    let measure = |duration| collect(&filtered_rx, &selected_rx, &other_rx, &isolation, duration);
+
+    for round in 1..=2 {
+        let [quiet, selected, other] = measure(Duration::from_secs(1));
+        assert!(selected.coruby > 0.0001, "CoRuby never reached the selected endpoint");
+        assert!(other.other > 0.0001, "unrelated process never reached the other endpoint");
+        assert!(selected.other < selected.coruby * 0.04, "test playback routes are mixed");
+        assert!(quiet.interviewer < 0.0001, "interviewer continued after leaving");
+        assert!(
+            quiet.coruby < selected.coruby * 0.04 && quiet.other < other.other * 0.04,
+            "idle capture admitted local or unrelated audio"
+        );
+
+        println!("{START_MEETING}");
+        std::io::stdout().flush().unwrap();
+        let [filtered, selected, other] = measure(Duration::from_secs(3));
+        println!(
+            "Round {round}: endpoint interviewer {:.5}, CoRuby {:.5}; other endpoint {:.5}; captured interviewer {:.5}, CoRuby {:.5}, other {:.5}",
+            selected.interviewer,
+            selected.coruby,
+            other.other,
+            filtered.interviewer,
+            filtered.coruby,
+            filtered.other
+        );
+        assert!(
+            selected.windows >= 8 && filtered.windows >= 8,
+            "selected windows {}, filtered windows {}, route {:?}, needs fallback {}",
+            selected.windows,
+            filtered.windows,
+            isolation.status(),
+            isolation.needs_fallback()
+        );
+        assert!(selected.interviewer > 0.0001 && selected.coruby > 0.0001 && other.other > 0.0001);
+        assert!(filtered.interviewer > selected.interviewer * 0.1, "lost the interviewer");
+        assert!(filtered.coruby < filtered.interviewer * 0.04, "CoRuby reached transcription");
+        assert!(
+            filtered.other < filtered.interviewer * 0.04,
+            "another playback device reached transcription"
+        );
+        assert_eq!(isolation.status().unwrap(), id);
+
+        if round == 2 {
+            // The selected interviewer is already being captured. If that same process
+            // begins rendering a second stream elsewhere, its packets lose their scope.
+            println!("{OPEN_SECOND_ROUTE}");
+            std::io::stdout().flush().unwrap();
+            let [filtered, selected, other] = measure(Duration::from_secs(2));
+            println!("Interviewer's second output {:.5}, captured {:.5}", other.diverted, filtered.diverted);
+            assert!(selected.interviewer > 0.0001 && other.diverted > 0.0001);
+            assert!(filtered.diverted < other.diverted * 0.04, "other output leaked during the route change");
         }
+        println!("{END_MEETING}");
+        std::io::stdout().flush().unwrap();
+        // Drain the packet in flight at process exit before measuring the idle interval.
+        measure(Duration::from_millis(650));
     }
-    capture.stop();
-    println!("Selected-output marker {:.5}, other-output marker {:.5}", peaks.interviewer, peaks.coruby);
-    assert!(peaks.windows >= 8 && peaks.interviewer > 0.0001);
-    assert!(peaks.coruby < peaks.interviewer * 0.04);
 }
 
 #[test]
-#[ignore = "plays two brief tones on CORUBY_TEST_OUTPUT; validates application scope on a multi-output PC"]
-fn selected_application_excludes_sibling_audio_and_stops_on_exit() {
+#[ignore = "plays markers on CORUBY_TEST_OUTPUT and CORUBY_TEST_OTHER_OUTPUT; choose two distinct controlled Windows outputs"]
+fn concurrent_outputs_automatically_isolate_selected_endpoint() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
-    const TEST: &str = "selected_application_excludes_sibling_audio_and_stops_on_exit";
-    const MEETING_PID: &str = "CORUBY_TEST_MEETING_PID";
-    let id = std::env::var(DEVICE).unwrap();
-    let device = find(Some(&id), true, true).unwrap();
-    if std::env::var_os("CORUBY_TEST_PLAY_MEETING").is_some() {
-        let _meeting = play(&device, INTERVIEWER);
-        let mut stop = String::new();
-        std::io::stdin().read_line(&mut stop).unwrap();
-        return;
-    }
-    if let Ok(pid) = std::env::var(MEETING_PID) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let app = loop {
-            let list = application::meeting_applications(Some(&id)).unwrap();
-            if let Some(app) =
-                list.into_iter().find(|app| app.id.split_once(':').is_some_and(|(p, _)| p == pid))
-            {
-                break app;
+
+    let selected = std::env::var(DEVICE).expect("set CORUBY_TEST_OUTPUT");
+    let other = std::env::var("CORUBY_TEST_OTHER_OUTPUT").expect("set CORUBY_TEST_OTHER_OUTPUT");
+    assert_ne!(selected, other);
+    eprintln!(
+        "Test role {} PID {}",
+        std::env::var(MULTI_ROLE).as_deref().unwrap_or("coordinator"),
+        std::process::id()
+    );
+    match std::env::var(MULTI_ROLE).as_deref() {
+        Ok("CoRuby") => return measure_multiple_outputs(selected, other),
+        Ok(role @ ("interviewer" | "other")) => {
+            let (output, frequency) =
+                if role == "interviewer" { (&selected, INTERVIEWER) } else { (&other, OTHER) };
+            let device = find(Some(output), true, true).unwrap();
+            let _tone = play(&device, frequency);
+            let mut second = None;
+            for command in std::io::stdin().lock().lines() {
+                assert_eq!(role, "interviewer");
+                assert_eq!(command.unwrap(), OPEN_SECOND_ROUTE);
+                assert!(second.is_none());
+                second = Some(play(&find(Some(&other), true, true).unwrap(), DIVERTED));
             }
-            assert!(Instant::now() < deadline, "meeting audio session did not become available");
-            std::thread::sleep(Duration::from_millis(30));
-        };
-        let (tx, rx) = sync_channel(256);
-        let isolation = Isolation::default();
-        let _capture =
-            ProcessCapture::start_for_scope(id.clone(), false, tx, isolation.clone(), Some(app.id)).unwrap();
-        assert_eq!(isolation.status().unwrap(), id);
-        let _local = play(&device, CORUBY);
-        let mut peaks = TonePeaks::default();
-        let until = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < until {
-            if let Ok(packet) = rx.recv_timeout(Duration::from_millis(50)) {
-                peaks.push(packet);
-            }
+            return;
         }
-        println!("App scope interviewer {:.5}, CoRuby {:.5}", peaks.interviewer, peaks.coruby);
-        assert!(peaks.windows >= 8 && peaks.interviewer > 0.0001);
-        assert!(peaks.coruby < peaks.interviewer * 0.04);
-        println!("exit selected meeting");
-        std::io::stdout().flush().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !isolation.needs_fallback() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(isolation.status().unwrap_err().contains("selected meeting application closed"));
-        return;
+        Ok(value) => panic!("unknown test role {value}"),
+        Err(_) => (),
     }
 
-    // Siblings, just like an independently launched meeting app and CoRuby. Selecting a
-    // parent or a child of CoRuby itself must always fail.
-    let mut meeting = Command::new(std::env::current_exe().unwrap())
-        .args([TEST, "--ignored", "--nocapture"])
-        .env("CORUBY_TEST_PLAY_MEETING", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut capture = Command::new(std::env::current_exe().unwrap())
-        .args([TEST, "--ignored", "--nocapture"])
-        .env(MEETING_PID, meeting.id().to_string())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    for line in BufReader::new(capture.stdout.take().unwrap()).lines().map_while(std::result::Result::ok) {
-        if line == "exit selected meeting" {
-            drop(meeting.stdin.take());
+    // CoRuby, the unrelated renderer, and both successive interviewer processes are siblings.
+    // A coordinator outside the capture tree controls their lifetimes through pipes.
+    let child = |role: &str| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([MULTI_TEST, "--ignored", "--nocapture"]).env(MULTI_ROLE, role);
+        command
+    };
+    let mut unrelated = child("other").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let mut capture = child("CoRuby").stdout(Stdio::piped()).spawn().unwrap();
+    let mut meeting: Option<std::process::Child> = None;
+    for line in BufReader::new(capture.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        match line.as_str() {
+            START_MEETING => {
+                assert!(meeting.is_none());
+                meeting =
+                    Some(child("interviewer").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap());
+            }
+            OPEN_SECOND_ROUTE => {
+                writeln!(meeting.as_mut().unwrap().stdin.as_mut().unwrap(), "{OPEN_SECOND_ROUTE}").unwrap();
+            }
+            END_MEETING => {
+                let mut active = meeting.take().unwrap();
+                drop(active.stdin.take());
+                assert!(active.wait().unwrap().success());
+            }
+            _ => println!("{line}"),
         }
-        println!("{line}");
     }
-    drop(meeting.stdin.take());
-    assert!(meeting.wait().unwrap().success());
-    assert!(capture.wait().unwrap().success());
+    if let Some(mut active) = meeting {
+        drop(active.stdin.take());
+        assert!(active.wait().unwrap().success());
+    }
+    drop(unrelated.stdin.take());
+    assert!(unrelated.wait().unwrap().success());
+    assert!(capture.wait().unwrap().success(), "automatic endpoint capture failed");
 }

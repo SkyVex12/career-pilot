@@ -1,29 +1,27 @@
-//! WASAPI's virtual stream takes one process tree and no endpoint selector. Capture
-//! either the explicitly chosen meeting process or everything except CoRuby when the
-//! chosen device is the only enabled output.
+//! The meeting audio comes from WASAPI render processes on the selected endpoint.
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_UNEXPECTED, HANDLE, WAIT_FAILED};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_UNEXPECTED, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
 use windows::Win32::System::Variant::VT_BLOB;
 use windows_core::{HRESULT, Interface, Ref, Result, implement};
 
-use crate::audio::{SAMPLE_RATE, isolation::Isolation, source::Packet, to_f32};
+use crate::audio::{SAMPLE_RATE, clock::Fifo, isolation::Isolation, source::Packet, to_f32};
 
 #[path = "meeting_application.rs"]
-pub(super) mod application;
+mod application;
 #[path = "playback_endpoint_watch.rs"]
 mod endpoint;
-#[path = "process_capture_scope.rs"]
-mod scope;
+#[path = "endpoint_process_mix.rs"]
+mod mix;
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct Activated {
@@ -94,18 +92,19 @@ impl Drop for OwnedHandle {
 }
 
 struct Stream {
-    capture: IAudioCaptureClient,
     client: IAudioClient,
-    event: OwnedHandle,
+    capture: IAudioCaptureClient,
+    fifo: Fifo,
 }
 
 impl Stream {
-    fn open(scope: &CaptureScope) -> Result<Self> {
-        let client = match scope {
-            CaptureScope::Endpoint(_) => activate(std::process::id(), PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
-            CaptureScope::Application(process) => activate(process.pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
-        }.map_err(|error| windows_core::Error::new(error.code(),
-            format!("Windows could not start process audio capture. It requires Windows build 20348 or later. {error}")))?;
+    fn open(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<Self> {
+        let client = activate(pid, mode).map_err(|e| {
+            windows_core::Error::new(
+                e.code(),
+                "Windows could not isolate meeting audio. Windows build 20348 or later is required.",
+            )
+        })?;
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 1,
@@ -118,81 +117,33 @@ impl Stream {
         unsafe {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK
-                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                 0,
                 0,
                 &format,
                 None,
             )?;
-            let event = OwnedHandle(CreateEventW(None, false, false, None)?);
-            client.SetEventHandle(event.0)?;
             let capture = client.GetService()?;
             client.Start()?;
-            Ok(Self { capture, client, event })
+            Ok(Self { client, capture, fifo: Fifo::default() })
         }
     }
 
-    fn drain(&self, tx: &SyncSender<Packet>, scope: &CaptureScope) -> Result<()> {
+    fn read(&mut self) -> Result<()> {
         unsafe {
-            // A bounded wait also lets stop interrupt a silent or invalidated audio driver.
-            if WaitForSingleObject(self.event.0, 25) == WAIT_FAILED {
-                return Err(windows_core::Error::from_thread());
-            }
-            if let CaptureScope::Application(process) = scope {
-                process.validate()?;
-            }
             while self.capture.GetNextPacketSize()? != 0 {
-                scope.validate()?;
                 let (mut data, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
                 self.capture.GetBuffer(&mut data, &mut count, &mut flags, None, None)?;
-                // A silent packet may legitimately have a null pointer. GetBuffer owns the
-                // PCM16 mono samples until ReleaseBuffer and we copy them before returning.
                 let samples = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     vec![0.; count as usize]
                 } else {
                     to_f32(std::slice::from_raw_parts(data.cast::<i16>(), count as usize))
                 };
                 self.capture.ReleaseBuffer(count)?;
-                scope.deliver(tx, samples)?;
+                self.fifo.push(&samples);
             }
         }
         Ok(())
-    }
-}
-
-enum CaptureScope {
-    Endpoint(scope::Scope),
-    Application(application::SelectedProcess),
-}
-
-impl CaptureScope {
-    fn validate(&self) -> Result<()> {
-        match self {
-            Self::Endpoint(endpoint) => endpoint.validate(),
-            Self::Application(process) => process.validate(),
-        }
-    }
-
-    fn arm(&self) -> Result<()> {
-        match self {
-            Self::Endpoint(endpoint) => endpoint.arm(),
-            Self::Application(process) => process.validate(),
-        }
-    }
-
-    fn deliver(&self, tx: &SyncSender<Packet>, samples: Vec<f32>) -> Result<()> {
-        match self {
-            Self::Endpoint(endpoint) => endpoint.deliver(tx, samples),
-            Self::Application(process) => {
-                process.validate()?;
-                if !samples.is_empty() {
-                    let _ = tx.try_send(Packet::Them(samples));
-                }
-                Ok(())
-            }
-        }
     }
 }
 
@@ -203,8 +154,36 @@ impl Drop for Stream {
 }
 
 pub(super) struct ProcessCapture {
-    stop: Arc<AtomicBool>,
+    stop: std::sync::mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
+}
+
+pub(super) fn can_retry(error: &windows_core::Error) -> bool {
+    error.code() == windows::Win32::Foundation::ERROR_RETRY.to_hresult()
+        || matches!(error.code(), AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED)
+}
+
+/// Metadata-only check while ordinary endpoint transcription continues. Opening
+/// actual capture streams is reserved for a successful recovery.
+pub(super) fn can_isolate(output: &str) -> bool {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<bool> {
+                unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+                let _apartment = Apartment;
+                let mut routes = application::ProcessRoutes::new(output)?;
+                let stable = routes.safety_epoch();
+                if !routes.sole_output()? {
+                    routes.snapshot()?;
+                }
+                // Let short-lived cross-output streams settle while the ordinary
+                // capture is still running. Actual activation validates the route again.
+                std::thread::sleep(Duration::from_millis(100));
+                Ok((routes.sole_output()? || routes.snapshot().is_ok()) && stable == routes.safety_epoch())
+            })
+            .join()
+            .is_ok_and(|result| result.unwrap_or(false))
+    })
 }
 
 impl ProcessCapture {
@@ -213,78 +192,63 @@ impl ProcessCapture {
         follows_default: bool,
         tx: SyncSender<Packet>,
         isolation: Isolation,
-    ) -> std::result::Result<Self, String> {
-        Self::start_for_scope(output_id, follows_default, tx, isolation, None)
+    ) -> Result<Self> {
+        let (stop, quitting) = channel();
+        let (ready, started) = sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("coruby-meeting-audio".into())
+            .spawn(move || Self::run(output_id, follows_default, tx, isolation, quitting, ready))
+            .map_err(|e| windows_core::Error::new(E_FAIL, e.to_string()))?;
+        started.recv().map_err(|e| windows_core::Error::new(E_FAIL, e.to_string()))??;
+        Ok(Self { stop, worker: Some(worker) })
     }
 
-    pub(super) fn start_for_scope(
+    fn run(
         output_id: String,
         follows_default: bool,
         tx: SyncSender<Packet>,
         isolation: Isolation,
-        application_id: Option<String>,
-    ) -> std::result::Result<Self, String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let quitting = stop.clone();
-        let (ready, started) = sync_channel(1);
-        let worker = std::thread::Builder::new()
-            .name("coruby-process-loopback".into())
-            .spawn(move || {
-                // CPAL may initialize an STA on its device thread. Activate, use and release all
-                // process-loopback COM interfaces on a dedicated MTA thread.
-                let initialized = (|| -> Result<_> {
-                    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-                    let apartment = Apartment;
-                    let scope = match application_id.as_deref() {
-                        Some(id) => {
-                            CaptureScope::Application(application::SelectedProcess::open(id, &output_id)?)
-                        }
-                        None => CaptureScope::Endpoint(scope::Scope::open(&output_id, isolation.clone())?),
-                    };
-                    let stream = Stream::open(&scope)?;
-                    let watch = match endpoint::Watch::start(output_id, follows_default, isolation.clone()) {
-                        Ok(watch) => Some(watch),
-                        // The process stream is still safe and still captures only the
-                        // chosen app when its playback device cannot report disconnection.
-                        Err(reason) if application_id.is_some() => {
-                            isolation.unavailable(format!(
-                                "CoRuby playback is unavailable on this output. {reason}"
-                            ));
-                            None
-                        }
-                        Err(reason) => return Err(reason),
-                    };
-                    scope.arm()?;
-                    Ok((apartment, scope, stream, watch))
-                })();
-                let (_apartment, scope, stream, _watch) = match initialized {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let _ = ready.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                if ready.send(Ok(())).is_err() {
-                    return;
-                }
-                while !quitting.load(Ordering::Acquire) {
-                    if let Err(e) = stream.drain(&tx, &scope) {
-                        // The owner must stop every player before it can switch back to an
-                        // ordinary endpoint. Never mix unfiltered endpoint samples into this queue.
-                        isolation.capture_failed(format!("Windows playback isolation stopped. {e}"));
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        started.recv().map_err(|e| e.to_string())??;
-        Ok(Self { stop, worker: Some(worker) })
+        quitting: Receiver<()>,
+        ready: SyncSender<Result<()>>,
+    ) {
+        // CPAL can initialize STA. Keep process activation, capture and release on one MTA.
+        let setup = (|| -> Result<_> {
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+            let apartment = Apartment;
+            let mix = mix::MeetingMix::open(&output_id)?;
+            let watch = endpoint::Watch::start(output_id.clone(), follows_default, isolation.clone())?;
+            Ok((apartment, mix, watch))
+        })();
+        let (_apartment, mut mix, _watch) = match setup {
+            Ok(parts) => parts,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        if ready.send(Ok(())).is_err() {
+            return;
+        }
+        loop {
+            if let Err(error) = mix.poll(&tx) {
+                // The owner closes every player before restoring ordinary endpoint capture.
+                let retry_output = can_retry(&error).then_some(output_id);
+                isolation.capture_failed_with_retry(error.message(), retry_output);
+                break;
+            }
+            if !matches!(
+                quitting.recv_timeout(Duration::from_millis(5)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
+        }
     }
 }
 
 impl Drop for ProcessCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        let _ = self.stop.send(());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -292,9 +256,8 @@ impl Drop for ProcessCapture {
 }
 
 #[cfg(test)]
-#[path = "process_loopback_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "process_loopback_speech_tests.rs"]
 mod speech_tests;
+#[cfg(test)]
+#[path = "process_loopback_tests.rs"]
+mod tests;
