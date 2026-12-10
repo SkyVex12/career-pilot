@@ -178,6 +178,12 @@
         const box = bounds.support = rect(panel);
         check(within(box, viewport), "The Support panel is clipped");
         check(within(rect(launcher), viewport), "The Support button is clipped");
+        await waitFor('.support-panel [role="tab"][aria-selected="true"]', el => el.textContent.trim() === "Ask XRuby");
+        await waitFor('.support-panel [role="tabpanel"] textarea[aria-label="Your question"]');
+        const help = await waitFor('.support-panel [role="tab"]', el => el.textContent.trim() === "Help & contact");
+        help.focus();
+        help.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        await waitFor('.support-panel [role="tab"][aria-selected="true"]', el => el === help);
         const send = await waitFor(".support-panel button", el => el.textContent.trim() === "Send error logs");
         let submits = 0;
         const bridge = window.__TAURI_INTERNALS__;
