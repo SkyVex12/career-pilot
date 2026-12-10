@@ -157,6 +157,7 @@ interface NavItem {
 export function Shell({
   tab,
   onTab,
+  onTrackerIntent,
   session,
   profiles,
   onSwitchProfile,
@@ -176,6 +177,7 @@ export function Shell({
 }: {
   tab: Tab;
   onTab: (t: Tab) => void;
+  onTrackerIntent?: () => void;
   session: SessionView;
   profiles: ProfileState;
   onSwitchProfile: (id: string | null) => void;
@@ -269,7 +271,9 @@ export function Shell({
 
   const link = (it: NavItem) => (
     <li key={it.tab}>
-      <button type="button" className="shell-link" data-destination={it.tab} data-tour={`nav-${it.tab}`} aria-label={it.label} aria-description={it.live ? "Session is live" : undefined} aria-current={tab === it.tab ? "page" : undefined} onClick={() => onTab(it.tab)} title={it.label}>
+      <button type="button" className="shell-link" data-destination={it.tab} data-tour={`nav-${it.tab}`} aria-label={it.label} aria-description={it.live ? "Session is live" : undefined} aria-current={tab === it.tab ? "page" : undefined}
+        onPointerEnter={it.tab === "applications" ? onTrackerIntent : undefined} onFocus={it.tab === "applications" ? onTrackerIntent : undefined}
+        onClick={() => onTab(it.tab)} title={it.label}>
         <span className="shell-link-icon" aria-hidden="true">
           <Icon name={it.icon} />
           {it.live && <span className="session-live-dot" />}
@@ -355,7 +359,7 @@ export function Shell({
                 void invoke<void>("open_xruby_website").catch(error => setWindowError(String(error)));
               }}>xruby</a>
             </span>
-            {!live && !callBusy && !signOutPending && support}
+            {!signOutPending && support}
           </footer>
         </div>
       </main>

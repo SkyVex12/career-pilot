@@ -43,6 +43,32 @@ async function setup(applications: ReturnType<typeof app>[] = [], getSettings = 
   await act(async () => { render(<App />); });
 }
 
+it("starts one linked board read from Start and shows all four lanes when that same read finishes in Tracker", async () => {
+  let account = "1";
+  await setup([], () => settingsView({ account_scope: account }));
+  ipc.api("GET", /^\/career-os\/connection$/, () => ({ connected: true, available: true, account_type: "user", user: { id: "hub-user", name: "Dana" } }));
+  let finish!: (value: unknown) => void;
+  const reads: string[] = [];
+  ipc.api("GET", /^\/career-os\/applications$/, path => {
+    reads.push(path);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  account = "2";
+  await act(() => emit("copilot://settings", account));
+  await waitFor(() => expect(reads).toHaveLength(1));
+  expect(document.querySelector(".desktop-workspace")).toHaveAttribute("data-page", "start");
+  const navigation = within(screen.getByRole("navigation", { name: "Main" }));
+  fireEvent.click(navigation.getByRole("button", { name: "Tracker" }));
+  const lanes = ["applied", "interview", "offer", "rejected"];
+  const panels = Object.fromEntries(lanes.map(stage => [stage, {
+    total: 1, next_cursor: null, items: [{ id: stage, stage, company: "Example " + stage, role: "Engineer",
+      user: { id: "hub-user", name: "Dana" }, url: null, profile_id: "account", pulled: null, resume: "none" }],
+  }]));
+  await act(async () => finish({ board: null, panels, linked_local_ids: [], complete_board: true }));
+  for (const lane of lanes) expect(await screen.findByRole("button", { name: "Example " + lane + " Engineer" })).toBeVisible();
+  expect(reads).toHaveLength(1);
+});
+
 it("checks from the version footer and keeps a newer release event over an older foreground snapshot", async () => {
   await setup();
   await waitFor(() => expect(ipc.calls.some(call => call.cmd === "update_status")).toBe(true));

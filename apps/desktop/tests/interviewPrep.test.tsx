@@ -140,7 +140,7 @@ describe("Interview prep workspace", () => {
     expect(creates[0].body).toMatchObject({
       application_id: application, topic, interview_type: "behavioral", duration_minutes: 15, retain_audio: false,
     });
-    await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "show_overlay", args: { show: true } }));
+    await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "show_overlay", args: { show: true, followWorkspace: true } }));
   });
 
   it.each([true, false])("disables the mock interview entry during a real call (selected application: %s)", async withRole => {

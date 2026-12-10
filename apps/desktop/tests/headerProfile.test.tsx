@@ -3,6 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { Shell, useWorkspaceCallBusy } from "../src/Shell";
+import { SupportPanel } from "../src/SupportPanel";
 import { initial } from "../src/session";
 import type { ProfileState } from "../src/profiles";
 import { ipc } from "./ipc";
@@ -109,4 +110,24 @@ it("opens the xRuby website from the workspace footer", async () => {
   expect(ipc.calls.filter(call => call.cmd === "open_xruby_website")).toEqual([
     { cmd: "open_xruby_website", args: {} },
   ]);
+});
+
+it("keeps the same footer Support control while starting, running and ending a session", async () => {
+  mockWindows("main");
+  const workspace = (busy: boolean, running: boolean) => <Shell tab="start" onTab={() => {}}
+    session={{ ...initial, running }} profiles={profiles} onSwitchProfile={() => {}} profileError={null} showDebug={false}
+    version="1.0.0" support={<SupportPanel />}><Busy busy={busy} /></Shell>;
+  const shell = render(workspace(false, false));
+  const support = screen.getByRole("button", { name: "Open Support" });
+  expect(support.closest("footer")).toHaveClass("workspace-version");
+  shell.rerender(workspace(true, false));
+  expect(screen.getByRole("button", { name: "Open Support" })).toBe(support);
+  shell.rerender(workspace(false, true));
+  await userEvent.click(support);
+  expect(screen.getByRole("link", { name: "Help center" })).toBeVisible();
+  shell.rerender(workspace(true, true));
+  shell.rerender(workspace(false, false));
+  expect(screen.getByRole("dialog", { name: "Support" })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  expect(support).toHaveFocus();
 });

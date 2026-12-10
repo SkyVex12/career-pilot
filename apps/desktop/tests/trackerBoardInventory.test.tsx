@@ -1,11 +1,12 @@
 import { webcrypto } from "node:crypto";
 import { legacyReadBudget } from "../src/legacyTrackerReads";
 import { StrictMode } from "react";
+import { emit } from "@tauri-apps/api/event";
 import { defaultTrackerPanels } from "../src/pairing";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CareerOsItem, Stage, TrackerSourcePanel } from "../src/api";
-import { useTrackerBoardInventory } from "../src/trackerBoardInventory";
+import { useTrackerBoardInventory, useTrackerOpening } from "../src/trackerBoardInventory";
 import { app } from "./fixtures";
 import { ipc } from "./ipc";
 
@@ -28,6 +29,51 @@ const board = (panels: Record<string, TrackerSourcePanel>, ids: string[] = []) =
   ({ board: null, linked_local_ids: ids, panels: { applied: batch([]), interview: batch([]), offer: batch([]), rejected: batch([]), ...panels } });
 const local = [app("native", "Native", "Designer")];
 const catalog = { local, here: "me" };
+
+it("shares a still-pending opening read even when the server takes longer than the freshness window", async () => {
+  vi.useFakeTimers();
+  let reads = 0, finish!: (value: unknown) => void;
+  ipc.api("GET", path, () => { reads++; return new Promise(resolve => { finish = resolve; }); });
+  const hook = renderHook(() => useTrackerOpening(scope, connection, true));
+  await tick(30_001);
+  hook.result.current?.prepare();
+  const pending = hook.result.current?.take();
+  const response = board({ applied: batch([row("one")]) });
+  await act(async () => finish(response));
+  expect(await pending).toEqual(response);
+  expect(reads).toBe(1);
+});
+
+it("discards unclaimed board reads on writes, relinks, expiry and profile changes", async () => {
+  vi.useFakeTimers();
+  let reads = 0;
+  ipc.api("GET", path, () => board({ offer: batch([row(String(++reads), "offer")]) }));
+  const initialProps = { profile: null as string | null, linkedAt: "first", ready: true, connected: true };
+  const hook = renderHook(({ profile, linkedAt, ready, connected }) =>
+    useTrackerOpening({ ...scope, profile }, { ...connection, connected, connected_at: linkedAt }, ready), { initialProps });
+  await tick(1);
+  const first = hook.result.current!;
+  const changed = { ...initialProps, profile: "managed" };
+  hook.rerender(changed);
+  await tick(1);
+  expect(first.take()).toBeUndefined();
+  expect(reads).toBe(2);
+  const managed = hook.result.current!;
+  hook.rerender({ ...changed, linkedAt: "second" });
+  await tick(1);
+  expect(managed.take()).toBeUndefined();
+  expect(reads).toBe(3);
+  await act(() => emit("copilot://data-changed", "/applications/edited"));
+  expect(hook.result.current?.take()).toBeUndefined();
+  hook.rerender({ ...initialProps, linkedAt: "third" });
+  await tick(1);
+  await tick(30_001);
+  expect(hook.result.current?.take()).toBeUndefined();
+  hook.rerender({ ...initialProps, connected: false });
+  await tick(1);
+  expect(hook.result.current).toBeNull();
+  expect(reads).toBe(4);
+});
 
 it("keeps same-workspace matches visible and recovers a turn search through the scoped list after HTTP 502", async () => {
   vi.useFakeTimers();
@@ -97,9 +143,11 @@ it("requests all panels together and independently appends one panel without cha
   expect(calls).toHaveLength(2);
   expect(calls[0].get("progressive")).toBe("true");
   expect(calls[0].get("complete_if_small")).toBe("true");
+  expect(calls[0].get("complete_board_limit")).toBe("500");
   expect(calls[0].get("card_view")).toBe("true");
   expect(calls[1].has("progressive")).toBe(false);
   expect(calls[1].has("complete_if_small")).toBe(false);
+  expect(calls[1].has("complete_board_limit")).toBe(false);
   expect(calls.map(call => call.get("limit"))).toEqual(["25", "25"]);
   expect(calls[1].get("cursor")).toBe("o2");
   expect(result.current.panels.offer).toMatchObject({ loading: true, total: 4 });

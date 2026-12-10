@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 Stage = Literal["applied", "interview", "offer", "rejected"]
 BoardId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")]
+DEFAULT_COMPLETE_BOARD_LIMIT = 250
+MAX_COMPLETE_BOARD_LIMIT = 500
 
 
 class TrackerPlacement(BaseModel):

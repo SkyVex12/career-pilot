@@ -60,8 +60,8 @@ describe("the overlay's answers", () => {
     const opener = await screen.findByRole("button", { name: "Project AI" });
     expect(ipc.apiCalls().filter(call => call.path.startsWith("/work-connectors"))).toEqual([]);
     await user.click(opener);
-    await screen.findByRole("group", { name: "Office" });
-    await user.selectOptions(screen.getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
+    await user.click(await screen.findByRole("combobox", { name: /work laptop and project/i }));
+    await user.click(screen.getByRole("option", { name: "Rollout · Codex" }));
     expect(screen.queryByRole("checkbox", { name: /send new meeting questions/i })).toBeNull();
     await user.click(opener);
     await user.click(screen.getByRole("button", { name: "Quick settings" }));
@@ -150,8 +150,8 @@ describe("the overlay's answers", () => {
     const ask = within(older).getByRole("button", { name: "Ask Project AI" });
     await user.click(ask);
     const panel = await screen.findByRole("complementary", { name: "Project AI" });
-    await within(panel).findByRole("group", { name: "Office" });
-    await user.selectOptions(within(panel).getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
+    await user.click(await within(panel).findByRole("combobox", { name: /work laptop and project/i }));
+    await user.click(screen.getByRole("option", { name: "Rollout · Codex" }));
     const reply = await within(panel).findByRole("region", { name: "Codex answer" });
     await waitFor(() => expect(reply).toHaveTextContent(first));
     expect(within(reply).getByRole("status")).toHaveTextContent("Answering");

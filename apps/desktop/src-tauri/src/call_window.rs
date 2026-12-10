@@ -5,6 +5,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::{OPEN_CALL_EVENT, Res, apply_click_through, stealth, workspace_window};
 
 trait Windows {
+    fn place_for_start(&self) -> Res<()>;
     fn show_overlay(&self) -> Res<()>;
     fn hide_overlay(&self) -> Res<()>;
     fn show_main(&self) -> Res<()>;
@@ -14,7 +15,9 @@ trait Windows {
 /// Never hide the only usable window until its replacement has appeared. A window-system
 /// failure must not leave a live microphone with no controls the user can reach.
 fn enter(windows: &impl Windows) -> Res<()> {
-    if let Err(error) = windows.show_overlay().and_then(|()| windows.hide_main()) {
+    if let Err(error) =
+        windows.place_for_start().and_then(|()| windows.show_overlay()).and_then(|()| windows.hide_main())
+    {
         let _ = windows.show_main();
         return Err(error);
     }
@@ -29,6 +32,11 @@ fn leave(windows: &impl Windows) -> Res<()> {
 struct DesktopWindows<'a>(&'a AppHandle);
 
 impl Windows for DesktopWindows<'_> {
+    fn place_for_start(&self) -> Res<()> {
+        let overlay = self.0.get_webview_window("overlay").ok_or("no overlay window")?;
+        crate::place_overlay_for_workspace(&overlay)
+    }
+
     fn show_overlay(&self) -> Res<()> {
         let window = self.0.get_webview_window("overlay").ok_or("no overlay window")?;
         stealth::show(&window)?;
@@ -123,6 +131,10 @@ mod tests {
     }
 
     impl Windows for FakeWindows {
+        fn place_for_start(&self) -> Res<()> {
+            self.apply("place on workspace monitor", &self.overlay_visible, self.overlay_visible.get())
+        }
+
         fn show_overlay(&self) -> Res<()> {
             self.apply("show overlay", &self.overlay_visible, true)
         }
@@ -143,7 +155,7 @@ mod tests {
         enter(&windows).unwrap();
         assert!(!windows.main_visible.get());
         assert!(windows.overlay_visible.get());
-        assert_eq!(*windows.calls.borrow(), ["show overlay", "hide main"]);
+        assert_eq!(*windows.calls.borrow(), ["place on workspace monitor", "show overlay", "hide main"]);
     }
 
     #[test]
@@ -151,7 +163,7 @@ mod tests {
         let windows = FakeWindows::new(true, false, Some("show overlay"));
         assert!(enter(&windows).is_err());
         assert!(windows.main_visible.get());
-        assert_eq!(*windows.calls.borrow(), ["show overlay", "show main"]);
+        assert_eq!(*windows.calls.borrow(), ["place on workspace monitor", "show overlay", "show main"]);
     }
 
     #[test]

@@ -502,7 +502,7 @@ export const api = {
     invoke<void>("control_live_answer", { sessionId, requestId, paused, rate, revision }),
   setReadingHotkeys: (sessionId: string, enabled: boolean, revision: number) =>
     invoke<void>("set_reading_hotkeys", { sessionId, enabled, revision }),
-  showOverlay: (show: boolean) => invoke<void>("show_overlay", { show }),
+  showOverlay: (show: boolean, followWorkspace = false) => invoke<void>("show_overlay", { show, followWorkspace }),
   /** Preferences for the main workspace window. The live overlay remains independent. */
   windowPrefs: () => invoke<OverlayPrefs>("window_prefs"),
   setWindowOpacity: (value: number) => invoke<void>("set_window_opacity", { value }),
@@ -1338,7 +1338,7 @@ export const rest = {
   disconnectCareerOs: () => call<null>("DELETE", "/career-os/connection"),
   careerOsUsers: () => call<{ items: CareerOsUser[] }>("GET", "/career-os/users"),
   profiles: () => call<{ items: Profile[]; career_os: "user" | "admin" | "super_admin" | null }>("GET", "/profiles"),
-  trackerBoard: (query: { q?: string; list_id?: string; cursor?: string | null; limit: number; progressive?: true; complete_if_small?: true }, scope: WorkspaceRequestScope, refresh = false) =>
+  trackerBoard: (query: { q?: string; list_id?: string; cursor?: string | null; limit: number; progressive?: true; complete_if_small?: true; complete_board_limit?: number }, scope: WorkspaceRequestScope, refresh = false) =>
     call<TrackerBoardPage | CareerOsPage>("GET", `/career-os/applications${queryString({ ...query, view: "board", include_board: true, card_view: true })}`, undefined, { workspaceScope: scope, refresh }),
   searchCareerOs: (query: CareerOsQuery, workspaceScope: WorkspaceRequestScope, refresh = false) =>
     call<CareerOsPage>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),

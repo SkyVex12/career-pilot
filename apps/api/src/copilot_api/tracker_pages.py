@@ -28,11 +28,10 @@ from copilot_api.routes.career_os import (
     require_same_link,
     summary_out,
 )
-from copilot_api.tracker_board import TrackerBoard, stored_placement
+from copilot_api.tracker_board import DEFAULT_COMPLETE_BOARD_LIMIT, TrackerBoard, stored_placement
 from copilot_core.auth import Principal
 from copilot_core.careeros import CareerOsClient, CareerOsError
 
-COMPLETE_BOARD_LIMIT = 250
 CARD_CONTINUATION_LIMIT = 50
 
 
@@ -128,6 +127,9 @@ class CatalogInputs:
     mapped_owners: set[str] | None = None
 
 
+LocalCatalog = tuple[list[Any], dict[tuple[str, str], Any]]
+
+
 async def catalog_inputs(
     svc: Services, homes: Homes, selected: Principal, owner: str | None
 ) -> CatalogInputs:
@@ -160,9 +162,8 @@ async def local_catalog(
     selected: Principal,
     token: str,
     owner: str | None,
-    inputs: CatalogInputs | None = None,
-) -> tuple[list[Any], dict[tuple[str, str], Any]]:
-    inputs = inputs or await catalog_inputs(svc, homes, selected, owner)
+) -> LocalCatalog:
+    inputs = await catalog_inputs(svc, homes, selected, owner)
     homes.mapped_owners = inputs.mapped_owners
     if inputs.mapped_owners:
         grants = await client_of(svc).users(token)
@@ -372,6 +373,7 @@ async def grouped(
     progressive: bool = False,
     card_view: bool = False,
     complete_if_small: bool = False,
+    complete_board_limit: int = DEFAULT_COMPLETE_BOARD_LIMIT,
 ) -> dict[str, Any]:
     client = client_of(svc)
     request_complete = complete_if_small and card_view and not (q or list_id or cursor)
@@ -396,6 +398,8 @@ async def grouped(
             params["card_view"] = "true"
         if request_complete and lane is None and upstream is None:
             params["complete_if_small"] = "true"
+            if complete_board_limit != DEFAULT_COMPLETE_BOARD_LIMIT:
+                params["complete_board_limit"] = str(complete_board_limit)
         page = await client.board(token, params)
         if "panels" not in page and isinstance(page.get("items"), list):
             return page
@@ -410,14 +414,16 @@ async def grouped(
             return await legacy_panels(
                 svc, homes, selected, token, owner, q, list_id, limit, position, scope, None
             )
-        inputs = None
+        catalog = None
         progressive_seed = progressive and list_id is None and cursor is None
         if card_view:
-            local_read = asyncio.create_task(catalog_inputs(svc, homes, selected, owner))
+            # Account-wide boards need the live owner grants and mapped workspaces.
+            # Resolve these while HubRuby is reading its panels.
+            local_read = asyncio.create_task(local_catalog(svc, homes, selected, token, owner))
             try:
                 page = await fetch(list_id, position.upstream)
                 if "panels" in page or not progressive_seed:
-                    inputs = await local_read
+                    catalog = await local_read
             finally:
                 # Flat seeds need only page-scoped enrichment. Release the speculative
                 # catalog read here, including when the provider rejected the request.
@@ -434,7 +440,18 @@ async def grouped(
                     raise invalid()
                 return await flat_summary_page(svc, homes, token, owner, page, include_board=True)
             return await legacy_panels(
-                svc, homes, selected, token, owner, q, list_id, limit, position, scope, page, inputs
+                svc,
+                homes,
+                selected,
+                token,
+                owner,
+                q,
+                list_id,
+                limit,
+                position,
+                scope,
+                page,
+                catalog,
             )
         board = TrackerBoard.from_provider(page["board"])
         if page["board"] is not None and board is None:
@@ -455,7 +472,7 @@ async def grouped(
                 lane,
                 owner,
                 lanes,
-                COMPLETE_BOARD_LIMIT if complete else limit,
+                complete_board_limit if complete else limit,
             )
             for lane in requested
         }
@@ -463,7 +480,7 @@ async def grouped(
         if len(visible) != sum(len(rows) for rows in first_rows.values()):
             raise invalid()
         if complete and (
-            len(visible) > COMPLETE_BOARD_LIMIT
+            len(visible) > complete_board_limit
             or any(
                 len(rows) != page["panels"][lane]["total"]
                 or page["panels"][lane]["next_cursor"] is not None
@@ -471,7 +488,11 @@ async def grouped(
             )
         ):
             raise invalid()
-        own, saved = await local_catalog(svc, homes, selected, token, owner, inputs)
+        own, saved = (
+            catalog
+            if catalog is not None
+            else await local_catalog(svc, homes, selected, token, owner)
+        )
         if complete:
             # Every currently visible source is in this unfiltered snapshot. A missing
             # saved source can still appear as a local role in its owning workspace.

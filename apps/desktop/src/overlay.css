@@ -1319,6 +1319,10 @@ html[data-window="overlay"] .ov :is(.ov-empty, .mock-transcript-empty) {
 .ov-project-dock[hidden] { display: none; }
 .ov-project-dock > .project-chat-panel { height: 100%; }
 @container overlay (max-width: 779px) {
+  /* The translucent dock slides over the conversation. Only the desktop should show through it. */
+  .ov-conversation-workarea.has-project-chat > .ov-body {
+    clip-path: inset(0 var(--ov-project-size, min(100%, 370px)) 0 0);
+  }
   .ov-divider-project {
     position: absolute;
     inset-block: 0;

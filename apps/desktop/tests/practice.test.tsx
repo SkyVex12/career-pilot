@@ -75,7 +75,7 @@ it("requires transcript consent and keeps text practice usable without voice", a
   expect(screen.queryByRole("button", { name: "Answer with microphone" })).not.toBeInTheDocument();
   expect(screen.getByRole("region", { name: "Mock interview" })).toBeVisible();
   expect(screen.queryByRole("button", { name: /sample|hint|generate answer/i })).not.toBeInTheDocument();
-  await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "show_overlay", args: { show: true } }));
+  await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "show_overlay", args: { show: true, followWorkspace: true } }));
   expect(screen.getByLabelText(/Your answer/)).toBeEnabled();
   expect(ipc.calls.some(c => c.cmd === "start_session")).toBe(false);
 });
