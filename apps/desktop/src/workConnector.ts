@@ -24,6 +24,7 @@ export interface WorkQuestionOptions extends Partial<ProjectAIOptions> {
   parent_id?: string;
   history?: { question: string; answer: string }[];
   context_summary?: string;
+  meeting_context?: string;
 }
 
 export const projectAIModelCatalog = modelCatalog;
@@ -145,7 +146,12 @@ export function createWorkQuestion(connectorId: string, id: string, question: st
   const { answer_mode, ...body } = options ?? {};
   const query = new URLSearchParams({ interactive_approvals: "true" });
   if (answer_mode) query.set("answer_mode", answer_mode);
-  return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions?${query}`, { id, question, ...body, delivery: "memory" }, { accountScope });
+  return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions?${query}`, { id, question, ...body, delivery: "memory" }, { accountScope }).catch((error: unknown) => {
+    if (body.meeting_context && /\bHTTP 422\b/i.test(String(error))) {
+      throw new Error("The project relay could not accept the meeting discussion. Check that both computers and the CoRuby server are up to date, then retry.");
+    }
+    throw error;
+  });
 }
 
 export function createLocalWorkQuestion(connectorId: string, questionId: string, question: string, accountScope?: string, options?: WorkQuestionOptions) {

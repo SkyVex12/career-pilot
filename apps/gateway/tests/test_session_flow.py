@@ -3,12 +3,14 @@
 import asyncio
 import json
 import time
+from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
 from copilot_core import keys
 from copilot_core.ids import uuid7
 from copilot_core.jobs import embedding_tag
 from copilot_core.livekit import host_proof_hash
+from copilot_core.llm import LLMChunk, LLMRequest
 from copilot_core.packs import Digest, NodeRef, PreparedAnswer, SessionPack, encode_embedding
 from copilot_core.pricing import DEFAULT_PRICES, DEFAULT_TIERS, cost_usd
 from copilot_gateway.auth import Principal
@@ -18,6 +20,7 @@ from copilot_gateway.testing import (
     Reply,
     ScriptedProvider,
     default_reply,
+    job_of,
 )
 
 NODE = uuid7()
@@ -804,6 +807,41 @@ async def test_a_failed_detector_still_answers_a_question_by_name(env) -> None:
         await c.say("Alex, did you get to the code review with the platform team?")
         q = await c.wait_type("question.detected", timeout=4.0)
         assert q["question_type"] == "respond"
+
+
+async def test_named_project_question_routes_after_confirmation_using_its_existing_detector(
+    env,
+) -> None:
+    release = asyncio.Event()
+
+    def reply(job: str, req: Any) -> Reply:
+        if job == "detector":
+            return Reply(['{"answer":"status_follow_up","source":"project"}'])
+        return default_reply(job, req)
+
+    class PendingDetector(ScriptedProvider):
+        async def stream(
+            self, model: str, req: LLMRequest, params: Mapping[str, Any]
+        ) -> AsyncGenerator[LLMChunk]:
+            if job_of(req) == "detector":
+                await release.wait()
+            async for chunk in super().stream(model, req, params):
+                yield chunk
+
+    env.providers = [PendingDetector(reply=reply)]
+    async with GatewayServer(
+        env.services(env.settings(name_address_grace_ms=10, first_token_timeout_ms=10000))
+    ) as gw:
+        c = ProtocolClient(gw.url)
+        await c.start(mode="standup")
+        await c.say("Alex, did our connector fix merge into QA?")
+        card = await c.wait_type("question.detected", speculative=False)
+        assert card.get("requires_project_context") is None
+        release.set()
+        routed = await c.wait_type(
+            "question.detected", requires_project_context=True, speculative=False
+        )
+        assert routed["question_id"] == card["question_id"]
 
 
 async def test_a_quick_detector_decides_a_question_by_name(env) -> None:

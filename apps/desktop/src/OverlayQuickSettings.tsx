@@ -63,9 +63,9 @@ export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop,
       <Switch label="Click-through" shortcut={hotkeys.click_through_off ? prettyKey(hotkeys.click_through_off) : undefined}
         shortcutAction="Turn off click-through" checked={clickThrough} onChange={on => void run(() => api.setClickThrough(on))} />
       <div className="ov-menu-sep" />
-      {onProjectSettingsOpen && <Switch label="Auto-send meeting questions" checked={meetingAutoSend?.checked ?? false}
+      {onProjectSettingsOpen && <Switch label="Auto-send project questions" checked={meetingAutoSend?.checked ?? false}
         disabled={!meetingAutoSend?.canChange} hint={meetingAutoSend?.projectLabel
-          ? `Send new questions to ${meetingAutoSend.projectLabel}.`
+          ? `Use ${meetingAutoSend.projectLabel} when a question needs project evidence. Include the discussion so far.`
           : meetingAutoSend?.checked ? "The selected project is unavailable." : "Choose a project and agent in Project AI."}
         onChange={on => meetingAutoSend?.setEnabled(on)} />}
       <Switch label="Stealth mode" shortcut={stealthKey ? prettyKey(stealthKey) : undefined} checked={stealth ?? false} disabled={stealth === null || busy} onChange={on => void run(async () => {

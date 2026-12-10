@@ -5,7 +5,7 @@
 import { useEffect, useReducer, useState } from "react";
 import type { Capability, MemoryRef, Mode, QuestionType, ScreenReading, SeatInfo, ServerMessage, TranscriptPartial } from "@copilot/protocol";
 import { speakerNumber, transcriptTurns } from "./transcript";
-import { api, inTauri, onEvent, type ConnectionState, type Numbered, type QuestionLatency, type Replay, type ReplayPass, type StopReason, type UiEvent } from "./api";
+import { api, inTauri, onEvent, type ConnectionState, type Numbered, type QuestionLatency, type Replay, type ReplayPass, type StopReason, type UiEvent, type WorkspaceRequestScope } from "./api";
 
 export interface PassView {
   text: string;
@@ -27,6 +27,7 @@ export interface QuestionView {
   fast: PassView;
   deep: PassView;
   deepRequested: boolean;
+  requiresProjectContext?: boolean;
   answerStrategy?: "legacy_dual" | "adaptive" | "adaptive_hybrid" | "adaptive_on_demand";
   /** A screenshot's question (coding mode), once the gateway has read the screen: its tasks. */
   screen?: ScreenReading;
@@ -90,6 +91,8 @@ export interface SessionView {
   microphoneOnly: boolean;
   /** The session last live in this run; kept after it stops, for the post-call screen. */
   sessionId: string | null;
+  /** Locally bound when the current host connection started, including on replay. */
+  meetingWorkspace?: WorkspaceRequestScope;
   connection: ConnectionState | null;
   stopped: StopReason | null;
   allowanceMessage?: string;
@@ -245,7 +248,8 @@ export function reduce(s: SessionView, a: Action): SessionView {
       }
       const next = { ...s, connection: e.state, running: true };
       if (e.state.state === "live") {
-        return log({ ...next, stopped: null, socketClosed: false, sessionId: e.state.session_id }, `live ${e.state.resumed ? "(resumed)" : "(new session)"} ${e.state.session_id}`);
+        const meetingWorkspace = e.workspace ?? (s.sessionId === e.state.session_id ? s.meetingWorkspace : undefined);
+        return log({ ...next, stopped: null, socketClosed: false, sessionId: e.state.session_id, meetingWorkspace }, `live ${e.state.resumed ? "(resumed)" : "(new session)"} ${e.state.session_id}`);
       }
       if (e.state.state === "reconnecting") return log(next, `reconnecting in ${e.state.in_ms} ms (attempt ${e.state.attempt + 1})`);
       return next;
@@ -308,6 +312,7 @@ export function reduce(s: SessionView, a: Action): SessionView {
           type: m.question_type,
           confidence: m.confidence,
           speculative: m.speculative,
+          requiresProjectContext: m.requires_project_context,
           answerStrategy: m.answer_strategy ?? q.answerStrategy,
           deepRequested: q.deepRequested || automaticExpert(s, m.question_type, m.answer_strategy ?? q.answerStrategy),
           ...(m.screen ? { screen: m.screen } : {}),
@@ -319,6 +324,7 @@ export function reduce(s: SessionView, a: Action): SessionView {
         type: m.question_type,
         confidence: m.confidence,
         speculative: m.speculative,
+        requiresProjectContext: m.requires_project_context,
         cancelled: false,
         fast: emptyPass(),
         deep: emptyPass(),

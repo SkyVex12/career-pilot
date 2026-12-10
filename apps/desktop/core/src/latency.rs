@@ -195,6 +195,7 @@ mod tests {
             speculative,
             screen: None,
             answer_strategy: None,
+            requires_project_context: None,
         })
     }
 

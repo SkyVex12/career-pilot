@@ -3,6 +3,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WorkConnectorAsk } from "../src/WorkConnectorAsk";
 import { chatFailure } from "../src/ProjectChatFailure";
+import { ProjectChatTurn } from "../src/ProjectChatTurn";
+import { meetingAnswerParts } from "../src/ProjectMeetingAnswer";
+import { evidenceQuestion } from "../src/ProjectChatComposer";
 import { ProjectChatUsage, reportedLimits } from "../src/ProjectChatUsage";
 import { createProjectChat, type ChatTurn } from "../src/projectChatSession";
 import * as transport from "../src/workConnector";
@@ -35,6 +38,56 @@ beforeEach(() => {
   vi.mocked(transport.listWorkConnectors).mockResolvedValue([laptop]);
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+it("streams and copies a meeting reply without coaching, keeping the evidence available separately", async () => {
+  const actions = { onReply: vi.fn(), onRetry: vi.fn(), onEdit: vi.fn(), onRefresh: vi.fn(), onEvidence: vi.fn(),
+    onSummary: vi.fn(), hasDraft: false, hasRecovery: false, activeReply: false, limits: [] };
+  const reply = "The API is ready. QA still needs to sign off.";
+  const draft = "**Short answer:** You should say something like: “" + reply + "”";
+  const full = draft + "\n\n### Evidence\nSee source.ts:12.";
+  const card = (response: WorkQuestion, mode: "meeting_typed" | "standalone", question = detected.question) =>
+    <ProjectChatTurn turn={{ ...turn, source: "user", question, options: { answer_mode: mode }, response }} {...actions} />;
+  const page = render(card({ ...done, status: "running", answer: null, partial_answer: draft + "\n\n### Evi" }, "meeting_typed"));
+  expect(screen.getByRole("group", { name: "Meeting reply" })).toHaveTextContent(reply);
+  expect(screen.queryByText(/Short answer|should say|### Evi/)).toBeNull();
+  page.rerender(card({ ...done, answer: full }, "meeting_typed"));
+  const details = screen.getByText("Supporting evidence").closest("details")!;
+  expect(details.open).toBe(false);
+  const copy = vi.spyOn(await import("../src/follow"), "copyText").mockResolvedValue(true);
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Copy answer" }));
+    await screen.findByRole("button", { name: "Copied answer" });
+    expect(copy).toHaveBeenCalledWith(reply);
+    fireEvent.click(screen.getByText("Supporting evidence"));
+    expect(within(details).getByText("See source.ts:12.")).toBeVisible();
+    page.rerender(card({ ...done, answer: full }, "standalone"));
+    expect(screen.getByText("Short answer:")).toBeVisible();
+    expect(screen.queryByRole("group", { name: "Meeting reply" })).toBeNull();
+    expect(screen.getByText("See source.ts:12.")).toBeVisible();
+    page.rerender(card({ ...done, answer: full }, "meeting_typed", evidenceQuestion));
+    expect(screen.getByText("Supporting evidence").closest("details")!.open).toBe(true);
+  } finally { copy.mockRestore(); }
+});
+
+it("keeps literal labels, code, and unstructured answers intact", () => {
+  const code = "Keep this README example verbatim.\n\n~~~md\n### Evidence\nShort answer: yes\n~~~";
+  expect(meetingAnswerParts(code).reply).toBe(code);
+  for (const heading of ["## Evidence", "### Evidence", "#### Evidence"]) {
+    expect(meetingAnswerParts(code + "\n\n" + heading + "\nRead the guide.")).toEqual({ reply: code, evidence: "Read the guide." });
+  }
+  for (const text of ["You should say goodbye before leaving.", "The label is 'Short answer:'.", "### Evidence\nOnly a source.", "I disagree.\n\nThe second step still matters."]) {
+    expect(meetingAnswerParts(text).reply).toBe(text);
+  }
+  expect(meetingAnswerParts("Here's what you can say: \"We shipped it.\"").reply).toBe("We shipped it.");
+  expect(meetingAnswerParts('You should say: "March" through "May"').reply).toBe('"March" through "May"');
+  const preface = "**Short answer**\nYou should say like: ";
+  for (let end = 1; end <= preface.length; end++) {
+    expect(meetingAnswerParts(preface.slice(0, end), true).reply).toBe("");
+  }
+  expect(meetingAnswerParts(preface + "We shipped it.", true).reply).toBe("We shipped it.");
+  expect(meetingAnswerParts("You should say goodbye.", true).reply).toBe("You should say goodbye.");
+  expect(meetingAnswerParts("Short answer").reply).toBe("Short answer");
+});
 
 it("distinguishes missing, partial, and zero usage, then restores keyboard focus on Escape", () => {
   const page = render(<Usage connector={laptop} limits={noLimits} />);

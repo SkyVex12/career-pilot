@@ -939,7 +939,7 @@ function Live({
         </ConfirmDialog>
       </div>
       {session.sessionId && <div id="live-project-chat" className="live-project-dock" hidden={!project.open}>
-        <WorkLaptopPanel key={session.sessionId} sessionId={session.sessionId} questions={session.questions} onApprovalPending={project.showApproval}
+        <WorkLaptopPanel key={session.sessionId} meeting={session} onApprovalPending={project.showApproval}
           open={project.open} onClose={project.close} requestedQuestion={project.request} />
       </div>}
     </div>

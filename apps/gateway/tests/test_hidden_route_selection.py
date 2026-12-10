@@ -114,6 +114,7 @@ async def harness(settings_factory):
         host.conv = SimpleNamespace(question=lambda *args: None)
         host.capture_now = 1000
         host.release_question = MethodType(Session.release_question, host)
+        host._project_source = MethodType(Session._project_source, host)
         lab = SimpleNamespace(
             session=cast(Session, host),
             engine=engine,

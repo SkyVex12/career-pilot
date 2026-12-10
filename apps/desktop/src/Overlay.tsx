@@ -375,7 +375,7 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
         />
         {!guest && s.running && s.sessionId && project.open && <PaneDivider pane="project" label="Resize Project AI" />}
         {!guest && s.running && s.sessionId && <div className="ov-project-dock" id="overlay-project-chat" hidden={!project.open}>
-          <WorkLaptopPanel key={s.sessionId} sessionId={s.sessionId} questions={s.questions} overlay onApprovalPending={project.showApproval}
+          <WorkLaptopPanel key={s.sessionId} meeting={s} overlay onApprovalPending={project.showApproval}
             prepareAutoSend={projectSettingsOpen} onMeetingAutoSendChange={setMeetingAutoSend}
             open={project.open} onClose={project.close} requestedQuestion={project.request} />
         </div>}

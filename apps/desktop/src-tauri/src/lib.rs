@@ -491,8 +491,12 @@ impl AppState {
     }
 
     fn api_tokens(&self) -> Res<Arc<dyn TokenProvider>> {
+        self.scoped_api_tokens().map(|(_, tokens)| tokens)
+    }
+
+    fn scoped_api_tokens(&self) -> Res<(u64, Arc<dyn TokenProvider>)> {
         let revision = self.startup_credits.active_revision().ok_or("Your sign-in is changing.")?;
-        Ok(self.startup_credits.scoped(revision, self.tokens()?))
+        Ok((revision, self.startup_credits.scoped(revision, self.tokens()?)))
     }
 
     /// Keep what `GET /v1/auth/config` said: the browser sign-in's settings (when the stage has
@@ -1028,7 +1032,7 @@ fn open_calendar_authorization(app: AppHandle, url: String) -> Res<()> {
     app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceRequestScope {
     account_scope: String,
@@ -1604,22 +1608,38 @@ fn drain_events(app: &AppHandle, delivery: &OrderedDelivery<Value>) {
     });
 }
 
+fn local_session_event(
+    event: &UiEvent,
+    host_workspace: Option<&WorkspaceRequestScope>,
+) -> serde_json::Result<Value> {
+    let mut local_event = serde_json::to_value(event)?;
+    if let (UiEvent::Connection { state: ConnectionState::Live { .. } }, Some(workspace)) =
+        (event, host_workspace)
+    {
+        // The meeting's original sign-in is available to late-opening windows through history.
+        // It belongs only to the native event. The gateway never receives it.
+        local_event["workspace"] = serde_json::json!(workspace);
+    }
+    Ok(local_event)
+}
+
 fn emit(
     app: &AppHandle,
     history: &Mutex<History>,
     delivery: &OrderedDelivery<Value>,
     epoch: u64,
     event: &UiEvent,
+    host_workspace: Option<&WorkspaceRequestScope>,
 ) {
-    let Ok(event) = serde_json::to_value(event) else { return };
+    let Ok(local_event) = local_session_event(event, host_workspace) else { return };
     let elected = {
         let mut history = history.lock().unwrap();
         if history.epoch() != epoch {
             return;
         }
-        let n = history.push(event.clone());
+        let n = history.push(local_event.clone());
         // Number assignment and enqueue are atomic across audio and network sinks.
-        delivery.enqueue(serde_json::json!({ "n": n, "epoch": epoch, "event": event }))
+        delivery.enqueue(serde_json::json!({ "n": n, "epoch": epoch, "event": local_event }))
     };
     // Tauri invokes native listeners synchronously. Never hold history while emitting.
     if elected {
@@ -1769,11 +1789,15 @@ async fn launch(
         return Err("Stop assisting before you start your own session.".into());
     }
     let notification_lease = session_notifications::SessionLease::begin(&app).await;
-    let tokens = state.api_tokens()?;
+    let (login_revision, tokens) = state.scoped_api_tokens()?;
     #[cfg(windows)]
     let feedback_context = state.data_cache.context();
     let _token = tokens.current().await.map_err(|e| e.to_string())?;
     let settings = state.settings.lock().unwrap().clone();
+    let host_workspace = WorkspaceRequestScope {
+        account_scope: login_revision.to_string(),
+        profile: settings.profile.clone(),
+    };
     #[cfg(windows)]
     let feedback_scope =
         namespace(settings.active_urls().1, &_token.access_token, settings.profile.as_deref());
@@ -1870,7 +1894,7 @@ async fn launch(
             if let UiEvent::Stopped { reason: StopReason::Outdated } = &event {
                 outdated(&app, "the gateway closed the session with 4426");
             }
-            emit(&app, &history, &delivery, epoch, &event);
+            emit(&app, &history, &delivery, epoch, &event, Some(&host_workspace));
         })
     };
     let engine = {
@@ -2312,7 +2336,7 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
         let app = app.clone();
         let history = state.history.clone();
         let delivery = state.event_delivery.clone();
-        Arc::new(move |event: UiEvent| emit(&app, &history, &delivery, epoch, &event))
+        Arc::new(move |event: UiEvent| emit(&app, &history, &delivery, epoch, &event, None))
     };
     let params = SeatParams {
         url,
@@ -3522,6 +3546,25 @@ fn remote_end() {
 #[cfg(test)]
 mod tests {
     use super::percent_decode;
+
+    #[test]
+    fn host_live_events_replay_the_launch_workspace_only_on_this_device() {
+        use super::{ConnectionState, History, UiEvent, WorkspaceRequestScope, local_session_event};
+        use serde_json::json;
+        let live = UiEvent::Connection {
+            state: ConnectionState::Live { session_id: uuid::Uuid::now_v7(), resumed: true },
+        };
+        let workspace = WorkspaceRequestScope { account_scope: "41".into(), profile: Some("eng".into()) };
+        let mut history = History::default();
+        history.push(local_session_event(&live, Some(&workspace)).unwrap());
+        assert_eq!(
+            history.snapshot().0[0]["event"]["workspace"],
+            json!({"accountScope":"41","profile":"eng"})
+        );
+        assert!(local_session_event(&live, None).unwrap().get("workspace").is_none());
+        let other = UiEvent::Connection { state: ConnectionState::Connecting { attempt: 0 } };
+        assert!(local_session_event(&other, Some(&workspace)).unwrap().get("workspace").is_none());
+    }
 
     #[test]
     fn microphone_only_is_an_explicit_exclusive_session_capture_choice() {

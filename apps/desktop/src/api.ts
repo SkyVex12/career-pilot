@@ -36,7 +36,7 @@ export interface QuestionLatency {
 export type UiEvent =
   | { kind: "context_reset" }
   | { kind: "audio_capture"; microphone_only: boolean }
-  | { kind: "connection"; state: ConnectionState }
+  | { kind: "connection"; state: ConnectionState; workspace?: WorkspaceRequestScope }
   | { kind: "server"; message: ServerMessage }
   | { kind: "vad"; channel: Channel; speaking: boolean; edge_ms: number }
   | { kind: "latency"; question: QuestionLatency }

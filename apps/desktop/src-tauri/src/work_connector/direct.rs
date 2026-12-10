@@ -6,6 +6,7 @@ use super::usage::{Progress, Publisher, Usage};
 use super::{resolve_project_agent, revision, validated_local};
 use crate::AppState;
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,8 @@ pub(crate) struct LocalOptions {
     history: Vec<Exchange>,
     #[serde(default)]
     context_summary: Option<String>,
+    #[serde(default)]
+    meeting_context: Option<String>,
 }
 
 impl LocalOptions {
@@ -140,6 +143,7 @@ struct Record {
     binding: Binding,
     question: String,
     options: LocalOptions,
+    meeting_digest: Option<[u8; 32]>,
     history: Vec<Exchange>,
     state: watch::Receiver<LocalSnapshot>,
     decisions: watch::Sender<LocalSnapshot>,
@@ -204,7 +208,7 @@ impl Ledger {
         binding: Binding,
         id: Uuid,
         question: String,
-        options: LocalOptions,
+        mut options: LocalOptions,
         settings: AgentSettings,
         answer: F,
     ) -> Result<LocalSnapshot, String>
@@ -212,8 +216,12 @@ impl Ledger {
         F: FnOnce(AgentQuestion, Publisher, WorkApprovals) -> Fut + Send + 'static,
         Fut: Future<Output = Result<String, String>> + Send + 'static,
     {
+        let meeting_context = options.meeting_context.take();
+        super::meeting_context::validate(meeting_context.as_deref(), options.answer_mode)?;
+        // Keep only an idempotency digest after dispatch; this record outlives the turn for follow-ups.
+        let meeting_digest = meeting_context.as_ref().map(|s| Sha256::digest(s.as_bytes()).into());
         if let Some(old) = self.find(binding, id) {
-            if old.question != question || old.options != options {
+            if old.question != question || old.options != options || old.meeting_digest != meeting_digest {
                 return Err("This question ID is already in use on this computer.".into());
             }
             return Ok(old.state.borrow().clone());
@@ -274,6 +282,7 @@ impl Ledger {
                 .map(|e| HistoryEntry { question: e.question.clone(), answer: e.answer.clone() })
                 .collect(),
             context_summary: options.context_summary.clone(),
+            meeting_context,
             settings: settings.clone(),
         };
         let snapshot = LocalSnapshot {
@@ -343,7 +352,16 @@ impl Ledger {
                 state.revision = Uuid::new_v4().to_string();
             });
         });
-        self.records.push_back(Record { binding, question, options, history, state, decisions, task });
+        self.records.push_back(Record {
+            binding,
+            question,
+            options,
+            meeting_digest,
+            history,
+            state,
+            decisions,
+            task,
+        });
         Ok(snapshot)
     }
 }

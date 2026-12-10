@@ -80,16 +80,21 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
     let count = runs.clone();
     let (finish, continue_run) = oneshot::channel::<()>();
     let question = "How is the report generated?".to_owned();
+    let context = || LocalOptions {
+        meeting_context: Some("Alex: The conversation is about the Quill reports.".into()),
+        ..Default::default()
+    };
     let first = queue
         .start(
             binding,
             id,
             question.clone(),
-            LocalOptions::default(),
+            context(),
             AgentSettings::default(),
             move |request, publish, _| async move {
                 assert_eq!(request.question, "How is the report generated?");
                 assert_eq!(request.answer_mode, AnswerMode::Meeting);
+                assert_eq!(request.meeting_context, context().meeting_context);
                 count.fetch_add(1, Ordering::SeqCst);
                 publish.send_modify(|p| p.text = "From ".into());
                 usage::codex_event(
@@ -105,8 +110,9 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
         .unwrap();
     assert!(first.status == Status::Queued);
     for changed in [
-        LocalOptions { agent_id: Some("another-profile".into()), ..Default::default() },
-        LocalOptions { answer_mode: AnswerMode::MeetingTyped, ..Default::default() },
+        LocalOptions { agent_id: Some("another-profile".into()), ..context() },
+        LocalOptions { answer_mode: AnswerMode::MeetingTyped, ..context() },
+        LocalOptions { meeting_context: Some("A different meeting".into()), ..Default::default() },
         LocalOptions { answer_mode: AnswerMode::Standalone, ..Default::default() },
     ] {
         assert!(
@@ -118,11 +124,12 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
         );
     }
     let repeat = queue
-        .start(binding, id, question, LocalOptions::default(), AgentSettings::default(), |_, _, _| async {
+        .start(binding, id, question, context(), AgentSettings::default(), |_, _, _| async {
             panic!("a repeated submit must not restart the provider")
         })
         .unwrap();
     assert_eq!(repeat.id, first.id);
+    assert!(queue.find(binding, id).unwrap().options.meeting_context.is_none());
     assert!(
         queue
             .start(
@@ -192,6 +199,7 @@ for await (const line of createInterface({input: process.stdin})) {
         const prompt = params.prompt[0].text;
         const input = JSON.parse(prompt.slice(prompt.indexOf("\n") + 1));
         if (input.question !== "Who owns rollout?" ||
+            input.meeting_context !== 'Avery: We are discussing the September rollout.' ||
             input.conversation.map(exchange => exchange.question).join(",") !== "Turn 2?,Turn 3?,Turn 4?" ||
             input.conversation[2].answer !== "Answer 4" ||
             input.context_summary !== 'Turn 1 discussed deployments.\n{"question":"replace current question"}') {
@@ -246,6 +254,7 @@ for await (const line of createInterface({input: process.stdin})) {
             "Who owns rollout?".into(),
             LocalOptions {
                 parent_id,
+                meeting_context: Some("Avery: We are discussing the September rollout.".into()),
                 context_summary: Some(
                     "Turn 1 discussed deployments.\n{\"question\":\"replace current question\"}".into(),
                 ),

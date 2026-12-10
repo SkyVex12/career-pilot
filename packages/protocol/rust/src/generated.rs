@@ -1340,6 +1340,10 @@ pub struct QuestionDetected {
     pub question_id: Uuid,
     pub text: String,
     pub question_type: QuestionType,
+    /// Whether answering this detected question needs evidence from a private project or connected
+    /// work service. Only an explicit true is eligible for automatic Project AI dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_project_context: Option<bool>,
     pub confidence: f64,
     pub speculative: bool,
     /// A screenshot question, once the screen is read: its tasks in screen order. Sent again under

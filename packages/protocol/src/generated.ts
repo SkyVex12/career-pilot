@@ -450,6 +450,10 @@ export interface QuestionDetected {
   question_id: Uuid;
   text: string;
   question_type: QuestionType;
+  /**
+   * Whether answering this detected question needs evidence from a private project or connected work service. Only an explicit true is eligible for automatic Project AI dispatch.
+   */
+  requires_project_context?: boolean;
   confidence: number;
   speculative: boolean;
   screen?: ScreenReading;

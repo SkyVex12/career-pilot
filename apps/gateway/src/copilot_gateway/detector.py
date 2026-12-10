@@ -1,18 +1,16 @@
 """Question and addressee check (ARCHITECTURE.md, "Question and addressee check").
 
-Stage 0 has no local classifier yet, so every utterance goes to a model. Results are cached by
-text hash for the session.
+Every candidate goes through the session's detector. Results are cached for the same text,
+conversation and turn-taking context.
 
 Two ways to ask (`detector_api`):
 - "decisions" (default since 2026-11-16, OpenAI only): the Decisions API, which returns typed
-  choices instead of generated text. Two questions, whether the utterance needs a card now
-  (answer, wait or none) and its type (`prompts.detector_decision`). On the 119 labelled
-  lines of the evals it decided in 0.42 to 0.5 s at p50 against 1.2 s for the same rules on
-  the Responses API, and the detector's ~1.5 s was what 27 of 35 benchmark questions waited
-  for (docs/analysis/2026-11-14-speed-baseline.md). A second request starts alongside after
+  choices for the turn, its type, reasoning depth and needed evidence (`prompts.detector_decision`).
+  The original turn/type benchmark took 0.42 to 0.5 s at p50 against 1.2 s on Responses
+  (docs/analysis/2026-11-14-speed-baseline.md). A second request starts alongside after
   `decisions_hedge_ms`, or at once when the first fails (it answered 503 now and then).
 - "responses": the detector prompt on the job's routes (the Responses API on OpenAI, the
-  Messages API on Claude), one JSON field. Used when no OpenAI provider is configured.
+  Messages API on Claude), with short answer and evidence-source fields.
 
 Every decision, cached or not, goes to `on_decision` as a log entry: the text's hash, the
 decision, its latency, tokens and cost. The session adds the text only with transcript consent.
@@ -51,9 +49,17 @@ def parse_detection(text: str) -> Detection:
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end < start:
         raise ValueError(f"no JSON object in detector output: {text!r}")
-    answer = str(json.loads(text[start : end + 1]).get("answer", "none"))
+    payload = json.loads(text[start : end + 1])
+    answer = str(payload.get("answer", "none"))
     if answer in prompts.QUESTION_TYPES or answer in prompts.WORK_TYPES:
-        return Detection(decision="answer", qtype=answer)
+        source = payload.get("source")
+        return Detection(
+            decision="answer",
+            qtype=answer,
+            requires_project_context=source == "project"
+            if source in ("regular", "project")
+            else None,
+        )
     return Detection(decision="wait" if answer == "wait" else "none", qtype="other")
 
 
@@ -70,7 +76,12 @@ def detection_from(answers: Sequence[Mapping[str, Any]], mode: str) -> tuple[Det
     if mode in prompts.GROUP_MODES:
         allowed |= set(prompts.WORK_TYPES)
     return (
-        Detection("answer", qtype if qtype in allowed else "other", depth=got["depth"]),
+        Detection(
+            "answer",
+            qtype if qtype in allowed else "other",
+            depth=got["depth"],
+            requires_project_context=got["requires_project_context"],
+        ),
         got["confidence"],
     )
 
@@ -163,6 +174,7 @@ class Detector:
             "decision": detection.decision,
             "type": detection.qtype,
             "depth": detection.depth,
+            "requires_project_context": detection.requires_project_context,
             "latency_ms": detection.latency_ms,
             "cached": cached,
         }
@@ -197,8 +209,8 @@ class Detector:
         self, utterance: str, transcript: str, mode: str = "interview", turns: str = ""
     ) -> Detection:
         key = text_hash(utterance)
-        # The call type and the turn-taking block are part of the prompt.
-        cache_key = f"{self.spoken_language}:{mode}:{turns}:{key}"
+        # Identical follow-ups can ask about completely different sources as the meeting moves on.
+        cache_key = f"{self.spoken_language}:{mode}:{turns}:{text_hash(transcript)}:{key}"
         if (hit := self.cache.get(cache_key)) is not None:
             result = replace(hit, latency_ms=0)
             self._report(utterance, key, result, None, cached=True)
@@ -354,4 +366,4 @@ async def named_or_model(call: "asyncio.Future[Detection]", grace_s: float) -> D
         call.add_done_callback(_running.discard)
     ms = int((time.monotonic() - started) * 1000)
     log.info("detector: addressed by name, shown as respond after %d ms", ms)
-    return replace(NAMED, latency_ms=ms)
+    return replace(NAMED, latency_ms=ms, pending_source=call if not call.done() else None)

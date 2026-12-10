@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { WorkspaceRequestScope } from "./api";
 import { AgentIcon } from "./AgentIcon";
 import { ProjectChatEvidence } from "./ProjectChatEvidence";
+import { meetingAnswerParts, ProjectMeetingAnswer } from "./ProjectMeetingAnswer";
 import type { ChatDestination } from "./ProjectChatStorage";
 import { deleteProjectChat, listProjectChats, readProjectChat, type LocalChatGroup, type SavedProjectTurn } from "./localProjectChat";
 import { SessionRecordings } from "./SessionRecordings";
@@ -87,7 +88,8 @@ function ProjectChatRecording({ workspaceScope, sessionId, destination, standalo
         <p dir="auto" className="saved-chat-question">{turn.question}</p>
         <div className="saved-chat-agent"><AgentIcon id={turn.agent === "Claude Code" ? "claude" : turn.agent === "Codex" ? "codex" : undefined} size={16} />
           <strong>{turn.agent}</strong><span>{[turn.project, turn.model, turn.effort].filter(Boolean).join(" · ")}</span></div>
-        {turn.answer && <p dir="auto" className="saved-chat-answer">{turn.answer}</p>}
+        {turn.answer && (standalone ? <p dir="auto" className="saved-chat-answer">{turn.answer}</p> :
+          <ProjectMeetingAnswer parts={meetingAnswerParts(turn.answer)} />)}
         {turn.status !== "completed" && <small className="saved-chat-status">{turn.answer ? "Partial answer · " : ""}{statusLabels[turn.status]}</small>}
         {turn.error && <p dir="auto" className="saved-chat-error">{turn.error}</p>}
         {destination === "server" && turn.status === "completed" && turn.answer && <div>

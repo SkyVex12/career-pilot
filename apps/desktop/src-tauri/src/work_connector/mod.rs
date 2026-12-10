@@ -8,6 +8,7 @@ pub(crate) mod direct;
 mod flow_test;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod mac_store;
+mod meeting_context;
 mod pairing;
 mod project_files;
 mod project_history;

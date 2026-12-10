@@ -61,7 +61,14 @@ async fn codex_cli_combines_project_and_read_only_work_tools() {
     let cli = PathBuf::from(std::env::var_os("CORUBY_TEST_CODEX_BINARY").unwrap());
     let root =
         PathBuf::from(std::env::var_os("CORUBY_TEST_PROJECT_DIRECTORY").unwrap()).canonicalize().unwrap();
-    let server = super::workspace_tools::server(&root).unwrap();
+    let mut server = super::workspace_tools::server(&root).unwrap();
+    let discussion = format!(
+        "Opening. {} Earlier decision: Cerulean-49. {} Closing.",
+        "a".repeat(8000),
+        "b".repeat(52_000)
+    );
+    let reader = super::meeting_context::LiveReader::for_overflow(Some(&discussion)).await.unwrap().unwrap();
+    let _lease = server.bind_access(&Default::default(), Some(reader.path())).unwrap().unwrap();
     let settings = AgentSettings { model: Some("gpt-6.2-sol".into()), effort: None };
     let (updates, _) = watch::channel(super::usage::Progress::default());
     let count = Arc::new(AtomicUsize::new(0));
@@ -75,7 +82,12 @@ async fn codex_cli_combines_project_and_read_only_work_tools() {
     let run = super::stream::codex(
         &cli,
         &root,
-        async { Ok("Find both fixture values.".into()) },
+        async {
+            Ok(format!(
+                "Find the project and meeting evidence. {}",
+                super::meeting_context::preview(&discussion)
+            ))
+        },
         &settings,
         &updates,
         &server,
@@ -101,6 +113,7 @@ async fn codex_sends_the_compacted_conversation_once_over_app_server_or_exec_std
     let current = "Show me that connector.";
     let request: AgentQuestion = serde_json::from_value(json!({
         "question":current, "context_summary":summary, "history":recent,
+        "meeting_context":"Alex: We are discussing the AWS rollout.",
         "model":"gpt-6.2-sol", "effort":"low"
     }))
     .unwrap();
@@ -208,6 +221,7 @@ console.log(JSON.stringify({type:'turn.completed'}));
         let (_, input) = received.split_once('\n').unwrap();
         let input: Value = serde_json::from_str(input).unwrap();
         assert_eq!(input["context_summary"], summary);
+        assert_eq!(input["meeting_context"], "Alex: We are discussing the AWS rollout.");
         assert_eq!(input["conversation"], recent);
         assert_eq!(input["question"], current);
         assert_eq!(input["project_excerpts"][0]["path"], "aws.ts");

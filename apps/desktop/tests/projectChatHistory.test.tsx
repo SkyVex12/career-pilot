@@ -254,12 +254,16 @@ it("defaults new traffic to device storage and enables server recording only thr
 
 it("reviews the saved meeting chat beside Recordings even when the session document is offline", async () => {
   const user = userEvent.setup();
-  ipc.handle("project_chat_list", () => [saved]);
+  ipc.handle("project_chat_list", () => [{ ...saved, answer: "Short answer: " + saved.answer + "\n\n### Evidence\nSee the retention policy." }]);
   ipc.api("GET", /^\/sessions\//, () => { throw Error("Offline"); });
   render(<ToastProvider><SessionDetail sessionId={recording} workspaceScope={scope} /></ToastProvider>);
   expect(screen.getByRole("tab", { name: "Recordings" })).toBeVisible();
   await user.click(screen.getByRole("tab", {name:"Project AI chat"}));
   expect(await screen.findByText(saved.answer!)).toBeVisible();
+  const evidence = screen.getByText("Supporting evidence");
+  expect(evidence.closest("details")!.open).toBe(false);
+  await user.click(evidence);
+  expect(screen.getByText("See the retention policy.")).toBeVisible();
   expect(screen.getByRole("radio",{name:"On this device"})).toBeChecked();
   expect(ipc.apiCalls().some(c=>c.path.startsWith("/project-chat-history"))).toBe(false);
 });

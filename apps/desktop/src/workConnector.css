@@ -140,6 +140,11 @@ html[data-window="overlay"] .ov .project-chat-panel.is-overlay :is(.project-chat
 .project-chat-body .code-block { margin: 7px 0; max-width: 100%; overflow: hidden; }
 .project-chat-body .code-block pre { max-width: 100%; overflow-x: auto; }
 .project-chat-body p code { padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, var(--chat-ink) 10%, transparent); }
+.project-meeting-answer { min-width: 0; overflow-wrap: anywhere; }
+.project-meeting-reply { font-size: var(--fs-fast, var(--text-md)); line-height: 1.5; }
+.project-meeting-evidence { margin-block-start: 8px; font-size: var(--text-sm); }
+.project-meeting-evidence > summary { width: fit-content; cursor: pointer; color: var(--chat-muted, var(--text-2)); font-size: var(--text-xs); }
+.project-meeting-evidence[open] > summary { margin-block-end: 6px; }
 .project-chat-sources { color: var(--chat-muted); font-size: var(--text-xs); }
 .project-chat-sources summary { cursor: pointer; width: fit-content; }
 .project-chat-sources ul { margin: 4px 0 0; padding-inline-start: 18px; }

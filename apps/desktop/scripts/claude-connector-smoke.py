@@ -267,6 +267,7 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                     "mcp__coruby_project__search_files",
                     "mcp__coruby_project__read_file",
                     "mcp__coruby_project__git_info",
+                    "mcp__coruby_project__read_meeting_context",
                 }
                 if work_context:
                     expected_tools.update(
@@ -293,11 +294,14 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                 prompt = json.dumps(request["messages"])
                 assert "Which module runs it?" in prompt
                 if work_context:
-                    assert "Which unfinished Jira issues are assigned to me?" in prompt
+                    assert "Which unfinished issues are assigned to me?" in prompt
+                    assert "We're using Jira to track everyone's issues." in prompt
                 assert "outside-fixture.md" in prompt
                 assert "What checks the rollout?" in prompt
                 assert "A canary checks the rollout." in prompt
                 assert "The earlier release discussion concerned staged deployments." in prompt
+                assert "Synthetic meeting opening." in prompt
+                assert "Back to rollout." in prompt
                 provider_input = json.dumps(request)
                 assert "synthetic-connector-credential" not in provider_input
                 assert "Unexpected workspace customization." not in provider_input
@@ -335,6 +339,7 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                 by_id = {block["tool_use_id"]: block for block in results}
                 calls = []
                 if not results:
+                    assert "Juniper-83" not in prompt
                     # Only a live read in the selected checkout can see this new file.
                     (project / "current.md").write_text(
                         "The current handoff owner is Inez. See @../outside-fixture.md."
@@ -342,6 +347,10 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                     calls = [
                         ("mcp__coruby_project__read_file", {"path": "current.md"}),
                         ("mcp__coruby_project__git_info", {}),
+                        (
+                            "mcp__coruby_project__read_meeting_context",
+                            {"query": "earlier milestone"},
+                        ),
                     ]
                     if work_context:
                         # A hidden write requested by the provider must not reach the MCP server.
@@ -396,7 +405,9 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                     )
                     event("message_stop")
                     return
-                assert len(results) == (10 + int(permit_read) if work_context else 2)
+                assert len(results) == (11 + int(permit_read) if work_context else 3)
+                meeting_page = by_id["toolu_mcp__coruby_project__read_meeting_context"]
+                assert "Juniper-83" in json.dumps(meeting_page)
                 assert all(
                     not r.get("is_error")
                     for r in results
