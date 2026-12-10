@@ -298,11 +298,11 @@ export function LiveAnswerReading({ session, hotkeys }: { session: SessionView; 
   };
   const hint = !reader.enabled ? "Hear new answers in your earbuds."
     : !status ? "Checking your audio output…"
-    : !status.isolated && status.output_id ? "Waiting for private playback on your earbuds. Meeting transcription continues."
+    : !status.isolated && status.output_id ? "Waiting for private playback. Reading will resume automatically on your earbuds."
     : !status.isolated || !status.output_id ? status.reason || unavailable.reason
     : reader.voices === null ? "Loading device voices…"
     : !reader.voice ? reader.voices.length ? "Choose a voice to read answers aloud." : "Install a device voice to read answers aloud."
-    : !reader.playbackOutput ? "Waiting for your earbuds. To use this output, turn reading off and on." : undefined;
+    : !reader.playbackOutput ? "Waiting for the earbuds you confirmed. Reconnect them to resume reading." : undefined;
   const shortcutHint = (label: string, action: ReadingHotkey) =>
     [label, prettyKey(hotkeys[action] || "")].filter(Boolean).join(" · ");
   const slowerKey = prettyKey(hotkeys.read_speed_down || "");

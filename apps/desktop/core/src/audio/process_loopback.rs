@@ -161,17 +161,19 @@ pub(super) struct ProcessCapture {
 
 pub(super) fn can_retry(error: &windows_core::Error) -> bool {
     error.code() == windows::Win32::Foundation::ERROR_RETRY.to_hresult()
+        || error.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult()
         || matches!(error.code(), AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED)
 }
 
 /// Metadata-only check while ordinary endpoint transcription continues. Opening
 /// actual capture streams is reserved for a successful recovery.
-pub(super) fn can_isolate(output: &str) -> bool {
+pub(super) fn can_isolate(output: &str, isolation: &Isolation) -> bool {
     std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<bool> {
                 unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
                 let _apartment = Apartment;
+                endpoint::check_connected(output, isolation)?;
                 let mut routes = application::ProcessRoutes::new(output)?;
                 let stable = routes.safety_epoch();
                 if !routes.sole_output()? {
@@ -216,6 +218,7 @@ impl ProcessCapture {
         let setup = (|| -> Result<_> {
             unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
             let apartment = Apartment;
+            endpoint::check_connected(&output_id, &isolation)?;
             let mix = mix::MeetingMix::open(&output_id)?;
             let watch = endpoint::Watch::start(output_id.clone(), follows_default, isolation.clone())?;
             Ok((apartment, mix, watch))
@@ -231,10 +234,15 @@ impl ProcessCapture {
             return;
         }
         loop {
+            if isolation.needs_fallback() {
+                break;
+            }
             if let Err(error) = mix.poll(&tx) {
-                // The owner closes every player before restoring ordinary endpoint capture.
-                let retry_output = can_retry(&error).then_some(output_id);
-                isolation.capture_failed_with_retry(error.message(), retry_output);
+                // This endpoint already supported isolation. Drivers can return different
+                // errors for the same unplug, so retain its identity once it has worked.
+                if !isolation.needs_fallback() {
+                    isolation.capture_failed_with_retry(error.message(), Some(output_id));
+                }
                 break;
             }
             if !matches!(

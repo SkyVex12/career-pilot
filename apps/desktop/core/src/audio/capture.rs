@@ -6,6 +6,8 @@
 //! Each callback averages the device's channels and resamples to 16 kHz before handing the
 //! audio on, so the audio thread only sees 16 kHz mono.
 
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -42,11 +44,15 @@ fn info(device: &Device, default_id: Option<&str>) -> Option<DeviceInfo> {
 /// Check the original endpoint before replacing ordinary transcription after a temporary
 /// routing conflict. A change of the default device must never rearm playback on speakers.
 #[cfg(windows)]
-pub fn can_restore_playback(selected: Option<&str>, expected: &str) -> bool {
-    find(selected, true, true)
-        .ok()
-        .and_then(|device| device.id().ok())
-        .is_some_and(|id| id.to_string() == expected && process_loopback::can_isolate(expected))
+pub fn can_restore_playback(selected: Option<&str>, expected: &str, isolation: &Isolation) -> bool {
+    let resolved =
+        find(selected, true, true).ok().and_then(|device| device.id().ok()).map(|id| id.to_string());
+    can_reopen_original(resolved.as_deref(), expected, || process_loopback::can_isolate(expected, isolation))
+}
+
+#[cfg(windows)]
+fn can_reopen_original(resolved: Option<&str>, expected: &str, verify: impl FnOnce() -> bool) -> bool {
+    resolved == Some(expected) && verify()
 }
 
 /// Microphones.
@@ -95,19 +101,35 @@ pub fn resolve(id: Option<&str>, output: bool) -> Option<String> {
     find(id, output, false).ok().and_then(|d| d.id().ok()).map(|i| i.to_string())
 }
 
+struct DeviceStream {
+    _stream: Stream,
+    #[cfg(windows)]
+    id: String,
+    #[cfg(windows)]
+    failed: Arc<AtomicBool>,
+}
+
 fn open(
     device: &Device,
     loopback: bool,
     tx: SyncSender<Packet>,
     errors: Arc<Mutex<Option<String>>>,
-) -> Result<Stream, CaptureError> {
+) -> Result<DeviceStream, CaptureError> {
     let dev_err = |e: cpal::Error| CaptureError::Device(e.to_string());
+    #[cfg(windows)]
+    let id = device.id().map_err(dev_err)?.to_string();
     let supported = if loopback { device.default_output_config() } else { device.default_input_config() }
         .map_err(dev_err)?;
     let config = supported.config();
     let mut resampler = Resampler::new(config.sample_rate, config.channels, SAMPLE_RATE);
     let wrap = move |mono: Vec<f32>| if loopback { Packet::Them(mono) } else { Packet::Me(mono) };
+    #[cfg(windows)]
+    let failed = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let callback_failed = failed.clone();
     let on_error = move |e: cpal::Error| {
+        #[cfg(windows)]
+        callback_failed.store(true, Ordering::Release);
         tracing::warn!("audio stream error: {e}");
         if let Ok(mut slot) = errors.lock() {
             *slot = Some(e.to_string());
@@ -156,7 +178,13 @@ fn open(
     }
     .map_err(dev_err)?;
     stream.play().map_err(dev_err)?;
-    Ok(stream)
+    Ok(DeviceStream {
+        _stream: stream,
+        #[cfg(windows)]
+        id,
+        #[cfg(windows)]
+        failed,
+    })
 }
 
 /// The two capture streams. cpal streams are not `Send` on every platform, so they live on a
@@ -204,8 +232,12 @@ impl DeviceSource {
     }
 
     /// Recovery after the owner has closed every player. Remain on the selected endpoint.
-    pub fn ordinary_live(mic_id: Option<String>, output_id: Option<String>) -> Self {
-        Self { ordinary_live: true, ..Self::new(mic_id, output_id) }
+    pub fn ordinary_live(
+        mic_id: Option<String>,
+        output_id: Option<String>,
+        changed_output: Option<bool>,
+    ) -> Self {
+        Self { ordinary_live: true, changed_output, ..Self::new(mic_id, output_id) }
     }
 
     /// A live selection must open the chosen endpoint or leave the current capture in place.
@@ -217,13 +249,34 @@ impl DeviceSource {
 // Each variant owns its stream until the source is stopped or switched.
 enum CallOutput {
     Endpoint {
-        _stream: Stream,
+        _stream: Option<DeviceStream>,
     },
     #[cfg(windows)]
     Process {
         _stream: process_loopback::ProcessCapture,
     },
-    Disconnected,
+}
+
+#[cfg(windows)]
+fn refresh_device(
+    stream: &mut Option<DeviceStream>,
+    selected: Option<&str>,
+    output: bool,
+    tx: &SyncSender<Packet>,
+    errors: &Arc<Mutex<Option<String>>>,
+) {
+    let device = find(selected, output, true).ok();
+    let resolved = device.as_ref().and_then(|d| d.id().ok()).map(|id| id.to_string());
+    if let Some(current) = stream
+        && Some(&current.id) == resolved.as_ref()
+        && !current.failed.load(Ordering::Acquire)
+    {
+        return;
+    }
+    // Drop the previous device before opening its replacement. An absent explicit
+    // selection leaves just this channel silent until that same device returns.
+    drop(stream.take());
+    *stream = device.and_then(|device| open(&device, output, tx.clone(), errors.clone()).ok());
 }
 
 fn open_call_output(
@@ -275,18 +328,39 @@ fn open_call_output(
     }
     let device = match device {
         Ok(device) => device,
-        Err(reason) if hosted && selected.is_some() => {
+        Err(reason) if hosted && (selected.is_some() || cfg!(windows)) => {
             if let Some(isolation) = live {
-                isolation.unavailable(
-                    "The selected call output is disconnected. Choose an available output in Live audio.",
+                isolation.unavailable_with_retry(
+                    "The selected call output is disconnected. Waiting for it to return.",
+                    selected.map(str::to_owned),
                 );
             }
             tracing::warn!("selected call output unavailable: {reason}");
-            return Ok(CallOutput::Disconnected);
+            return Ok(CallOutput::Endpoint { _stream: None });
         }
         Err(reason) => return Err(reason),
     };
-    open(&device, true, tx, errors).map(|stream| CallOutput::Endpoint { _stream: stream })
+    match open(&device, true, tx, errors) {
+        Err(reason) if cfg!(windows) && hosted && changed != Some(true) => {
+            tracing::warn!("meeting output is unavailable: {reason}");
+            Ok(CallOutput::Endpoint { _stream: None })
+        }
+        result => result.map(|stream| CallOutput::Endpoint { _stream: Some(stream) }),
+    }
+}
+
+fn microphone_for_call<T>(
+    opened: Result<T, CaptureError>,
+    monitor_devices: bool,
+    changed_output: Option<bool>,
+) -> Result<Option<T>, CaptureError> {
+    match opened {
+        Err(reason) if monitor_devices && changed_output != Some(false) => {
+            tracing::warn!("meeting microphone is unavailable: {reason}");
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
 }
 
 impl AudioSource for DeviceSource {
@@ -296,28 +370,46 @@ impl AudioSource for DeviceSource {
         let changed_output = self.changed_output;
         let live = self.live.clone();
         let ordinary_live = self.ordinary_live;
+        let monitor_live = cfg!(windows) && (live.is_some() || ordinary_live);
         let (ready_tx, ready_rx) = sync_channel::<Result<(), CaptureError>>(1);
         let (stop_tx, stop_rx) = sync_channel::<()>(1);
         let handle = std::thread::Builder::new()
             .name("copilot-capture".into())
             .spawn(move || {
                 let streams = (|| {
-                    let mic = find(mic_id.as_deref(), false, changed_output == Some(false))?;
-                    let me = open(&mic, false, tx.clone(), errors.clone())?;
+                    let mic = find(mic_id.as_deref(), false, monitor_live || changed_output == Some(false))
+                        .and_then(|device| open(&device, false, tx.clone(), errors.clone()));
+                    let me = microphone_for_call(mic, monitor_live, changed_output)?;
                     let them = open_call_output(
                         output_id.as_deref(),
                         expected_output.as_deref(),
                         changed_output,
                         live,
                         ordinary_live,
-                        tx,
-                        errors,
+                        tx.clone(),
+                        errors.clone(),
                     )?;
                     Ok::<_, CaptureError>((them, me))
                 })();
                 match streams {
                     Ok(streams) => {
                         let _ = ready_tx.send(Ok(()));
+                        #[cfg(windows)]
+                        if monitor_live {
+                            use std::sync::mpsc::RecvTimeoutError;
+                            use std::time::Duration;
+                            let (mut them, mut me) = streams;
+                            while matches!(
+                                stop_rx.recv_timeout(Duration::from_millis(200)),
+                                Err(RecvTimeoutError::Timeout)
+                            ) {
+                                refresh_device(&mut me, mic_id.as_deref(), false, &tx, &errors);
+                                if let CallOutput::Endpoint { _stream: stream } = &mut them {
+                                    refresh_device(stream, output_id.as_deref(), true, &tx, &errors);
+                                }
+                            }
+                            return;
+                        }
                         let _ = stop_rx.recv();
                         drop(streams);
                     }
@@ -385,4 +477,33 @@ pub fn play_tone(output_id: Option<&str>) -> Result<(), CaptureError> {
     std::thread::sleep(std::time::Duration::from_millis(u64::from(super::check::TONE_MS) + 150));
     drop(stream);
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod recovery_tests {
+    use super::{CaptureError, can_reopen_original, microphone_for_call};
+
+    #[test]
+    fn unplugging_the_headset_mic_keeps_the_independent_interviewer_channel_available() {
+        let missing = || Err::<(), _>(CaptureError::NoDevice("microphone"));
+        assert!(microphone_for_call(missing(), true, None).unwrap().is_none());
+        assert!(microphone_for_call(missing(), true, Some(true)).unwrap().is_none());
+        assert!(
+            microphone_for_call(missing(), true, Some(false)).is_err(),
+            "a manual mic edit must be validated"
+        );
+        assert!(
+            microphone_for_call(missing(), false, None).is_err(),
+            "the pre-call audio check still reports a missing mic"
+        );
+    }
+
+    #[test]
+    fn unplugging_and_reconnecting_never_rearms_an_interim_default() {
+        for current in [None, Some("speakers")] {
+            assert!(!can_reopen_original(current, "headset", || panic!("unexpected isolation probe")));
+        }
+        assert!(!can_reopen_original(Some("headset"), "headset", || false));
+        assert!(can_reopen_original(Some("headset"), "headset", || true));
+    }
 }

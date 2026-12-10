@@ -49,14 +49,17 @@ fn connected_pins(pins: &[Pin]) -> Result<Vec<u32>> {
         .map(|(index, _)| index as u32)
         .collect();
     if indices.is_empty() && pins.iter().any(|p| p.jack && p.sensed) {
-        return Err(Error::new(E_FAIL, "Plug your earbuds into the selected audio jack."));
+        return Err(Error::new(
+            windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED,
+            "Plug your earbuds into the selected audio jack.",
+        ));
     }
     Ok(indices)
 }
 
 pub(super) struct JackWatch {
     descriptions: IKsJackDescription,
-    pins: Vec<u32>,
+    pub(super) pins: Vec<u32>,
 }
 
 impl JackWatch {
@@ -130,7 +133,8 @@ mod tests {
     fn only_original_connected_jacks_are_monitored() {
         assert!(connected_pins(&[Pin::default()]).unwrap().is_empty());
         let sensed = |connected| Pin { jack: true, sensed: true, connected, ..Pin::default() };
-        assert!(connected_pins(&[sensed(false)]).is_err());
+        let unplugged = connected_pins(&[sensed(false)]).unwrap_err();
+        assert_eq!(unplugged.code(), windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED);
         assert_eq!(connected_pins(&[sensed(false), sensed(true)]).unwrap(), vec![1]);
     }
 }

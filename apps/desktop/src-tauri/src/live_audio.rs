@@ -188,7 +188,13 @@ impl LiveAudio {
         if call.ended || !engine.captures_audio() {
             return Err("Meeting audio capture is off.".into());
         }
-        let isolation = Isolation::default();
+        #[cfg(windows)]
+        let waiting_output = (changed_output == Some(false)).then(|| call.isolation.retry_output()).flatten();
+        let isolation = if changed_output == Some(false) || _expected_output.is_some() {
+            call.isolation.for_same_output()
+        } else {
+            Isolation::default()
+        };
         // In a mic-only session ScreenCaptureKit is never opened. Keep helper playback on its
         // ordinary selected device, and validate a change before saving the preference.
         #[cfg(target_os = "macos")]
@@ -207,7 +213,21 @@ impl LiveAudio {
             isolation.clone(),
         );
         #[cfg(windows)]
-        let source = source.require_output(_expected_output);
+        let source = if let Some(output) = waiting_output {
+            // Changing microphones while the default is on interim speakers is not
+            // an output selection. Resume only on the earbuds approved for this call.
+            isolation.unavailable_with_retry(
+                call.isolation.status().err().unwrap_or_else(|| "Waiting for the original output.".into()),
+                Some(output),
+            );
+            DeviceSource::ordinary_live(
+                settings.mic_device.clone(),
+                settings.output_device.clone(),
+                changed_output,
+            )
+        } else {
+            source.require_output(_expected_output)
+        };
         let previous_helper = call
             .helper
             .as_ref()
@@ -280,13 +300,14 @@ impl LiveAudio {
                         // On Windows an absent explicit endpoint must never fall through
                         // to audio from a different device, including during recovery.
                         #[cfg(windows)]
-                        let source = DeviceSource::ordinary_live(settings.mic_device, settings.output_device);
+                        let source =
+                            DeviceSource::ordinary_live(settings.mic_device, settings.output_device, None);
                         #[cfg(not(windows))]
                         let source = DeviceSource::new(settings.mic_device, settings.output_device);
                         match engine.reconfigure_audio(Some(Box::new(source)), None) {
                             Ok(()) => {
                                 let retry_output = call.isolation.retry_output();
-                                call.isolation = Isolation::default();
+                                call.isolation = call.isolation.for_same_output();
                                 call.isolation.unavailable_with_retry(
                                     format!("{reason} Using ordinary meeting transcription."),
                                     retry_output,
@@ -315,6 +336,7 @@ impl LiveAudio {
                         && copilot_client::audio::capture::can_restore_playback(
                             settings.output_device.as_deref(),
                             &output,
+                            &route,
                         )
                         && let Err(e) = self.switch(&engine, &settings, None, Some(&output))
                     {

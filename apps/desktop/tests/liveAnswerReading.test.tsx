@@ -285,7 +285,7 @@ describe("the live host's read-aloud controls", () => {
     expect(toggle).toBeChecked();
     await c.send(c.question("one"), c.chunk("one", "Private answer.", 0), c.done("one", 1));
     expect(c.speak()).toHaveLength(0);
-    expect(panel.getByText(/Waiting for your earbuds/)).toBeVisible();
+    expect(panel.getByText(/Reconnect them to resume reading/)).toBeVisible();
     device = { id: "earbuds", call: true, private: true };
     await c.changeRoute(ready);
     await waitFor(() => expect(c.speak().map(item => item.outputId)).toEqual(["earbuds"]));

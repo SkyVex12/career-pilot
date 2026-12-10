@@ -16,6 +16,8 @@ struct State {
     capture_failed: bool,
     retry_output: Option<String>,
     revision: u64,
+    #[cfg(windows)]
+    sensed_jacks: Option<Vec<u32>>,
 }
 
 impl Default for Isolation {
@@ -26,6 +28,8 @@ impl Default for Isolation {
                 capture_failed: false,
                 retry_output: None,
                 revision: 0,
+                #[cfg(windows)]
+                sensed_jacks: None,
             }),
             changed: Condvar::new(),
         }))
@@ -33,6 +37,22 @@ impl Default for Isolation {
 }
 
 impl Isolation {
+    /// A fresh capture must verify its own route. When reopening the same physical
+    /// endpoint, also carry forward the connectors that were actually plugged in.
+    pub fn for_same_output(&self) -> Self {
+        let next = Self::default();
+        #[cfg(windows)]
+        {
+            let pins = self.0.state.lock().unwrap().sensed_jacks.clone();
+            next.0.state.lock().unwrap().sensed_jacks = pins;
+        }
+        next
+    }
+
+    #[cfg(windows)]
+    pub(super) fn verify_jacks(&self, pins: &[u32]) -> bool {
+        self.0.state.lock().unwrap().sensed_jacks.get_or_insert_with(|| pins.to_vec()) == pins
+    }
     pub fn ready(&self, output_id: String) {
         self.update_route(Ok(output_id), None);
     }
@@ -103,12 +123,26 @@ impl Isolation {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
-    fn only_temporary_route_conflicts_can_rearm_the_original_output() {
+    fn a_shared_endpoint_must_reconnect_its_original_physical_jacks() {
+        let initial = Isolation::default();
+        assert!(initial.verify_jacks(&[1, 2]));
+        initial.ready("headphones".into());
+        let retry = initial.for_same_output();
+        assert!(retry.status().is_err());
+        assert!(!retry.verify_jacks(&[2]));
+        assert!(!retry.verify_jacks(&[0, 1]));
+        assert!(!retry.verify_jacks(&[]));
+        assert!(retry.verify_jacks(&[1, 2]));
+    }
+
+    #[test]
+    fn only_the_remembered_output_may_be_retried_on_a_new_capture() {
         let route = Isolation::default();
         route.unavailable_with_retry("Another app is changing its output.", Some("earbuds".to_owned()));
         assert_eq!(route.retry_output().as_deref(), Some("earbuds"));
-        route.unavailable("The earbuds disconnected.");
+        route.unavailable("This call ended.");
         assert!(route.retry_output().is_none());
         route.capture_failed_with_retry("One app is using two outputs.", Some("earbuds".to_owned()));
         route.ready("speakers".to_owned());

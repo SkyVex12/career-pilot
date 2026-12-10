@@ -404,7 +404,7 @@ impl ProcessRoutes {
             return Err(Error::new(ERROR_RETRY.to_hresult(), SOURCE_CHANGED));
         }
         if !active.contains_key(&self.selected_id) {
-            return Err(Error::new(E_FAIL, OUTPUT_GONE));
+            return Err(Error::new(AUDCLNT_E_DEVICE_INVALIDATED, OUTPUT_GONE));
         }
         if self.topology == Some(topology) {
             return Ok(());
@@ -799,15 +799,17 @@ mod tests {
             |pass| {
                 if pass == 0 {
                     topology.set(1);
-                    return Err(Error::new(E_FAIL, OUTPUT_GONE));
+                    return Err(Error::new(AUDCLNT_E_DEVICE_INVALIDATED, OUTPUT_GONE));
                 }
                 Ok(pass)
             },
         );
         assert_eq!(result.unwrap(), 1);
-        let absent =
-            read_while_stable(|| topology.get(), |_| -> Result<()> { Err(Error::new(E_FAIL, OUTPUT_GONE)) });
-        assert_eq!(absent.unwrap_err().code(), E_FAIL);
+        let absent = read_while_stable(
+            || topology.get(),
+            |_| -> Result<()> { Err(Error::new(AUDCLNT_E_DEVICE_INVALIDATED, OUTPUT_GONE)) },
+        );
+        assert!(super::super::can_retry(&absent.unwrap_err()));
     }
 
     #[test]
