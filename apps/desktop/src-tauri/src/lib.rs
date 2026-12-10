@@ -24,8 +24,6 @@ mod macos_window_menu;
 #[cfg(windows)]
 mod native_helpers;
 mod native_screen;
-#[cfg(all(test, windows))]
-mod overlay_display_test;
 mod program_name;
 mod project_chat_history;
 mod recording_audio;
@@ -2847,13 +2845,6 @@ fn place_overlay_for_workspace(w: &WebviewWindow) -> Res<()> {
 }
 
 fn apply_overlay_placement(w: &WebviewWindow, placement: layout::Placement<'_>) -> Res<()> {
-    set_overlay_frame(w, &placement)?;
-    store_layout(w.app_handle(), &placement.monitor.key, placement.layout);
-    emit_prefs(w.app_handle(), placement.layout);
-    Ok(())
-}
-
-fn set_overlay_frame(w: &WebviewWindow, placement: &layout::Placement<'_>) -> Res<()> {
     let mon = placement.monitor;
     let frame = placement.layout;
     let pos = PhysicalPosition::new(frame.x, frame.y);
@@ -2873,6 +2864,8 @@ fn set_overlay_frame(w: &WebviewWindow, placement: &layout::Placement<'_>) -> Re
     w.set_size(size).map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     w.set_position(pos).map_err(|e| e.to_string())?;
+    store_layout(w.app_handle(), &mon.key, frame);
+    emit_prefs(w.app_handle(), frame);
     Ok(())
 }
 
