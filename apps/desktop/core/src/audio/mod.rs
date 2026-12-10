@@ -8,6 +8,8 @@
 pub mod aec;
 #[cfg(not(target_os = "macos"))]
 pub mod capture;
+#[cfg(windows)]
+pub use capture::{remember_windows_launch_ancestry, windows_launch_predates_or_includes};
 #[cfg(target_os = "macos")]
 #[path = "capture_macos.rs"]
 pub mod capture;

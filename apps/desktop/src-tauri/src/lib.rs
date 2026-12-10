@@ -2911,8 +2911,15 @@ async fn quit_app(app: AppHandle) -> Res<()> {
     shutdown::quit(&app).await
 }
 
+#[cfg(windows)]
+mod windows_audio_launch;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if windows_audio_launch::prepare() {
+        return;
+    }
     #[cfg(not(mobile))]
     if work_connector::workspace_tools::run_if_requested() {
         return;

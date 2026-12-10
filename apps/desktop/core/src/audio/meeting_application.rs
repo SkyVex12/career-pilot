@@ -20,6 +20,9 @@ use windows_core::{BOOL, Error, GUID, Interface, PCWSTR, PWSTR, Ref, Result, imp
 
 use super::OwnedHandle;
 
+#[path = "windows_launch_ancestry.rs"]
+pub(super) mod ancestry;
+
 const AMBIGUOUS: &str = "A playback app is using more than one output. CoRuby can't isolate this audio.";
 const SHARED: &str = "Windows can't identify every app in a shared audio session.";
 const UNKNOWN: &str = "Windows can't separate an app playing on this output from CoRuby audio.";
@@ -401,7 +404,7 @@ impl ProcessRoutes {
             return Err(Error::new(ERROR_RETRY.to_hresult(), SOURCE_CHANGED));
         }
         if !active.contains_key(&self.selected_id) {
-            return Err(Error::new(E_FAIL, OUTPUT_GONE));
+            return Err(Error::new(AUDCLNT_E_DEVICE_INVALIDATED, OUTPUT_GONE));
         }
         if self.topology == Some(topology) {
             return Ok(());
@@ -693,7 +696,10 @@ fn select_processes(owners: &Owners) -> Result<BTreeMap<u32, SelectedProcess>> {
         if !pinned.contains_key(&pid) {
             continue;
         }
-        let relation = (tree.contains(own, pid), tree.contains(pid, own));
+        let ancestor = tree
+            .contains(pid, own)
+            .or_else(|| ancestry::current().contains_ancestor(pid, pinned[&pid].birth));
+        let relation = (tree.contains(own, pid), ancestor);
         match relation {
             (Some(true), _) => {
                 pinned.remove(&pid);
@@ -793,15 +799,17 @@ mod tests {
             |pass| {
                 if pass == 0 {
                     topology.set(1);
-                    return Err(Error::new(E_FAIL, OUTPUT_GONE));
+                    return Err(Error::new(AUDCLNT_E_DEVICE_INVALIDATED, OUTPUT_GONE));
                 }
                 Ok(pass)
             },
         );
         assert_eq!(result.unwrap(), 1);
-        let absent =
-            read_while_stable(|| topology.get(), |_| -> Result<()> { Err(Error::new(E_FAIL, OUTPUT_GONE)) });
-        assert_eq!(absent.unwrap_err().code(), E_FAIL);
+        let absent = read_while_stable(
+            || topology.get(),
+            |_| -> Result<()> { Err(Error::new(AUDCLNT_E_DEVICE_INVALIDATED, OUTPUT_GONE)) },
+        );
+        assert!(super::super::can_retry(&absent.unwrap_err()));
     }
 
     #[test]

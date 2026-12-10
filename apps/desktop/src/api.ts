@@ -269,7 +269,7 @@ export interface LiveAudioStatus {
   captures_audio?: boolean;
   isolated: boolean;
   reason: string | null;
-  /** Concrete native output, even when the call follows the system default. */
+  /** Concrete native output, including during a retry. Playback also requires isolated. */
   output_id: string | null;
 }
 

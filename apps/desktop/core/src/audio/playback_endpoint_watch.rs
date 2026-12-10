@@ -1,5 +1,6 @@
 //! Keep playback bound to the physical endpoint chosen at call start, including when the
-//! picker said "system default". Losing it revokes playback while process capture continues.
+//! picker said "system default". Losing it immediately revokes playback and preserves
+//! its exact identity for recovery.
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -35,8 +36,9 @@ impl RouteChanges {
         let mut lost = self.lost.lock().unwrap();
         if !*lost {
             *lost = true;
-            self.isolation.unavailable(
-                "The playback output changed or disconnected. Select your earbuds again in Live audio.",
+            self.isolation.capture_failed_with_retry(
+                "The playback output changed or disconnected. Waiting for the original output.",
+                Some(format!("wasapi:{}", self.endpoint)),
             );
         }
     }
@@ -116,6 +118,35 @@ struct Registration {
     enumerator: IMMDeviceEnumerator,
     changes: IMMNotificationClient,
     jack: Option<jack::JackWatch>,
+    output_id: String,
+}
+
+// Probe pin sensing as well as the endpoint's active bit. A shared analog output
+// can remain active on its built-in speakers while the original plug is absent.
+fn connected_jack(
+    enumerator: &IMMDeviceEnumerator,
+    id: &str,
+    isolation: &Isolation,
+) -> Result<Option<jack::JackWatch>> {
+    let endpoint = id.strip_prefix("wasapi:").ok_or(E_FAIL)?;
+    let device = unsafe { enumerator.GetDevice(&HSTRING::from(endpoint))? };
+    if unsafe { device.GetState()? } != DEVICE_STATE_ACTIVE {
+        return Err(windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED.into());
+    }
+    let jack = jack::JackWatch::discover(&device)?;
+    let pins = jack.as_ref().map_or(&[][..], |watch| watch.pins.as_slice());
+    if !isolation.verify_jacks(pins) {
+        return Err(windows_core::Error::new(
+            windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED,
+            "Waiting for the originally selected audio jack.",
+        ));
+    }
+    Ok(jack)
+}
+
+pub(super) fn check_connected(id: &str, isolation: &Isolation) -> Result<()> {
+    let enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    connected_jack(&enumerator, id, isolation).map(drop)
 }
 
 impl Registration {
@@ -134,15 +165,15 @@ impl Registration {
         unsafe {
             enumerator.RegisterEndpointNotificationCallback(&changes)?;
         }
-        let mut watch = Self { enumerator, changes, jack: None };
+        let mut watch = Self { enumerator, changes, jack: None, output_id: id.clone() };
         // Register first, then validate. A concurrent removal must win over this initial
-        // check and cannot be undone by an add/default change later in the session.
-        let device = unsafe { watch.enumerator.GetDevice(&HSTRING::from(endpoint))? };
-        watch.jack = jack::JackWatch::discover(&device)?;
-        if unsafe { device.GetState()? } != DEVICE_STATE_ACTIVE
-            || follows_default && super::super::resolve(None, true).as_ref() != Some(&id)
-        {
-            return Err(windows_core::Error::new(E_FAIL, "The selected playback device changed."));
+        // check. A later add/default notification cannot authorize this old capture.
+        watch.jack = connected_jack(&watch.enumerator, &id, &isolation)?;
+        if follows_default && super::super::resolve(None, true).as_ref() != Some(&id) {
+            return Err(windows_core::Error::new(
+                windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED,
+                "The selected playback device changed.",
+            ));
         }
         let disconnected = lost.lock().unwrap();
         if !*disconnected {
@@ -155,8 +186,9 @@ impl Registration {
         if let Some(jack) = self.jack.as_ref() {
             while matches!(stop.recv_timeout(Duration::from_millis(25)), Err(RecvTimeoutError::Timeout)) {
                 if !jack.still_connected() {
-                    isolation.unavailable(
-                        "The selected audio jack disconnected. Select your earbuds again in Live audio.",
+                    isolation.capture_failed_with_retry(
+                        "The selected audio jack disconnected. Waiting for the original output.",
+                        Some(self.output_id.clone()),
                     );
                     return;
                 }
@@ -193,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_endpoint_loss_revokes_playback_until_a_new_selection() {
+    fn selected_endpoint_loss_retries_only_the_original_endpoint() {
         let (isolation, listener) = listener(false);
         unsafe {
             listener.OnDefaultDeviceChanged(eRender, eConsole, w!("speakers")).unwrap();
@@ -202,7 +234,8 @@ mod tests {
             listener.OnDeviceStateChanged(w!("headset"), DEVICE_STATE_UNPLUGGED).unwrap();
             listener.OnDeviceAdded(w!("headset")).unwrap();
             assert!(isolation.status().is_err());
-            assert!(!isolation.needs_fallback(), "process capture stays isolated after unplug");
+            assert!(isolation.needs_fallback());
+            assert_eq!(isolation.retry_output().as_deref(), Some("wasapi:headset"));
         }
     }
 
@@ -215,6 +248,10 @@ mod tests {
             assert!(isolation.status().is_ok());
             listener.OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null()).unwrap();
             assert!(isolation.status().is_err());
+            listener.OnDefaultDeviceChanged(eRender, eConsole, w!("speakers")).unwrap();
+            listener.OnDefaultDeviceChanged(eRender, eConsole, w!("headset")).unwrap();
+            assert!(isolation.status().is_err(), "a notification alone cannot certify new capture");
+            assert_eq!(isolation.retry_output().as_deref(), Some("wasapi:headset"));
         }
     }
 

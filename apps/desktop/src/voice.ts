@@ -16,7 +16,7 @@ import { openHelperMixer, type HelperMixer } from "./helperPlayback";
 
 export type VoiceCmd =
   | { cmd: "outputs" }
-  | { cmd: "host_on"; sessionId: string; allowed: string[] }
+  | { cmd: "host_on"; sessionId: string; allowed: string[]; expectedOutput?: string }
   | { cmd: "host_off" }
   | { cmd: "host_mute"; on: boolean }
   | { cmd: "host_allowed"; identities: string[] }
@@ -78,11 +78,15 @@ export interface VoiceDeps {
   onDeviceChange(f: () => void, followDefault?: boolean): () => void;
 }
 
+class IsolationUnavailable extends Error {
+  constructor(readonly outputId: string | null, reason: string) { super(reason); }
+}
+
 export const browserDeps: VoiceDeps = {
   captureOutput: async (sessionId) => {
     const status = await api.liveAudioStatus(sessionId);
     if (status.captures_audio === false) return null;
-    if (!status.isolated || !status.output_id) throw new Error(status.reason || "Assistant audio needs playback isolation. Check Live audio.");
+    if (!status.isolated || !status.output_id) throw new IsolationUnavailable(status.output_id, status.reason || "Assistant audio needs playback isolation. Check Live audio.");
     return status.output_id;
   },
   openMixer: openHelperMixer,
@@ -158,7 +162,7 @@ export class VoiceController {
   }
 
   sessionChanged(sessionId: string | null) {
-    if (!sessionId || (this.status.host !== "off" && this.hostSessionId !== sessionId)) {
+    if (!sessionId || ((this.status.host !== "off" || this.status.waitingForIsolation) && this.hostSessionId !== sessionId)) {
       void this.stop(null);
     }
   }
@@ -172,7 +176,7 @@ export class VoiceController {
         case "outputs":
           return await this.outputs();
         case "host_on": {
-          const pending = this.hostOn(c.sessionId, c.allowed);
+          const pending = this.hostOn(c.sessionId, c.allowed, c.expectedOutput);
           operationEpoch = this.epoch;
           return await pending;
         }
@@ -180,9 +184,11 @@ export class VoiceController {
           return await this.stop(null);
         case "host_mute":
           this.set({ hostMuted: c.on });
+          if (c.on && this.status.waitingForIsolation) return await this.stop(null);
           return this.applyMutes();
         case "host_allowed":
           this.allowed = new Set(c.identities);
+          if (!this.allowed.size && this.status.waitingForIsolation) return await this.stop(null);
           return this.applyMutes();
         case "guest_on": {
           const pending = this.guestOn(c.seatId);
@@ -215,21 +221,32 @@ export class VoiceController {
     this.set({ outputs });
   }
 
-  private async hostOn(sessionId: string, allowed: string[]): Promise<void> {
+  private async hostOn(sessionId: string, allowed: string[], expectedOutput?: string): Promise<void> {
     if (this.room || this.status.host === "checking") return;
+    this.stopWatching?.();
+    this.stopWatching = null;
     const epoch = ++this.epoch;
     const current = () => epoch === this.epoch;
     const muted = this.hostSessionId === sessionId && this.status.hostMuted;
     this.hostSessionId = sessionId;
     this.allowed = new Set(allowed);
-    this.set({ host: "checking", hostMuted: muted, error: null, waitingForIsolation: false });
+    this.set({ host: "checking", hostMuted: muted, error: null, waitingForIsolation: Boolean(expectedOutput) });
     let nativeOutput: string | null;
     try { nativeOutput = await this.deps.captureOutput(sessionId); }
     catch (error) {
-      if (current()) this.set({ waitingForIsolation: true });
+      const output = expectedOutput ?? (error instanceof IsolationUnavailable ? error.outputId : null)
+        ?? (await this.deps.callOutput().catch(() => null))?.id;
+      if (current() && output) {
+        await this.waitForOutput(sessionId, output, error instanceof Error ? error.message : String(error), !expectedOutput);
+        return;
+      }
       throw error;
     }
     if (!current()) return;
+    if (expectedOutput && nativeOutput !== expectedOutput) {
+      await this.waitForOutput(sessionId, expectedOutput, "Waiting for the original audio output.", false);
+      return;
+    }
     const call = nativeOutput ? null : await this.deps.callOutput();
     if (!current()) return;
     const probe = nativeOutput ? null : this.deps.newAudio();
@@ -249,9 +266,23 @@ export class VoiceController {
     const grant = await this.deps.hostToken(sessionId);
     if (!current()) return;
     if (nativeOutput) {
-      const mixer = await this.deps.openMixer(sessionId, nativeOutput, () => {
-        if (current()) void this.stop("Assistant playback stopped. Check Live audio and try again.");
-      });
+      // The native mixer closes itself on failure. Rejoin only if the route failed.
+      const mixerFailed = async (reason: string) => {
+        if (!current()) return;
+        const output = await this.deps.captureOutput(sessionId).catch(() => null);
+        if (!current()) return;
+        if (output !== nativeOutput) return this.waitForOutput(sessionId, nativeOutput, "Waiting for your audio output.");
+        return this.stop(reason);
+      };
+      let mixer: HelperMixer;
+      try {
+        mixer = await this.deps.openMixer(sessionId, nativeOutput, () => {
+          void mixerFailed("Assistant playback stopped. Check Live audio and try again.");
+        });
+      } catch (error) {
+        await mixerFailed(error instanceof Error ? error.message : String(error));
+        return;
+      }
       if (!current()) { mixer.close(); return; }
       this.mixer = mixer;
       deviceId = nativeOutput;
@@ -272,14 +303,35 @@ export class VoiceController {
     this.stopWatching = this.deps.onDeviceChange(() => { if (current()) void this.watchDevice(); }, !nativeOutput && !canRoute);
     await room.connect(grant.url, grant.token, { autoSubscribe: true });
     if (this.room !== room || !current()) { await room.disconnect(); return; }
-    const outputReady = await this.hasCallOutput();
+    const outputReady = await this.hasCallOutput().catch(() => false);
     if (this.room !== room) return;
     if (!outputReady) {
-      await this.stop("The session's sound output changed. Check Session audio and try assistant audio again.");
+      await this.outputLost("The session's sound output changed. Check Session audio and try assistant audio again.");
       return;
     }
-    this.set({ host: "on", device: deviceId, error: null });
+    this.set({ host: "on", device: deviceId, error: null, waitingForIsolation: false });
     this.applyMutes();
+  }
+
+  private outputLost(reason: string): Promise<void> {
+    return this.mixer && this.hostSessionId && this.callOutputId
+      ? this.waitForOutput(this.hostSessionId, this.callOutputId, "Waiting for your audio output.") : this.stop(reason);
+  }
+
+  private async waitForOutput(sessionId: string, outputId: string, reason: string, checkNow = true) {
+    const stopped = this.stop(reason, true);
+    const epoch = this.epoch;
+    const retry = async () => {
+      await stopped;
+      if (this.epoch !== epoch) return;
+      const output = await this.deps.captureOutput(sessionId).catch(() => null);
+      if (this.epoch === epoch && output === outputId && this.allowed.size && !this.status.hostMuted) {
+        await this.handle({ cmd: "host_on", sessionId, allowed: [...this.allowed], expectedOutput: outputId });
+      }
+    };
+    this.stopWatching = this.deps.onDeviceChange(() => void retry(), true);
+    if (checkNow) void retry();
+    await stopped;
   }
 
   private async hasCallOutput(): Promise<boolean> {
@@ -298,7 +350,10 @@ export class VoiceController {
     this.elements.set(track, binding);
     const current = () => !!room && this.room === room && this.elements.get(track) === binding;
     try {
-      if (!(await this.hasCallOutput())) throw new Error("Session output changed");
+      if (!(await this.hasCallOutput().catch(() => false))) {
+        if (current()) await this.outputLost("The session's audio output changed.");
+        return;
+      }
       if (!current()) return;
       if (this.mixer) {
         this.muteTrack(track, binding);
@@ -363,9 +418,9 @@ export class VoiceController {
       const selected = await this.hasCallOutput();
       const available = selected && (this.mixer !== null || this.deviceId === "" ||
         (await this.deps.devices()).some((d) => d.kind === "audiooutput" && d.deviceId === this.deviceId));
-      if (!available && this.room === room) await this.stop("The session's audio output changed or disconnected. Try again to hear assistants on the selected output.");
+      if (!available && this.room === room) await this.outputLost("The session's audio output changed or disconnected. Try again to hear assistants on the selected output.");
     } catch {
-      if (this.room === room) await this.stop("Assistant audio could not check the session's output, so it stopped. Try again.");
+      if (this.room === room) await this.outputLost("Assistant audio could not check the session's output, so it stopped. Try again.");
     } finally {
       this.checkingDevice = false;
       if (this.checkAgain) {
@@ -407,7 +462,7 @@ export class VoiceController {
     await update;
   }
 
-  private async stop(error: string | null): Promise<void> {
+  private async stop(error: string | null, waitingForIsolation = false): Promise<void> {
     const room = this.room;
     this.epoch += 1;
     this.room = null;
@@ -418,7 +473,7 @@ export class VoiceController {
     for (const track of [...this.elements.keys()]) this.drop(track);
     this.mixer?.close();
     this.mixer = null;
-    this.set({ host: "off", device: null, guest: "off", talking: false, error });
+    this.set({ host: "off", device: null, guest: "off", talking: false, error, waitingForIsolation });
     if (room) await room.disconnect().catch(() => undefined);
   }
 }

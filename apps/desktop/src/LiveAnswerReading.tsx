@@ -37,7 +37,8 @@ function nextHotkeyRevision() {
 /** The overlay owns one reader per host session. Closing the audio menu leaves it running. */
 export function useLiveAnswerReading(sessionId: string | null, session: SessionView, menuOpen: boolean) {
   const [status, setStatus] = useState<LiveAudioStatus | null>(null);
-  const [enabledOutput, setEnabledOutput] = useState<string | null>(null);
+  const [consent, setConsent] = useState<{ output: string | null } | null>(null);
+  const enabled = consent !== null;
   const [voices, setVoices] = useState<NarrationVoice[] | null>(null);
   const [cloudVoices, setCloudVoices] = useState<NarrationVoice[]>([]);
   const catalog = useMemo(() => {
@@ -61,32 +62,36 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
   const seen = useRef(new Set<string>());
   const readVersion = useRef(0);
   const stopping = useRef<Promise<void> | null>(null);
-  const disable = useCallback(() => { setQueue([]); setEnabledOutput(null); }, []);
+  const disable = useCallback(() => { setQueue([]); setConsent(null); }, []);
 
   const applyStatus = useCallback((next: LiveAudioStatus | null) => {
     setStatus(next ?? unavailable);
-    setEnabledOutput(previous => next?.isolated && next.output_id === previous ? previous : null);
   }, []);
   useEffect(() => {
     if (!sessionId) return;
     let active = true;
+    let retry: ReturnType<typeof setTimeout>;
     const refresh = async () => {
+      clearTimeout(retry);
       const version = ++readVersion.current;
       const next = await api.liveAudioStatus(sessionId).catch(() => null);
-      if (active && version === readVersion.current) applyStatus(next);
+      if (!active || version !== readVersion.current) return;
+      applyStatus(next);
+      // The overlay can receive the connection before native call binding has finished.
+      if (!next) retry = setTimeout(refresh, 1000);
     };
     const off = onLiveAudioChanged(refresh);
     void off.then(refresh, refresh);
-    return () => { active = false; readVersion.current++; void off.then(unlisten => unlisten()).catch(() => {}); };
+    return () => { active = false; clearTimeout(retry); readVersion.current++; void off.then(unlisten => unlisten()).catch(() => {}); };
   }, [sessionId, applyStatus]);
 
   useEffect(() => {
-    if (!menuOpen || voices !== null || !sessionId) return;
+    if ((!menuOpen && !enabled) || voices !== null || !sessionId) return;
     let active = true;
     void api.liveNarrationVoices().then(list => { if (active) setVoices(list ?? []); },
       () => { if (active) setVoices([]); });
     return () => { active = false; };
-  }, [menuOpen, voices, sessionId]);
+  }, [menuOpen, enabled, voices, sessionId]);
   useEffect(() => {
     if (!menuOpen || !sessionId) return;
     let active = true;
@@ -104,10 +109,23 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
       ?? local?.[0];
   }, [voices, language]);
   const voice = catalog?.find(item => item.id === chosenVoice) ?? defaultVoice;
-  const available = !!sessionId && !!status?.isolated && !!status.output_id && !!voice;
-  const enabled = available && enabledOutput === status?.output_id;
+  const playbackOutput = consent?.output && status?.isolated && status.output_id === consent.output && voice
+    ? consent.output : null;
+  // When no endpoint was visible at confirmation, only a positively identified
+  // headset may bind automatically. A new default speaker cannot inherit consent.
+  useEffect(() => {
+    if (!consent || consent.output) return;
+    let active = true;
+    void api.voiceDevices().then(devices => {
+      if (!active) return;
+      const device = devices.find(item => item.call && item.private && (!status?.output_id || item.id === status.output_id));
+      if (!device) return;
+      setConsent(previous => previous === consent ? { output: device.id } : previous);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [consent, status?.output_id]);
   useLayoutEffect(() => {
-    if (!enabled || !sessionId) return;
+    if (!playbackOutput || !sessionId) return;
     let active = true;
     void api.setReadingHotkeys(sessionId, true, nextHotkeyRevision()).catch(reason => {
       if (active) setError("Could not register the read-aloud shortcuts. " + String(reason));
@@ -116,7 +134,7 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
       active = false;
       void api.setReadingHotkeys(sessionId, false, nextHotkeyRevision()).catch(() => {});
     };
-  }, [enabled, sessionId]);
+  }, [playbackOutput, sessionId]);
 
   // Record completions even with reading off. A duplicate answer.done, a resumed socket or
   // a later expert pass cannot enqueue this primary again. Delayed chunks must repair any
@@ -125,6 +143,7 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
     const additions: ReadRequest[] = [];
     for (const question of session.questions) {
       if (seen.current.has(question.id) || !readyAnswer(question)) continue;
+      if (enabled && !voice) continue;
       seen.current.add(question.id);
       if (!enabled || !voice) continue;
       const text = spokenAnswerText(question.fast.text);
@@ -133,7 +152,8 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
     if (additions.length) setQueue(previous => [...previous, ...additions]);
   }, [session.questions, enabled, voice]);
 
-  // A lost endpoint disarms the reader. Recovery on another device requires a fresh opt-in.
+  // Keep unstarted reads during a temporary route change. Native playback stops
+  // immediately on losing the endpoint and an interrupted request is retired below.
   useLayoutEffect(() => {
     setQueue(previous => {
       if (!previous.length) return previous;
@@ -143,9 +163,9 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
     });
   }, [enabled, session.cancelledIds]);
 
-  const current = enabled && queue[0] && !session.cancelledIds[queue[0].questionId] ? queue[0] : null;
+  const current = playbackOutput && queue[0] && !session.cancelledIds[queue[0].questionId] ? queue[0] : null;
   useLayoutEffect(() => {
-    if (!sessionId || !current || !enabledOutput) return;
+    if (!sessionId || !current || !playbackOutput) return;
     let retired = false;
     let playback: Promise<void> | null = null;
     const { text, voiceId, id } = current;
@@ -154,7 +174,8 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
       if (pause.current === id) { deferredStart.current = start; return; }
       deferredStart.current = null;
       nativeId.current = id;
-      playback = api.speakLiveAnswer(sessionId, text, voiceId, rateRef.current, id, enabledOutput);
+      setError(null);
+      playback = api.speakLiveAnswer(sessionId, text, voiceId, rateRef.current, id, playbackOutput);
       void playback.then(() => {
         if (retired) return;
         playback = null;
@@ -162,7 +183,7 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
       }, reason => {
         if (retired) return;
         playback = null;
-        disable();
+        setQueue(previous => previous.filter(item => item.id !== id));
         setError(String(reason) || "Could not read this answer on the selected output.");
       });
     };
@@ -175,12 +196,13 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
       deferredStart.current = null;
       nativeId.current = null;
       if (!playback) return;
+      setQueue(previous => previous[0]?.id === id ? previous.slice(1) : previous);
       const ended = playback;
       const stopped = api.stopLiveAnswer(sessionId, id).catch(() => ended.catch(() => {}));
       stopping.current = stopped;
       void stopped.then(() => { if (stopping.current === stopped) stopping.current = null; });
     };
-  }, [sessionId, current, enabledOutput, disable]);
+  }, [sessionId, current, playbackOutput]);
 
   const latest = useMemo(() => {
     for (let index = session.questions.length - 1; index >= 0; index--) {
@@ -188,7 +210,7 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
     }
   }, [session.questions]);
   const replay = () => {
-    if (!enabled || !latest || !voice) return;
+    if (!playbackOutput || !latest || !voice) return;
     const text = spokenAnswerText(latest.fast.text);
     if (!text) return;
     setError(null);
@@ -198,7 +220,10 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
     if (!current || !sessionId || nativeId.current !== current.id) return;
     const change = ++revision.current;
     void api.controlLiveAnswer(sessionId, current.id, pause.current === current.id, rateRef.current, change).catch(reason => {
-      if (nativeId.current === current.id && revision.current === change) { disable(); setError(String(reason)); }
+      if (nativeId.current === current.id && revision.current === change) {
+        setQueue(previous => previous.filter(item => item.id !== current.id));
+        setError(String(reason));
+      }
     });
   };
   const changeRate = (value: number) => {
@@ -218,7 +243,7 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
   const shortcut = useRef<(action: ReadingHotkey) => void>(() => {});
   useLayoutEffect(() => {
     shortcut.current = action => {
-      if (!enabled) return;
+      if (!playbackOutput) return;
       if (action === "read_speed_down") changeRate(rateRef.current - 0.1);
       else if (action === "read_speed_up") changeRate(rateRef.current + 0.1);
       else if (action === "read_stop_continue") stopContinue();
@@ -230,30 +255,25 @@ export function useLiveAnswerReading(sessionId: string | null, session: SessionV
     const off = onReadingHotkey(action => { if (active) shortcut.current(action); });
     return () => { active = false; void off.then(unlisten => unlisten()).catch(() => {}); };
   }, []);
-  const enableOnOutput = async (expected: string, current: () => boolean) => {
-    if (!sessionId || !voice) return;
-    const version = ++readVersion.current;
-    const next = await api.liveAudioStatus(sessionId).catch(() => null);
-    if (!current() || version !== readVersion.current) return;
-    applyStatus(next);
+  const enableOnOutput = (output: string | null) => {
+    if (!sessionId) return;
     setError(null);
-    if (next?.isolated && next.output_id === expected) setEnabledOutput(expected);
+    setConsent({ output });
   };
-  return { available, enabled, disable, enableOnOutput, voices: catalog, voice, chosenVoice, defaultVoice, chooseVoice: setChosenVoice, rate, changeRate,
-    stopContinue, hasCurrent: !!current, paused: !!current && current.id === pausedId, replay, hasAnswer: !!latest, status, error };
+  return { enabled, playbackOutput, disable, enableOnOutput, voices: catalog, voice, chosenVoice, defaultVoice, chooseVoice: setChosenVoice, rate, changeRate,
+    stopContinue, hasCurrent: !!current, paused: !!current && current.id === pausedId, replay, hasAnswer: !!latest && !!playbackOutput, status, error };
 }
 
 export function LiveAnswerReading({ session, hotkeys }: { session: SessionView; hotkeys: OverlayHotkeys }) {
   const [open, setOpen] = useState(false);
-  const [confirmOutput, setConfirmOutput] = useState<string | null>(null);
-  const confirmation = useRef(0);
+  const [confirmation, setConfirmation] = useState<{ output: string | null } | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const id = useId();
   const reader = useLiveAnswerReading(session.sessionId, session, open);
   const { status } = reader;
   const close = useCallback(() => setOpen(false), []);
-  const position = useOverlayPopover(open && !confirmOutput, close, trigger, panel);
+  const position = useOverlayPopover(open && !confirmation, close, trigger, panel);
   useEffect(() => {
     if (trigger.current) return onOtherOverlayMenu(trigger.current, close);
   }, [close]);
@@ -263,26 +283,26 @@ export function LiveAnswerReading({ session, hotkeys }: { session: SessionView; 
       panel.current?.focus({ preventScroll: true });
     }
   }, [open]);
-  const dismiss = useCallback(() => { confirmation.current++; setConfirmOutput(null); }, []);
+  const dismiss = useCallback(() => setConfirmation(null), []);
   useLayoutEffect(() => {
-    if (confirmOutput && (!reader.available || status?.output_id !== confirmOutput || !open)) dismiss();
-  }, [confirmOutput, reader.available, status?.output_id, open, dismiss]);
-  useEffect(() => () => { confirmation.current++; }, []);
-  const confirm = async () => {
-    if (!confirmOutput || !session.sessionId) return;
-    const ticket = ++confirmation.current;
-    await reader.enableOnOutput(confirmOutput, () => ticket === confirmation.current);
-    if (ticket === confirmation.current) dismiss();
+    if (confirmation && (!open || (confirmation.output && status?.output_id && status.output_id !== confirmation.output))) dismiss();
+  }, [confirmation, status?.output_id, open, dismiss]);
+  const confirm = () => {
+    if (!confirmation || !session.sessionId) return;
+    reader.enableOnOutput(confirmation.output);
+    dismiss();
   };
   const toggle = (on: boolean) => {
-    if (on && reader.available && status?.output_id) setConfirmOutput(status.output_id);
+    if (on) setConfirmation({ output: status?.output_id ?? null });
     else reader.disable();
   };
-  const hint = !status ? "Checking playback isolation…"
+  const hint = !reader.enabled ? "Hear new answers in your earbuds."
+    : !status ? "Checking your audio output…"
+    : !status.isolated && status.output_id ? "Waiting for private playback. Reading will resume automatically on your earbuds."
     : !status.isolated || !status.output_id ? status.reason || unavailable.reason
     : reader.voices === null ? "Loading device voices…"
     : !reader.voice ? reader.voices.length ? "Choose a voice to read answers aloud." : "Install a device voice to read answers aloud."
-    : reader.enabled ? undefined : "Hear new answers in your earbuds.";
+    : !reader.playbackOutput ? "Waiting for the earbuds you confirmed. Reconnect them to resume reading." : undefined;
   const shortcutHint = (label: string, action: ReadingHotkey) =>
     [label, prettyKey(hotkeys[action] || "")].filter(Boolean).join(" · ");
   const slowerKey = prettyKey(hotkeys.read_speed_down || "");
@@ -298,7 +318,7 @@ export function LiveAnswerReading({ session, hotkeys }: { session: SessionView; 
     <span id={id + "-state"} className="ui-visually-hidden">Read-aloud is {reader.enabled ? "on" : "off"}.</span>
     {open && createPortal(<div id={id} ref={panel} className="ov-menu ov-reading-menu" role="dialog" aria-label="Reading aloud" tabIndex={-1} style={position}>
       <div className="ov-reading-settings">
-        <Switch label="Read answers aloud" checked={reader.enabled} disabled={!reader.available} onChange={toggle} hint={hint} />
+        <Switch label="Read answers aloud" checked={reader.enabled} disabled={!session.sessionId} onChange={toggle} hint={hint} />
         <div className="ov-reading-speed">
           <label htmlFor={id + "-speed"}>Reading speed <span>{reader.rate}×</span></label>
           <Tooltip content={speedHints || "Use the arrow keys to adjust speed."}>
@@ -321,7 +341,7 @@ export function LiveAnswerReading({ session, hotkeys }: { session: SessionView; 
         </Tooltip>
       </div>}
     </div>, document.body)}
-    <Alert.Root open={!!confirmOutput} onOpenChange={value => { if (!value) dismiss(); }}>
+    <Alert.Root open={!!confirmation} onOpenChange={value => { if (!value) dismiss(); }}>
       <Alert.Portal>
         <Alert.Overlay className="ui-scrim" />
         <Alert.Content className="ui-dialog ui-confirm ov-earbud-dialog" onCloseAutoFocus={event => {

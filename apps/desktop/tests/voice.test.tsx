@@ -109,11 +109,12 @@ describe("helper speech during live transcription", () => {
     expect(a.attach).not.toHaveBeenCalled();
     await t.c.handle({ cmd: "host_mute", on: true });
     expect(mixer.hear).toHaveBeenCalledWith(a.mediaStreamTrack, false);
-    output.mockRejectedValueOnce(new Error("Selected earbuds disconnected"));
+    output.mockRejectedValue(new Error("Selected earbuds disconnected"));
     t.deviceChange();
     await flush();
     expect(mixer.close).toHaveBeenCalledOnce();
-    expect(t.c.status.host).toBe("off");
+    expect(t.c.status).toMatchObject({ host: "off", waitingForIsolation: true });
+    await t.c.handle({ cmd: "host_off" });
   });
 
   it("keeps helper playback silent when isolation is unavailable", async () => {
@@ -123,6 +124,94 @@ describe("helper speech during live transcription", () => {
     expect(t.deps.hostToken).not.toHaveBeenCalled();
     expect(t.deps.openMixer).not.toHaveBeenCalled();
     expect(t.audios).toHaveLength(0);
+  });
+
+  it("rejoins receive-only on the original isolated earbuds after a mixer failure", async () => {
+    const output = vi.fn<VoiceDeps["captureOutput"]>().mockResolvedValue("coreaudio:buds");
+    const t = setup({ captureOutput: output });
+    await t.c.handle(host);
+    output.mockRejectedValue(new Error("Earbuds disconnected"));
+    vi.mocked(t.deps.openMixer).mock.calls[0][2]();
+    await vi.waitFor(() => expect(t.c.status.waitingForIsolation).toBe(true));
+    expect(t.room.disconnect).toHaveBeenCalledOnce();
+    output.mockResolvedValue("coreaudio:speakers");
+    t.deviceChange(); await flush();
+    expect(t.room.connect).toHaveBeenCalledTimes(1);
+    // Recheck between the recovery probe and opening the new mixer.
+    output.mockResolvedValueOnce("coreaudio:buds");
+    t.deviceChange(); await flush();
+    expect(t.deps.openMixer).toHaveBeenCalledTimes(1);
+    await t.c.handle({ cmd: "host_allowed", identities: ["seat:b"] });
+    output.mockResolvedValue("coreaudio:buds");
+    t.deviceChange();
+    await vi.waitFor(() => expect(t.c.status).toMatchObject({ host: "on", device: "coreaudio:buds" }));
+    expect(t.room.connect).toHaveBeenCalledTimes(2);
+    expect(t.room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+    expect(t.deps.openMixer).toHaveBeenLastCalledWith("s1", "coreaudio:buds", expect.any(Function));
+    const mixer = await vi.mocked(t.deps.openMixer).mock.results[1].value;
+    const a = { ...track(), mediaStreamTrack: {} };
+    t.room.emit("trackSubscribed", a, {}, { identity: "seat:a" });
+    await flush();
+    expect(mixer.hear).toHaveBeenCalledWith(a.mediaStreamTrack, false);
+    await t.c.handle({ cmd: "host_off" });
+  });
+
+  it("waits for the original output when it disconnects while opening the native mixer", async () => {
+    const output = vi.fn<VoiceDeps["captureOutput"]>().mockResolvedValue("buds");
+    const t = setup({ captureOutput: output });
+    vi.mocked(t.deps.openMixer).mockImplementationOnce(async () => {
+      output.mockResolvedValue("speakers");
+      throw new Error("Earbuds disconnected");
+    });
+    await t.c.handle(host);
+    expect(t.c.status).toMatchObject({ host: "off", waitingForIsolation: true });
+    expect(t.room.connect).not.toHaveBeenCalled();
+    output.mockResolvedValue("buds");
+    t.deviceChange();
+    await vi.waitFor(() => expect(t.c.status).toMatchObject({ host: "on", device: "buds" }));
+    expect(t.room.connect).toHaveBeenCalledOnce();
+    expect(t.deps.openMixer).toHaveBeenLastCalledWith("s1", "buds", expect.any(Function));
+    await t.c.handle({ cmd: "host_off" });
+  });
+
+  it.each(["mute", "revoke"])("cancels a verified recovery still obtaining its receive token on %s", async change => {
+    const output = vi.fn<VoiceDeps["captureOutput"]>().mockResolvedValue("buds");
+    const t = setup({ captureOutput: output });
+    await t.c.handle(host);
+    output.mockRejectedValue(new Error("Earbuds disconnected"));
+    t.deviceChange(); await flush();
+    let release!: (value: { url: string; token: string }) => void;
+    vi.mocked(t.deps.hostToken).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    output.mockResolvedValue("buds");
+    t.deviceChange(); await flush();
+    expect(t.c.status.host).toBe("checking");
+    if (change === "mute") await t.c.handle({ cmd: "host_mute", on: true });
+    else await t.c.handle({ cmd: "host_allowed", identities: [] });
+    release({ url: "wss://lk", token: "host-token" });
+    await flush();
+    expect(t.c.status).toMatchObject({ host: "off", waitingForIsolation: false });
+    expect(t.deps.openMixer).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["stop", "end", "new session", "revoke", "mute"])("cancels an in-flight helper recovery on %s", async change => {
+    const output = vi.fn<VoiceDeps["captureOutput"]>().mockResolvedValue("earbuds");
+    const t = setup({ captureOutput: output });
+    await t.c.handle(host);
+    output.mockRejectedValue(new Error("Route unavailable"));
+    t.deviceChange(); await flush();
+    expect(t.c.status.waitingForIsolation).toBe(true);
+    let release!: (value: string) => void;
+    output.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    t.deviceChange(); await flush();
+    if (change === "stop") await t.c.handle({ cmd: "host_off" });
+    if (change === "end") t.c.sessionChanged(null);
+    if (change === "new session") t.c.sessionChanged("next");
+    if (change === "revoke") await t.c.handle({ cmd: "host_allowed", identities: [] });
+    if (change === "mute") await t.c.handle({ cmd: "host_mute", on: true });
+    release("earbuds"); await flush();
+    expect(t.c.status).toMatchObject({ host: "off", waitingForIsolation: false });
+    expect(t.room.connect).toHaveBeenCalledTimes(1);
+    expect(t.deps.hostToken).toHaveBeenCalledTimes(1);
   });
 });
 

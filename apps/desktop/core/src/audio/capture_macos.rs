@@ -198,7 +198,11 @@ mod native {
     }
 
     fn uid(device: &DeviceInfo) -> Result<CString, CaptureError> {
-        CString::new(device.id.strip_prefix("coreaudio:").unwrap_or(&device.id))
+        native_uid(&device.id)
+    }
+
+    fn native_uid(id: &str) -> Result<CString, CaptureError> {
+        CString::new(id.strip_prefix("coreaudio:").unwrap_or(id))
             .map_err(|_| CaptureError::Device("Invalid audio device ID.".into()))
     }
 
@@ -277,13 +281,15 @@ mod native {
             match event {
                 0 => isolation.ready(message),
                 2 => isolation.capture_failed(message),
+                3 => isolation
+                    .unavailable_with_retry("Waiting for the selected earbuds to reconnect.", Some(message)),
                 _ => isolation.unavailable(message),
             }
         }
     }
 
     struct LiveRoute<'a> {
-        output: Option<&'a DeviceInfo>,
+        output_id: Option<&'a str>,
         follow_default: bool,
         isolation: Isolation,
     }
@@ -302,7 +308,7 @@ mod native {
             diagnostics: Option<SupportRecorder>,
         ) -> Result<Self, CaptureError> {
             let mic_uid = microphone.map(uid).transpose()?;
-            let output_uid = live.as_ref().and_then(|route| route.output).map(uid).transpose()?;
+            let output_uid = live.as_ref().and_then(|route| route.output_id).map(native_uid).transpose()?;
             let follow_default = live.as_ref().is_some_and(|route| route.follow_default);
             let mut callbacks = Box::new(Callbacks {
                 isolation: live.as_ref().map(|route| route.isolation.clone()),
@@ -474,7 +480,11 @@ mod native {
                             None
                         };
                         let live = isolation.map(|isolation| LiveRoute {
-                            output: endpoint.as_ref(),
+                            // An explicitly selected headset can reconnect after this call starts.
+                            output_id: endpoint
+                                .as_ref()
+                                .map(|device| device.id.as_str())
+                                .or_else(|| output.as_deref().filter(|id| id.starts_with("coreaudio:"))),
                             follow_default: output.as_deref().is_none_or(str::is_empty),
                             isolation,
                         });
