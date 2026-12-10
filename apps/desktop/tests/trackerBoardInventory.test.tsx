@@ -143,9 +143,11 @@ it("requests all panels together and independently appends one panel without cha
   expect(calls).toHaveLength(2);
   expect(calls[0].get("progressive")).toBe("true");
   expect(calls[0].get("complete_if_small")).toBe("true");
+  expect(calls[0].get("complete_board_limit")).toBe("500");
   expect(calls[0].get("card_view")).toBe("true");
   expect(calls[1].has("progressive")).toBe(false);
   expect(calls[1].has("complete_if_small")).toBe(false);
+  expect(calls[1].has("complete_board_limit")).toBe(false);
   expect(calls.map(call => call.get("limit"))).toEqual(["25", "25"]);
   expect(calls[1].get("cursor")).toBe("o2");
   expect(result.current.panels.offer).toMatchObject({ loading: true, total: 4 });

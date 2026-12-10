@@ -28,11 +28,10 @@ from copilot_api.routes.career_os import (
     require_same_link,
     summary_out,
 )
-from copilot_api.tracker_board import TrackerBoard, stored_placement
+from copilot_api.tracker_board import DEFAULT_COMPLETE_BOARD_LIMIT, TrackerBoard, stored_placement
 from copilot_core.auth import Principal
 from copilot_core.careeros import CareerOsClient, CareerOsError
 
-COMPLETE_BOARD_LIMIT = 250
 CARD_CONTINUATION_LIMIT = 50
 
 
@@ -374,6 +373,7 @@ async def grouped(
     progressive: bool = False,
     card_view: bool = False,
     complete_if_small: bool = False,
+    complete_board_limit: int = DEFAULT_COMPLETE_BOARD_LIMIT,
 ) -> dict[str, Any]:
     client = client_of(svc)
     request_complete = complete_if_small and card_view and not (q or list_id or cursor)
@@ -398,6 +398,8 @@ async def grouped(
             params["card_view"] = "true"
         if request_complete and lane is None and upstream is None:
             params["complete_if_small"] = "true"
+            if complete_board_limit != DEFAULT_COMPLETE_BOARD_LIMIT:
+                params["complete_board_limit"] = str(complete_board_limit)
         page = await client.board(token, params)
         if "panels" not in page and isinstance(page.get("items"), list):
             return page
@@ -470,7 +472,7 @@ async def grouped(
                 lane,
                 owner,
                 lanes,
-                COMPLETE_BOARD_LIMIT if complete else limit,
+                complete_board_limit if complete else limit,
             )
             for lane in requested
         }
@@ -478,7 +480,7 @@ async def grouped(
         if len(visible) != sum(len(rows) for rows in first_rows.values()):
             raise invalid()
         if complete and (
-            len(visible) > COMPLETE_BOARD_LIMIT
+            len(visible) > complete_board_limit
             or any(
                 len(rows) != page["panels"][lane]["total"]
                 or page["panels"][lane]["next_cursor"] is not None

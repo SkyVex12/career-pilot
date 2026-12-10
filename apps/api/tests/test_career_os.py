@@ -1189,6 +1189,11 @@ async def test_card_board_loads_every_row_through_250_then_negotiates_larger_con
     entries["another"] = extra
     large = await board_page(api, headers, **params)
     assert "complete_board" not in large
+    expanded = await board_page(api, headers, **params, complete_board_limit=500)
+    assert expanded["complete_board"] is True
+    assert {row["id"] for panel in expanded["panels"].values() for row in panel["items"]} == set(
+        entries
+    )
     lane = large["panels"]["applied"]
     assert lane["total"] == 250
     assert len(lane["items"]) == 25
@@ -1257,6 +1262,40 @@ async def test_incomplete_or_oversized_snapshot_is_rejected(
         params={"view": "board", "card_view": "true", "complete_if_small": "true"},
     )
     assert response.status_code == 502
+
+
+async def test_expanded_board_accepts_a_paged_response_from_an_older_provider(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    client = api.svc.career_os
+    assert client is not None
+    board = client.board
+
+    async def earlier_provider(token: str, params: dict[str, str]) -> dict[str, Any]:
+        assert params["complete_board_limit"] == "500"
+        return await board(
+            token,
+            {
+                k: v
+                for k, v in params.items()
+                if k not in ("complete_board_limit", "complete_if_small")
+            },
+        )
+
+    monkeypatch.setattr(client, "board", earlier_provider)
+    page = await board_page(
+        api, headers, view="board", card_view=True, complete_if_small=True, complete_board_limit=500
+    )
+    assert "complete_board" not in page
+    assert page["panels"]["interview"]["items"][0]["id"] == "app_acme_1"
+    over_limit = await api.client.get(
+        "/v1/career-os/applications",
+        headers=headers,
+        params={"view": "board", "complete_board_limit": 501},
+    )
+    assert over_limit.status_code == 422
 
 
 async def test_account_board_resolves_owner_grants_while_cards_are_loading(

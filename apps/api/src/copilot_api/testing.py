@@ -337,7 +337,9 @@ class FakeCareerOs:
                     and request.url.params.get("complete_if_small") == "true"
                     and not (q or selected or request.url.params.get("cursor"))
                 )
-                complete = request_complete and len(items) <= 250
+                complete = request_complete and len(items) <= int(
+                    request.url.params.get("complete_board_limit") or 250
+                )
                 end = len(items) if complete else start + int(request.url.params.get("limit") or 12)
                 for lane in [selected] if selected else lanes:
                     entries = [i for i in items if i["board_list_id"] == lane]

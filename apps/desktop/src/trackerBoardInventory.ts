@@ -92,7 +92,7 @@ const maxCachedDefaultRows = 12_000;
 const maxCachedQueries = 4;
 
 function firstBoardPage(scope: WorkspaceRequestScope, query = "", refresh = false) {
-  return rest.trackerBoard({ limit: PAGE, progressive: true, ...(query ? { q: query } : { complete_if_small: true }) }, scope, refresh);
+  return rest.trackerBoard({ limit: PAGE, progressive: true, ...(query ? { q: query } : { complete_if_small: true, complete_board_limit: 500 }) }, scope, refresh);
 }
 
 // The workspace can start the one opening request while the signed-in Start screen is visible.

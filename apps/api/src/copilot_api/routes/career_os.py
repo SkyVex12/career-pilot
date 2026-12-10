@@ -33,7 +33,14 @@ from copilot_api.careeros_signin import CareerOsSignIn
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
 from copilot_api.links import ACCOUNT_TYPES
 from copilot_api.routes.applications import application_out, enqueue_packs
-from copilot_api.tracker_board import BoardList, TrackerBoard, TrackerPlacement, stored_placement
+from copilot_api.tracker_board import (
+    DEFAULT_COMPLETE_BOARD_LIMIT,
+    MAX_COMPLETE_BOARD_LIMIT,
+    BoardList,
+    TrackerBoard,
+    TrackerPlacement,
+    stored_placement,
+)
 from copilot_core import careeros, profiles, resumes
 from copilot_core.auth import CAREER_OS, Principal
 from copilot_core.careeros import CareerOsClient, CareerOsError, ResumeFile, principal_kind
@@ -435,6 +442,11 @@ async def search(
     progressive: bool = False,
     card_view: bool = False,
     complete_if_small: bool = False,
+    complete_board_limit: int = Query(
+        default=DEFAULT_COMPLETE_BOARD_LIMIT,
+        ge=DEFAULT_COMPLETE_BOARD_LIMIT,
+        le=MAX_COMPLETE_BOARD_LIMIT,
+    ),
 ) -> dict[str, Any]:
     """The Career-OS applications the link reads (company, role, stage, whose), each marked
     with whether it was pulled here and whether it changed in Career-OS since. Switched to a
@@ -464,6 +476,7 @@ async def search(
             progressive=progressive,
             card_view=card_view,
             complete_if_small=complete_if_small,
+            complete_board_limit=complete_board_limit,
         )
     if list_id:
         raise HTTPException(422, "A list requires the board view")
