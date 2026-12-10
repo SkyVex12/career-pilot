@@ -96,6 +96,24 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.sha || github.sha }}
+      - name: Open and reopen the protected private viewer on the host display
+        timeout-minutes: 2
+        run: |
+          app="$RUNNER_TEMP/CoRubyViewerCheck.app"
+          mkdir -p "$app/Contents/MacOS"
+          info="$app/Contents/Info.plist"
+          plutil -create xml1 "$info"
+          plutil -insert CFBundleIdentifier -string com.copilot.desktop.viewer-check "$info"
+          plutil -insert CFBundleExecutable -string ViewerCheck "$info"
+          plutil -insert CFBundlePackageType -string APPL "$info"
+          xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 \
+            apps/desktop/scripts/macos-private-viewer-check.m apps/desktop/src-tauri/native/capture_mask.m \
+            -framework AppKit -framework Foundation -framework AVFoundation -framework QuartzCore -framework CoreMedia \
+            -framework CoreVideo -framework CoreGraphics -o "$app/Contents/MacOS/ViewerCheck"
+          # Launch Services brings the host to the front, as when the user clicks Open.
+          open -n -W --stdout "$RUNNER_TEMP/viewer-out.log" --stderr "$RUNNER_TEMP/viewer-err.log" "$app"
+          cat "$RUNNER_TEMP/viewer-out.log" "$RUNNER_TEMP/viewer-err.log"
+          grep -Fqx 'Verified viewer placement, resize, reopen, and Stealth on/off' "$RUNNER_TEMP/viewer-out.log"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
@@ -140,13 +158,6 @@ jobs:
               apps/desktop/src-tauri/native/screen.m \
               apps/desktop/src-tauri/native/capture_mask.m
           done
-      - name: Open and reopen the protected private viewer on the host display
-        run: |
-          xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 \
-            apps/desktop/scripts/macos-private-viewer-check.m apps/desktop/src-tauri/native/capture_mask.m \
-            -framework AppKit -framework Foundation -framework AVFoundation -framework QuartzCore -framework CoreMedia \
-            -framework CoreVideo -framework CoreGraphics -o "$RUNNER_TEMP/private-viewer-check"
-          "$RUNNER_TEMP/private-viewer-check"
       - name: Check Core Audio device data and independent input and output access
         run: |
           for check in audio-checks audio-stream-checks audio-route-checks; do

@@ -15,12 +15,25 @@ static void require(BOOL passes, const char *message) {
     }
 }
 
-static void checkPresentation(NSWindow *viewer, NSWindow *caller) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3];
-    while ((!viewer.isVisible || !viewer.isKeyWindow) && deadline.timeIntervalSinceNow > 0) {
-        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.025]];
+static void requireKeyWindow(NSWindow *window, const char *action) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (!(NSApp.isActive && window.isVisible && window.isKeyWindow) && deadline.timeIntervalSinceNow > 0) {
+        // A run loop alone does not dispatch AppKit activation or window events.
+        NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+            untilDate:[NSDate dateWithTimeIntervalSinceNow:0.025] inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (event) [NSApp sendEvent:event];
+        [NSApp updateWindows];
     }
-    require(viewer.isVisible && viewer.isKeyWindow, "the host did not get a visible, focused viewer");
+    if (!(NSApp.isActive && window.isVisible && window.isKeyWindow)) {
+        fprintf(stderr, "%s: active=%d visible=%d key=%d onActiveSpace=%d, key window=%ld, expected=%ld\n",
+                action, NSApp.isActive, window.isVisible, window.isKeyWindow, window.isOnActiveSpace,
+                (long)NSApp.keyWindow.windowNumber, (long)window.windowNumber);
+        exit(1);
+    }
+}
+
+static void checkPresentation(NSWindow *viewer, NSWindow *caller) {
+    requireKeyWindow(viewer, "Open private viewer");
     require(viewer.screen == caller.screen && NSContainsRect(caller.screen.visibleFrame, viewer.frame),
             "the viewer is outside the caller's visible display");
     require((viewer.collectionBehavior & NSWindowCollectionBehaviorFullScreenAuxiliary) != 0,
@@ -43,7 +56,9 @@ int main(void) {
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
         [caller center];
         [caller makeKeyAndOrderFront:nil];
-        [app activateIgnoringOtherApps:YES];
+        if (@available(macOS 14.0, *)) [app activate];
+        else [app activateIgnoringOtherApps:YES];
+        requireKeyWindow(caller, "Focus host workspace before clicking Open private viewer");
         require(caller.screen != nil, "the test requires an attached Mac display");
 
         void *panel = (__bridge void *)viewer;
