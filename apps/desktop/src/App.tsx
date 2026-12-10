@@ -11,6 +11,7 @@ import { accessRejected, api, inTauri, onOpenCall, onOpenSettings, onUpdate, onW
 import { createWorkspaceSettings } from "./workspaceSettings";
 import { QuitNotification, ServerNotification, UpdateNotification } from "./AppNotifications";
 import { Applications, CatalogProvider, type LinkedTrackerSelection } from "./Applications";
+import { TrackerOpeningContext, useTrackerOpening } from "./trackerBoardInventory";
 import { SessionResumeEditor } from "./Resumes";
 import { DataActivity, useDataActivity, usePolling } from "./usePolling";
 import { MeetingPreparation } from "./MeetingPreparation";
@@ -250,6 +251,10 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
   };
   calendarOwner.current = tokenSet && !profiles.state.switching ? owner : null;
   const link = useLinkRequired(tokenSet, account);
+  const trackerOpening = useTrackerOpening(
+    tokenSet && !view?.account_changing && !profiles.state.switching ? calendarWorkspace : undefined, link.conn,
+    tab === "start" && !session.running,
+  );
   const reminderError = useInterviewReminders(tokenSet && !link.locked ? view?.account_scope ?? null : null);
   const reminderGuard = useRef({ account, available: false });
   reminderGuard.current = { account, available: tokenSet && !link.locked && !notificationQuiet };
@@ -473,6 +478,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
       <HostControlRequests s={session} />
       <Shell
         tab={tab}
+        onTrackerIntent={() => trackerOpening?.prepare()}
         onTab={next => {
           if (next === "credits" && tab !== "credits") beforeCredits.current = tab;
           if (next === "agents" && tab !== "agents") setMcpFromWork(null);
@@ -536,7 +542,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
           {page(
             "applications",
             gate(
-              <Applications
+              <TrackerOpeningContext.Provider value={trackerOpening}><Applications
                 active={tab === "applications"}
                 practiceEntry={practiceEntry?.owner === contextKey.current ? practiceEntry : null}
                 workspaceScope={calendarWorkspace}
@@ -571,7 +577,7 @@ export default function App({ settingsStore }: { settingsStore?: ReturnType<type
                 }}
                 running={session.running}
                 focus={focusApp}
-              />,
+              /></TrackerOpeningContext.Provider>,
             ),
             true,
           )}

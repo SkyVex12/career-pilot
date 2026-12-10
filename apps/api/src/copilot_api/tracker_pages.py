@@ -128,6 +128,9 @@ class CatalogInputs:
     mapped_owners: set[str] | None = None
 
 
+LocalCatalog = tuple[list[Any], dict[tuple[str, str], Any]]
+
+
 async def catalog_inputs(
     svc: Services, homes: Homes, selected: Principal, owner: str | None
 ) -> CatalogInputs:
@@ -160,9 +163,8 @@ async def local_catalog(
     selected: Principal,
     token: str,
     owner: str | None,
-    inputs: CatalogInputs | None = None,
-) -> tuple[list[Any], dict[tuple[str, str], Any]]:
-    inputs = inputs or await catalog_inputs(svc, homes, selected, owner)
+) -> LocalCatalog:
+    inputs = await catalog_inputs(svc, homes, selected, owner)
     homes.mapped_owners = inputs.mapped_owners
     if inputs.mapped_owners:
         grants = await client_of(svc).users(token)
@@ -410,14 +412,16 @@ async def grouped(
             return await legacy_panels(
                 svc, homes, selected, token, owner, q, list_id, limit, position, scope, None
             )
-        inputs = None
+        catalog = None
         progressive_seed = progressive and list_id is None and cursor is None
         if card_view:
-            local_read = asyncio.create_task(catalog_inputs(svc, homes, selected, owner))
+            # Account-wide boards need the live owner grants and mapped workspaces.
+            # Resolve these while HubRuby is reading its panels.
+            local_read = asyncio.create_task(local_catalog(svc, homes, selected, token, owner))
             try:
                 page = await fetch(list_id, position.upstream)
                 if "panels" in page or not progressive_seed:
-                    inputs = await local_read
+                    catalog = await local_read
             finally:
                 # Flat seeds need only page-scoped enrichment. Release the speculative
                 # catalog read here, including when the provider rejected the request.
@@ -434,7 +438,18 @@ async def grouped(
                     raise invalid()
                 return await flat_summary_page(svc, homes, token, owner, page, include_board=True)
             return await legacy_panels(
-                svc, homes, selected, token, owner, q, list_id, limit, position, scope, page, inputs
+                svc,
+                homes,
+                selected,
+                token,
+                owner,
+                q,
+                list_id,
+                limit,
+                position,
+                scope,
+                page,
+                catalog,
             )
         board = TrackerBoard.from_provider(page["board"])
         if page["board"] is not None and board is None:
@@ -471,7 +486,11 @@ async def grouped(
             )
         ):
             raise invalid()
-        own, saved = await local_catalog(svc, homes, selected, token, owner, inputs)
+        own, saved = (
+            catalog
+            if catalog is not None
+            else await local_catalog(svc, homes, selected, token, owner)
+        )
         if complete:
             # Every currently visible source is in this unfiltered snapshot. A missing
             # saved source can still appear as a local role in its owning workspace.

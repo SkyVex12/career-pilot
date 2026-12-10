@@ -13,7 +13,7 @@ import { ProjectChatDelivery, ProjectChatTurn } from "./ProjectChatTurn";
 import { ProjectChatApproval } from "./ProjectChatApproval";
 import { createProjectChat, pendingTurn, projectChatRoute, type ChatTurn } from "./projectChatSession";
 import { followupContext } from "./projectChatContext";
-import { Button, ConfirmDialog, IconButton } from "./ui";
+import { Button, ConfirmDialog, IconButton, Select } from "./ui";
 import { Icon } from "./ui/Icon";
 import {
   getLocalWorkProjects, lastConnectorCheckIn, listWorkConnectors, projectAIAgentLabel, projectAIOptions, removeWorkConnector, supportsProjectAIOptions, supportsProjectAIFollowups,
@@ -429,20 +429,35 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
     const status = item.local ? "" : listError ? " (status unknown)" : item.online ? "" : " (offline)";
     return <option key={item.id} value={item.id}>{text}{sameName ? " · " + onHost : ""}{sameHost ? " · " + item.id.slice(-8) : ""}{status}</option>;
   }
-  const projectPicker = connectors.length > 0 ? <select className="project-chat-select" aria-label="Work laptop and project" value={selected ? selectedId : ""}
+  const ProjectSelect = overlay ? Select : "select";
+  const projectPicker = connectors.length > 0 ? <ProjectSelect className={overlay ? "project-chat-header-picker" : "project-chat-select"}
+      aria-label="Work laptop and project" value={selected ? selectedId : ""}
+      {...(overlay && {
+        popupClassName: "project-ai-toolbar-menu project-chat-picker-menu",
+        popupMinWidth: 220,
+        displayValue: selected ? choiceText(selected) : "Select a project",
+        renderOption: (value: string, label: string) => {
+          const action = value === localSetupOption || !value;
+          return <span className={action ? "project-picker-action" : "project-picker-folder"}>
+            <Icon name={action ? (value ? "plus" : "close") : "folder"} size={14} /><span>{label}</span>
+          </span>;
+        },
+      })}
       onChange={event => {
         if (event.target.value === localSetupOption) openLocalSetup();
         else pickProject(event.target.value);
       }}>
-      <option value="">Select a project</option>
-      {(localProjects.length > 0 || (selected && allowLocalSetup)) && <optgroup label="This computer">
+      {!overlay && <option value="">Select a project</option>}
+      {(localProjects.length > 0 || (!overlay && selected && allowLocalSetup)) && <optgroup label="This computer">
         {connectors.filter(item => item.local).map(projectOption)}
-        {selected && allowLocalSetup && <option value={localSetupOption}>Set up a project on this computer…</option>}
+        {!overlay && selected && allowLocalSetup && <option value={localSetupOption}>Set up a project on this computer…</option>}
       </optgroup>}
       {Array.from(hosts, ([host, projects]) => <optgroup key={host} label={host === "This computer" ? host + " (shared)" : host}>
         {projects.map(projectOption)}
       </optgroup>)}
-    </select> : <span className="project-chat-picker-placeholder">{loading ? "Finding projects…" : "No projects"}</span>;
+      {overlay && selected && allowLocalSetup && <option value={localSetupOption}>Add a local project…</option>}
+      {overlay && selected && <option value="">Clear selection</option>}
+    </ProjectSelect> : <span className="project-chat-picker-placeholder">{loading ? "Finding projects…" : "No projects"}</span>;
   const agentOptions = selected?.agents?.map(agent => <option key={agent.id} value={agent.id}>
       {agent.name}{(agentNames.get(agent.name) ?? 0) > 1 ? " · " + agent.id.slice(-8) : ""}
     </option>);

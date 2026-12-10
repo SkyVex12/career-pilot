@@ -1259,6 +1259,37 @@ async def test_incomplete_or_oversized_snapshot_is_rejected(
     assert response.status_code == 502
 
 
+async def test_account_board_resolves_owner_grants_while_cards_are_loading(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, admin = api.user()
+    await connect(api, fake, admin, "a1")
+    saved = await pull(api, admin)
+    client = api.svc.career_os
+    assert client is not None
+    board, users = client.board, client.users
+    granted = asyncio.Event()
+
+    async def read_grants(token: str) -> dict[str, Any]:
+        result = await users(token)
+        granted.set()
+        return result
+
+    async def read_board(token: str, params: dict[str, str]) -> dict[str, Any]:
+        await granted.wait()
+        return await board(token, params)
+
+    monkeypatch.setattr(client, "users", read_grants)
+    monkeypatch.setattr(client, "board", read_board)
+    async with asyncio.timeout(3):
+        page = await board_page(api, admin, view="board", card_view=True, complete_if_small=True)
+    cards = [card for panel in page["panels"].values() for card in panel["items"]]
+    assert (
+        next(card for card in cards if card["id"] == "app_acme_1")["pulled"]["application_id"]
+        == saved["id"]
+    )
+
+
 async def test_flat_seed_cancels_its_speculative_catalog_read(
     api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
 ) -> None:

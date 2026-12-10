@@ -1,4 +1,5 @@
-import { useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { accessRejected, rest, type ApplicationItem, type CareerOsConnection, type CareerOsItem, type CareerOsPage, type Stage,
   type TrackerBoardPage, type TrackerLayout, type WorkspaceRequestScope } from "./api";
 import { applicationMatches, defaultTrackerPanels, localTrackerItem, panelForApplication, trackerRowMapper, type TrackerItem } from "./pairing";
@@ -85,9 +86,66 @@ class LegacyProjection {
 }
 
 const cacheLifetime = 5 * 60 * 1000;
+const openingLifetime = 30_000;
 const maxCachedSearchRows = 500;
 const maxCachedDefaultRows = 12_000;
 const maxCachedQueries = 4;
+
+function firstBoardPage(scope: WorkspaceRequestScope, query = "", refresh = false) {
+  return rest.trackerBoard({ limit: PAGE, progressive: true, ...(query ? { q: query } : { complete_if_small: true }) }, scope, refresh);
+}
+
+// The workspace can start the one opening request while the signed-in Start screen is visible.
+// Tracker claims the same promise, even if the user navigates before the response arrives.
+class TrackerOpening {
+  private entry?: { read: ReturnType<typeof firstBoardPage>; started: number };
+  private claimed = false;
+  constructor(private scope: WorkspaceRequestScope, private budget: LegacyReadBudget) {}
+  prepare() {
+    if (this.claimed) return;
+    if (this.entry && Date.now() - this.entry.started < openingLifetime) return;
+    if (this.budget.avoidExpensiveBootstrap() || this.budget.delayForThrottle() > 0) return;
+    const read = firstBoardPage(this.scope);
+    this.entry = { read, started: Date.now() };
+    void read.catch(error => {
+      if (this.entry?.read !== read) return;
+      if (throttled(error)) this.budget.throttled(error);
+      // A known legacy response should still lead straight to its supported paging path.
+      if (!unavailable(error)) this.clear();
+    });
+  }
+  take() {
+    this.claimed = true;
+    const entry = this.entry;
+    this.clear();
+    if (entry && Date.now() - entry.started < openingLifetime) return entry.read;
+  }
+  clear() { this.entry = undefined; }
+}
+
+export const TrackerOpeningContext = createContext<TrackerOpening | null>(null);
+
+export function useTrackerOpening(scope: WorkspaceRequestScope | undefined, connection: CareerOsConnection | null, prepare: boolean) {
+  const account = scope?.accountScope, profile = scope?.profile ?? null, owner = connection?.user?.id ?? null;
+  const connected = connection?.connected, accountType = connection?.account_type, linkedAt = connection?.connected_at;
+  const opening = useMemo(() => account && owner && connected
+    ? new TrackerOpening({ accountScope: account, profile }, legacyReadBudget(account, owner)) : null,
+    [account, profile, connected, accountType, owner, linkedAt]);
+  const active = useDataActivity(prepare);
+  useEffect(() => {
+    if (!opening) return;
+    const off = listen<string>("copilot://data-changed", event => {
+      if (/^\/(applications|career-os)(\/|$)/.test(event.payload)) opening.clear();
+    });
+    return () => { opening.clear(); void off.then(unlisten => unlisten()); };
+  }, [opening]);
+  useEffect(() => {
+    if (!active || !opening) return;
+    const timer = setTimeout(() => opening.prepare(), 0);
+    return () => clearTimeout(timer);
+  }, [active, opening]);
+  return opening;
+}
 
 /** A single account, selected profile and search. A view can pause this inventory without losing its cursors. */
 class BoardInventory {
@@ -118,6 +176,7 @@ class BoardInventory {
   private waiting = new Map<string, number>();
   private failure: string | null = null;
   private catalog: TrackerCatalog | undefined;
+  private localById?: Map<string, ApplicationItem>;
   private projection: LegacyProjection | undefined;
   private verifiedAt = 0;
   private readonly createdAt = Date.now();
@@ -193,6 +252,7 @@ class BoardInventory {
   updateCatalog(catalog?: TrackerCatalog) {
     if (this.catalog?.local === catalog?.local && this.catalog?.here === catalog?.here && this.projection) return;
     const before = this.catalog?.local, after = catalog?.local;
+    if (before !== after) this.localById = undefined;
     if (before && after && before !== after && (before.length !== after.length || before.some((a, i) => {
       const b = after[i];
       return a.id !== b.id || a.company !== b.company || a.role !== b.role || a.stage !== b.stage ||
@@ -210,7 +270,10 @@ class BoardInventory {
     this.active = true;
     if (this.mode === "new" && !this.cache.knowsLayout && this.layout) { this.layout = null; this.emit(); }
     if (this.verifiedAt && Date.now() - this.verifiedAt >= cacheLifetime) { this.restart(); return; }
-    if (this.mode === "new" && !this.initialBusy && !this.failure) this.schedule(this.query ? 150 : 0);
+    if (this.mode === "new" && !this.initialBusy && !this.failure && !this.query) {
+      // Start before the next paint. A synchronous unmount or Strict Mode replay can still cancel the read.
+      queueMicrotask(() => { if (this.active && this.mode === "new" && !this.failure) void this.bootstrap(); });
+    } else if (this.mode === "new" && !this.initialBusy && !this.failure) this.schedule(150);
     else this.schedule(0);
   }
   pause() { this.active = false; clearTimeout(this.timer); this.timer = undefined; }
@@ -253,9 +316,7 @@ class BoardInventory {
     try {
       let legacySeed: CareerOsPage | undefined;
       if (!this.cache.flatOnly()) try {
-        const result = await rest.trackerBoard({
-          limit: PAGE, progressive: true, ...(this.query ? { q: this.query } : { complete_if_small: true }),
-        }, this.scope, refresh);
+        const result = await this.cache.firstPage(this.query, refresh);
         if (epoch !== this.epoch) return;
         if (result && "panels" in result && result.panels) {
           this.setLayout(result.board?.lists.length ? result.board : null);
@@ -263,6 +324,7 @@ class BoardInventory {
             if (!result.panels[panel.id]) throw new Error("HubRuby did not return the requested panels.");
             this.applyPanel(panel.id, result, requestedAt);
           }
+          if (result.linked_local_ids) this.linked = new Set(result.linked_local_ids);
           this.mode = "grouped"; this.verifiedAt = Date.now();
           return;
         }
@@ -335,7 +397,6 @@ class BoardInventory {
     if (page.next_page_limit === 25 || page.next_page_limit === 50) feed.pageLimit = page.next_page_limit;
     this.panelCursors.set(id, feed);
     this.merge(page.items, requestedAt);
-    if (result.linked_local_ids) this.linked = new Set(result.linked_local_ids);
     const total = (this.totalChanges.get(id) ?? 0) > requestedAt ? this.lanes[id]?.total ?? page.total : page.total;
     this.lanes[id] = { total, cursor: feed.cursor, complete: feed.complete, loading: false, error: null };
   }
@@ -349,6 +410,7 @@ class BoardInventory {
       if (epoch !== this.epoch) return;
       if (!result || !("panels" in result) || boardIdentity(result.board) !== boardIdentity(this.layout)) { this.restart(); return; }
       this.applyPanel(id, result, requestedAt);
+      if (result.linked_local_ids) this.linked = new Set(result.linked_local_ids);
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (revoked(error)) { this.accessFailure(error); return; }
@@ -370,7 +432,8 @@ class BoardInventory {
   }
   private confirmCopy(row: CareerOsItem) {
     if (!row.pulled) return false;
-    const key = this.key(row), local = this.catalog?.local?.find(item => item.id === row.pulled!.application_id);
+    if (!this.localById && this.catalog?.local) this.localById = new Map(this.catalog.local.map(item => [item.id, item]));
+    const key = this.key(row), local = this.localById?.get(row.pulled.application_id);
     const owner = this.connection.account_type === "user"
       ? row.user?.id === this.connection.user?.id : !!row.profile_id && row.profile_id === this.scope.profile;
     if (!owner || !local || local.career_os?.application_id !== row.id) { this.unconfirmedCopies.add(key); return false; }
@@ -668,8 +731,12 @@ class WorkspaceInventory {
   layout: TrackerLayout | null = null;
   readonly budget: LegacyReadBudget;
   private flatUntil = 0;
-  constructor(private scope: WorkspaceRequestScope, private connection: CareerOsConnection, private onInvalid: () => void) {
+  constructor(private scope: WorkspaceRequestScope, private connection: CareerOsConnection, private onInvalid: () => void,
+    private opening: TrackerOpening | null) {
     this.budget = legacyReadBudget(scope.accountScope, connection.user?.id ?? null);
+  }
+  firstPage(query: string, refresh: boolean) {
+    return (!query && !refresh ? this.opening?.take() : undefined) ?? firstBoardPage(this.scope, query, refresh);
   }
   flatOnly() { return Date.now() < this.flatUntil || this.budget.avoidExpensiveBootstrap(); }
   flatResponse() { this.flatUntil = Date.now() + 60_000; }
@@ -723,11 +790,12 @@ class WorkspaceInventory {
 export function useTrackerBoardInventory(active: boolean, connection: CareerOsConnection | null | undefined,
   scope: WorkspaceRequestScope | undefined, text: string, onInvalid: () => void, catalog?: TrackerCatalog) {
   const account = scope?.accountScope, profile = scope?.profile ?? null;
+  const opening = useContext(TrackerOpeningContext);
   const cache = useMemo(() => new WorkspaceInventory({ accountScope: account ?? "", profile },
-    connection ?? { available: false, connected: false }, onInvalid),
+    connection ?? { available: false, connected: false }, onInvalid, opening),
     // Identity fields cover the entire selected authority, while labels do not affect its results.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [account, profile, connection?.connected, connection?.account_type, connection?.user?.id, onInvalid]);
+    [account, profile, connection?.connected, connection?.account_type, connection?.user?.id, onInvalid, opening]);
   const query = text.trim().slice(0, 200);
   const source = useMemo(() => cache.forQuery(query), [cache, query]);
   const enabled = useDataActivity(active && !!scope && !!connection?.connected);
