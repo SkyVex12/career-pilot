@@ -67,12 +67,27 @@
 }
 .project-chat-panel[hidden] { display: none; }
 .project-chat-panel.is-overlay, .project-chat-panel.is-overlay .project-chat, .ov .project-chat-usage-panel {
-  --chat-surface: rgb(var(--ov-panel) / max(.94, var(--ov-alpha, 1)));
-  --chat-raised: color-mix(in srgb, rgb(var(--ov-panel)) 91%, var(--ov-text));
+  --chat-surface: var(--ov-reading-surface);
+  --chat-raised: var(--ov-raise);
   --chat-line: var(--ov-line);
   --chat-fg: var(--ov-text);
   --chat-muted: var(--ov-text-3);
 }
+/* The floating window already paints the chosen opacity beneath all three panes. */
+html[data-window="overlay"] .ov .project-chat-panel.is-overlay {
+  background: transparent;
+  --chat-text-edge: color-mix(in srgb, var(--ov-reading-surface) calc((1 - var(--ov-alpha)) * 100%), transparent);
+  text-shadow: 0 0 1px var(--chat-text-edge), 0 0 2px var(--chat-text-edge), 0 1px 1px var(--chat-text-edge);
+}
+html[data-window="overlay"] .ov .project-chat-panel.is-overlay :is(.project-chat-panel-header, .ov-pane-head) {
+  background: transparent;
+}
+.project-chat-panel.is-overlay .project-chat {
+  --chat-raised: color-mix(in srgb, var(--ov-text) calc(7% * var(--ov-alpha)), transparent);
+  --chat-answer: color-mix(in srgb, var(--ov-fast) calc(10% * var(--ov-alpha)), transparent);
+}
+.project-chat-panel.is-overlay .project-chat .project-chat-input { background: var(--chat-raised); }
+.project-chat-panel.is-overlay :is(textarea, button, select) { text-shadow: inherit; }
 .project-chat-panel:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .project-chat-panel-header { display: flex; align-items: center; flex: none; gap: 8px; min-height: 41px; padding: 0 12px; border-bottom: 1px solid var(--chat-line); }
 .project-chat-panel-header h2:not(.ov-pane-head) { margin: 0; color: var(--chat-fg); font: 650 var(--text-md)/1.2 var(--font); }

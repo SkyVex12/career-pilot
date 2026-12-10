@@ -32,6 +32,7 @@
     "/sessions": { sessions: [], next_before: null }, "/resumes": { base: null, versions: [] },
     "/usage/wallet": { mode: "paid", available_rubies: 30, estimated_minutes: 90, rubies_per_hour: 20 },
     "/seats": { seats: [] }, "/oauth/connections": { connections: [] },
+    "/work-connectors": { connectors: [] },
   };
   let callback = 0;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
@@ -57,6 +58,7 @@
         case "set_overlay_opacity": floatingOpacity = args.value; return null;
         case "coding_shots": return [];
         case "get_settings": return settingsView;
+        case "work_connector_locals": return [];
         case "get_audio_permissions": return { microphone: "granted", system_audio: "granted" };
         case "list_devices": return { inputs: [], outputs: [] };
         case "audio_check": throw new Error("The fixture audio device is unavailable.");
@@ -324,18 +326,29 @@
       if (actionPaint.backgroundColor !== optionsPaint.backgroundColor || actionPaint.color !== optionsPaint.color) {
         problems.push("The recording options button does not match the recording action");
       }
+      let projectSurfaces, projectInput;
+      if (reading) {
+        (await waitFor(".ov-project-toggle")).click();
+        projectSurfaces = await Promise.all([".project-chat-panel", ".project-chat-panel-header", ".project-chat-panel-header h2",
+          ".project-chat-feed", ".project-chat-compose"].map(selector => waitFor(selector)));
+        projectInput = await waitFor(".project-chat-input");
+      }
       const gear = await measure("settingsButton", 'button[aria-label="Quick settings"]');
       gear.click();
       await waitFor('.ov-quick-settings[data-rd-open="true"]');
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       await measure("settingsDialog", ".ov-quick-settings");
       const slider = await waitFor('.ov-quick-settings input[type="range"]');
-      for (const value of [100, 10]) {
+      for (const value of [100, 50, 10]) {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(slider, String(value));
         slider.dispatchEvent(new Event("input", { bubbles: true }));
         await waitForBackground(value / 100);
         if (floatingOpacity !== value / 100) problems.push("The transparency setting was not saved at " + value);
         if (alpha(document.querySelector(".ov-ask-input")) !== 1) problems.push("The composer followed the background slider");
+        if (projectSurfaces?.some(el => alpha(el) !== 0 || getComputedStyle(el).opacity !== "1") ||
+            (projectInput && alpha(projectInput) > 0.1 * value / 100 + 0.01)) {
+          problems.push("Project AI adds a backing over the window transparency at " + value);
+        }
       }
       const closeButton = await measure("closeSettings", 'button[aria-label="Close quick settings"]');
       closeButton.click();
