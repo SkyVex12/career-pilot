@@ -80,21 +80,23 @@ static int32_t checkStealth(NSWindow *window, BOOL enabled, BOOL useMask) {
 }
 
 @interface MarkerView : NSView
+@property BOOL reversed;
 @end
 @implementation MarkerView
 - (void)drawRect:(NSRect)dirty {
     NSRect left, right;
     NSDivideRect(self.bounds, &left, &right, NSWidth(self.bounds)/2, NSMinXEdge);
-    [NSColor.redColor setFill];
+    [(self.reversed ? NSColor.blueColor : NSColor.redColor) setFill];
     NSRectFill(left);
-    [NSColor.blueColor setFill];
+    [(self.reversed ? NSColor.redColor : NSColor.blueColor) setFill];
     NSRectFill(right);
 }
 @end
 
-enum { MarkerVisible = 0, MarkerAbsent = 1, ProbeFailed = 2, NoConsent = 77 };
+enum { MarkerVisible = 0, MarkerAbsent = 1, ProbeFailed = 2, WindowNotListed, EmptyScreenshot, NoCaptureSource,
+       NoConsent = 77 };
 
-static BOOL containsMarker(CGImageRef image) {
+static BOOL containsMarker(CGImageRef image, BOOL reversed) {
     uint8_t rgba[16 * 8 * 4] = {0};
     CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef context = CGBitmapContextCreate(rgba, 16, 8, 8, 16 * 4, rgb,
@@ -103,24 +105,28 @@ static BOOL containsMarker(CGImageRef image) {
     require(context != NULL, "could not create the pixel probe bitmap");
     CGContextDrawImage(context, CGRectMake(0, 0, 16, 8), image);
     CGContextRelease(context);
-    const uint8_t *left = &rgba[(4 * 16 + 4) * 4], *right = &rgba[(4 * 16 + 12) * 4];
-    return left[0] > 175 && left[1] < 90 && left[2] < 90 &&
-           right[0] < 90 && right[1] < 90 && right[2] > 175;
+    const uint8_t *red = &rgba[(4 * 16 + (reversed ? 12 : 4)) * 4];
+    const uint8_t *blue = &rgba[(4 * 16 + (reversed ? 4 : 12)) * 4];
+    return red[0] > 175 && red[1] < 90 && red[2] < 90 &&
+           blue[0] < 90 && blue[1] < 90 && blue[2] > 175;
 }
 
-static int captureMarker(CGWindowID targetID, BOOL ownProcess) API_AVAILABLE(macos(14.4)) {
+static int captureMarker(CGWindowID targetID, BOOL ownProcess, BOOL control) API_AVAILABLE(macos(14.4)) {
     __block int result = -1;
-    void (^complete)(int, NSError *) = ^(int code, NSError *error) {
+    void (^complete)(int, const char *, NSError *) = ^(int code, const char *stage, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (error) fprintf(stderr, "Viewer pixel capture: %s\n", error.localizedDescription.UTF8String);
+            fprintf(stderr, "Pixel probe window=%u %s result=%d", targetID, stage, code);
+            if (error) fprintf(stderr, " %s(%ld) %s", error.domain.UTF8String, (long)error.code,
+                               error.localizedDescription.UTF8String);
+            fputc('\n', stderr);
             result = code;
         });
     };
     void (^inspect)(SCShareableContent *, NSError *) = ^(SCShareableContent *content, NSError *error) {
-        if (!content || error) { complete(ProbeFailed, error); return; }
+        if (error || !content) { complete(ProbeFailed, error ? "enumeration error" : "nil enumeration", error); return; }
         SCWindow *target = nil;
         for (SCWindow *w in content.windows) if (w.windowID == targetID) { target = w; break; }
-        if (!target) { complete(MarkerAbsent, nil); return; }
+        if (!target) { complete(WindowNotListed, "window absent from enumeration", nil); return; }
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         config.width = 192;
@@ -128,8 +134,15 @@ static int captureMarker(CGWindowID targetID, BOOL ownProcess) API_AVAILABLE(mac
         config.showsCursor = NO;
         [SCScreenshotManager captureImageWithFilter:filter configuration:config
             completionHandler:^(CGImageRef image, NSError *captureError) {
-                complete(image && !captureError ? (containsMarker(image) ? MarkerVisible : MarkerAbsent)
-                                                 : ProbeFailed, captureError);
+                if (captureError) {
+                    BOOL noSource = [captureError.domain isEqualToString:SCStreamErrorDomain] &&
+                                    captureError.code == SCStreamErrorNoCaptureSource && !image;
+                    complete(noSource ? NoCaptureSource : ProbeFailed, "screenshot error", captureError);
+                } else if (!image) {
+                    complete(EmptyScreenshot, "nil screenshot without error", nil);
+                } else {
+                    complete(containsMarker(image, control) ? MarkerVisible : MarkerAbsent, "captured pixels", nil);
+                }
             }];
     };
     if (ownProcess) [SCShareableContent getCurrentProcessShareableContentWithCompletionHandler:inspect];
@@ -142,10 +155,10 @@ static int captureMarker(CGWindowID targetID, BOOL ownProcess) API_AVAILABLE(mac
     return result < 0 ? ProbeFailed : result;
 }
 
-static int externalMarker(CGWindowID window) {
+static int externalMarker(CGWindowID window, BOOL control) {
     NSTask *child = [NSTask new];
     child.executableURL = NSBundle.mainBundle.executableURL;
-    child.arguments = @[@"--probe", [@(window) stringValue]];
+    child.arguments = @[@"--probe", [@(window) stringValue], control ? @"control" : @"viewer"];
     NSError *error = nil;
     if (![child launchAndReturnError:&error]) {
         fprintf(stderr, "Could not launch pixel probe: %s\n", error.localizedDescription.UTF8String);
@@ -154,8 +167,32 @@ static int externalMarker(CGWindowID window) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:6];
     while (child.running && deadline.timeIntervalSinceNow > 0)
         dispatchEventsUntil([NSDate dateWithTimeIntervalSinceNow:0.025]);
-    if (child.running) { [child terminate]; return ProbeFailed; }
+    if (child.running) {
+        [child terminate];
+        fprintf(stderr, "External probe timed out for window %u\n", window);
+        return ProbeFailed;
+    }
+    if (child.terminationReason != NSTaskTerminationReasonExit) {
+        fprintf(stderr, "External probe for window %u terminated by signal %d\n", window, child.terminationStatus);
+        return ProbeFailed;
+    }
     return child.terminationStatus;
+}
+
+static BOOL missingTargetFrame(int result) {
+    return result == WindowNotListed || result == EmptyScreenshot || result == NoCaptureSource;
+}
+
+static int probe(CGWindowID window, BOOL ownProcess, BOOL control, const char *phase) API_AVAILABLE(macos(14.4)) {
+    int result;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        fprintf(stderr, "%s %s window=%u attempt=%d\n", phase, control ? "control" : "viewer", window, attempt);
+        result = ownProcess ? captureMarker(window, YES, control) : externalMarker(window, control);
+        if (!missingTargetFrame(result) || attempt == 2) return result;
+        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:0.1];
+        while (until.timeIntervalSinceNow > 0) dispatchEventsUntil(until);
+    }
+    return ProbeFailed;
 }
 
 static void checkPresentation(NSWindow *viewer, NSWindow *caller) {
@@ -174,11 +211,12 @@ static void checkPresentation(NSWindow *viewer, NSWindow *caller) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
-        if (argc == 3 && strcmp(argv[1], "--probe") == 0) {
+        if (argc == 4 && strcmp(argv[1], "--probe") == 0) {
             // This child owns no windows and never asks for permission. CI can
             // exercise the same pixels through the per-process API without TCC.
             if (!CGPreflightScreenCaptureAccess()) return NoConsent;
-            if (@available(macOS 14.4, *)) return captureMarker((CGWindowID)strtoul(argv[2], NULL, 10), NO);
+            if (@available(macOS 14.4, *))
+                return captureMarker((CGWindowID)strtoul(argv[2], NULL, 10), NO, strcmp(argv[3], "control") == 0);
             return ProbeFailed;
         }
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -188,6 +226,9 @@ int main(int argc, const char **argv) {
         NSWindow *viewer = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 480, 280)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
         viewer.contentView = [[MarkerView alloc] initWithFrame:viewer.contentView.bounds];
+        MarkerView *controlMarker = [[MarkerView alloc] initWithFrame:caller.contentView.bounds];
+        controlMarker.reversed = YES;
+        caller.contentView = controlMarker;
         [caller center];
         [caller makeKeyAndOrderFront:nil];
         if (@available(macOS 14.0, *)) [app activate];
@@ -220,26 +261,35 @@ int main(int argc, const char **argv) {
         require(copilot_private_viewer_prepare(panel, owner, 0, 0) == 0, "reopening the existing viewer failed");
         checkPresentation(viewer, caller);
         if (@available(macOS 14.4, *)) {
+            [caller display];
             [viewer display];
             [CATransaction flush];
             CGWindowID target = (CGWindowID)viewer.windowNumber;
-            int baseline = externalMarker(target);
+            CGWindowID control = (CGWindowID)caller.windowNumber;
+            int baseline = probe(target, NO, NO, "Initial calibration");
             BOOL ownProcess = baseline == NoConsent;
-            if (ownProcess) baseline = captureMarker(target, YES);
+            if (ownProcess) baseline = probe(target, YES, NO, "Initial calibration");
             fprintf(stderr, "Calibrating %s pixel probe: baseline=%d\n",
                     ownProcess ? "current-process ScreenCaptureKit" : "external ScreenCaptureKit", baseline);
             require(baseline == MarkerVisible, "initial capture did not contain the viewer's red/blue marker");
+            require(probe(control, ownProcess, YES, "Initial calibration") == MarkerVisible,
+                    "initial capture did not contain the unprotected caller's blue/red marker");
             for (int cycle = 0; cycle < 2; cycle++) {
+                fprintf(stderr, "Beginning Stealth cycle %d\n", cycle + 1);
                 NSRect previous = viewer.frame;
                 checkStealth(viewer, YES, YES);
                 require(viewer.isVisible && viewer.isKeyWindow && NSEqualRects(viewer.frame, previous),
                         "enabling the normal Stealth mask hid, moved, resized or defocused the viewer");
                 [CATransaction flush];
-                int on = ownProcess ? captureMarker(target, YES) : externalMarker(target);
+                int on = probe(target, ownProcess, NO, "Stealth on");
                 fprintf(stderr, "Cycle %d: Stealth on, ScreenCaptureKit marker result=%d\n", cycle + 1, on);
-                require(on == MarkerAbsent, "the calibrated recorder still sees the marker with the mask installed");
+                require(on != MarkerVisible, "the calibrated recorder still sees the marker with the mask installed");
+                require(on == MarkerAbsent || missingTargetFrame(on), "the masked viewer probe failed");
+                require(probe(control, ownProcess, YES, "Stealth on") == MarkerVisible,
+                        "the recorder could not read the unprotected caller while the viewer was masked");
+                require(viewer.isKeyWindow, "the control probe took focus from the viewer");
                 checkStealth(viewer, NO, NO);
-                int off = ownProcess ? captureMarker(target, YES) : externalMarker(target);
+                int off = probe(target, ownProcess, NO, "Stealth off");
                 fprintf(stderr, "Cycle %d: Stealth off, ScreenCaptureKit marker result=%d\n", cycle + 1, off);
                 require(off == MarkerVisible, "disabling Stealth did not restore the visible marker");
             }
