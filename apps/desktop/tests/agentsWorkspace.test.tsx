@@ -352,7 +352,7 @@ it("waits for local detection before offering installs", async () => {
 
 const project: LocalWorkConnector = {
   enabled: true, connectorId: "this-project", label: "Work laptop", provider: "codex",
-  projectPath: "/work/pioneer", lastError: null, workContext: true,
+  projectPath: "/work/pioneer", lastError: null,
 };
 const autoApprove = "Automatically approve read-only work tools";
 function approvalPage(accountScope?: string) {
@@ -362,21 +362,22 @@ function approvalPage(accountScope?: string) {
     workspaceScope={accountScope ? { accountScope, profile: null } : undefined} />;
 }
 
-it("defaults to asking and saves automatic approvals to the signed-in owner's local project", async () => {
+it("automatically approves reads by default and saves changes to the selected project and profile", async () => {
   const user = userEvent.setup();
   ipc.handle("work_connector_statuses", () => [project]);
   ipc.handle("work_connector_set_access", ({ enabled }) => ({ ...project, autoApprove: enabled }));
   render(approvalPage("owner"));
   const setting = await screen.findByRole("checkbox", { name: autoApprove });
   await waitFor(() => expect(setting).toBeEnabled());
-  expect(setting).not.toBeChecked();
+  expect(setting).toBeChecked();
   expect(setting).toHaveAccessibleDescription(/pioneer/);
-  await user.click(setting);
-  await waitFor(() => expect(setting).toBeChecked());
+  expect(setting).toHaveAccessibleDescription(/review permission requests from external work tools/i);
   await user.click(setting);
   await waitFor(() => expect(setting).not.toBeChecked());
+  await user.click(setting);
+  await waitFor(() => expect(setting).toBeChecked());
   expect(ipc.calls.filter(({ cmd }) => cmd === "work_connector_set_access").map(call => call.args))
-    .toEqual([true, false].map(enabled => ({ accountScope: "owner", connectorId: "this-project", agentId: "codex", source: "autoApprove", enabled })));
+    .toEqual([false, true].map(enabled => ({ accountScope: "owner", connectorId: "this-project", agentId: "codex", source: "autoApprove", enabled })));
 });
 
 it("directs an owner without a local project to project setup", async () => {
@@ -386,32 +387,59 @@ it("directs an owner without a local project to project setup", async () => {
   const openProjects = await screen.findByRole("button", { name: "Project settings" });
   const setting = screen.getByRole("checkbox", { name: autoApprove });
   expect(setting).toBeDisabled();
-  expect(setting).not.toBeChecked();
+  expect(setting).toBeChecked();
   expect(setting).toHaveAccessibleDescription(/connect a project on this computer/i);
   await user.click(openProjects);
   expect(screen.getByRole("tab", { name: "My agents" })).toHaveAttribute("aria-selected", "true");
   expect(ipc.calls.some(({ cmd }) => cmd === "work_connector_set_access")).toBe(false);
 });
 
-it("requires work context before automatically approving reads for a fixed agent", async () => {
+it("carries the approval choice from Add project into Behavior before the first question", async () => {
   const user = userEvent.setup();
-  ipc.handle("work_connector_statuses", () => [{ ...project, workContext: false, autoApprove: true }]);
-  ipc.handle("work_connector_set_access", () => project);
+  const rows: LocalWorkConnector[] = [];
+  ipc.handle("work_connector_statuses", () => rows);
+  ipc.handle("work_connector_choose_project", () => "/work/pioneer");
+  ipc.handle("work_connector_enable", ({ autoApprove }) => {
+    expect(autoApprove).toBe(false);
+    const connected = { ...project, computerOwned: true, defaultAutoApprove: false };
+    rows.push(connected);
+    return connected;
+  });
   render(approvalPage("owner"));
-  const context = await screen.findByRole("checkbox", { name: "Use work agent context" });
-  const setting = screen.getByRole("checkbox", { name: autoApprove });
-  await waitFor(() => expect(context).toBeEnabled());
-  expect(setting).toBeDisabled();
+  await user.click(await screen.findByRole("button", { name: "Project settings" }));
+  const add = await screen.findByRole("button", { name: "Add project" });
+  await waitFor(() => expect(add).toBeEnabled());
+  await user.click(add);
+  const initial = await screen.findByRole("checkbox", { name: autoApprove });
+  expect(initial).toBeChecked();
+  await user.click(initial);
+  await user.click(screen.getByRole("button", { name: "Connect project" }));
+  await screen.findByRole("button", { name: "Open pioneer" });
+  await user.click(screen.getByRole("tab", { name: "Behavior" }));
+  const setting = await screen.findByRole("checkbox", { name: autoApprove });
+  await waitFor(() => expect(setting).toBeEnabled());
   expect(setting).not.toBeChecked();
-  expect(setting).toHaveAccessibleDescription(/enable.*use work agent context/i);
+  expect(ipc.calls.some(({ cmd }) => cmd === "work_connector_set_access")).toBe(false);
+});
+
+it("keeps a fixed profile's explicit approval preference even when its legacy context flag is off", async () => {
+  const user = userEvent.setup();
+  ipc.handle("work_connector_statuses", () => [{ ...project, workContext: false, autoApprove: false }]);
+  ipc.handle("work_connector_set_access", () => ({ ...project, workContext: false, autoApprove: true }));
+  render(approvalPage("owner"));
+  const permissions = within(await screen.findByRole("region", { name: "Work tool approvals" }));
+  const setting = permissions.getByRole("checkbox", { name: autoApprove });
+  await waitFor(() => expect(setting).toBeEnabled());
+  expect(permissions.getAllByRole("checkbox")).toEqual([setting]);
+  expect(setting).not.toBeChecked();
   const selector = screen.getByRole("combobox", { name: "Agent profile" });
   await user.click(selector);
   expect(screen.getAllByRole("option")).toHaveLength(1);
   await user.keyboard("{Escape}");
-  await user.click(context);
-  await waitFor(() => expect(setting).toBeEnabled());
+  await user.click(setting);
+  await waitFor(() => expect(setting).toBeChecked());
   expect(ipc.calls.filter(({ cmd }) => cmd === "work_connector_set_access").map(c => c.args)).toEqual([
-    { accountScope: "owner", connectorId: project.connectorId, source: "workContext", enabled: true, agentId: "codex" },
+    { accountScope: "owner", connectorId: project.connectorId, source: "autoApprove", enabled: true, agentId: "codex" },
   ]);
 });
 
@@ -419,65 +447,56 @@ it("isolates permission changes between folders and profiles that use the same p
   const user = userEvent.setup();
   const auditor = { ...custom, id: "audit-team", name: "Audit agent" };
   const unavailable = { ...custom, id: "offline", name: "Unavailable agent", available: false };
-  const enabled = { workContext: true, autoApprove: true, githubRepository: "acme/orders" };
   const office: LocalWorkConnector = {
     ...project, computerOwned: true, connectorId: "office", projectPath: "/work/orders",
-    workContext: true, autoApprove: true, githubRepository: "acme/default",
-    agentAccess: { [custom.id]: enabled },
+    autoApprove: true, agentAccess: { [custom.id]: { autoApprove: false } },
   };
   const second: LocalWorkConnector = {
-    ...office, connectorId: "lab", projectPath: "/work/tools",
-    agentAccess: { [auditor.id]: { workContext: true, autoApprove: false, githubRepository: "acme/tools" } },
+    ...office, connectorId: "lab", projectPath: "/work/tools", defaultAutoApprove: false,
+    agentAccess: { [auditor.id]: { autoApprove: true } },
   };
   ipc.handle("work_connector_statuses", () => [office, second]);
   ipc.handle("work_connector_set_access", ({ connectorId, agentId, source, enabled }) => {
-    if (connectorId !== "office" || agentId !== auditor.id || source !== "github" || !enabled) {
+    if (connectorId !== "office" || agentId !== auditor.id || source !== "autoApprove" || enabled) {
       throw new Error("Unexpected permission change");
     }
-    return { ...office, agentAccess: { ...office.agentAccess, [auditor.id]: {
-      workContext: false, autoApprove: false, githubRepository: "acme/orders",
-    } } };
+    return { ...office, agentAccess: { ...office.agentAccess, [auditor.id]: { autoApprove: false } } };
   });
   const page = approvalPage("owner");
   ipc.handle("agent_hub_state", () => ({ ...state, profiles: [custom, auditor, unavailable], default_id: custom.id }));
   render(page);
   const agents = await screen.findByRole("combobox", { name: "Agent profile" });
   const folders = screen.getByRole("combobox", { name: "Project" });
-  const context = screen.getByRole("checkbox", { name: "Use work agent context" });
-  const github = screen.getByRole("checkbox", { name: "Read GitHub pull requests" });
   const auto = screen.getByRole("checkbox", { name: autoApprove });
   await waitFor(() => expect(agents).toHaveTextContent(custom.name));
   await user.click(agents);
   expect(screen.queryByRole("option", { name: unavailable.name })).toBeNull();
   await user.keyboard("{Escape}");
-  expect(context).toBeChecked();
-  expect(auto).toBeChecked();
-  expect(github).toBeChecked();
-  expect(github).toHaveAccessibleDescription(/acme\/orders/);
+  expect(auto).not.toBeChecked();
+  expect(auto).toHaveAccessibleDescription(/orders on this computer/);
 
   async function choose(selector: HTMLElement, option: string) {
     await user.click(selector);
     await user.click(await screen.findByRole("option", { name: option }));
   }
   await choose(agents, auditor.name);
-  expect(context).not.toBeChecked();
-  expect(auto).toBeDisabled();
-  expect(github).not.toBeChecked();
-  await user.click(github);
-  await waitFor(() => expect(github).toBeChecked());
+  expect(auto).toBeEnabled();
+  expect(auto).toBeChecked();
+  await user.click(auto);
+  await waitFor(() => expect(auto).not.toBeChecked());
   expect(ipc.calls.filter(({ cmd }) => cmd === "work_connector_set_access").map(c => c.args)).toEqual([
-    { accountScope: "owner", connectorId: "office", agentId: auditor.id, source: "github", enabled: true },
+    { accountScope: "owner", connectorId: "office", agentId: auditor.id, source: "autoApprove", enabled: false },
   ]);
   await choose(folders, "/work/tools");
   expect(agents).toHaveTextContent(custom.name);
-  expect(github).not.toBeChecked();
-  expect(context).not.toBeChecked();
-  await choose(agents, auditor.name);
-  expect(context).toBeChecked();
   expect(auto).not.toBeChecked();
-  expect(github).toHaveAccessibleDescription(/acme\/tools/);
-  await choose(folders, "/work/orders");
+  await choose(agents, auditor.name);
   expect(auto).toBeChecked();
+  expect(auto).toHaveAccessibleDescription(/tools on this computer/);
+  await choose(folders, "/work/orders");
+  expect(auto).not.toBeChecked();
+  await choose(agents, auditor.name);
+  expect(auto).not.toBeChecked();
 });
 
 it("does not substitute another ACP profile when the fixed project agent is unavailable", async () => {
@@ -491,36 +510,32 @@ it("does not substitute another ACP profile when the fixed project agent is unav
   expect(within(agents).queryByRole("option", { name: custom.name })).toBeNull();
   const setting = screen.getByRole("checkbox", { name: autoApprove });
   expect(setting).toBeDisabled();
-  expect(setting).not.toBeChecked();
+  expect(setting).toBeChecked();
   await user.click(setting);
   expect(ipc.calls.some(({ cmd }) => cmd === "work_connector_set_access")).toBe(false);
 });
 
-it("keeps native permissions when GitHub sign-in fails and revokes GitHub access without reconnecting", async () => {
+it("keeps the saved approval preference after a failed save and can retry without reconnecting", async () => {
   const user = userEvent.setup();
   let ready = false;
   ipc.handle("work_connector_statuses", () => [{ ...project, autoApprove: true }]);
   ipc.handle("work_connector_set_access", ({ enabled }) => {
-    if (enabled && !ready) throw new Error("Sign in to the GitHub CLI on this computer.");
-    return { ...project, autoApprove: true, githubRepository: enabled ? "acme/pioneer" : null };
+    if (!ready) throw new Error("Could not save the project preference.");
+    return { ...project, autoApprove: enabled };
   });
   render(approvalPage("owner"));
-  const github = await screen.findByRole("checkbox", { name: "Read GitHub pull requests" });
-  await waitFor(() => expect(github).toBeEnabled());
-  await user.click(github);
-  expect(await screen.findByRole("alert")).toHaveTextContent("Sign in to the GitHub CLI");
-  expect(github).not.toBeChecked();
-  expect(screen.getByRole("checkbox", { name: autoApprove })).toBeChecked();
+  const setting = await screen.findByRole("checkbox", { name: autoApprove });
+  await waitFor(() => expect(setting).toBeEnabled());
+  await user.click(setting);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not save the project preference.");
+  expect(setting).toBeChecked();
   ready = true;
-  await user.click(github);
-  await waitFor(() => expect(github).toBeChecked());
-  expect(github).toHaveAccessibleDescription(/acme\/pioneer/);
-  await user.click(github);
-  await waitFor(() => expect(github).not.toBeChecked());
-  expect(github).not.toHaveAccessibleDescription(/acme\/pioneer/);
+  await user.click(setting);
+  await waitFor(() => expect(setting).not.toBeChecked());
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(ipc.calls.filter(({ cmd }) => cmd === "work_connector_set_access").map(c => c.args)).toEqual(
-    [true, true, false].map(enabled => ({
-      accountScope: "owner", connectorId: project.connectorId, agentId: "codex", source: "github", enabled,
+    [false, false].map(enabled => ({
+      accountScope: "owner", connectorId: project.connectorId, agentId: "codex", source: "autoApprove", enabled,
     })));
   expect(ipc.calls.some(({ cmd }) => cmd === "work_connector_enable" || cmd === "work_connector_disable")).toBe(false);
 });
@@ -531,12 +546,12 @@ it("disables the setting after sign-in expires during a save and reloads the own
   ipc.handle("work_connector_set_access", () => { throw new Error("Your sign-in changed."); });
   render(approvalPage("owner"));
   const setting = await screen.findByRole("checkbox", { name: autoApprove });
-  await waitFor(() => expect(setting).toBeChecked());
+  await waitFor(() => expect(setting).toBeEnabled());
   await user.click(setting);
   expect(await screen.findByRole("alert")).toHaveTextContent("Your sign-in changed.");
   expect(setting).toBeDisabled();
-  expect(setting).not.toBeChecked();
-  ipc.handle("work_connector_statuses", () => [project]);
+  expect(setting).toBeChecked();
+  ipc.handle("work_connector_statuses", () => [{ ...project, autoApprove: false }]);
   await user.click(screen.getByRole("button", { name: "Try again" }));
   await waitFor(() => expect(setting).toBeEnabled());
   expect(setting).not.toBeChecked();
@@ -548,11 +563,17 @@ it.each(["read", "save"])("ignores an old account's pending %s when accounts swi
   const delayed = new Promise<LocalWorkConnector>(resolve => { finish = resolve; });
   ipc.handle("work_connector_statuses", ({ accountScope }) => {
     if (accountScope === "old" && pending === "read") return delayed.then(status => [status]);
-    return [{ ...project, connectorId: String(accountScope), projectPath: "/work/" + String(accountScope) }];
+    return [{ ...project, connectorId: String(accountScope), projectPath: "/work/" + String(accountScope), autoApprove: accountScope !== "new" }];
   });
   ipc.handle("work_connector_set_access", () => delayed);
   const { rerender } = render(approvalPage("old"));
   await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "work_connector_statuses", args: { accountScope: "old" } }));
+  if (pending === "read") {
+    const setting = screen.getByRole("checkbox", { name: autoApprove });
+    expect(setting).toBeDisabled();
+    expect(setting).toBeChecked();
+    expect(setting).toHaveAccessibleDescription(/checking this computer’s projects/i);
+  }
   if (pending === "save") {
     const setting = screen.getByRole("checkbox", { name: autoApprove });
     await waitFor(() => expect(setting).toBeEnabled());
@@ -570,7 +591,7 @@ it.each(["read", "save"])("ignores an old account's pending %s when accounts swi
   expect(screen.queryByText("/work/new")).toBeNull();
   const signedOut = screen.getByRole("checkbox", { name: autoApprove });
   expect(signedOut).toBeDisabled();
-  expect(signedOut).not.toBeChecked();
+  expect(signedOut).toBeChecked();
   expect(signedOut).toHaveAccessibleDescription(/sign in/i);
   expect(new Set(ipc.calls.filter(({ cmd }) => cmd === "work_connector_statuses").map(call => call.args.accountScope)))
     .toEqual(new Set(["old", "new"]));

@@ -308,7 +308,10 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
     const route = chatRoute(project, pref.agents?.[project.id]);
     if (!route) return;
     const target = route.connector;
-    let options: WorkQuestionOptions | undefined = route.agentId ? { agent_id: route.agentId } : undefined;
+    let options: WorkQuestionOptions = {
+      answer_mode: sessionId ? (source === "user" ? "meeting_typed" : "meeting") : "standalone",
+    };
+    if (route.agentId) options.agent_id = route.agentId;
     if (route.agentId && !pref.agents?.[project.id]) {
       store.setPreferences({ agents: { ...pref.agents, [project.id]: route.agentId } });
     }
@@ -321,7 +324,7 @@ function WorkConnectorQuestions({ candidates, accountScope, accountLabel, onScop
       if (parent) options = { ...options, ...followupContext(parent, storage.destination, recent) };
     }
     return store.add({ jobId: questionId ?? crypto.randomUUID(), connector: target, source, question, options, destination: storage.destination });
-  }, [store, storage.destination]);
+  }, [store, storage.destination, sessionId]);
 
   useEffect(() => {
     if (automatic && selectedId && !selected && readingLocal) return;

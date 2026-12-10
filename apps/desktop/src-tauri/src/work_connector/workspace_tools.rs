@@ -20,20 +20,26 @@ pub(super) fn allows_work_tool(name: &str, annotations: &Value) -> bool {
     matches!(
         name,
         "slack_search_messages"
+            | "slack_search_public"
+            | "slack_search_public_and_private"
             | "slack_search_all"
             | "slack_search_channels"
             | "slack_search_users"
             | "slack_list_channels"
+            | "slack_list_user_channels"
             | "slack_get_channel_history"
             | "slack_get_thread_replies"
             | "slack_read_channel"
             | "slack_read_thread"
             | "slack_read_file"
             | "slack_read_user_profile"
-            | "getJiraIssue"
-            | "searchJiraIssuesUsingJql"
-            | "getVisibleJiraProjects"
+            | "atlassianUserInfo"
             | "getAccessibleAtlassianResources"
+            | "lookupJiraAccountId"
+            | "listJiraProjects"
+            | "getVisibleJiraProjects"
+            | "searchJiraIssuesUsingJql"
+            | "getJiraIssue"
             | "getConfluencePage"
             | "getConfluencePageAncestors"
             | "getConfluencePageFooterComments"
@@ -41,6 +47,9 @@ pub(super) fn allows_work_tool(name: &str, annotations: &Value) -> bool {
             | "searchConfluenceUsingCql"
             | "searchAtlassian"
             | "fetchAtlassian"
+            | "jira_get_user_profile"
+            | "jira_get_all_projects"
+            | "jira_search_projects"
             | "jira_get_issue"
             | "jira_search"
             | "confluence_get_page"
@@ -291,8 +300,23 @@ fn definitions(access: Option<&ProjectAccess>) -> Vec<Value> {
         ),
     ];
     if access.is_some_and(|a| a.github_repository.is_some()) {
-        tools.push(tool("list_pull_requests","Check open, closed and merged GitHub pull requests in this project's authorized repository. Filter by title words when the branch name is unknown. Use exact base or head branch names when known.",
-            json!({"base":{"type":"string"},"head":{"type":"string"},"title":{"type":"string","minLength":1,"maxLength":80,"description":"Plain words to match in the PR title, for example AWS integration."},"limit":limit(100)}),&[]));
+        tools.push(tool(
+            "list_pull_requests",
+            concat!(
+                "Check open, closed and merged PRs in this project's authorized GitHub repository. ",
+                "For a feature or ticket, first search title words or the ticket ID across head branches. ",
+                "Keep any target branch the user specified. If the title search is empty, check ",
+                "relevant branch names found in the checkout. For an exact branch question, use its branch filter."
+            ),
+            json!({
+                "base":{"type":"string","description":"Exact target branch."},
+                "head":{"type":"string","description":"Exact source branch. Omit for a feature search across source branches."},
+                "title":{"type":"string","minLength":1,"maxLength":80,"description":"Feature words or a ticket ID to match in PR titles."},
+                "check_authorship":{"type":"boolean","default":false,"description":"For a question about who opened a PR, compare its author to the connected GitHub account on the project computer."},
+                "limit":limit(100)
+            }),
+            &[],
+        ));
     }
     if access.is_some_and(|a| a.work_context) {
         tools.push(tool("search_project_chats", "List or search earlier Claude Code and Codex conversations saved for this exact project on the work computer. Use when a question refers to prior discussions or decisions.",
@@ -334,6 +358,8 @@ enum Tool {
         head: Option<String>,
         title: Option<String>,
         limit: Option<usize>,
+        #[serde(default)]
+        check_authorship: bool,
     },
 }
 
@@ -366,7 +392,7 @@ async fn call(
         Tool::SearchProjectChats { query, limit } => {
             let access = repo
                 .filter(|a| a.sources.work_context)
-                .ok_or("Enable work agent context on the project computer to search earlier chats.")?;
+                .ok_or("Project chat history is unavailable to this agent on the project computer.")?;
             access
                 .while_active(project_history::list(
                     root,
@@ -379,7 +405,7 @@ async fn call(
         Tool::ReadProjectChat { session, limit, before } => {
             let access = repo
                 .filter(|a| a.sources.work_context)
-                .ok_or("Enable work agent context on the project computer to read earlier chats.")?;
+                .ok_or("Project chat history is unavailable to this agent on the project computer.")?;
             access
                 .while_active(project_history::read(
                     root,
@@ -390,14 +416,13 @@ async fn call(
                 ))
                 .await?
         }
-        Tool::ListPullRequests { base, head, title, limit } => {
-            let repo =
-                repo.ok_or("Enable GitHub pull request access for this project on its work laptop.")?;
+        Tool::ListPullRequests { base, head, title, limit, check_authorship } => {
+            let repo = repo.ok_or("This project connection has no verified github.com origin.")?;
             let origin = repo
                 .sources
                 .github_repository
                 .as_deref()
-                .ok_or("Enable GitHub pull request access for this project on its work laptop.")?;
+                .ok_or("This project connection has no verified github.com origin.")?;
             repo.while_active(repository::pull_requests(
                 root,
                 origin,
@@ -405,6 +430,7 @@ async fn call(
                 head.as_deref(),
                 title.as_deref(),
                 limit.unwrap_or(30).clamp(1, 100),
+                check_authorship,
             ))
             .await?
         }
@@ -448,6 +474,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(hosted["result"]["isError"], true);
+        assert_eq!(
+            call(&root, None, "list_pull_requests", json!({"check_authorship":true})).await.unwrap_err(),
+            "This project connection has no verified github.com origin."
+        );
+        assert_eq!(
+            call(&root, None, "list_pull_requests", json!({"check_authorship":"true"})).await.unwrap_err(),
+            "Unknown project tool or invalid arguments."
+        );
         assert_eq!(
             call(&root, None, "list_pull_requests", json!({"repository":"someone/else"})).await.unwrap_err(),
             "Unknown project tool or invalid arguments."
@@ -502,9 +536,37 @@ mod tests {
     #[test]
     fn work_operations_require_read_only_metadata_or_a_known_lookup() {
         assert!(allows_work_tool("lookup", &json!({"readOnlyHint":true})));
-        assert!(allows_work_tool("slack_read_thread", &Value::Null));
+        for read in [
+            "slack_read_thread",
+            "slack_list_user_channels",
+            "slack_search_public",
+            "slack_search_public_and_private",
+            "atlassianUserInfo",
+            "getAccessibleAtlassianResources",
+            "getVisibleJiraProjects",
+            "listJiraProjects",
+            "lookupJiraAccountId",
+            "searchJiraIssuesUsingJql",
+            "jira_get_user_profile",
+            "jira_get_all_projects",
+            "jira_search_projects",
+            "jira_search",
+        ] {
+            assert!(allows_work_tool(read, &Value::Null));
+            assert!(!allows_work_tool(read, &json!({"readOnlyHint":false})));
+            assert!(!allows_work_tool(read, &json!({"destructiveHint":true})));
+        }
         assert!(allows_work_tool("getJiraIssue", &json!({})));
-        for name in ["lookup", "send_message", "slack_read_thread_and_post", "jira_create_issue"] {
+        for name in [
+            "lookup",
+            "send_message",
+            "slack_read_thread_and_post",
+            "jira_create_issue",
+            "editJiraIssue",
+            "executeWrite",
+            "executeDestructive",
+            "searchJiraIssuesUsingJqlAndUpdate",
+        ] {
             assert!(!allows_work_tool(name, &Value::Null));
         }
         assert!(!allows_work_tool("getJiraIssue", &json!({"readOnlyHint":false})));

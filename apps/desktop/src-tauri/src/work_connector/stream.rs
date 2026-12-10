@@ -139,13 +139,14 @@ pub(super) async fn claude(
     settings: &AgentSettings,
     partial: &Publisher,
     server: &super::workspace_tools::WorkspaceServer,
-    work: Option<&super::approvals::WorkApprovals>,
+    work: Option<(String, &super::approvals::WorkApprovals)>,
 ) -> Result<String, String> {
     let project = match work {
-        Some(approvals) => Some((super::claude_mcp::prepare(root).await?, approvals)),
+        Some((question, approvals)) => Some((super::claude_mcp::prepare(root).await?, question, approvals)),
         None => None,
     };
-    let mut cmd = claude_command(binary, root, settings, server, project.as_ref().map(|(config, _)| config))?;
+    let mut cmd =
+        claude_command(binary, root, settings, server, project.as_ref().map(|(config, _, _)| config))?;
     let mut child = cmd.spawn().map_err(|_| "Couldn't start Claude Code on the work laptop.")?;
     let mut diagnostic = Diagnostic::capture(&mut child);
     let mut input = child.stdin.take().ok_or("Claude Code input unavailable.")?;
@@ -153,15 +154,17 @@ pub(super) async fn claude(
     let mut reader = BufReader::new(output);
     // Older CLIs expand @file directly from prompt text, even with built-in tools disabled.
     let prompt = async { Ok::<_, String>(prompt.await?.replace('@', r"\u0040")) };
-    let outcome = if let Some((project, approvals)) = project {
-        let work = super::claude_mcp::configure(project, server, &mut input, &mut reader).await?;
+    let outcome = if let Some((project, question, approvals)) = project {
+        let mut work =
+            super::claude_mcp::configure(project, server, &question, &mut input, &mut reader).await?;
         let request = format!(
-            "Claude work MCP connection status on the project computer: {}. If a requested service is missing, explain that this session could not reach it and suggest checking /mcp in Claude Code on the project computer.\n{}",
-            work.availability,
+            "Claude work MCP status on the project computer: {}. This inventory covers Claude's external services. CoRuby's project tools, including any authorized GitHub PR lookup, are listed separately. For a missing work service, report the specific connection or tool limitation.\n{}",
+            work.availability(),
             prompt.await?
         );
         rpc(&mut input, json!({"type":"user","message":{"role":"user","content":request}})).await?;
-        let result = read_claude_with_tools(&mut reader, partial, Some((&mut input, &work, approvals))).await;
+        let result =
+            read_claude_with_tools(&mut reader, partial, Some((&mut input, &mut work, approvals))).await;
         drop(input);
         result
     } else {
@@ -208,7 +211,7 @@ async fn read_claude_with_tools(
     partial: &Publisher,
     mut work: Option<(
         &mut tokio::process::ChildStdin,
-        &super::claude_mcp::WorkTools,
+        &mut super::claude_mcp::WorkTools,
         &super::approvals::WorkApprovals,
     )>,
 ) -> Result<String, String> {
@@ -217,14 +220,17 @@ async fn read_claude_with_tools(
     let mut model = None;
     let mut provider_failure: Option<&str> = None;
     let mut saw_event = false;
-    while let Some(msg) =
-        event(reader).await.map_err(|error| provider_failure.map_or(error, str::to_owned))?
-    {
+    loop {
+        let incoming = if let Some((input, policy, approvals)) = work.as_mut() {
+            policy.next_event(*input, reader, approvals).await
+        } else {
+            event(reader).await
+        };
+        let Some(msg) = incoming.map_err(|error| provider_failure.map_or(error, str::to_owned))? else {
+            break;
+        };
         saw_event = true;
         if msg["type"] == "control_request" {
-            if let Some((input, policy, approvals)) = work.as_mut() {
-                policy.respond(*input, &msg, approvals).await?;
-            }
             continue;
         }
         if !msg["parent_tool_use_id"].is_null() {

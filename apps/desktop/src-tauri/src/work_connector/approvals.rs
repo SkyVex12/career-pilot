@@ -1,7 +1,12 @@
 //! A provider may ask for a decision only after it identifies a permitted read.
 //! Each decision belongs to one invocation and expires with its question.
 use serde::{Deserialize, Serialize};
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize)]
@@ -29,6 +34,8 @@ pub(super) struct WorkApprovals {
     automatic: bool,
     grant_scope: Option<String>,
     pending: Arc<tokio::sync::Mutex<()>>,
+    recorder: crate::support_reports::Recorder,
+    reported_block: Arc<OnceLock<()>>,
 }
 
 impl WorkApprovals {
@@ -43,6 +50,26 @@ impl WorkApprovals {
     pub(super) fn automatic(mut self, enabled: bool) -> Self {
         self.automatic = enabled;
         self
+    }
+
+    pub(super) fn with_recorder(mut self, recorder: crate::support_reports::Recorder) -> Self {
+        self.recorder = recorder;
+        self
+    }
+
+    /// Report an attempted external tool that the meeting policy rejected, once per question.
+    pub(super) fn policy_blocked(&self, name: &str) {
+        if let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|s| s.split_once("__"))
+            && !server.is_empty()
+            && server != "coruby_project"
+            && !tool.is_empty()
+        {
+            self.reported_block.get_or_init(|| {
+                self.recorder.code(crate::support_reports::Code::Agent(
+                    crate::support_reports::Agent::WorkToolPolicyBlocked,
+                ));
+            });
+        }
     }
 
     pub(super) fn for_registration(mut self, pin: Option<&str>) -> Self {

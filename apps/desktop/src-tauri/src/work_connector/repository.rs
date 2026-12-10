@@ -506,6 +506,49 @@ fn scoped_pr_rows(origin: &str, raw: &str) -> Result<Vec<Value>, String> {
     Ok(rows)
 }
 
+fn github(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(std::env::temp_dir())
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
+        .env("GH_PAGER", "")
+        .env_remove("GH_DEBUG");
+    cmd
+}
+
+async fn connected_github_login(binary: &Path) -> Option<String> {
+    let lookup = run(
+        github(binary),
+        &["api", "--hostname", "github.com", "--method", "GET", "user", "--jq", ".login // empty"],
+    );
+    let (ok, login) = tokio::time::timeout(Duration::from_secs(4), lookup).await.ok()?.ok()?;
+    (ok && !login.is_empty()
+        && login.len() <= 100
+        && login.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+    .then_some(login)
+}
+
+async fn add_authorship(result: &mut Value, requested: bool, lookup: impl Future<Output = Option<String>>) {
+    if !requested {
+        return;
+    }
+    let Some(rows) = result["pull_requests"].as_array_mut().filter(|rows| !rows.is_empty()) else { return };
+    let Some(login) = lookup.await else {
+        result["authorship_note"] =
+            json!("GitHub could not verify the connected account on the project computer.");
+        return;
+    };
+    for row in rows {
+        let matches = row["author"]["login"]
+            .as_str()
+            .filter(|author| !author.is_empty())
+            .map(|author| author.eq_ignore_ascii_case(&login));
+        row["authored_by_connected_account"] = json!(matches);
+    }
+    result["connected_account_login"] = json!(login);
+}
+
 pub(super) async fn pull_requests(
     root: &Path,
     permitted: &str,
@@ -513,28 +556,24 @@ pub(super) async fn pull_requests(
     head: Option<&str>,
     title: Option<&str>,
     limit: usize,
+    check_authorship: bool,
 ) -> Result<Value, String> {
     let origin = github_origin(root).await?;
     if !origin.eq_ignore_ascii_case(permitted) {
         return Err(
-            "The project's GitHub origin changed. Re-enable pull request access on the project computer."
+            "The project's GitHub origin changed. Reconnect the project folder on the project computer to use its new origin."
                 .into(),
         );
     }
     let binary = executable("gh", root)
         .ok_or("Install GitHub CLI and sign in on the project computer to check live pull requests.")?;
-    let mut cmd = Command::new(binary);
-    cmd.current_dir(std::env::temp_dir())
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
-        .env("GH_PAGER", "")
-        .env_remove("GH_DEBUG")
-        .arg("pr")
-        .arg("list")
-        .arg("--repo")
-        .arg(format!("github.com/{origin}"))
-        .args(["--state", "all", "--json", "number,title,state,baseRefName,headRefName,url,author"]);
+    let mut cmd = github(&binary);
+    cmd.arg("pr").arg("list").arg("--repo").arg(format!("github.com/{origin}")).args([
+        "--state",
+        "all",
+        "--json",
+        "number,title,state,baseRefName,headRefName,url,author",
+    ]);
     if let Some(title) = title {
         cmd.arg("--search").arg(title_search(title)?);
     }
@@ -558,15 +597,45 @@ pub(super) async fn pull_requests(
     if !ok {
         return Err("GitHub could not verify pull requests. Check GitHub CLI sign-in, access to this repository, and connectivity on the project computer.".into());
     }
-    let mut rows = scoped_pr_rows(&origin, &raw)?;
+    let mut result = pr_search_result(&origin, &raw, base, head, title, limit)?;
+    add_authorship(&mut result, check_authorship, connected_github_login(&binary)).await;
+    Ok(result)
+}
+
+fn pr_search_result(
+    origin: &str,
+    raw: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    title: Option<&str>,
+    limit: usize,
+) -> Result<Value, String> {
+    let mut rows = scoped_pr_rows(origin, raw)?;
     let more = rows.len() > limit;
     rows.retain(|row| {
         base.is_none_or(|b| row["baseRefName"] == b) && head.is_none_or(|h| row["headRefName"] == h)
     });
     rows.truncate(limit);
-    Ok(
-        json!({"repository":origin,"base":base,"head":head,"title":title,"more_results":more,"pull_requests":rows}),
-    )
+    let note = if more {
+        Some("The lookup reached its result limit. Report only the matches shown or narrow the search.")
+    } else if rows.is_empty() && head.is_some() {
+        Some(
+            "No PR matched these filters for this exact head branch. For a feature question, search its title words or ticket ID across head branches.",
+        )
+    } else if rows.is_empty() && title.is_some() {
+        Some(
+            "No PR title matched these filters. For a feature question, also check a related head branch found in the checkout.",
+        )
+    } else if rows.is_empty() && base.is_some() {
+        Some("No PR matched this exact target branch. Other target branches were outside the search.")
+    } else {
+        None
+    };
+    let mut result = json!({"repository":origin,"base":base,"head":head,"title":title,"more_results":more,"pull_requests":rows});
+    if let Some(note) = note {
+        result["scope_note"] = json!(note);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -575,6 +644,33 @@ mod tests {
 
     async fn fixture_git(root: &Path, args: &[&str]) {
         assert!(run(git(root).unwrap(), args).await.unwrap().0, "{args:?}");
+    }
+
+    #[tokio::test]
+    async fn authorship_checks_only_requested_results_and_preserves_prs_when_identity_is_unknown() {
+        let rows = json!([
+            {"number":1, "url":"https://github.com/example/repo/pull/1", "author":{"login":"Fixture-User"}},
+            {"number":2, "url":"https://github.com/example/repo/pull/2", "author":{"login":"another-user"}},
+            {"number":3, "url":"https://github.com/example/repo/pull/3", "author":null}
+        ]);
+        let original = pr_search_result("example/repo", &rows.to_string(), None, None, None, 3).unwrap();
+        for (requested, rows) in [(false, original.clone()), (true, json!({"pull_requests":[]}))] {
+            let mut result = rows.clone();
+            add_authorship(&mut result, requested, async { panic!("Unexpected account lookup") }).await;
+            assert_eq!(result, rows);
+        }
+        let mut unavailable = original.clone();
+        add_authorship(&mut unavailable, true, async { None }).await;
+        assert_eq!(unavailable["pull_requests"], original["pull_requests"]);
+        assert!(unavailable["authorship_note"].is_string());
+        assert!(unavailable.get("connected_account_login").is_none());
+
+        let mut result = original;
+        add_authorship(&mut result, true, async { Some("fixture-user".into()) }).await;
+        assert_eq!(result["connected_account_login"], "fixture-user");
+        assert_eq!(result["pull_requests"][0]["authored_by_connected_account"], true);
+        assert_eq!(result["pull_requests"][1]["authored_by_connected_account"], false);
+        assert_eq!(result["pull_requests"][2]["authored_by_connected_account"], Value::Null);
     }
 
     #[test]
@@ -598,6 +694,47 @@ mod tests {
             let mixed = json!([row, {"number":12,"url":url}]);
             assert!(scoped_pr_rows(repo, &mixed.to_string()).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn an_exact_head_miss_leaves_the_feature_open_for_a_title_search() {
+        let repo = "example/project";
+        let review = json!({
+            "number":7, "url":"https://github.com/example/project/pull/7", "state":"OPEN",
+            "title":"OPS-42 Device sync", "headRefName":"ops-42-device-sync-rc", "baseRefName":"release"
+        });
+        let rows = json!([review]).to_string();
+        let exact =
+            pr_search_result(repo, &rows, Some("release"), Some("ops-42-device-sync"), None, 10).unwrap();
+        assert_eq!(exact["pull_requests"], json!([]));
+        assert_eq!(exact["head"], "ops-42-device-sync");
+        assert!(exact["scope_note"].as_str().unwrap().contains("this exact head branch"));
+
+        let feature = pr_search_result(repo, &rows, Some("release"), None, Some("Device sync"), 10).unwrap();
+        assert_eq!(feature["pull_requests"], json!([review]));
+        assert!(feature["head"].is_null());
+        assert_eq!(feature["base"], "release");
+        assert!(feature.get("scope_note").is_none());
+
+        let other_target =
+            pr_search_result(repo, &rows, Some("main"), None, Some("Device sync"), 10).unwrap();
+        assert_eq!(other_target["pull_requests"], json!([]));
+        assert_eq!(other_target["base"], "main");
+        assert!(other_target["scope_note"].as_str().unwrap().contains("title"));
+    }
+
+    #[test]
+    fn a_truncated_page_cannot_establish_the_absence_of_a_pull_request() {
+        let repo = "example/project";
+        let raw = json!([
+            {"number":1,"url":"https://github.com/example/project/pull/1","headRefName":"other"},
+            {"number":2,"url":"https://github.com/example/project/pull/2","headRefName":"another"}
+        ])
+        .to_string();
+        let result = pr_search_result(repo, &raw, None, Some("feature"), None, 1).unwrap();
+        assert_eq!(result["pull_requests"], json!([]));
+        assert_eq!(result["more_results"], true);
+        assert!(result["scope_note"].as_str().unwrap().contains("result limit"));
     }
 
     #[test]
@@ -660,7 +797,7 @@ mod tests {
         assert_eq!(info_with_budget(&root, 0).await.unwrap()["head"], head);
         assert_eq!(github_origin(&root).await.unwrap(), "owner/pioneer");
         assert!(
-            pull_requests(&root, "owner/old", Some("qa"), None, None, 10)
+            pull_requests(&root, "owner/old", Some("qa"), None, None, 10, true)
                 .await
                 .unwrap_err()
                 .contains("changed")

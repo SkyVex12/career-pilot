@@ -41,13 +41,15 @@ it("adds, opens and disconnects independent folders with no agent installed", as
   expect(screen.getByRole("button", { name: "Open catalog" })).toHaveAccessibleDescription(/Local/);
   await click("Add project");
   expect(await screen.findByText("/docs/handbook")).toBeVisible();
+  expect(screen.getByText(/its connected work tools, search chats saved for this folder/)).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: "Automatically approve read-only work tools" })).toBeChecked();
   expect(screen.getByRole("checkbox", { name: "Also allow my other computers" })).not.toBeChecked();
   expect(ipc.calls.some(call => call.cmd === "work_connector_enable")).toBe(false);
   await click("Connect project");
   const newProject = await screen.findByRole("button", { name: "Open handbook" });
   await waitFor(() => expect(newProject).toHaveFocus());
   expect(ipc.calls.find(call => call.cmd === "work_connector_enable")?.args).toEqual({
-    accountScope: "19", projectPath: "/docs/handbook", label: "This computer", localOnly: true,
+    accountScope: "19", projectPath: "/docs/handbook", label: "This computer", localOnly: true, autoApprove: true,
   });
   await click("Open ledger");
   expect(ipc.calls.find(c => c.cmd === "work_connector_open_project_folder")?.args).toEqual({ connectorId: "one", accountScope: "19" });
@@ -85,10 +87,11 @@ it("connects a shared folder without choosing an agent or changing an existing f
   await screen.findByRole("button", { name: "Open existing" });
   await click("Add project");
   await userEvent.click(await screen.findByRole("checkbox", { name: "Also allow my other computers" }));
+  await userEvent.click(screen.getByRole("checkbox", { name: "Automatically approve read-only work tools" }));
   fireEvent.change(screen.getByLabelText("Computer name"), { target: { value: "Design studio" } });
   await click("Connect project");
   expect(ipc.calls.find(c => c.cmd === "work_connector_enable")?.args).toEqual({
-    accountScope: "19", projectPath: "/work/new-project", label: "Design studio", localOnly: false,
+    accountScope: "19", projectPath: "/work/new-project", label: "Design studio", localOnly: false, autoApprove: false,
   });
   expect(await screen.findByRole("button", { name: "Open new-project" })).toHaveAccessibleDescription(/Shared/);
   expect(screen.getByRole("button", { name: "Open existing" })).toBeVisible();
@@ -127,7 +130,7 @@ it("drops saved paths and a pending picker result when the account changes", asy
   await act(async () => finish("/private/old"));
   expect(screen.queryByText("/private/old")).toBeNull();
   expect(screen.queryByRole("button", { name: "Connect project" })).toBeNull();
-  expect(await screen.findByText("No project folders connected.")).toBeVisible();
+  expect(await screen.findByText(/connect a folder to use your agent’s work tools/i)).toBeVisible();
   expect(ipc.calls.some(call => call.cmd === "work_connector_enable")).toBe(false);
 });
 
@@ -154,7 +157,7 @@ it.each(["Refresh connection", "background change"])("recovers an existing proje
   ipc.handle("work_connector_choose_project", () => "/work/new");
   ipc.handle("work_connector_enable", () => { throw Error(message); });
   render(screenFor());
-  await screen.findByText("No project folders connected.");
+  await screen.findByText(/connect a folder to use your agent’s work tools/i);
   await click("Add project");
   await click("Connect project");
   const connect = screen.getByRole("button", { name: "Connect project" });

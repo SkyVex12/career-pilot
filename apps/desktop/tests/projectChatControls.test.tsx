@@ -107,7 +107,7 @@ it("navigates slash commands from the keyboard, sends a grounded follow-up, and 
   fireEvent.change(field, { target: { value: "A different topic" } });
   fireEvent.keyDown(field, { key: "Enter" });
   await waitFor(() => expect(send).toHaveBeenCalledTimes(3));
-  expect(send.mock.calls[2][4]).toBeUndefined();
+  expect(send.mock.calls[2][4]).toEqual({ answer_mode: "standalone" });
 
 });
 

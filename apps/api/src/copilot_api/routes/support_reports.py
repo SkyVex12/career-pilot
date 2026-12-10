@@ -42,6 +42,7 @@ EVENT_CODES = {
         "authentication_failed",
         "unavailable",
         "launch_option_rejected",
+        "work_tool_policy_blocked",
         "interrupted",
     },
     "ui": {

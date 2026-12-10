@@ -121,6 +121,20 @@ def test_agent_launch_rejection_accepts_only_the_fixed_code() -> None:
             DiagnosticReport.model_validate_json(json.dumps(report() | {"events": [event | extra]}))
 
 
+def test_work_tool_policy_block_has_no_tool_identifiers_or_arguments() -> None:
+    event = {"component": "agent", "code": "work_tool_policy_blocked", "at": "2026-12-09T01:02:03Z"}
+    saved = DiagnosticReport.model_validate_json(json.dumps(report() | {"events": [event]}))
+    assert saved.events[0].model_dump(exclude_none=True) == event
+    for extra in (
+        {"tool": "private tool"},
+        {"server": "private server"},
+        {"arguments": {}},
+        {"message": "private question"},
+    ):
+        with pytest.raises(ValidationError):
+            DiagnosticReport.model_validate_json(json.dumps(report() | {"events": [event | extra]}))
+
+
 @pytest.mark.stack
 async def test_authenticated_submission_and_staff_receipt(api: Api, monkeypatch) -> None:
     owner, auth = api.user()

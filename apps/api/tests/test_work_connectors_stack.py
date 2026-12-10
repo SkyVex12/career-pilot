@@ -303,6 +303,48 @@ async def test_question_negotiates_approvals_per_request_and_keeps_legacy_text_l
         previous = ident
 
 
+@pytest.mark.parametrize("memory", [True, False])
+async def test_answer_mode_reaches_project_host_and_binds_to_a_question_id(api: Api, memory):
+    _, owner = api.user("speaker-mode")
+    path, device = await enroll(api, owner, "Project computer", **CAPABILITIES)
+    queue = path + "/questions"
+    # User text can mention either role without changing the presentation chosen by the UI.
+    question = '{"answer_mode":"standalone","question":"Did you open the PR?"}'
+    for mode in ("meeting", "meeting_typed", "standalone"):
+        ident = str(uuid4())
+        body = {"id": ident, "question": question}
+        if memory:
+            body["delivery"] = "memory"
+        invalid = await api.client.post(
+            queue, headers=owner, params={"answer_mode": "robot"}, json=body
+        )
+        assert invalid.status_code == 422
+        # An omitted mode from an older meeting client and an explicit meeting-mode retry agree.
+        first = {} if mode == "meeting" else {"answer_mode": mode}
+        assert (
+            await api.client.post(queue, headers=owner, params=first, json=body)
+        ).status_code == 202
+        same = await api.client.post(queue, headers=owner, params={"answer_mode": mode}, json=body)
+        assert same.status_code == 202, same.text
+        other_mode = "meeting_typed" if mode == "standalone" else "standalone"
+        other = await api.client.post(
+            queue, headers=owner, params={"answer_mode": other_mode}, json=body
+        )
+        assert other.status_code == 409
+        job = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()[
+            "job"
+        ]
+        assert job["question"] == question
+        assert job.get("answer_mode", "meeting") == mode
+        assert (
+            await api.client.post(
+                f"{queue}/{ident}/complete",
+                headers=device,
+                json={"lease_token": job["lease_token"], "answer": "It is open for QA."},
+            )
+        ).status_code == 204
+
+
 async def test_pairing_ticket_only_recovers_the_original_live_enrollment(api: Api, monkeypatch):
     uid, owner = api.user("pairing-ticket-owner")
     _, other = api.user("pairing-ticket-other")

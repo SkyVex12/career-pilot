@@ -66,7 +66,7 @@ export function ComputerProjects({ addButton, inventory, accountScope, accountLa
         setEditor(null);
       }} />}
     {!inventory.projects && !inventory.error && <p className="work-connector-note" role="status">Loading projects…</p>}
-    {inventory.projects && !projects.length && !draft && <p className="agent-project-empty">No project folders connected.</p>}
+    {inventory.projects && !projects.length && !draft && <p className="agent-project-empty">Connect a folder to use your agent’s work tools, saved chats for that project, and GitHub pull requests.</p>}
     {projects.length > 0 && <ul className="agent-project-list" aria-label="Connected project folders">
       {projects.map(project => {
         const id = project.connectorId;
@@ -115,6 +115,7 @@ function ProjectDraft({ path, inventory, accountScope, accountLabel, localOnly, 
   onCancel: () => void; onSave: (result: ComputerProject) => void;
 }) {
   const [share, setShare] = useState(!localOnly);
+  const [autoApprove, setAutoApprove] = useState(true);
   const [label, setLabel] = useState("Work laptop");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -135,7 +136,7 @@ function ProjectDraft({ path, inventory, accountScope, accountLabel, localOnly, 
     try {
       const result = await enableWorkConnector({
         projectPath: path, label: share ? label.trim() || "Work laptop" : "This computer",
-        localOnly: !share, accountScope,
+        localOnly: !share, autoApprove, accountScope,
       });
       onSave(savedProject(result));
     } catch (cause) { setError(message(cause)); }
@@ -144,7 +145,9 @@ function ProjectDraft({ path, inventory, accountScope, accountLabel, localOnly, 
   return <div className="project-draft">
     <h5 tabIndex={-1} ref={draftHeading}>Connect {folderName(path)}</h5>
     <code className="work-connector-path">{path}</code>
-    <p>Choose an agent for this folder in Project AI. To connect its work tools or saved project chats, open Agents → Behavior.</p>
+    <p>Your agent can use its connected work tools, search chats saved for this folder, and look up pull requests with your GitHub sign-in.</p>
+    <Checkbox label="Automatically approve read-only work tools" checked={autoApprove} disabled={busy}
+      onChange={setAutoApprove} hint="You can change this per agent in Behavior." />
     <Checkbox label="Also allow my other computers" checked={share} disabled={busy} onChange={setShare}
       hint={share ? "Available while this computer is awake and signed in" + (accountLabel ? " as " + accountLabel + "." : ".") : undefined} />
     {share && <Field label="Computer name"><Input maxLength={120} value={label} disabled={busy} onChange={e => setLabel(e.target.value)} /></Field>}

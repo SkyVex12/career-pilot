@@ -1,6 +1,6 @@
 //! Same-device Project AI jobs. No relay or disk I/O is used for delivery.
 
-use super::agent::{self, AgentQuestion, AgentSettings, HistoryEntry};
+use super::agent::{self, AgentQuestion, AgentSettings, AnswerMode, HistoryEntry};
 use super::approvals::{ApprovalRequest, Decision, WorkApprovals};
 use super::usage::{Progress, Publisher, Usage};
 use super::{resolve_project_agent, revision, validated_local};
@@ -27,6 +27,8 @@ const PARENT_UNAVAILABLE: &str = "The previous answer is no longer available on 
 #[derive(Clone, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LocalOptions {
+    #[serde(default)]
+    answer_mode: AnswerMode,
     #[serde(default)]
     agent_id: Option<String>,
     // Omitted inherits the pairing default. Explicit null selects the provider default.
@@ -266,6 +268,7 @@ impl Ledger {
         }
         let request = AgentQuestion {
             question: question.clone(),
+            answer_mode: options.answer_mode,
             history: history
                 .iter()
                 .map(|e| HistoryEntry { question: e.question.clone(), answer: e.answer.clone() })
@@ -473,23 +476,18 @@ pub(crate) async fn work_connector_local_ask(
                 .await
                 .map_err(|_| "Couldn't read the registered project agent.")??;
                 let approvals = approvals.for_registration(profile.launch_pin.as_deref());
-                super::workspace_tools::with_access(
-                    sources
-                        .channel(&super::source_key(&profile.id, profile.launch_pin.as_deref()))
-                        .subscribe(),
-                    |access| {
-                        agent::answer(
-                            profile.provider,
-                            folder,
-                            request,
-                            publish,
-                            profile.launch,
-                            profile.behavior,
-                            access,
-                            approvals,
-                        )
-                    },
-                )
+                super::workspace_tools::with_access(sources.for_profile(&profile), |access| {
+                    agent::answer(
+                        profile.provider,
+                        folder,
+                        request,
+                        publish,
+                        profile.launch,
+                        profile.behavior,
+                        access,
+                        approvals,
+                    )
+                })
                 .await
             },
         )

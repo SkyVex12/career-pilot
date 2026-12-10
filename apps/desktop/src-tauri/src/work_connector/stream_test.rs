@@ -170,7 +170,7 @@ console.log(JSON.stringify({type:'turn.completed'}));
             .unwrap();
         }
         let (updates, _) = watch::channel(super::usage::Progress::default());
-        let prompt = async { request.prompt(&root, "", &Default::default()) };
+        let prompt = async { request.prompt(&root, "", &Default::default(), &Default::default()) };
         let approvals = super::approvals::WorkApprovals::fixed(false);
         let dispatch = super::stream::codex(
             &node,
