@@ -17,7 +17,7 @@
 typedef void (*SamplesFn)(void *, bool, const float *, size_t, uint32_t, uint16_t);
 typedef void (*ErrorFn)(void *, const char *);
 // 0 = a filtered stream and pinned route are ready, 1 = playback route unavailable,
-// 2 = a running filtered stream failed. Microphone and interviewer samples stay separate.
+// 2 = a running filtered stream failed, 3 = waiting for the specified original route.
 typedef void (*IsolationFn)(void *, int, const char *);
 // Only numerics cross this diagnostic boundary: stage, known domain, code, mic status, screen preflight.
 typedef void (*DiagnosticFn)(void *, int, int, int32_t, int, bool);
@@ -156,6 +156,7 @@ static NSDictionary *DeviceRow(NSString *uid, NSString *name, AudioDeviceID devi
     return @{ @"id": [@"coreaudio:" stringByAppendingString:uid], @"name": name, @"is_default": device == defaultDevice ? @YES : @NO };
 }
 @implementation CoRubyOutputRoute {
+    NSString *_uid;
     dispatch_queue_t _queue;
     AudioObjectPropertyListenerBlock _listener;
     AudioObjectPropertyAddress _properties[5];
@@ -168,6 +169,7 @@ static NSDictionary *DeviceRow(NSString *uid, NSString *name, AudioDeviceID devi
     if (!(self = [super init])) return nil;
     _device = uid ? DeviceWithUID(uid, true) : kAudioObjectUnknown;
     if (_device == kAudioObjectUnknown) return nil;
+    _uid = [uid copy];
     _queue = queue;
     __weak CoRubyOutputRoute *weakRoute = self;
     __block BOOL lost = NO;
@@ -201,11 +203,22 @@ static NSDictionary *DeviceRow(NSString *uid, NSString *name, AudioDeviceID devi
     return self;
 }
 - (BOOL)connected {
-    if (!_listener) return NO;
+    if (!_listener || ![DeviceString(_device, kAudioDevicePropertyDeviceUID) isEqualToString:_uid]) return NO;
     for (int i = 0; i < 4; i++) if (_watching[i]) {
         UInt32 value = 0, size = sizeof(value);
         if (AudioObjectGetPropertyData(_objects[i], &_properties[i], 0, NULL, &size, &value) != noErr ||
             value != _expected[i]) return NO;
+    }
+    return YES;
+}
+// USB/Bluetooth devices can receive a new numeric AudioObjectID after reconnecting.
+// Built-in headphone jacks can instead share one UID with the speakers. Require
+// every original data-source and jack sensor to identify the same physical port.
+- (BOOL)matchesPort:(CoRubyOutputRoute *)original {
+    if (![_uid isEqualToString:original->_uid]) return NO;
+    for (int i = 1; i <= 2; i++) {
+        if (original->_watching[i] != _watching[i] ||
+            (_watching[i] && original->_expected[i] != _expected[i])) return NO;
     }
     return YES;
 }
@@ -248,6 +261,7 @@ void copilot_audio_free(char *value) { free(value); }
 @property IsolationFn isolation;
 @property BOOL filteredStreamFailed;
 @property (strong) CoRubyOutputRoute *outputRoute;
+@property (strong) dispatch_source_t outputRetry;
 
 @property (strong) NSMutableData *interleaved;
 @end
@@ -357,22 +371,52 @@ static BOOL MonitorMicrophone(CopilotAudio *owner, AudioDeviceID device) {
     dispatch_resume(monitor);
     return YES;
 }
-// A lost route is latched until the user explicitly selects an output again. Never
-// silently send an already-authorized utterance to the new default speakers.
-static void WatchOutput(CopilotAudio *owner, NSString *uid, BOOL followDefault) {
+static void RetryOutput(CopilotAudio *owner, NSString *uid, BOOL followDefault);
+
+static BOOL BindOutput(CopilotAudio *owner, NSString *uid, BOOL followDefault) {
+    if (!owner.active || owner.filteredStreamFailed || !uid.length) return NO;
     __weak CopilotAudio *weakOwner = owner;
-    owner.outputRoute = [[CoRubyOutputRoute alloc] initWithUID:uid followDefault:followDefault queue:owner.queue onLoss:^{
+    CoRubyOutputRoute *candidate = [[CoRubyOutputRoute alloc] initWithUID:uid followDefault:followDefault queue:owner.queue onLoss:^{
         CopilotAudio *current = weakOwner;
-        if (current.active)
-            current.isolation(current.context, 1, "The selected output changed or disconnected. Choose an output in Live audio.");
+        if (!current.active || current.filteredStreamFailed) return;
+        current.isolation(current.context, 3, [@"coreaudio:" stringByAppendingString:uid].UTF8String);
+        RetryOutput(current, uid, followDefault);
     }];
-    // Runs on the same serial queue as notifications and stream errors.
-    if (owner.filteredStreamFailed) return;
-    if (!owner.outputRoute) {
-        owner.isolation(owner.context, 1, "The selected output is unavailable for private playback. Choose a connected output in Live audio.");
-        return;
+    if (!candidate) return NO;
+    if (owner.outputRoute && ![candidate matchesPort:owner.outputRoute]) {
+        [candidate invalidate];
+        return NO;
+    }
+    [owner.outputRoute invalidate];
+    owner.outputRoute = candidate;
+    if (owner.outputRetry) {
+        dispatch_source_cancel(owner.outputRetry);
+        owner.outputRetry = nil;
     }
     owner.isolation(owner.context, 0, [@"coreaudio:" stringByAppendingString:uid].UTF8String);
+    return YES;
+}
+
+// Keep the filtered ScreenCaptureKit stream running. Its lost Core Audio object
+// may never issue another callback, so look up the pinned UID while disconnected.
+static void RetryOutput(CopilotAudio *owner, NSString *uid, BOOL followDefault) {
+    if (owner.outputRetry || !uid.length) return;
+    dispatch_source_t retry = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, owner.queue);
+    if (!retry) return;
+    owner.outputRetry = retry;
+    __weak CopilotAudio *weakOwner = owner;
+    dispatch_source_set_timer(retry, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_MSEC * 50);
+    dispatch_source_set_event_handler(retry, ^{
+        CopilotAudio *current = weakOwner;
+        if (current.outputRetry) BindOutput(current, uid, followDefault);
+    });
+    dispatch_resume(retry);
+}
+
+static void WatchOutput(CopilotAudio *owner, NSString *uid, BOOL followDefault) {
+    if (owner.filteredStreamFailed || BindOutput(owner, uid, followDefault)) return;
+    owner.isolation(owner.context, 1, "The selected output is unavailable for private playback.");
+    RetryOutput(owner, uid, followDefault);
 }
 
 // This always runs on the Rust capture worker, never the stream callback queue or main.
@@ -384,7 +428,11 @@ static void Stop(CopilotAudio *owner) {
     }
     // A health check may already be reading the queue/device. Finish it before freeing
     // the AudioQueue; inactive late timer/data callbacks cannot access the native handle.
-    dispatch_sync(owner.queue, ^{ [owner.outputRoute invalidate]; owner.outputRoute = nil; });
+    dispatch_sync(owner.queue, ^{
+        if (owner.outputRetry) { dispatch_source_cancel(owner.outputRetry); owner.outputRetry = nil; }
+        [owner.outputRoute invalidate];
+        owner.outputRoute = nil;
+    });
     if (owner.microphone) {
         AudioQueueStop(owner.microphone, true);
         AudioQueueDispose(owner.microphone, true);
