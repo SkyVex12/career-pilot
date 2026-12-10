@@ -199,7 +199,12 @@ impl WorkMcps {
         for (server, names) in &tools {
             let settings = &config["config"]["mcp_servers"][server];
             if let Some(spec) = repo.get(server) {
-                overrides[format!("mcp_servers.{server}")] = spec.clone();
+                // Codex applies per-thread overrides from an unordered map. Setting this
+                // table and its dotted keys separately can erase the tool restrictions.
+                let mut restricted = spec.clone();
+                restricted["enabled_tools"] = json!(names);
+                overrides[format!("mcp_servers.{server}")] = restricted;
+                continue;
             }
             overrides[format!("mcp_servers.{server}.enabled")] = json!(true);
             overrides[format!("mcp_servers.{server}.enabled_tools")] = json!(names);
@@ -299,6 +304,26 @@ mod tests {
         }
         assert_eq!(pending.take_approval(&params), Some(("service".into(), "read_issue".into())));
         assert!(pending.take_approval(&params).is_none());
+    }
+
+    #[tokio::test]
+    async fn repository_registration_carries_its_verified_allowlist_in_one_override() {
+        let registration = json!({"enabled":true,"url":"https://fixture.invalid/mcp","default_tools_approval_mode":"prompt"});
+        let repo = serde_json::Map::from_iter([("work".into(), registration.clone())]);
+        let config = json!({"config":{"mcp_servers":repo}});
+        let mut replies = b"{\"id\":15,\"result\":{\"thread\":{\"id\":\"probe\"}}}\n".to_vec();
+        replies.extend(page(json!([{"name":"work","tools":{
+            "read_issue":tool("read_issue",true), "send_message":tool("send_message",false)
+        }}])));
+        replies.extend(b"{\"id\":16,\"result\":{}}\n");
+        let mut overrides = json!({});
+        let temp = tempfile::tempdir().unwrap();
+        WorkMcps::discover(&mut replies.as_slice(), &mut sink(), &config, &mut overrides, temp.path(), &repo)
+            .await
+            .unwrap();
+        let mut expected = registration;
+        expected["enabled_tools"] = json!(["read_issue"]);
+        assert_eq!(overrides, json!({"mcp_servers.work":expected}));
     }
 
     #[tokio::test]

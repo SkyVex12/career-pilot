@@ -20,7 +20,7 @@ it("prepares a mock setup selection under its workspace without launching a mock
   await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
   await userEvent.click(screen.getByRole("option", { name: "Juniper planner" }));
   await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
-    { method: "PATCH", path: "/applications/role2", body: { prepare_for_session: true } },
+    { method: "PATCH", path: "/applications/role2", body: { prepare_for_session: true, preparation_context: "mock" } },
   ]));
   expect(ipc.calls.find(call => call.args.method === "PATCH")?.args.workspaceScope).toEqual(workspace);
   view.rerender(<Practice active={false} running={false} workspaceScope={workspace} />);
@@ -39,7 +39,7 @@ it("waits for preset mock setup to become visible before preparing its role", as
   expect(ipc.apiCalls("PATCH")).toEqual([]);
   view.rerender(<Practice active running={false} entry={entry} />);
   await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
-    { method: "PATCH", path: "/applications/role1", body: { prepare_for_session: true } },
+    { method: "PATCH", path: "/applications/role1", body: { prepare_for_session: true, preparation_context: "mock" } },
   ]));
   expect(ipc.apiCalls("POST")).toEqual([]);
 });
@@ -67,7 +67,9 @@ it("retries a one-click launch using the same request and skips setup reads", as
 it("requires transcript consent and keeps text practice usable without voice", async () => {
   setup(); ipc.api("POST", /^\/practice\/sessions$/, () => fixture());
   render(<Practice active running={false} />);
-  expect(screen.getByRole("button", { name: "Start mock interview" })).toBeDisabled();
+  const startMock = screen.getByRole("button", { name: "Start mock interview" });
+  expect(startMock).toBeDisabled();
+  expect(startMock.querySelector("svg")).toHaveAttribute("data-icon", "practiceTarget");
   fireEvent.click(screen.getByRole("checkbox", { name: /Save mock interview transcripts/ })); fireEvent.click(screen.getByRole("button", { name: "Start mock interview" }));
   expect(await screen.findByText("Describe a tradeoff.", { selector: "h2" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Answer with microphone" })).not.toBeInTheDocument();
@@ -104,7 +106,9 @@ it("updates voice actions after a response disables them and supports bidirectio
   expect(question).toHaveAttribute("dir", "auto"); expect(question).toHaveAttribute("lang", "ar");
   fireEvent.click(screen.getByRole("button", { name: "Type an answer" }));
   expect(screen.getByLabelText(/Your answer/)).toHaveAttribute("dir", "auto");
-  expect(screen.getByRole("button", { name: "Answer with microphone" })).toBeEnabled();
+  const microphone = screen.getByRole("button", { name: "Answer with microphone" });
+  expect(microphone).toBeEnabled();
+  expect(microphone.querySelector("svg")).toHaveAttribute("data-icon", "mic");
   expect(screen.queryByRole("button", { name: "Repeat question" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Save question" }));
   await waitFor(() => expect(screen.queryByRole("button", { name: "Answer with microphone" })).not.toBeInTheDocument());

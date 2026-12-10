@@ -24,13 +24,14 @@ function phase(account_scope: string, submission_id: string, phase: string) {
 
 it("shows the real resources and copies the personal account ID without sending anything", async () => {
   const user = userEvent.setup();
-  const guide = vi.fn();
-  render(<SupportPanel accountScope="login-a" accountId="my-account-id" onGuide={guide} />);
+  const guide = vi.fn(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const accountId = "25bca4d9-984a-4f15-9224-74c74ff80c01";
+  render(<SupportPanel accountScope="login-a" accountId={accountId} onGuide={guide} />);
   await user.click(launcher());
   expect(screen.getByRole("dialog", { name: "Support" })).toBeVisible();
-  expect(screen.getByText("my-account-id")).toBeVisible();
+  expect(screen.getByText(accountId)).toHaveAttribute("title", accountId);
   await user.click(screen.getByRole("button", { name: "Copy account id" }));
-  expect(await navigator.clipboard.readText()).toBe("my-account-id");
+  expect(await navigator.clipboard.readText()).toBe(accountId);
   const help = screen.getByRole("link", { name: "Help center" });
   expect(help).toHaveAttribute("href", supportResources.help);
   expect(screen.getByRole("link", { name: /Share feedback.*Public GitHub issue/ })).toHaveAttribute("href", supportResources.feedback);
@@ -44,7 +45,7 @@ it("shows the real resources and copies the personal account ID without sending 
   expect(launcher()).toHaveFocus();
   await user.click(launcher());
   await user.click(screen.getByRole("button", { name: "Workspace tour" }));
-  expect(guide).toHaveBeenCalledOnce();
+  await waitFor(() => expect(guide).toHaveBeenCalledOnce());
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(reports()).toHaveLength(0);
   expect(ipc.apiCalls("GET")).toHaveLength(0);
@@ -124,6 +125,6 @@ it("loads the authenticated account ID on demand and offers sign-in when signed 
   expect(screen.queryByText("Send error logs")).toBeNull();
   expect(screen.getByRole("link", { name: "Help center" })).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Go to sign in" }));
-  expect(signIn).toHaveBeenCalledOnce();
+  await waitFor(() => expect(signIn).toHaveBeenCalledOnce());
   expect(reports()).toHaveLength(0);
 });

@@ -95,11 +95,11 @@ it("moves a card by keyboard to another list with the same stage and then to a p
   ipc.api("PATCH", /^\/applications\/local-7$/, (_path, body) => ({ ...item, ...body as Partial<ApplicationItem> }));
   render(tree());
   const phone = await screen.findByRole("region", { name: "Phone screen" });
-  within(phone).getByRole("button", { name: "Drag Harbor between panels" }).focus();
+  within(phone).getByRole("button", { name: "Harbor Engineer" }).focus();
   await userEvent.keyboard(" {ArrowRight} ");
   const pair = screen.getByRole("region", { name: "Pair interview" });
   expect(await within(pair).findByRole("button", { name: "Harbor Engineer" })).toBeVisible();
-  await waitFor(() => expect(within(pair).getByRole("button", { name: "Drag Harbor between panels" })).toHaveFocus());
+  await waitFor(() => expect(within(pair).getByRole("button", { name: "Harbor Engineer" })).toHaveFocus());
   await userEvent.keyboard(" {ArrowRight} ");
   expect(await within(screen.getByRole("region", { name: "On hold" })).findByRole("button", { name: "Harbor Engineer" })).toBeVisible();
   expect(ipc.apiCalls("PATCH").map(call => call.body)).toEqual([
@@ -241,6 +241,57 @@ it("prefetches near the end of List and deduplicates gestures without moving exi
   expect(calls).toHaveLength(2);
 });
 
+it.each(["", "match"])("keeps saved later-page roles in source order with search %j", async query => {
+  const later = { ...prepared(), company: "Match Birch" };
+  setup([later, app("private", "Match private role", "Engineer")]);
+  ipc.api("GET", sourcePath, path => {
+    const p = params(path);
+    const north = source("one", "Match North");
+    if (p.get("view") === "board") return grouped({ applied: lanePage([north]) });
+    if (p.has("cursor")) return { items: [north, source("external", "Original Birch label")], next_cursor: null };
+    return { items: [north], next_cursor: "second" };
+  });
+  render(tree());
+  await screen.findByRole("button", { name: "Match North Engineer" });
+  await userEvent.click(screen.getByRole("radio", { name: "List" }));
+  const list = screen.getByRole("region", { name: "Application list" });
+  if (query) fireEvent.change(screen.getByRole("searchbox"), { target: { value: query } });
+  await within(list).findByText("Match North");
+  const companies = () => Array.from(list.querySelectorAll(".prep-index-row strong"), node => node.textContent);
+  expect(companies()).toEqual(["Match private role", "Match North"]);
+  fireEvent.wheel(list, { deltaY: 80 });
+  await within(list).findByText("Match Birch");
+  expect(companies()).toEqual(["Match private role", "Match North", "Match Birch"]);
+});
+
+it("keeps unmatched saved roles available after a complete search and when the link fails or disconnects", async () => {
+  const cached = { ...prepared(), company: "Local edit" };
+  setup([cached, app("private", "Native role", "Engineer")]);
+  let offline = false;
+  ipc.api("GET", sourcePath, path => {
+    const p = params(path);
+    if (p.get("view") === "board") return grouped({ applied: lanePage([source("one", "Fresh")]) });
+    if (offline) throw new Error("Tracker unavailable (HTTP 503)");
+    return p.get("q") ? { items: [], next_cursor: null } : { items: [source("one", "Fresh")], next_cursor: "second" };
+  });
+  const screenTree = render(tree());
+  await screen.findByRole("button", { name: "Fresh Engineer" });
+  await userEvent.click(screen.getByRole("radio", { name: "List" }));
+  const list = screen.getByRole("region", { name: "Application list" });
+  await within(list).findByText("Fresh");
+  expect(within(list).queryByText("Local edit")).toBeNull();
+  const search = screen.getByRole("searchbox");
+  fireEvent.change(search, { target: { value: "Local edit" } });
+  expect(await within(list).findByText("Local edit")).toBeVisible();
+  offline = true;
+  fireEvent.change(search, { target: { value: "" } });
+  expect(await within(list).findByText("Native role")).toBeVisible();
+  expect(await within(list).findByText("Local edit")).toBeVisible();
+  screenTree.rerender(tree({ hubRubyConnection: { connected: false, available: true } }));
+  expect(within(list).getByText("Local edit")).toBeVisible();
+  expect(within(list).queryByText("Fresh")).toBeNull();
+});
+
 it("drops old results and scroll demand when the List search changes", async () => {
   setup();
   let finish!: (value: { items: CareerOsItem[]; next_cursor: string | null }) => void;
@@ -298,7 +349,7 @@ it("opens only the chosen linked role under its scope and shows the returned mat
   await userEvent.click(await screen.findByRole("button", { name: "Harbor Engineer" }));
   const record = within(await screen.findByRole("region", { name: "Application" }));
   expect(await record.findByText("We build routing.")).toBeInTheDocument();
-  expect(record.getByRole("button", { name: "Mock interview" })).toBeEnabled();
+  expect(record.getByRole("button", { name: "Practice mock interview" })).toBeEnabled();
   expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path: "/career-os/applications/external/open", body: { user_id: "self", preview_only: true, company_hint: "Harbor" } }]);
   expect(ipc.calls.find(c => c.args.path === "/career-os/applications/external/open")?.args.workspaceScope).toEqual(scope);
   expect(ipc.apiCalls("GET").some(c => c.path === "/applications/external")).toBe(false);
@@ -332,11 +383,13 @@ it("opens a managed role in its verified owner's workspace for detail or mock wi
   expect(screen.queryByRole("button", { name: "Open to edit stage" })).toBeNull();
   const card = screen.getByRole("button", { name: "Harbor Engineer" });
   expect(card).toHaveAccessibleDescription("Owner: Jordan");
-  expect(card.closest("li")?.querySelector(".tracker-grip")).toBeNull();
+  expect(card).not.toHaveAttribute("aria-keyshortcuts");
   await userEvent.click(card);
   await waitFor(() => expect(handoff).toHaveBeenCalledWith("their-profile", { id: "local-7", role: "Engineer", action: "detail" }));
   await userEvent.click(screen.getByRole("button", { name: "Start mock interview for Engineer at Harbor" }));
   await waitFor(() => expect(handoff).toHaveBeenCalledWith("their-profile", { id: "local-7", role: "Engineer", action: "mock" }));
+  await userEvent.click(screen.getByRole("button", { name: "Start interview for Engineer at Harbor" }));
+  await waitFor(() => expect(handoff).toHaveBeenCalledWith("their-profile", { id: "local-7", role: "Engineer", action: "interview" }));
   expect(ipc.apiCalls("POST").every(c => (c.body as { user_id: string }).user_id === "person-2")).toBe(true);
   expect(ipc.apiCalls("PATCH")).toHaveLength(0);
 });

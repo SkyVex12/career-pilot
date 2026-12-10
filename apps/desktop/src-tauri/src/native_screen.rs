@@ -75,11 +75,16 @@ pub(crate) fn protect_return_viewer(window: &tauri::WebviewWindow) -> Result<(),
 mod privacy;
 
 #[tauri::command]
-pub async fn native_screen_sources() -> Result<Vec<Source>, String> {
+pub async fn native_screen_sources(displays_only: Option<bool>) -> Result<Vec<Source>, String> {
     #[cfg(any(windows, target_os = "macos"))]
-    return tauri::async_runtime::spawn_blocking(native::sources).await.map_err(|e| e.to_string())?;
+    return tauri::async_runtime::spawn_blocking(move || native::sources(displays_only.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())?;
     #[cfg(not(any(windows, target_os = "macos")))]
-    Err("Native screen capture is unavailable on this platform.".into())
+    {
+        let _ = displays_only;
+        Err("Native screen capture is unavailable on this platform.".into())
+    }
 }
 #[tauri::command]
 pub async fn native_screen_thumbnail(
@@ -373,7 +378,7 @@ mod native {
         super::mac_snapshot(id, window, true)
     }
 
-    pub fn sources() -> Result<Vec<Source>, String> {
+    pub fn sources(displays_only: bool) -> Result<Vec<Source>, String> {
         if !unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
             return Err("Allow CoRuby in System Settings > Privacy & Security > Screen Recording, then reopen the app.".into());
         }
@@ -395,6 +400,9 @@ mod native {
                 })
             })
             .collect();
+        if displays_only {
+            return Ok(sources);
+        }
         for w in xcap::Window::all().map_err(|e| e.to_string())? {
             if !w.pid().is_ok_and(|pid| pid != std::process::id()) || w.is_minimized().unwrap_or(true) {
                 continue;
@@ -566,7 +574,7 @@ mod native {
         #[ignore = "requires a physical display and an existing macOS Screen Recording grant"]
         fn selected_display_returns_a_bounded_jpeg() {
             assert!(unsafe { CGPreflightScreenCaptureAccess() }, "Grant Screen Recording before this test");
-            let display = sources().unwrap().into_iter().find(|item| item.kind == "monitor").unwrap();
+            let display = sources(true).unwrap().into_iter().find(|item| item.kind == "monitor").unwrap();
             let data = source_preview(display.kind, display.id).unwrap();
             assert_eq!(image::guess_format(&data).unwrap(), image::ImageFormat::Jpeg);
             let preview = image::load_from_memory(&data).unwrap();

@@ -181,8 +181,7 @@ async def test_full_interview_log_to_postcall(stack: Stack) -> None:
         "Situation: the ledger was full...",
     ]
     kinds = [o.split(":", 1)[0] for o in texts["outputs"]]
-    assert kinds == ["feedback", "follow_up_email", "summary"]
-    assert "Subject: Thank you for today's conversation" in texts["outputs"][1]
+    assert kinds == ["feedback", "summary"]
     ready = await stack.admin.fetchval(
         "select outputs_ready_at from app.sessions where id = $1", log.sid
     )
@@ -190,6 +189,10 @@ async def test_full_interview_log_to_postcall(stack: Stack) -> None:
     # The post-call prompt got the transcript and the session log as data blocks.
     job, body = stack.claude.requests[-1]
     assert job == "postcall_interview"
+    assert "email" not in body["system"][0]["text"].lower()
+    schema = body["output_config"]["format"]["schema"]
+    assert "follow_up_email" not in schema["properties"]
+    assert schema["additionalProperties"] is False
     content = body["messages"][0]["content"]
     assert "<transcript>" in content
     assert "<session_log>" in content
@@ -202,7 +205,7 @@ async def test_full_interview_log_to_postcall(stack: Stack) -> None:
     count = await stack.admin.fetchval(
         "select count(*) from app.session_outputs where session_id = $1", log.sid
     )
-    assert count == 3
+    assert count == 2
 
 
 async def test_a_deep_answer_started_by_expand_is_marked(stack: Stack) -> None:

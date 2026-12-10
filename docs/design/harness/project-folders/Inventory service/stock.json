@@ -1,0 +1,4 @@
+{
+  "warehouse": "Northwind Central",
+  "items": [{"sku": "TOTE-BLUE", "available": 48, "reorderAt": 12}]
+}

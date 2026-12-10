@@ -10,12 +10,18 @@ from copilot_core.livekit import LiveKit
 
 
 class ApiSettings(DataSettings):
+    azure_speech_region: str | None = Field(default=None, pattern=r"^[a-z0-9]{2,32}$")
+    azure_speech_key: SecretStr | None = None
     project_delivery_url: str = "redis://127.0.0.1:6380/0"
     desktop_releases_url: str = (
         "https://storage.googleapis.com/copilot-stage0-releases-career-pilot-512115/desktop"
     )
     # Dedicated credential for server-to-server account minute assignments.
     usage_admin_token: SecretStr | None = None
+    xruby_support_origin: str = ""
+    xruby_support_reply_token: SecretStr | None = None
+    xruby_support_chat_origin: str = ""
+    xruby_coruby_support_chat_token: SecretStr | None = None
     session_audit_token: SecretStr | None = None
     session_audit_vercel_oidc_enabled: bool = False
     hubruby_billing_origin: str = Field(default="", validation_alias="HUBRUBY_BILLING_ORIGIN")
@@ -75,6 +81,24 @@ class ApiSettings(DataSettings):
     livekit_api_key: str | None = None
     livekit_api_secret: SecretStr | None = None
     screen_return_enabled: bool = False
+
+    @field_validator("xruby_support_origin", "xruby_support_chat_origin")
+    @classmethod
+    def support_service_origin(cls, value: str) -> str:
+        if not value:
+            return ""
+        url = HttpUrl(value)
+        local = url.host in {"127.0.0.1", "[::1]", "localhost"}
+        if (
+            (url.scheme != "https" and not local)
+            or url.username is not None
+            or url.password is not None
+            or url.path not in ("", "/", None)
+            or url.query is not None
+            or url.fragment is not None
+        ):
+            raise ValueError("Use an HTTPS support origin, or HTTP on loopback for local testing")
+        return str(url).rstrip("/")
 
     @field_validator("desktop_releases_url")
     @classmethod

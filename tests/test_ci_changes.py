@@ -135,11 +135,35 @@ def test_unknown_files_run_everything() -> None:
     assert runs("some/new/thing.txt") == ALL
 
 
+def test_git_inventory_and_diff_preserve_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, check=True)
+
+    monkeypatch.setattr(cc, "ROOT", tmp_path)
+    git("init", "--quiet")
+    git("config", "user.name", "CI")
+    git("config", "user.email", "ci@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    git("commit", "--allow-empty", "-qm", "base")
+    paths = {"docs/Billing portal/résumé.json", "apps/desktop/src/My screen.tsx"}
+    for path in paths:
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("fixture", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "fixtures")
+
+    assert set(cc.git_paths("ls-files")) == paths
+    changed = cc.changed("HEAD^", "HEAD")
+    assert set(changed) == paths
+    assert runs(*changed) == {"typescript"}
+
+
 def test_every_tracked_file_is_known() -> None:
     """A new top-level file runs everything until it is placed in an area."""
-    files = subprocess.run(
-        ["git", "ls-files"], cwd=SCRIPT.parent.parent, capture_output=True, text=True, check=True
-    ).stdout.split()
+    files = cc.git_paths("ls-files")
     everything = [f for f in files if runs(f) == ALL]
     assert everything == []
 

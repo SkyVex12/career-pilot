@@ -1,7 +1,6 @@
 // After a call (ARCHITECTURE.md, "REST API"): the app polls GET /sessions/{id} for up to
 // 5 minutes until the post-call outputs are ready. Pure functions, so the tests drive them
 // with a fake clock.
-import type { Mode } from "@copilot/protocol";
 import type { OutputKind, Segment, SessionDetail } from "./api";
 import { remoteSpeakerLabel } from "./transcript";
 
@@ -80,22 +79,20 @@ export async function pollSession(
 export const OUTPUT_TITLES: Record<OutputKind, string> = {
   summary: "Summary",
   feedback: "Feedback",
-  follow_up_email: "Follow-up email",
   standup_report: "Standup report",
 };
 
-const ORDER: Record<Mode, OutputKind[]> = {
-  interview: ["summary", "feedback", "follow_up_email"],
-  standup: ["standup_report", "summary"],
-  meeting: ["summary", "feedback"],
-};
-
-/// The outputs to show, in the mode's order, then anything else the worker wrote.
+/** Older servers and cached sessions can include retired output kinds. */
 export function outputsInOrder(session: SessionDetail): [OutputKind, string][] {
-  const order = ORDER[session.mode ?? "meeting"] ?? ORDER.meeting;
-  const all = Object.entries(session.outputs).filter((e): e is [OutputKind, string] => typeof e[1] === "string" && e[1].length > 0);
-  const known = order.flatMap((k) => all.filter(([kind]) => kind === k));
-  return [...known, ...all.filter(([kind]) => !order.includes(kind))];
+  const order: OutputKind[] = session.mode === "standup"
+    ? ["standup_report", "summary", "feedback"]
+    : ["summary", "feedback", "standup_report"];
+  const outputs: [OutputKind, string][] = [];
+  for (const kind of order) {
+    const text = session.outputs[kind];
+    if (typeof text === "string" && text.length > 0) outputs.push([kind, text]);
+  }
+  return outputs;
 }
 
 export function clock(ms: number): string {

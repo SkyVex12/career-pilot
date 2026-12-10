@@ -853,6 +853,8 @@ dependencies = [
  "tracing",
  "uuid",
  "windows",
+ "windows-core",
+ "windows-future",
 ]
 
 [[package]]

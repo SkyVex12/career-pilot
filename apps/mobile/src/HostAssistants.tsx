@@ -35,6 +35,7 @@ type HostSeat = {
   status: string;
   capabilities: string[];
   connected?: boolean;
+  control_on_share?: boolean;
 };
 type SeatList = { seats: HostSeat[]; voice?: boolean; screen?: boolean };
 const open = (seat: HostSeat) =>
@@ -278,7 +279,7 @@ export function HostAssistants({
       if (mounted.current) setBusy(false);
     }
   }
-  function setCapabilities(seat: HostSeat, next: string[]) {
+  function setCapabilities(seat: HostSeat, next: string[], controlOnShare?: boolean) {
     return updateAssistantPermissions(
       api,
       sessionId,
@@ -288,6 +289,7 @@ export function HostAssistants({
       () => {
         if (mounted.current) setRevision((value) => value + 1);
       },
+      controlOnShare,
     );
   }
   function capabilities(
@@ -297,6 +299,7 @@ export function HostAssistants({
     return [
       ...previous.filter((x) => x !== "device.view" && x !== "device.control"),
       ...(value !== "off" ? ["device.view"] : []),
+      ...(value === "control" ? ["device.control"] : []),
     ];
   }
   const count = list.seats.filter(open).length;
@@ -377,14 +380,13 @@ export function HostAssistants({
                   options={[
                     { value: "off", label: "No screen access" },
                     { value: "view", label: "View desktop screen" },
+                    { value: "control", label: "Remote control" },
                   ]}
                   onChange={setCaps}
                 />
               ) : null}
               <Txt muted style={{ fontSize: 12 }}>
-                Notes and available voice are included. Desktop screen sharing
-                starts only on the computer; remote control always needs the
-                host’s approval.
+                {caps === "control" ? "This assistant can use your mouse and keyboard while you share a display during this session." : "Notes and available voice are included. Start desktop screen sharing on your computer."}
               </Txt>
               <Button
                 label="Send invitation"
@@ -398,10 +400,10 @@ export function HostAssistants({
                   void action(async () => {
                     await api.request(
                       `/sessions/${sessionId}/seats`,
-                      { email: email.trim(), capabilities: capabilities(caps) },
+                      { email: email.trim(), capabilities: capabilities(caps), ...(caps === "control" && { control_on_share: true }) },
                       "POST",
                     );
-                    if (mounted.current) setEmail("");
+                    if (mounted.current) { setEmail(""); setCaps("off"); }
                   })
                 }
               />
@@ -443,7 +445,7 @@ export function HostAssistants({
                   <Select
                     label={`Screen access for ${seat.name || seat.email}`}
                     value={
-                      seat.capabilities.includes("device.view") ? "view" : "off"
+                      seat.control_on_share ? "control" : seat.capabilities.includes("device.view") ? "view" : "off"
                     }
                     disabled={busy}
                     options={[
@@ -453,12 +455,14 @@ export function HostAssistants({
                         label:
                           "View desktop screen · control requires approval",
                       },
+                      { value: "control", label: "Control mouse and keyboard on shared displays this session" },
                     ]}
                     onChange={(value) =>
                       void action(() =>
                         setCapabilities(
                           seat,
                           capabilities(value, seat.capabilities),
+                          value === "control",
                         ),
                       )
                     }

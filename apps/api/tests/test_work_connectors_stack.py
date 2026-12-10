@@ -50,6 +50,7 @@ async def test_remote_tool_approval_wakes_both_laptops_and_scopes_each_decision(
         "lease_token": lease,
         "server": "tracker",
         "tool": "get_issue",
+        "grant_scope": "0123456789abcdef" * 4,
     }
     decision = {"approval_id": request["approval_id"], "decision": "allow"}
     pending = {**decision, "decision": "pending"}
@@ -60,6 +61,9 @@ async def test_remote_tool_approval_wakes_both_laptops_and_scopes_each_decision(
         {"server": "bad\nserver"},
         {"tool": "x" * 97},
         {"tool": "api/key"},
+        {"grant_scope": "AB" * 32},
+        {"grant_scope": "a" * 63},
+        {"grant_scope": "x" * 64},
     ):
         bad = await api.client.post(challenge_url, headers=device, json=request | bad_fields)
         assert bad.status_code == 422
@@ -97,7 +101,7 @@ async def test_remote_tool_approval_wakes_both_laptops_and_scopes_each_decision(
         assert created.headers["Cache-Control"] == "no-store"
         snapshot = (await asyncio.wait_for(read, 2)).json()
     assert snapshot["pending_approval"] == {
-        k: request[k] for k in ("approval_id", "server", "tool")
+        k: request[k] for k in ("approval_id", "server", "tool", "grant_scope")
     }
     assert snapshot["revision"] != view["revision"]
     assert "lease_token" not in snapshot
@@ -105,6 +109,18 @@ async def test_remote_tool_approval_wakes_both_laptops_and_scopes_each_decision(
     assert (
         await api.client.post(challenge_url, headers=device, json=request | {"tool": "edit_issue"})
     ).status_code == 409
+    for rebound in (
+        request | {"grant_scope": "ab" * 32},
+        {k: v for k, v in request.items() if k != "grant_scope"},
+    ):
+        assert (
+            await api.client.post(challenge_url, headers=device, json=rebound)
+        ).status_code == 409
+    assert (
+        await api.client.post(
+            decision_url, headers=owner, json=decision | {"grant_scope": request["grant_scope"]}
+        )
+    ).status_code == 422
     second = request | {"approval_id": str(uuid4())}
     assert (await api.client.post(challenge_url, headers=device, json=second)).status_code == 409
     record = await api.admin.fetchrow(
@@ -172,6 +188,14 @@ async def test_remote_tool_approval_expires_with_lease_and_rechecks_revocation(a
     assert (await api.client.post(url + "/approval", headers=device, json=request)).json()[
         "decision"
     ] == "pending"
+    assert (
+        "grant_scope" not in (await api.client.get(url, headers=owner)).json()["pending_approval"]
+    )
+    assert (
+        await api.client.post(
+            url + "/approval", headers=device, json=request | {"grant_scope": "ab" * 32}
+        )
+    ).status_code == 409
     await api.admin.execute(
         "update app.work_connector_questions set lease_until=now() where id=$1", question_id
     )
@@ -1157,6 +1181,94 @@ async def test_acp_profiles_keep_local_settings_and_support_private_followups(ap
     assert (await api.client.get(listings, headers=owner)).json()["connectors"][0][
         "supports_model_settings"
     ] is False
+
+
+async def test_host_advertised_agents_switch_within_one_project_and_legacy_clients_keep_their_scope(
+    api: Api,
+):
+    _, owner = api.user("chat-agent-owner")
+    _, stranger = api.user("chat-agent-stranger")
+    roster = [
+        {"id": "codex", "name": "Codex", "provider": "codex"},
+        {"id": "team", "name": "Team Reviewer", "provider": "acp"},
+    ]
+    caps = {**CAPABILITIES, "agents": roster, "default_agent_id": "codex"}
+    path, device = await enroll(api, owner, "Office", **caps, model="gpt-6.2-sol", effort="low")
+    legacy, legacy_device = await enroll(api, owner, "Old laptop", **CAPABILITIES)
+    queue = path + "/questions"
+    first = {"id": str(uuid4()), "question": "Where are approvals stored?", "agent_id": "codex"}
+    assert (
+        await api.client.post(legacy + "/questions", headers=owner, json=first)
+    ).status_code == 409
+    assert (await api.client.post(queue, headers=stranger, json=first)).status_code == 404
+    for invalid in ["missing", "run/program"]:
+        response = await api.client.post(queue, headers=owner, json={**first, "agent_id": invalid})
+        assert response.status_code == (409 if invalid == "missing" else 422)
+    result = await api.client.post(queue, headers=owner, json=first)
+    assert result.status_code == 202
+    assert result.json()["agent_id"] == "codex"
+    assert (
+        await api.client.post(queue, headers=owner, json={**first, "agent_id": "team"})
+    ).status_code == 409
+    assert (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()[
+        "job"
+    ] is None
+    job = (await api.client.post(path + "/poll", headers=device, json=caps)).json()["job"]
+    assert (job["agent_id"], job["model"], job["effort"]) == ("codex", "gpt-6.2-sol", "low")
+    assert "accepts_approvals" not in job
+    answer = {"lease_token": job["lease_token"], "answer": "In the ledger."}
+    assert (
+        await api.client.post(queue + "/" + first["id"] + "/complete", headers=device, json=answer)
+    ).status_code == 204
+    second = {
+        "id": str(uuid4()),
+        "question": "Review that answer.",
+        "parent_id": first["id"],
+        "agent_id": "team",
+    }
+    assert (
+        await api.client.post(queue, headers=owner, json={**second, "effort": "high"})
+    ).status_code == 422
+    assert (
+        await api.client.post(queue + "?interactive_approvals=true", headers=owner, json=second)
+    ).status_code == 202
+    job = (await api.client.post(path + "/poll", headers=device, json=caps)).json()["job"]
+    assert (job["agent_id"], job["history"]) == (
+        "team",
+        [{"question": first["question"], "answer": answer["answer"]}],
+    )
+    assert (job["model"], job["effort"]) == (None, None)
+    assert job["accepts_approvals"] is True
+    question_url = f"{queue}/{second['id']}"
+    challenge = {"approval_id": str(uuid4()), "server": "tracker", "tool": "read"}
+    assert (
+        await api.client.post(
+            question_url + "/approval",
+            headers=device,
+            json=challenge | {"lease_token": job["lease_token"]},
+        )
+    ).status_code == 200
+    pending = (await api.client.get(question_url, headers=owner)).json()
+    assert (pending["agent_id"], pending["pending_approval"]) == ("team", challenge)
+    decision = {"approval_id": challenge["approval_id"], "decision": "deny"}
+    assert (
+        await api.client.post(question_url + "/approval/decision", headers=owner, json=decision)
+    ).json() == decision
+    changed = {**caps, "agents": roster[:1]}
+    assert (
+        await api.client.post(path + "/poll", headers=legacy_device, json=changed)
+    ).status_code == 401
+    await api.client.post(path + "/poll", headers=device, json=changed)
+    listed = (await api.client.get(BASE, headers=owner)).json()["connectors"]
+    folder = next(row for row in listed if row["id"] == path.split("/")[-1])
+    assert (folder["agents"], folder["default_agent_id"]) == (roster[:1], "codex")
+    assert (
+        await api.client.post(queue, headers=owner, json={**second, "id": str(uuid4())})
+    ).status_code == 409
+    executable = {"agents": [roster[0] | {"program": "/bin/untrusted"}]}
+    assert (
+        await api.client.post(path + "/poll", headers=device, json=executable)
+    ).status_code == 422
 
 
 @pytest.mark.parametrize("revoke", [False, True])

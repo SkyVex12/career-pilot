@@ -17,7 +17,7 @@ import { GUESTS_CHANGED, guestScope, invitePlannedGuests, inviteProgress, learnG
 import { Icon, type IconName } from "./ui/Icon";
 import "./callDesign.css";
 import type { SeatInfo } from "@copilot/protocol";
-import { api, inTauri, rest } from "./api";
+import { api, inTauri, onLiveAudioChanged, rest } from "./api";
 import { useGuestInvitations } from "./GuestInvitations";
 import { VOICE_OFF, onVoiceStatus, voiceCommand, type VoiceStatus } from "./voice";
 import { MODE_LABEL } from "./calls";
@@ -195,7 +195,7 @@ function grantable(caps: string[], media: Media): string[] {
 const screenAccessOptions = [
   { value: "off", label: "No screen access", icon: "shield" },
   { value: "view", label: "View only", icon: "monitor" },
-  { value: "control", label: "Control by request", icon: "mouse" },
+  { value: "control", label: "Remote control", icon: "mouse" },
 ] as const satisfies readonly { value: string; label: string; icon: IconName }[];
 type ScreenAccess = (typeof screenAccessOptions)[number]["value"];
 
@@ -225,22 +225,23 @@ function InviteScreenAccess({ caps, media, disabled, onChange }: { caps: string[
   </div>;
 }
 
-function AssistantAccessMenu({ seat, busy, onAccess, onRemove }: {
-  seat: SeatInfo; busy: boolean; onAccess: (access: ScreenAccess) => void; onRemove: () => void;
+function AssistantAccessMenu({ seat, direct, busy, onAccess, onRemove }: {
+  seat: SeatInfo; direct: boolean; busy: boolean; onAccess: (access: ScreenAccess) => void; onRemove: () => void;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const menuId = useId();
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
   const access = screenAccess(seat.capabilities);
-  const selected = screenAccessOptions.find(option => option.value === access)!;
+  const implicit = access === "control" && !direct;
+  const selected = implicit ? { icon: "mouse" as const, label: "Control by request" } : screenAccessOptions.find(option => option.value === access)!;
   const items: (MenuItem | "separator")[] = screenAccessOptions.map(option => ({
     label: screenAccessLabel(option.value, option.label),
-    hint: option.value === access && <><Icon name="check" size={14} /><span className="ui-visually-hidden">Selected</span></>,
+    hint: !implicit && option.value === access && <><Icon name="check" size={14} /><span className="ui-visually-hidden">Selected</span></>,
     disabled: busy,
     onSelect: () => {
       trigger.current?.focus({ preventScroll: true });
-      if (option.value !== access) onAccess(option.value);
+      if (option.value !== access || implicit) onAccess(option.value);
     },
   }));
   items.push("separator", {
@@ -268,7 +269,7 @@ export function savedInviteCaps(): string[] {
   try {
     const v: unknown = JSON.parse(window.localStorage.getItem(INVITE_CAPS_KEY) ?? "null");
     if (Array.isArray(v) && v.every((x) => typeof x === "string")) {
-      return ["note", "voice", ...v.filter((cap) => PERMS.some((p) => p.cap === cap))];
+      return ["note", "voice", ...v.filter((cap) => cap === "device.view")];
     }
   } catch {
     // Nothing saved, or unreadable: the first-time choice.
@@ -278,7 +279,7 @@ export function savedInviteCaps(): string[] {
 
 function saveInviteCaps(caps: string[]) {
   try {
-    window.localStorage.setItem(INVITE_CAPS_KEY, JSON.stringify(caps));
+    window.localStorage.setItem(INVITE_CAPS_KEY, JSON.stringify(caps.filter(cap => cap !== "device.control")));
   } catch {
     // Remembered only for convenience.
   }
@@ -302,10 +303,12 @@ export function GuestPanel({ s }: { s: SessionView }) {
   const [mediaReady, setMediaReady] = useState(false);
   const [mediaError, setMediaError] = useState(false);
   const [mediaAttempt, setMediaAttempt] = useState(0);
+  const [directSeats, setDirectSeats] = useState<string[]>([]);
   const [showConsent, setShowConsent] = useState(() => !consentSeen());
   const [scope, setScope] = useState<string | null>(null);
   const [progress, setProgress] = useState<InviteProgress | null>(() => sid ? inviteProgress(sid) : null);
   const activeSeats = openSeats(s.seats);
+  const rosterKey = activeSeats.map(seat => seat.seat_id + seat.capabilities.join(",")).join("|");
   const hasSpace = activeSeats.length < 2;
   useEffect(() => {
     if (!hasSpace) setInviting(false);
@@ -328,13 +331,14 @@ export function GuestPanel({ s }: { s: SessionView }) {
       (r) => {
         if (disposed) return;
         setMedia({ voice: r.voice === true, screen: r.screen === true, screenReturn: r.screen_return === true });
+        setDirectSeats(r.seats.filter(seat => seat.control_on_share).map(seat => seat.seat_id));
         setMediaReady(true);
         if (scope) learnGuestNames(scope, r.seats);
       },
       () => { if (!disposed) setMediaError(true); },
     );
     return () => { disposed = true; };
-  }, [sid, mediaAttempt, scope]);
+  }, [sid, mediaAttempt, scope, rosterKey]);
   const guarded = async (f: () => Promise<unknown>, done?: string) => {
     setError(null);
     setMessage(null);
@@ -362,8 +366,10 @@ export function GuestPanel({ s }: { s: SessionView }) {
   if (!sid || !s.running || s.seat) return null;
   const invite = () =>
     guarded(async () => {
-      await rest.inviteGuest(sid, email.trim(), grantable(caps, media));
+      const granted = grantable(caps, media);
+      await rest.inviteGuest(sid, email.trim(), granted, granted.includes("device.control"));
       saveInviteCaps(caps);
+      setCaps(savedInviteCaps());
       if (scope) {
         rememberGuest(scope, { email: email.trim() });
         void rest.seatsOf(sid).then(value => learnGuestNames(scope, value.seats), () => undefined);
@@ -382,6 +388,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
   const showInvite = inviting && hasSpace;
   const closeInvite = () => {
     setInviting(false);
+    setCaps(savedInviteCaps());
     inviteButton.current?.focus({ preventScroll: true });
   };
   const recentName = showInvite && scope && recentGuests(scope).find(person => person.email === email.trim().toLowerCase())?.name;
@@ -393,7 +400,6 @@ export function GuestPanel({ s }: { s: SessionView }) {
   return (
     <section className="host-assistants" aria-labelledby={panelId + "-title"}>
       <header className="ha-header">
-        <Icon name="users" size={21} />
         <h2 ref={heading} id={panelId + "-title"} tabIndex={-1}>Assistants</h2>
         <span className="ha-capacity" title={activeSeats.length + " of 2 assistant places used"}>
           <span aria-hidden="true">{activeSeats.length}/2</span>
@@ -426,6 +432,7 @@ export function GuestPanel({ s }: { s: SessionView }) {
         <InviteScreenAccess caps={caps} media={media} disabled={busy}
           onChange={access => setCaps(current => withScreenAccess(current, access))} />
         {mediaReady && <small>{media.voice ? "Includes private notes and voice." : "Includes private notes."}</small>}
+        {media.screen && caps.includes("device.control") && <small>This assistant can use your mouse and keyboard when you share a display during this session.</small>}
         {showConsent && <small>Get the session participants’ agreement before inviting someone.</small>}
         <Button type="submit" size="sm" variant="primary" disabled={busy || !mediaReady || !validGuestEmail(email)}>
           Send invite
@@ -459,8 +466,11 @@ export function GuestPanel({ s }: { s: SessionView }) {
               {seat.status === "accepted" && <Button size="sm" aria-label={"Let in " + seat.name} disabled={busy}
                 onClick={() => forSeat(seat.seat_id, () => rest.admitGuest(sid, seat.seat_id))}>Let in</Button>}
               {admitted && media.screen
-                ? <AssistantAccessMenu seat={seat} busy={busy} onRemove={() => void removeSeat(seat)}
-                    onAccess={access => void forSeat(seat.seat_id, () => rest.setGuestCapabilities(sid, seat.seat_id, withScreenAccess(seat.capabilities, access)))} />
+                ? <AssistantAccessMenu seat={seat} direct={directSeats.includes(seat.seat_id)} busy={busy} onRemove={() => void removeSeat(seat)}
+                    onAccess={access => void forSeat(seat.seat_id, async () => {
+                      const updated = await rest.setGuestCapabilities(sid, seat.seat_id, withScreenAccess(seat.capabilities, access), seat.capabilities, access === "control");
+                      setDirectSeats(ids => [...ids.filter(id => id !== seat.seat_id), ...(updated?.control_on_share ? [seat.seat_id] : [])]);
+                    })} />
                 : (!admitted || mediaReady || mediaError) && <button type="button" className="ha-cancel" disabled={busy}
                     aria-label={(admitted ? "Remove " : "Cancel invite for ") + seat.name}
                     title={(admitted ? "Remove " : "Cancel invite for ") + seat.name} onClick={() => void removeSeat(seat)}>
@@ -499,17 +509,21 @@ export function GuestNotice({ s }: { s: SessionView }) {
   return <div className="ov-guest" role="note">You are assisting {s.seat.hostName} with their session. Only {s.seat.hostName} sees your notes.</div>;
 }
 
-export function GuestLeaveButton({ s }: { s: SessionView }) {
+export function GuestLeaveButton({ s, compact = false }: { s: SessionView; compact?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  if (!s.seat || !s.running) return null;
+  const seatId = s.seat?.seatId;
+  if (!seatId || !s.running) return null;
   const leave = async () => {
     setBusy(true); setError(null);
-    try { await api.seatLeave(); }
+    try { await api.seatLeave(seatId); }
     catch (err) { setError(String(err)); }
     finally { setBusy(false); }
   };
-  return <span className="guest-leave"><button type="button" className="ov-ask-btn" disabled={busy} onClick={leave}>{busy ? "Stopping…" : "Stop assisting"}</button>{error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}</span>;
+  return <span className="guest-leave">{compact
+    ? <IconButton size="sm" label="Leave assistance" icon={<Icon name="signOut" size={16} />} disabled={busy} onClick={leave} />
+    : <button type="button" className="ov-ask-btn" disabled={busy} onClick={leave}>{busy ? "Leaving…" : "Leave assistance"}</button>}
+    {error && <Banner tone="danger" inlineWhenQuiet>{error}</Banner>}</span>;
 }
 /** The guest's notes to the host, when the host allows them. */
 export function GuestNoteBox({ s, dispatch }: { s: SessionView; dispatch: Dispatcher }) {
@@ -595,10 +609,19 @@ export function GuestInvites({ running, disabled, onJoined, open: controlledOpen
   useEffect(() => { onBusyChange?.(joining !== null); }, [joining, onBusyChange]);
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
   if (!invitations || running || shown.length === 0) return null;
+  const rejoin = shown.length === 1 && shown[0].seat_id === invitations.previousSeat ? shown[0] : null;
+  const select = async (seat: typeof shown[number]) => {
+    if (await invitations.join(seat)) { setOpen(false); onJoined?.(); }
+  };
+  if (rejoin && !open) return <span className="call-join">
+    <Button size="sm" icon={<Icon name="users" size={15} />} loading={joining === rejoin.seat_id}
+      disabled={disabled || joining !== null} onClick={() => void select(rejoin)}>Rejoin {rejoin.host_name}</Button>
+    {invitations.error && <Banner tone="danger" inlineWhenQuiet>{invitations.error.message}</Banner>}
+  </span>;
   return <span className="call-join">
     <Button ref={button} size="sm" disabled={disabled || joining !== null} aria-haspopup="dialog" aria-expanded={open} title="Invitations to assist" onClick={() => setOpen(!open)}>Assist a session<span className="call-count">{shown.length}</span><Icon name="chevronDown" size={14} /></Button>
     {open && createPortal(<div ref={panel} className="call-popover call-join-menu" role="dialog" aria-label="Invitations to assist" style={position}>
-      {shown.map(seat => <section key={seat.seat_id} className="call-invitation"><strong>{seat.host_name}</strong><p>{seat.title || MODE_LABEL[seat.mode] || seat.mode}</p><div className="ui-row-inline"><Button size="sm" variant="primary" loading={joining === seat.seat_id} disabled={disabled || joining !== null} onClick={async () => { if (await invitations.join(seat)) { setOpen(false); onJoined?.(); } }}>Assist</Button><Button size="sm" variant="ghost" disabled={joining !== null} onClick={() => invitations.hide(seat.seat_id)}>Not now</Button></div></section>)}
+      {shown.map(seat => <section key={seat.seat_id} className="call-invitation"><strong>{seat.host_name}</strong><p>{seat.title || MODE_LABEL[seat.mode] || seat.mode}</p><div className="ui-row-inline"><Button size="sm" variant="primary" loading={joining === seat.seat_id} disabled={disabled || joining !== null} onClick={() => void select(seat)}>{seat.seat_id === invitations.previousSeat ? "Rejoin" : "Assist"}</Button><Button size="sm" variant="ghost" disabled={joining !== null} onClick={() => invitations.hide(seat.seat_id)}>Not now</Button></div></section>)}
       {invitations.error && <Banner tone="danger" inlineWhenQuiet>{invitations.error.message}</Banner>}
     </div>, document.body)}
   </span>;
@@ -646,9 +669,24 @@ export function useGuestVoice(s: SessionView) {
   const key = hosting ? voiceIdentities(s.seats).join(",") : "";
   const tried = useRef<string | null>(null);
   useEffect(() => {
+    const sid = s.sessionId;
+    if (!inTauri || !hosting || !sid || !key || !status.waitingForIsolation || status.host !== "off") return;
+    let active = true;
+    const retry = async () => {
+      const capture = await api.liveAudioStatus(sid).catch(() => null);
+      if (active && capture?.isolated) {
+        active = false;
+        void voiceCommand({ cmd: "host_on", sessionId: sid, allowed: key.split(",") });
+      }
+    };
+    const off = onLiveAudioChanged(retry);
+    void off.then(retry);
+    return () => { active = false; void off.then(f => f()); };
+  }, [hosting, s.sessionId, key, status.waitingForIsolation, status.host]);
+  useEffect(() => {
     if (!inTauri || !hosting || !s.sessionId) return;
     const ids = key ? key.split(",") : [];
-    if (status.host === "on") {
+    if (status.host === "on" || status.host === "checking") {
       void voiceCommand(ids.length > 0 ? { cmd: "host_allowed", identities: ids } : { cmd: "host_off" });
       return;
     }

@@ -58,6 +58,8 @@ locals {
       coruby-usage-token   = "Gateway-only HubRuby interview usage credential"
       hubruby-billing-read = "HubRuby wallet read credential for the CoRuby API"
     },
+    var.xruby_support_origin == "" ? {} : { coruby-support-reply = "CoRuby API credential for the shared XRuby product help engine" },
+    var.xruby_support_chat_origin == "" ? {} : { coruby-support-chat = "CoRuby API visitor credential for persistent XRuby support conversations" },
     var.hubruby_account_registry_url == "" ? {} : { hubruby-account-registry-token = "Worker credential for HubRuby account registration" },
   )
   secret = { for k, _ in local.secrets : k => "{{secret:${local.prefix}-${k}}}" }
@@ -174,6 +176,12 @@ locals {
       }, var.hubruby_billing_origin == "" ? {} : {
       HUBRUBY_BILLING_ORIGIN   = var.hubruby_billing_origin
       XRUBY_BILLING_READ_TOKEN = local.secret["hubruby-billing-read"]
+      }, var.xruby_support_origin == "" ? {} : {
+      COPILOT_XRUBY_SUPPORT_ORIGIN      = var.xruby_support_origin
+      COPILOT_XRUBY_SUPPORT_REPLY_TOKEN = local.secret["coruby-support-reply"]
+      }, var.xruby_support_chat_origin == "" ? {} : {
+      COPILOT_XRUBY_SUPPORT_CHAT_ORIGIN       = var.xruby_support_chat_origin
+      COPILOT_XRUBY_CORUBY_SUPPORT_CHAT_TOKEN = local.secret["coruby-support-chat"]
       }, var.enable_usage_admin ? {
       COPILOT_USAGE_ADMIN_TOKEN = "{{secret:${local.prefix}-usage-admin-token}}"
       } : {}, var.enable_session_audit ? {

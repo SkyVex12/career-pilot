@@ -54,18 +54,20 @@ def load_migrations(directory: Path) -> list[Migration]:
     return migrations
 
 
-async def _renumber_tracker_preview(
+async def renumber_tracker_preview(
     conn: asyncpg.Connection,
     migrations: list[Migration],
     applied: dict[str, dict[str, str]],
     *,
     status_only: bool,
 ) -> None:
-    """Recognize exact Tracker receipt names displaced by main's audit and connector migrations."""
+    """Normalize verified desktop preview receipts in memory. Persist moves only when applying."""
     by_name = {migration.name: migration for migration in migrations}
     updated = applied.copy()
     moves: list[tuple[str, str, str]] = []
     for name, old_versions in (
+        ("0076_application_session_setup", ("0070", "0072")),
+        ("0075_session_review_outputs", ("0071",)),
         ("0068_tracker_placements", ("0063", "0064", "0065")),
         ("0067_hubruby_application_baseline", ("0062", "0063", "0064")),
     ):
@@ -118,7 +120,7 @@ async def apply(database_url: str, directory: Path, *, status_only: bool = False
                 "select version, name, checksum from public.schema_migrations"
             )
         }
-        await _renumber_tracker_preview(conn, migrations, applied, status_only=status_only)
+        await renumber_tracker_preview(conn, migrations, applied, status_only=status_only)
         done: list[str] = []
         for m in migrations:
             row = applied.get(m.version)

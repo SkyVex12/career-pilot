@@ -95,6 +95,7 @@ mod tests {
 
     fn grant(base: &str, account_origin: &str, account: Uuid) -> Grant {
         Grant {
+            computer_owned: false,
             local_only: false,
             id: Uuid::new_v4(),
             label: "Mac".into(),
@@ -105,6 +106,8 @@ mod tests {
             settings: Default::default(),
             project_path: "/project".into(),
             access: Default::default(),
+            agent_access: Default::default(),
+            source_pins: Default::default(),
             api_base: base.into(),
             owner_namespace: crate::local_recording::account_key(account_origin, &json!({"id": account}))
                 .unwrap(),

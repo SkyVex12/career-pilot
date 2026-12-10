@@ -6,6 +6,11 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
 pub(crate) mod catalog;
+mod project_agents;
+use project_agents::ApprovalEdit;
+#[cfg(test)]
+pub(crate) use project_agents::ProjectAgent;
+pub(crate) use project_agents::{ProjectAgents, project_agents};
 const BUILTINS: [(&str, &str); 2] = [("codex", "Codex"), ("claude", "Claude Code")];
 static LOCK: Mutex<()> = Mutex::new(());
 static CHOSEN: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -83,13 +88,16 @@ fn write(dir: &Path, r: &Registry) -> Result<(), String> {
 }
 fn change(
     app: &AppHandle,
-    update: impl FnOnce(&mut Registry) -> Result<(), String>,
+    update: impl FnOnce(&mut Registry) -> Result<Option<ApprovalEdit>, String>,
 ) -> Result<HubState, String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = root(app)?;
     let mut registry = read(&dir)?;
-    update(&mut registry)?;
-    write(&dir, &registry)?;
+    if let Some(approval) = update(&mut registry)? {
+        approval.commit(app.state::<crate::AppState>().secrets.as_ref(), || write(&dir, &registry))?;
+    } else {
+        write(&dir, &registry)?;
+    }
     Ok(view(registry))
 }
 fn available(path: &Path) -> bool {
@@ -130,7 +138,7 @@ fn view(r: Registry) -> HubState {
         id: p.id,
         name: p.name,
         provider: "acp",
-        available: available(&p.launch.program),
+        available: catalog::launch_available(&p.launch, p.catalog_id.as_deref()),
         program: Some(p.launch.program),
         args: p.launch.args,
         catalog_id: p.catalog_id,
@@ -159,7 +167,7 @@ pub(crate) fn binding(
         .into_iter()
         .find(|p| Some(p.id.as_str()) == profile_id && provider == "acp")
         .ok_or("Choose a configured ACP agent on this work laptop.")?;
-    if !available(&p.launch.program) {
+    if !catalog::launch_available(&p.launch, p.catalog_id.as_deref()) {
         return Err("The selected agent executable is unavailable on this laptop.".into());
     }
     Ok((Some(p.launch), p.name, r.behavior))
@@ -250,18 +258,16 @@ pub(crate) fn agent_hub_save(
                 None
             }
         });
-        let profile = Profile {
-            id: id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
-            name: name.trim().into(),
-            launch: AgentLaunch { program, args },
-            catalog_id,
-        };
+        let launch = AgentLaunch { program, args };
+        let id = id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let approval = ApprovalEdit::approve(&id, &launch)?;
+        let profile = Profile { id, name: name.trim().into(), launch, catalog_id };
         if let Some(index) = index {
             r.profiles[index] = profile;
         } else {
             r.profiles.push(profile);
         }
-        Ok(())
+        Ok(Some(approval))
     })
 }
 #[tauri::command]
@@ -277,7 +283,7 @@ pub(crate) fn agent_hub_remove(
         if r.default_id == id {
             r.default_id = "codex".into();
         }
-        Ok(())
+        Ok(Some(ApprovalEdit::remove(&id)))
     })
 }
 #[tauri::command]
@@ -292,7 +298,7 @@ pub(crate) fn agent_hub_default(
             return Err("Select a configured agent.".into());
         }
         r.default_id = id;
-        Ok(())
+        Ok(None)
     })
 }
 #[tauri::command]
@@ -307,7 +313,7 @@ pub(crate) fn agent_hub_behavior(
     }
     change(&app, |r| {
         r.behavior = instructions.trim().into();
-        Ok(())
+        Ok(None)
     })
 }
 

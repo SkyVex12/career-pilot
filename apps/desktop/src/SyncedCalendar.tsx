@@ -232,7 +232,7 @@ export function SyncedCalendar({ refreshKey, workspaceScope, colorPreferences, o
         </div>
         {failed && <p role="status">Couldn’t refresh synced events. <IconButton size="sm" label="Retry synced events" icon={<Icon name="refresh" size={15} />} onClick={() => setRetry(v => v + 1)} /></p>}
         {!failed && !loaded && <p role="status">Loading calendar…</p>}
-        {loaded && !agenda.length && <p className="rd-agenda-empty"><Icon name="calendar" size={15} />No synced events for this day.</p>}
+        {loaded && !agenda.length && <p>No synced events for this day.</p>}
         {agenda.length > 0 && <ul key={selectedKey}>{agenda.map(event => <li key={eventKey(event)} data-color={colors.get(sourceKey(event))}
           style={colorPreferences && eventColorStyle(colorPreferences.colorFor(event))}>
           <time dateTime={event.start}>{eventTime(event, selected)}</time>

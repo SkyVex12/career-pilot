@@ -244,7 +244,7 @@ describe("Dialogs", () => {
       const [open, setOpen] = useState(false);
       return (
         <>
-          <Button onClick={() => setOpen(true)}>Open</Button>
+          <Tooltip content="Add an application"><Button onClick={() => setOpen(true)}>Open</Button></Tooltip>
           <Dialog open={open} onOpenChange={setOpen} title="Add application">
             <Input aria-label="Company" />
           </Dialog>
@@ -253,8 +253,11 @@ describe("Dialogs", () => {
     }
     render(<D />);
     const opener = screen.getByRole("button", { name: "Open" });
+    await userEvent.hover(opener);
+    expect(screen.getByRole("tooltip")).toBeVisible();
     await userEvent.click(opener);
-    expect(screen.getByRole("dialog", { name: "Add application" })).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: "Add application" });
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await waitFor(() => expect(opener).toHaveFocus());

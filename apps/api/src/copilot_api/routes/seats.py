@@ -21,12 +21,12 @@ import asyncio
 import logging
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, Self
 from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 from valkey.exceptions import ValkeyError
 
 from copilot_api.deps import AccountDep, Services, SvcDep, UserDep
@@ -51,7 +51,19 @@ def _caps(value: list[str]) -> list[str]:
     return ["view", *sorted({c for c in value if c != "view"})]
 
 
-class InviteBody(BaseModel):
+class ControlGrant(BaseModel):
+    control_on_share: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def explicit_control(self) -> Self:
+        if self.control_on_share and "device.control" not in (
+            getattr(self, "capabilities", None) or []
+        ):
+            raise ValueError("An invitation to control requires screen and control capabilities")
+        return self
+
+
+class InviteBody(ControlGrant):
     email: str = Field(min_length=3, max_length=320)
     capabilities: list[str] = Field(default_factory=lambda: ["view", "note"], max_length=8)
 
@@ -69,7 +81,7 @@ class InviteBody(BaseModel):
         return _caps(value)
 
 
-class SeatPatch(BaseModel):
+class SeatPatch(ControlGrant):
     admit: Literal[True] | None = None
     capabilities: list[str] | None = Field(default=None, max_length=8)
     expected_capabilities: list[str] | None = Field(default=None, max_length=8)
@@ -82,7 +94,7 @@ class SeatPatch(BaseModel):
 
 SEAT_COLUMNS = (
     "id, user_id, session_id, guest_id, host_name, guest_name, guest_email, mode, title,"
-    " status, capabilities, rev, created_at, expires_at, accepted_at, admitted_at"
+    " status, capabilities, control_on_share, rev, created_at, expires_at, accepted_at, admitted_at"
 )
 
 
@@ -116,6 +128,8 @@ def _host_view(row: Any) -> dict[str, Any]:
         "seat_id": str(row["id"]),
         "name": row["guest_name"],
         "email": row["guest_email"],
+        "control_on_share": row["control_on_share"],
+        "expires_at": _iso(row["expires_at"]),
         "status": _status(row),
         "capabilities": list(row["capabilities"]),
         "created_at": _iso(row["created_at"]),
@@ -261,13 +275,14 @@ async def invite(
             row = await conn.fetchrow(
                 "insert into app.session_seats (id, user_id, session_id, host_account_id,"
                 " guest_id, host_name, guest_name, guest_email, mode, title, status,"
-                " capabilities, expires_at, admitted_at)"
-                " values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'admitted', $11, $12, $13)"
+                " capabilities, expires_at, admitted_at, control_on_share)"
+                " values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'admitted', $11, $12, $13, $14)"
                 f" returning {SEAT_COLUMNS}",
                 seat_id, user.user_id, session_id, account.user_id, guest["id"],
                 (host_name or "Your host")[:200], (guest["display_name"] or body.email)[:200],
                 body.email, mode or "interview", (state.get("title") or None),
-                body.capabilities, now + timedelta(seconds=seats.SEAT_MAX_S), now,
+                body.capabilities, now + timedelta(seconds=seats.SEAT_MAX_S),
+                now, bool(body.control_on_share),
             )  # fmt: skip
     except asyncpg.UniqueViolationError:
         return sent  # already invited to this call
@@ -312,6 +327,7 @@ async def change_seat(
             raise HTTPException(404, "no such seat")
         had_voice = "voice" in row["capabilities"]
         had_screen = SCREEN.intersection(row["capabilities"])
+        had_invited_control = row["control_on_share"]
         status = _status(row)
         if status not in seats.OPEN:
             raise HTTPException(409, f"the seat is {status}")
@@ -338,6 +354,9 @@ async def change_seat(
         if body.capabilities is not None:
             args.append(body.capabilities)
             sets.append(f"capabilities = ${len(args)}")
+            if "device.control" not in body.capabilities or body.control_on_share is not None:
+                args.append("device.control" in body.capabilities and bool(body.control_on_share))
+                sets.append(f"control_on_share = ${len(args)}")
         row = await conn.fetchrow(
             f"update app.session_seats set {', '.join(sets)} where id = $1"
             f" returning {SEAT_COLUMNS}",
@@ -347,9 +366,32 @@ async def change_seat(
     await _publish(svc, session_id, _record(row))
     if had_voice and "voice" not in row["capabilities"]:
         await _drop_voice(svc, session_id, seat_id)
-    if "device.view" in had_screen and "device.view" not in row["capabilities"]:
+    if "device.view" in had_screen and (
+        "device.view" not in row["capabilities"] or had_invited_control != row["control_on_share"]
+    ):
         await _drop_screen(svc, session_id, seat_id)
     return _host_view(row)
+
+
+@router.post("/sessions/{session_id}/seats/{seat_id}/control-check")
+async def check_invited_control(
+    session_id: UUID, seat_id: UUID, svc: SvcDep, user: UserDep, response: Response
+) -> dict[str, int]:
+    """Host-side verification immediately before enabling native input for an invited seat."""
+    await _hosts_live_call(svc, user, session_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    async with svc.tx(user) as conn:
+        until = await conn.fetchval(
+            "select expires_at from app.session_seats where session_id=$1 and id=$2 and user_id=$3"
+            " and status='admitted' and control_on_share and expires_at>now()"
+            " and capabilities @> array['device.view', 'device.control']::text[]",
+            session_id,
+            seat_id,
+            user.user_id,
+        )
+    if until is None:
+        raise HTTPException(403, "This seat has no current invitation to control the screen.")
+    return {"valid_for_ms": max(0, int((until - datetime.now(UTC)).total_seconds() * 1000))}
 
 
 @router.delete("/sessions/{session_id}/seats/{seat_id}", status_code=204)
@@ -505,9 +547,8 @@ async def decline(seat_id: UUID, svc: SvcDep, account: AccountDep) -> dict[str, 
 
 @router.post("/seats/{seat_id}/screen")
 async def guest_screen(seat_id: UUID, svc: SvcDep, account: AccountDep) -> dict[str, Any]:
-    """A guest's way into the call's screen room: viewers send quality/consent requests;
-    input additionally needs device.control and explicit host approval. Only for an admitted seat
-    with `device.view`, on a call that is live."""
+    """Join the host's forward screen as an admitted viewer. Input also requires
+    device.control and the host's approval, given in the invitation or during sharing."""
     lk = svc.settings.livekit()
     if lk is None:
         raise HTTPException(404, "Screen sharing is not set up on this server.")
@@ -550,9 +591,11 @@ async def guest_screen(seat_id: UUID, svc: SvcDep, account: AccountDep) -> dict[
                 token = lk.token(
                     room, identity, row["guest_name"], subscribe=True, data=True, valid_after=cutoff
                 )
+                control = "device.control" in row["capabilities"]
                 return _screen(lk, room, identity, token) | {
-                    "control": "device.control" in row["capabilities"],
+                    "control": control,
                     "can_request_control": True,
+                    "control_on_share": control and row["control_on_share"],
                 }
         if attempt == 0:
             # A regrant can arrive while the old token still works. Acknowledge the

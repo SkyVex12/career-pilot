@@ -2,13 +2,12 @@
 // Advanced. Toggles, choices and devices save the moment they change, and a recorded hotkey
 // when it is valid; free-text fields (a development build's URLs and token) keep a Save button.
 import { useEffect, useState, type ComponentProps } from "react";
+import { AccentPicker } from "./AccentPicker";
 import { BackgroundSettings } from "./BackgroundSettings";
-import { WorkConnectorSettings } from "./WorkConnectorSettings";
 import { CalendarSettings } from "./CalendarSettings";
 import { isMac } from "./platform";
-import { api, inTauri, rest, type Settings, type SettingsView, type UpdateState } from "./api";
+import { api, rest, type Settings, type SettingsView } from "./api";
 import { cloudUrlsFor } from "./urls";
-import { ago, settingsLine } from "./updates";
 import { CareerOsSettings } from "./CareerOs";
 import { AccountUsage } from "./Usage";
 import { useWallet } from "./Wallet";
@@ -29,12 +28,11 @@ function Switch(props: ComponentProps<typeof BaseSwitch>) {
   return <BaseSwitch {...props} hintMode="tooltip" />;
 }
 
-type Section = "general" | "account" | "calendar" | "audio" | "background" | "overlay" | "work-laptop" | "advanced";
+type Section = "general" | "account" | "calendar" | "audio" | "background" | "overlay" | "advanced";
 const SECTIONS: [Section, string][] = [
   ["general", "General"],
   ["account", "Account"],
   ["calendar", "Calendar"],
-  ["work-laptop", "Work laptop"],
   ["audio", "Audio"],
   ["background", "Background"],
   ["overlay", "Shortcuts"],
@@ -43,7 +41,7 @@ const SECTIONS: [Section, string][] = [
 
 const sectionIcons = {
   general: "sliders", account: "user", calendar: "calendar", audio: "headphones",
-  background: "activity", overlay: "keyboard", "work-laptop": "monitor", advanced: "code",
+  background: "activity", overlay: "keyboard", advanced: "code",
 } as const satisfies Record<string, IconName>;
 
 function SectionIcon({ section }: { section: Section }) {
@@ -73,22 +71,14 @@ export function SettingsScreen({
   view,
   running,
   onSaved,
-  update,
-  check,
   section: initial,
-  localProject = false,
   onReplayTour,
 }: {
   view: SettingsView;
   running: boolean;
   onSaved: () => void;
-  update: UpdateState;
-  check: { busy: boolean; error: string | null; start: () => void };
   /** The section to open on (the Career-OS lock opens Account). */
   section?: Section;
-  localProject?: boolean;
-  /** Remount private settings data when the active account or profile changes. */
-  profileScope?: string;
   onReplayTour?: () => void;
 }) {
   const [section, setSection] = useState<Section>(initial ?? "general");
@@ -133,10 +123,7 @@ export function SettingsScreen({
         </nav>
         <div className="settings-body">
           {section === "general" && <>
-            <General view={view} save={save} update={update} check={check} />
-            {inTauri && view.ready && <Card title="Local recordings">
-              <Button onClick={() => api.openRecordingsFolder().catch(error => toast({ tone: "error", text: String(error) }))}>Open recordings folder</Button>
-            </Card>}
+            <General view={view} save={save} />
             {onReplayTour && <Card title="Workspace tour" actions={<Button size="sm" data-tour-replay
               icon={<Icon name="compass" size={15} />} onClick={onReplayTour}>Replay tour</Button>}>
               <p className="ui-field-hint">Explore the main pages and session controls with a guided tour.</p>
@@ -147,11 +134,6 @@ export function SettingsScreen({
             : <Card title="Session materials"><p className="ui-field-hint">{view.ready
               ? "Calendar settings are unavailable for this connection."
               : "Sign in to manage calendar settings."}</p></Card>)}
-          {section === "work-laptop" && (
-            <Card title={localProject ? "Project on this computer" : "Work laptop"}>
-              <WorkConnectorSettings key={JSON.stringify([view.account_scope ?? accountOf(view), localProject])} initialLocalOnly={localProject} accountReady={view.ready && !view.account_changing && view.account_scope != null} accountScope={view.account_scope ?? undefined} accountLabel={view.signed_in_as} profile={view.settings.profile} />
-            </Card>
-          )}
           {section === "background" && <BackgroundSettings />}
           {section === "account" && <Account view={view} onSaved={onSaved} />}
           {section === "audio" && (
@@ -170,11 +152,9 @@ export function SettingsScreen({
 
 type Save = (patch: Partial<Settings>, done?: string) => Promise<void>;
 
-function General({ view, save, update, check }: { view: SettingsView; save: Save; update: UpdateState; check: { busy: boolean; error: string | null; start: () => void } }) {
+function General({ view, save }: { view: SettingsView; save: Save }) {
   const [theme, setTheme] = useTheme();
   const appearance = useAnswerAppearance();
-  const updates = view.updates;
-  const line = settingsLine(update);
   const [displayName, setDisplayName] = useState(view.settings.display_name);
   const [nameError, setNameError] = useState<string | null>(null);
   useEffect(() => setDisplayName(view.settings.display_name), [view.settings.display_name]);
@@ -190,7 +170,7 @@ function General({ view, save, update, check }: { view: SettingsView; save: Save
     <>
       <Card title="Appearance" className="prefs-appearance">
         <div className="ui-stack">
-          <Field className="prefs-theme" label="Theme" hint="System follows Windows. The overlay stays dark.">
+          <Field className="prefs-theme" label="Theme" hint="System follows your device’s light or dark appearance.">
             <SegmentedControl
               label="Theme"
               value={theme}
@@ -198,6 +178,7 @@ function General({ view, save, update, check }: { view: SettingsView; save: Save
               options={themeOptions.map(([mode, label]) => [mode, <ThemeOption key={mode} mode={mode} label={label} />] as const)}
             />
           </Field>
+          <AccentPicker />
           <Field label="Answer text color">
             <SegmentedControl label="Answer text color" value={appearance.text} options={READING_COLORS} onChange={appearance.setText} />
           </Field>
@@ -234,35 +215,6 @@ function General({ view, save, update, check }: { view: SettingsView; save: Save
               }}
             />
           </Field>
-        </div>
-      </Card>
-      <Card title="Updates">
-        <div className="ui-stack">
-          <div className="ui-row-inline">
-            <span>Version {view.version}</span>
-            {updates.enabled && (
-              <Button size="sm" onClick={check.start} loading={check.busy} disabled={update.state === "downloading" || update.state === "installing"}>
-                {check.busy ? "Checking…" : "Check now"}
-              </Button>
-            )}
-          </div>
-          {updates.enabled ? (
-            <p className={check.error || update.state === "check_failed" ? "ui-field-error" : "ui-field-hint"} aria-live="polite">
-              {check.busy
-                ? "Checking…"
-                : (check.error ?? line ?? `Last checked ${updates.checked_at ? ago(updates.checked_at) : "not yet"}.`)}
-            </p>
-          ) : (
-            <p className="ui-field-hint">A development build: it does not update itself.</p>
-          )}
-          {updates.enabled && (
-            <Field label="Install updates" hint="Automatic updates install after two idle minutes and restart the app. Updates wait until your session ends.">
-              <Select value={view.settings.update_mode} onChange={(e) => save({ update_mode: e.target.value as Settings["update_mode"] }).catch(() => undefined)}>
-                <option value="auto">By themselves</option>
-                <option value="ask">Ask me first</option>
-              </Select>
-            </Field>
-          )}
         </div>
       </Card>
     </>

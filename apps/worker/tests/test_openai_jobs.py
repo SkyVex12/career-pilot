@@ -118,10 +118,19 @@ async def test_postcall_interview_on_openai(openai_stack: Stack) -> None:
     kinds = await stack.admin.fetch(
         "select kind from app.session_outputs where session_id = $1 order by kind", log.sid
     )
-    assert [r["kind"] for r in kinds] == ["feedback", "follow_up_email", "summary"]
+    assert [r["kind"] for r in kinds] == ["feedback", "summary"]
     job, body = stack.claude.requests[-1]
     assert job == "postcall_interview"
     assert body["model"] == "gpt-6.1-sol"
+    schema = body["text"]["format"]["schema"]
+    assert set(schema["properties"]) == {
+        "summary",
+        "questions",
+        "feedback",
+        "strengths",
+        "improvements",
+    }
+    assert schema["additionalProperties"] is False
     assert "<transcript>" in body["input"][1]["content"][0]["text"]
 
 

@@ -15,8 +15,6 @@ const hubrubyEmail = "hubruby.other@example.com";
 const screenProps = {
   running: false,
   section: "account" as const,
-  update: { state: "none" } as const,
-  check: { busy: false, error: null, start: () => {} },
 };
 
 it("shows a funded account's identity and restores workspace choices after discovery recovers", async () => {

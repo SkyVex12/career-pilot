@@ -321,9 +321,11 @@ function date(v: unknown): string {
 export function parseCall(value: unknown): Call {
   const v = object(value);
   const outputs: Record<string, string> = {};
-  if (v.outputs != null)
-    for (const [key, content] of Object.entries(object(v.outputs)))
-      outputs[key] = text(content);
+  if (v.outputs != null) {
+    for (const [key, content] of Object.entries(object(v.outputs))) {
+      if (key !== "follow_up_email") outputs[key] = text(content);
+    }
+  }
   return {
     id: text(v.id),
     title: v.title == null ? "" : text(v.title),

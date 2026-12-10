@@ -435,6 +435,7 @@ async def _privacy(svc: Services, user: Principal, account: Principal, sid: UUID
 
 
 session_privacy = _privacy
+live_session_owner = _live_owner
 
 
 @router.get("/sessions/{session_id}")
@@ -466,7 +467,8 @@ async def get_session(
         outputs: dict[str, str] = {}
         for o in await conn.fetch(
             "select id, kind, content_enc, key_version from app.session_outputs"
-            " where session_id = $1 order by kind",
+            " where session_id = $1"
+            " and kind in ('summary','feedback','standup_report') order by kind",
             session_id,
         ):
             outputs[o["kind"]] = await svc.crypto.decrypt(

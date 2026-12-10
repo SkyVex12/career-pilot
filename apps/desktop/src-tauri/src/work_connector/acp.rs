@@ -21,7 +21,7 @@ pub(super) fn verify(launch: &AgentLaunch) -> Result<(), String> {
 
 /// Windows credential records have a small size limit. Pin the full invocation without
 /// duplicating arbitrarily long local argv in the grant. Argument boundaries are included.
-pub(super) fn fingerprint(launch: &mut AgentLaunch) -> Result<String, String> {
+pub(crate) fn fingerprint(launch: &mut AgentLaunch) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     verify(launch)?;
     launch.program =

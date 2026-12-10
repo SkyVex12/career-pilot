@@ -8,6 +8,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
+#[path = "shared_cursor_windows.rs"]
+mod shared_cursor;
 #[path = "native_screen_window_preview.rs"]
 mod window_preview;
 
@@ -112,7 +114,7 @@ fn watch_lease(token: u64) {
     }
 }
 
-pub fn sources() -> Result<Vec<Source>, String> {
+pub fn sources(displays_only: bool) -> Result<Vec<Source>, String> {
     let mut result = Vec::new();
     for monitor in xcap::Monitor::all().map_err(|e| e.to_string())? {
         let (Ok(id), Ok(name), Ok(width), Ok(height)) =
@@ -122,6 +124,9 @@ pub fn sources() -> Result<Vec<Source>, String> {
         };
         let title = display_title(&name, monitor.is_primary().unwrap_or(false), width, height);
         result.push(Source { id, kind: "monitor", title, monitor_id: Some(name) });
+    }
+    if displays_only {
+        return Ok(result);
     }
     for window in xcap::Window::all().map_err(|e| e.to_string())? {
         if !window.pid().is_ok_and(|pid| pid != std::process::id()) || window.is_minimized().unwrap_or(true) {
@@ -205,27 +210,6 @@ pub(crate) fn capture_shot_window(window: &xcap::Window) -> Result<image::RgbaIm
     Capture::Window(window.clone(), pid).image(false)
 }
 
-fn encode(image: image::RgbaImage, height: u32) -> Result<(Vec<u8>, u32, u32), String> {
-    let mut image = image::DynamicImage::ImageRgba8(image);
-    let width = height * 16 / 9;
-    if image.width() > width || image.height() > height {
-        image = image.resize(width, height, image::imageops::FilterType::Triangle);
-    }
-    let rgb = image.to_rgb8();
-    let (width, height) = rgb.dimensions();
-    let mut bytes = Vec::new();
-    for quality in [95, 75] {
-        bytes.clear();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
-            .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() <= super::MAX_JPEG {
-            return Ok((bytes, width, height));
-        }
-    }
-    Err("This screen frame is too large for the capture bridge.".into())
-}
-
 pub fn start(
     owner: String,
     id: u32,
@@ -260,9 +244,9 @@ pub fn start(
     let started = std::thread::Builder::new().name("ruby-screen-capture".into()).spawn(move || {
         let capture = Capture::find(id, &kind);
         let is_recording = purpose == CapturePurpose::Recording;
-        let mut encoder = is_recording.then(recording_frame_encoder::Encoder::new);
-
+        let encoder = recording_frame_encoder::Encoder::new();
         let mut previous: Option<image::RgbaImage> = None;
+        let mut previous_height = 0;
         let mut last_change = Instant::now();
         if let Err(error) = &capture
             && let Ok(mut frame) = latest.lock()
@@ -286,17 +270,25 @@ pub fn start(
             }
             let started = Instant::now();
             if let Ok(capture) = &capture {
-                let result = capture.image(view_only).and_then(|image| {
-                    let Some(encoder) = &mut encoder else {
-                        return encode(image, height.load(Ordering::Acquire)).map(Some);
-                    };
+                let result = capture.image(view_only).and_then(|mut image| {
+                    let encoder = encoder.as_ref().map_err(Clone::clone)?;
+                    let target_height = height.load(Ordering::Acquire);
+                    if !is_recording && !view_only && matches!(capture, Capture::Monitor(_)) {
+                        shared_cursor::draw(&mut image, id);
+                    }
                     if previous.as_ref().is_some_and(|old| {
-                        old.dimensions() == image.dimensions() && old.as_raw() == image.as_raw()
+                        (is_recording || previous_height == target_height)
+                            && old.dimensions() == image.dimensions()
+                            && old.as_raw() == image.as_raw()
                     }) {
                         return Ok(None);
                     }
-                    let encoder = encoder.as_ref().map_err(Clone::clone)?;
-                    let result = encoder.encode(&image)?;
+                    let result = if is_recording {
+                        encoder.encode(&image)?
+                    } else {
+                        encoder.encode_share(&image, target_height)?
+                    };
+                    previous_height = target_height;
                     // Avoid re-encoding an idle editor while bounding memory on very large desktops.
                     previous = (image.as_raw().len() <= 64 * 1024 * 1024).then_some(image);
                     Ok(Some(result))
@@ -498,7 +490,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(12);
         let id = loop {
             if let Some(source) =
-                sources().unwrap().into_iter().find(|s| s.kind == "window" && s.title.contains(&title))
+                sources(false).unwrap().into_iter().find(|s| s.kind == "window" && s.title.contains(&title))
             {
                 break source.id;
             }
@@ -641,7 +633,8 @@ mod tests {
     #[test]
     fn frames_are_valid_bounded_jpegs_with_the_original_aspect_ratio() {
         let pixels = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([20, 40, 60, 255]));
-        let (bytes, width, height) = encode(pixels, 2160).unwrap();
+        let (bytes, width, height) =
+            recording_frame_encoder::Encoder::new().unwrap().encode_share(&pixels, 2160).unwrap();
         assert_eq!((width, height), (3840, 2160));
         let decoded = image::load_from_memory(&bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (width, height));

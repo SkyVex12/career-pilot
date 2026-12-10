@@ -1,9 +1,8 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { emit } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectAIModelPicker } from "../src/ProjectAIModelPicker";
 import { WorkConnectorAsk } from "../src/WorkConnectorAsk";
-import { WorkConnectorSettings } from "../src/WorkConnectorSettings";
 import { WorkLaptopPanel } from "../src/WorkLaptopPanel";
 import { settingsView } from "./fixtures";
 import { ipc } from "./ipc";
@@ -16,25 +15,15 @@ vi.mock("../src/workConnector", async importOriginal => ({
   createWorkQuestion: vi.fn(),
   createLocalWorkQuestion: vi.fn(),
   getWorkQuestion: vi.fn(),
-  getWorkConnectorStatus: vi.fn(),
-  getLocalWorkProject: vi.fn(),
-  getWorkAgentHub: vi.fn(),
-  chooseWorkProject: vi.fn(),
-  enableWorkConnector: vi.fn(),
-  updateWorkConnectorSettings: vi.fn(),
-  disableWorkConnector: vi.fn(),
+  getLocalWorkProjects: vi.fn(),
 }));
 
 const connector = { id: "laptop", label: "Work laptop", project_label: "Orders", agent: "codex" as const, online: true };
-const disconnected = { enabled: false, connectorId: null, projectPath: null, provider: null, label: null, lastError: null };
-const connected = { enabled: true, connectorId: "laptop", projectPath: "/work/orders", provider: "claude" as const, label: "Work laptop", lastError: null };
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(transport.listWorkConnectors).mockResolvedValue([connector]);
-  vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(disconnected);
-  vi.mocked(transport.getLocalWorkProject).mockResolvedValue(null);
-  vi.mocked(transport.getWorkAgentHub).mockRejectedValue(new Error('Unknown command agent_hub_state'));
+  vi.mocked(transport.getLocalWorkProjects).mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -44,7 +33,7 @@ afterEach(() => {
 
 describe("work laptop connection", () => {
   it("does not automatically send a clicked card to the relay when local access could not be checked", async () => {
-    vi.mocked(transport.getLocalWorkProject).mockRejectedValue(Error("Credential store unavailable"));
+    vi.mocked(transport.getLocalWorkProjects).mockRejectedValue(Error("Credential store unavailable"));
     const send = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "Shared", error: null }));
     const request = { id: crypto.randomUUID(), requestKey: "card", question: "Which project?" };
     render(<WorkConnectorAsk accountScope="19" requestedQuestion={request} />);
@@ -58,8 +47,8 @@ describe("work laptop connection", () => {
   it("waits for local permission before a matching relay send, then isolates drafts and follow-ups if direct access disappears", async () => {
     const target = { ...connector, supports_model_settings: true };
     vi.mocked(transport.listWorkConnectors).mockResolvedValue([target]);
-    let confirm!: (result: transport.WorkConnector) => void;
-    vi.mocked(transport.getLocalWorkProject).mockReturnValueOnce(new Promise(resolve => { confirm = resolve; })).mockResolvedValue(null);
+    let confirm!: (result: transport.WorkConnector[]) => void;
+    vi.mocked(transport.getLocalWorkProjects).mockReturnValueOnce(new Promise(resolve => { confirm = resolve; })).mockResolvedValue([]);
     const askLocal = vi.mocked(transport.createLocalWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "Private local answer", error: null }));
     const askRemote = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "Shared answer", error: null }));
     const card = { id: crypto.randomUUID(), requestKey: "one", question: "Private local card" };
@@ -68,7 +57,7 @@ describe("work laptop connection", () => {
     fireEvent.change(selector, { target: { value: target.id } });
     expect(screen.getByRole("textbox", { name: "Project question" })).toBeDisabled();
     expect(askRemote).not.toHaveBeenCalled();
-    await act(async () => { confirm({ ...target, local: true }); });
+    await act(async () => { confirm([{ ...target, local: true }]); });
     expect(await screen.findByText("Private local answer")).toBeVisible();
     expect(askLocal).toHaveBeenCalledOnce();
     fireEvent.change(screen.getByRole("textbox", { name: "Project question" }), { target: { value: "Private unsent draft" } });
@@ -90,7 +79,7 @@ describe("work laptop connection", () => {
   });
 
   it("offers the native folder before the remote list returns and keeps direct delivery when the relay later reports offline", async () => {
-    vi.mocked(transport.getLocalWorkProject).mockResolvedValue({ ...connector, local: true });
+    vi.mocked(transport.getLocalWorkProjects).mockResolvedValue([{ ...connector, local: true }]);
     let finish!: (rows: typeof connector[]) => void;
     vi.mocked(transport.listWorkConnectors).mockReturnValue(new Promise(resolve => { finish = resolve; }));
     render(<WorkConnectorAsk accountScope="19" />);
@@ -108,7 +97,7 @@ describe("work laptop connection", () => {
     const local = { ...connector, id: "windows-project", project_label: "Local workspace", local: true };
     let localGrant: transport.WorkConnector | null = null;
     vi.mocked(transport.listWorkConnectors).mockResolvedValue([mac]);
-    vi.mocked(transport.getLocalWorkProject).mockImplementation(async () => localGrant);
+    vi.mocked(transport.getLocalWorkProjects).mockImplementation(async () => localGrant ? [localGrant] : []);
     const remoteSend = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "From the Mac", error: null }));
     const localSend = vi.mocked(transport.createLocalWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "From this computer", error: null }));
     render(<WorkConnectorAsk accountScope="19" />);
@@ -145,32 +134,19 @@ describe("work laptop connection", () => {
     expect(remoteSend).toHaveBeenCalledOnce();
   });
 
-  it("opens local-only setup even when the remote list is unreachable and approves the chosen folder without relay sharing", async () => {
+  it("opens local project setup even when the remote list is unreachable", async () => {
     vi.mocked(transport.listWorkConnectors).mockRejectedValue(Error("Network offline"));
     const ask = render(<WorkConnectorAsk accountScope="19" />);
     fireEvent.click(await screen.findByRole("button", { name: "Choose a project on this computer" }));
     await waitFor(() => expect(ipc.calls).toContainEqual({ cmd: "open_main_settings", args: { destination: "local-project" } }));
     ask.unmount();
-    vi.mocked(transport.listWorkConnectors).mockClear();
-    vi.mocked(transport.chooseWorkProject).mockResolvedValue("/work/local");
-    vi.mocked(transport.enableWorkConnector).mockResolvedValue({ ...connected, localOnly: true, projectPath: "/work/local" });
-    render(<WorkConnectorSettings accountScope="19" initialLocalOnly />);
-    expect(await screen.findByRole("checkbox", { name: "Also allow my other computers" })).not.toBeChecked();
-    fireEvent.click(screen.getByRole("button", { name: "Choose project folder" }));
-    await screen.findByText("/work/local");
-    fireEvent.click(screen.getByRole("button", { name: "Use this project on this computer" }));
-    await waitFor(() => expect(transport.enableWorkConnector).toHaveBeenCalledWith(expect.objectContaining({
-      accountScope: "19", projectPath: "/work/local", localOnly: true,
-    })));
-    expect(await screen.findByText(/Sharing with other computers is off/)).toBeVisible();
-    expect(transport.listWorkConnectors).not.toHaveBeenCalled();
   });
 
   it("identifies this computer by its account grant, distinguishes identical projects, and keeps a chosen remote until switched", async () => {
     const old = { ...connector, id: "10000000-0000-0000-0000-000000000001", online: false, last_seen_at: "2026-12-07T22:00:00Z" };
     const fresh = { ...connector, id: "10000000-0000-0000-0000-000000000002" };
     let paired: string | null = null;
-    vi.mocked(transport.getLocalWorkProject).mockImplementation(async () => paired ? { ...fresh, local: true } : null);
+    vi.mocked(transport.getLocalWorkProjects).mockImplementation(async () => paired ? [{ ...fresh, local: true }] : []);
     vi.mocked(transport.listWorkConnectors).mockResolvedValue([old, fresh]);
     render(<WorkConnectorAsk candidates={[]} accountScope="19" accountLabel="teammate@example.com" />);
     const select = await screen.findByLabelText("Work laptop and project");
@@ -179,11 +155,13 @@ describe("work laptop connection", () => {
     expect(screen.getByText("Projects for teammate@example.com")).toBeVisible();
     paired = fresh.id;
     await act(async () => { await emit("work-connector-paired", { accountScope: "20", connectorId: fresh.id }); });
-    expect(screen.queryByRole("option", { name: /This computer/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: /Orders.*00000002/ })?.closest("optgroup")).toHaveAttribute("label", "Work laptop");
     await act(async () => { await emit("work-connector-paired", { accountScope: "19", connectorId: fresh.id }); });
-    expect(await screen.findByRole("option", { name: /This computer.*Orders.*00000002/ })).toHaveValue(fresh.id);
+    const localOption = await screen.findByRole("option", { name: /Orders.*This computer/ });
+    expect(localOption).toHaveValue(fresh.id);
+    expect(localOption.closest("optgroup")).toHaveAttribute("label", "This computer");
     expect(select).toHaveValue(old.id);
-    expect(screen.getByRole("option", { name: /Orders.*00000001.*offline/ })).toHaveValue(old.id);
+    expect(screen.getByRole("option", { name: /Orders.*Work laptop.*offline/ })).toHaveValue(old.id);
     fireEvent.click(screen.getByRole("button", { name: "Use this computer · Orders" }));
     expect(select).toHaveValue(fresh.id);
     expect(screen.queryByText(/relay hasn’t heard/)).toBeNull();
@@ -194,7 +172,7 @@ describe("work laptop connection", () => {
     const previous = { ...connector, id: "old-grant", online: false };
     const current = { ...connector, id: "new-grant" };
     let paired: string | null = null;
-    vi.mocked(transport.getLocalWorkProject).mockImplementation(async () => paired ? { ...current, local: true } : null);
+    vi.mocked(transport.getLocalWorkProjects).mockImplementation(async () => paired ? [{ ...current, local: true }] : []);
     vi.mocked(transport.listWorkConnectors).mockImplementation(async () => paired ? [previous, current] : [previous]);
     render(<WorkConnectorAsk accountScope="19" />);
     const select = await screen.findByLabelText("Work laptop and project");
@@ -223,11 +201,11 @@ describe("work laptop connection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh work laptops" }));
     view.rerender(<WorkConnectorAsk accountScope="20" accountLabel="b@example.com" />);
     expect(screen.queryByText(/Private A|a@example.com/)).toBeNull();
-    await screen.findByRole("option", { name: /Private B/ });
+    await screen.findByRole("group", { name: "Private B" });
     await act(async () => { release([old]); });
-    expect(screen.queryByRole("option", { name: /Private A/ })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Private A" })).toBeNull();
     expect(screen.getByLabelText("Work laptop and project")).toHaveValue("");
-    expect(transport.getLocalWorkProject).toHaveBeenLastCalledWith("20");
+    expect(transport.getLocalWorkProjects).toHaveBeenLastCalledWith("20");
   });
 
   it("blocks a detected question captured mid-switch until a fresh card action under the new overlay account", async () => {
@@ -253,29 +231,6 @@ describe("work laptop connection", () => {
     await waitFor(() => expect(transport.createWorkQuestion).toHaveBeenCalledWith("b", "new-question", "Second account question", "20", undefined));
   });
 
-  it("pins configuration and folder selection to the current account and requires a new explicit grant", async () => {
-    let finish!: (folder: string) => void;
-    vi.mocked(transport.getWorkConnectorStatus).mockImplementation(async owner => owner === "19" ? connected : disconnected);
-    vi.mocked(transport.chooseWorkProject).mockImplementation(async owner => owner === "20" ? new Promise(resolve => { finish = resolve; }) : "/private/c");
-    vi.mocked(transport.enableWorkConnector).mockResolvedValue({ ...connected, projectPath: "/private/c" });
-    const view = render(<WorkConnectorSettings accountScope="19" accountLabel="a@example.com" />);
-    expect(await screen.findByText("/work/orders")).toBeVisible();
-    view.rerender(<WorkConnectorSettings accountReady={false} />);
-    expect(screen.queryByText("/work/orders")).toBeNull();
-    view.rerender(<WorkConnectorSettings accountScope="20" accountLabel="b@example.com" />);
-    fireEvent.click(await screen.findByRole("button", { name: "Choose project folder" }));
-    expect(transport.chooseWorkProject).toHaveBeenCalledWith("20");
-    view.rerender(<WorkConnectorSettings accountScope="21" accountLabel="c@example.com" />);
-    await act(async () => { finish("/private/b"); });
-    expect(screen.queryByText("/private/b")).toBeNull();
-    expect(await screen.findByRole("button", { name: "Connect this project" })).toBeDisabled();
-    expect(transport.enableWorkConnector).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Choose project folder" }));
-    await screen.findByText("/private/c");
-    fireEvent.click(screen.getByRole("button", { name: "Connect this project" }));
-    await waitFor(() => expect(transport.enableWorkConnector).toHaveBeenCalledWith(expect.objectContaining({ accountScope: "21", projectPath: "/private/c" })));
-  });
-
   it("removes the named offline project only after confirmation in settings", async () => {
     const offline = { ...connector, online: false };
     const other = { ...connector, id: "other", label: "Second laptop", project_label: "Billing" };
@@ -286,55 +241,15 @@ describe("work laptop connection", () => {
     expect(screen.queryByRole("button", { name: "Remove from account…" })).toBeNull();
     page.rerender(<WorkConnectorAsk manageConnections accountScope="account-one" />);
     fireEvent.click(screen.getByRole("button", { name: "Remove from account…" }));
-    expect(screen.getByText("Remove Work laptop from this account?")).toBeVisible();
+    expect(screen.getByText("Remove Orders from this account?")).toBeVisible();
     expect(transport.removeWorkConnector).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(transport.removeWorkConnector).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Remove from account…" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove work laptop" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove project" }));
     await waitFor(() => expect(transport.removeWorkConnector).toHaveBeenCalledWith("laptop", "account-one"));
-    expect(screen.queryByRole("option", { name: /Work laptop · Orders/ })).toBeNull();
-    expect(screen.getByRole("option", { name: /Second laptop · Billing/ })).toBeInTheDocument();
-  });
-
-  it("can clear an unreadable local pairing and displays the native recovery message", async () => {
-    vi.mocked(transport.getWorkConnectorStatus).mockRejectedValue(new Error("Could not restore saved pairing."));
-    vi.mocked(transport.disableWorkConnector).mockResolvedValue({ ...disconnected, lastError: "Remove the offline laptop from the original CoRuby account." });
-    render(<WorkConnectorSettings />);
-    fireEvent.click(await screen.findByRole("button", { name: "Clear saved connection…" }));
-    expect(transport.disableWorkConnector).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Clear connection" }));
-    expect(await screen.findByText("Remove the offline laptop from the original CoRuby account.")).toBeVisible();
-    expect(transport.disableWorkConnector).toHaveBeenCalledOnce();
-  });
-
-  it("pairs the device's default ACP agent by local profile ID and keeps its own model settings", async () => {
-    vi.mocked(transport.getWorkAgentHub).mockResolvedValue({ default_id: "reviewer", profiles: [
-      { id: "codex", provider: "codex", name: "Codex", available: true },
-      { id: "reviewer", provider: "acp", name: "Project Reviewer", available: true },
-      { id: "absent", provider: "acp", name: "Missing tool", available: false },
-    ] });
-    vi.mocked(transport.chooseWorkProject).mockResolvedValue("/work/orders");
-    vi.mocked(transport.enableWorkConnector).mockResolvedValue({
-      ...connected, provider: "acp", agentProfileId: "reviewer", agentLabel: "Project Reviewer",
-    });
-    render(<WorkConnectorSettings />);
-    const provider = await screen.findByLabelText("Local AI");
-    await waitFor(() => expect(provider).toHaveValue("reviewer"));
-    expect(screen.getByRole("option", { name: "Missing tool (unavailable)" })).toBeDisabled();
-    expect(screen.queryByRole("combobox", { name: "Model" })).toBeNull();
-    expect(screen.queryByRole("combobox", { name: "Reasoning effort" })).toBeNull();
-    fireEvent.change(provider, { target: { value: "codex" } });
-    expect(screen.getByRole("combobox", { name: "Model" })).toHaveTextContent(/Sol/i);
-    fireEvent.change(provider, { target: { value: "reviewer" } });
-    fireEvent.click(screen.getByRole("button", { name: "Choose project folder" }));
-    await screen.findByText("/work/orders");
-    fireEvent.click(screen.getByRole("button", { name: "Connect this project" }));
-    await screen.findByRole("button", { name: "Disconnect this project" });
-    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ workContext: true, projectPath: "/work/orders", provider: "acp",
-      agentProfileId: "reviewer", label: "Work laptop", model: null, effort: null });
-    expect(screen.getByText(/uses the model and reasoning settings/)).toHaveTextContent("Project Reviewer");
-    expect(screen.queryByRole("button", { name: "Save defaults" })).toBeNull();
+    expect(screen.queryByRole("option", { name: /Orders/ })).toBeNull();
+    expect(within(screen.getByRole("group", { name: "Second laptop" })).getByRole("option", { name: /Billing/ })).toBeInTheDocument();
   });
 
   it("navigates the live toolbar menus by keyboard and identifies the inherited choice", () => {
@@ -354,145 +269,6 @@ describe("work laptop connection", () => {
     expect(screen.getByRole("option", { name: "Claude Sonnet", selected: true })).toBeVisible();
     fireEvent.keyDown(model, { key: "Escape" });
     expect(model).toHaveAttribute("aria-expanded", "false");
-  });
-
-  it("pairs the selected folder and agent and allows local disconnection", async () => {
-    vi.mocked(transport.chooseWorkProject).mockResolvedValue("/work/orders");
-    vi.mocked(transport.enableWorkConnector).mockResolvedValue(connected);
-    vi.mocked(transport.disableWorkConnector).mockResolvedValue(disconnected);
-    render(<WorkConnectorSettings />);
-    expect(await screen.findByRole("combobox", { name: "Model" })).toHaveTextContent(/Sol/i);
-    expect(screen.getByRole("combobox", { name: "Reasoning effort" })).toHaveTextContent("Low");
-    fireEvent.change(await screen.findByLabelText("Local AI"), { target: { value: "claude" } });
-    expect(screen.getByRole("combobox", { name: "Model" })).toHaveTextContent(/Sonnet/i);
-    expect(screen.getByRole("combobox", { name: "Reasoning effort" })).toHaveAccessibleDescription(/Older models may require CLI effort default/);
-    fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
-    fireEvent.click(screen.getByRole("option", { name: /Haiku/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Choose project folder" }));
-    await screen.findByText("/work/orders");
-    fireEvent.click(screen.getByRole("button", { name: "Connect this project" }));
-    await screen.findByRole("button", { name: "Disconnect this project" });
-    expect(transport.enableWorkConnector).toHaveBeenCalledWith({ workContext: true, projectPath: "/work/orders", provider: "claude", label: "Work laptop", model: "haiku", effort: "low" });
-    fireEvent.click(screen.getByRole("button", { name: "Disconnect this project" }));
-    await screen.findByRole("button", { name: "Connect this project" });
-    expect(transport.disableWorkConnector).toHaveBeenCalledOnce();
-  });
-
-  it("keeps a failed enrollment visible beside Connect through status checks and clears it after a successful retry", async () => {
-    vi.useFakeTimers();
-    const message = "Could not register this laptop with your account.";
-    vi.mocked(transport.chooseWorkProject).mockResolvedValue("/work/orders");
-    const enable = vi.mocked(transport.enableWorkConnector)
-      .mockRejectedValueOnce(new Error(message)).mockResolvedValueOnce(connected);
-    await act(async () => { render(<WorkConnectorSettings accountScope="19" />); });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Choose project folder" })); });
-    const connect = screen.getByRole("button", { name: "Connect this project" });
-    await act(async () => { fireEvent.click(connect); });
-    expect(connect).toHaveAccessibleDescription(message);
-
-    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
-    expect(transport.getWorkConnectorStatus).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("alert")).toHaveTextContent(message);
-    expect(connect).toHaveAccessibleDescription(message);
-    await act(async () => { fireEvent.click(connect); });
-    expect(enable).toHaveBeenCalledTimes(2);
-    expect(transport.chooseWorkProject).toHaveBeenCalledOnce();
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByRole("button", { name: "Disconnect this project" })).toBeVisible();
-  });
-
-  it.each(["explicit refresh", "background check"])("restores an older connection after a failed enrollment via %s", async recovery => {
-    vi.useFakeTimers();
-    const message = "This account already has a project. Refresh its connection before replacing it.";
-    vi.mocked(transport.chooseWorkProject).mockResolvedValue("/work/new");
-    vi.mocked(transport.enableWorkConnector).mockRejectedValue(new Error(message));
-    await act(async () => { render(<WorkConnectorSettings accountScope="19" />); });
-    fireEvent.click(screen.getByRole("combobox", { name: "Reasoning effort" }));
-    fireEvent.click(screen.getByRole("option", { name: "High" }));
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Choose project folder" })); });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Connect this project" })); });
-    expect(screen.getByRole("alert")).toHaveTextContent(message);
-    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue({ ...connected, effort: "medium" });
-    if (recovery === "explicit refresh") {
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh connection" })); });
-    } else {
-      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
-    }
-    expect(transport.getWorkConnectorStatus).toHaveBeenLastCalledWith("19", recovery === "explicit refresh");
-    expect(screen.getByText("/work/orders")).toBeVisible();
-    expect(screen.getByRole("combobox", { name: "Reasoning effort" })).toHaveTextContent("Medium");
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(transport.enableWorkConnector).toHaveBeenCalledOnce();
-  });
-
-  it("grants and revokes read-only GitHub access on this laptop for the signed-in account's connected project", async () => {
-    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue({ ...connected, localOnly: true });
-    const setAccess = vi.fn(({ enabled }) => ({ ...connected, localOnly: true, githubRepository: enabled ? "example/orders" : null }));
-    ipc.handle("work_connector_set_access", setAccess);
-    render(<WorkConnectorSettings accountScope="19" />);
-    const checkbox = await screen.findByRole("checkbox", { name: "Read GitHub pull requests" });
-    expect(checkbox).not.toBeChecked();
-    expect(checkbox).toHaveAccessibleDescription(/this computer’s GitHub CLI sign-in/);
-    fireEvent.click(checkbox);
-    expect(await screen.findByText("example/orders")).toBeVisible();
-    expect(checkbox).toBeChecked();
-    expect(setAccess).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", source: "github", enabled: true });
-    fireEvent.click(checkbox);
-    await waitFor(() => expect(checkbox).not.toBeChecked());
-    expect(screen.queryByText("example/orders")).toBeNull();
-    expect(setAccess).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", source: "github", enabled: false });
-    expect(transport.enableWorkConnector).not.toHaveBeenCalled();
-  });
-
-  it("retains the GitHub grant state if an update fails and only offers it for a project on this computer", async () => {
-    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
-    ipc.handle("work_connector_set_access", () => { throw new Error("Sign in to GitHub CLI on this computer."); });
-    const view = render(<WorkConnectorSettings accountScope="19" />);
-    const checkbox = await screen.findByRole("checkbox", { name: "Read GitHub pull requests" });
-    fireEvent.click(checkbox);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Sign in to GitHub CLI on this computer.");
-    expect(checkbox).not.toBeChecked();
-    expect(checkbox).toBeEnabled();
-    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(disconnected);
-    view.rerender(<WorkConnectorSettings accountScope="20" />);
-    expect(await screen.findByRole("button", { name: "Choose project folder" })).toBeVisible();
-    expect(screen.queryByRole("checkbox", { name: "Read GitHub pull requests" })).toBeNull();
-  });
-
-  it("lets the owner add work connections and project chats to an existing folder without reconnecting", async () => {
-    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
-    const apply = vi.fn(({ enabled }) => ({ ...connected, workContext: enabled }));
-    ipc.handle("work_connector_set_access", apply);
-    render(<WorkConnectorSettings accountScope="19" />);
-    const toggle = await screen.findByRole("checkbox", { name: "Use work agent context" });
-    expect(toggle).not.toBeChecked();
-    expect(toggle).toHaveAccessibleDescription(/Jira and Slack/);
-    fireEvent.click(toggle);
-    await waitFor(() => expect(toggle).toBeChecked());
-    expect(apply).toHaveBeenLastCalledWith({ accountScope: "19", connectorId: "laptop", source: "workContext", enabled: true });
-    expect(transport.enableWorkConnector).not.toHaveBeenCalled();
-    fireEvent.click(toggle);
-    await waitFor(() => expect(toggle).not.toBeChecked());
-  });
-
-  it("saves an existing connection's model defaults without disconnecting, retaining edits on a failed save", async () => {
-    vi.mocked(transport.getWorkConnectorStatus).mockResolvedValue(connected);
-    const save = vi.mocked(transport.updateWorkConnectorSettings)
-      .mockRejectedValueOnce(new Error("Work laptop is offline"))
-      .mockResolvedValueOnce({ ...connected, model: null, effort: "medium" });
-    render(<WorkConnectorSettings />);
-    expect(await screen.findByRole("combobox", { name: "Model" })).toHaveTextContent("CLI model default");
-    expect(screen.getByRole("button", { name: "Save defaults" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("combobox", { name: "Reasoning effort" }));
-    fireEvent.click(screen.getByRole("option", { name: "Medium" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save defaults" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Work laptop is offline");
-    expect(screen.getByRole("combobox", { name: "Reasoning effort" })).toHaveTextContent("Medium");
-    fireEvent.click(screen.getByRole("button", { name: "Save defaults" }));
-    expect(await screen.findByText("Defaults saved.")).toBeVisible();
-    expect(save).toHaveBeenCalledWith({ model: null, effort: "medium" });
-    expect(screen.getByRole("button", { name: "Save defaults" })).toBeDisabled();
-    expect(transport.disableWorkConnector).not.toHaveBeenCalled();
   });
 
   it("retries with the same question ID after an uncertain submission", async () => {

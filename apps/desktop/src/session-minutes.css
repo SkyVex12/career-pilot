@@ -29,15 +29,11 @@
   }
   & .minutes-balance-title,
   & .credits-activity h2 {
-    display: flex;
-    align-items: center;
-    gap: 8px;
     margin: 0;
-    font-weight: 620;
-    letter-spacing: -.02em;
+    font-weight: var(--weight-heading);
+    letter-spacing: -.015em;
   }
   & .minutes-balance-title { padding-inline-end: 66px; font-size: var(--text-md); }
-  & .minutes-balance-title svg { flex: none; color: var(--accent); }
   & .minutes-balance-main {
     display: grid;
     grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
@@ -61,8 +57,9 @@
     min-width: 0;
     overflow-wrap: anywhere;
     font-size: clamp(2.45rem, 7.5cqi, 3.5rem);
-    font-weight: 660;
-    letter-spacing: -.06em;
+    font-family: var(--font-display);
+    font-weight: var(--weight-display);
+    letter-spacing: var(--tracking-display);
   }
   & .minutes-unit { color: var(--text-2); font-size: var(--text-lg); font-weight: 560; }
   & .minutes-seconds { margin-inline-start: 3px; color: var(--text-2); font-size: var(--text-sm); }
@@ -95,7 +92,6 @@
 
   & .credits-activity { grid-column: 1 / -1; min-width: 0; }
   & .credits-activity h2 { margin: 0 0 10px; font-size: var(--text-lg); }
-  & .credits-activity h2 .ui-symbol { color: var(--text-2); }
   & .minutes-ledger { width: 100%; border-collapse: collapse; text-align: start; font-size: var(--text-sm); }
   & .minutes-ledger thead th {
     padding: 4px 0 7px;

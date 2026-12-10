@@ -32,8 +32,8 @@ import {
 import { emit, listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { rest } from "./api";
-import { isMac } from "./platform";
-import { captureNativeScreen, nativeShares, NATIVE_SCREEN_SIZE } from "./nativeScreen";
+import { isMac, isWindows } from "./platform";
+import { captureNativeScreen, chooseSharedDisplay, nativeShares, NATIVE_SCREEN_SIZE, type NativeScreenSource } from "./nativeScreen";
 import { newScreenRoom, restrictScreenSubscribers, ScreenRoomConnection, type CurrentRoom } from "./screenRoom";
 import { SCREEN_QUALITIES, screenPublishOptions, ScreenSenderQuality, type ScreenQuality } from "./screenQuality";
 export { ENCODING, SCREEN_CODEC, SCREEN_QUALITIES, type ScreenQuality } from "./screenQuality";
@@ -94,6 +94,7 @@ export const SCREEN_OFF: ScreenStatus = { host: "off", sessionId: null, surface:
 
 type ScreenCmd =
   | { cmd: "stop"; sessionId?: string }
+  | { cmd: "switch_display"; sessionId: string }
   | { cmd: "quality_ceiling"; sessionId: string; ceiling: ScreenQuality | null }
   | { cmd: "status" }
   | { cmd: "controllers"; sessionId: string | null; allowed: Person[]; viewers?: Person[] }
@@ -110,7 +111,7 @@ const CMD = "screen:cmd";
 const STATUS = "screen:status";
 /** Data topics: the guest's events and asks, the host's word on control, and the controlling
  * guest's ping (the host sends it straight back) to time the input path. */
-export const TOPIC = { input: "input", ask: "ask", release: "release", control: "control", ping: "ping", pong: "pong", quality: "screen_quality", qualityStatus: "screen_quality_status" } as const;
+export const TOPIC = { input: "input", ask: "ask", invited: "invited_control", ready: "screen_control_ready", release: "release", control: "control", ping: "ping", pong: "pong", quality: "screen_quality", qualityStatus: "screen_quality_status" } as const;
 /** At most this many of a guest's events a second; the rest are dropped. */
 export const MAX_EVENTS_PER_S = 600;
 
@@ -124,8 +125,10 @@ export interface Grant {
 export interface HostDeps {
   newRoom(): Room;
   /** The screen picker (getDisplayMedia): must run right after the host's click. */
-  capture(signal?: AbortSignal): Promise<LocalTrack[]>;
+  capture(signal?: AbortSignal, displaysOnly?: boolean, chosen?: NativeScreenSource): Promise<LocalTrack[]>;
+  chooseDisplay?(signal?: AbortSignal): Promise<NativeScreenSource>;
   token(sessionId: string): Promise<Grant>;
+  checkInvitedControl?(sessionId: string, seatId: string): Promise<{ valid_for_ms: number }>;
   monitors(): Promise<Monitor[]>;
   begin(target: Rect): Promise<void>;
   input(events: InputEvent[]): Promise<void>;
@@ -135,8 +138,11 @@ export interface HostDeps {
 
 export const hostDeps: HostDeps = {
   newRoom: newScreenRoom,
-  capture: (signal) => (isMac() || /Win/.test(navigator.platform)) ? captureNativeScreen(signal) :
-    createLocalScreenTracks({
+  chooseDisplay: chooseSharedDisplay,
+  capture: (signal, displaysOnly, chosen) => {
+    if (isMac() || isWindows()) return captureNativeScreen(signal, displaysOnly ? "control" : "sharing", chosen);
+    if (displaysOnly) return Promise.reject(new Error("Remote control requires the Windows or macOS desktop app."));
+    return createLocalScreenTracks({
       audio: false,
       // Captured at up to 60 frames, so control can send them all (ENCODING).
       resolution: { width: 1920, height: 1080, frameRate: 60 },
@@ -144,8 +150,10 @@ export const hostDeps: HostDeps = {
       selfBrowserSurface: "exclude",
       surfaceSwitching: "exclude",
       systemAudio: "exclude",
-    }),
+    });
+  },
   token: (sessionId) => rest.hostScreen(sessionId),
+  checkInvitedControl: (sessionId, seatId) => rest.checkInvitedControl(sessionId, seatId),
   monitors: () => invoke<Monitor[]>("remote_monitors"),
   begin: (target) => invoke<void>("remote_begin", { target }),
   input: (events) => invoke<void>("remote_input", { events }),
@@ -199,6 +207,10 @@ export class HostScreen {
   private viewers: Person[] = [];
   private permissionsSessionId: string | null = null;
   private approved: ControlRequest | null = null;
+  private invited: ControlRequest | null = null;
+  private controlUntil = Infinity;
+  private expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  private renewalTimer: ReturnType<typeof setTimeout> | undefined;
   private requestTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private requestCooldown = new Map<string, number>();
   private quality: ScreenQuality = "1080p";
@@ -217,6 +229,7 @@ export class HostScreen {
   private stopping = false;
   private shareEpoch = 0;
   private captureAbort: AbortController | null = null;
+  private choosingDisplay = false;
   private connection: ScreenRoomConnection | null = null;
   private senderQuality: ScreenSenderQuality | null = null;
 
@@ -228,6 +241,15 @@ export class HostScreen {
   private set(patch: Partial<ScreenStatus>) {
     this.status = { ...this.status, ...patch };
     this.publish(this.status);
+    if (patch.host === "on") this.notifyReady(this.viewers);
+  }
+
+  private notifyReady(people: Person[]): void {
+    if (!people.length || this.status.host !== "on") return;
+    const display = this.status.surface === "monitor" && this.target !== null;
+    void this.room?.localParticipant.publishData(encoder.encode(JSON.stringify({ display })), {
+      reliable: true, destinationIdentities: people.map(p => p.identity), topic: TOPIC.ready,
+    }).catch(() => undefined);
   }
 
   get sharing(): boolean {
@@ -235,7 +257,7 @@ export class HostScreen {
   }
 
   /** Call from the click itself: the picker comes first, while the click still counts. */
-  async share(sessionId: string): Promise<void> {
+  async share(sessionId: string, displaysOnly = false, chosen?: NativeScreenSource): Promise<void> {
     if (this.room || this.status.host !== "off") return;
     if (this.permissionsSessionId && this.permissionsSessionId !== sessionId) {
       this.allowed = []; this.viewers = [];
@@ -249,7 +271,7 @@ export class HostScreen {
     let tracks: LocalTrack[] = [];
 
     try {
-      tracks = await this.deps.capture(captureAbort.signal);
+      tracks = await this.deps.capture(captureAbort.signal, displaysOnly, chosen);
     } catch (error) {
       if (!current()) return;
       const cancelled = error instanceof DOMException && ["AbortError", "NotAllowedError"].includes(error.name);
@@ -273,6 +295,12 @@ export class HostScreen {
       // Identify control targets alongside ICE; a window never accepts input.
       const monitor = surface === "monitor"
         ? this.deps.monitors().then(all => sharedMonitor(all, media)).catch(() => null) : Promise.resolve(null);
+      if (displaysOnly) {
+        const target = await monitor;
+        if (!current()) return;
+        if (!target) throw new Error("The selected display could not be identified. Choose it again to share with remote control.");
+        this.target = target;
+      }
       this.senderQuality = new ScreenSenderQuality(video);
       const connection = new ScreenRoomConnection({
         newRoom: this.deps.newRoom,
@@ -292,7 +320,10 @@ export class HostScreen {
           this.senderQuality?.start();
           this.set({ host: "on", surface, reconnecting: false, error: null });
           const target = await monitor;
-          if (current() && owned()) this.target = target;
+          if (current() && owned() && target && !this.target) {
+            this.target = target;
+            this.notifyReady(this.viewers);
+          }
         },
         interrupted: () => {
           this.room = null;
@@ -314,6 +345,26 @@ export class HostScreen {
     }
   }
 
+  async switchDisplay(sessionId: string): Promise<void> {
+    if (this.status.sessionId !== sessionId || this.status.host !== "on" || this.status.surface === "monitor" ||
+        this.choosingDisplay || !this.deps.chooseDisplay) return;
+    const epoch = this.shareEpoch;
+    this.choosingDisplay = true;
+    try {
+      // Keep the current window visible until the host confirms the replacement display.
+      const display = await this.deps.chooseDisplay(this.captureAbort?.signal);
+      if (epoch !== this.shareEpoch || display.kind !== "monitor") return;
+      await this.stop(null);
+      if (this.shareEpoch === epoch + 1 && this.permissionsSessionId === sessionId) {
+        await this.share(sessionId, true, display);
+      }
+    } catch (reason) {
+      if (epoch === this.shareEpoch && !(reason instanceof DOMException && reason.name === "AbortError")) {
+        this.set({ error: reason instanceof Error ? reason.message : String(reason) });
+      }
+    } finally { this.choosingDisplay = false; }
+  }
+
   private applyViewAccess(room: Room, sessionId: string) {
     const ready = this.permissionsSessionId === sessionId;
     const permitted = ready ? this.viewers.map(person => person.identity).filter(id => id.startsWith("seat:")) : [];
@@ -322,11 +373,17 @@ export class HostScreen {
   }
 
   private listenToViewers(room: Room, current: CurrentRoom) {
+    room.on(RoomEvent.Reconnecting, () => {
+      if (!current()) return;
+      for (const pending of this.status.asking) void this.decline(pending, "Screen connection interrupted");
+      void this.endControl(null);
+    });
     room.on(RoomEvent.DataReceived, (payload, who, _kind, topic) => {
       if (current() && who) void this.data(payload, who, topic);
     });
     room.on(RoomEvent.ParticipantDisconnected, who => {
       if (!current()) return;
+      if (this.invited?.identity === who.identity) this.invited = null;
       if (this.status.controller?.identity === who.identity) void this.endControl(null);
       const request = this.status.asking.find(p => p.identity === who.identity);
       if (request) void this.decline(request, "Assistant disconnected");
@@ -365,7 +422,7 @@ export class HostScreen {
 
   // --- Control ---------------------------------------------------------------------------
 
-  /** Capabilities authorize eligibility only. Every control session also needs a fresh host decision. */
+  /** Eligibility follows the live session roster. Invitation-based control also verifies the stored host decision. */
   setAllowed(allowed: Person[], viewerList?: Person[], sessionId?: string | null): void {
     if (sessionId !== undefined) {
       if (this.status.sessionId && sessionId !== this.status.sessionId) return;
@@ -373,6 +430,7 @@ export class HostScreen {
     const viewers = viewerList ?? (sessionId === undefined ? allowed : []);
     this.permissionsSessionId = viewerList ? sessionId ?? null : null;
     const revoked = this.allowed.filter(p => !allowed.some(q => q.identity === p.identity));
+    const added = allowed.filter(p => !this.allowed.some(q => q.identity === p.identity));
     this.allowed = allowed;
     this.viewers = viewers;
     if (this.room && this.status.sessionId) {
@@ -383,6 +441,8 @@ export class HostScreen {
     this.scheduleQuality();
     if (this.approved && revoked.some(p => p.identity === this.approved?.identity)) void this.decline(this.approved, "Control permission removed");
     const may = (identity: string) => allowed.some(a => a.identity === identity) && viewers.some(a => a.identity === identity);
+    if (this.invited && !may(this.invited.identity)) this.invited = null;
+    this.notifyReady(added);
     if (this.status.controller && !may(this.status.controller.identity)) void this.endControl(null);
     for (const request of this.status.asking) {
       if (!viewers.some(p => p.identity === request.identity)) void this.decline(request, "Screen access removed");
@@ -398,9 +458,61 @@ export class HostScreen {
   }
 
   private requested(request: ControlRequest): boolean {
-    return request.sessionId === this.status.sessionId && this.status.asking.some(p =>
-      p.identity === request.identity && p.requestId === request.requestId && p.sessionId === request.sessionId && p.expiresAt > this.deps.now()) &&
-      this.viewers.some(p => p.identity === request.identity) && this.present(request.identity);
+    if (request.sessionId !== this.status.sessionId || request.expiresAt <= this.deps.now() ||
+        !this.viewers.some(p => p.identity === request.identity) || !this.present(request.identity)) return false;
+    if (this.invited === request) return this.permissionsSessionId === request.sessionId && !this.status.controller &&
+      this.allowed.some(p => p.identity === request.identity) && !this.status.stopped.some(p => p.identity === request.identity);
+    return this.status.asking.some(p => p.identity === request.identity && p.requestId === request.requestId &&
+      p.sessionId === request.sessionId && p.expiresAt > this.deps.now());
+  }
+
+  private async acceptInvitation(request: ControlRequest): Promise<void> {
+    if (this.invited?.identity === request.identity && this.invited.requestId === request.requestId) return;
+    if (this.invited || this.granting || this.approved || this.status.controller) {
+      await this.tell(request.identity, false, request.requestId, "Remote control is in use.");
+      return;
+    }
+    const room = this.room;
+    if (!room?.remoteParticipants?.has(request.identity) || !request.identity.startsWith("seat:") || !this.deps.checkInvitedControl) return;
+    this.invited = request;
+    try {
+      if (!this.requested(request)) throw new Error();
+      const start = this.deps.now();
+      const { valid_for_ms } = await this.deps.checkInvitedControl(request.sessionId, request.identity.slice(5));
+      const until = start + valid_for_ms;
+      if (!Number.isSafeInteger(valid_for_ms) || until <= this.deps.now() || !this.requested(request) ||
+          this.room !== room || this.granting || this.approved) throw new Error();
+      await this.allow(request, until);
+    } catch {
+      if (this.invited === request) {
+        this.requestCooldown.set(request.identity, this.deps.now() + 2000);
+        await this.tell(request.identity, false, request.requestId, "Remote control is unavailable for this invitation.");
+      }
+    } finally {
+      if (this.invited === request) this.invited = null;
+    }
+  }
+
+  private maintainInvitation(person: ControlRequest, until: number, epoch: number): void {
+    const now = this.deps.now();
+    this.controlUntil = Math.min(until, now + 30_000);
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = setTimeout(() => {
+      if (this.controlEpoch === epoch) void this.endControl(null);
+    }, this.controlUntil - now);
+    if (until <= now + 15_000) return;
+    this.renewalTimer = setTimeout(async () => {
+      const start = this.deps.now();
+      try {
+        const renewed = await this.deps.checkInvitedControl?.(person.sessionId, person.identity.slice(5));
+        if (this.controlEpoch !== epoch) return;
+        if (!renewed || !Number.isSafeInteger(renewed.valid_for_ms) || start + renewed.valid_for_ms <= this.deps.now() ||
+            this.deps.now() >= this.controlUntil) throw new Error();
+        this.maintainInvitation(person, start + renewed.valid_for_ms, epoch);
+      } catch {
+        if (this.controlEpoch === epoch) await this.endControl(null);
+      }
+    }, 15_000);
   }
 
   async decline(request: ControlRequest, reason = "Request declined"): Promise<void> {
@@ -413,15 +525,16 @@ export class HostScreen {
   }
 
   /** Let this guest control the display already chosen in the sharing picker. */
-  async allow(person: ControlRequest): Promise<void> {
+  async allow(person: ControlRequest, invitedUntil?: number): Promise<void> {
     if (!this.requested(person) || this.granting) return;
-    this.approved = person;
+    if (invitedUntil === undefined) this.approved = person;
     // The host's API grant may arrive on the session stream after its HTTP response.
     // Retain this exact approval until the capability arrives, expires, or is cancelled.
     if (!this.allowed.some(p => p.identity === person.identity)) return;
     this.granting = true;
     let epoch = this.controlEpoch;
     const stillAllowed = () => epoch === this.controlEpoch && !this.stopping && this.status.host === "on" &&
+      (invitedUntil === undefined || (this.invited === person && this.deps.now() < invitedUntil)) &&
       this.allowed.some((a) => a.identity === person.identity) && this.requested(person);
     try {
       if (!this.room || this.status.host !== "on") throw new Error("Share your screen first.");
@@ -445,6 +558,9 @@ export class HostScreen {
         return;
       }
       this.approved = null;
+      if (invitedUntil !== undefined) {
+        this.maintainInvitation(person, invitedUntil, epoch);
+      }
       clearTimeout(this.requestTimers.get(person.identity)); this.requestTimers.delete(person.identity);
       this.set({ controller: { identity: person.identity, name: person.name }, asking: this.status.asking.filter((p) => p.identity !== person.identity), error: null });
       await this.tell(person.identity, true, person.requestId);
@@ -452,7 +568,9 @@ export class HostScreen {
     } catch (e) {
       if (epoch === this.controlEpoch) {
         const error = e instanceof Error ? e.message : String(e);
-        this.set({ error }); await this.decline(person, error);
+        this.set({ error });
+        if (invitedUntil !== undefined) await this.tell(person.identity, false, person.requestId, error);
+        else await this.decline(person, error);
       }
     } finally {
       this.granting = false;
@@ -462,6 +580,10 @@ export class HostScreen {
   /** Control ends: the app lets go of everything the guest held, and the guest is told. */
   async endControl(error: string | null, by: EndedBy = "other"): Promise<void> {
     this.controlEpoch += 1;
+    this.invited = null;
+    clearTimeout(this.expiryTimer);
+    clearTimeout(this.renewalTimer);
+    this.controlUntil = Infinity;
     const was = this.status.controller;
     let stopped = this.status.stopped;
     if (by === "host") {
@@ -548,6 +670,10 @@ export class HostScreen {
   private async data(payload: Uint8Array, who: RemoteParticipant, topic?: string): Promise<void> {
     const viewer = this.viewers.find(p => p.identity === who.identity);
     if (!viewer || !this.present(who.identity) || payload.byteLength > 65_536) return;
+    if (topic === TOPIC.ready && payload.byteLength <= 16) {
+      this.notifyReady([viewer]);
+      return;
+    }
     if (topic === TOPIC.quality) {
       if (payload.byteLength > 256) return;
       let quality: unknown;
@@ -560,7 +686,7 @@ export class HostScreen {
       await this.scheduleQuality(who.identity);
       return;
     }
-    if (topic === TOPIC.ask) {
+    if (topic === TOPIC.ask || topic === TOPIC.invited) {
       if (this.status.host !== "on" || payload.byteLength > 256 || this.status.controller?.identity === who.identity) return;
       let requestId: unknown;
       try { requestId = JSON.parse(decoder.decode(payload)).requestId; } catch { return; }
@@ -572,11 +698,16 @@ export class HostScreen {
       }
       if (!this.status.sessionId) return;
       const request = { ...viewer, sessionId: this.status.sessionId, requestId, expiresAt: this.deps.now() + CONTROL_REQUEST_MS };
+      if (topic === TOPIC.invited) {
+        await this.acceptInvitation(request);
+        return;
+      }
       this.set({ asking: [...this.status.asking, request] });
       this.requestTimers.set(who.identity, setTimeout(() => void this.decline(request, "Request expired"), CONTROL_REQUEST_MS));
       return;
     }
     if (topic === TOPIC.release) {
+      if (this.invited?.identity === who.identity) this.invited = null;
       const request = this.status.asking.find(p => p.identity === who.identity);
       if (request) await this.decline(request, "Request cancelled");
       if (this.status.controller?.identity === who.identity) await this.endControl(null, "guest");
@@ -594,6 +725,7 @@ export class HostScreen {
       return;
     }
     if (topic !== TOPIC.input || this.status.controller?.identity !== who.identity) return;
+    if (this.deps.now() >= this.controlUntil) { await this.endControl(null); return; }
     let events: InputEvent[];
     try {
       const parsed = JSON.parse(decoder.decode(payload)) as { events?: unknown };
@@ -627,7 +759,7 @@ export class HostScreen {
     const epoch = this.controlEpoch;
     this.pending += 1;
     this.queue = this.queue
-      .then(() => epoch === this.controlEpoch && this.status.controller ? this.deps.input(events) : undefined)
+      .then(() => epoch === this.controlEpoch && this.status.controller && this.deps.now() < this.controlUntil ? this.deps.input(events) : undefined)
       .catch((error) => {
         if (epoch === this.controlEpoch) return this.endControl(error instanceof Error ? error.message : String(error), "host");
       })
@@ -654,6 +786,7 @@ export function startScreenHost(deps: HostDeps = hostDeps): () => void {
     if (c.cmd === "controllers") return host.setAllowed(c.allowed, c.viewers, c.sessionId);
     if (!host.sharing && host.status.host === "off") return;
     if (c.cmd === "stop") { if (!c.sessionId || c.sessionId === host.status.sessionId) void host.stop(null); }
+    else if (c.cmd === "switch_display") void host.switchDisplay(c.sessionId);
     else if (c.cmd === "quality_ceiling") { if (c.sessionId === host.status.sessionId) void host.setQualityCeiling(c.ceiling); }
     else if (c.cmd === "control") void host.allow(c.person);
     else if (c.cmd === "decline") void host.decline(c.request);
@@ -671,10 +804,12 @@ export function startScreenHost(deps: HostDeps = hostDeps): () => void {
 }
 
 /** Share the screen from this window: call it in the click handler. */
-export function shareScreen(sessionId: string): Promise<void> {
+export function shareScreen(sessionId: string, displaysOnly = false): Promise<void> {
   if (!mine) return Promise.reject(new Error("Screen sharing is not ready in this window."));
-  return mine.share(sessionId);
+  return mine.share(sessionId, displaysOnly);
 }
+
+export const switchSharedDisplay = (sessionId: string) => emit(CMD, { cmd: "switch_display", sessionId } satisfies ScreenCmd);
 
 /** Stop sharing, in whichever window shares. */
 export function stopScreen(sessionId?: string): Promise<void> {
@@ -718,7 +853,7 @@ export function askScreenStatus(): Promise<void> {
 
 export interface GuestDeps {
   newRoom(): Room;
-  token(seatId: string): Promise<Grant & { control?: boolean; can_request_control?: boolean }>;
+  token(seatId: string): Promise<Grant & { control?: boolean; can_request_control?: boolean; control_on_share?: boolean }>;
 }
 
 export const guestDeps: GuestDeps = {
@@ -730,6 +865,8 @@ export interface GuestScreenState {
   state: "connecting" | "waiting" | "watching" | "off";
   /** May this current screen viewer ask the host for control? */
   control: boolean;
+  invitedControl?: boolean;
+  display?: boolean;
   quality?: ScreenQuality;
   qualityError?: string | null;
   /** The host lets this guest control now. */
@@ -751,6 +888,7 @@ export class GuestScreen {
   private closed = false;
   private retries = 0;
   private requestId: string | null = null;
+  private attemptedInvitation = false;
   private requestTimer: ReturnType<typeof setTimeout> | undefined;
   private epoch = 0;
 
@@ -788,16 +926,25 @@ export class GuestScreen {
       const connectedRoom = room;
       this.room = room;
       const ownsRoom = () => current() && this.room === connectedRoom;
+      let connected = false;
+      const tryInvitation = () => {
+        if (!connected || !this.track || !this.state.display || !this.state.invitedControl || this.attemptedInvitation) return;
+        this.attemptedInvitation = true;
+        void this.ask().catch(error => { if (ownsRoom()) this.set({ error: String(error) }); });
+      };
       room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: unknown, who: RemoteParticipant) => {
         if (!ownsRoom() || who.identity !== HOST || track.kind !== Track.Kind.Video) return;
         try { track.setPlayoutDelay(0); } catch { /* Older WebViews retain their own buffer. */ }
         this.track = track;
         this.set({ state: "watching", error: null });
+        if (connected) void this.publish(TOPIC.ready, {}).catch(() => undefined);
+        tryInvitation();
       });
       room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
         if (!ownsRoom() || track !== this.track) return;
         this.track = null;
-        void this.release().catch(() => undefined);
+        void this.release(false).catch(() => undefined);
+        this.set({ display: undefined });
         this.set({ state: "waiting", controlling: false, asked: false });
       });
       room.on(RoomEvent.Reconnecting, () => {
@@ -813,6 +960,13 @@ export class GuestScreen {
       });
       room.on(RoomEvent.DataReceived, (payload: Uint8Array, who?: RemoteParticipant, _kind?: unknown, topic?: string) => {
         if (!ownsRoom() || who?.identity !== HOST) return;
+        if (topic === TOPIC.ready) {
+          try {
+            const { display } = JSON.parse(decoder.decode(payload));
+            if (typeof display === "boolean") { this.set({ display }); tryInvitation(); }
+          } catch { /* A malformed source announcement grants nothing. */ }
+          return;
+        }
         if (topic === TOPIC.pong) {
           try {
             const sent = (JSON.parse(decoder.decode(payload)) as { t?: unknown }).t;
@@ -838,14 +992,17 @@ export class GuestScreen {
       });
       room.on(RoomEvent.Disconnected, () => { if (ownsRoom()) void this.reopen(connectedRoom); });
       // Set the permission before connect: host control may arrive during connect.
-      this.set({ control: grant.can_request_control === true || grant.control === true });
+      this.set({ control: grant.can_request_control === true || grant.control === true, invitedControl: grant.control_on_share === true });
       await room.connect(grant.url, grant.token, { autoSubscribe: true });
       if (!ownsRoom()) {
         await room.disconnect();
         return;
       }
       this.retries = 0;
+      connected = true;
       this.set({ state: this.track ? "watching" : "waiting" });
+      if (this.track) void this.publish(TOPIC.ready, {}).catch(() => undefined);
+      tryInvitation();
     } catch (e) {
       if (!current()) {
         if (room) await room.disconnect().catch(() => undefined);
@@ -883,11 +1040,12 @@ export class GuestScreen {
       this.requestId = null; this.set({ asked: false, error: "Control request expired. You can request again." });
       void this.publish(TOPIC.release, {}).catch(() => undefined);
     }, CONTROL_REQUEST_MS);
-    try { await this.publish(TOPIC.ask, { requestId: this.requestId }); }
+    try { await this.publish(this.state.invitedControl && this.state.display ? TOPIC.invited : TOPIC.ask, { requestId: this.requestId }); }
     catch (error) { clearTimeout(this.requestTimer); this.requestId = null; this.set({ asked: false }); throw error; }
   }
 
-  async release(): Promise<void> {
+  async release(explicit = true): Promise<void> {
+    if (explicit) this.attemptedInvitation = true;
     clearTimeout(this.requestTimer); this.requestId = null;
     // Release locally even if the connection fails while the command is in flight.
     this.set({ controlling: false, asked: false });

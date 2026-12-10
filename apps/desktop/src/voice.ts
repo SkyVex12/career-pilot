@@ -4,15 +4,15 @@
 // windows drive it with `voice:cmd` events and show its `voice:status`.
 //
 // The host hears guests on the call's selected output. Voice turns on by itself once a guest
-// may talk. Each guest's <audio> element is routed before anything plays. Older WebKit can
-// only use the system output, so native device identity must confirm it is the call's output.
-// Voice stops when that route changes or a chosen device disappears. Web Audio mixing is off.
+// may talk. During transcription the WebView supplies PCM to CoRuby's isolated native
+// player. A call with capture disabled can use the WebView's normal speaker routing.
 //
 // The guest's microphone is open only while they talk (the track stops on mute), with the
 // browser's echo cancellation, noise suppression and gain control.
 import { Room, RoomEvent, Track, type RemoteParticipant, type RemoteTrack, type RemoteAudioTrack } from "livekit-client";
 import { emit, listen } from "@tauri-apps/api/event";
-import { api, onSettingsChanged, rest, type VoiceDevice } from "./api";
+import { api, onEvent, onLiveAudioChanged, onSettingsChanged, rest, type VoiceDevice } from "./api";
+import { openHelperMixer, type HelperMixer } from "./helperPlayback";
 
 export type VoiceCmd =
   | { cmd: "outputs" }
@@ -33,12 +33,13 @@ export interface VoiceOutput {
 export interface VoiceStatus {
   host: "off" | "checking" | "on";
   hostMuted: boolean;
-  /** Where guests play now: the browser device id, "" for system default; null when off. */
+  /** The native endpoint or browser device playing guests. Null when off. */
   device: string | null;
   guest: "off" | "connecting" | "on";
   talking: boolean;
   outputs: VoiceOutput[];
   error: string | null;
+  waitingForIsolation?: boolean;
 }
 
 export const VOICE_OFF: VoiceStatus = { host: "off", hostMuted: false, device: null, guest: "off", talking: false, outputs: [], error: null };
@@ -64,6 +65,8 @@ export function onVoiceStatus(f: (s: VoiceStatus) => void): Promise<() => void> 
 
 /** What the controller needs from the world; the tests fake it. */
 export interface VoiceDeps {
+  captureOutput(sessionId: string): Promise<string | null>;
+  openMixer: typeof openHelperMixer;
   newRoom(): Room;
   newAudio(): HTMLAudioElement;
   devices(): Promise<MediaDeviceInfo[]>;
@@ -76,6 +79,13 @@ export interface VoiceDeps {
 }
 
 export const browserDeps: VoiceDeps = {
+  captureOutput: async (sessionId) => {
+    const status = await api.liveAudioStatus(sessionId);
+    if (status.captures_audio === false) return null;
+    if (!status.isolated || !status.output_id) throw new Error(status.reason || "Assistant audio needs playback isolation. Check Live audio.");
+    return status.output_id;
+  },
+  openMixer: openHelperMixer,
   newRoom: () =>
     new Room({
       adaptiveStream: false,
@@ -97,12 +107,14 @@ export const browserDeps: VoiceDeps = {
   onDeviceChange: (f, followDefault = false) => {
     navigator.mediaDevices.addEventListener("devicechange", f);
     const offSettings = onSettingsChanged(f);
+    const offAudio = onLiveAudioChanged(f);
     // Older WebKit does not expose output devices and may not report an output-only change.
     const timer = followDefault ? setInterval(f, 1000) : undefined;
     if (followDefault) window.addEventListener("focus", f);
     return () => {
       navigator.mediaDevices.removeEventListener("devicechange", f);
       void offSettings.then(off => off());
+      void offAudio.then(off => off());
       clearInterval(timer);
       window.removeEventListener("focus", f);
     };
@@ -123,6 +135,7 @@ export class VoiceController {
   status: VoiceStatus = { ...VOICE_OFF };
   private room: Room | null = null;
   private role: "host" | "guest" | null = null;
+  private mixer: HelperMixer | null = null;
   private deviceId = "";
   private callOutputId: string | null = null;
   private checkingDevice = false;
@@ -142,6 +155,12 @@ export class VoiceController {
   private set(patch: Partial<VoiceStatus>) {
     this.status = { ...this.status, ...patch };
     this.publish(this.status);
+  }
+
+  sessionChanged(sessionId: string | null) {
+    if (!sessionId || (this.status.host !== "off" && this.hostSessionId !== sessionId)) {
+      void this.stop(null);
+    }
   }
 
   async handle(c: VoiceCmd): Promise<void> {
@@ -202,11 +221,19 @@ export class VoiceController {
     const current = () => epoch === this.epoch;
     const muted = this.hostSessionId === sessionId && this.status.hostMuted;
     this.hostSessionId = sessionId;
-    this.set({ host: "checking", hostMuted: muted, error: null });
-    const call = await this.deps.callOutput();
+    this.allowed = new Set(allowed);
+    this.set({ host: "checking", hostMuted: muted, error: null, waitingForIsolation: false });
+    let nativeOutput: string | null;
+    try { nativeOutput = await this.deps.captureOutput(sessionId); }
+    catch (error) {
+      if (current()) this.set({ waitingForIsolation: true });
+      throw error;
+    }
     if (!current()) return;
-    const probe = this.deps.newAudio();
-    const canRoute = typeof (probe as Routable).setSinkId === "function";
+    const call = nativeOutput ? null : await this.deps.callOutput();
+    if (!current()) return;
+    const probe = nativeOutput ? null : this.deps.newAudio();
+    const canRoute = typeof (probe as Routable | null)?.setSinkId === "function";
     let deviceId = "";
     if (canRoute) {
       await this.outputs();
@@ -214,19 +241,26 @@ export class VoiceController {
       const matches = call ? this.status.outputs.filter((output) => windowsName(output.label).toLowerCase() === windowsName(call.name).toLowerCase()) : [];
       if (matches.length !== 1) throw new Error("Assistant audio could not find the session's output. Check Session audio and try again.");
       deviceId = matches[0].deviceId;
-    } else if (!call?.system_default) {
+    } else if (!nativeOutput && !call?.system_default) {
       throw new Error("Set the system sound output to the selected playback device, then try assistant audio again.");
     }
-    await routed(probe, deviceId);
+    if (probe) await routed(probe, deviceId);
     if (!current()) return;
     const grant = await this.deps.hostToken(sessionId);
     if (!current()) return;
+    if (nativeOutput) {
+      const mixer = await this.deps.openMixer(sessionId, nativeOutput, () => {
+        if (current()) void this.stop("Assistant playback stopped. Check Live audio and try again.");
+      });
+      if (!current()) { mixer.close(); return; }
+      this.mixer = mixer;
+      deviceId = nativeOutput;
+    }
     const room = this.deps.newRoom();
     this.room = room;
     this.role = "host";
     this.deviceId = deviceId;
-    this.callOutputId = call!.id;
-    this.allowed = new Set(allowed);
+    this.callOutputId = nativeOutput ?? call!.id;
     room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: unknown, who: RemoteParticipant) => {
       if (this.room !== room || !current() || track.kind !== Track.Kind.Audio) return;
       void this.play(track, who.identity);
@@ -235,7 +269,7 @@ export class VoiceController {
       if (this.room === room && current()) this.drop(track);
     });
     room.on(RoomEvent.Disconnected, () => { if (this.room === room && current()) void this.stop("Voice was disconnected."); });
-    this.stopWatching = this.deps.onDeviceChange(() => { if (current()) void this.watchDevice(); }, !canRoute);
+    this.stopWatching = this.deps.onDeviceChange(() => { if (current()) void this.watchDevice(); }, !nativeOutput && !canRoute);
     await room.connect(grant.url, grant.token, { autoSubscribe: true });
     if (this.room !== room || !current()) { await room.disconnect(); return; }
     const outputReady = await this.hasCallOutput();
@@ -250,6 +284,7 @@ export class VoiceController {
 
   private async hasCallOutput(): Promise<boolean> {
     const id = this.callOutputId;
+    if (this.mixer && this.hostSessionId) return id === await this.deps.captureOutput(this.hostSessionId);
     const usesDefault = this.deviceId === "";
     const current = await this.deps.callOutput();
     return current !== null && current.id === id && (!usesDefault || current.system_default === true);
@@ -265,6 +300,10 @@ export class VoiceController {
     try {
       if (!(await this.hasCallOutput())) throw new Error("Session output changed");
       if (!current()) return;
+      if (this.mixer) {
+        this.muteTrack(track, binding);
+        return;
+      }
       const el = this.deps.newAudio();
       binding.element = el;
       // LiveKit attach resets element.muted. Its persistent volume must be zero before
@@ -286,6 +325,10 @@ export class VoiceController {
 
   private muteTrack(track: RemoteTrack, binding: { identity: string; element: HTMLAudioElement | null }) {
     const muted = this.status.hostMuted || !this.allowed.has(binding.identity);
+    if (this.mixer) {
+      this.mixer.hear(track.mediaStreamTrack, !muted);
+      return;
+    }
     (track as RemoteAudioTrack).setVolume?.(muted ? 0 : 1);
     if (binding.element) { binding.element.volume = muted ? 0 : 1; binding.element.muted = muted; }
   }
@@ -297,6 +340,10 @@ export class VoiceController {
   private drop(track: RemoteTrack) {
     const binding = this.elements.get(track);
     this.elements.delete(track);
+    if (this.mixer) {
+      this.mixer.hear(track.mediaStreamTrack, false);
+      return;
+    }
     if (binding?.element) {
       binding.element.muted = true; binding.element.volume = 0;
       binding.element.pause(); binding.element.srcObject = null;
@@ -314,7 +361,7 @@ export class VoiceController {
     const room = this.room;
     try {
       const selected = await this.hasCallOutput();
-      const available = selected && (this.deviceId === "" ||
+      const available = selected && (this.mixer !== null || this.deviceId === "" ||
         (await this.deps.devices()).some((d) => d.kind === "audiooutput" && d.deviceId === this.deviceId));
       if (!available && this.room === room) await this.stop("The session's audio output changed or disconnected. Try again to hear assistants on the selected output.");
     } catch {
@@ -369,6 +416,8 @@ export class VoiceController {
     this.stopWatching?.();
     this.stopWatching = null;
     for (const track of [...this.elements.keys()]) this.drop(track);
+    this.mixer?.close();
+    this.mixer = null;
     this.set({ host: "off", device: null, guest: "off", talking: false, error });
     if (room) await room.disconnect().catch(() => undefined);
   }
@@ -383,9 +432,16 @@ export function startVoice(deps: VoiceDeps = browserDeps): () => void {
   const off = listen<VoiceCmd>(CMD, (e) => {
     if (!disposed) void controller.handle(e.payload);
   });
+  // End also tears down a no-capture host's WebView speaker before a new call starts.
+  const offSession = onEvent(({ event }) => {
+    if (disposed) return;
+    if (event.kind === "stopped") controller.sessionChanged(null);
+    if (event.kind === "connection" && event.state.state === "live") controller.sessionChanged(event.state.session_id);
+  });
   return () => {
     disposed = true;
     void off.then((f) => f());
+    void offSession.then(f => f());
     void controller.handle({ cmd: "host_off" });
   };
 }

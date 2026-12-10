@@ -21,6 +21,9 @@ NOTE = "Mention the forty percent latency cut"
 def fast(env: Any, **over: Any) -> Any:
     """Seat timers shortened so the tests run in seconds."""
     base = {
+        # These tests measure seat behavior after connection. Give their host and guest
+        # the ordinary first-frame budget even on a busy integration runner.
+        "first_message_timeout_s": 5.0,
         "seat_poll_s": 0.1,
         "seat_block_ms": 200,
         "seat_view_interval_s": 0.2,

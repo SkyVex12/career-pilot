@@ -27,6 +27,7 @@ export interface ChatTurn extends Version {
 
 interface Preferences extends Version {
   project: string;
+  agents?: Record<string, string>;
   projectLocal?: boolean;
   automatic: boolean;
   automaticOwner: string;
@@ -50,8 +51,8 @@ const newer = (a: Version, b: Version) =>
 
 export const projectChatRoute = (id: string, local: boolean) => JSON.stringify([id, local]);
 
-const workToolKey = (connector: WorkConnector, read: WorkApproval) =>
-  JSON.stringify([connector.id, !!connector.local, connector.agent, read.server, read.tool]);
+const workToolKey = (connector: WorkConnector, read: WorkApproval, agentId?: string) =>
+  JSON.stringify([connector.id, !!connector.local, connector.agent, agentId ?? null, read.grant_scope ?? null, read.server, read.tool]);
 
 export const pendingTurn = (t: ChatTurn) =>
   !t.error && (!t.response || t.response.status === "queued" || t.response.status === "running");
@@ -180,11 +181,11 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
 
   return {
     peer, connect, add,
-    rememberMeetingRead(connector: WorkConnector, read: WorkApproval) {
-      if (sessionId) publish({ meetingReads: [workToolKey(connector, read)] });
+    rememberMeetingRead(connector: WorkConnector, read: WorkApproval, agentId?: string) {
+      if (sessionId) publish({ meetingReads: [workToolKey(connector, read, agentId)] });
     },
-    allowsMeetingRead(connector: WorkConnector, read: WorkApproval) {
-      return !!sessionId && snapshot.meetingReads.includes(workToolKey(connector, read));
+    allowsMeetingRead(connector: WorkConnector, read: WorkApproval, agentId?: string) {
+      return !!sessionId && snapshot.meetingReads.includes(workToolKey(connector, read, agentId));
     },
     startNewThread(route: string) {
       publish({ threads: { [route]: { id: crypto.randomUUID(), ...stamp() } } });
@@ -194,7 +195,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       listeners.add(notify);
       return () => { listeners.delete(notify); };
     },
-    setPreferences(changes: Partial<Pick<Preferences, "project" | "projectLocal" | "options" | "automatic">>) {
+    setPreferences(changes: Partial<Pick<Preferences, "project" | "projectLocal" | "agents" | "options" | "automatic">>) {
       const previous = snapshot.preferences;
       const automaticOwner = changes.automatic === undefined ? previous.automaticOwner : changes.automatic ? peer : "";
       publish({ preferences: { ...previous, ...changes, automaticOwner, ...stamp() } });

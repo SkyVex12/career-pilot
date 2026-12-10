@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
+import { StrictMode } from "react";
 import { Applications } from "../src/Applications";
 import type { ApplicationDetail, ApplicationItem, CareerOsItem, TrackerBoardPage } from "../src/api";
 import { ProfileContext, type ProfileState } from "../src/profiles";
@@ -44,7 +45,7 @@ function request<T = typeof record>() {
   return { promise, resolve, reject };
 }
 
-function tracker(open: () => Promise<typeof record>, options: {
+function tracker(open: () => Promise<ApplicationDetail & { profile_id: string }>, options: {
   recheck?: () => void; quiet?: boolean; board?: () => TrackerBoardPage; local?: ApplicationItem[];
   props?: Partial<React.ComponentProps<typeof Applications>>; profile?: ProfileState;
 } = {}) {
@@ -59,6 +60,140 @@ function tracker(open: () => Promise<typeof record>, options: {
       onRetryHubRubyLink={recheck} {...options.props} />
   </ProfileContext.Provider></ToastProvider>);
 }
+
+it.each(["card", "preview", "drawer", "list"] as const)("starts a real interview from the %s with one scoped preparation", async entry => {
+  const pending = request(), prepare = request();
+  const open = vi.fn(() => pending.promise), start = vi.fn();
+  tracker(open, { props: { onStartInterview: start } });
+  ipc.api("PATCH", /^\/applications\/saved-57$/, () => prepare.promise);
+  if (entry === "list") {
+    ipc.api("GET", /^\/career-os\/applications$/, () => ({ items: [listing], next_cursor: null }));
+    await userEvent.click(await screen.findByRole("radio", { name: "List" }));
+  }
+  if (entry === "preview" || entry === "drawer") await openCard();
+  if (entry === "drawer") await act(async () => pending.resolve(record));
+  let action: HTMLButtonElement;
+  if (entry === "preview" || entry === "drawer") {
+    const region = within(screen.getByRole("region", { name: entry === "drawer" ? "Application" : "Application preview" }));
+    action = region.getByRole("button", { name: "Start interview" });
+    const mock = region.getByRole("button", { name: "Practice mock interview" });
+    const shortcuts = within(region.getByRole("group", { name: "Application shortcuts" }));
+    expect(shortcuts.getAllByRole("button").map(button => button.textContent)).toEqual(["Interview", "Practice", "Ask"]);
+    expect(shortcuts.getByRole("button", { name: "Ask about this role" })).toHaveAttribute("title", "Ask about this role");
+    expect(action).toHaveClass("ui-btn-primary");
+    expect(mock).toHaveClass("ui-btn-secondary");
+    expect(action.compareDocumentPosition(mock) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  } else {
+    action = await screen.findByRole("button", { name: "Start interview for Systems Engineer at Alder" });
+  }
+  act(() => { fireEvent.click(action); fireEvent.click(action); });
+  if (entry !== "drawer") await act(async () => pending.resolve(record));
+  expect(open).toHaveBeenCalledOnce();
+  await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([{ method: "PATCH", path: "/applications/saved-57", body: { prepare_for_session: true, preparation_context: "real" } }]));
+  expect(ipc.calls.find(c => c.args.method === "PATCH")?.args.workspaceScope).toEqual(scope);
+  expect(start).not.toHaveBeenCalled();
+  expect(action).toHaveAttribute("aria-busy", "true");
+  expect(action).toBeDisabled();
+  if (entry === "card" || entry === "list") expect(screen.queryByRole("dialog")).toBeNull();
+  await act(async () => prepare.resolve(record));
+  expect(start).toHaveBeenCalledOnce();
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({ id: record.id, session_setup_eligible: true }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(ipc.apiCalls("POST").filter(c => c.path.startsWith("/practice"))).toEqual([]);
+});
+
+it("keeps the selected application open when preparation fails and lets the user retry", async () => {
+  const start = vi.fn();
+  tracker(async () => record, { props: { onStartInterview: start } });
+  await userEvent.click(await screen.findByRole("button", { name: "Alder Systems Engineer" }));
+  const drawer = within(await screen.findByRole("region", { name: "Application" }));
+  ipc.api("PATCH", /^\/applications\/saved-57$/, () => { throw Error("Please retry (HTTP 503)"); });
+  await userEvent.click(drawer.getByRole("button", { name: "Start interview" }));
+  expect(await screen.findByText(/could not set up the interview for Alder/i)).toBeVisible();
+  expect(drawer.getByRole("heading", { name: listing.role })).toBeVisible();
+  expect(start).not.toHaveBeenCalled();
+  ipc.api("PATCH", /^\/applications\/saved-57$/, () => record);
+  await userEvent.click(drawer.getByRole("button", { name: "Start interview" }));
+  await waitFor(() => expect(start).toHaveBeenCalledOnce());
+});
+
+it("consumes a managed interview handoff once, ignores late preparation after leaving, and accepts a new handoff", async () => {
+  const start = vi.fn(), pending = request();
+  const ownerScope = { accountScope: scope.accountScope, profile: "delegate" };
+  const focus = { id: record.id, n: 1, action: "interview" as const };
+  ipc.api("GET", /^\/applications$/, () => ({ applications: [record, native] }));
+  ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
+  ipc.api("PATCH", /^\/applications\/saved-57$/, () => pending.promise);
+  const page = (active: boolean, n: number) => <StrictMode><ToastProvider><Applications
+    workspaceScope={ownerScope} focus={{ ...focus, n }} active={active} onStartInterview={start} /></ToastProvider></StrictMode>;
+  const view = render(page(true, 1));
+  await waitFor(() => expect(ipc.apiCalls("PATCH")).toHaveLength(1));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  view.rerender(page(false, 1));
+  await act(async () => pending.resolve(record));
+  view.rerender(page(true, 1));
+  await act(async () => {});
+  expect(ipc.apiCalls("PATCH")).toHaveLength(1);
+  expect(start).not.toHaveBeenCalled();
+  view.rerender(page(true, 2));
+  await waitFor(() => expect(start).toHaveBeenCalledOnce());
+  expect(ipc.calls.filter(call => call.args.method === "PATCH").map(call => call.args.workspaceScope))
+    .toEqual([ownerScope, ownerScope]);
+});
+
+it.each([
+  { created: null, updated: null, label: null },
+  { created: "unknown", updated: "invalid", label: null },
+  { created: "2025-01-09T12:00:00Z", updated: null, label: "Added" },
+  { created: null, updated: "2025-02-03T12:00:00Z", label: "Updated" },
+])("uses only valid application dates in the source preview and saved detail ($created, $updated)", async ({ created, updated, label }) => {
+  const pending = request<ApplicationDetail & { profile_id: string }>();
+  const source = { ...listing, created_at: created, updated_at: updated };
+  const board = { ...inventory, panels: { ...inventory.panels, onsite: { items: [source], total: 1, next_cursor: null } } };
+  tracker(() => pending.promise, { board: () => board });
+  const check = (view: ReturnType<typeof within>) => {
+    const date = view.queryByText(/^(Added|Updated) /);
+    if (label) {
+      expect(date).toHaveTextContent(label);
+      expect(date).toHaveAttribute("datetime", updated ?? created);
+    } else expect(date).toBeNull();
+    expect(view.queryByText(/Invalid Date/i)).toBeNull();
+  };
+  check(await openCard());
+  await act(async () => pending.resolve({ ...record, created_at: created, updated_at: updated,
+    career_os: { ...record.career_os, pulled_at: new Date().toISOString() } }));
+  check(within(await screen.findByRole("region", { name: "Application" })));
+});
+
+it.each(["me", "managed"] as const)("opens Ask for a verified %s application from a still-loading preview without preparing a session", async ownerKind => {
+  const foreign = ownerKind === "managed";
+  const source = foreign ? { ...listing, user: { id: "managed-person", name: "Morgan" }, profile_id: "delegate" } : listing;
+  const destination = foreign ? "delegate" : "me";
+  const pending = request(), open = vi.fn(() => pending.promise), handoff = vi.fn(), ask = vi.fn();
+  window.addEventListener("copilot:open-ask", ask);
+  try {
+    tracker(open, { board: () => ({ ...inventory, panels: { ...inventory.panels, onsite: { items: [source], total: 1, next_cursor: null } } }),
+      props: { onHubRubyOpen: handoff, hubRubyConnection: { available: true, connected: true, account_type: foreign ? "admin" : "user", user: owner } } });
+    const preview = await openCard();
+    const action = preview.getByRole("button", { name: "Ask about this role" });
+    fireEvent.click(action); fireEvent.click(action);
+    expect(open).toHaveBeenCalledOnce();
+    expect(ask).not.toHaveBeenCalled();
+    expect(handoff).not.toHaveBeenCalled();
+    await act(async () => pending.resolve({ ...record, profile_id: destination }));
+    if (foreign) {
+      expect(ask).not.toHaveBeenCalled();
+      expect(handoff).toHaveBeenCalledExactlyOnceWith("delegate", { id: record.id, role: record.role, action: "ask" });
+    } else {
+      expect(handoff).not.toHaveBeenCalled();
+      expect(ask).toHaveBeenCalledOnce();
+      expect((ask.mock.calls[0][0] as CustomEvent).detail).toEqual({ kind: "application", id: record.id });
+    }
+    expect(ipc.apiCalls("PATCH")).toEqual([]);
+    expect(ipc.apiCalls("POST")).toEqual([{ method: "POST", path: "/career-os/applications/external-57/open",
+      body: { user_id: source.user!.id, preview_only: true, company_hint: listing.company } }]);
+  } finally { window.removeEventListener("copilot:open-ask", ask); }
+});
 
 async function openCard() {
   const panel = await screen.findByRole("region", { name: "On-site round" });
@@ -115,7 +250,7 @@ it.each([
     expect(preview.getByText("On-site round")).toBeVisible();
     expect(preview.getByText("Alder careers")).toBeVisible();
     expect(preview.getByText(/Updated/)).toHaveAttribute("datetime", listing.updated_at);
-    expect(preview.queryByRole("button", { name: /^(edit application|mock interview|application actions)$/i })).toBeNull();
+    expect(preview.queryByRole("button", { name: /^(edit application|application actions)$/i })).toBeNull();
     expect(screen.queryByRole("region", { name: "Application" })).toBeNull();
   };
   summaryVisible();
@@ -296,7 +431,10 @@ it("opens a foreign card read-only during a live call without switching identity
   expect(preview.getByRole("heading", { name: listing.role })).toBeVisible();
   expect(preview.getByRole("status")).toHaveTextContent(/finish the current session/i);
   expect(preview.queryByText(/^(Added|Updated) /)).toBeNull();
-  expect(preview.queryByRole("button", { name: /edit|retry|mock interview/i })).toBeNull();
+  expect(preview.queryByRole("button", { name: /edit|retry/i })).toBeNull();
+  expect(preview.getByRole("button", { name: "Start interview" })).toBeDisabled();
+  expect(preview.getByRole("button", { name: "Practice mock interview" })).toBeDisabled();
+  expect(preview.getByRole("button", { name: "Ask about this role" })).toBeDisabled();
   expect(open).not.toHaveBeenCalled();
   expect(switchOwner).not.toHaveBeenCalled();
 });

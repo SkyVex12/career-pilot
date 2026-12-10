@@ -13,6 +13,8 @@ use std::{
 use uuid::Uuid;
 
 const GRANT: &str = "work-project-connector-v2-";
+const INDEX: &str = "work-project-index-v3-";
+const PROJECT: &str = "work-project-grant-v3-";
 const ALIAS: &str = "work-project-owner-v2-";
 const PRESENT: &str = "work-project-connectors-v2";
 const MAX_RECORD: u64 = 64 * 1024;
@@ -115,7 +117,8 @@ impl MacProjectStore {
             _ => false,
         };
         if valid_source
-            && key.strip_prefix(GRANT) == Some(grant.owner_namespace.as_str())
+            && (key.strip_prefix(GRANT) == Some(grant.owner_namespace.as_str())
+                || key == format!("{PROJECT}{}-{}", grant.owner_namespace, grant.id))
             && grant.device_token.is_empty()
         {
             Ok(())
@@ -126,7 +129,9 @@ impl MacProjectStore {
     fn local_record(&self, key: &str, record: Record) -> Result<Option<String>> {
         match record {
             Record::Removed => Ok(None),
-            Record::Value { value } if key == PRESENT || key.starts_with(ALIAS) => Ok(Some(value)),
+            Record::Value { value } if key == PRESENT || key.starts_with(ALIAS) || key.starts_with(INDEX) => {
+                Ok(Some(value))
+            }
             Record::Project { mut grant, token_slot } => {
                 Self::validate_project(key, &grant, token_slot)?;
                 if let Some(slot) = token_slot {
@@ -206,12 +211,16 @@ impl SecretStore for MacProjectStore {
         if let Some(record) = self.read(key)? {
             return self.local_record(key, record);
         }
+        // Paged inventory metadata and new per-project slots have never lived in the Keychain.
+        if key.starts_with(INDEX) || key.starts_with(PROJECT) {
+            return Ok(None);
+        }
         if key != GRANT_KEY && key != PRESENT && !key.starts_with(ALIAS) && !key.starts_with(GRANT) {
             return Err(damaged());
         }
         let value = self.legacy(key, &mut checks)?;
         if let Some(value) = value.as_deref() {
-            if key == PRESENT || key.starts_with(ALIAS) {
+            if key == PRESENT || key.starts_with(ALIAS) || key.starts_with(INDEX) {
                 self.write(key, &Record::Value { value: value.into() })?;
             }
             if key.starts_with(GRANT)
@@ -228,14 +237,14 @@ impl SecretStore for MacProjectStore {
     }
     fn set(&self, key: &str, value: &str) -> Result<()> {
         let mut checks = self.legacy_checks.lock().unwrap_or_else(|e| e.into_inner());
-        if key == PRESENT || key.starts_with(ALIAS) {
+        if key == PRESENT || key.starts_with(ALIAS) || key.starts_with(INDEX) {
             return self.write(key, &Record::Value { value: value.into() });
         }
-        if !key.starts_with(GRANT) {
+        if !key.starts_with(GRANT) && !key.starts_with(PROJECT) {
             return Err(damaged());
         }
         let grant: Grant = serde_json::from_str(value).map_err(|_| damaged())?;
-        if self.read(key)?.is_none() {
+        if key.starts_with(GRANT) && self.read(key)?.is_none() {
             // Presence and grant items can have different ACLs. Even if startup found
             // no connection, an existing readable scoped grant still owns this slot.
             if grant.pairing_ticket.is_some() {
@@ -260,7 +269,8 @@ impl SecretStore for MacProjectStore {
     }
     fn delete(&self, key: &str) -> Result<()> {
         let _guard = self.legacy_checks.lock().unwrap_or_else(|e| e.into_inner());
-        if key != GRANT_KEY && !key.starts_with(GRANT) {
+        if key != GRANT_KEY && !key.starts_with(GRANT) && !key.starts_with(PROJECT) && !key.starts_with(INDEX)
+        {
             return Err(damaged());
         }
         // The authorized clear must also work when the scoped metadata is corrupted.
@@ -275,7 +285,11 @@ impl SecretStore for MacProjectStore {
         }
         // Best-effort removal after the local authorization was retired. A protected old item can
         // remain in the system store but will never be used through this key again.
-        if !preserve_legacy && !_guard.contains_key(key) {
+        if !preserve_legacy
+            && !_guard.contains_key(key)
+            && !key.starts_with(PROJECT)
+            && !key.starts_with(INDEX)
+        {
             let _ = self.secrets.delete(key);
         }
         Ok(())
@@ -323,6 +337,7 @@ mod tests {
     fn grant(owner: &str, name: &str, local_only: bool) -> Grant {
         Grant {
             local_only,
+            computer_owned: false,
             id: Uuid::now_v7(),
             label: name.into(),
             provider: Provider::Claude,
@@ -332,6 +347,8 @@ mod tests {
             settings: Default::default(),
             project_path: PathBuf::from(name),
             access: Default::default(),
+            agent_access: Default::default(),
+            source_pins: Default::default(),
             api_base: if local_only { String::new() } else { "https://test.example/v1".into() },
             owner_namespace: owner.into(),
             device_token: if local_only { String::new() } else { "wkc1.sensitive-fixture-bearer".into() },
@@ -355,8 +372,8 @@ mod tests {
 
         let reopened = MacProjectStore::new(dir.path().into(), native.clone());
         assert!(pairing::exists(&reopened).unwrap());
-        assert!(pairing::load(&reopened, "account-b", "login-b", "origin").unwrap().is_none());
-        let mut saved = pairing::load(&reopened, "account-a", "new-login-a", "origin").unwrap().unwrap();
+        assert!(pairing::load(&reopened, "account-b", "login-b", "origin").unwrap().is_empty());
+        let mut saved = pairing::load(&reopened, "account-a", "new-login-a", "origin").unwrap().remove(0);
         assert_eq!(saved.id, shared.id);
         assert_eq!(saved.pairing_ticket, shared.pairing_ticket);
         assert_eq!(saved.project_path, shared.project_path);
@@ -364,7 +381,7 @@ mod tests {
         saved.settings.model = Some("sonnet".into());
         pairing::save(&reopened, &saved).unwrap();
         assert_eq!(native.writes.load(Ordering::Relaxed), 0);
-        let updated = pairing::load(&reopened, "account-a", "login-a", "origin").unwrap().unwrap();
+        let updated = pairing::load(&reopened, "account-a", "login-a", "origin").unwrap().remove(0);
         assert_eq!(updated.settings, saved.settings);
         assert_eq!(updated.pairing_ticket, shared.pairing_ticket);
         for file in fs::read_dir(dir.path()).unwrap() {
@@ -393,12 +410,17 @@ mod tests {
 
         *native.denied_key.lock().unwrap() = None;
         let reopened = MacProjectStore::new(dir.path().into(), native.clone());
-        assert_eq!(pairing::load(&reopened, "account", "login", "origin").unwrap().unwrap().id, shared.id);
-        assert_eq!(pairing::load(&reopened, "other", "other-login", "origin").unwrap().unwrap().id, other.id);
-        assert!(pairing::save(&reopened, &ticketed("account", "different grant")).is_err());
+        assert_eq!(pairing::load(&reopened, "account", "login", "origin").unwrap().remove(0).id, shared.id);
+        assert_eq!(
+            pairing::load(&reopened, "other", "other-login", "origin").unwrap().remove(0).id,
+            other.id
+        );
+        let other_project = ticketed("account", "different grant");
+        pairing::save(&reopened, &other_project).unwrap();
+        assert_eq!(pairing::load(&reopened, "account", "login", "origin").unwrap().len(), 2);
         pairing::forget(&reopened, "account").unwrap();
         assert_eq!(native.native.get(&key).unwrap().as_ref(), Some(&raw));
-        assert!(pairing::load(&reopened, "account", "login", "origin").unwrap().is_none());
+        assert!(pairing::load(&reopened, "account", "login", "origin").unwrap().is_empty());
     }
     #[test]
     fn malformed_ticket_records_and_missing_enrollment_bearers_fail_closed() {
@@ -446,26 +468,26 @@ mod tests {
         assert_eq!(native.writes.load(Ordering::Relaxed), 0);
         let reopened = MacProjectStore::new(dir.path().into(), native.clone());
         assert!(pairing::exists(&reopened).unwrap());
-        assert_eq!(pairing::load(&reopened, "login-a", "login-a", "origin").unwrap().unwrap().id, chosen.id);
-        assert!(pairing::load(&reopened, "unrelated", "unrelated", "origin").unwrap().is_none());
+        assert_eq!(pairing::load(&reopened, "login-a", "login-a", "origin").unwrap().remove(0).id, chosen.id);
+        assert!(pairing::load(&reopened, "unrelated", "unrelated", "origin").unwrap().is_empty());
         pairing::verified(&reopened, "login-a", "account-a").unwrap();
         assert_eq!(pairing::cached_owner(&reopened, "login-a").unwrap().as_deref(), Some("login-a"));
-        assert_eq!(pairing::load(&reopened, "login-a", "login-a", "origin").unwrap().unwrap().id, chosen.id);
+        assert_eq!(pairing::load(&reopened, "login-a", "login-a", "origin").unwrap().remove(0).id, chosen.id);
         native.denied.store(false, Ordering::Relaxed);
         let reopened = MacProjectStore::new(dir.path().into(), native.clone());
         pairing::verified(&reopened, "login-a", "account-a").unwrap();
         assert_eq!(pairing::cached_owner(&reopened, "login-a").unwrap().as_deref(), Some("account-a"));
         assert_eq!(
-            pairing::load(&reopened, "account-a", "login-a", "origin").unwrap().unwrap().id,
+            pairing::load(&reopened, "account-a", "login-a", "origin").unwrap().remove(0).id,
             chosen.id
         );
         pairing::forget(&reopened, "account-a").unwrap();
         native.denied.store(false, Ordering::Relaxed);
         let reopened = MacProjectStore::new(dir.path().into(), native.clone());
-        assert!(pairing::load(&reopened, "account-a", "login-a", "origin").unwrap().is_none());
+        assert!(pairing::load(&reopened, "account-a", "login-a", "origin").unwrap().is_empty());
         assert!(native.native.get(GRANT_KEY).unwrap().is_some());
         assert_eq!(
-            pairing::load(&reopened, "legacy-owner", "legacy-owner", "origin").unwrap().unwrap().id,
+            pairing::load(&reopened, "legacy-owner", "legacy-owner", "origin").unwrap().remove(0).id,
             old.id
         );
     }
@@ -476,7 +498,7 @@ mod tests {
         let store = MacProjectStore::new(root.path().into(), native.clone());
         let remote = grant("a", "remote-project", false);
         pairing::save(&store, &remote).unwrap();
-        let restored = pairing::load(&store, "a", "actor-a", "origin").unwrap().unwrap();
+        let restored = pairing::load(&store, "a", "actor-a", "origin").unwrap().remove(0);
         assert_eq!(restored.device_token, remote.device_token);
         for entry in fs::read_dir(root.path()).unwrap() {
             let file = entry.unwrap().path();
@@ -488,27 +510,27 @@ mod tests {
             }
         }
         native.denied.store(true, Ordering::Relaxed);
-        let mut paused = pairing::load(&store, "a", "actor-a", "origin").unwrap().unwrap();
+        let mut paused = pairing::load(&store, "a", "actor-a", "origin").unwrap().remove(0);
         assert_eq!(paused.id, remote.id);
         assert!(!paused.local_only && paused.device_token.is_empty());
         let mut controller = crate::work_connector::Controller::default();
         controller.start(
             paused.clone(),
             tokio::sync::watch::channel(()).1,
-            |_, _, _| async { panic!("no relay credential should start a remote worker") },
+            |_, _, _, _| async { panic!("no relay credential should start a remote worker") },
             || {},
         );
-        assert!(controller.status().enabled && controller.task.is_none());
+        assert!(controller.status().enabled && controller.projects[0].task.is_none());
         assert!(controller.status().last_error.unwrap().contains("Remote sharing is paused"));
         paused.settings.model = Some("sonnet".into());
         pairing::save(&store, &paused).unwrap();
         assert!(pairing::save(&store, &grant("b", "new-remote", false)).is_err());
         native.denied.store(false, Ordering::Relaxed);
         assert_eq!(
-            pairing::load(&store, "a", "actor-a", "origin").unwrap().unwrap().device_token,
+            pairing::load(&store, "a", "actor-a", "origin").unwrap().remove(0).device_token,
             remote.device_token
         );
-        assert!(pairing::load(&store, "b", "actor-b", "origin").unwrap().is_none());
+        assert!(pairing::load(&store, "b", "actor-b", "origin").unwrap().is_empty());
     }
     #[test]
     fn a_local_selection_does_not_replace_an_inaccessible_canonical_legacy_pairing() {
@@ -525,8 +547,11 @@ mod tests {
         native.denied.store(false, Ordering::Relaxed);
         let store = MacProjectStore::new(root.path().into(), native.clone());
         pairing::verified(&store, "login", "account").unwrap();
-        assert_eq!(pairing::load(&store, "login", "login", "origin").unwrap().unwrap().id, local.id);
-        assert_eq!(pairing::load(&store, "account", "other-login", "origin").unwrap().unwrap().id, old.id);
+        assert!(pairing::load(&store, "login", "login", "origin").unwrap().is_empty());
+        assert!(
+            pairing::load(&store, "account", "login", "origin").unwrap().iter().any(|g| g.id == local.id)
+        );
+        assert_eq!(pairing::load(&store, "account", "other-login", "origin").unwrap().remove(0).id, old.id);
     }
     #[test]
     fn a_denied_presence_flag_preserves_a_readable_canonical_project_during_new_setup() {
@@ -538,12 +563,14 @@ mod tests {
         *native.denied_key.lock().unwrap() = Some(PRESENT.into());
         let store = MacProjectStore::new(root.path().into(), native);
         assert!(!pairing::exists(&store).unwrap());
-        assert!(pairing::save(&store, &grant("account", "new remote", false)).is_err());
+        let added = grant("account", "new remote", false);
+        pairing::save(&store, &added).unwrap();
+        assert_eq!(pairing::load(&store, "account", "login", "origin").unwrap().len(), 2);
         let cached = pairing::cached_owner(&store, "login").unwrap();
         let owner = pairing::local_owner(&store, "login", cached).unwrap();
-        assert_eq!(owner, "login");
+        assert_eq!(owner, "account");
         pairing::save(&store, &grant(&owner, "explicit local folder", true)).unwrap();
-        assert_eq!(pairing::load(&store, "account", "login", "origin").unwrap().unwrap().id, remote.id);
+        assert_eq!(pairing::load(&store, "account", "login", "origin").unwrap().remove(0).id, remote.id);
     }
     #[test]
     fn an_unavailable_native_backend_allows_direct_setup_and_pauses_an_existing_remote() {
@@ -553,18 +580,18 @@ mod tests {
         let remote = grant("shared-account", "shared folder", false);
         pairing::save(&store, &remote).unwrap();
         native.unavailable.store(true, Ordering::Relaxed);
-        let paused = pairing::load(&store, "shared-account", "login", "origin").unwrap().unwrap();
+        let paused = pairing::load(&store, "shared-account", "login", "origin").unwrap().remove(0);
         assert_eq!(paused.id, remote.id);
         assert!(paused.device_token.is_empty());
-        assert!(pairing::load(&store, "local-login", "login", "origin").unwrap().is_none());
+        assert!(pairing::load(&store, "local-login", "login", "origin").unwrap().is_empty());
         let local = grant("local-login", "local folder", true);
         pairing::save(&store, &local).unwrap();
-        assert_eq!(pairing::load(&store, "local-login", "login", "origin").unwrap().unwrap().id, local.id);
+        assert_eq!(pairing::load(&store, "local-login", "login", "origin").unwrap().remove(0).id, local.id);
         assert!(pairing::save(&store, &grant("new-share", "other folder", false)).is_err());
         assert!(pairing::disconnect(&store, "local-login", "origin", Some("local-login")).unwrap());
         native.unavailable.store(false, Ordering::Relaxed);
         assert_eq!(
-            pairing::load(&store, "shared-account", "login", "origin").unwrap().unwrap().device_token,
+            pairing::load(&store, "shared-account", "login", "origin").unwrap().remove(0).device_token,
             remote.device_token
         );
     }
@@ -582,7 +609,7 @@ mod tests {
         native.native.set(GRANT_KEY, &serde_json::to_string(&global).unwrap()).unwrap();
         *native.denied_key.lock().unwrap() = Some(key);
         let store = MacProjectStore::new(root.path().into(), native.clone());
-        assert!(pairing::load(&store, "account", "login", "origin").unwrap().is_none());
+        assert!(pairing::load(&store, "account", "login", "origin").unwrap().is_empty());
         let cached = pairing::cached_owner(&store, "login").unwrap();
         assert_eq!(cached.as_deref(), Some("account"));
         let owner = pairing::local_owner(&store, "login", cached).unwrap();
@@ -592,11 +619,14 @@ mod tests {
         pairing::save(&store, &local).unwrap();
 
         *native.denied_key.lock().unwrap() = None;
-        assert!(pairing::load(&store, "account", "login", "origin").unwrap().is_none());
+        assert!(pairing::load(&store, "account", "login", "origin").unwrap().is_empty());
         store.retry_legacy();
-        assert_eq!(pairing::load(&store, "account", "login", "origin").unwrap().unwrap().id, old.id);
+        assert_eq!(pairing::load(&store, "account", "login", "origin").unwrap().remove(0).id, old.id);
         pairing::verified(&store, "login", "account").unwrap();
-        assert_eq!(pairing::load(&store, "login", "login", "origin").unwrap().unwrap().id, local.id);
+        assert!(pairing::load(&store, "login", "login", "origin").unwrap().is_empty());
+        assert!(
+            pairing::load(&store, "account", "login", "origin").unwrap().iter().any(|g| g.id == local.id)
+        );
         assert!(native.native.get(GRANT_KEY).unwrap().is_some());
     }
     #[test]
@@ -612,11 +642,14 @@ mod tests {
         drop(store);
         native.denied.store(false, Ordering::Relaxed);
         let store = MacProjectStore::new(root.path().into(), native.clone());
-        assert!(pairing::load(&store, "old-login", "old-login", "origin").unwrap().is_none());
+        assert!(pairing::load(&store, "old-login", "old-login", "origin").unwrap().is_empty());
         assert!(native.native.get(GRANT_KEY).unwrap().is_some());
         let chosen = grant("old-login", "new authorized folder", true);
         pairing::save(&store, &chosen).unwrap();
-        assert_eq!(pairing::load(&store, "old-login", "old-login", "origin").unwrap().unwrap().id, chosen.id);
+        assert_eq!(
+            pairing::load(&store, "old-login", "old-login", "origin").unwrap().remove(0).id,
+            chosen.id
+        );
     }
 
     #[test]
@@ -628,7 +661,7 @@ mod tests {
         fs::write(store.path(&format!("{GRANT}owner")), b"invalid record").unwrap();
         fs::create_dir(store.path(&format!("{ALIAS}login"))).unwrap();
         assert!(!pairing::disconnect(&store, "owner", "origin", Some("login")).unwrap());
-        assert!(pairing::load(&store, "owner", "login", "origin").unwrap().is_none());
+        assert!(pairing::load(&store, "owner", "login", "origin").unwrap().is_empty());
         use super::super::ProjectStorage;
         assert!(store.retired("owner").unwrap() && store.retired("login").unwrap());
     }

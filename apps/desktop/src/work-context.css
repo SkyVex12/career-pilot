@@ -25,28 +25,25 @@
   & .rd-building-face { fill:color-mix(in srgb,var(--accent) 22%,var(--surface)); }
   & .rd-building-tower .rd-building-glass { fill:var(--work-ink); stroke:none; }
   & .ui-empty:has(.rd-work-building) .ui-empty-title {
-    color:var(--text); font-size:var(--text-xl); line-height:var(--lh-xl); font-weight:630; letter-spacing:-.025em;
+    color:var(--text); font-size:var(--text-xl); line-height:var(--lh-xl); font-weight:var(--weight-heading); letter-spacing:-.015em;
   }
   & .work-personal-context { border-color:var(--work-rule); background:var(--work-paper); }
   & .work-personal-context > summary {
     display:flex; align-items:center; gap:9px; list-style:none; color:var(--text-2);
   }
   & .work-personal-context > summary::-webkit-details-marker { display:none; }
-  & .work-personal-context > summary > svg:first-child { color:var(--work-ink); }
   & .work-personal-context > summary > svg:last-child { margin-inline-start:auto; color:var(--text-3); }
   & .work-personal-context[open] > summary > svg:last-child { transform:rotate(180deg); }
   & .work-personal-context > summary:is(:hover,:focus-visible) { color:var(--text); }
 
   & .rd-work-head { display:flex; align-items:center; justify-content:space-between; gap:6px 12px; margin:0 0 9px; min-width:0; }
-  & .rd-work-company { display:flex; flex:1 1 auto; align-items:center; gap:10px; min-width:0; }
-  & .rd-work-company-mark { display:grid; place-items:center; width:40px; height:40px; flex:none; border-radius:10px; color:var(--work-ink); background:var(--accent-soft); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 18%,transparent); }
   & .rd-work-company-details { display:grid; flex:1 1 0; grid-template-columns:minmax(0,1fr); min-width:0; gap:2px; }
   & .rd-work-company-details .ui-select-wrap { display:block; width:fit-content; max-width:100%; min-width:0; margin-inline-start:-4px; }
   & .rd-work-company-details .ui-select {
     min-height:29px; width:100%; max-width:100%; height:auto;
     padding:2px 27px 2px 4px; border:1px solid transparent; box-shadow:none;
     border-radius:5px; background-color:transparent; background-position:right 6px center;
-    font-size:clamp(19px,calc(var(--text-xl) * 1.07),26px); line-height:1.18; letter-spacing:-.035em; font-weight:670; text-align:start;
+    font-size:clamp(19px,calc(var(--text-xl) * 1.07),26px); line-height:1.18; letter-spacing:var(--tracking-display); font-family:var(--font-display); font-weight:var(--weight-display); text-align:start;
   }
   & .rd-work-company-details .ui-select:is(:hover, [aria-expanded="true"]) { background-color:var(--work-tint); border-color:var(--border); }
   & .rd-work-role { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-2); font-size:var(--text-xs); line-height:1.35; }
@@ -66,14 +63,14 @@
   & .feature-work-log { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--work-gutter); align-items:start; }
   & .work-log-main { display:grid; grid-template-columns:minmax(0,1fr); min-width:0; grid-column:auto; gap:10px; align-self:start; }
   & .work-day { display:flex; align-items:center; flex-wrap:wrap; gap:4px; min-height:32px; }
-  & .work-day input[type="date"] { min-width:0; width:9.65em; min-height:32px; height:auto; padding:3px 6px; border-color:transparent; background-color:transparent; color:var(--text); font-size:var(--text-md); font-weight:650; letter-spacing:-.02em; font-variant-numeric:tabular-nums; }
+  & .work-day input[type="date"] { min-width:0; width:9.65em; min-height:32px; height:auto; padding:3px 6px; border-color:transparent; background-color:transparent; color:var(--text); font-size:var(--text-md); font-weight:var(--weight-heading); letter-spacing:-.015em; font-variant-numeric:tabular-nums; }
   & .work-day input[type="date"]:is(:hover,:focus-visible) { background-color:var(--work-tint); border-color:var(--border-strong); }
   & .work-day > .ui-icon-btn { width:27px; min-width:27px; height:27px; padding:3px; }
   & .work-day .ui-badge { flex:none; }
   & .rd-work-editor { min-width:0; background:var(--work-tint); border:1px solid var(--border-strong); border-radius:9px; }
   & .rd-work-editor:focus-within { border-color:var(--accent); }
   & .rd-work-editor > .ui-field { margin:0; padding:13px 13px 0; gap:4px; }
-  & .rd-work-editor .ui-field-label { font-size:var(--text-md); font-weight:620; color:var(--text); }
+  & .rd-work-editor .ui-field-label { font-size:var(--text-md); font-weight:var(--weight-heading); color:var(--text); }
   & .rd-work-editor textarea { width:100%; min-height:95px; padding:6px 0; border:0; box-shadow:none; border-radius:0; background:transparent; color:var(--text); font-size:var(--text-sm); line-height:1.55; }
   & .rd-work-editor textarea:focus-visible { outline:0; }
   & .rd-work-editor .work-log-toolbar { display:flex; align-items:center; gap:6px; padding:7px 10px; margin:5px 0 0; border-top:1px solid var(--border); }
@@ -84,12 +81,12 @@
   & .work-files li > .ui-symbol { flex:none; color:var(--text-3); }
   & .work-log-main > .ui-card { margin-top:4px; }
   & .work-log-past { min-width:0; grid-column:auto; padding:0; margin:0; border:0; border-radius:0; background:transparent; }
-  & .work-log-past > .ui-section-title { display:flex; align-items:center; gap:7px; min-height:32px; margin:0 0 8px; font-size:var(--text-sm); font-weight:620; color:var(--text-2); }
+  & .work-log-past > .ui-section-title { display:flex; align-items:center; gap:7px; min-height:32px; margin:0 0 8px; font-size:var(--text-sm); font-weight:var(--weight-heading); color:var(--text-2); }
   & .work-log-past .ui-list { display:grid; gap:3px; padding:0; border:0; box-shadow:none; border-radius:0; background:transparent; }
   & .work-log-past .ui-row { padding:0; border:0; border-radius:5px; background:transparent; }
   & .work-log-past .ui-row-hit { display:flex; flex-direction:column; align-items:stretch; gap:4px; padding:9px 10px; border-inline-start:2px solid transparent; border-radius:5px; }
   & .work-log-past .is-selected .ui-row-hit { background:var(--work-active); border-inline-start-color:var(--accent); }
-  & .work-log-past .ui-row-title { font-size:var(--text-sm); font-weight:620; line-height:1.25; }
+  & .work-log-past .ui-row-title { font-size:var(--text-sm); font-weight:var(--weight-heading); line-height:1.25; }
   & .work-log-past .ui-row-meta { font-size:var(--text-xs); line-height:1.35; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   & .work-log-past .ui-badge { align-self:flex-start; }
   & .work-log-past .ui-row-trailing { align-self:flex-start; }
@@ -119,7 +116,6 @@
   #root .desktop-workspace[data-design="workspace"][data-page="work"] .work-workspace .rd-work-head { margin-bottom:7px; }
 }
 @container work-context (max-width:420px) {
-  #root .desktop-workspace[data-design="workspace"][data-page="work"] .work-workspace .rd-work-company-mark { display:none; }
   #root .desktop-workspace[data-page="work"] .rd-work-role { line-height:1.3; }
   #root .desktop-workspace[data-page="work"] .rd-work-head { gap:4px; }
   #root .desktop-workspace[data-design="workspace"][data-page="work"] .work-workspace .rd-work-tablist { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; }
@@ -218,8 +214,7 @@
 .rd-file-question > summary::-webkit-details-marker, .rd-file-sections > summary::-webkit-details-marker { display: none; }
 .rd-file-question[open] > summary .ui-symbol:last-child, .rd-file-sections[open] > summary .ui-symbol:last-child { transform: rotate(180deg); }
 .rd-file-question .work-company-question { padding: 8px 0; border: 0; background: transparent; }
-.rd-file-heading { display: flex; align-items: center; gap: 9px; overflow-wrap: anywhere; }
-.rd-file-heading .ui-symbol { flex: none; color: var(--accent); }
+.rd-file-heading { overflow-wrap: anywhere; }
 .rd-file-footer { width: 100%; flex-wrap: wrap; }
 .rd-file-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .rd-file-review { display: grid; gap: 12px; min-width: 0; }

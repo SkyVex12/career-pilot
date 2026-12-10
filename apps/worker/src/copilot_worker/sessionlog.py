@@ -836,10 +836,6 @@ def render_outputs(
                 f"{names['Better']}: {q.get('better_answer', '')}"
             )
         out["feedback"] = "\n\n".join(p for p in parts if p)
-        email = as_dict(data.get("follow_up_email"))
-        out["follow_up_email"] = (
-            f"{names['Subject']}: {email.get('subject', '')}\n\n{email.get('body', '')}"
-        )
     elif mode == "standup":
         commitments = [
             f"{c.get('text', '')}"

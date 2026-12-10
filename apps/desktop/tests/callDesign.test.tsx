@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { CallScreen, type CallProps } from "../src/CallScreen";
+import { GuestPicker } from "../src/GuestPicker";
 import { WalletProvider } from "../src/Wallet";
 import { GuestInvites } from "../src/seats";
 import { GuestInvitationProvider } from "../src/GuestInvitations";
@@ -46,6 +47,22 @@ async function chooseGuest(email: string) {
 
 describe("the Call setup design", () => {
 
+  it("offers only applications deliberately set up for real interviews", async () => {
+    routes();
+    const browsed = { ...app("viewed", "Birch", "Designer"), session_setup_eligible: false };
+    const configured = { ...role, session_setup_eligible: true };
+    ipc.api("GET", /^\/applications$/, () => ({ applications: [browsed, configured] }));
+    ipc.api("GET", /^\/interviews$/, () => ({ interviews: [] }));
+    render(tree());
+    const picker = await screen.findByRole("combobox", { name: "Application" });
+    await waitFor(() => expect(picker).toHaveValue("Northwind · Backend"));
+    await userEvent.click(picker);
+    expect(screen.getByRole("option", { name: /Northwind.*Backend/ })).toBeVisible();
+    expect(screen.queryByRole("option", { name: /Birch/ })).toBeNull();
+    expect(screen.getByRole("option", { name: /General interview/ })).toBeVisible();
+    expect(ipc.apiCalls("PATCH")).toEqual([]);
+  });
+
   it("prepares only the deliberately selected application and keeps preparation errors quiet", async () => {
     routes();
     const workspace = { accountScope: "account-one", profile: "delegate" };
@@ -61,7 +78,7 @@ describe("the Call setup design", () => {
     await userEvent.click(screen.getByRole("combobox", { name: "Application" }));
     await userEvent.click(screen.getByRole("option", { name: "Lumen · Design" }));
     await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
-      { method: "PATCH", path: "/applications/a2", body: { prepare_for_session: true } },
+      { method: "PATCH", path: "/applications/a2", body: { prepare_for_session: true, preparation_context: "real" } },
     ]));
     expect(ipc.calls.find(call => call.args.method === "PATCH")?.args.workspaceScope).toEqual(workspace);
     expect(screen.queryByText(/Background preparation unavailable/)).toBeNull();
@@ -77,7 +94,7 @@ describe("the Call setup design", () => {
     expect(ipc.apiCalls("PATCH")).toEqual([]);
     view.rerender(tree({ active: true, preset }));
     await waitFor(() => expect(ipc.apiCalls("PATCH")).toEqual([
-      { method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true } },
+      { method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true, preparation_context: "real" } },
     ]));
     view.rerender(tree({ active: false, preset }));
     view.rerender(tree({ active: true, preset }));
@@ -117,6 +134,11 @@ describe("the Call setup design", () => {
     routes();
     render(tree());
     await screen.findByText("We build routing.");
+    for (const name of ["Session context", "Audio setup"]) {
+      expect(screen.getByRole("heading", { name }).children).toHaveLength(0);
+    }
+    const preferences = screen.getByText("Session preferences", { selector: "summary strong" }).closest("summary")!;
+    expect([...preferences.querySelectorAll("svg")].map(icon => icon.dataset.icon)).toEqual(["chevronDown"]);
     const types = screen.getByRole("radiogroup", { name: "Session type" });
     const interview = within(types).getByRole("radio", { name: "Interview" });
     const work = within(types).getByRole("radio", { name: "Work" });
@@ -176,7 +198,9 @@ describe("the Call setup design", () => {
     ipc.handle("live_status", () => ({ running: true, captures_audio: true, levels: null }));
     const onSettingsSaved = vi.fn();
     render(tree({ session: { ...initial, running: true, sessionId: "s1" }, onSettingsSaved }));
-    await userEvent.click(screen.getByRole("button", { name: "Audio settings" }));
+    const toggle = screen.getByRole("button", { name: "Audio settings" });
+    expect([...toggle.querySelectorAll("svg")].map(icon => icon.dataset.icon)).toEqual(["chevronDown"]);
+    await userEvent.click(toggle);
     const output = screen.getByRole("combobox", { name: "Session audio from" });
     await waitFor(() => expect(output).toBeEnabled());
     outputs = [{ id: "headset", name: "USB headset" }];
@@ -392,7 +416,7 @@ describe("the Call setup design", () => {
     const view = render(tree());
     await screen.findByText("We build routing.");
     const picker = await chooseGuest("dana@example.com");
-    await userEvent.click(within(picker).getByRole("checkbox", { name: "Control my mouse and keyboard" }));
+    await userEvent.click(within(picker).getByRole("checkbox", { name: /Control my mouse and keyboard while I share a display/ }));
     expect(within(picker).getByRole("checkbox", { name: "View my shared screen" })).toBeChecked();
     await userEvent.keyboard("{Escape}");
     expect(recentGuests(scope)).toEqual([]);
@@ -402,7 +426,9 @@ describe("the Call setup design", () => {
     expect(ipc.apiCalls("POST")).toEqual([]);
     await act(async () => { finish(); });
     await waitFor(() => expect(ipc.apiCalls("POST")).toHaveLength(1));
-    expect(ipc.apiCalls("POST")[0]).toEqual({ method: "POST", path: "/sessions/s1/seats", body: { email: "dana@example.com", capabilities: ["view", "note", "voice", "device.view", "device.control"] } });
+    expect(ipc.apiCalls("POST")[0]).toEqual({ method: "POST", path: "/sessions/s1/seats", body: {
+      email: "dana@example.com", capabilities: ["view", "note", "voice", "device.view", "device.control"], control_on_share: true,
+    } });
     await waitFor(() => expect(recentGuests(scope)).toEqual([{ email: "dana@example.com" }]));
     view.rerender(tree({ session: { ...initial, running: true, sessionId: "s1" } }));
     expect(ipc.apiCalls("POST")).toHaveLength(1);
@@ -476,6 +502,20 @@ describe("the Call setup design", () => {
     }
   });
 
+  it("keeps an older saved invitation by request until the host explicitly grants control", async () => {
+    const guest = { name: "Dana Singh", email: "dana@example.com", screen: true, control: true };
+    const change = vi.fn();
+    render(<GuestPicker scope={scope} selected={[guest]} onChange={change} />);
+    await userEvent.click(screen.getByRole("button", { name: /Change assistants/ }));
+    const picker = within(screen.getByRole("dialog", { name: "Add assistants" }));
+    const grant = picker.getByRole("checkbox", { name: /Control my mouse and keyboard/ });
+    expect(grant).not.toBeChecked();
+    expect(picker.getByText(/after you approve a request/)).toBeVisible();
+    expect(change).not.toHaveBeenCalled();
+    await userEvent.click(grant);
+    expect(change).toHaveBeenCalledWith([{ ...guest, control_on_share: true }]);
+  });
+
   it("retains selected guests, caps the picker at two, and clears control when screen is removed", async () => {
     routes();
     rememberGuest(scope, { email: "dana@example.com", name: "Dana Singh" });
@@ -488,7 +528,7 @@ describe("the Call setup design", () => {
     await userEvent.click(within(picker).getByRole("checkbox", { name: /Dana Singh/ }));
     await userEvent.click(within(picker).getByRole("checkbox", { name: /Control my mouse/ }));
     await userEvent.click(within(picker).getByRole("checkbox", { name: "View my shared screen" }));
-    expect(within(picker).getByRole("checkbox", { name: "Control my mouse and keyboard" })).not.toBeChecked();
+    expect(within(picker).getByRole("checkbox", { name: /Control my mouse and keyboard/ })).not.toBeChecked();
     await userEvent.click(within(picker).getByRole("checkbox", { name: /Lee Park/ }));
     expect(within(picker).getByRole("checkbox", { name: /Sam Jones/ })).toBeDisabled();
     await userEvent.keyboard("{Escape}");

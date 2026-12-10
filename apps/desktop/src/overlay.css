@@ -99,7 +99,7 @@ html[data-window="overlay"] #root {
 }
 .ov-head .ui-icon-btn[aria-pressed="true"],
 .ov-head .ui-icon-btn[aria-expanded="true"] {
-  background: rgb(255 155 130 / 0.16);
+  background: color-mix(in srgb, var(--ov-fast) 16%, transparent);
   color: var(--ov-fast);
 }
 .ov-text-size {
@@ -160,7 +160,7 @@ html[data-window="overlay"] #root {
   font-weight: 600;
 }
 .ov-pill-me {
-  background: rgb(255 155 130 / 0.18);
+  background: color-mix(in srgb, var(--ov-fast) 18%, transparent);
   color: var(--ov-fast);
 }
 
@@ -458,7 +458,7 @@ html[data-window="overlay"] #root {
 .pass-deep {
   margin-top: var(--space-4);
   padding-left: var(--space-4);
-  border-left: 2px solid rgb(212 213 214 / 0.45);
+  border-left: 2px solid color-mix(in srgb, var(--ov-text-2) 45%, transparent);
 }
 .pass-fast.is-held {
   /* Held for three lines of talking points while they are written. */
@@ -582,7 +582,7 @@ html[data-window="overlay"] #root {
 }
 .ov-get-deep {
   padding: var(--space-1) var(--space-3);
-  border: 1px solid rgb(212 213 214 / 0.5);
+  border: 1px solid color-mix(in srgb, var(--ov-text-2) 50%, transparent);
   border-radius: var(--radius-md);
   background: transparent;
   color: var(--ov-deep);
@@ -592,7 +592,7 @@ html[data-window="overlay"] #root {
   cursor: pointer;
 }
 .ov-get-deep:hover {
-  background: rgb(212 213 214 / 0.12);
+  background: color-mix(in srgb, var(--ov-text-2) 12%, transparent);
 }
 .refs {
   min-width: 0;
@@ -776,9 +776,9 @@ html[data-window="overlay"] #root {
   align-self: flex-start;
   max-width: 92%;
   padding: var(--space-2) var(--space-4);
-  border: 1px dashed rgb(212 213 214 / 0.55);
+  border: 1px dashed color-mix(in srgb, var(--ov-text-2) 55%, transparent);
   border-radius: var(--radius-md);
-  background: rgb(212 213 214 / 0.08);
+  background: color-mix(in srgb, var(--ov-text-2) 8%, transparent);
 }
 .ov-note-from {
   margin: 0;
@@ -798,7 +798,7 @@ html[data-window="overlay"] #root {
 }
 .ov-note-ask {
   padding: var(--space-1) var(--space-3);
-  border: 1px solid rgb(212 213 214 / 0.55);
+  border: 1px solid color-mix(in srgb, var(--ov-text-2) 55%, transparent);
   border-radius: var(--radius-md);
   background: transparent;
   color: var(--ov-deep);
@@ -821,8 +821,8 @@ html[data-window="overlay"] #root {
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-2) var(--space-4);
-  background: rgb(255 155 130 / 0.12);
-  border-bottom: 1px solid rgb(255 155 130 / 0.35);
+  background: color-mix(in srgb, var(--ov-fast) 12%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--ov-fast) 35%, transparent);
   color: var(--ov-text);
   font-size: 13px;
 }
@@ -839,7 +839,7 @@ html[data-window="overlay"] #root {
 /* Guest seats' voice: the host's mute in the header, the guest's Talk. */
 .ov-voice-mute {
   padding: 0 var(--space-3);
-  border: 1px solid rgb(255 155 130 / 0.4);
+  border: 1px solid color-mix(in srgb, var(--ov-fast) 40%, transparent);
   border-radius: 999px;
   background: transparent;
   color: var(--ov-fast);
@@ -905,8 +905,8 @@ html[data-window="overlay"] #root {
   color: var(--ov-bad);
 }
 .ov-screen-chip.is-ask {
-  border-color: rgb(255 155 130 / 0.6);
-  background: rgb(255 155 130 / 0.12);
+  border-color: color-mix(in srgb, var(--ov-fast) 60%, transparent);
+  background: color-mix(in srgb, var(--ov-fast) 12%, transparent);
   color: var(--ov-fast);
 }
 
@@ -1141,21 +1141,6 @@ html[data-window="overlay"] #root {
   object-fit: contain;
 }
 /* Approved compact desktop overlay. Content scrolls inside a stable native frame. */
-.ov, .ov-menu {
-  color-scheme: inherit;
-  --ov-panel: var(--surface-rgb);
-  --ov-text: var(--text);
-  --ov-text-2: var(--text-2);
-  --ov-text-3: var(--text-3);
-  --ov-line: var(--border);
-  --ov-raise: var(--surface-2);
-  --ov-fast: var(--accent);
-  --ov-deep: var(--text);
-  --ov-live: var(--success);
-  --ov-warn: var(--warning);
-  --ov-bad: var(--danger);
-  --focus: var(--accent);
-}
 .ov { border: 1px solid var(--ov-line); border-radius: 8px; overflow: hidden; background: rgb(var(--ov-panel) / var(--ov-alpha)); }
 .ov-head { min-height: 40px; flex: none; gap: 8px; padding: 4px 12px; }
 /* Status, call tools, and window actions share one compact row. */
@@ -1362,4 +1347,61 @@ html[data-window="overlay"] .ov :is(.ov-empty, .mock-transcript-empty) {
 .ov-body[data-answer-highlight]:not([data-answer-highlight="theme"]) ::selection {
   color: var(--reading-on-highlight);
   background: var(--reading-highlight);
+}
+
+.ov-interviewer-source { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--ov-line); }
+.ov-interviewer-source > button { justify-self: start; }
+.ov-reading-trigger .ui-btn-label { display: inline-flex; align-items: center; gap: 5px; }
+.ov-reading-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ov-text-2); }
+.ov-reading-dot.is-on { background: var(--accent); }
+.ov-menu.ov-reading-menu { display: flex; flex-direction: column; gap: 0; width: 286px; padding: 0; overflow: hidden; }
+.ov-reading-settings { display: grid; gap: 10px; min-height: 0; padding: var(--space-4); overflow-y: auto; }
+.ov-reading-menu .ui-switch-row { align-items: flex-start; }
+.ov-reading-menu .ui-switch-label, .ov-reading-speed label, .ov-reading-voice { font-weight: 600; }
+.ov-reading-menu .ui-field-hint { margin-top: 3px; }
+.ov-reading-speed { display: grid; gap: 5px; padding-block: 9px; border-block: 1px solid var(--ov-line); }
+.ov-reading-speed label, .ov-reading-ends { display: flex; justify-content: space-between; gap: 4px; }
+.ov-reading-speed input { width: 100%; min-width: 0; margin: 0; accent-color: var(--accent); }
+.ov-reading-speed label span, .ov-reading-ends { color: var(--ov-text-2); font-weight: 400; }
+.ov-reading-ends { font-size: var(--text-xs); }
+.ov-reading-voice { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px; }
+.ov-reading-actions { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-3); border-top: 1px solid var(--ov-line); padding: var(--space-1) var(--space-3); }
+.ov-reading-actions .ui-btn { gap: var(--space-2); }
+html .ov-earbud-dialog.ui-confirm {
+  --guide-inset: var(--space-7);
+  width: min(332px, calc(100vw - 12px));
+  max-height: calc(100vh - 12px);
+  padding: var(--space-5) var(--guide-inset) 0;
+  overflow: hidden;
+}
+.ov-earbud-guide { display: grid; gap: var(--space-5); overflow-y: auto; }
+.ov-earbud-guide figure {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-4);
+  margin: 0;
+}
+.ov-earbud-guide img { display: block; width: 40px; height: 40px; }
+:root[data-theme="dark"] .ov-earbud-guide img { filter: brightness(2.35); }
+.ov-earbud-guide figcaption { display: grid; font-size: var(--text-sm); line-height: 1.4; }
+.ov-earbud-guide strong { color: var(--text); font-weight: 600; }
+.ov-earbud-guide span { color: var(--text-2); }
+html .ov-earbud-dialog.ui-confirm > .ui-dialog-foot {
+  flex: none;
+  flex-wrap: nowrap;
+  margin: 0 calc(0px - var(--guide-inset));
+  padding: var(--space-4) var(--guide-inset);
+}
+@media (max-width: 520px) { html .ov-earbud-dialog.ui-confirm { --guide-inset: var(--space-5); } }
+@media (max-width: 319px), (max-height: 260px) {
+  html .ov-earbud-dialog.ui-confirm { --guide-inset: var(--space-4); gap: var(--space-3); padding-top: var(--space-3); }
+  .ov-earbud-guide, .ov-earbud-guide figure { gap: var(--space-3); }
+  .ov-earbud-guide img { width: 30px; height: 30px; }
+  .ov-earbud-guide figcaption { font-size: var(--text-xs); line-height: 1.3; }
+  html .ov-earbud-dialog.ui-confirm > .ui-dialog-foot { padding-block: var(--space-1); }
+  .ov-earbud-dialog .ui-dialog-foot > .ui-btn { min-height: var(--control-h-sm); }
+}
+@container overlay (max-width: 420px) {
+  .ov-reading-trigger-text { display: none; }
 }

@@ -156,8 +156,6 @@ export function sessionDetail(id: string): SessionDetail {
       summary:
         "A 52-minute technical round with the Northwind platform team. They asked about the routing outage, Postgres partitioning and alert design. You covered the rollback order well; the alerting answer ran long.",
       feedback: "Strong: concrete numbers in the incident story. Work on: lead with the decision before the detail in design questions.",
-      follow_up_email:
-        "Hi Jordan,\n\nThanks for the conversation today. I enjoyed digging into the routing service and how you think about alert fatigue.\n\nBest,\nAlex",
     },
   };
 }

@@ -3,10 +3,10 @@
 use super::agent::{self, AgentQuestion, AgentSettings, HistoryEntry};
 use super::approvals::{ApprovalRequest, Decision, WorkApprovals};
 use super::usage::{Progress, Publisher, Usage};
-use super::{profile_reader, revision, validated_local};
+use super::{resolve_project_agent, revision, validated_local};
 use crate::AppState;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +27,8 @@ const PARENT_UNAVAILABLE: &str = "The previous answer is no longer available on 
 #[derive(Clone, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LocalOptions {
+    #[serde(default)]
+    agent_id: Option<String>,
     // Omitted inherits the pairing default. Explicit null selects the provider default.
     #[serde(default, deserialize_with = "explicit_choice")]
     model: Option<Option<String>>,
@@ -148,16 +150,21 @@ impl Drop for Record {
     }
 }
 
-struct Ledger {
-    epoch: u64,
-    records: VecDeque<Record>,
+struct ProjectQueue {
+    checks: watch::Sender<()>,
     gate: Arc<Semaphore>,
 }
 
-impl Default for Ledger {
+impl Default for ProjectQueue {
     fn default() -> Self {
-        Self { epoch: 0, records: VecDeque::new(), gate: Arc::new(Semaphore::new(1)) }
+        Self { checks: watch::channel(()).0, gate: Arc::new(Semaphore::new(1)) }
     }
+}
+
+#[derive(Default)]
+struct Ledger {
+    projects: HashMap<Uuid, ProjectQueue>,
+    records: VecDeque<Record>,
 }
 
 impl Ledger {
@@ -165,11 +172,29 @@ impl Ledger {
         self.records.iter().find(|record| record.binding == binding && record.state.borrow().id == id)
     }
 
+    fn project(&mut self, connector: Uuid) -> &ProjectQueue {
+        self.projects
+            .retain(|_, queue| queue.checks.receiver_count() > 0 || Arc::strong_count(&queue.gate) > 1);
+        self.projects.entry(connector).or_default()
+    }
+
+    // A disconnect closes only the permission checks in flight for the same grant.
+    fn watch_grant(&mut self, connector: Uuid) -> watch::Receiver<()> {
+        self.project(connector).checks.subscribe()
+    }
+
+    fn cancel_project(&mut self, connector: Uuid) {
+        if let Some(project) = self.projects.remove(&connector) {
+            project.gate.close();
+        }
+        self.records.retain(|record| record.binding.connector != connector);
+    }
+
     fn clear(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.gate.close();
+        for (_, project) in self.projects.drain() {
+            project.gate.close();
+        }
         self.records.clear();
-        self.gate = Arc::new(Semaphore::new(1));
     }
 
     fn start<F, Fut>(
@@ -262,7 +287,7 @@ impl Ledger {
         };
         let (send, state) = watch::channel(snapshot.clone());
         let decisions = send.clone();
-        let gate = self.gate.clone();
+        let gate = self.project(binding.connector).gate.clone();
         let deadline = Instant::now() + QUEUE_LIFETIME;
         let task = tokio::spawn(async move {
             let _interrupted = ActiveRun(send.clone());
@@ -387,6 +412,12 @@ pub(super) fn cancel(app: &AppHandle) {
     }
 }
 
+pub(super) fn cancel_project(app: &AppHandle, connector: Uuid) {
+    if let Some(jobs) = app.try_state::<LocalJobs>() {
+        jobs.0.lock().unwrap_or_else(|e| e.into_inner()).cancel_project(connector);
+    }
+}
+
 fn check_window(window: &WebviewWindow) -> Result<(), String> {
     if matches!(window.label(), "main" | "overlay") {
         Ok(())
@@ -410,19 +441,22 @@ pub(crate) async fn work_connector_local_ask(
 ) -> Result<LocalSnapshot, String> {
     check_window(&window)?;
     let expected = revision(&account, Some(&account_scope))?;
-    let epoch = jobs.0.lock().unwrap_or_else(|e| e.into_inner()).epoch;
-    let (grant, access) = validated_local(&app, &account, expected).await?;
-    if grant.id != connector_id {
-        return Err(CHANGED.into());
-    }
+    let permission = jobs.0.lock().unwrap_or_else(|e| e.into_inner()).watch_grant(connector_id);
+    let (grant, sources) = validated_local(&app, &account, expected, connector_id).await?;
     let options = options.unwrap_or_default();
-    let settings = options.settings(grant.settings);
-    settings.validate(grant.provider)?;
-    let profile = grant.agent_profile_id.unwrap_or_else(|| grant.provider.name().into());
+    let fallback = grant.agent_profile_id.as_deref().unwrap_or_else(|| grant.provider.name());
+    let settings = if grant.computer_owned && options.agent_id.as_deref().is_some_and(|id| id != fallback) {
+        options.settings(AgentSettings::default())
+    } else {
+        let settings = options.settings(grant.settings.clone());
+        settings.validate(grant.provider)?;
+        settings
+    };
+    let requested_agent = options.agent_id.clone();
     let binding = Binding { login_revision: expected, connector: connector_id };
     account.startup_credits.with_login(|active| {
         let mut ledger = jobs.0.lock().unwrap_or_else(|e| e.into_inner());
-        if ledger.epoch != epoch || active != Some(expected) {
+        if permission.has_changed().is_err() || active != Some(expected) {
             return Err(CHANGED.into());
         }
         ledger.start(
@@ -432,24 +466,30 @@ pub(crate) async fn work_connector_local_ask(
             options,
             settings,
             move |request, publish, approvals| async move {
-                let provider = grant.provider;
-                let (launch, behavior) = tokio::task::spawn_blocking(move || {
-                    profile_reader(app)(&profile, provider, grant.launch_pin.as_deref())
+                let (folder, profile) = tokio::task::spawn_blocking(move || {
+                    let profile = resolve_project_agent(&app, &grant, requested_agent.as_deref())?;
+                    Ok::<_, String>((grant.project_path, profile))
                 })
                 .await
                 .map_err(|_| "Couldn't read the registered project agent.")??;
-                super::workspace_tools::with_access(access, |sources| {
-                    agent::answer(
-                        provider,
-                        grant.project_path,
-                        request,
-                        publish,
-                        launch,
-                        behavior,
-                        sources,
-                        approvals,
-                    )
-                })
+                let approvals = approvals.for_registration(profile.launch_pin.as_deref());
+                super::workspace_tools::with_access(
+                    sources
+                        .channel(&super::source_key(&profile.id, profile.launch_pin.as_deref()))
+                        .subscribe(),
+                    |access| {
+                        agent::answer(
+                            profile.provider,
+                            folder,
+                            request,
+                            publish,
+                            profile.launch,
+                            profile.behavior,
+                            access,
+                            approvals,
+                        )
+                    },
+                )
                 .await
             },
         )
@@ -483,16 +523,18 @@ pub(crate) async fn work_connector_local_get(
     check_window(&window)?;
     let login_revision = revision(&account, Some(&account_scope))?;
     let binding = Binding { login_revision, connector: connector_id };
-    let (epoch, channel) = {
-        let ledger = jobs.0.lock().unwrap_or_else(|e| e.into_inner());
-        let record =
-            ledger.find(binding, question_id).ok_or("This local project question is no longer available.")?;
-        (ledger.epoch, record.state.clone())
+    let (permission, channel) = {
+        let mut ledger = jobs.0.lock().unwrap_or_else(|e| e.into_inner());
+        let channel = ledger
+            .find(binding, question_id)
+            .ok_or("This local project question is no longer available.")?
+            .state
+            .clone();
+        (ledger.watch_grant(connector_id), channel)
     };
     let result = get(channel, after).await?;
     account.startup_credits.with_login(|active| {
-        let ledger = jobs.0.lock().unwrap_or_else(|e| e.into_inner());
-        if ledger.epoch != epoch || active != Some(login_revision) {
+        if permission.has_changed().is_err() || active != Some(login_revision) {
             return Err(CHANGED.into());
         }
         Ok(result)

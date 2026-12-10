@@ -17,6 +17,7 @@ mod event_delivery;
 mod history;
 mod hotkeys;
 mod layout;
+mod live_audio;
 mod local_recording;
 #[cfg(target_os = "macos")]
 mod macos_window_menu;
@@ -146,6 +147,7 @@ struct AppState {
     engine: Mutex<Option<Arc<Engine>>>,
     /// Serialize live audio edits with each other and installation of a new session's capture.
     audio_preferences: Mutex<()>,
+    live_audio: Mutex<Option<Arc<live_audio::LiveAudio>>>,
     /// A guest seat on someone else's call (net/seat.rs); never at the same time as `engine`.
     seat: Mutex<Option<SeatHandle>>,
     history: Arc<Mutex<History>>,
@@ -209,6 +211,10 @@ struct OverlayHotkeys {
     click_through_off: String,
     opacity_up: String,
     opacity_down: String,
+    read_speed_down: String,
+    read_speed_up: String,
+    read_replay: String,
+    read_stop_continue: String,
 }
 
 #[derive(Default)]
@@ -260,7 +266,9 @@ impl AppState {
     /// the user last touched the app or ended a session.
     #[cfg_attr(not(feature = "release"), allow(dead_code))]
     fn activity(&self) -> Activity {
-        let session = self.engine.lock().unwrap().is_some() || self.gate.starting();
+        let session = self.engine.lock().unwrap().is_some()
+            || self.seat.lock().unwrap().is_some()
+            || self.gate.starting();
         Activity { session, ..*self.activity.lock().unwrap() }
     }
 
@@ -270,8 +278,11 @@ impl AppState {
         if shutdown::pending(&self.handle) {
             return false;
         }
-        let running = self.engine.lock().unwrap().is_some();
-        self.gate.claim_install(running)
+        // Keep both session slots locked until the gate is claimed. A start cannot publish
+        // its handle between observing idle state and beginning the install.
+        let engine = self.engine.lock().unwrap();
+        let seat = self.seat.lock().unwrap();
+        self.gate.claim_install(engine.is_some() || seat.is_some())
     }
 
     /// For start_session: refuse while an update installs, else mark a session as starting
@@ -1039,6 +1050,17 @@ fn check_request_scope(
     Ok(())
 }
 
+/// Support conversations have their own refresh cycle and do not change workspace data.
+fn is_workspace_mutation(method: &str, path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or(path);
+    !method.eq_ignore_ascii_case("GET")
+        && !(method.eq_ignore_ascii_case("POST")
+            && matches!(
+                route,
+                "/support/ask" | "/support/messages" | "/support/conversations" | "/support/typing"
+            ))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn api_call(
@@ -1052,6 +1074,7 @@ async fn api_call(
     wake: Option<bool>,
     account_scope: Option<String>,
     workspace_scope: Option<WorkspaceRequestScope>,
+    support_progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Res<Value> {
     // The Session screen polls the live calls every ten seconds, and the invites to someone
     // else's call (guest seats); that alone does not keep or start the VM (copilotctl idle
@@ -1064,6 +1087,12 @@ async fn api_call(
         api_error(&app, error)
     };
     let is_read = method.eq_ignore_ascii_case("GET");
+    if support_progress.is_some()
+        && (workspace_scope.is_none() || path != "/support/messages" || method != "POST" || body.is_none())
+    {
+        return Err("Chat progress requires an authenticated support message.".into());
+    }
+    let mutates = is_workspace_mutation(&method, &path);
     let wake = wake.unwrap_or(!(is_read && (path == "/sessions/live" || path == "/seats")));
     // Screen grants always use the current call and bypass cached responses.
     if copilot_client::screen_return::is_grant_request(&path) {
@@ -1100,11 +1129,21 @@ async fn api_call(
         check()?;
         let client = state.api(&app, wake).await?.with_profile(profile.flatten().map(str::to_owned));
         check()?;
-        let profile_write = workspace_scope.is_some() && !is_read;
+        let profile_write = workspace_scope.is_some() && mutates;
         if profile_write {
             state.data_cache.invalidate(&path);
         }
-        let result = client.call(&method, &path, body.as_ref()).await;
+        let result = if let (Some(progress), Some(turn)) = (support_progress, body.as_ref()) {
+            let progress = progress.channel_on::<_, Value>(window.as_ref().clone());
+            client
+                .support_message(turn, |event| {
+                    check().map_err(ApiError::Invalid)?;
+                    progress.send(event).map_err(|_| ApiError::Invalid("Chat closed.".into()))
+                })
+                .await
+        } else {
+            client.call(&method, &path, body.as_ref()).await
+        };
         if profile_write {
             state.data_cache.invalidate(&path);
         }
@@ -1122,10 +1161,14 @@ async fn api_call(
         return result.map_err(failure);
     }
     if !is_read {
-        state.data_cache.invalidate(&path);
+        if mutates {
+            state.data_cache.invalidate(&path);
+        }
         let result = state.api(&app, wake).await?.call(&method, &path, body.as_ref()).await;
-        state.data_cache.invalidate(&path);
-        let _ = app.emit("copilot://data-changed", &path);
+        if mutates {
+            state.data_cache.invalidate(&path);
+            let _ = app.emit("copilot://data-changed", &path);
+        }
         return result.map_err(failure);
     }
     let context = state.data_cache.context();
@@ -1668,6 +1711,9 @@ async fn end_live_session(
         .clone()
         .filter(|_| state.settings.lock().unwrap().last_session_id == Some(session_id));
     if let Some(engine) = mine {
+        if let Ok(audio) = live_audio::current(&state) {
+            audio.end_session(session_id);
+        }
         engine.request_end(true).await;
         return Ok(format!("ending session {session_id}"));
     }
@@ -1694,6 +1740,7 @@ fn session_audio_source(
     output: Option<String>,
     no_call: bool,
     microphone_only: bool,
+    isolation: copilot_client::audio::isolation::Isolation,
 ) -> Res<Box<dyn AudioSource>> {
     if microphone_only && no_call {
         return Err("Microphone capture requires a call with audio.".into());
@@ -1701,7 +1748,7 @@ fn session_audio_source(
     if no_call {
         return Ok(Box::new(SilentSource));
     }
-    let mut source = DeviceSource::new(mic, output);
+    let mut source = DeviceSource::live(mic, output, None, isolation);
     if microphone_only {
         if !cfg!(target_os = "macos") {
             return Err("Microphone-only sessions are available on macOS.".into());
@@ -1774,9 +1821,13 @@ async fn launch(
         },
     );
     config.adopt = adopt;
+    let isolation = copilot_client::audio::isolation::Isolation::default();
+    let audio =
+        Arc::new(live_audio::LiveAudio::new(!request.no_call && !request.microphone_only, isolation.clone()));
     #[cfg(windows)]
     let feedback = Mutex::new(session_feedback::Session::default());
     let sink = {
+        let audio = audio.clone();
         let app = app.clone();
         let history = state.history.clone();
         let delivery = state.event_delivery.clone();
@@ -1799,11 +1850,13 @@ async fn launch(
             }
             if let UiEvent::Connection { state: ConnectionState::Live { session_id, .. } } = &event {
                 let sid = *session_id;
+                audio.bind(sid);
                 app.state::<AppState>().data_cache.invalidate(&format!("/sessions/{sid}"));
                 let _ = app.emit("copilot://data-changed", format!("/sessions/{sid}"));
                 app.state::<AppState>().update_settings(|s| s.last_session_id = Some(sid));
             }
             if matches!(&event, UiEvent::Stopped { .. }) {
+                audio.end();
                 let state = app.state::<AppState>();
                 let sid = state.settings.lock().unwrap().last_session_id;
                 if let Some(sid) = sid {
@@ -1830,15 +1883,18 @@ async fn launch(
                 settings.output_device.clone(),
                 request.no_call,
                 request.microphone_only,
+                isolation,
             )?;
             (source, audio_preferences::echo_canceller(settings.echo_cancellation))
         };
         let parts = AudioParts { source, aec, them_vad, me_vad };
         let engine = Engine::start(config, tokens, parts, sink).map_err(|e| e.to_string())?;
+        *state.live_audio.lock().unwrap() = Some(audio.clone());
         *state.engine.lock().unwrap() = Some(engine.clone());
         engine
     };
 
+    audio.clone().monitor(app.clone(), Arc::downgrade(&engine));
     let showing = engine.clone();
     let show_app = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
@@ -1860,6 +1916,7 @@ async fn launch(
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
         engine.finish().await;
+        audio.end();
         let finished_current = {
             let state = app2.state::<AppState>();
             let finished_current = {
@@ -1897,6 +1954,9 @@ async fn launch(
 /// the transcript only.
 #[tauri::command]
 async fn end_session(state: State<'_, AppState>, summarize: Option<bool>) -> Res<()> {
+    if let Ok(audio) = live_audio::current(&state) {
+        audio.end();
+    }
     state.engine()?.request_end(summarize.unwrap_or(true)).await;
     Ok(())
 }
@@ -2234,6 +2294,7 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
     if state.engine.lock().unwrap().is_some() {
         return Err("End your session before joining someone else's.".into());
     }
+    let _starting = state.begin_start()?;
     let notification_lease = session_notifications::SessionLease::begin(&app).await;
     if let Some(old) = state.seat.lock().unwrap().take() {
         old.leave();
@@ -2267,7 +2328,8 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
         let state = app2.state::<AppState>();
         {
             let mut slot = state.seat.lock().unwrap();
-            if slot.as_ref().is_some_and(|s| s.seat_id == handle.seat_id) {
+            if slot.as_ref().is_some_and(|s| s.same_connection(&handle)) {
+                state.activity.lock().unwrap().last_session_end = Some(state.clock());
                 *slot = None;
             }
         }
@@ -2283,13 +2345,15 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
 /// Stop watching: the seat stays this account's until the host removes it or the call ends.
 /// The overlay goes away with the call it showed.
 #[tauri::command]
-fn seat_leave(app: AppHandle, state: State<'_, AppState>) {
-    if let Some(seat) = state.seat.lock().unwrap().take() {
-        seat.leave();
-    }
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.hide();
-    }
+async fn seat_leave(app: AppHandle, state: State<'_, AppState>, seat_id: Uuid) -> Res<()> {
+    let Some(seat) = state.seat.lock().unwrap().take_if(|seat| seat.seat_id == seat_id) else {
+        return Ok(());
+    };
+    state.activity.lock().unwrap().last_session_end = Some(state.clock());
+    seat.leave();
+    // Mute the assistant's private LiveKit room even if a hidden webview hasn't repainted yet.
+    let _ = app.emit("voice:cmd", serde_json::json!({ "cmd": "guest_off" }));
+    open_main_call(app).await
 }
 
 /// A note for the host of the call this app watches; returns its id (its result names it).
@@ -2364,7 +2428,7 @@ fn note_activity(app: AppHandle, state: State<'_, AppState>) {
 fn check_updates(app: AppHandle) -> Res<()> {
     #[cfg(feature = "release")]
     {
-        app.state::<release::updater::Updates>().ask();
+        app.state::<release::updater::Updates>().ask(&app);
         Ok(())
     }
     #[cfg(not(feature = "release"))]
@@ -2444,14 +2508,54 @@ fn register_hotkeys(app: &AppHandle) {
     let _ = gs.unregister_all();
     let state = app.state::<AppState>();
     let to_reg = hotkeys::to_register(&state.settings.lock().unwrap());
+    let reading = live_audio::current(&state).is_ok_and(|audio| audio.uses_reading_hotkeys());
     let mut registered = Vec::new();
     for (shortcut, action) in to_reg {
+        if action.is_reading() && !reading {
+            continue;
+        }
         match gs.register(shortcut) {
             Ok(()) => registered.push((shortcut, action)),
             Err(e) => tracing::warn!("hotkey for {action:?} not registered: {e}"),
         }
     }
     *state.overlay.shortcuts.lock().unwrap() = registered;
+}
+
+/// Only reserve narration keys while reading is enabled. Other shortcuts and
+/// click-through remain available when the reader arms, disarms or loses its device.
+fn sync_reading_hotkeys(app: &AppHandle) -> Res<()> {
+    let state = app.state::<AppState>();
+    let enabled = live_audio::current(&state).is_ok_and(|audio| audio.uses_reading_hotkeys());
+    let desired: Vec<_> = hotkeys::to_register(&state.settings.lock().unwrap())
+        .into_iter()
+        .filter(|(_, action)| enabled && action.is_reading())
+        .collect();
+    let existing = state.overlay.shortcuts.lock().unwrap().clone();
+    let gs = app.global_shortcut();
+    let mut unavailable = Vec::new();
+    for &(key, action) in &existing {
+        if action.is_reading() && !desired.contains(&(key, action)) && gs.unregister(key).is_ok() {
+            state.overlay.shortcuts.lock().unwrap().retain(|&(bound, _)| bound != key);
+        }
+    }
+    for (key, action) in desired {
+        if existing.iter().any(|(bound, _)| *bound == key) {
+            continue;
+        }
+        match gs.register(key) {
+            Ok(()) => state.overlay.shortcuts.lock().unwrap().push((key, action)),
+            Err(error) => {
+                tracing::warn!("hotkey for {action:?} not registered: {error}");
+                unavailable.push(key.to_string());
+            }
+        }
+    }
+    if unavailable.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} is unavailable. Choose another key in Settings → Shortcuts.", unavailable.join(", ")))
+    }
 }
 
 /// Run the action a hotkey is bound to. Keeps the overlay comfort actions off the force-
@@ -2479,6 +2583,9 @@ fn dispatch(app: &AppHandle, action: Action) {
             if let Err(error) = apply_click_through(app, false) {
                 tracing::warn!("workspace click-through recovery: {error}");
             }
+        }
+        Action::ReadSpeedDown | Action::ReadSpeedUp | Action::ReadReplay | Action::ReadStopContinue => {
+            let _ = app.emit_to("overlay", "copilot://reading-hotkey", action);
         }
         Action::OpacityUp => nudge_opacity(app, 1),
         Action::OpacityDown => nudge_opacity(app, -1),
@@ -2591,6 +2698,10 @@ fn build_prefs(app: &AppHandle, compact: bool) -> OverlayPrefs {
                 click_through_off: hotkeys::click_through_off(&s),
                 opacity_up: s.opacity_up_hotkey.trim().to_string(),
                 opacity_down: s.opacity_down_hotkey.trim().to_string(),
+                read_speed_down: s.read_speed_down_hotkey.trim().to_string(),
+                read_speed_up: s.read_speed_up_hotkey.trim().to_string(),
+                read_replay: s.read_replay_hotkey.trim().to_string(),
+                read_stop_continue: s.read_stop_continue_hotkey.trim().to_string(),
             },
         )
     };
@@ -2864,6 +2975,10 @@ pub fn run() {
                 return;
             }
             compact_window::on_window_event(window, event);
+            #[cfg(feature = "release")]
+            if matches!(window.label(), "main" | "overlay") && matches!(event, WindowEvent::Focused(true)) {
+                release::updater::foreground(window.app_handle());
+            }
             if window.label() == "main" && matches!(event, WindowEvent::Focused(true)) {
                 work_connector::resumed(window.app_handle());
             }
@@ -2991,6 +3106,7 @@ pub fn run() {
                 pending_revocations: Default::default(),
                 engine: Mutex::new(None),
                 audio_preferences: Mutex::new(()),
+                live_audio: Mutex::new(None),
                 seat: Mutex::new(None),
                 history: Arc::new(Mutex::new(History::default())),
                 event_delivery: Arc::new(OrderedDelivery::default()),
@@ -3009,6 +3125,8 @@ pub fn run() {
             #[cfg(not(feature = "release"))]
             let _ = (updated, journal);
             app.manage(shutdown::QuitState::default());
+            #[cfg(feature = "release")]
+            release::updater::start(app.handle());
             app.manage(session_notifications::QuietState::default());
             work_connector::restore(app.handle().clone());
             background::setup(app.handle())?;
@@ -3114,15 +3232,15 @@ pub fn run() {
             if let Err(e) = program_name::install(&name) {
                 tracing::warn!("task manager name: {e}");
             }
-            #[cfg(feature = "release")]
-            release::updater::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             support_reports::record_ui_diagnostic,
             support_reports::send_support_report,
             work_connector::work_connector_status,
+            work_connector::work_connector_statuses,
             work_connector::work_connector_local,
+            work_connector::work_connector_locals,
             work_connector::direct::work_connector_local_ask,
             work_connector::direct::work_connector_local_get,
             work_connector::direct::work_connector_local_decide,
@@ -3138,9 +3256,11 @@ pub fn run() {
             agent_mcp::agent_mcp_list,
             agent_mcp::agent_mcp_save,
             work_connector::work_connector_choose_project,
+            work_connector::work_connector_open_project_folder,
             work_connector::work_connector_enable,
             work_connector::work_connector_update_settings,
             work_connector::work_connector_set_access,
+            work_connector::work_connector_allow_agent_switching,
             work_connector::work_connector_disable,
             open_xruby_website,
             open_calendar_authorization,
@@ -3179,6 +3299,17 @@ pub fn run() {
             get_settings,
             save_settings,
             audio_preferences::set_audio_preference,
+            live_audio::live_audio_status,
+            live_audio::live_meeting_apps,
+            live_audio::set_live_meeting_app,
+            live_audio::control_live_answer,
+            live_audio::set_reading_hotkeys,
+            live_audio::live_narration_voices,
+            live_audio::speak_live_answer,
+            live_audio::stop_live_answer,
+            live_audio::open_helper_audio,
+            live_audio::helper_audio_chunk,
+            live_audio::close_helper_audio,
             stealth::capture_exclusion_status,
             list_devices,
             get_audio_permissions,
@@ -3350,13 +3481,30 @@ mod tests {
             assert_eq!((start.microphone_only, open.microphone_only), (enabled, enabled));
             assert!(!start.no_call && !open.no_call);
         }
-        assert!(session_audio_source(None, None, true, true).is_err());
-        assert!(!session_audio_source(None, None, false, false).unwrap().microphone_only());
-        let requested = session_audio_source(None, None, false, true);
+        assert!(session_audio_source(None, None, true, true, Default::default()).is_err());
+        assert!(
+            !session_audio_source(None, None, false, false, Default::default()).unwrap().microphone_only()
+        );
+        let requested = session_audio_source(None, None, false, true, Default::default());
         #[cfg(target_os = "macos")]
         assert!(requested.unwrap().microphone_only());
         #[cfg(not(target_os = "macos"))]
         assert!(requested.is_err());
+    }
+
+    #[test]
+    fn support_questions_leave_workspace_data_untouched() {
+        use super::is_workspace_mutation;
+
+        assert!(!is_workspace_mutation("POST", "/support/ask"));
+        assert!(!is_workspace_mutation("post", "/support/ask?lang=en"));
+        for route in ["/support/messages", "/support/conversations", "/support/typing"] {
+            assert!(!is_workspace_mutation("POST", route));
+        }
+        assert!(!is_workspace_mutation("GET", "/applications"));
+        assert!(is_workspace_mutation("POST", "/applications"));
+        assert!(is_workspace_mutation("PATCH", "/applications/example"));
+        assert!(is_workspace_mutation("DELETE", "/applications/example"));
     }
 
     #[test]

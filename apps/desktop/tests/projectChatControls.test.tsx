@@ -6,6 +6,7 @@ import { chatFailure } from "../src/ProjectChatFailure";
 import { ProjectChatUsage, reportedLimits } from "../src/ProjectChatUsage";
 import { createProjectChat, type ChatTurn } from "../src/projectChatSession";
 import * as transport from "../src/workConnector";
+import { ipc } from "./ipc";
 import type { WorkConnector, WorkQuestion } from "../src/workConnector";
 
 vi.mock("../src/workConnector", async actual => ({
@@ -30,6 +31,7 @@ function Usage(props: Omit<ComponentProps<typeof ProjectChatUsage>, "open" | "on
 
 beforeEach(() => {
   vi.resetAllMocks();
+  ipc.handle("work_connector_locals", () => []);
   vi.mocked(transport.listWorkConnectors).mockResolvedValue([laptop]);
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); });

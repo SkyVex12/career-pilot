@@ -427,19 +427,44 @@ describe("Work", () => {
 // --- Settings ---------------------------------------------------------------------------------
 
 describe("Settings", () => {
-  it("opens this profile's recordings folder even after a History entry has been deleted", async () => {
-    ipc.handle("recording_open_folder", () => null);
-    wrap(<SettingsScreen view={settingsView({ ready: true })} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />);
-    await userEvent.click(screen.getByRole("button", { name: "Open recordings folder" }));
-    expect(ipc.calls.some(call => call.cmd === "recording_open_folder")).toBe(true);
+  it("keeps recording folder controls out of General settings", () => {
+    wrap(<SettingsScreen view={settingsView({ ready: true })} running={false} onSaved={() => {}} />);
+    expect(screen.queryByText("Local recordings")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Updates" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check now" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open recordings folder" })).not.toBeInTheDocument();
+  });
+
+  it("selects a preset, accepts a custom hex color, and restores focus after editing", async () => {
+    wrap(<SettingsScreen {...props()} />);
+    const accents = within(screen.getByRole("radiogroup", { name: "Accent color" }));
+    const blue = accents.getByRole("radio", { name: "Blue" });
+    await userEvent.click(blue);
+    expect(blue).toBeChecked();
+    const custom = screen.getByRole("button", { name: "Custom" });
+    await userEvent.click(custom);
+    const hex = screen.getByRole("textbox", { name: "Hex color" });
+    expect(hex).toHaveFocus();
+    fireEvent.change(hex, { target: { value: "invalid" } });
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+    fireEvent.change(hex, { target: { value: "#253" } });
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByText("#225533")).toBeVisible();
+    expect(blue).not.toBeChecked();
+    expect(custom).toHaveFocus();
+    await userEvent.click(custom);
+    fireEvent.change(screen.getByRole("textbox", { name: "Hex color" }), { target: { value: "#123456" } });
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByText("#225533")).toBeVisible();
+    expect(custom).toHaveFocus();
   });
 
   it("puts concise help beside setting titles and keeps the controls directly usable", async () => {
-    wrap(<SettingsScreen view={settingsView()} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />);
+    wrap(<SettingsScreen view={settingsView()} running={false} onSaved={() => {}} />);
     expect(screen.queryByRole("button", { name: /^(Details|Hide details)$/ })).not.toBeInTheDocument();
     const theme = screen.getByRole("button", { name: "About Theme" });
     await userEvent.hover(theme);
-    expect(screen.getByRole("tooltip")).toHaveTextContent("System follows Windows. The overlay stays dark.");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("System follows your device’s light or dark appearance.");
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "About Stealth mode" }));
@@ -453,8 +478,6 @@ describe("Settings", () => {
     view: settingsView(),
     running: false,
     onSaved: () => {},
-    update: { state: "none" } as const,
-    check: { busy: false, error: null, start: () => {} },
   });
 
   it("saves answer colors and contrast under General appearance", async () => {
@@ -1093,7 +1116,7 @@ describe("Call", () => {
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Application" })).toHaveValue("Northwind · Backend"));
     expect(ipc.apiCalls("PATCH")).toEqual([]);
     await userEvent.click(screen.getByRole("button", { name: "Start session" }));
-    expect(ipc.apiCalls("PATCH")).toEqual([{ method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true } }]);
+    expect(ipc.apiCalls("PATCH")).toEqual([{ method: "PATCH", path: "/applications/a1", body: { prepare_for_session: true, preparation_context: "real" } }]);
     const start = ipc.calls.find((c) => c.cmd === "start_session");
     expect(start?.args.request).toMatchObject({ mode: "interview", interview_id: null, job_id: "a1", store_transcript: true });
   });
@@ -1114,6 +1137,7 @@ describe("Call", () => {
 
   it("asks a connected project from the live session workspace without opening the overlay", async () => {
     callRoutes();
+    ipc.handle("work_connector_locals", () => []);
     ipc.handle("get_settings", () => settingsView({ account_scope: "scope-a" }));
     ipc.api("GET", /^\/work-connectors$/, () => ({ connectors: [
       { id: "laptop", label: "Office", project_label: "Orders", agent: "codex", online: true },
@@ -1211,7 +1235,7 @@ describe("accessibility", () => {
       ["Applications", <Applications />, () => screen.findByRole("group", { name: "Application board" })],
       ["Resumes", <Resumes />, () => screen.findByText("Northwind v2")],
       ["Work", <Work />, () => screen.findByRole("tab", { name: "Work log" })],
-      ["Settings", <SettingsScreen view={settingsView()} running={false} onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />, () => screen.findByRole("navigation", { name: "Settings sections" })],
+      ["Settings", <SettingsScreen view={settingsView()} running={false} onSaved={() => {}} />, () => screen.findByRole("navigation", { name: "Settings sections" })],
     ];
     for (const [name, ui, ready] of screensToCheck) {
       const { unmount } = wrap(ui);

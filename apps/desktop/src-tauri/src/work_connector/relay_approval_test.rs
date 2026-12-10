@@ -14,11 +14,16 @@ enum Reply {
 }
 
 async fn approval_exchange(replies: &[Reply]) -> bool {
+    exchange_for_registration(replies, None).await
+}
+
+async fn exchange_for_registration(replies: &[Reply], pin: Option<&str>) -> bool {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let path = format!("/v1/work-connectors/{}/questions/{}", Uuid::new_v4(), Uuid::new_v4());
     let url = format!("http://{}{path}", listener.local_addr().unwrap());
     let lease = Uuid::new_v4().to_string();
-    let approvals = remote_approvals(&client("desktop-test").unwrap(), &url, "fixture-device", &lease);
+    let approvals = remote_approvals(&client("desktop-test").unwrap(), &url, "fixture-device", &lease)
+        .for_registration(pin);
 
     let server = async {
         let mut current_request = None;
@@ -31,12 +36,14 @@ async fn approval_exchange(replies: &[Reply]) -> bool {
             let id: Uuid = serde_json::from_value(body["approval_id"].clone()).unwrap();
             assert!(!id.is_nil());
             assert_eq!(*current_request.get_or_insert(id), id);
-            assert_eq!(
-                body,
-                json!({
-                    "approval_id": id, "lease_token": lease, "server": "fixture-work", "tool": "read_record"
-                })
-            );
+            let mut expected = json!({
+                "approval_id": id, "lease_token": lease, "server": "fixture-work", "tool": "read_record"
+            });
+            if pin.is_some() {
+                expected["grant_scope"] =
+                    json!("f0ebe64179e7ee50f4336b8b8da1e4696d8e1b01a104569aa6ae20471dec0716");
+            }
+            assert_eq!(body, expected);
             let receipt = |approval_id: Uuid, decision: &str| {
                 json!({"approval_id": approval_id, "decision": decision}).to_string()
             };
@@ -62,6 +69,10 @@ async fn approval_exchange(replies: &[Reply]) -> bool {
 async fn only_a_matching_positive_receipt_after_publish_and_long_poll_grants_access() {
     use Reply::Decision;
     assert!(approval_exchange(&[Decision("pending"), Decision("pending"), Decision("allow")]).await);
+    assert!(
+        exchange_for_registration(&[Decision("pending"), Decision("allow")], Some("approved-custom-fixture"))
+            .await
+    );
     assert!(!approval_exchange(&[Decision("pending"), Decision("deny")]).await);
     assert!(!approval_exchange(&[Decision("pending"), Reply::AnotherRequest]).await);
 }

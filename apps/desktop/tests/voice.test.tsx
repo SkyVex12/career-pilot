@@ -55,6 +55,8 @@ function setup(over: Partial<VoiceDeps> = {}) {
   let devices: MediaDeviceInfo[] = [DEFAULT, HP];
   let changed: (() => void) | null = null;
   const deps: VoiceDeps = {
+    captureOutput: async () => null,
+    openMixer: vi.fn(async () => ({ hear: vi.fn(), close: vi.fn() })),
     newRoom: () => room as never,
     newAudio: () => {
       const a = fakeAudio(log);
@@ -88,6 +90,41 @@ function setup(over: Partial<VoiceDeps> = {}) {
 const track = () => ({ kind: "audio", attach: vi.fn(), detach: vi.fn(() => []) });
 const host: VoiceCmd = { cmd: "host_on", sessionId: "s1", allowed: ["seat:a"] };
 const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe("helper speech during live transcription", () => {
+  it("routes admitted tracks to the isolated native output with read-aloud off", async () => {
+    const mixer = { hear: vi.fn(), close: vi.fn() };
+    const output = vi.fn(async () => "wasapi:hp");
+    const t = setup({ captureOutput: output, openMixer: vi.fn(async () => mixer) });
+    await t.c.handle(host);
+    const a = { ...track(), mediaStreamTrack: { id: "admitted" } };
+    const b = { ...track(), mediaStreamTrack: { id: "unadmitted" } };
+    t.room.emit("trackSubscribed", a, {}, { identity: "seat:a" });
+    t.room.emit("trackSubscribed", b, {}, { identity: "seat:b" });
+    await flush();
+    expect(t.deps.openMixer).toHaveBeenCalledWith("s1", "wasapi:hp", expect.any(Function));
+    expect(mixer.hear).toHaveBeenCalledWith(a.mediaStreamTrack, true);
+    expect(mixer.hear).toHaveBeenCalledWith(b.mediaStreamTrack, false);
+    expect(t.audios).toHaveLength(0);
+    expect(a.attach).not.toHaveBeenCalled();
+    await t.c.handle({ cmd: "host_mute", on: true });
+    expect(mixer.hear).toHaveBeenCalledWith(a.mediaStreamTrack, false);
+    output.mockRejectedValueOnce(new Error("Selected earbuds disconnected"));
+    t.deviceChange();
+    await flush();
+    expect(mixer.close).toHaveBeenCalledOnce();
+    expect(t.c.status.host).toBe("off");
+  });
+
+  it("keeps helper playback silent when isolation is unavailable", async () => {
+    const t = setup({ captureOutput: async () => { throw new Error("Choose capture scope in Live audio."); } });
+    await t.c.handle(host);
+    expect(t.c.status).toMatchObject({ host: "off", error: "Choose capture scope in Live audio." });
+    expect(t.deps.hostToken).not.toHaveBeenCalled();
+    expect(t.deps.openMixer).not.toHaveBeenCalled();
+    expect(t.audios).toHaveLength(0);
+  });
+});
 
 describe("the host's voice", () => {
   it("makes sure the window can play on the device, then listens to guests", async () => {

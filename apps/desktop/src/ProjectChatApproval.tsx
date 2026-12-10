@@ -13,7 +13,8 @@ export function ProjectChatApproval({ turn, read, store, accountScope, meeting, 
   const answered = useRef(false);
   const autoAttempted = useRef(false);
   const notified = useRef(false);
-  const remembered = store.allowsMeetingRead(turn.connector, read);
+  const agentId = turn.response?.agent_id ?? turn.options?.agent_id;
+  const remembered = store.allowsMeetingRead(turn.connector, read, agentId);
   const ownsDelivery = turn.owner === store.peer;
   async function choose(choice: "once" | "meeting" | "deny") {
     if (inFlight.current || answered.current) return;
@@ -23,7 +24,7 @@ export function ProjectChatApproval({ turn, read, store, accountScope, meeting, 
     try {
       await decideWorkApproval(turn.connector, turn.jobId, read.approval_id, choice === "deny" ? "deny" : "allow", accountScope);
       answered.current = true;
-      if (choice === "meeting") store.rememberMeetingRead(turn.connector, read);
+      if (choice === "meeting") store.rememberMeetingRead(turn.connector, read, agentId);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
       setBusy(false);

@@ -70,7 +70,7 @@ const steps: readonly TourStep[] = [
   {
     id: "settings", tab: "settings", section: "Settings", target: '[data-tour="settings-sections"]', placement: "right",
     title: "Set up CoRuby for you",
-    body: "Use Audio to choose your devices and Shortcuts to review your keys. General holds appearance settings, the recordings folder, and the tour replay.",
+    body: "Use Audio to choose your devices and Shortcuts to review your keys. In General, choose your theme and accent color or replay this tour.",
   },
 ];
 

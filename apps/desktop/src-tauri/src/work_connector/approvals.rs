@@ -9,6 +9,8 @@ pub(super) struct ApprovalRequest {
     pub approval_id: Uuid,
     pub server: String,
     pub tool: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -25,6 +27,7 @@ type Broker = Arc<dyn Fn(ApprovalRequest) -> Answer + Send + Sync>;
 pub(super) struct WorkApprovals {
     broker: Option<Broker>,
     automatic: bool,
+    grant_scope: Option<String>,
     pending: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -39,6 +42,17 @@ impl WorkApprovals {
 
     pub(super) fn automatic(mut self, enabled: bool) -> Self {
         self.automatic = enabled;
+        self
+    }
+
+    pub(super) fn for_registration(mut self, pin: Option<&str>) -> Self {
+        use sha2::{Digest, Sha256};
+        self.grant_scope = pin.map(|pin| {
+            let mut digest = Sha256::new();
+            digest.update(b"coruby-work-tool-approval-v1\0");
+            digest.update(pin.as_bytes());
+            format!("{:x}", digest.finalize())
+        });
         self
     }
 
@@ -61,8 +75,12 @@ impl WorkApprovals {
         }
         let Some(ask) = &self.broker else { return false };
         let _one_at_a_time = self.pending.lock().await;
-        let request =
-            ApprovalRequest { approval_id: Uuid::new_v4(), server: server.into(), tool: tool.into() };
+        let request = ApprovalRequest {
+            approval_id: Uuid::new_v4(),
+            server: server.into(),
+            tool: tool.into(),
+            grant_scope: self.grant_scope.clone(),
+        };
         tokio::time::timeout(Duration::from_secs(75), ask(request)).await.unwrap_or(false)
     }
 }
@@ -70,6 +88,29 @@ impl WorkApprovals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn custom_approval_scope_changes_with_the_registration_and_omits_the_launch_identity() {
+        let (send, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        let approvals = WorkApprovals::new(move |request| {
+            send.send(serde_json::to_value(request).unwrap()).unwrap();
+            async { true }
+        });
+        let mut scopes = Vec::new();
+        for pin in [None, Some("original-pin"), Some("original-pin"), Some("replacement-pin")] {
+            assert!(approvals.clone().for_registration(pin).allow("work", "lookup").await);
+            let message = notices.recv().await.unwrap();
+            let scope = message.get("grant_scope").and_then(|v| v.as_str()).map(str::to_owned);
+            if let Some(pin) = pin {
+                assert!(!message.to_string().contains(pin));
+                assert_eq!(scope.as_ref().unwrap().len(), 64);
+            }
+            scopes.push(scope);
+        }
+        assert!(scopes[0].is_none());
+        assert_eq!(scopes[1], scopes[2]);
+        assert_ne!(scopes[1], scopes[3]);
+    }
 
     #[tokio::test]
     async fn auto_approval_is_opt_in_and_keeps_the_same_identifier_checks() {

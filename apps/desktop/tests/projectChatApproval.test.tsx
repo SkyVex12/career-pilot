@@ -78,6 +78,23 @@ it("remembers an acknowledged read for that agent, project, route, server and to
   expect(onAttention).not.toHaveBeenCalled();
 });
 
+it("scopes a meeting grant to the actual agent profile even when two profiles use the same provider", async () => {
+  const store = createProjectChat(account, "meeting-1");
+  const connector = { ...project, agent: "acp" as const };
+  const turn = { ...turnFor(store, connector), options: { agent_id: "requested" }, response: {
+    id: "q1", status: "running" as const, answer: null, error: null, agent_id: "reviewer",
+  } };
+  ipc.api("POST", remoteDecision, (_, body) => body);
+  const registeredRead = { ...read, grant_scope: "a".repeat(64) };
+  render(<ProjectChatApproval turn={turn} read={registeredRead} store={store} accountScope={account} meeting />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Allow for this meeting" })));
+  expect(store.allowsMeetingRead(connector, registeredRead, "reviewer")).toBe(true);
+  expect(store.allowsMeetingRead(connector, registeredRead, "requested")).toBe(false);
+  expect(store.allowsMeetingRead(connector, registeredRead)).toBe(false);
+  expect(store.allowsMeetingRead(connector, { ...read, grant_scope: "b".repeat(64) }, "reviewer")).toBe(false);
+  expect(store.allowsMeetingRead(connector, read, "reviewer")).toBe(false);
+});
+
 it("applies a grant from another card after this card has requested attention", async () => {
   const store = createProjectChat(account, "meeting-1"), turn = turnFor(store);
   ipc.api("POST", remoteDecision, (_, body) => body);

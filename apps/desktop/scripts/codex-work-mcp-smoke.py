@@ -224,13 +224,18 @@ def smoke(args):
                 (home / "config.toml").write_text(config, encoding="utf-8")
                 if mode == "writes-only":
                     (directory / mode).touch()
-                subprocess.run(
+                result = subprocess.run(
                     [args.test_binary, "--ignored", "--exact", test, "--nocapture"],
                     env=env,
                     cwd=directory,
                     timeout=90,
-                    check=True,
                 )
+                if result.returncode:
+                    advertised = bool(calls and "mcp__work" in json.dumps(calls[0]["tools"]))
+                    raise AssertionError(
+                        f"{mode}: native test exited {result.returncode}, work tools advertised="
+                        f"{advertised}, HTTP MCP requests={len(http_calls)}"
+                    )
                 assert len(calls) == 2, "The loopback model did not complete one tool round"
                 advertised = json.dumps(calls[0]["tools"])
                 assert "send_message" not in advertised, "A write tool reached the model"

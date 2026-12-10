@@ -179,7 +179,13 @@ export function Tooltip({ content, children }: { content: ReactNode; children: R
       setPosition({ left, top });
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setDismissed(true); }
+      if (event.key !== "Escape") return;
+      setDismissed(true);
+      const dialog = event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"]');
+      // A tooltip on the opener can still be hovered after focus enters its dialog.
+      if (dialog && !dialog.contains(trigger.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
     };
     place();
     window.addEventListener("resize", place);

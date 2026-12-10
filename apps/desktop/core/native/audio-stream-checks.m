@@ -13,6 +13,12 @@ static bool FixturePreflight(void) { return screenPreflight; }
 static NSError *enumerationError, *outputError, *startupError;
 static NSUInteger enumerations, filters, outputs, starts, stops;
 static id selectedDisplay;
+static BOOL expectFiltered;
+static int routeEvent;
+static void CheckRoute(void *context, int event, const char *reason) {
+    assert(reason);
+    routeEvent = event;
+}
 
 @interface FixtureDisplay : NSObject
 @end
@@ -47,7 +53,7 @@ static void Enumerate(id self, SEL cmd, BOOL excludeDesktop, BOOL onScreenOnly,
 @implementation FixtureStream
 - (instancetype)initWithFilter:(SCContentFilter *)filter configuration:(SCStreamConfiguration *)config delegate:(id)delegate {
     assert([(id)filter isKindOfClass:FixtureFilter.class] && delegate);
-    assert(config.capturesAudio && !config.excludesCurrentProcessAudio && config.sampleRate == 48000 && config.channelCount == 2);
+    assert(config.capturesAudio && config.excludesCurrentProcessAudio == expectFiltered && config.sampleRate == 48000 && config.channelCount == 2);
     SCStreamConfiguration *defaults = [SCStreamConfiguration new];
     assert(config.width == defaults.width && config.height == defaults.height && config.showsCursor == defaults.showsCursor);
     assert(CMTimeCompare(config.minimumFrameInterval, defaults.minimumFrameInterval) == 0);
@@ -142,6 +148,27 @@ int main(void) {
         result = Capture();
         assert([result containsString:@"start system audio"] && [result containsString:@"Display disconnected"] && ![result containsString:@"permission:"]);
         assert(observedStage == StageStart && observedDomain == DomainOther && observedCode == 0);
+        // A live call filters its own process even before a reader or helper starts.
+        // A missing playback device must leave the healthy interviewer stream running.
+        startupError = nil;
+        expectFiltered = YES;
+        routeEvent = -1;
+        bool filterFailure = false;
+        char *failure = NULL;
+        void *handle = copilot_audio_start_filtered(NULL, true, NULL, false, &enumerations, IgnoreSamples,
+            UnexpectedError, ObserveDiagnostic, CheckRoute, &filterFailure, &failure);
+        assert(handle && !filterFailure && !failure && routeEvent == 1);
+        copilot_audio_stop(handle);
+
+        // Only failed filtered stream setup invites an ordinary-capture retry.
+        outputError = disconnected;
+        handle = copilot_audio_start_filtered(NULL, true, NULL, false, &enumerations, IgnoreSamples,
+            UnexpectedError, ObserveDiagnostic, CheckRoute, &filterFailure, &failure);
+        assert(!handle && filterFailure && failure);
+        copilot_audio_free(failure);
+        expectFiltered = NO;
+        outputError = nil;
+        assert(!Capture());
         uint32_t version[3]; int signing;
         copilot_audio_support_environment(version, &signing);
         assert(version[0] >= 13 && signing >= 0 && signing <= 2);

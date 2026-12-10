@@ -168,33 +168,40 @@ export function NativeSourceTiles({ sources, selected, onSelect, label }: Source
   </div>;
 }
 
-function SourcePicker({ finish, viewOnly }: { viewOnly: boolean; finish: (source?: Source) => void }) {
+type SharePickerMode = "sharing" | "control" | "return";
+
+function SourcePicker({ finish, mode }: { finish: (source?: Source) => void; mode: SharePickerMode }) {
+  const displaysOnly = mode === "control";
   const [sources, setSources] = useState<Source[] | null>(null);
   const [loadError, setLoadError] = useState("");
   const [attempt, setAttempt] = useState(0);
-  const [kind, setKind] = useState<SourceKind>("window");
+  const [kind, setKind] = useState<SourceKind>(displaysOnly ? "monitor" : "window");
   const [selected, setSelected] = useState<Source | null>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const previews = usePreviews(sources, selected, viewport);
   useEffect(() => {
     let active = true;
-    void invoke<Source[]>("native_screen_sources").then(items => {
+    void invoke<Source[]>("native_screen_sources", { displaysOnly }).then(result => {
       if (!active) return;
+      const items = displaysOnly ? result.filter(source => source.kind === "monitor") : result;
       setKind(items.some(source => source.kind === "window") ? "window" : "monitor");
       setSources(items);
     }).catch(error => { if (active) setLoadError(error instanceof Error ? error.message : String(error)); });
     return () => { active = false; };
-  }, [attempt]);
-  return <Dialog open size="lg" onOpenChange={open => { if (!open) finish(); }} title="Choose what to share"
+  }, [attempt, displaysOnly]);
+  return <Dialog open size="lg" onOpenChange={open => { if (!open) finish(); }}
+    title={displaysOnly ? "Choose a display to share" : "Choose what to share"}
+    description={displaysOnly ? "Remote control uses your computer’s mouse and keyboard. Choose the display your assistant should see." : undefined}
     footer={<><Button onClick={() => finish()}>Cancel</Button><Button variant="primary" disabled={!selected} onClick={() => { if (selected) finish(selected); }}>Share</Button></>}>
     <Tabs.Root className="capture-picker" value={kind} onValueChange={value => { setSelected(null); setKind(value as SourceKind); }}>
-      {sources && sources.length > 0 && <Tabs.List className="capture-tabs ui-tablist ui-tablist-underline" aria-label="Capture source type">
+      {!displaysOnly && sources && sources.length > 0 && <Tabs.List className="capture-tabs ui-tablist ui-tablist-underline" aria-label="Capture source type">
         {groups.map(([value, label]) => <Tabs.Trigger key={value} value={value} className="ui-tab">{label}</Tabs.Trigger>)}
       </Tabs.List>}
       <div className="capture-scroll" ref={viewport}>
         {loadError ? <div className="capture-message"><p role="alert">{loadError}</p><Button size="sm" onClick={() => { setLoadError(""); setAttempt(value => value + 1); }}>Try again</Button></div>
-          : !sources ? <p className="capture-message" role="status">Finding windows and displays…</p>
-          : !sources.length ? <p className="capture-message">No windows or displays are available.</p>
+          : !sources ? <p className="capture-message" role="status">{displaysOnly ? "Finding displays…" : "Finding windows and displays…"}</p>
+          : !sources.length ? <p className="capture-message">{displaysOnly ? "No displays are available." : "No windows or displays are available."}</p>
+          : displaysOnly ? <SourceTiles sources={sources} selected={selected} onSelect={setSelected} previews={previews} label="Displays" />
           : groups.map(([value, label]) => {
             const items = sources.filter(source => source.kind === value);
             return <Tabs.Content value={value} key={value} forceMount hidden={kind !== value} className="capture-panel">
@@ -202,12 +209,12 @@ function SourcePicker({ finish, viewOnly }: { viewOnly: boolean; finish: (source
             </Tabs.Content>;
           })}
       </div>
-      {sources && sources.length > 0 && <p className="capture-access">{viewOnly ? "Only the host can view this source." : kind === "monitor" ? "Displays can be shared for viewing and remote control." : "Your assistant can view the selected window."}</p>}
+      {!displaysOnly && sources && sources.length > 0 && <p className="capture-access">{mode === "return" ? "Only the host can view this source." : kind === "monitor" ? "Your assistant can view the entire display." : "Your assistant can view the selected window."}</p>}
     </Tabs.Root>
   </Dialog>;
 }
 
-function choose(viewOnly: boolean, signal?: AbortSignal): Promise<Source> {
+function choose(signal?: AbortSignal, mode: SharePickerMode = "sharing"): Promise<Source> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(cancelled()); return; }
     const host = document.createElement("div");
@@ -225,23 +232,25 @@ function choose(viewOnly: boolean, signal?: AbortSignal): Promise<Source> {
     };
     signal?.addEventListener("abort", abort, { once: true });
     window.addEventListener("pagehide", abort, { once: true });
-    root.render(<SourcePicker finish={finish} viewOnly={viewOnly} />);
+    root.render(<SourcePicker finish={finish} mode={mode} />);
   });
 }
 
+export const chooseSharedDisplay = (signal?: AbortSignal) => choose(signal, "control");
+
 const RECORDING_FPS = 24;
 
-async function decodeRecordingFrame(reply: ArrayBuffer | number[]) {
+async function decodeFrame(reply: ArrayBuffer | number[]) {
   // Tauri's normal IPC fetch returns ArrayBuffer. Its postMessage fallback serializes bytes.
   const packet = Array.isArray(reply) ? Uint8Array.from(reply).buffer : reply;
   if (packet.byteLength === 0) return null;
-  if (packet.byteLength <= 16) throw new Error("The recording source returned an incomplete frame.");
+  if (packet.byteLength <= 16) throw new Error("The capture source returned an incomplete frame.");
   const header = new DataView(packet);
   const sequence = header.getUint32(0, true) + header.getUint32(4, true) * 0x100000000;
   const width = header.getUint32(8, true);
   const height = header.getUint32(12, true);
   if (!width || !height || Math.max(width, height) > 3840 || Math.min(width, height) > 2160) {
-    throw new Error("The recording source returned invalid frame dimensions.");
+    throw new Error("The capture source returned invalid frame dimensions.");
   }
   const bytes = new Uint8Array(packet, 16);
   const lossless = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
@@ -261,13 +270,14 @@ async function decodeRecordingFrame(reply: ArrayBuffer | number[]) {
 
 /** Native capture provides one app-owned picker and stop control on Windows and macOS. Latest-frame polling
  * provides backpressure: a slow renderer never accumulates old video or delays remote input. */
-export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharing" | "recording" | { viewOnly?: boolean } = "sharing", chosen?: NativeScreenSource): Promise<LocalVideoTrack[]> {
+export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharing" | "recording" | "control" | { viewOnly?: boolean } = "sharing", chosen?: NativeScreenSource): Promise<LocalVideoTrack[]> {
   if (signal?.aborted) throw cancelled();
   const canvas = document.createElement("canvas");
   if (typeof canvas.captureStream !== "function") throw new Error("This webview cannot publish screen video. Update the app and its webview runtime.");
   if (purpose === "recording" && !chosen) throw new Error("Choose a display or window to record.");
   const viewOnly = typeof purpose === "object" && purpose.viewOnly === true;
-  const source = chosen ?? await choose(viewOnly, signal);
+  const source = chosen ?? await choose(signal, viewOnly ? "return" : purpose === "control" ? "control" : "sharing");
+  if (purpose === "control" && source.kind !== "monitor") throw new Error("Choose an entire display for remote control.");
   if (signal?.aborted) throw cancelled();
   const recording = purpose === "recording";
   const token = await invoke<number>("native_screen_start", { id: source.id, kind: source.kind, ...(recording && { purpose }), ...(viewOnly && { viewOnly }) });
@@ -296,7 +306,7 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
     if (recording) {
       const packet = await invoke<ArrayBuffer | number[]>("native_recording_frame", { token, after: sequence });
       if (stopped) return false;
-      const frame = await decodeRecordingFrame(packet);
+      const frame = await decodeFrame(packet);
       if (!frame) return false;
       try {
         if (stopped) return false;
@@ -359,7 +369,8 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
         if (!video) throw new Error("Could not create the screen video track.");
       }
       context!.drawImage(image, 0, 0);
-      const decodeDrawMs = performance.now() - receivedAt;
+      lastPaint = performance.now();
+      const decodeDrawMs = lastPaint - receivedAt;
       timing = { captureMs: header.getUint32(16, true) / 1000, ipcMs: receivedAt - requestedAt,
         decodeDrawMs, frameAgeMs: header.getUint32(20, true) / 1000 + receivedAt - requestedAt + decodeDrawMs,
         skippedFrames: (timing?.skippedFrames ?? 0) + next - sequence - 1 };
@@ -404,7 +415,7 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
       await invoke<void>("native_screen_quality", { token, height, ...(fps === undefined ? {} : { fps }) });
       if (fps) frameRate = fps;
     } }) });
-    if (recording) repeatStillFrame();
+    repeatStillFrame();
     local = new LocalVideoTrack(video, undefined, true);
     local.source = Track.Source.ScreenShare;
     const originalStop = local.stop.bind(local);
@@ -418,7 +429,7 @@ export async function captureNativeScreen(signal?: AbortSignal, purpose: "sharin
       let painted = false;
       try {
         painted = await draw();
-        if (recording && !painted && !stopped && performance.now() - lastPaint >= 1000) repeatStillFrame();
+        if (!painted && !stopped && performance.now() - lastPaint >= 1000) repeatStillFrame();
       }
       catch (error) {
         if (stopped) return;

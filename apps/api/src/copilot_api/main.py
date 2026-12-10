@@ -38,6 +38,7 @@ from copilot_api.routes import (
     email_auth,
     employers,
     me,
+    narration,
     overlay_notes,
     personal_ai,
     personal_ai_oauth,
@@ -50,6 +51,7 @@ from copilot_api.routes import (
     session_audit,
     session_feedback,
     sessions,
+    support,
     support_reports,
     sync,
     usage_history,
@@ -278,6 +280,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         calendar_materials,
         companion,
         client_capabilities,
+        support,
         support_reports,
     ):
         app.include_router(module.router, prefix="/v1")
@@ -287,6 +290,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         applications,
         resumes,
         sessions,
+        narration,
         seats,
         screen_returns,
         employers,

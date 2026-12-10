@@ -103,6 +103,14 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
         )
         .unwrap();
     assert!(first.status == Status::Queued);
+    let changed_agent = LocalOptions { agent_id: Some("another-profile".into()), ..LocalOptions::default() };
+    assert!(
+        queue
+            .start(binding, id, question.clone(), changed_agent, AgentSettings::default(), |_, _, _| async {
+                panic!("another profile cannot reuse this question ID")
+            })
+            .is_err()
+    );
     let repeat = queue
         .start(binding, id, question, LocalOptions::default(), AgentSettings::default(), |_, _, _| async {
             panic!("a repeated submit must not restart the provider")
@@ -353,6 +361,54 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
             )
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn removing_one_project_cancels_its_jobs_and_checks_without_interrupting_another_folder() {
+    let mut queue = Ledger::default();
+    let first = binding();
+    let second = Binding { connector: Uuid::new_v4(), ..first };
+    let first_check = queue.watch_grant(first.connector);
+    let second_check = queue.watch_grant(second.connector);
+    let id = Uuid::new_v4();
+    queue
+        .start(
+            first,
+            id,
+            "First folder".into(),
+            LocalOptions::default(),
+            AgentSettings::default(),
+            |_, _, _| std::future::pending::<Result<String, String>>(),
+        )
+        .unwrap();
+    let mut waiting = queue.find(first, id).unwrap().state.clone();
+    reaches(&mut waiting, |state| state.status == Status::Running).await;
+    let (finish, running) = oneshot::channel::<()>();
+    queue
+        .start(
+            second,
+            id,
+            "Second folder".into(),
+            LocalOptions::default(),
+            AgentSettings::default(),
+            move |_, _, _| async move {
+                running.await.unwrap();
+                Ok("Second answer".into())
+            },
+        )
+        .unwrap();
+    let mut retained = queue.find(second, id).unwrap().state.clone();
+    reaches(&mut retained, |state| state.status == Status::Running).await;
+
+    queue.cancel_project(first.connector);
+    assert!(first_check.has_changed().is_err());
+    assert!(second_check.has_changed().is_ok());
+    assert!(queue.find(first, id).is_none());
+    finish.send(()).unwrap();
+    let answer = reaches(&mut retained, |state| !state.active()).await;
+    assert_eq!(answer.answer.as_deref(), Some("Second answer"));
+    queue.clear();
+    assert!(second_check.has_changed().is_err());
 }
 
 #[tokio::test]

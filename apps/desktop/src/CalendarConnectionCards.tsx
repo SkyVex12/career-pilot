@@ -105,22 +105,21 @@ export function CalendarConnectionCards({ connections, active, busy, confirming,
   });
 
   return <section className="calendar-account-section" aria-labelledby={titleId}>
-    <h2 id={titleId} className="calendar-account-heading"><Icon name="calendar" size={16} />Calendars</h2>
+    <h2 id={titleId} className="calendar-account-heading">Calendars</h2>
     <div className="calendar-account-grid" data-empty={accounts.length === 0 || undefined} role="group" aria-label="Calendar accounts">
       {accounts.map(c => {
         const key = accountKey(c), name = providerName(c.provider);
         const status = connectionStatus(c, isWaiting(c), hasSyncIssue(c));
         const descriptionId = `${titleId}-status-${key}`;
         const manageLabel = "Manage " + [name, c.account_label].filter(Boolean).join(" · ");
-        const needsSelection = status === "Connected" && c.selected_calendars.length === 0;
+        const tileStatus = status === "Connected" && c.selected_calendars.length === 0 ? "Choose calendars" : status;
         return <button className="calendar-account-tile" key={key} type="button" aria-haspopup="dialog"
           aria-label={manageLabel} title={manageLabel} aria-describedby={descriptionId} onClick={() => setManagedKey(key)}>
           <CalendarProviderIcon provider={c.provider} account />
           <span className="calendar-account-text">
             <span className="calendar-account-label">{c.account_label || name}</span>
-            <span id={descriptionId} className="calendar-account-status" data-state={status === "Connected" ? "connected" : "attention"}>
-              {needsSelection ? "Choose calendars" : status}
-            </span>
+            {tileStatus === "Connected" ? <span id={descriptionId} hidden>{tileStatus}</span> :
+              <span id={descriptionId} className="calendar-account-status" data-state="attention">{tileStatus}</span>}
           </span>
         </button>;
       })}
@@ -132,7 +131,7 @@ export function CalendarConnectionCards({ connections, active, busy, confirming,
             event.preventDefault(); event.target.click();
           }
         }}>
-        <Menu label="Add calendar account" trigger={<><Icon name="plus" size={20} /><span>Add calendar</span></>} items={providerItems} />
+        <Menu label="Add calendar" trigger={<Icon name="plus" size={16} />} items={providerItems} />
       </div>
     </div>
     {active && managed && <Dialog open size="sm" title={`Manage ${providerName(managed.provider)}`} description={managed.account_label || undefined}

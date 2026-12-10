@@ -41,17 +41,18 @@ export function ServerNotification() {
   </Notification>;
 }
 
-export function UpdateNotification({ update, running }: { update: UpdateState; running: boolean }) {
-  const [error, setError] = useState<string | null>(null);
+/** Active upgrades live in the title bar. Results and failures stay dismissible. */
+export function UpdateNotification({ update, check }: { update: UpdateState; check: { busy: boolean; error: string | null; start: () => void } }) {
   const [dismissed, setDismissed] = useState<string | null>(null);
-  const key = `${update.state}/${"version" in update ? update.version : ""}`;
-  useEffect(() => { setError(null); setDismissed(null); }, [key]);
-  const status = bar(update, running);
-  if (status.kind === "none" || dismissed === key) return null;
-  return <Notification title="App update" tone={status.tone === "error" ? "danger" : status.tone === "done" ? "success" : "info"} onDismiss={() => setDismissed(key)} actions={status.action && <Button size="sm" variant="primary" disabled={!status.action.enabled} onClick={() => { setError(null); void api.installUpdate().catch(e => setError(String(e))); }}>{status.action.label}</Button>}>
+  const key = JSON.stringify(update);
+  useEffect(() => { setDismissed(null); }, [update.state]);
+  if (dismissed === key || !["updated", "failed", "outdated"].includes(update.state)) return null;
+  const status = bar(update, false);
+  if (status.kind === "none") return null;
+  return <Notification title="App update" tone={status.tone === "error" ? "danger" : "success"}
+    onDismiss={() => setDismissed(key)} actions={status.tone === "error" && <Button size="sm" loading={check.busy} onClick={check.start}>Check again</Button>}>
     <p>{status.text}</p>
-    {error && <p className="ui-field-error">{error}</p>}
-    {status.progress !== undefined && <span className={`update-track${status.progress === null ? " moving" : ""}`} role="progressbar" aria-label="App update progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={status.progress ?? undefined}><span className="update-fill" style={status.progress === null ? undefined : { width: `${status.progress}%` }} /></span>}
+    {status.tone === "error" && check.error && <p className="ui-field-error">{check.error}</p>}
   </Notification>;
 }
 

@@ -38,6 +38,7 @@ import { useProjectSidebar } from "./useProjectSidebar";
 import { WorkLaptopPanel } from "./WorkLaptopPanel";
 import { OverlayNotes } from "./OverlayNotes";
 import { createWorkspaceSettings } from "./workspaceSettings";
+import { LiveAnswerReading } from "./LiveAnswerReading";
 import { OverlayAudio } from "./OverlayAudio";
 import { LiveUsage } from "./Usage";
 import { OverlayQuickSettings } from "./OverlayQuickSettings";
@@ -318,14 +319,15 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
               <Icon name="split" size={15} /><span>Project AI</span>
             </button>}
             <LiveCallLanguage session={s} compact />
-            <OverlayAudio />
+            <OverlayAudio sessionId={s.sessionId} />
+            <LiveAnswerReading session={s} hotkeys={hotkeys} />
           </Fragment>}
           <GuestsButton s={s} />
         </div>}
         <div className="ov-window-actions">
           {windowControls}
           {guest
-            ? <><IconButton label="Hide overlay" icon={<Icon name="minus" size={16} />} size="sm" onClick={() => inTauri && getCurrentWindow().hide()} /><GuestLeaveButton s={s} /></>
+            ? <><IconButton label="Hide overlay" icon={<Icon name="minus" size={16} />} size="sm" onClick={() => inTauri && getCurrentWindow().hide()} /><GuestLeaveButton s={s} compact /></>
             : <>{minimize}<OverlayPower running={s.running} sessionId={s.sessionId} /></>}
         </div>
       </header>
