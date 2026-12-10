@@ -616,6 +616,12 @@ unsafe extern "system" {
 #[cfg(target_os = "macos")]
 fn apply_macos_protection(window: &WebviewWindow, label: &str, ns_window: *mut std::ffi::c_void) {
     // Read on the window thread so a delayed refresh observes the latest choice.
+    if label == crate::screen_return_window::LABEL {
+        if prepare_private_macos_window(window, ns_window, std::ptr::null_mut()).is_err() {
+            let _ = window.hide();
+        }
+        return;
+    }
     let (enabled, reason) = policy().lock().unwrap().request(label);
     let legacy_error = window.set_content_protected(enabled).err();
     let mask_enabled = enabled && std::env::var("COPILOT_DISABLE_CAPTURE_MASK").as_deref() != Ok("1");
@@ -631,55 +637,40 @@ fn apply_macos_protection(window: &WebviewWindow, label: &str, ns_window: *mut s
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) async fn prepare_private_viewer(
-    window: &WebviewWindow,
-    opener: Option<WebviewWindow>,
-) -> Result<(), String> {
-    // Return control to AppKit between attempts. A settings change can arrive
-    // during a retry, so every attempt reads the current policy on the UI thread.
-    const DELAYS_MS: [u64; 6] = [0, 16, 32, 64, 128, 256];
-    for (index, delay) in DELAYS_MS.into_iter().enumerate() {
-        if delay != 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        }
-        let (send, result) = tokio::sync::oneshot::channel();
-        let viewer = window.clone();
-        let opener = opener.clone();
-        window
-            .run_on_main_thread(move || {
-                let _ = send.send(prepare_private_macos_window(
-                    &viewer,
-                    opener.as_ref(),
-                    index + 1 == DELAYS_MS.len(),
-                ));
-            })
-            .map_err(|error| error.to_string())?;
-        if result.await.map_err(|_| "The private screen viewer closed.".to_string())?? {
-            return Ok(());
-        }
-    }
-    Err("Could not restore the viewer’s capture visibility setting.".into())
-}
-
-#[cfg(target_os = "macos")]
-fn prepare_private_macos_window(
+pub(crate) fn prepare_private_viewer(
     window: &WebviewWindow,
     opener: Option<&WebviewWindow>,
-    final_attempt: bool,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let ns_window = window.ns_window().map_err(|error| error.to_string())?;
     let opener = opener
         .map(|win| win.ns_window())
         .transpose()
         .map_err(|error| error.to_string())?
         .unwrap_or(std::ptr::null_mut());
+    prepare_private_macos_window(window, ns_window, opener)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_private_macos_window(
+    window: &WebviewWindow,
+    ns_window: *mut std::ffi::c_void,
+    opener: *mut std::ffi::c_void,
+) -> Result<(), String> {
     let (stealth, reason) = policy().lock().unwrap().request(window.label());
     let use_mask = stealth && std::env::var("COPILOT_DISABLE_CAPTURE_MASK").as_deref() != Ok("1");
     // Both NSWindows are borrowed on AppKit's main thread only for this synchronous call.
     let status =
         unsafe { copilot_private_viewer_prepare(ns_window, opener, u8::from(stealth), u8::from(use_mask)) };
-    if status == -6 && !final_attempt {
-        return Ok(false);
+    if status == 1 && !stealth {
+        report(
+            window.app_handle(),
+            window.label(),
+            false,
+            reason,
+            None,
+            Some("macOS has not confirmed that other apps can capture the private viewer.".into()),
+        );
+        return Ok(());
     }
     let error = match status {
         0 => None,
@@ -687,24 +678,14 @@ fn prepare_private_macos_window(
         -3 => Some("Could not enable Stealth protection for the private viewer."),
         -4 => Some("Could not find the display containing the workspace or overlay."),
         -5 => Some("macOS could not show the private viewer on this display."),
-        -6 => Some("Could not restore the viewer’s capture visibility setting."),
         _ => Some("The private viewer is unavailable on the window thread."),
     };
     report(window.app_handle(), window.label(), stealth, reason, None, error.map(str::to_owned));
-    error.map_or(Ok(true), |e| Err(e.to_owned()))
+    error.map_or(Ok(()), |e| Err(e.to_owned()))
 }
 
 #[cfg(target_os = "macos")]
 fn set_window(app: &AppHandle, label: &str, window: &WebviewWindow) {
-    if label == crate::screen_return_window::LABEL {
-        let window = window.clone();
-        tauri::async_runtime::spawn(async move {
-            if prepare_private_viewer(&window, None).await.is_err() {
-                let _ = window.hide();
-            }
-        });
-        return;
-    }
     let label = label.to_string();
     let native_label = label.clone();
     let native_window = window.clone();

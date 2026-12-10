@@ -3,6 +3,7 @@
 // Actual receiver-side meeting tests are required before claiming compatibility.
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <stdint.h>
@@ -211,6 +212,27 @@ static void set_private_viewer_dock_tile(NSWindow *viewer) {
     [tile display];
 }
 
+// A restricted window can disappear from this list. A missing record or one
+// without a sharing field is unknown, never a positive read-only confirmation.
+static NSNumber *private_viewer_server_sharing(NSWindow *viewer) {
+    NSInteger windowNumber = viewer.windowNumber;
+    if (windowNumber <= 0) return nil;
+    NSArray *info = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,
+                                                                 (CGWindowID)windowNumber));
+    NSDictionary *entry = info.firstObject;
+    NSNumber *number = entry[(__bridge NSString *)kCGWindowNumber];
+    NSNumber *pid = entry[(__bridge NSString *)kCGWindowOwnerPID];
+    if (number.integerValue != windowNumber || pid.intValue != NSProcessInfo.processInfo.processIdentifier)
+        return nil;
+    return entry[(__bridge NSString *)kCGWindowSharingState];
+}
+
+static BOOL private_viewer_sharing_matches(NSWindow *viewer, NSWindowSharingType requested) {
+    NSNumber *observed = private_viewer_server_sharing(viewer);
+    if (observed) return observed.unsignedIntegerValue == (NSUInteger)requested;
+    return viewer.sharingType == requested;
+}
+
 // A null opener rechecks protection for a token request or settings change. Only
 // the explicit Open action may change Spaces, raise the viewer or take focus.
 int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t stealth, uint8_t useExperimentalMask) {
@@ -218,7 +240,10 @@ int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t
     NSWindow *viewer = (__bridge NSWindow *)handle;
     set_private_viewer_dock_tile(viewer);
     NSWindowSharingType sharing = stealth ? NSWindowSharingNone : NSWindowSharingReadOnly;
-    if (viewer.sharingType != sharing) viewer.sharingType = sharing;
+    // After switching None -> ReadOnly, AppKit can continue to return None
+    // even when WindowServer reports ReadOnly. Write on every transition,
+    // including re-enabling protection after that stale readback.
+    viewer.sharingType = sharing;
     // CoRuby's sharing, recording and screenshot paths independently exclude
     // this process using their SCContentFilter.
     BOOL mask = stealth && useExperimentalMask;
@@ -228,13 +253,17 @@ int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t
         if (![viewer.backgroundColor isEqual:NSColor.windowBackgroundColor])
             viewer.backgroundColor = NSColor.windowBackgroundColor;
     }
-    if (viewer.sharingType != sharing) {
+    int32_t visibilityStatus = 0;
+    if (!private_viewer_sharing_matches(viewer, sharing)) {
         [CATransaction flush];
-        // A pending relaxation remains more restrictive. Let the AppKit event
-        // loop run before checking again. Tightening a guard must fail closed.
-        if (viewer.sharingType != sharing) return stealth ? -2 : -6;
+        if (!private_viewer_sharing_matches(viewer, sharing)) {
+            if (stealth) return -2;
+            // An unconfirmed release can only leave this viewer more private.
+            // The user can still open it and CoRuby still excludes the process.
+            visibilityStatus = 1;
+        }
     }
-    if (!openerHandle) return 0;
+    if (!openerHandle) return visibilityStatus;
 
     NSWindow *opener = (__bridge NSWindow *)openerHandle;
     NSScreen *screen = opener.screen;
@@ -261,5 +290,5 @@ int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t
     if (@available(macOS 14.0, *)) [NSApp activate];
     else [NSApp activateIgnoringOtherApps:YES];
     [viewer makeKeyAndOrderFront:nil];
-    return viewer.visible && NSIntersectsRect(viewer.frame, visible) ? 0 : -5;
+    return viewer.visible && NSIntersectsRect(viewer.frame, visible) ? visibilityStatus : -5;
 }

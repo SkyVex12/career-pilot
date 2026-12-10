@@ -2,9 +2,11 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern int32_t copilot_private_viewer_prepare(void *viewer, void *opener, uint8_t stealth,
                                              uint8_t use_experimental_mask);
@@ -37,46 +39,109 @@ static void requireKeyWindow(NSWindow *window, const char *action) {
     }
 }
 
-static void printSharingState(NSWindow *window, const char *step, int32_t status) {
+static void checkStealth(NSWindow *window, BOOL enabled) {
+    int32_t status = copilot_private_viewer_prepare((__bridge void *)window, NULL, enabled, 0);
     NSArray *info = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,
                                                                  (CGWindowID)window.windowNumber));
-    NSNumber *sharing = [info.firstObject objectForKey:(__bridge NSString *)kCGWindowSharingState];
+    NSDictionary *entry = info.firstObject;
+    if (entry) {
+        require([entry[(__bridge NSString *)kCGWindowNumber] integerValue] == window.windowNumber &&
+                [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue] == NSProcessInfo.processInfo.processIdentifier,
+                "WindowServer returned the wrong window for the Stealth check");
+    }
+    NSNumber *sharing = entry[(__bridge NSString *)kCGWindowSharingState];
     fprintf(stderr, "%s: native=%d AppKit=%lu WindowServer=%ld window=%ld visible=%d key=%d\n",
-            step, (int)status, (unsigned long)window.sharingType, sharing ? (long)sharing.integerValue : -1L,
+            enabled ? "Enable Stealth" : "Disable Stealth", (int)status,
+            (unsigned long)window.sharingType, sharing ? (long)sharing.integerValue : -1L,
             (long)window.windowNumber, window.isVisible, window.isKeyWindow);
+    require(status == 0, "the native Stealth transition was not confirmed");
+    if (enabled) {
+        require(window.sharingType == NSWindowSharingNone &&
+                (!sharing || sharing.integerValue == kCGWindowSharingNone),
+                "Stealth left the viewer readable through the legacy window API");
+    } else {
+        require(sharing && sharing.integerValue == kCGWindowSharingReadOnly,
+                "WindowServer did not restore read-only access to the visible viewer");
+    }
 }
 
-static void checkStealth(NSWindow *viewer, BOOL enabled) {
-    NSWindowSharingType expected = enabled ? NSWindowSharingNone : NSWindowSharingReadOnly;
-    void *panel = (__bridge void *)viewer;
-    int32_t status = copilot_private_viewer_prepare(panel, NULL, enabled, 0);
-    printSharingState(viewer, enabled ? "Enable Stealth" : "Disable Stealth", status);
-    // Mirror production's bounded retry between AppKit turns. Also log the
-    // settled state before another write, to distinguish propagation from refusal.
-    const unsigned delaysMS[] = {16, 32, 64, 128, 256};
-    for (size_t i = 0; status == -6 && i < sizeof(delaysMS) / sizeof(delaysMS[0]); i++) {
-        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:delaysMS[i] / 1000.0];
-        while (until.timeIntervalSinceNow > 0) dispatchEventsUntil(until);
-        printSharingState(viewer, "Settled before retry", status);
-        status = copilot_private_viewer_prepare(panel, NULL, enabled, 0);
-        printSharingState(viewer, "Retried", status);
+@interface MarkerView : NSView
+@end
+@implementation MarkerView
+- (void)drawRect:(NSRect)dirty {
+    NSRect left, right;
+    NSDivideRect(self.bounds, &left, &right, NSWidth(self.bounds)/2, NSMinXEdge);
+    [NSColor.redColor setFill];
+    NSRectFill(left);
+    [NSColor.blueColor setFill];
+    NSRectFill(right);
+}
+@end
+
+enum { MarkerVisible = 0, MarkerAbsent = 1, ProbeFailed = 2, NoConsent = 77 };
+
+static BOOL containsMarker(CGImageRef image) {
+    uint8_t rgba[16 * 8 * 4] = {0};
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(rgba, 16, 8, 8, 16 * 4, rgb,
+                                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(rgb);
+    require(context != NULL, "could not create the pixel probe bitmap");
+    CGContextDrawImage(context, CGRectMake(0, 0, 16, 8), image);
+    CGContextRelease(context);
+    const uint8_t *left = &rgba[(4 * 16 + 4) * 4], *right = &rgba[(4 * 16 + 12) * 4];
+    return left[0] > 175 && left[1] < 90 && left[2] < 90 &&
+           right[0] < 90 && right[1] < 90 && right[2] > 175;
+}
+
+static int captureMarker(CGWindowID targetID, BOOL ownProcess) API_AVAILABLE(macos(14.4)) {
+    __block int result = -1;
+    void (^complete)(int, NSError *) = ^(int code, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error) fprintf(stderr, "Viewer pixel capture: %s\n", error.localizedDescription.UTF8String);
+            result = code;
+        });
+    };
+    void (^inspect)(SCShareableContent *, NSError *) = ^(SCShareableContent *content, NSError *error) {
+        if (!content || error) { complete(ProbeFailed, error); return; }
+        SCWindow *target = nil;
+        for (SCWindow *w in content.windows) if (w.windowID == targetID) { target = w; break; }
+        if (!target) { complete(MarkerAbsent, nil); return; }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+        SCStreamConfiguration *config = [SCStreamConfiguration new];
+        config.width = 192;
+        config.height = 128;
+        config.showsCursor = NO;
+        [SCScreenshotManager captureImageWithFilter:filter configuration:config
+            completionHandler:^(CGImageRef image, NSError *captureError) {
+                complete(image && !captureError ? (containsMarker(image) ? MarkerVisible : MarkerAbsent)
+                                                 : ProbeFailed, captureError);
+            }];
+    };
+    if (ownProcess) [SCShareableContent getCurrentProcessShareableContentWithCompletionHandler:inspect];
+    else [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+                                                       completionHandler:inspect];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:4];
+    while (result < 0 && deadline.timeIntervalSinceNow > 0)
+        dispatchEventsUntil([NSDate dateWithTimeIntervalSinceNow:0.025]);
+    if (result < 0) fprintf(stderr, "Viewer pixel capture timed out for window %u\n", targetID);
+    return result < 0 ? ProbeFailed : result;
+}
+
+static int externalMarker(CGWindowID window) {
+    NSTask *child = [NSTask new];
+    child.executableURL = NSBundle.mainBundle.executableURL;
+    child.arguments = @[@"--probe", [@(window) stringValue]];
+    NSError *error = nil;
+    if (![child launchAndReturnError:&error]) {
+        fprintf(stderr, "Could not launch pixel probe: %s\n", error.localizedDescription.UTF8String);
+        return ProbeFailed;
     }
-    if (!enabled && (status != 0 || viewer.sharingType != expected)) {
-        // CI diagnosis only. Keep the original transition failed even if an
-        // alternative below works, so it must also be wired into the real app.
-        [viewer orderOut:nil];
-        int32_t hidden = copilot_private_viewer_prepare(panel, NULL, 0, 0);
-        printSharingState(viewer, "Ordered out and retried", hidden);
-        [viewer makeKeyAndOrderFront:nil];
-        printSharingState(viewer, "Ordered back in", hidden);
-        NSWindow *fresh = [[NSWindow alloc] initWithContentRect:viewer.frame
-            styleMask:viewer.styleMask backing:NSBackingStoreBuffered defer:NO];
-        int32_t rebuilt = copilot_private_viewer_prepare((__bridge void *)fresh, NULL, 0, 0);
-        printSharingState(fresh, "Fresh window", rebuilt);
-        require(NO, "disabling Stealth did not restore capture on the existing viewer");
-    }
-    require(status == 0, "the native Stealth transition failed");
-    require(viewer.sharingType == expected, "AppKit did not retain the requested sharing type");
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:6];
+    while (child.running && deadline.timeIntervalSinceNow > 0)
+        dispatchEventsUntil([NSDate dateWithTimeIntervalSinceNow:0.025]);
+    if (child.running) { [child terminate]; return ProbeFailed; }
+    return child.terminationStatus;
 }
 
 static void checkPresentation(NSWindow *viewer, NSWindow *caller) {
@@ -92,15 +157,23 @@ static void checkPresentation(NSWindow *viewer, NSWindow *caller) {
     require(viewer.isOpaque && !frameView.layer.mask, "the ordinary private viewer can be locally transparent");
 }
 
-int main(void) {
+int main(int argc, const char **argv) {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
+        if (argc == 3 && strcmp(argv[1], "--probe") == 0) {
+            // This child owns no windows and never asks for permission. CI can
+            // exercise the same pixels through the per-process API without TCC.
+            if (!CGPreflightScreenCaptureAccess()) return NoConsent;
+            if (@available(macOS 14.4, *)) return captureMarker((CGWindowID)strtoul(argv[2], NULL, 10), NO);
+            return ProbeFailed;
+        }
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         [app finishLaunching];
         NSWindow *caller = [[NSWindow alloc] initWithContentRect:NSMakeRect(150, 150, 680, 420)
             styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
         NSWindow *viewer = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 480, 280)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+        viewer.contentView = [[MarkerView alloc] initWithFrame:viewer.contentView.bounds];
         [caller center];
         [caller makeKeyAndOrderFront:nil];
         if (@available(macOS 14.0, *)) [app activate];
@@ -134,8 +207,30 @@ int main(void) {
         checkPresentation(viewer, caller);
         // The optional video-layer mask is disabled here so this check verifies
         // the OS-level sharing preference without depending on a hardware decoder.
-        checkStealth(viewer, YES);
-        checkStealth(viewer, NO);
+        if (@available(macOS 14.4, *)) {
+            [viewer display];
+            [CATransaction flush];
+            CGWindowID target = (CGWindowID)viewer.windowNumber;
+            int baseline = externalMarker(target);
+            BOOL ownProcess = baseline == NoConsent;
+            if (ownProcess) baseline = captureMarker(target, YES);
+            fprintf(stderr, "Calibrating %s pixel probe: baseline=%d\n",
+                    ownProcess ? "current-process ScreenCaptureKit" : "external ScreenCaptureKit", baseline);
+            require(baseline == MarkerVisible, "initial capture did not contain the viewer's red/blue marker");
+            for (int cycle = 0; cycle < 2; cycle++) {
+                checkStealth(viewer, YES);
+                // Current macOS can include legacy-protected windows in ScreenCaptureKit.
+                // Record that separately from the legacy permission asserted above.
+                int on = ownProcess ? captureMarker(target, YES) : externalMarker(target);
+                fprintf(stderr, "Cycle %d: Stealth on, ScreenCaptureKit marker result=%d\n", cycle + 1, on);
+                checkStealth(viewer, NO);
+                int off = ownProcess ? captureMarker(target, YES) : externalMarker(target);
+                fprintf(stderr, "Cycle %d: Stealth off, ScreenCaptureKit marker result=%d\n", cycle + 1, off);
+                require(off == MarkerVisible, "disabling Stealth did not restore the visible marker");
+            }
+        } else {
+            require(NO, "the capture smoke requires a macOS 14.4 or later runner");
+        }
         require(viewer.isVisible && viewer.isKeyWindow, "the Stealth toggle hid or defocused the viewer");
         require([viewer.dockTile.contentView isKindOfClass:NSImageView.class] &&
                 ((NSImageView *)viewer.dockTile.contentView).image != nil, "Stealth changes lost the private Dock tile");
