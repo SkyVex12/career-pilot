@@ -661,15 +661,15 @@ fn prepare_private_macos_window(
     // Both NSWindows are borrowed on AppKit's main thread only for this synchronous call.
     let status =
         unsafe { copilot_private_viewer_prepare(ns_window, opener, u8::from(stealth), u8::from(use_mask)) };
-    if status == 1 && !stealth {
-        report(
-            window.app_handle(),
-            window.label(),
-            false,
-            reason,
-            None,
-            Some("macOS has not confirmed that other apps can capture the private viewer.".into()),
-        );
+    let warning = match (status, stealth) {
+        (1, false) => Some("macOS has not confirmed that other apps can capture the private viewer."),
+        (2, true) => Some(
+            "The Stealth video mask is active, but macOS has not confirmed the legacy window capture restriction.",
+        ),
+        _ => None,
+    };
+    if let Some(warning) = warning {
+        report(window.app_handle(), window.label(), stealth, reason, None, Some(warning.into()));
         return Ok(());
     }
     let error = match status {

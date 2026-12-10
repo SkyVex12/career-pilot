@@ -10,6 +10,8 @@
 #include <string.h>
 
 static char CopilotCaptureMaskKey;
+static char PrivateViewerKey;
+static BOOL private_viewer_sharing_matches(NSWindow *viewer, NSWindowSharingType requested);
 
 @interface CopilotCaptureMask : NSObject
 @property (weak) NSWindow *window;
@@ -142,6 +144,9 @@ static char CopilotCaptureMaskKey;
             // Recover usability, not a false guarantee of capture protection.
             NSLog(@"Copilot: experimental capture mask failed (%@); restoring visible content. Stop screen sharing and retry Stealth mode.", renderError);
             [self remove];
+            if (objc_getAssociatedObject(window, &PrivateViewerKey) &&
+                !private_viewer_sharing_matches(window, NSWindowSharingNone))
+                [window orderOut:nil];
             return;
         }
     }
@@ -233,11 +238,25 @@ static BOOL private_viewer_sharing_matches(NSWindow *viewer, NSWindowSharingType
     return viewer.sharingType == requested;
 }
 
+static int32_t private_viewer_visibility_status(NSWindow *viewer, BOOL stealth, BOOL mask) {
+    NSWindowSharingType sharing = stealth ? NSWindowSharingNone : NSWindowSharingReadOnly;
+    if (private_viewer_sharing_matches(viewer, sharing)) return 0;
+    [CATransaction flush];
+    if (private_viewer_sharing_matches(viewer, sharing)) return 0;
+    if (stealth && !mask) {
+        [viewer orderOut:nil];
+        return -2;
+    }
+    // 1: release unconfirmed. 2: AV mask installed but legacy flag unconfirmed.
+    return stealth ? 2 : 1;
+}
+
 // A null opener rechecks protection for a token request or settings change. Only
 // the explicit Open action may change Spaces, raise the viewer or take focus.
 int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t stealth, uint8_t useExperimentalMask) {
     if (![NSThread isMainThread] || !handle || handle == openerHandle) return -1;
     NSWindow *viewer = (__bridge NSWindow *)handle;
+    objc_setAssociatedObject(viewer, &PrivateViewerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     set_private_viewer_dock_tile(viewer);
     NSWindowSharingType sharing = stealth ? NSWindowSharingNone : NSWindowSharingReadOnly;
     // After switching None -> ReadOnly, AppKit can continue to return None
@@ -248,22 +267,18 @@ int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t
     // this process using their SCContentFilter.
     BOOL mask = stealth && useExperimentalMask;
     if (copilot_capture_mask_set(handle, mask) != 0) return -3;
+    if (mask) {
+        CopilotCaptureMask *installed = objc_getAssociatedObject(viewer, &CopilotCaptureMaskKey);
+        if (!installed.active || !installed.shield.preventsCapture || installed.view.layer.mask != installed.shield)
+            return -3;
+    }
     if (!mask) {
         if (!viewer.opaque) viewer.opaque = YES;
         if (![viewer.backgroundColor isEqual:NSColor.windowBackgroundColor])
             viewer.backgroundColor = NSColor.windowBackgroundColor;
     }
-    int32_t visibilityStatus = 0;
-    if (!private_viewer_sharing_matches(viewer, sharing)) {
-        [CATransaction flush];
-        if (!private_viewer_sharing_matches(viewer, sharing)) {
-            if (stealth) return -2;
-            // An unconfirmed release can only leave this viewer more private.
-            // The user can still open it and CoRuby still excludes the process.
-            visibilityStatus = 1;
-        }
-    }
-    if (!openerHandle) return visibilityStatus;
+    int32_t visibilityStatus = private_viewer_visibility_status(viewer, stealth, mask);
+    if (!openerHandle || visibilityStatus < 0) return visibilityStatus;
 
     NSWindow *opener = (__bridge NSWindow *)openerHandle;
     NSScreen *screen = opener.screen;
@@ -290,5 +305,7 @@ int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t
     if (@available(macOS 14.0, *)) [NSApp activate];
     else [NSApp activateIgnoringOtherApps:YES];
     [viewer makeKeyAndOrderFront:nil];
-    return viewer.visible && NSIntersectsRect(viewer.frame, visible) ? visibilityStatus : -5;
+    if (!viewer.visible || !NSIntersectsRect(viewer.frame, visible)) return -5;
+    // A hidden window may have been absent from the WindowServer list earlier.
+    return private_viewer_visibility_status(viewer, stealth, mask);
 }

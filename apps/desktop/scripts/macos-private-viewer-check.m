@@ -1,5 +1,6 @@
 // Exercise the same AppKit entry point as a host opening the private viewer.
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -39,8 +40,8 @@ static void requireKeyWindow(NSWindow *window, const char *action) {
     }
 }
 
-static void checkStealth(NSWindow *window, BOOL enabled) {
-    int32_t status = copilot_private_viewer_prepare((__bridge void *)window, NULL, enabled, 0);
+static int32_t checkStealth(NSWindow *window, BOOL enabled, BOOL useMask) {
+    int32_t status = copilot_private_viewer_prepare((__bridge void *)window, NULL, enabled, useMask);
     NSArray *info = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,
                                                                  (CGWindowID)window.windowNumber));
     NSDictionary *entry = info.firstObject;
@@ -54,15 +55,28 @@ static void checkStealth(NSWindow *window, BOOL enabled) {
             enabled ? "Enable Stealth" : "Disable Stealth", (int)status,
             (unsigned long)window.sharingType, sharing ? (long)sharing.integerValue : -1L,
             (long)window.windowNumber, window.isVisible, window.isKeyWindow);
-    require(status == 0, "the native Stealth transition was not confirmed");
+    NSView *frame = window.contentView.superview ?: window.contentView;
+    CALayer *mask = frame.layer.mask;
     if (enabled) {
-        require(window.sharingType == NSWindowSharingNone &&
-                (!sharing || sharing.integerValue == kCGWindowSharingNone),
-                "Stealth left the viewer readable through the legacy window API");
+        BOOL legacyProtected = (!sharing || sharing.integerValue == kCGWindowSharingNone) &&
+                               window.sharingType == NSWindowSharingNone;
+        if (useMask) {
+            require([mask isKindOfClass:AVSampleBufferDisplayLayer.class] &&
+                    ((AVSampleBufferDisplayLayer *)mask).preventsCapture,
+                    "the default Stealth video mask is missing or capture-enabled");
+            require((status == 0 && legacyProtected) || (status == 2 && !legacyProtected),
+                    "the result does not describe the installed mask and reported legacy restriction");
+        } else {
+            require(!mask, "the disabled experimental mask is still installed");
+            require((status == 0 && legacyProtected) || (status == -2 && !window.visible),
+                    "the unmasked viewer is readable and still visible");
+        }
     } else {
+        require(status == 0 && !mask && window.opaque, "turning Stealth off did not restore the ordinary window");
         require(sharing && sharing.integerValue == kCGWindowSharingReadOnly,
                 "WindowServer did not restore read-only access to the visible viewer");
     }
+    return status;
 }
 
 @interface MarkerView : NSView
@@ -205,8 +219,6 @@ int main(int argc, const char **argv) {
         [caller makeKeyAndOrderFront:nil];
         require(copilot_private_viewer_prepare(panel, owner, 0, 0) == 0, "reopening the existing viewer failed");
         checkPresentation(viewer, caller);
-        // The optional video-layer mask is disabled here so this check verifies
-        // the OS-level sharing preference without depending on a hardware decoder.
         if (@available(macOS 14.4, *)) {
             [viewer display];
             [CATransaction flush];
@@ -218,16 +230,26 @@ int main(int argc, const char **argv) {
                     ownProcess ? "current-process ScreenCaptureKit" : "external ScreenCaptureKit", baseline);
             require(baseline == MarkerVisible, "initial capture did not contain the viewer's red/blue marker");
             for (int cycle = 0; cycle < 2; cycle++) {
-                checkStealth(viewer, YES);
-                // Current macOS can include legacy-protected windows in ScreenCaptureKit.
-                // Record that separately from the legacy permission asserted above.
+                NSRect previous = viewer.frame;
+                checkStealth(viewer, YES, YES);
+                require(viewer.isVisible && viewer.isKeyWindow && NSEqualRects(viewer.frame, previous),
+                        "enabling the normal Stealth mask hid, moved, resized or defocused the viewer");
+                [CATransaction flush];
                 int on = ownProcess ? captureMarker(target, YES) : externalMarker(target);
                 fprintf(stderr, "Cycle %d: Stealth on, ScreenCaptureKit marker result=%d\n", cycle + 1, on);
-                checkStealth(viewer, NO);
+                require(on == MarkerAbsent, "the calibrated recorder still sees the marker with the mask installed");
+                checkStealth(viewer, NO, NO);
                 int off = ownProcess ? captureMarker(target, YES) : externalMarker(target);
                 fprintf(stderr, "Cycle %d: Stealth off, ScreenCaptureKit marker result=%d\n", cycle + 1, off);
                 require(off == MarkerVisible, "disabling Stealth did not restore the visible marker");
             }
+            // The explicit opt-out from the AV mask has only the legacy flag.
+            // A positively readable surface must not continue to show the track.
+            int32_t unmasked = checkStealth(viewer, YES, NO);
+            require(copilot_private_viewer_prepare(panel, owner, 0, 0) == 0,
+                    "could not reopen the viewer after turning off legacy-only protection");
+            if (unmasked == -2) requireKeyWindow(viewer, "Reopen after unconfirmed legacy-only protection");
+            checkStealth(viewer, NO, NO);
         } else {
             require(NO, "the capture smoke requires a macOS 14.4 or later runner");
         }
