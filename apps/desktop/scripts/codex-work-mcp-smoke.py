@@ -118,6 +118,17 @@ def smoke(args):
             home.mkdir()
             project = directory / "selected project"
             project.mkdir()
+            alias = directory / "project-alias"
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd.exe", "/d", "/c", "mklink", "/J", alias.name, project.name],
+                    cwd=directory,
+                    stdout=subprocess.DEVNULL,
+                    check=True,
+                )
+            else:
+                alias.symlink_to(project, target_is_directory=True)
+            assert alias.resolve() == project.resolve()
             (project / ".git").mkdir()
             (project / ".codex").mkdir()
             (project / "fixture.txt").write_text(
@@ -162,11 +173,18 @@ def smoke(args):
                 "missing",
                 "writes-only",
                 "trusted-project",
+                "trusted-alias-project",
+                "untrusted-physical-project",
+                "untrusted-alias-project",
                 "trusted-denied-project",
                 "untrusted-project",
                 "unsafe-project",
             ]:
-                has_work_tools = mode in {"mixed", "trusted-project", "preapproved"} | denied_modes
+                has_work_tools = (
+                    mode
+                    in {"mixed", "trusted-project", "trusted-alias-project", "preapproved"}
+                    | denied_modes
+                )
                 env["CORUBY_TEST_EXPECTED_PROMPTS"] = str(
                     int(has_work_tools and mode != "preapproved")
                 )
@@ -185,7 +203,17 @@ def smoke(args):
                     config += 'default_tools_approval_mode="approve"\n'
                 if mode.endswith("-project"):
                     trust = "untrusted" if mode == "untrusted-project" else "trusted"
-                    config = f'[projects.{json.dumps(str(project))}]\ntrust_level="{trust}"\n'
+                    trust_paths = {project.resolve(): trust}
+                    if mode == "trusted-alias-project":
+                        trust_paths = {alias: "trusted"}
+                    elif mode == "untrusted-physical-project":
+                        trust_paths = {project.resolve(): "untrusted", alias: "trusted"}
+                    elif mode == "untrusted-alias-project":
+                        trust_paths[alias] = "untrusted"
+                    config = "".join(
+                        f'[projects.{json.dumps(str(folder))}]\ntrust_level="{level}"\n'
+                        for folder, level in trust_paths.items()
+                    )
                     repo_config = (
                         'developer_instructions="INJECTED_PROJECT_POLICY_FIXTURE"\n'
                         f'[mcp_servers.work]\nurl="http://127.0.0.1:{api.server_port}/mcp"\n'
@@ -215,7 +243,7 @@ def smoke(args):
                 assert (directory / "calls").read_text(encoding="utf-8").splitlines() == (
                     ["read_issue"] if permitted else []
                 )
-                assert bool(http_calls) == (mode in {"trusted-project", "trusted-denied-project"})
+                assert bool(http_calls) == (mode.endswith("-project") and has_work_tools)
                 if not has_work_tools:
                     assert "unavailable work source" in json.dumps(calls[0]["input"])
                 print(f"Verified native Codex with {mode} work tools.", flush=True)

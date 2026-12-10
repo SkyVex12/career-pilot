@@ -4,7 +4,7 @@ use super::super::agent::{Diagnostic, Provider, command};
 use super::super::workspace_tools::WorkspaceServer;
 use super::{response, rpc, valid_server_name};
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::BufReader;
 
@@ -26,19 +26,40 @@ fn project_layer<'a>(config: &'a Value, root: &Path) -> Option<&'a Value> {
     })
 }
 
-fn trusted_by_owner(config: &Value, root: &Path) -> bool {
-    config["layers"].as_array().is_some_and(|layers| {
-        layers.iter().any(|layer| {
-            layer["name"]["type"] == "user"
-                && layer["disabledReason"].is_null()
-                && layer["config"]["projects"].as_object().is_some_and(|projects| {
-                    projects.iter().any(|(path, entry)| {
-                        dunce::simplified(Path::new(path)) == dunce::simplified(root)
-                            && entry["trust_level"] == "trusted"
-                    })
-                })
-        })
-    })
+fn same_checkout(path: &Path, root: &Path) -> bool {
+    let root = dunce::simplified(root);
+    if dunce::simplified(path) == root {
+        return true;
+    }
+    // Avoid probing unrelated network shares while looking through the owner's local trust entries.
+    #[cfg(windows)]
+    if dunce::simplified(path).to_string_lossy().starts_with(r"\\") {
+        return false;
+    }
+    path.is_absolute() && path.canonicalize().is_ok_and(|p| dunce::simplified(&p) == root)
+}
+
+fn trusted_folder(config: &Value, root: &Path) -> Option<PathBuf> {
+    let mut trusted = None;
+    for layer in config["layers"].as_array()? {
+        if layer["name"]["type"] != "user" || !layer["disabledReason"].is_null() {
+            continue;
+        }
+        let Some(projects) = layer["config"]["projects"].as_object() else { continue };
+        for (path, entry) in projects {
+            let path = Path::new(path);
+            if same_checkout(path, root) {
+                // An explicit restriction for the same checkout wins across path aliases.
+                if entry["trust_level"] != "trusted" {
+                    return None;
+                }
+                if trusted.is_none() || dunce::simplified(path) == dunce::simplified(root) {
+                    trusted = Some(path.to_owned());
+                }
+            }
+        }
+    }
+    trusted
 }
 
 fn http_transport(settings: &Value) -> Option<Value> {
@@ -116,17 +137,16 @@ pub(super) async fn read(
     initial: &Value,
 ) -> ProjectMcps {
     let mut out = ProjectMcps::default();
-    if !project_layer(initial, root)
+    let Some(servers) = project_layer(initial, root)
         .and_then(|p| p["config"]["mcp_servers"].as_object())
-        .is_some_and(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty())
+    else {
         return out;
-    }
+    };
     out.skipped = true;
+    let Some(trusted_path) = trusted_folder(initial, root) else { return out };
     let path = root.join(".codex/config.toml");
-    if !trusted_by_owner(initial, root)
-        || !path.canonicalize().is_ok_and(|p| dunce::simplified(&p) == dunce::simplified(&path))
-    {
+    if !path.canonicalize().is_ok_and(|p| dunce::simplified(&p) == dunce::simplified(&path)) {
         return out;
     }
     let metadata = async {
@@ -140,22 +160,28 @@ pub(super) async fn read(
         rpc(&mut input,json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"coruby","version":"1"},"capabilities":{}}})).await.ok()?;
         response(&mut output, &mut input, 1).await.ok()?;
         rpc(&mut input, json!({"method":"initialized"})).await.ok()?;
-        rpc(&mut input, json!({"id":2,"method":"config/read","params":{"includeLayers":true,"cwd":root}}))
-            .await
-            .ok()?;
+        rpc(
+            &mut input,
+            json!({"id":2,"method":"config/read","params":{"includeLayers":true,"cwd":trusted_path}}),
+        )
+        .await
+        .ok()?;
         response(&mut output, &mut input, 2).await.ok()
     };
     let Ok(Some(native)) = tokio::time::timeout(Duration::from_secs(4), metadata).await else {
         return out;
     };
-    let Some(layer) = project_layer(&native, root) else { return out };
-    // A persisted user trust entry cannot override a current native/managed disable.
-    if !trusted_by_owner(&native, root) || !layer["disabledReason"].is_null() {
-        return out;
-    }
-    let Some(servers) = layer["config"]["mcp_servers"].as_object() else {
+    let Some(layer) = project_layer(&native, &trusted_path).or_else(|| project_layer(&native, root)) else {
         return out;
     };
+    // Ask Codex about the owner's saved spelling, e.g. /var vs /private/var on macOS.
+    // An active native layer must still describe exactly the selected physical checkout.
+    if trusted_folder(&native, root).as_ref() != Some(&trusted_path)
+        || !layer["disabledReason"].is_null()
+        || layer["config"]["mcp_servers"].as_object() != Some(servers)
+    {
+        return out;
+    }
     out.skipped = false;
     for (name, settings) in servers {
         if settings["enabled"] == false {
