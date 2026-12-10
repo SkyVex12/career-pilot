@@ -61,13 +61,22 @@ async fn prepare(viewer: &WebviewWindow, opener: Option<WebviewWindow>) -> Resul
     if viewer.label() != LABEL {
         return Err("Open the protected viewer to watch the assistant's screen.".into());
     }
+    #[cfg(target_os = "macos")]
+    let outcome = super::stealth::prepare_private_viewer(viewer, opener).await;
+    #[cfg(not(target_os = "macos"))]
+    let outcome = prepare_on_main_thread(viewer, opener).await;
+    if outcome.is_err() {
+        let _ = viewer.destroy();
+    }
+    outcome
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn prepare_on_main_thread(viewer: &WebviewWindow, opener: Option<WebviewWindow>) -> Result<(), String> {
     let (send, done) = tokio::sync::oneshot::channel();
     let presentation = viewer.clone();
     viewer
         .run_on_main_thread(move || {
-            #[cfg(target_os = "macos")]
-            let outcome = super::stealth::prepare_private_viewer(&presentation, opener.as_ref());
-            #[cfg(not(target_os = "macos"))]
             let outcome = super::native_screen::protect_return_viewer(&presentation).and_then(|()| {
                 if opener.is_some() {
                     if presentation.is_minimized().map_err(|e| e.to_string())? {
@@ -78,9 +87,6 @@ async fn prepare(viewer: &WebviewWindow, opener: Option<WebviewWindow>) -> Resul
                 }
                 Ok(())
             });
-            if outcome.is_err() {
-                let _ = presentation.destroy();
-            }
             let _ = send.send(outcome);
         })
         .map_err(|error| error.to_string())?;

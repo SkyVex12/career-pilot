@@ -218,15 +218,21 @@ int32_t copilot_private_viewer_prepare(void *handle, void *openerHandle, uint8_t
     NSWindow *viewer = (__bridge NSWindow *)handle;
     set_private_viewer_dock_tile(viewer);
     NSWindowSharingType sharing = stealth ? NSWindowSharingNone : NSWindowSharingReadOnly;
-    viewer.sharingType = sharing;
-    if (viewer.sharingType != sharing) return -2;
+    if (viewer.sharingType != sharing) viewer.sharingType = sharing;
     // CoRuby's sharing, recording and screenshot paths independently exclude
     // this process using their SCContentFilter.
     BOOL mask = stealth && useExperimentalMask;
     if (copilot_capture_mask_set(handle, mask) != 0) return -3;
     if (!mask) {
-        viewer.opaque = YES;
-        viewer.backgroundColor = NSColor.windowBackgroundColor;
+        if (!viewer.opaque) viewer.opaque = YES;
+        if (![viewer.backgroundColor isEqual:NSColor.windowBackgroundColor])
+            viewer.backgroundColor = NSColor.windowBackgroundColor;
+    }
+    if (viewer.sharingType != sharing) {
+        [CATransaction flush];
+        // A pending relaxation remains more restrictive. Let the AppKit event
+        // loop run before checking again. Tightening a guard must fail closed.
+        if (viewer.sharingType != sharing) return stealth ? -2 : -6;
     }
     if (!openerHandle) return 0;
 
