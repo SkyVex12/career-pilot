@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { emit } from "@tauri-apps/api/event";
 import { mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, expect, it, vi } from "vitest";
@@ -33,7 +34,10 @@ it("selects one presenter with the last server revision and opens only the nativ
   fireEvent.click(select);
   fireEvent.click(await screen.findByRole("option", { name: "Alex" }));
   fireEvent.click(await screen.findByText("Open private viewer"));
-  expect(ipc.calls.some(call => call.cmd === "open_screen_return_window")).toBe(true);
+  expect(ipc.calls.filter(call => call.cmd === "open_screen_return_window")).toEqual([
+    { cmd: "open_screen_return_window", args: {} },
+  ]);
+  expect(screen.queryByRole("combobox", { name: "Private viewer size" })).toBeNull();
   expect(ipc.apiCalls("POST")).toEqual([]);
 });
 
@@ -68,4 +72,23 @@ it("opens a receive-only room in the protected window and closes it on call end"
   await act(() => emit("copilot://event", { seq: 1, event: { kind: "stopped" } }));
   await waitFor(() => expect(stop).toHaveBeenCalledOnce());
   expect(screen.getByText("No assistant is authorized to share.")).toBeVisible();
+});
+
+it("drags the private viewer by its header and leaves its controls available", async () => {
+  mockWindows("screen-return");
+  ipc.handle("live_status", () => ({ running: true, session_id: "call" }));
+  ipc.api("GET", /^\/sessions\/call\/screen-return$/, () => selection);
+  vi.spyOn(ReturnViewer.prototype, "start").mockResolvedValue();
+  const user = userEvent.setup();
+  render(<PrivateReturnWindow />);
+  const quality = await screen.findByRole("combobox", { name: "Assistant screen quality" });
+  const title = screen.getByText("Assistant’s screen");
+  await user.pointer({ target: title, keys: "[MouseLeft]" });
+  await user.pointer({ target: title.parentElement!, keys: "[MouseLeft]" });
+  await user.pointer({ target: title, keys: "[MouseRight]" });
+  await user.click(quality);
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Close viewer" }));
+  expect(ipc.calls.filter(call => call.cmd === "start_window_drag")).toHaveLength(2);
+  expect(ipc.calls.filter(call => call.cmd === "plugin:window|close")).toHaveLength(1);
 });

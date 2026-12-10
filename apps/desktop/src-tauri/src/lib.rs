@@ -1101,7 +1101,7 @@ async fn api_call(
         }
         if path.starts_with("/sessions/") {
             if path.ends_with("/token") {
-                screen_return_window::protect(&window, false).await?;
+                screen_return_window::protect(&window).await?;
             }
             let requested = path.split('/').nth(2).and_then(|id| Uuid::parse_str(id).ok());
             if requested != state.active_session_id() {
@@ -2911,6 +2911,11 @@ fn set_overlay_on_top(app: AppHandle, on: bool) -> Res<()> {
         }
     })?;
     app.state::<AppState>().update_settings(|s| s.overlay_on_top = on);
+    if let Some(viewer) = app.get_webview_window(screen_return_window::LABEL)
+        && let Err(error) = screen_return_window::sync_on_top(&viewer)
+    {
+        tracing::warn!("Could not apply Always on top to the private viewer: {error}");
+    }
     emit_window_prefs(&app);
     Ok(())
 }

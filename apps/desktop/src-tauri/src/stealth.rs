@@ -65,9 +65,7 @@ impl Default for CapturePolicy {
 
 impl CapturePolicy {
     fn request(&self, label: &str) -> (bool, &'static str) {
-        if label == crate::screen_return_window::LABEL {
-            (true, "private screen viewer")
-        } else if label == "overlay" && !self.screenshot_leases.is_empty() {
+        if label == "overlay" && !self.screenshot_leases.is_empty() {
             (true, "screenshot")
         } else if self.stealth {
             (true, "stealth")
@@ -387,6 +385,11 @@ fn present(label: &str, window: &WebviewWindow, on: bool, display_name: &str) {
     // Both WebRTC's GDI and WGC source lists skip untitled windows, but neither checks
     // display affinity. Keeping the title here exposes a named (often blank) picker tile.
     // Do this before show, and keep affinity enabled to protect actual screen capture.
+    if label == crate::screen_return_window::LABEL {
+        let _ = window.set_title(crate::screen_return_window::title(on));
+        let _ = window.set_skip_taskbar(on);
+        return;
+    }
     let title = if cfg!(windows) && on { "" } else { display_name };
     let _ = window.set_title(title);
     if label != "main" && label != "overlay" {
@@ -612,8 +615,13 @@ unsafe extern "system" {
 
 #[cfg(target_os = "macos")]
 fn apply_macos_protection(window: &WebviewWindow, label: &str, ns_window: *mut std::ffi::c_void) {
-    // Read on the window thread. Screenshot release and a global Stealth toggle can
-    // change the ordinary windows while the private viewer stays excluded.
+    // Read on the window thread so a delayed refresh observes the latest choice.
+    if label == crate::screen_return_window::LABEL {
+        if prepare_private_macos_window(window, ns_window, std::ptr::null_mut()).is_err() {
+            let _ = window.hide();
+        }
+        return;
+    }
     let (enabled, reason) = policy().lock().unwrap().request(label);
     let legacy_error = window.set_content_protected(enabled).err();
     let mask_enabled = enabled && std::env::var("COPILOT_DISABLE_CAPTURE_MASK").as_deref() != Ok("1");
@@ -629,11 +637,40 @@ fn apply_macos_protection(window: &WebviewWindow, label: &str, ns_window: *mut s
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn prepare_private_viewer(window: &WebviewWindow) -> Result<(), String> {
-    // The viewer is created and prepared on AppKit's main thread before show.
+pub(crate) fn prepare_private_viewer(
+    window: &WebviewWindow,
+    opener: Option<&WebviewWindow>,
+) -> Result<(), String> {
     let ns_window = window.ns_window().map_err(|error| error.to_string())?;
-    apply_macos_protection(window, window.label(), ns_window);
-    Ok(())
+    let opener = opener
+        .map(|win| win.ns_window())
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or(std::ptr::null_mut());
+    prepare_private_macos_window(window, ns_window, opener)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_private_macos_window(
+    window: &WebviewWindow,
+    ns_window: *mut std::ffi::c_void,
+    opener: *mut std::ffi::c_void,
+) -> Result<(), String> {
+    let (stealth, reason) = policy().lock().unwrap().request(window.label());
+    let use_mask = stealth && std::env::var("COPILOT_DISABLE_CAPTURE_MASK").as_deref() != Ok("1");
+    // Both NSWindows are borrowed on AppKit's main thread only for this synchronous call.
+    let status =
+        unsafe { copilot_private_viewer_prepare(ns_window, opener, u8::from(stealth), u8::from(use_mask)) };
+    let error = match status {
+        0 => None,
+        -2 => Some("Could not apply the viewer’s capture visibility setting."),
+        -3 => Some("Could not enable Stealth protection for the private viewer."),
+        -4 => Some("Could not find the display containing the workspace or overlay."),
+        -5 => Some("macOS could not show the private viewer on this display."),
+        _ => Some("The private viewer is unavailable on the window thread."),
+    };
+    report(window.app_handle(), window.label(), stealth, reason, None, error.map(str::to_owned));
+    error.map_or(Ok(()), |e| Err(e.to_owned()))
 }
 
 #[cfg(target_os = "macos")]
@@ -660,6 +697,12 @@ fn set_window(app: &AppHandle, label: &str, window: &WebviewWindow) {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn copilot_capture_mask_set(window: *mut std::ffi::c_void, enabled: u8) -> i32;
+    fn copilot_private_viewer_prepare(
+        window: *mut std::ffi::c_void,
+        opener: *mut std::ffi::c_void,
+        stealth: u8,
+        use_mask: u8,
+    ) -> i32;
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -737,22 +780,21 @@ mod tests {
     }
 
     #[test]
-    fn private_viewer_exclusion_survives_stealth_and_screenshot_transitions() {
+    fn private_viewer_external_capture_follows_stealth_independently_of_overlay_screenshots() {
         let mut policy = super::CapturePolicy::default();
         let private = crate::screen_return_window::LABEL;
         let capture = uuid::Uuid::from_u128(1);
-        let protected = (true, "private screen viewer");
-        assert_eq!(policy.request(private), protected);
+        assert_eq!(policy.request(private), (false, "off"));
         policy.screenshot_leases.insert(capture);
         for on in [true, false] {
             policy.stealth = on;
-            assert_eq!(policy.request(private), protected);
+            assert_eq!(policy.request(private), policy.request("main"));
             assert_eq!(policy.request("main").0, on);
             assert_eq!(policy.request("overlay"), (true, "screenshot"));
         }
         policy.release(capture);
         assert_eq!(policy.request("overlay"), (false, "off"));
-        assert_eq!(policy.request(private), protected);
+        assert_eq!(policy.request(private), (false, "off"));
     }
 
     #[test]

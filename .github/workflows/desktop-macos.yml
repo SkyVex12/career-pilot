@@ -140,6 +140,13 @@ jobs:
               apps/desktop/src-tauri/native/screen.m \
               apps/desktop/src-tauri/native/capture_mask.m
           done
+      - name: Open and reopen the protected private viewer on the host display
+        run: |
+          xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 \
+            apps/desktop/scripts/macos-private-viewer-check.m apps/desktop/src-tauri/native/capture_mask.m \
+            -framework AppKit -framework Foundation -framework AVFoundation -framework QuartzCore -framework CoreMedia \
+            -framework CoreVideo -framework CoreGraphics -o "$RUNNER_TEMP/private-viewer-check"
+          "$RUNNER_TEMP/private-viewer-check"
       - name: Check Core Audio device data and independent input and output access
         run: |
           for check in audio-checks audio-stream-checks audio-route-checks; do
