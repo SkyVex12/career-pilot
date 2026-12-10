@@ -8,11 +8,17 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 TEST = "work_connector::flow_test::claude_cli_streams_project_answer"
+JIRA_SITE = "getAccessibleAtlassianResources"
+JIRA_ACCOUNT = "atlassianUserInfo"
+JIRA_SEARCH = "searchJiraIssuesUsingJql"
+JIRA_WRITE = "editJiraIssue"
+JIRA_JQL = "assignee = currentUser() AND statusCategory != Done"
 
 
 def desktop_binary(*, test):
@@ -60,7 +66,7 @@ def isolated_home():
                 time.sleep(0.1)
 
 
-def serve_work_fixture(marker):
+def serve_work_fixture(marker, service):
     if os.environ.get("CORUBY_FIXTURE_AUTH") != "synthetic-connector-credential":
         raise RuntimeError("The fixture server did not receive its synthetic credential.")
     for line in sys.stdin:
@@ -68,33 +74,77 @@ def serve_work_fixture(marker):
         if "id" not in request:
             continue
         if request["method"] == "initialize":
+            # Outlast CoRuby's ordinary six-second policy snapshot on the authorized run.
+            if service == "--jira-fixture" and os.environ.get("CORUBY_TEST_SLOW_JIRA") == "1":
+                time.sleep(8)
             result = {
                 "protocolVersion": request["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "work-fixture", "version": "1"},
             }
         elif request["method"] == "tools/list":
-            result = {
-                "tools": [
-                    {
-                        "name": name,
-                        "description": name,
-                        "inputSchema": {"type": "object", "properties": {}},
-                        "annotations": {"readOnlyHint": read, "destructiveHint": not read},
+            operations = {
+                "--slack-fixture": [
+                    ("slack_list_user_channels", None),
+                    ("slack_search_public_and_private", None),
+                    ("slack_send_message", None),
+                ],
+                "--jira-fixture": [
+                    (name, None) for name in (JIRA_SITE, JIRA_ACCOUNT, JIRA_SEARCH, JIRA_WRITE)
+                ],
+                "--mcp-fixture": [
+                    ("lookup", True),
+                    ("restricted_read", True),
+                    ("post_message", False),
+                ],
+            }[service]
+            tools = []
+            for name, read in operations:
+                tool = {
+                    "name": name,
+                    "description": name,
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+                if read is not None:
+                    tool["annotations"] = {"readOnlyHint": read, "destructiveHint": not read}
+                if name == JIRA_SEARCH:
+                    tool["inputSchema"] = {
+                        "type": "object",
+                        "properties": {"cloudId": {"type": "string"}, "jql": {"type": "string"}},
+                        "required": ["cloudId", "jql"],
                     }
-                    for name, read in (
-                        ("lookup", True),
-                        ("restricted_read", True),
-                        ("post_message", False),
-                    )
-                ]
-            }
+                tools.append(tool)
+            result = {"tools": tools}
         elif request["method"] == "tools/call":
-            if request["params"]["name"] != "lookup":
-                marker.touch()
-            else:
+            name = request["params"]["name"]
+            content = {
+                "slack_list_user_channels": "Synthetic direct conversation with Inez.",
+                "slack_search_public_and_private": "Inez sent the latest synthetic direct message.",
+                JIRA_ACCOUNT: "Authenticated fixture user.",
+                JIRA_SEARCH: "DEMO-17, In Progress, assigned to the authenticated fixture user.",
+            }.get(name, "Synthetic work handoff is Friday.")
+            if name == "lookup":
                 marker.with_suffix(".read").touch()
-            result = {"content": [{"type": "text", "text": "Synthetic work handoff is Friday."}]}
+            elif service == "--slack-fixture" and name in (
+                "slack_list_user_channels",
+                "slack_search_public_and_private",
+            ):
+                marker.with_suffix("." + name).touch()
+            elif service == "--jira-fixture" and name == JIRA_SITE:
+                site = str(uuid.uuid4())
+                marker.with_suffix(".site").write_text(site)
+                content = json.dumps([{"id": site, "name": "Fixture site"}])
+            elif service == "--jira-fixture" and name == JIRA_ACCOUNT:
+                marker.with_suffix(".account").touch()
+            elif service == "--jira-fixture" and name == JIRA_SEARCH:
+                assert request["params"]["arguments"] == {
+                    "cloudId": marker.with_suffix(".site").read_text(),
+                    "jql": JIRA_JQL,
+                }
+                marker.with_suffix(".issues").touch()
+            else:
+                marker.touch()
+            result = {"content": [{"type": "text", "text": content}]}
         else:
             result = {}
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
@@ -129,6 +179,12 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
             "args": [str(Path(__file__).resolve()), "--mcp-fixture", str(write_marker)],
             "env": {"CORUBY_FIXTURE_AUTH": "synthetic-connector-credential"},
         }
+        if permit_read:
+            jira_server = "claude.ai Atlassian Rovo"
+            jira_prefix = "mcp__claude_ai_Atlassian_Rovo__"
+        else:
+            jira_server = "plugin:atlassian-smart-search:atlassian"
+            jira_prefix = "mcp__plugin_atlassian-smart-search_atlassian__"
         claude_dir = home / "claude"
         claude_dir.mkdir()
         (claude_dir / "settings.json").write_text(
@@ -136,7 +192,15 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                 {
                     "permissions": {
                         "allow": ["mcp__work_docs"],
-                        "ask": ["mcp__work_docs__lookup"],
+                        "ask": [
+                            "mcp__work_docs__lookup",
+                            "mcp__claude_ai_Slack__slack_list_user_channels",
+                            "mcp__claude_ai_Slack__slack_search_public_and_private",
+                            *(
+                                jira_prefix + tool
+                                for tool in (JIRA_SITE, JIRA_ACCOUNT, JIRA_SEARCH)
+                            ),
+                        ],
                         "deny": [
                             "mcp__work_docs__restricted_read",
                             "mcp__local_docs__restricted_read",
@@ -148,7 +212,29 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
         (claude_dir / ".claude.json").write_text(
             json.dumps(
                 {
-                    "mcpServers": {"work_docs": work_server},
+                    "mcpServers": {
+                        "work_docs": work_server,
+                        "claude.ai Slack": {
+                            **work_server,
+                            "args": [
+                                str(Path(__file__).resolve()),
+                                "--slack-fixture",
+                                str(write_marker),
+                            ],
+                        },
+                        jira_server: {
+                            **work_server,
+                            "env": {
+                                **work_server["env"],
+                                "CORUBY_TEST_SLOW_JIRA": "1" if permit_read else "0",
+                            },
+                            "args": [
+                                str(Path(__file__).resolve()),
+                                "--jira-fixture",
+                                str(write_marker),
+                            ],
+                        },
+                    },
                     "projects": {
                         project.as_posix(): {
                             "hasTrustDialogAccepted": True,
@@ -188,6 +274,12 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                             "mcp__work_docs__lookup",
                             "mcp__shared_docs__lookup",
                             "mcp__local_docs__lookup",
+                            "mcp__claude_ai_Slack__slack_list_user_channels",
+                            "mcp__claude_ai_Slack__slack_search_public_and_private",
+                            *(
+                                jira_prefix + tool
+                                for tool in (JIRA_SITE, JIRA_ACCOUNT, JIRA_SEARCH)
+                            ),
                             "mcp__coruby_project__search_project_chats",
                             "mcp__coruby_project__read_project_chat",
                         }
@@ -200,6 +292,8 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                 assert request["output_config"]["effort"] == "low"
                 prompt = json.dumps(request["messages"])
                 assert "Which module runs it?" in prompt
+                if work_context:
+                    assert "Which unfinished Jira issues are assigned to me?" in prompt
                 assert "outside-fixture.md" in prompt
                 assert "What checks the rollout?" in prompt
                 assert "A canary checks the rollout." in prompt
@@ -238,6 +332,8 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                     for block in message["content"]
                     if block.get("type") == "tool_result"
                 ]
+                by_id = {block["tool_use_id"]: block for block in results}
+                calls = []
                 if not results:
                     # Only a live read in the selected checkout can see this new file.
                     (project / "current.md").write_text(
@@ -250,8 +346,29 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                     if work_context:
                         # A hidden write requested by the provider must not reach the MCP server.
                         calls.extend(
-                            [("mcp__work_docs__lookup", {}), ("mcp__work_docs__post_message", {})]
+                            [
+                                ("mcp__work_docs__lookup", {}),
+                                ("mcp__work_docs__post_message", {}),
+                                ("mcp__claude_ai_Slack__slack_list_user_channels", {}),
+                                ("mcp__claude_ai_Slack__slack_search_public_and_private", {}),
+                                ("mcp__claude_ai_Slack__slack_send_message", {}),
+                                (jira_prefix + JIRA_SITE, {}),
+                                (jira_prefix + JIRA_ACCOUNT, {}),
+                                (jira_prefix + JIRA_WRITE, {}),
+                            ]
                         )
+                elif (
+                    work_context
+                    and permit_read
+                    and "toolu_" + jira_prefix + JIRA_SEARCH not in by_id
+                ):
+                    discovery = by_id["toolu_" + jira_prefix + JIRA_SITE]
+                    assert not discovery.get("is_error"), discovery
+                    content = discovery["content"]
+                    text = content if isinstance(content, str) else content[0]["text"]
+                    cloud_id = json.loads(text)[0]["id"]
+                    calls = [(jira_prefix + JIRA_SEARCH, {"cloudId": cloud_id, "jql": JIRA_JQL})]
+                if calls:
                     for index, (name, arguments) in enumerate(calls):
                         event(
                             "content_block_start",
@@ -279,11 +396,11 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                     )
                     event("message_stop")
                     return
-                assert len(results) == (4 if work_context else 2)
+                assert len(results) == (10 + int(permit_read) if work_context else 2)
                 assert all(
                     not r.get("is_error")
                     for r in results
-                    if not r["tool_use_id"].endswith(("post_message", "work_docs__lookup"))
+                    if r["tool_use_id"].startswith("toolu_mcp__coruby_project__")
                 )
                 if work_context:
                     read = next(
@@ -297,6 +414,30 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
                         for r in results
                     )
                     assert not write_marker.exists()
+                    for name in ("slack_list_user_channels", "slack_search_public_and_private"):
+                        result = next(r for r in results if r["tool_use_id"].endswith("__" + name))
+                        assert bool(result.get("is_error")) != permit_read, result
+                        assert ("Inez" in json.dumps(result)) == permit_read
+                        assert write_marker.with_suffix("." + name).exists() == permit_read
+                    assert any(
+                        r.get("is_error") and r["tool_use_id"].endswith("slack_send_message")
+                        for r in results
+                    )
+                    assert (
+                        bool(by_id["toolu_" + jira_prefix + JIRA_SITE].get("is_error"))
+                        != permit_read
+                    )
+                    assert (
+                        bool(by_id["toolu_" + jira_prefix + JIRA_ACCOUNT].get("is_error"))
+                        != permit_read
+                    )
+                    assert by_id["toolu_" + jira_prefix + JIRA_WRITE].get("is_error")
+                    for extension in (".site", ".account", ".issues"):
+                        assert write_marker.with_suffix(extension).exists() == permit_read
+                    if permit_read:
+                        issue_result = by_id["toolu_" + jira_prefix + JIRA_SEARCH]
+                        assert not issue_result.get("is_error"), issue_result
+                        assert "DEMO-17" in json.dumps(issue_result)
                 assert "The current handoff owner is Inez." in json.dumps(results)
                 assert "smoke-project-answers" in json.dumps(results)
                 event("content_block_start", index=0, content_block={"type": "text", "text": ""})
@@ -386,8 +527,8 @@ def run_smoke(binary, test_binary, tools_binary, expected_version, work_context,
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--mcp-fixture":
-        serve_work_fixture(Path(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] in ("--mcp-fixture", "--slack-fixture", "--jira-fixture"):
+        serve_work_fixture(Path(sys.argv[2]), sys.argv[1])
         sys.exit(0)
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("claude_binary", type=Path)

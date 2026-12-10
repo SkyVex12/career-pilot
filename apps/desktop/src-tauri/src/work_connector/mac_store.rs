@@ -348,6 +348,8 @@ mod tests {
             project_path: PathBuf::from(name),
             access: Default::default(),
             agent_access: Default::default(),
+            repository_bound: true,
+            project_auto_approve: true,
             source_pins: Default::default(),
             api_base: if local_only { String::new() } else { "https://test.example/v1".into() },
             owner_namespace: owner.into(),

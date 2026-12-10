@@ -128,7 +128,13 @@ async fn client_response(
             {
                 let mut call = calls.remove(call_id).unwrap_or_default();
                 call.update(&params["toolCall"]);
-                if let Some((server, tool)) = call.permitted()
+                let permitted = call.permitted();
+                if permitted.is_none()
+                    && let (Some(approvals), Some(name)) = (approvals, call.name.as_deref())
+                {
+                    approvals.policy_blocked(name);
+                }
+                if let Some((server, tool)) = permitted
                     && let Some(approvals) = approvals
                     && let Some(option) = params["options"].as_array().and_then(|opts| {
                         opts.iter().find(|o| o["kind"] == "allow_once").and_then(|o| o["optionId"].as_str())
@@ -401,12 +407,16 @@ mod tests {
         let root = Path::new(".");
         let opts =
             json!([{"kind":"allow_always","optionId":"forever"},{"kind":"allow_once","optionId":"once"}]);
-        for (name, session, enabled, expected) in [
-            ("mcp__atlassian__getJiraIssue", "meeting", true, "selected"),
-            ("mcp__atlassian__getJiraIssue", "other", true, "cancelled"),
-            ("mcp__atlassian__getJiraIssue", "meeting", false, "cancelled"),
-            ("mcp__slack__slack_send_message", "meeting", true, "cancelled"),
+        for (name, session, enabled, user_approved, expected) in [
+            ("mcp__atlassian__getJiraIssue", "meeting", true, true, "selected"),
+            ("mcp__atlassian__getJiraIssue", "meeting", true, false, "cancelled"),
+            ("mcp__atlassian__getJiraIssue", "other", true, true, "cancelled"),
+            ("mcp__atlassian__getJiraIssue", "meeting", false, true, "cancelled"),
+            ("mcp__slack__slack_send_message", "meeting", true, true, "cancelled"),
         ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (recorder, recorded) = crate::support_reports::Recorder::capture_for_test(temp.path());
+            let approvals = WorkApprovals::fixed(user_approved).with_recorder(recorder);
             let mut calls = std::collections::HashMap::new();
             calls
                 .entry("call".into())
@@ -420,13 +430,19 @@ mod tests {
                 root,
                 Some("meeting"),
                 enabled.then_some(&mut calls),
-                Some(&WorkApprovals::fixed(true)),
+                Some(&approvals),
             )
             .await;
             assert_eq!(result["id"], 8);
             assert_eq!(result["result"]["outcome"]["outcome"], expected);
             if expected == "selected" {
                 assert_eq!(result["result"]["outcome"]["optionId"], "once");
+            }
+            let events = recorded();
+            if name == "mcp__slack__slack_send_message" {
+                assert_eq!(events[0]["code"], "work_tool_policy_blocked");
+            } else {
+                assert_eq!(events, json!([]));
             }
         }
     }

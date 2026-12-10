@@ -80,7 +80,15 @@ impl WindowsProjectStore {
             return Err(invalid());
         }
         let mut extra = Map::new();
-        for field in ["github_repository", "work_context", "auto_approve", "agent_access", "source_pins"] {
+        for field in [
+            "github_repository",
+            "repository_bound",
+            "work_context",
+            "auto_approve",
+            "project_auto_approve",
+            "agent_access",
+            "source_pins",
+        ] {
             if let Some(value) = base.remove(field) {
                 extra.insert(field.to_owned(), value);
             }
@@ -238,7 +246,8 @@ mod tests {
             })
             .collect();
         json!({"id":"project","project_path":"C:/Projects/🦀","owner_namespace":"owner","device_token":"synthetic-only-bearer",
-            "pairing_ticket":"synthetic-only-ticket","agent_access":agents})
+            "pairing_ticket":"synthetic-only-ticket","repository_bound":true,
+            "project_auto_approve":false,"agent_access":agents})
     }
 
     fn read(store: &WindowsProjectStore, key: &str) -> Value {

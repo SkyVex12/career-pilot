@@ -38,6 +38,7 @@ choices!(Agent {
     AuthenticationFailed,
     Unavailable,
     LaunchOptionRejected,
+    WorkToolPolicyBlocked,
     Interrupted
 });
 choices!(Ui { WindowError, UnhandledRejection, RenderError, WindowLoadFailed, RecordingError, AgentError });

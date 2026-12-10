@@ -114,6 +114,14 @@ impl Account {
 #[derive(Clone, Default)]
 pub(crate) struct Recorder(Option<Arc<Account>>);
 impl Recorder {
+    #[cfg(test)]
+    pub(crate) fn capture_for_test(root: &Path) -> (Self, impl FnOnce() -> serde_json::Value) {
+        let reports = Reports::new(root);
+        reports.bind(Some(1), "fixture", Some("fixture-login"));
+        let owner = reports.scoped(1).unwrap();
+        (reports.recorder(), move || serde_json::to_value(owner.load().unwrap().recent).unwrap())
+    }
+
     pub fn event(&self, event: Event) {
         if let Some(account) = &self.0 {
             account.record(event);

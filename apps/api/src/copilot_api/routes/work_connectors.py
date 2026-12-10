@@ -572,6 +572,7 @@ async def enqueue(
     svc: SvcDep,
     response: Response,
     interactive_approvals: bool = False,
+    answer_mode: Literal["meeting", "meeting_typed", "standalone"] = "meeting",
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     uid = account.user_id
@@ -591,7 +592,7 @@ async def enqueue(
         ):
             raise HTTPException(422, "Prior conversation requires a private follow-up question.")
         payload = body.question
-        use_envelope = memory or interactive_approvals
+        use_envelope = memory or interactive_approvals or answer_mode != "meeting"
         if use_envelope:
             envelope: dict[str, Any] = {
                 "question": body.question,
@@ -602,6 +603,9 @@ async def enqueue(
                 envelope["context_summary"] = body.context_summary
             if interactive_approvals:
                 envelope["accepts_approvals"] = True
+            # Meeting is the historical default. An old client's retry has identical bytes.
+            if answer_mode != "meeting":
+                envelope["answer_mode"] = answer_mode
             payload = json.dumps(envelope, ensure_ascii=False)
         if existing:
             if (existing["question_key_version"] == MEMORY_VERSION) != memory or (
@@ -944,6 +948,8 @@ async def claim(
         }
         if envelope and envelope.get("accepts_approvals") is True:
             job["accepts_approvals"] = True
+        if envelope and "answer_mode" in envelope:
+            job["answer_mode"] = envelope["answer_mode"]
         if supports_history:
             job.update(
                 model=row["model"],

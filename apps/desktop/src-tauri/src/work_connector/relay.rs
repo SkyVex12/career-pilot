@@ -110,21 +110,18 @@ pub(super) async fn work(
             .await
             .map_err(|_| "Couldn't read the project computer’s agents.")??;
             let approvals = approvals.for_registration(profile.launch_pin.as_deref());
-            super::workspace_tools::with_access(
-                sources.channel(&super::source_key(&profile.id, profile.launch_pin.as_deref())).subscribe(),
-                |access| {
-                    agent::answer(
-                        profile.provider,
-                        folder,
-                        request,
-                        updates,
-                        profile.launch,
-                        profile.behavior,
-                        access,
-                        approvals,
-                    )
-                },
-            )
+            super::workspace_tools::with_access(sources.for_profile(&profile), |access| {
+                agent::answer(
+                    profile.provider,
+                    folder,
+                    request,
+                    updates,
+                    profile.launch,
+                    profile.behavior,
+                    access,
+                    approvals,
+                )
+            })
             .await
         }
     })

@@ -517,7 +517,7 @@ pub(super) async fn pull_requests(
     let origin = github_origin(root).await?;
     if !origin.eq_ignore_ascii_case(permitted) {
         return Err(
-            "The project's GitHub origin changed. Re-enable pull request access on the project computer."
+            "The project's GitHub origin changed. Reconnect the project folder on the project computer to use its new origin."
                 .into(),
         );
     }
@@ -558,15 +558,43 @@ pub(super) async fn pull_requests(
     if !ok {
         return Err("GitHub could not verify pull requests. Check GitHub CLI sign-in, access to this repository, and connectivity on the project computer.".into());
     }
-    let mut rows = scoped_pr_rows(&origin, &raw)?;
+    pr_search_result(&origin, &raw, base, head, title, limit)
+}
+
+fn pr_search_result(
+    origin: &str,
+    raw: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    title: Option<&str>,
+    limit: usize,
+) -> Result<Value, String> {
+    let mut rows = scoped_pr_rows(origin, raw)?;
     let more = rows.len() > limit;
     rows.retain(|row| {
         base.is_none_or(|b| row["baseRefName"] == b) && head.is_none_or(|h| row["headRefName"] == h)
     });
     rows.truncate(limit);
-    Ok(
-        json!({"repository":origin,"base":base,"head":head,"title":title,"more_results":more,"pull_requests":rows}),
-    )
+    let note = if more {
+        Some("The lookup reached its result limit. Report only the matches shown or narrow the search.")
+    } else if rows.is_empty() && head.is_some() {
+        Some(
+            "No PR matched these filters for this exact head branch. For a feature question, search its title words or ticket ID across head branches.",
+        )
+    } else if rows.is_empty() && title.is_some() {
+        Some(
+            "No PR title matched these filters. For a feature question, also check a related head branch found in the checkout.",
+        )
+    } else if rows.is_empty() && base.is_some() {
+        Some("No PR matched this exact target branch. Other target branches were outside the search.")
+    } else {
+        None
+    };
+    let mut result = json!({"repository":origin,"base":base,"head":head,"title":title,"more_results":more,"pull_requests":rows});
+    if let Some(note) = note {
+        result["scope_note"] = json!(note);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -598,6 +626,47 @@ mod tests {
             let mixed = json!([row, {"number":12,"url":url}]);
             assert!(scoped_pr_rows(repo, &mixed.to_string()).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn an_exact_head_miss_leaves_the_feature_open_for_a_title_search() {
+        let repo = "example/project";
+        let review = json!({
+            "number":7, "url":"https://github.com/example/project/pull/7", "state":"OPEN",
+            "title":"OPS-42 Device sync", "headRefName":"ops-42-device-sync-rc", "baseRefName":"release"
+        });
+        let rows = json!([review]).to_string();
+        let exact =
+            pr_search_result(repo, &rows, Some("release"), Some("ops-42-device-sync"), None, 10).unwrap();
+        assert_eq!(exact["pull_requests"], json!([]));
+        assert_eq!(exact["head"], "ops-42-device-sync");
+        assert!(exact["scope_note"].as_str().unwrap().contains("this exact head branch"));
+
+        let feature = pr_search_result(repo, &rows, Some("release"), None, Some("Device sync"), 10).unwrap();
+        assert_eq!(feature["pull_requests"], json!([review]));
+        assert!(feature["head"].is_null());
+        assert_eq!(feature["base"], "release");
+        assert!(feature.get("scope_note").is_none());
+
+        let other_target =
+            pr_search_result(repo, &rows, Some("main"), None, Some("Device sync"), 10).unwrap();
+        assert_eq!(other_target["pull_requests"], json!([]));
+        assert_eq!(other_target["base"], "main");
+        assert!(other_target["scope_note"].as_str().unwrap().contains("title"));
+    }
+
+    #[test]
+    fn a_truncated_page_cannot_establish_the_absence_of_a_pull_request() {
+        let repo = "example/project";
+        let raw = json!([
+            {"number":1,"url":"https://github.com/example/project/pull/1","headRefName":"other"},
+            {"number":2,"url":"https://github.com/example/project/pull/2","headRefName":"another"}
+        ])
+        .to_string();
+        let result = pr_search_result(repo, &raw, None, Some("feature"), None, 1).unwrap();
+        assert_eq!(result["pull_requests"], json!([]));
+        assert_eq!(result["more_results"], true);
+        assert!(result["scope_note"].as_str().unwrap().contains("result limit"));
     }
 
     #[test]

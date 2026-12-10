@@ -89,6 +89,7 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
             AgentSettings::default(),
             move |request, publish, _| async move {
                 assert_eq!(request.question, "How is the report generated?");
+                assert_eq!(request.answer_mode, AnswerMode::Meeting);
                 count.fetch_add(1, Ordering::SeqCst);
                 publish.send_modify(|p| p.text = "From ".into());
                 usage::codex_event(
@@ -103,14 +104,19 @@ async fn same_request_streams_text_and_usage_once_and_returns_terminal_without_w
         )
         .unwrap();
     assert!(first.status == Status::Queued);
-    let changed_agent = LocalOptions { agent_id: Some("another-profile".into()), ..LocalOptions::default() };
-    assert!(
-        queue
-            .start(binding, id, question.clone(), changed_agent, AgentSettings::default(), |_, _, _| async {
-                panic!("another profile cannot reuse this question ID")
-            })
-            .is_err()
-    );
+    for changed in [
+        LocalOptions { agent_id: Some("another-profile".into()), ..Default::default() },
+        LocalOptions { answer_mode: AnswerMode::MeetingTyped, ..Default::default() },
+        LocalOptions { answer_mode: AnswerMode::Standalone, ..Default::default() },
+    ] {
+        assert!(
+            queue
+                .start(binding, id, question.clone(), changed, AgentSettings::default(), |_, _, _| async {
+                    panic!("another profile or answer mode cannot reuse this question ID")
+                })
+                .is_err()
+        );
+    }
     let repeat = queue
         .start(binding, id, question, LocalOptions::default(), AgentSettings::default(), |_, _, _| async {
             panic!("a repeated submit must not restart the provider")
@@ -281,7 +287,7 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
             binding,
             first,
             "What is Ivy?".into(),
-            LocalOptions::default(),
+            LocalOptions { answer_mode: AnswerMode::Standalone, ..Default::default() },
             AgentSettings::default(),
             |_, _, _| async { Ok("An indexing worker.".into()) },
         )
@@ -290,6 +296,7 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
     reaches(&mut state, |s| !s.active()).await;
     let next = Uuid::new_v4();
     let follow = LocalOptions {
+        answer_mode: AnswerMode::Standalone,
         parent_id: Some(first),
         history: vec![Exchange { question: "Spoof".into(), answer: "Wrong parent".into() }],
         context_summary: Some("Earlier topic: indexing.".into()),
@@ -331,6 +338,7 @@ async fn validates_scoped_followups_and_preserves_provider_failure_with_partial_
             follow,
             AgentSettings::default(),
             |req, progress, _| async move {
+                assert_eq!(req.answer_mode, AnswerMode::Standalone);
                 assert_eq!(req.history.len(), 1);
                 assert_eq!(req.history[0].answer, "An indexing worker.");
                 assert_eq!(req.context_summary.as_deref(), Some("Earlier topic: indexing."));

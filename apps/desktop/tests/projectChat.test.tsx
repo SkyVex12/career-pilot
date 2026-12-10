@@ -90,8 +90,8 @@ it.each(["local", "shared"])("switches agents in one %s project chat and keeps e
   fireEvent.keyDown(draft, { key: "Enter" });
   const review = await screen.findByRole("region", { name: "Team Reviewer answer" });
   expect(await within(review).findByText("Second answer.")).toBeVisible();
-  expect(sent[0].options).toEqual({ agent_id: "codex" });
-  expect(sent[1].options).toEqual({ agent_id: "team-reviewer", parent_id: sent[0].id,
+  expect(sent[0].options).toEqual({ answer_mode: "standalone", agent_id: "codex" });
+  expect(sent[1].options).toEqual({ answer_mode: "standalone", agent_id: "team-reviewer", parent_id: sent[0].id,
     history: [{ question: question.question, answer: "First answer." }] });
 });
 
@@ -147,7 +147,7 @@ it("delivers and streams a local project question through native IPC while the r
   await act(async () => finish(closed(id, "Approvals are stored in the local ledger.")));
   await within(card).findByText("Approvals are stored in the local ledger.");
   expect(ipc.calls.filter(c => c.cmd === "work_connector_local_ask").map(c => c.args))
-    .toEqual([{ ...scope, question: question.question, options: undefined }]);
+    .toEqual([{ ...scope, question: question.question, options: { answer_mode: "standalone" } }]);
   expect(ipc.calls.filter(c => c.cmd === "work_connector_local_get").map(c => c.args))
     .toEqual([{ ...scope, after: "queued" }, { ...scope, after: "partial" }]);
   expect(transport.createWorkQuestion).not.toHaveBeenCalled();
@@ -182,7 +182,7 @@ it("keeps one answer card while real partial snapshots arrive, then sends follow
   const request = { ...question, requestKey: "card-1" };
   const page = render(<WorkConnectorAsk accountScope="alice" candidates={[question]} requestedQuestion={request} />);
   await screen.findByText("Waiting for the work laptop…");
-  expect(send).toHaveBeenCalledWith(laptop.id, question.id, question.question, "alice", undefined);
+  expect(send).toHaveBeenCalledWith(laptop.id, question.id, question.question, "alice", { answer_mode: "standalone" });
   const card = screen.getByRole("region", { name: "Codex answer" });
   await screen.findByText("Approvals use the ledger", { exact: true }, { timeout: 5000 });
   expect(screen.getByRole("region", { name: "Codex answer" })).toBe(card);
@@ -193,12 +193,12 @@ it("keeps one answer card while real partial snapshots arrive, then sends follow
   fireEvent.click(screen.getByRole("option", { name: "Medium" }));
   fireEvent.click(screen.getByRole("button", { name: "Show evidence" }));
   expect(send).toHaveBeenLastCalledWith(laptop.id, expect.any(String), expect.stringContaining("evidence"), "alice",
-    { parent_id: question.id, model: "gpt-6.2-sol", effort: "medium",
+    { answer_mode: "standalone", parent_id: question.id, model: "gpt-6.2-sol", effort: "medium",
       history: [{ question: question.question, answer: "Approvals use the ledger in src/ledger.ts:14." }] });
   const q2 = { id: "gateway-two", question: "Who handles disputes?" };
   page.rerender(<WorkConnectorAsk accountScope="alice" candidates={[question, q2]} requestedQuestion={{ ...q2, requestKey: "card-2" }} />);
   await waitFor(() => expect(send).toHaveBeenCalledWith(laptop.id, q2.id, q2.question, "alice", {
-    model: "gpt-6.2-sol", effort: "medium", parent_id: question.id,
+    answer_mode: "standalone", model: "gpt-6.2-sol", effort: "medium", parent_id: question.id,
     history: [{ question: question.question, answer: "Approvals use the ledger in src/ledger.ts:14." }],
   }));
 });
@@ -221,11 +221,11 @@ it.each([
   const prompts = ["Is AWS integration complete?", "Where are its connector files?", "Which integration adapter?", "Where is it tested?", "Which file should I open?"];
   const detected = prompts.map(question => ({ id: crypto.randomUUID(), question }));
   const first = { ...detected[0], requestKey: "card" };
-  const page = render(<WorkConnectorAsk accountScope="42" candidates={[first]} requestedQuestion={first} />);
+  const page = render(<WorkConnectorAsk accountScope="42" sessionId="meeting-42" candidates={[first]} requestedQuestion={first} />);
   await screen.findByText("Answer to " + first.question);
   fireEvent.click(screen.getByRole("checkbox", { name: /Send new meeting questions/ }));
   for (let i = 1; i < 3; i++) {
-    page.rerender(<WorkConnectorAsk accountScope="42" candidates={detected.slice(0, i + 1)} requestedQuestion={first} />);
+    page.rerender(<WorkConnectorAsk accountScope="42" sessionId="meeting-42" candidates={detected.slice(0, i + 1)} requestedQuestion={first} />);
     await screen.findByText("Answer to " + prompts[i]);
   }
   for (const prompt of prompts.slice(3)) {
@@ -235,10 +235,10 @@ it.each([
     await screen.findByText("Answer to " + prompt);
   }
   expect(sent).toHaveBeenCalledTimes(prompts.length);
-  expect(sent.mock.calls[0][2]).toBeUndefined();
+  expect(sent.mock.calls[0][2]).toEqual({ answer_mode: "meeting" });
   for (let i = 1; i < prompts.length; i++) {
     expect(sent.mock.calls[i][2]).toMatchObject({
-      parent_id: sent.mock.calls[i - 1][0],
+      answer_mode: i < 3 ? "meeting" : "meeting_typed", parent_id: sent.mock.calls[i - 1][0],
       history: prompts.slice(Math.max(0, i - 3), i).map(question => ({ question, answer: "Answer to " + question })),
     });
   }
@@ -259,12 +259,12 @@ it("starts a fresh branch when newly enabling server History after a device-only
   const next = { id: "server-1", question: "Which connector is shared?", requestKey: "server" };
   page.rerender(<WorkConnectorAsk accountScope="alice" requestedQuestion={next} />);
   await screen.findByText("Answer to " + next.question);
-  expect(send.mock.calls[1][4]).toBeUndefined();
+  expect(send.mock.calls[1][4]).toEqual({ answer_mode: "standalone" });
   const third = { id: "server-2", question: "Where is its code?", requestKey: "followup" };
   page.rerender(<WorkConnectorAsk accountScope="alice" requestedQuestion={third} />);
   await screen.findByText("Answer to " + third.question);
   expect(send.mock.calls[2][4]).toEqual({
-    parent_id: next.id, history: [{ question: next.question, answer: "Answer to " + next.question }],
+    answer_mode: "standalone", parent_id: next.id, history: [{ question: next.question, answer: "Answer to " + next.question }],
   });
 });
 
@@ -281,7 +281,7 @@ it("lets a typed draft follow the pending meeting question once its answer arriv
   fireEvent.keyDown(field, { key: "Enter" });
   await screen.findByText("Found the connector.");
   expect(send.mock.calls[1][4]).toEqual({
-    parent_id: question.id, history: [{ question: question.question, answer: "The ledger connector." }],
+    answer_mode: "standalone", parent_id: question.id, history: [{ question: question.question, answer: "The ledger connector." }],
   });
 });
 
@@ -299,25 +299,25 @@ it("respects an explicit reply to an older turn and a new conversation when more
   fireEvent.keyDown(field, { key: "Enter" });
   await screen.findByText("Answer to Show the entry point.");
   expect(send.mock.calls[2][4]).toEqual({
-    parent_id: first.id, history: [{ question: first.question, answer: "Answer to " + first.question }],
+    answer_mode: "standalone", parent_id: first.id, history: [{ question: first.question, answer: "Answer to " + first.question }],
   });
   fireEvent.click(screen.getByRole("button", { name: "Start a new question" }));
   fireEvent.change(field, { target: { value: "How does billing work?" } });
   fireEvent.keyDown(field, { key: "Enter" });
   await screen.findByText("Answer to How does billing work?");
-  expect(send.mock.calls[3][4]).toBeUndefined();
+  expect(send.mock.calls[3][4]).toEqual({ answer_mode: "standalone" });
   const last = { id: "last", question: "Which service does that?", requestKey: "last" };
   page.rerender(<WorkConnectorAsk accountScope="alice" requestedQuestion={last} />);
   await screen.findByText("Answer to " + last.question);
   expect(send.mock.calls[4][4]).toEqual({
-    parent_id: send.mock.calls[3][1], history: [{ question: "How does billing work?", answer: "Answer to How does billing work?" }],
+    answer_mode: "standalone", parent_id: send.mock.calls[3][1], history: [{ question: "How does billing work?", answer: "Answer to How does billing work?" }],
   });
   fireEvent.click(screen.getAllByRole("button", { name: "Follow up" })[0]);
   fireEvent.change(field, { target: { value: "Reopen the AWS discussion." } });
   fireEvent.keyDown(field, { key: "Enter" });
   await screen.findByText("Answer to Reopen the AWS discussion.");
   expect(send.mock.calls[5][4]).toEqual({
-    parent_id: first.id, history: [{ question: first.question, answer: "Answer to " + first.question }],
+    answer_mode: "standalone", parent_id: first.id, history: [{ question: first.question, answer: "Answer to " + first.question }],
   });
 });
 
@@ -338,7 +338,7 @@ it("retains a clicked question until its project is chosen, deduplicates card ac
   expect(send).toHaveBeenCalledTimes(1);
   fireEvent.keyDown(editor, { key: "Enter" });
   await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
-  expect(send.mock.calls[1][4]).toEqual({ parent_id: question.id, history: [{ question: question.question, answer: "The answer." }] });
+  expect(send.mock.calls[1][4]).toEqual({ answer_mode: "standalone", parent_id: question.id, history: [{ question: question.question, answer: "The answer." }] });
   fireEvent.change(screen.getByLabelText("Work laptop and project"), { target: { value: second.id } });
   expect(screen.queryByText("The answer.")).toBeNull();
   expect(screen.queryByRole("button", { name: "Show evidence" })).toBeNull();
@@ -394,17 +394,17 @@ it("shares /new with the autosending window and keeps late answers and old card 
 
   main.rerender(<WorkConnectorAsk {...props} requestedQuestion={oldPending} candidates={[first, fresh]} />);
   await waitFor(() => expect(finish.has(fresh.id)).toBe(true));
-  expect(send.mock.calls[2][4]).toBeUndefined();
+  expect(send.mock.calls[2][4]).toEqual({ answer_mode: "meeting" });
   await overlayUI.findByText(fresh.question);
   overlay.rerender(<WorkConnectorAsk {...props} requestedQuestion={next} />);
   await overlayUI.findByText("Answer to " + next.question);
-  expect(send.mock.calls[3][4]).toBeUndefined();
+  expect(send.mock.calls[3][4]).toEqual({ answer_mode: "meeting" });
   await act(async () => finish.get(fresh.id)!(closed(fresh.id, "AWS adapters are in src.")));
   fireEvent.change(editor, { target: { value: "Which test covers that?" } });
   fireEvent.keyDown(editor, { key: "Enter" });
   await waitFor(() => expect(send).toHaveBeenCalledTimes(5));
   expect(send.mock.calls[4][4]).toEqual({
-    parent_id: next.id, history: [{ question: next.question, answer: "Answer to " + next.question }],
+    answer_mode: "meeting_typed", parent_id: next.id, history: [{ question: next.question, answer: "Answer to " + next.question }],
   });
 });
 
@@ -451,7 +451,7 @@ it("hydrates a later-opening window, auto-forwards once, and continues the same 
   fireEvent.keyDown(field, { key: "Enter" });
   await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
   expect(send.mock.calls[1][4]).toEqual({
-    parent_id: question.id, history: [{ question: question.question, answer: "Confirmed by the project." }],
+    answer_mode: "meeting_typed", parent_id: question.id, history: [{ question: question.question, answer: "Confirmed by the project." }],
   });
   const guest = render(<WorkConnectorAsk {...props} accountScope="bob" />);
   await within(guest.container).findByLabelText("Work laptop and project");
@@ -459,7 +459,7 @@ it("hydrates a later-opening window, auto-forwards once, and continues the same 
   expect(within(guest.container).getByLabelText("Work laptop and project")).toHaveValue("");
   const anotherMeeting = render(<WorkConnectorAsk {...props} sessionId="another-meeting" requestedQuestion={{ ...question, requestKey: "separate" }} />);
   await within(anotherMeeting.container).findByText("Confirmed by the project.");
-  expect(send.mock.calls[2][4]).toBeUndefined();
+  expect(send.mock.calls[2][4]).toEqual({ answer_mode: "meeting" });
 });
 
 it("archives only the delivery owner's changes and preserves the destination and turn identity across a window handoff", async () => {

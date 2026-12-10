@@ -63,7 +63,7 @@ describe("the overlay's answers", () => {
     await user.selectOptions(screen.getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
     await user.click(screen.getByRole("checkbox", { name: /send new meeting questions/i }));
     await user.click(opener);
-    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/laptop/questions?interactive_approvals=true");
+    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/laptop/questions?interactive_approvals=true&answer_mode=meeting");
     await act(() => emit("copilot://event", srv({
       type: "question.detected", question_id: "new", text: "Possible question",
       question_type: "other", confidence: 0.8, speculative: true,
@@ -106,7 +106,7 @@ describe("the overlay's answers", () => {
     await waitFor(() => expect(reply).toHaveTextContent(first));
     expect(within(reply).getByRole("status")).toHaveTextContent("Answering");
     expect(older).not.toHaveTextContent(first);
-    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/project/questions?interactive_approvals=true");
+    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/project/questions?interactive_approvals=true&answer_mode=meeting");
     expect(projectPosts().map(call => call.body))
       .toEqual([expect.objectContaining({ id: "q1", question: "Tell me about an outage." })]);
     finished = true;

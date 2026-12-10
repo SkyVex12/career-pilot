@@ -41,7 +41,7 @@ describe("work laptop connection", () => {
     await screen.findByText(/Couldn’t check this computer’s project access/);
     expect(send).not.toHaveBeenCalled();
     fireEvent.change(selector, { target: { value: connector.id } });
-    await waitFor(() => expect(send).toHaveBeenCalledWith(connector.id, request.id, request.question, "19", undefined));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(connector.id, request.id, request.question, "19", { answer_mode: "standalone" }));
   });
 
   it("waits for local permission before a matching relay send, then isolates drafts and follow-ups if direct access disappears", async () => {
@@ -70,11 +70,11 @@ describe("work laptop connection", () => {
     expect(screen.queryByText("Private local answer")).toBeNull();
     fireEvent.change(screen.getByRole("textbox", { name: "Project question" }), { target: { value: "New shared question" } });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Project question" }), { key: "Enter" });
-    await waitFor(() => expect(askRemote).toHaveBeenCalledWith(target.id, expect.any(String), "New shared question", "19", undefined));
+    await waitFor(() => expect(askRemote).toHaveBeenCalledWith(target.id, expect.any(String), "New shared question", "19", { answer_mode: "standalone" }));
     page.rerender(<WorkConnectorAsk accountScope="19" requestedQuestion={{ ...card, requestKey: "explicitly resend" }} />);
     await waitFor(() => expect(askRemote).toHaveBeenCalledTimes(2));
     expect(askRemote.mock.calls[1][1]).not.toBe(card.id);
-    expect(askRemote.mock.calls[1][4]).toEqual({ parent_id: askRemote.mock.calls[0][1],
+    expect(askRemote.mock.calls[1][4]).toEqual({ answer_mode: "standalone", parent_id: askRemote.mock.calls[0][1],
       history: [{ question: "New shared question", answer: "Shared answer" }] });
   });
 
@@ -115,7 +115,7 @@ describe("work laptop connection", () => {
     expect(composer).toHaveValue("Inspect the remote project");
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(await screen.findByText("From the Mac")).toBeVisible();
-    expect(remoteSend).toHaveBeenCalledWith(mac.id, expect.any(String), "Inspect the remote project", "19", undefined);
+    expect(remoteSend).toHaveBeenCalledWith(mac.id, expect.any(String), "Inspect the remote project", "19", { answer_mode: "standalone" });
     expect(localSend).not.toHaveBeenCalled();
 
     localGrant = local;
@@ -130,7 +130,7 @@ describe("work laptop connection", () => {
     fireEvent.change(localComposer, { target: { value: "Inspect my local project" } });
     fireEvent.keyDown(localComposer, { key: "Enter" });
     expect(await screen.findByText("From this computer")).toBeVisible();
-    expect(localSend).toHaveBeenCalledWith(local.id, expect.any(String), "Inspect my local project", "19", undefined);
+    expect(localSend).toHaveBeenCalledWith(local.id, expect.any(String), "Inspect my local project", "19", { answer_mode: "standalone" });
     expect(remoteSend).toHaveBeenCalledOnce();
   });
 
@@ -228,7 +228,7 @@ describe("work laptop connection", () => {
     await screen.findByLabelText("Work laptop and project");
     expect(transport.createWorkQuestion).not.toHaveBeenCalled();
     page.rerender(<WorkLaptopPanel {...props} requestedQuestion={{ requestKey: "new-action", id: "new-question", question: "Second account question" }} />);
-    await waitFor(() => expect(transport.createWorkQuestion).toHaveBeenCalledWith("b", "new-question", "Second account question", "20", undefined));
+    await waitFor(() => expect(transport.createWorkQuestion).toHaveBeenCalledWith("b", "new-question", "Second account question", "20", { answer_mode: "standalone" }));
   });
 
   it("removes the named offline project only after confirmation in settings", async () => {

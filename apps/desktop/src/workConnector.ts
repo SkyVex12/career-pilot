@@ -19,6 +19,7 @@ export interface ProjectAIOptions {
 }
 
 export interface WorkQuestionOptions extends Partial<ProjectAIOptions> {
+  answer_mode?: "meeting" | "meeting_typed" | "standalone";
   agent_id?: string;
   parent_id?: string;
   history?: { question: string; answer: string }[];
@@ -115,10 +116,9 @@ export interface WorkQuestion extends Partial<ProjectAIOptions> {
 export interface LocalWorkConnector extends Partial<ProjectAIOptions> {
   computerOwned?: boolean;
   localOnly?: boolean;
-  githubRepository?: string | null;
-  workContext?: boolean;
+  defaultAutoApprove?: boolean;
   autoApprove?: boolean;
-  agentAccess?: Record<string, { githubRepository?: string | null; workContext: boolean; autoApprove: boolean }>;
+  agentAccess?: Record<string, { autoApprove?: boolean }>;
   enabled: boolean;
   connectorId: string | null;
   label: string | null;
@@ -141,7 +141,11 @@ export function removeWorkConnector(connectorId: string, accountScope?: string) 
 }
 
 export function createWorkQuestion(connectorId: string, id: string, question: string, accountScope?: string, options?: WorkQuestionOptions) {
-  return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions?interactive_approvals=true`, { id, question, ...options, delivery: "memory" }, { accountScope });
+  // Older relays ignore presentation options in the query and still honor private delivery.
+  const { answer_mode, ...body } = options ?? {};
+  const query = new URLSearchParams({ interactive_approvals: "true" });
+  if (answer_mode) query.set("answer_mode", answer_mode);
+  return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions?${query}`, { id, question, ...body, delivery: "memory" }, { accountScope });
 }
 
 export function createLocalWorkQuestion(connectorId: string, questionId: string, question: string, accountScope?: string, options?: WorkQuestionOptions) {
@@ -223,7 +227,7 @@ export function allowWorkProjectAgentSwitching(accountScope: string, connectorId
   return invoke<LocalWorkConnector>("work_connector_allow_agent_switching", { accountScope, connectorId });
 }
 
-export function enableWorkConnector(options: { projectPath: string; provider?: WorkAgent; label: string; agentProfileId?: string; accountScope?: string; localOnly?: boolean; workContext?: boolean } & Partial<ProjectAIOptions>) {
+export function enableWorkConnector(options: { projectPath: string; provider?: WorkAgent; label: string; agentProfileId?: string; accountScope?: string; localOnly?: boolean; autoApprove?: boolean } & Partial<ProjectAIOptions>) {
   return invoke<LocalWorkConnector>("work_connector_enable", options);
 }
 
@@ -231,8 +235,8 @@ export function updateWorkConnectorSettings(options: ProjectAIOptions & { accoun
   return invoke<LocalWorkConnector>("work_connector_update_settings", { ...options });
 }
 
-export function setWorkConnectorAccess(accountScope: string, connectorId: string, source: "github" | "workContext" | "autoApprove", enabled: boolean, agentId?: string) {
-  return invoke<LocalWorkConnector>("work_connector_set_access", { accountScope, connectorId, source, enabled, ...(agentId && { agentId }) });
+export function setWorkConnectorAutoApproval(accountScope: string, connectorId: string, agentId: string, enabled: boolean) {
+  return invoke<LocalWorkConnector>("work_connector_set_access", { accountScope, connectorId, agentId, source: "autoApprove", enabled });
 }
 
 export function disableWorkConnector(accountScope?: string, connectorId?: string) {

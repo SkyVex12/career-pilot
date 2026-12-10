@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { accessRejected } from "./api";
 import { Button, Checkbox, Field, Select } from "./ui";
 import { folderName, useComputerProjects } from "./useComputerProjects";
-import { setWorkConnectorAccess, type WorkAgentProfile } from "./workConnector";
+import { setWorkConnectorAutoApproval, type WorkAgentProfile } from "./workConnector";
 
 interface Props {
   accountScope?: string;
@@ -39,18 +39,18 @@ function ProjectPermissions({ accountScope, profiles, defaultAgentId, onProjectS
   const preferredId = project?.computerOwned ? defaultAgentId ?? original : original;
   const agent = agentId !== undefined ? eligible.find(item => item.id === agentId) :
     eligible.find(item => item.id === preferredId) ?? (eligible.length === 1 ? eligible[0] : undefined);
-  const access = project && agent ? project.agentAccess?.[agent.id] ??
-    (!project.agentAccess && agent.id === original ? project : undefined) : undefined;
+  const savedApproval = agent && project ? project.agentAccess?.[agent.id]?.autoApprove ??
+    (agent.id === original ? project.autoApprove : undefined) ?? project.defaultAutoApprove : undefined;
   const editable = Boolean(accountScope && project && agent && !saving);
   const loading = Boolean(accountScope && !inventory.projects && !error);
 
-  async function change(source: "github" | "workContext" | "autoApprove", enabled: boolean) {
+  async function change(enabled: boolean) {
     if (!editable || !accountScope || !project || !agent || inFlight.current) return;
     inFlight.current = true;
     setSaving(true);
     setSaveError("");
     try {
-      const result = await setWorkConnectorAccess(accountScope, project.connectorId, source, enabled, agent.id);
+      const result = await setWorkConnectorAutoApproval(accountScope, project.connectorId, agent.id, enabled);
       if (!active.current) return;
       if (result?.connectorId !== project.connectorId) throw new Error("The project connection changed. Refresh its permissions.");
       inventory.save(result);
@@ -92,18 +92,9 @@ function ProjectPermissions({ accountScope, profiles, defaultAgentId, onProjectS
         {eligible.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
       </Select>
     </Field>}
-    <fieldset>
-      <Checkbox label="Use work agent context" checked={Boolean(access?.workContext)} disabled={!editable}
-        onChange={enabled => void change("workContext", enabled)}
-        hint="Use this agent’s authorized work tools and search saved Claude Code and Codex chats for this folder." />
-      <Checkbox label="Read GitHub pull requests" checked={Boolean(access?.githubRepository)} disabled={!editable}
-        onChange={enabled => void change("github", enabled)}
-        hint={access?.githubRepository ? `Reads pull requests from ${access.githubRepository} using this computer’s GitHub sign-in.` : "Uses the GitHub CLI sign-in on this computer for the project’s origin repository."} />
-      <Checkbox label="Automatically approve read-only work tools" checked={Boolean(access?.workContext && access.autoApprove)}
-        disabled={!editable || !access?.workContext} onChange={enabled => void change("autoApprove", enabled)}
-        hint={status || (!access?.workContext ? "Enable “Use work agent context” to manage automatic approvals." :
-          `Applies to ${folderName(project?.projectPath ?? "")} on this computer. With this off, approve reads once or for the meeting.`)} />
-    </fieldset>
+    <Checkbox label="Automatically approve read-only work tools" checked={savedApproval ?? true} disabled={!editable}
+      onChange={enabled => void change(enabled)}
+      hint={status || `Applies to ${folderName(project?.projectPath ?? "")} on this computer. Turn off to review permission requests from external work tools. You can allow a read once or for the meeting.`} />
     {error && <p role="alert">{error} <Button size="sm" variant="link" onClick={() => void retry()}>Try again</Button></p>}
     {accountScope && !loading && !error && (!project || !eligible.length) &&
       <Button size="sm" variant="link" onClick={onProjectSettings}>Project settings</Button>}
