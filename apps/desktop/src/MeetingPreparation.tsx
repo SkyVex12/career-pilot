@@ -461,7 +461,10 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
       </div>}
     </>;
   };
-  return <>{standalone && <PageHeader title="Calendar" hideTitle />}
+  const accountCards = loaded && <CalendarConnectionCards connections={connections} active={active && open} busy={busy || loading}
+    confirming={disconnect !== null} isWaiting={isWaiting} hasSyncIssue={c => selectionFeedback[accountKey(c)]?.needsConsent === false}
+    onAdd={(c, additional) => void connect(c, additional ? "add" : "connect")} controls={connectionControls} />;
+  const content = <>{standalone && <PageHeader title="Calendar" hideTitle />}
     {reminderError && <Banner tone="warning" action={<IconButton label="Retry scheduling reminders" icon={<Icon name="refresh" size={17} />}
       onClick={() => notifyCalendarChanged()} />}>CoRuby couldn’t update your calendar reminders. Check your connection and Windows notification settings.</Banner>}
     <details className={`ui-disclosure meeting-preparation${standalone ? " calendar-page" : ""}`}
@@ -479,16 +482,14 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
         workspaceScope={workspaceScope} onClose={() => setNotesOpen(false)}
         onChoose={onChoose && ((title, application) => { setNotesOpen(false); onChoose(title, application); })} />}
       {loading && !loaded && <SkeletonList rows={2} label="Loading calendars" />}
-      <div className={standalone ? undefined : "calendar-layout"}>
-        {!standalone && <section className="calendar-upcoming" aria-label="Upcoming meetings">
+      {!standalone && <div className="calendar-layout">
+        <section className="calendar-upcoming" aria-label="Upcoming meetings">
           <h2 className="ui-section-title">Upcoming meetings</h2>
           {meetingList}
           {loaded && !error && !loading && !meetingList.length && <p className="calendar-empty">{connected ? "No meetings in the next 30 minutes in your selected calendars." : "Calendar is optional. You can start a session whenever you’re ready."}</p>}
-        </section>}
-        {loaded && <CalendarConnectionCards connections={connections} active={active && open} busy={busy || loading}
-          confirming={disconnect !== null} isWaiting={isWaiting} hasSyncIssue={c => selectionFeedback[accountKey(c)]?.needsConsent === false}
-          onAdd={(c, additional) => void connect(c, additional ? "add" : "connect")} controls={connectionControls} />}
-      </div>
+        </section>
+        {accountCards}
+      </div>}
       <ConfirmDialog open={disconnect !== null} onOpenChange={next => { if (!next) setDisconnect(null); }}
         title={disconnect?.connected === false ? "Cancel calendar sign-in?" : "Disconnect calendar?"}
         confirmLabel={disconnect?.connected === false ? "Cancel connection" : "Disconnect"} onConfirm={async () => {
@@ -517,6 +518,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
       }}>{disconnect?.connected === false ? "This sign-in attempt will be cancelled." : "Disconnecting removes this calendar and its synced events from all your profiles. You can still open saved sessions and notes."}</ConfirmDialog>
     </div>
   </details></>;
+  return standalone ? <><div className="calendar-main">{content}</div>{open && accountCards}</> : content;
 }
 
 function UpcomingMeetingNotes({ workspaceScope, onClose, onChoose }: {

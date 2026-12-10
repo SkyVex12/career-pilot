@@ -1,296 +1,215 @@
-import { useEffect, useId, useRef, useState } from "react";
-import type { FormEvent } from "react";
-import { Button, ConfirmDialog, Input } from "./ui";
-import { ProjectAIModelPicker } from "./ProjectAIModelPicker";
+import { useEffect, useId, useRef, useState, type RefObject } from "react";
+import { Button, Checkbox, Field, IconButton, Input, Spinner, Tooltip } from "./ui";
+import { Icon } from "./ui/Icon";
 import { useStandaloneProjectChat, WorkConnectorAsk } from "./WorkConnectorAsk";
-import "./workConnector.css";
+import { folderName, savedProject, type ComputerProject, type ProjectInventory } from "./useComputerProjects";
 import {
-  chooseWorkProject,
-  disableWorkConnector,
-  enableWorkConnector,
-  getWorkConnectorStatus,
-  lastConnectorCheckIn,
-  listWorkConnectors,
-  getWorkAgentHub,
-  projectAIAgentLabel,
-  projectAIOptions,
-  recommendedProjectAIOptions,
-  updateWorkConnectorSettings,
-  type ProjectAIOptions,
-  type LocalWorkConnector,
-  type WorkAgentHub,
-  type WorkAgentProfile,
-  type WorkConnector,
+  allowWorkProjectAgentSwitching, chooseWorkProject, disableWorkConnector, enableWorkConnector, openWorkProjectFolder,
 } from "./workConnector";
+import "./workConnector.css";
 
-const builtinAgents: WorkAgentProfile[] = [
-  { id: "codex", provider: "codex", name: "Codex", available: true },
-  { id: "claude", provider: "claude", name: "Claude Code", available: true },
-];
-
-type WorkLaptopSettingsProps = { initialLocalOnly?: boolean; accountReady?: boolean; accountScope?: string; accountLabel?: string | null; profile?: string | null };
-
-export function WorkConnectorSettings(props: WorkLaptopSettingsProps) {
-  if (props.accountReady === false) return <section aria-label="Work laptop">
-    <p role="status">Sign in under Settings → Account to connect this laptop.</p>
-  </section>;
-  return <AccountWorkLaptopSettings key={props.accountScope} {...props} />;
+interface ComputerProjectsProps {
+  addButton: RefObject<HTMLButtonElement | null>;
+  inventory: ProjectInventory;
+  accountScope: string;
+  accountLabel?: string | null;
+  initialLocalOnly: boolean;
 }
 
-function AccountWorkLaptopSettings({ accountScope, accountLabel, initialLocalOnly = false, profile: workspaceProfile }: WorkLaptopSettingsProps) {
-  const [status, setStatus] = useState<LocalWorkConnector | null>(null);
-  const [share, setShare] = useState(!initialLocalOnly);
-  const [justPaired, setJustPaired] = useState<string | null>(null);
-  const [relay, setRelay] = useState<WorkConnector | "checking" | "unlisted" | "unavailable">("checking");
-  const [projectPath, setProjectPath] = useState("");
-  const [hub, setHub] = useState<WorkAgentHub | null>();
-  const [pickedProfileId, setPickedProfileId] = useState<string | null>(null);
+function message(cause: unknown) {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+export function ComputerProjects({ addButton, inventory, accountScope, accountLabel, initialLocalOnly }: ComputerProjectsProps) {
+  const projects = inventory.projects ?? [];
+  const [choosing, setChoosing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState("");
+  const [editor, setEditor] = useState<{ id: string; action: "disconnect" | "agents" } | null>(null);
+  const [opening, setOpening] = useState<string | null>(null);
+  const triggers = useRef(new Map<string, HTMLButtonElement>());
+  const pendingFocus = useRef<string | null>(null);
+  const headingId = useId();
+  useEffect(() => {
+    if (pendingFocus.current) {
+      const trigger = triggers.current.get(pendingFocus.current);
+      if (trigger) { trigger.focus({ preventScroll: true }); pendingFocus.current = null; }
+    }
+  }, [projects]);
+  async function choose() {
+    if (choosing) return;
+    setChoosing(true);
+    setError("");
+    try {
+      const path = await chooseWorkProject(accountScope);
+      if (path) { setDraft(path); setEditor(null); }
+    } catch (cause) { setError(message(cause)); }
+    finally { setChoosing(false); }
+  }
+  return <section className="agent-projects" aria-labelledby={headingId}>
+    <div className="agent-projects-heading">
+      <h2 id={headingId}>Projects on this computer</h2>
+      <Tooltip content="Add project">
+        <IconButton ref={addButton} label="Add project" title=""
+          icon={choosing ? <Spinner size="sm" label={null} /> : <Icon name="plus" size={17} />}
+          disabled={choosing || Boolean(draft) || !inventory.projects} aria-busy={choosing || undefined}
+          onClick={() => void choose()} />
+      </Tooltip>
+    </div>
+    {error && <p className="ui-field-error" role="alert">{error}</p>}
+    {draft && <ProjectDraft key={draft} path={draft} inventory={inventory} accountScope={accountScope} accountLabel={accountLabel}
+      localOnly={initialLocalOnly} onCancel={() => { setDraft(""); requestAnimationFrame(() => addButton.current?.focus()); }} onSave={value => {
+        inventory.save(value);
+        pendingFocus.current = value.connectorId;
+        setDraft("");
+        setEditor(null);
+      }} />}
+    {!inventory.projects && !inventory.error && <p className="work-connector-note" role="status">Loading projects…</p>}
+    {inventory.projects && !projects.length && !draft && <p className="agent-project-empty">No project folders connected.</p>}
+    {projects.length > 0 && <ul className="agent-project-list" aria-label="Connected project folders">
+      {projects.map(project => {
+        const id = project.connectorId;
+        const name = folderName(project.projectPath);
+        const editing = editor?.id === id ? editor.action : null;
+        const region = headingId + "-" + id;
+        return <li key={id}>
+          <div className="agent-project-line">
+            <button type="button" className="agent-project-open" aria-label={"Open " + name}
+              title={"Open " + project.projectPath + " in your file manager"}
+              aria-describedby={region + "-path " + region + "-scope"} disabled={opening === id}
+              ref={button => { if (button) triggers.current.set(id, button); else triggers.current.delete(id); }}
+              onClick={async () => {
+                setOpening(id); setError("");
+                try { await openWorkProjectFolder(accountScope, id); }
+                catch (cause) { setError(message(cause)); }
+                finally { setOpening(current => current === id ? null : current); }
+              }}>
+              <span className="project-folder-mark"><Icon name="folder" size={17} /></span>
+              <span className="project-folder-label"><strong>{name}</strong><small id={region + "-path"}>{project.projectPath}</small></span>
+            </button>
+            <span id={region + "-scope"} className="project-access-label"><Icon name={project.localOnly ? "monitor" : "link"} size={13} />{project.localOnly ? "Local" : "Shared"}</span>
+            <span className="project-row-actions">
+              {!project.computerOwned && <IconButton label={"Allow agent switching for " + name} icon={<Icon name="bot" size={15} />}
+                aria-expanded={editing === "agents"} aria-controls={region} onClick={() => setEditor(editing === "agents" ? null : { id, action: "agents" })} />}
+              <IconButton label={"Disconnect " + name} icon={<Icon name="unlink" size={15} />}
+                aria-expanded={editing === "disconnect"} aria-controls={region} onClick={() => setEditor(editing === "disconnect" ? null : { id, action: "disconnect" })} />
+            </span>
+          </div>
+          <div id={region}>
+            {editing === "agents" && !project.computerOwned && <AllowAgentSwitching project={project} accountScope={accountScope} inventory={inventory}
+              onClose={() => { setEditor(null); triggers.current.get(id)?.focus(); }} />}
+            {project.lastError && <p className="ui-field-error" role="alert">{project.lastError}</p>}
+            {editing === "disconnect" && <DisconnectProject project={project} accountScope={accountScope} inventory={inventory}
+              onCancel={() => { setEditor(null); triggers.current.get(id)?.focus(); }}
+              onRemoved={() => { setEditor(null); addButton.current?.focus(); }} />}
+          </div>
+        </li>;
+      })}
+    </ul>}
+  </section>;
+}
+
+function ProjectDraft({ path, inventory, accountScope, accountLabel, localOnly, onCancel, onSave }: {
+  path: string; inventory: ProjectInventory; accountScope: string; accountLabel?: string | null; localOnly: boolean;
+  onCancel: () => void; onSave: (result: ComputerProject) => void;
+}) {
+  const [share, setShare] = useState(!localOnly);
   const [label, setLabel] = useState("Work laptop");
-  const [statusError, setStatusError] = useState("");
-  const [actionError, setActionError] = useState("");
-  const actionErrorId = useId();
-  const [busy, setBusy] = useState<"choosing" | "connecting" | "saving" | "disconnecting" | null>(null);
-  const [editedOptions, setEditedOptions] = useState<ProjectAIOptions | null>(null);
-  const [justSaved, setJustSaved] = useState(false);
-  const [refresh, setRefresh] = useState(0);
-  const [openedRemoteCheck, setOpenedRemoteCheck] = useState(false);
-  const standaloneId = useStandaloneProjectChat(accountScope, workspaceProfile);
-  const [clearing, setClearing] = useState(false);
-  const revision = useRef(0);
-  const profiles = hub?.profiles.length ? hub.profiles : builtinAgents;
-  const profile = profiles.find(item => item.id === pickedProfileId)
-    ?? profiles.find(item => item.id === hub?.default_id)
-    ?? profiles.find(item => item.available) ?? profiles[0];
-  const activeProvider = (status?.enabled && status.provider) || profile.provider;
-  const pairedAgentLabel = status?.agentLabel || profiles.find(item => item.id === status?.agentProfileId)?.name;
-  const agentLabel = projectAIAgentLabel({ agent: activeProvider, agent_label: status?.enabled ? pairedAgentLabel : profile.name });
-  const defaults = status?.enabled ? projectAIOptions(status) : recommendedProjectAIOptions(activeProvider);
-  const options = editedOptions ?? defaults;
-  const changed = options.model !== defaults.model || options.effort !== defaults.effort;
-  const connected = Boolean(status?.enabled);
-
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const errorId = useId();
+  const existingIds = useRef(new Set(inventory.projects?.map(project => project.connectorId)));
+  const draftHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { draftHeading.current?.focus({ preventScroll: true }); }, []);
   useEffect(() => {
-    if (connected) {
-      setActionError("");
-      setEditedOptions(null);
-    }
-  }, [connected]);
-
-  useEffect(() => {
-    let active = true;
-    // Earlier desktop shells can pair both built-ins before they gain the Agents settings page.
-    getWorkAgentHub().then(
-      result => { if (active) setHub(result?.profiles ? result : null); },
-      () => { if (active) setHub(null); },
-    );
-    return () => { active = false; };
-  }, [refresh]);
-
-  useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    async function read(retry = false) {
-      const before = revision.current;
-      try {
-        const next = await getWorkConnectorStatus(accountScope, retry);
-        if (active && revision.current === before) {
-          setStatus(next);
-          setStatusError("");
-        }
-      } catch (cause) {
-        if (active && revision.current === before) {
-          setStatusError(cause instanceof Error ? cause.message : String(cause));
-        }
-      } finally {
-        if (active) timer = setTimeout(() => void read(), 15000);
-      }
-    }
-    void read(refresh > 0);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
-
-  const sharedId = status?.enabled && !status.localOnly ? status.connectorId : null;
-  useEffect(() => {
-    if (!accountScope || !sharedId) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    setRelay("checking");
-    async function check(passive = false) {
-      let delay = 15000;
-      try {
-        const rows = await listWorkConnectors(accountScope, passive);
-        if (!active) return;
-        const match = rows.find(item => item.id === sharedId);
-        setRelay(match ?? "unlisted");
-        if (!match?.online) delay = 4000;
-      } catch {
-        if (active) setRelay("unavailable");
-      } finally {
-        if (active) timer = setTimeout(() => void check(true), delay);
-      }
-    }
-    void check();
-    return () => { active = false; clearTimeout(timer); };
-  }, [accountScope, sharedId, refresh]);
-
-  async function chooseProject() {
-    setBusy("choosing");
-    setActionError("");
+    if (!error) return;
+    const recovered = inventory.projects?.find(project => !existingIds.current.has(project.connectorId)
+      && ((project.projectPath === path && project.localOnly === !share)
+        || error.includes("This account already has a project.")));
+    if (recovered) onSave(recovered);
+  }, [error, inventory.projects, path, share, onSave]);
+  async function save() {
+    if (busy) return;
+    setBusy(true); setError("");
     try {
-      const chosen = await chooseWorkProject(accountScope);
-      if (chosen) setProjectPath(chosen);
-    } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setBusy(null);
-    }
+      const result = await enableWorkConnector({
+        projectPath: path, label: share ? label.trim() || "Work laptop" : "This computer",
+        localOnly: !share, accountScope,
+      });
+      onSave(savedProject(result));
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
   }
+  return <div className="project-draft">
+    <h5 tabIndex={-1} ref={draftHeading}>Connect {folderName(path)}</h5>
+    <code className="work-connector-path">{path}</code>
+    <p>Choose which approved agent reads this folder in Project AI.</p>
+    <Checkbox label="Also allow my other computers" checked={share} disabled={busy} onChange={setShare}
+      hint={share ? "Available while this computer is awake and signed in" + (accountLabel ? " as " + accountLabel + "." : ".") : undefined} />
+    {share && <Field label="Computer name"><Input maxLength={120} value={label} disabled={busy} onChange={e => setLabel(e.target.value)} /></Field>}
+    {error && <p className="ui-field-error" role="alert" id={errorId}>{error}</p>}
+    <div className="ui-row-inline">
+      <Button size="sm" variant="primary" loading={busy} disabled={busy} aria-describedby={error ? errorId : undefined} onClick={() => void save()}>Connect project</Button>
+      {error && <Button size="sm" disabled={busy} onClick={() => void inventory.read(true)}>Refresh connection</Button>}
+      <Button size="sm" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button>
+    </div>
+  </div>;
+}
 
-  async function save(event: FormEvent) {
-    event.preventDefault();
-    if (!status || busy) return;
-    if (status.enabled ? activeProvider === "acp" || !changed : hub === undefined || !profile.available) return;
-    revision.current++;
-    setBusy(status.enabled ? "saving" : "connecting");
-    setJustSaved(false);
-    setActionError("");
+function AllowAgentSwitching({ project, accountScope, inventory, onClose }: {
+  project: ComputerProject; accountScope: string; inventory: ProjectInventory; onClose: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function allow() {
+    setBusy(true); setError("");
     try {
-      const next = status.enabled
-        ? await updateWorkConnectorSettings({ ...options, ...(accountScope ? { accountScope } : {}) })
-        : await enableWorkConnector({
-            projectPath, provider: profile.provider, label: share ? label.trim() : "This computer", ...options, ...(!share ? { localOnly: true } : {}), ...(accountScope ? { accountScope } : {}),
-            ...(profile.provider === "acp" ? { agentProfileId: profile.id } : {}),
-          });
-      setStatus(next);
-      setEditedOptions(null);
-      setJustSaved(status.enabled);
-      if (!status.enabled) setJustPaired(next.connectorId);
-    } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      revision.current++;
-      setBusy(null);
-    }
+      inventory.save(await allowWorkProjectAgentSwitching(accountScope, project.connectorId));
+      onClose();
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
   }
+  return <div className="project-disconnect-confirm">
+    <p>Allow other approved agents on this computer to read <strong>{folderName(project.projectPath)}</strong> when you choose them in Project AI?</p>
+    <div className="ui-row-inline">
+      <Button size="sm" disabled={busy} loading={busy} onClick={() => void allow()}>Allow agent switching</Button>
+      <Button size="sm" variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
+    </div>
+    {error && <p className="ui-field-error" role="alert">{error}</p>}
+  </div>;
+}
 
+function DisconnectProject({ project, accountScope, inventory, onCancel, onRemoved }: {
+  project: ComputerProject; accountScope: string; inventory: ProjectInventory; onCancel: () => void; onRemoved: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const cancel = useRef<HTMLButtonElement>(null);
+  useEffect(() => { cancel.current?.focus(); }, []);
   async function disconnect() {
-    revision.current++;
-    setBusy("disconnecting");
-    setActionError("");
+    if (busy) return;
+    setBusy(true); setError("");
     try {
-      setStatus(await disableWorkConnector(accountScope));
-      setJustPaired(null);
-      setEditedOptions(null);
-      setJustSaved(false);
-    } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      revision.current++;
-      setBusy(null);
-    }
+      const result = await disableWorkConnector(accountScope, project.connectorId);
+      inventory.forget(project.connectorId, result); onRemoved();
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
   }
+  return <div className="project-disconnect-confirm">
+    <p>Disconnect <strong>{folderName(project.projectPath)}</strong>? Its files stay on this computer.</p>
+    <div className="ui-row-inline">
+      <Button size="sm" variant="danger-ghost" disabled={busy} loading={busy} onClick={() => void disconnect()}>Disconnect project</Button>
+      <Button ref={cancel} size="sm" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button>
+    </div>
+    {error && <p className="ui-field-error" role="alert">{error}</p>}
+  </div>;
+}
 
-  const modelPicker = activeProvider === "acp"
-    ? <p className="ui-field-hint">{agentLabel} uses the model and reasoning settings in its agent configuration.</p>
-    : <ProjectAIModelPicker provider={activeProvider} value={options} disabled={Boolean(busy)}
-    onChange={next => { setEditedOptions(next); setJustSaved(false); }} />;
-
-  return (
-    <section className="work-connector-settings" aria-label="Work laptop">
-      {accountLabel && <p className="ui-field-hint">Project access for {accountLabel}</p>}
-      {statusError && statusError !== actionError && <p role="alert">{statusError}</p>}
-      {status?.lastError && <p role="alert">{status.lastError}</p>}
-      {!status ? (
-        statusError
-          ? <div className="ui-row-inline">
-              <Button size="sm" onClick={() => setRefresh(n => n + 1)}>Refresh connection</Button>
-              <Button size="sm" variant="danger-ghost" onClick={() => setClearing(true)}>Clear saved connection…</Button>
-            </div>
-          : <p role="status">Checking this laptop…</p>
-      ) : (
-        <form onSubmit={save}>
-          {status.enabled ? (
-            <>
-              <p><strong>{status.label}</strong> · {agentLabel}</p>
-              <p className="work-connector-path">{status.projectPath}</p>
-              {!status.lastError && <p role="status">{status.localOnly ? "Ready on this computer. Sharing with other computers is off." : !accountScope ? "Project access is enabled on this computer."
-                : relay === "checking" ? "Checking the connection to your account…"
-                : relay === "unavailable" ? "Ready on this computer. Couldn’t check access from other computers."
-                : relay === "unlisted" ? "Ready on this computer. The relay has no matching shared connection in this account. To restore sharing, disconnect and choose the folder again."
-                : relay.online ? "Ready on this computer and shared with your other computers."
-                : "Ready on this computer. The relay is waiting for a check-in before other computers can use the project. " + (lastConnectorCheckIn(relay) ?? "")}</p>}
-              {modelPicker}
-              <div className="ui-row-inline">
-                {activeProvider !== "acp" && <Button type="submit" size="sm" variant="primary" aria-describedby={actionError ? actionErrorId : undefined} disabled={Boolean(busy) || !changed}>
-                  {busy === "saving" ? "Saving…" : "Save defaults"}
-                </Button>}
-                {accountScope && !status.localOnly && <Button size="sm" disabled={Boolean(busy)} onClick={() => setRefresh(n => n + 1)}>Refresh connection</Button>}
-                <Button size="sm" variant="danger-ghost" disabled={Boolean(busy)} onClick={() => void disconnect()}>
-                  {busy === "disconnecting" ? "Disconnecting…" : "Disconnect this project"}
-                </Button>
-                {justSaved && <span role="status">Defaults saved.</span>}
-              </div>
-            </>
-          ) : (
-            <>
-              <p>Choose the folder your local agent can read to answer Project AI questions on this computer.</p>
-              <label className="work-connector-sharing"><input type="checkbox" checked={share} disabled={Boolean(busy)} onChange={event => {
-                setShare(event.target.checked);
-                setActionError("");
-              }} /> Also allow my other computers</label>
-              {share && <p className="ui-field-hint">For remote access, sign in to the same CoRuby account on both computers and keep this one awake.</p>}
-              {share && <label>
-                Laptop name
-                <Input type="text" maxLength={120} value={label} disabled={Boolean(busy)} onChange={event => setLabel(event.target.value)} />
-              </label>}
-              <label>
-                Local AI
-                <select className="ui-input" value={profile.id} disabled={Boolean(busy) || hub === undefined} onChange={event => {
-                  setPickedProfileId(event.target.value);
-                  setEditedOptions(null);
-                }}>
-                  {profiles.map(item => <option key={item.id} value={item.id} disabled={!item.available}>
-                    {item.name}{item.available ? "" : " (unavailable)"}
-                  </option>)}
-                </select>
-              </label>
-              {modelPicker}
-              {activeProvider !== "acp" && <p className="ui-field-hint">Low effort favors faster replies in meetings. You can change either setting during a call.</p>}
-              <div className="work-connector-folder">
-                <Button size="sm" disabled={Boolean(busy)} onClick={() => void chooseProject()}>Choose project folder</Button>
-                {projectPath && <span className="work-connector-path">{projectPath}</span>}
-              </div>
-              <p>Install and sign in to the selected agent on this computer.</p>
-              <Button type="submit" size="sm" variant="primary" aria-describedby={actionError ? actionErrorId : undefined} disabled={Boolean(busy) || !projectPath || (share && !label.trim()) || hub === undefined || !profile.available}>{busy === "connecting" ? "Connecting…" : share ? "Connect this project" : "Use this project on this computer"}</Button>
-            </>
-          )}
-          {actionError && <p id={actionErrorId} role="alert">{actionError}</p>}
-          {actionError && !connected && <Button size="sm" disabled={Boolean(busy)} onClick={() => setRefresh(n => n + 1)}>Refresh connection</Button>}
-        </form>
-      )}
-      <details className="feature-disclosure" onToggle={event => {
-          if (event.currentTarget.open) setOpenedRemoteCheck(true);
-        }}>
-          <summary>Manage connected projects</summary>
-          {openedRemoteCheck && <WorkConnectorAsk accountScope={accountScope} accountLabel={accountLabel} pairedConnectorId={justPaired} profile={workspaceProfile} standaloneId={standaloneId} manageConnections />}
-      </details>
-      <ConfirmDialog open={clearing} onOpenChange={setClearing} title="Clear this laptop’s saved connection?" confirmLabel="Clear connection"
-        onConfirm={async () => {
-          revision.current++;
-          try {
-            const next = await disableWorkConnector(accountScope);
-            setStatusError("");
-            setActionError("");
-            setStatus(next);
-          } finally {
-            revision.current++;
-          }
-        }}>
-        This stops the work connector on this computer. Choose the project again to reconnect it.
-      </ConfirmDialog>
-    </section>
-  );
+export function ConnectedProjects({ accountScope, accountLabel, profile }: { accountScope: string; accountLabel?: string | null; profile?: string | null }) {
+  const [open, setOpen] = useState(false);
+  const standaloneId = useStandaloneProjectChat(accountScope, profile);
+  return <details className="agent-computers" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary><span>Manage connected projects</span><span className="agent-computers-chevron"><Icon name="chevronDown" size={14} /></span></summary>
+    {open && <WorkConnectorAsk accountScope={accountScope} accountLabel={accountLabel} profile={profile} standaloneId={standaloneId} manageConnections />}
+  </details>;
 }

@@ -150,12 +150,13 @@ def needs(paths: list[str]) -> dict[str, bool]:
     return out
 
 
+def git_paths(command: str, *args: str) -> list[str]:
+    done = subprocess.run(["git", command, "-z", *args], cwd=ROOT, capture_output=True, check=True)
+    return [path.decode("utf-8", "surrogateescape") for path in done.stdout.split(b"\0") if path]
+
+
 def changed(base: str, head: str) -> list[str]:
-    done = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...{head}"],
-        cwd=ROOT, capture_output=True, text=True, check=True,
-    )  # fmt: skip
-    return [p for p in done.stdout.splitlines() if p]
+    return git_paths("diff", "--name-only", f"{base}...{head}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -172,7 +173,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             paths = changed(args.base, args.head)
         except subprocess.CalledProcessError as e:
-            print(f"git diff failed ({e.stderr.strip()}); running everything", file=sys.stderr)
+            print(
+                f"git diff failed ({os.fsdecode(e.stderr).strip()}); running everything",
+                file=sys.stderr,
+            )
             paths = ["(git diff failed)"]
             result = dict.fromkeys(AREAS, True)
         else:

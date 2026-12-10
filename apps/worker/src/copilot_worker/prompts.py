@@ -173,11 +173,9 @@ POSTCALL_RULES = f"""Rules:
 {DATA_RULE}"""
 
 POSTCALL_INTERVIEW_SYSTEM = f"""You review a job interview the user just finished.
-Return: a short summary of the interview; every question the interviewer asked, each with
-how the user answered compared with the suggestion they were shown and a better answer in
-one or two sentences; overall feedback with strengths and things to improve; and a short
-follow-up email the user can send the interviewer (thanks, one specific point from the
-conversation, and interest in next steps).
+Summarize the interview briefly. For every question the interviewer asked, compare the
+user's answer with the suggestion they were shown and give a better answer in one or two
+sentences. Give overall feedback with strengths and things to improve.
 
 {POSTCALL_RULES}"""
 
@@ -191,7 +189,6 @@ POSTCALL_INTERVIEW_SCHEMA: dict[str, Any] = obj(
         "feedback": STR,
         "strengths": STRS,
         "improvements": STRS,
-        "follow_up_email": obj({"subject": STR, "body": STR}),
     }
 )
 

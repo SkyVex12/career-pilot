@@ -6,4 +6,5 @@ export { Checkbox, Field, Input, Select, Textarea, required, url } from "./Field
 export { Menu, MenuList, SegmentedControl, Switch, Tabs, type MenuItem, type TabItem } from "./Controls";
 export { ConfirmDialog, Dialog, ToastProvider, useToast } from "./Overlays";
 export { Card, Facts, List, ListRow, PageHeader, Truncate, middleTruncate } from "./Layout";
-export { applyTheme, loadTheme, resolveTheme, startTheme, useTheme, type ThemeChoice } from "./theme";
+export { applyTheme, loadTheme, resolveTheme, startTheme, useTheme, useAccent, type ThemeChoice } from "./theme";
+export { ACCENT_PRESETS, DEFAULT_ACCENT, normalizeAccent } from "./accent";

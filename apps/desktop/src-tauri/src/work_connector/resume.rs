@@ -95,6 +95,7 @@ mod tests {
 
     fn grant(base: &str, account_origin: &str, account: Uuid) -> Grant {
         Grant {
+            computer_owned: false,
             local_only: false,
             id: Uuid::new_v4(),
             label: "Mac".into(),

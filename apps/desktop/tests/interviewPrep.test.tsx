@@ -1,3 +1,4 @@
+import { mockWindows } from "@tauri-apps/api/mocks";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
@@ -5,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import { api, type ApplicationDetail } from "../src/api";
 import { Applications, CatalogProvider } from "../src/Applications";
 import { SessionResumeEditor } from "../src/Resumes";
+import { Shell } from "../src/Shell";
+import { initial } from "../src/session";
 import { ToastProvider } from "../src/ui";
 import { app, detail, interview, resume } from "./fixtures";
 import { dragTrackerCard } from "./dragTrackerCard";
@@ -61,6 +64,25 @@ describe("Interview prep workspace", () => {
     ipc.api("POST", /^\/practice\/sessions$/, (_path, body) => ({ ...interviewSession, setup: body }));
     ipc.api("POST", /^\/practice\/sessions\/mock-1\/actions$/, () => ({ ...interviewSession, status: "paused" }));
   }
+
+  it("uses distinct accessible controls and glyphs for a live interview, mock practice, and Agents", async () => {
+    mockWindows("main");
+    routes();
+    render(<ToastProvider><Shell tab="applications" onTab={vi.fn()} session={initial} profiles={{ profiles: [], here: null, current: null }}
+      onSwitchProfile={vi.fn()} profileError={null} version={null} showDebug={false}>
+      <Applications onStartInterview={vi.fn()} />
+    </Shell></ToastProvider>);
+    const mock = await screen.findByRole("button", { name: roleMock });
+    const live = screen.getByRole("button", { name: "Start interview for Backend engineer at Northwind" });
+    const agents = within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Agents" });
+    const glyphs = [live, mock, agents].map(button => button.querySelector("svg")!);
+    expect(glyphs.map(glyph => glyph.dataset.icon)).toEqual(["video", "practiceTarget", "bot"]);
+    expect(new Set(glyphs.map(glyph => glyph.innerHTML)).size).toBe(3);
+    for (const glyph of glyphs) expect(glyph).toHaveAttribute("aria-hidden", "true");
+    expect(mock).toHaveAccessibleDescription(/practice with a simulated interviewer/i);
+    expect(live).toHaveAccessibleDescription(/open session setup/i);
+    expect(screen.getByRole("button", { name: generalMock }).querySelector("svg")).toHaveAttribute("data-icon", "practiceTarget");
+  });
 
   it.each([
     { entry: "general", application: null, topic: "General interview preparation" },

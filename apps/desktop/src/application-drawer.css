@@ -16,8 +16,7 @@
   flex: none; display: flex; align-items: center; justify-content: space-between;
   gap: 12px; min-height: 52px; padding: 8px clamp(14px, 3vw, 26px); box-sizing: border-box; border-block-end: 1px solid var(--border);
 }
-.application-drawer-title { display: inline-flex; align-items: center; gap: 9px; color: var(--text-2); }
-.application-drawer-title h2 { margin: 0; color: var(--text-2); font-size: var(--text-sm); font-weight: 600; }
+.application-drawer-title { margin: 0; color: var(--text-2); font-size: var(--text-sm); font-weight: 600; }
 .application-drawer-scroll {
   flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain;
   padding: clamp(16px, 3vw, 28px); overflow-wrap: anywhere; scrollbar-gutter: stable;
@@ -31,12 +30,18 @@
 .application-drawer .prep-record-company { color: var(--text-2); margin: 0 0 4px; font-size: var(--text-sm); font-weight: 550; }
 .application-drawer .app-view-title h2 { margin: 0; font-size: var(--text-2xl); line-height: 1.22; font-weight: 650; letter-spacing: -.035em; }
 .application-drawer .prep-document-status { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; margin-top: 10px; font-size: var(--text-xs); color: var(--text-2); }
-.application-drawer .prep-document-actions, .application-drawer .prep-inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.application-drawer .prep-inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.application-drawer-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; min-width: 0; }
+.application-drawer-actions .ui-btn { flex: none; gap: 5px; padding-inline: 9px; white-space: nowrap; }
+.application-drawer-scroll > .application-drawer-actions { margin-top: 12px; }
+@container application-sheet (max-width: 360px) {
+  .application-drawer-actions { gap: 4px; }
+  .application-drawer-actions .ui-btn { gap: 4px; padding-inline: 6px; }
+}
 .application-drawer .prep-record-materials { display: grid; grid-template-columns: minmax(0, 1fr); }
 .application-drawer .prep-section { margin: 0; padding: 15px 0; border: 0; border-bottom: 1px solid var(--border); }
 .application-drawer .prep-section:last-child { border-bottom: 0; }
 .application-drawer .prep-section-head { gap: 8px; align-items: center; flex-wrap: wrap; }
-.application-drawer .prep-section-head h3 { display: inline-flex; align-items: center; gap: 8px; }
 .application-drawer .prep-attached-resume { padding: 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
 .application-drawer .prep-description { overflow-wrap: anywhere; }
 .application-drawer .prep-jd-preview .prep-description.is-collapsed { display: block; max-height: 5lh; overflow: hidden; }

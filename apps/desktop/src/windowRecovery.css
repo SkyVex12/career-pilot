@@ -1,0 +1,20 @@
+.window-recovery {
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  gap: 12px;
+  min-height: 100%;
+  padding: 24px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.window-recovery h1 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.window-recovery .support-launcher {
+  grid-area: auto;
+  justify-self: start;
+}

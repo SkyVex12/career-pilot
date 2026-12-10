@@ -297,6 +297,26 @@ variable "hubruby_billing_origin" {
   }
 }
 
+variable "xruby_support_origin" {
+  type        = string
+  default     = ""
+  description = "HubRuby HTTPS origin for Ask XRuby. Configure the coruby-support-reply secret on the API and the matching reply-only credential on HubRuby."
+  validation {
+    condition     = var.xruby_support_origin == "" || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$", var.xruby_support_origin))
+    error_message = "Use an HTTPS HubRuby origin without a path or credentials."
+  }
+}
+
+variable "xruby_support_chat_origin" {
+  type        = string
+  default     = ""
+  description = "Website HTTPS origin for desktop support conversations. Set the coruby-support-chat secret to the website's XRUBY_CORUBY_SUPPORT_CHAT_TOKEN."
+  validation {
+    condition     = var.xruby_support_chat_origin == "" || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$", var.xruby_support_chat_origin))
+    error_message = "Use an HTTPS website origin without a path or credentials."
+  }
+}
+
 variable "hubruby_account_registry_url" {
   type        = string
   default     = ""

@@ -55,7 +55,7 @@ export function ApplicationDrawer({ open, preview, beginClose, restoreFocus, chi
         <NotificationScope>
           <section className="application-drawer-content" inert={closing || undefined} aria-label={preview ? "Application preview" : "Application"}>
             <header className="application-drawer-toolbar">
-              <span className="application-drawer-title"><Icon name="briefcase" size={17} /><Dialog.Title>Application details</Dialog.Title></span>
+              <Dialog.Title className="application-drawer-title">Application details</Dialog.Title>
               <Dialog.Close className="ui-icon-btn ui-icon-btn-sm ui-icon-btn-ghost" aria-label="Close application details">
                 <Icon name="close" size={17}/>
               </Dialog.Close>

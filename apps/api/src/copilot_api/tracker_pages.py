@@ -111,7 +111,8 @@ def destination(board: TrackerBoard | None, stage: str, placement: Any, source: 
 
 LOCAL_SQL = """
 select a.id, a.user_id, career_os_application_id, career_os_hash, pulled_at, updated_at,
-       career_os_baseline as baseline, career_os_stage_override, company, role, stage,
+       tracker_edited_at, career_os_baseline as baseline, career_os_stage_override,
+       company, role, stage,
        p.board_id as tracker_board_id, p.list_id as tracker_list_id
 from app.applications a left join app.tracker_placements p on p.application_id=a.id
 """
@@ -271,7 +272,7 @@ async def adjustments(
                 changes.delta[dest] += 1
                 changes.added[dest].append(projected)
     for values in changes.added.values():
-        values.sort(key=lambda r: (r["updated_at"] or "", r["id"]), reverse=True)
+        values.sort(key=lambda r: (r["created_at"] or "", r["id"]), reverse=True)
     for row in own:
         if str(row["id"]) not in confirmed and matches(row["company"], row["role"], q):
             changes.local[destination(board, row["stage"], stored_placement(row), None)] += 1

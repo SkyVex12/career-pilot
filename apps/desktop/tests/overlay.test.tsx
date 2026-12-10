@@ -50,6 +50,7 @@ describe("the overlay's answers", () => {
     const user = userEvent.setup();
     const laptop = { id: "laptop", label: "Office", project_label: "Rollout", agent: "codex", online: true };
     ipc.handle("get_settings", () => ({ ready: true, account_scope: "41" }));
+    ipc.handle("work_connector_locals", () => []);
     ipc.api("GET", /^\/work-connectors$/, () => ({ connectors: [laptop] }));
     ipc.api("POST", /^\/work-connectors\/laptop\/questions$/, (_path, body) => ({
       id: (body as { id: string }).id, status: "completed", answer: "See release.md.", error: null,
@@ -58,7 +59,7 @@ describe("the overlay's answers", () => {
     const opener = await screen.findByRole("button", { name: "Project AI" });
     expect(ipc.apiCalls().filter(call => call.path.startsWith("/work-connectors"))).toEqual([]);
     await user.click(opener);
-    await screen.findByRole("option", { name: /Office/ });
+    await screen.findByRole("group", { name: "Office" });
     await user.selectOptions(screen.getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
     await user.click(screen.getByRole("checkbox", { name: /send new meeting questions/i }));
     await user.click(opener);
@@ -83,6 +84,7 @@ describe("the overlay's answers", () => {
     const laptop = { id: "project", label: "Office", project_label: "Rollout", agent: "codex",
       online: true, supports_streaming: true, supports_model_settings: true };
     ipc.handle("get_settings", () => ({ ready: true, account_scope: "42" }));
+    ipc.handle("work_connector_locals", () => []);
     ipc.api("GET", /^\/work-connectors$/, () => ({ connectors: [laptop] }));
     const first = "Our rollout uses two stages.";
     const final = first + " The second stage waits for healthy metrics.";
@@ -98,7 +100,7 @@ describe("the overlay's answers", () => {
     const ask = within(older).getByRole("button", { name: "Ask Project AI" });
     await user.click(ask);
     const panel = await screen.findByRole("complementary", { name: "Project AI" });
-    await within(panel).findByRole("option", { name: /Office/ });
+    await within(panel).findByRole("group", { name: "Office" });
     await user.selectOptions(within(panel).getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
     const reply = await within(panel).findByRole("region", { name: "Codex answer" });
     await waitFor(() => expect(reply).toHaveTextContent(first));

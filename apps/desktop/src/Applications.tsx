@@ -1,5 +1,5 @@
 import { Practice, type PracticeEntry } from "./Practice";
-import { openAsk } from "./Ask";
+import { ChatMark, openAsk } from "./Ask";
 import { useTrackerHubApplications } from "./CareerOs";
 import { ProfileContext } from "./profiles";
 import { ApplicationDrawer, PostingLink } from "./ApplicationDrawer";
@@ -12,7 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 // application workspace keeps each role, resume and interview context together.
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, rest, POLL_READ, accessRejected, type ReadPolicy, type WorkspaceRequestScope, type CareerOsConnection, type ApplicationDetail, type ApplicationFields, type ApplicationItem, type InterviewItem, type Stage, type TrackerPanel } from "./api";
-import { STAGES, defaultTrackerPanels, filterApplications, trackerItems, panelForApplication, type TrackerItem, isTextFile, stageLabel } from "./pairing";
+import { STAGES, defaultTrackerPanels, filterApplications, localTrackerItem, trackerItems, panelForApplication, type TrackerItem, isTextFile, stageLabel } from "./pairing";
 import { upcoming } from "./catalog";
 import { ApplicationResume } from "./ApplicationResume";
 import "./prep.css";
@@ -33,6 +33,7 @@ import {
   ListState,
   Menu,
   SegmentedControl,
+  Spinner,
   Select,
   Textarea,
   Tooltip,
@@ -82,13 +83,22 @@ function useOwnedCatalog(active: boolean): Catalog {
   const [error, setError] = useState<string | null>(null);
   const revision = useRef(0);
   const inFlight = useRef<Promise<void> | null>(null);
+  const changedDuringRead = useRef(new Map<string, ApplicationItem>());
   const load = useCallback((policy?: ReadPolicy): Promise<void> => {
     if (inFlight.current) return inFlight.current;
     const request = ++revision.current;
+    changedDuringRead.current.clear();
     const operation = (async () => { try {
       const [a, i] = await Promise.all([rest.applications(policy), rest.interviews(policy)]);
-      if (request !== revision.current) return;
-      setApplications(a.applications);
+      // A slow list read can race an explicit Tracker selection. Keep its newer row and
+      // still accept the other applications and interviews from this read.
+      const changes = changedDuringRead.current;
+      const rows = a.applications.map(item => {
+        const updated = changes.get(item.id);
+        changes.delete(item.id);
+        return updated ?? item;
+      });
+      setApplications([...Array.from(changes.values()).reverse(), ...rows]);
       setInterviews(i.interviews);
       setError(null);
     } catch (e) {
@@ -102,7 +112,10 @@ function useOwnedCatalog(active: boolean): Catalog {
   const reload = useCallback(() => load().catch(() => {}), [load]);
   const includeApplication = useCallback((application: ApplicationItem) => {
     ++revision.current;
-    setApplications(items => [application, ...(items ?? []).filter(item => item.id !== application.id)]);
+    if (inFlight.current) changedDuringRead.current.set(application.id, application);
+    setApplications(items => items?.some(item => item.id === application.id)
+      ? items.map(item => item.id === application.id ? application : item)
+      : [application, ...(items ?? [])]);
   }, []);
   useEffect(() => {
     if (enabled) reload();
@@ -148,25 +161,31 @@ function useOwnedCatalog(active: boolean): Catalog {
 
 export { filterApplications } from "./pairing";
 
-const mockInterviewNotice = "Microphone audio is discarded after transcription. Your transcript and feedback stay in Session history until you delete the interview.";
+const mockInterviewNotice = "Practice with a simulated interviewer. Microphone audio is discarded after transcription. Your transcript and feedback stay in Session history until you delete the interview.";
 
-function MockInterviewButton({ running, onStart, iconLabel }: {
+function InterviewButton({ kind, running, disabled, loading, onStart, iconLabel }: {
+  kind: "interview" | "mock";
+  disabled?: boolean;
+  loading?: boolean;
   running: boolean;
   onStart: () => void;
   iconLabel?: string;
 }) {
   const noticeId = useId();
-  const disabledReason = "Finish the current session to start a mock interview.";
-  return <span className="prep-mock-action">
-    {iconLabel
-      ? <Tooltip content={running ? disabledReason : <><strong>{iconLabel}.</strong> {mockInterviewNotice}</>}>
-          <IconButton className="prep-row-mock" label={iconLabel} title="" icon={<Icon name="mic" size={17} />}
-            disabled={running} onClick={onStart} />
-        </Tooltip>
-      : <Button size="sm" variant="primary" title={running ? disabledReason : mockInterviewNotice}
-          icon={<Icon name="mic" size={16} />} disabled={running} aria-describedby={noticeId} onClick={onStart}>Mock interview</Button>}
-    {!iconLabel && <span id={noticeId} hidden>{running && disabledReason + " "}{mockInterviewNotice}</span>}
-  </span>;
+  const mock = kind === "mock";
+  const label = mock ? "Mock interview" : "Start interview";
+  const hint = loading ? "Preparing interview setup…" : running ? "Finish the current session to start " + (mock ? "a mock interview." : "an interview.")
+    : mock ? mockInterviewNotice : "Open session setup with this application selected.";
+  const icon = <Icon name={mock ? "practiceTarget" : "video"} size={16} />;
+  return iconLabel ? <Tooltip content={<><strong>{label}.</strong> {hint}</>}>
+    <IconButton className={"prep-row-action prep-row-" + kind} label={iconLabel} title="" icon={loading ? <Spinner size="sm" label={null} /> : icon}
+      aria-busy={loading || undefined} disabled={running || disabled} onClick={onStart} />
+  </Tooltip> : <>
+    <Button size="sm" variant={mock ? "secondary" : "primary"} title={label + ". " + hint} icon={icon} loading={loading}
+      disabled={running || disabled} aria-label={mock ? "Practice mock interview" : "Start interview"} aria-describedby={noticeId}
+      onClick={onStart}>{mock ? "Practice" : "Interview"}</Button>
+    <span id={noticeId} hidden>{hint}</span>
+  </>;
 }
 
 function missingOpenRoute(error: unknown) {
@@ -187,7 +206,7 @@ type OpenedTrackerRow = {
   savedSourceId?: string;
 };
 export interface LinkedTrackerSelection {
-  id: string; role: string; action: "detail" | "mock"; sourceId?: string;
+  id: string; role: string; action: "detail" | "mock" | "interview" | "ask"; sourceId?: string;
 }
 
 function HubRubySourceLink({ id, scope }: { id: string; scope: WorkspaceRequestScope }) {
@@ -203,12 +222,14 @@ function HubRubySourceLink({ id, scope }: { id: string; scope: WorkspaceRequestS
   return source?.key === key ? <PostingLink url={source.url} label="View details in HubRuby" /> : null;
 }
 
+type TrackerWrite = "move" | "mock" | "interview" | "ask";
 type PanelDestination = { panel: TrackerPanel; boardId: string | null };
 
 export function Applications({
   active = true,
   practiceEntry,
   onReviewMock,
+  onStartInterview,
   hubRubyConnection, hubRubyLinkError, onRetryHubRubyLink, workspaceScope, onHubRubyOpen, trackerPreferenceScope,
   running = false,
   focus,
@@ -222,9 +243,10 @@ export function Applications({
   onHubRubyOpen?: (profileId: string, entry: LinkedTrackerSelection) => void;
   practiceEntry?: PracticeEntry | null;
   onReviewMock?: (id: string) => void;
+  onStartInterview?: (application: ApplicationItem) => void;
   running?: boolean;
   /** An application to show, selected from call setup. */
-  focus?: { id: string; n: number; sourceId?: string } | null;
+  focus?: { id: string; n: number; sourceId?: string; action?: "interview" } | null;
 }) {
   const [practice, setPractice] = useState<{ visible: boolean; entry: PracticeEntry | null } | null>(null);
   const entrySequence = useRef(0);
@@ -241,23 +263,23 @@ export function Applications({
   useEffect(() => { if (focus) closePractice(); }, [focus?.n]);
   const { applications, error, reload, includeApplication } = useCatalog(active && !practicing);
   const [view, setView] = useState<"board" | "list">("board");
-  const stageWrites = useRef(new Set<string>());
-  const [pendingStages, setPendingStages] = useState<ReadonlySet<string>>(new Set());
+  const writes = useRef(new Map<string, TrackerWrite>());
+  const [pending, setPendingActions] = useState<ReadonlyMap<string, TrackerWrite>>(new Map());
   const toast = useToast();
-  const [selected, setSelected] = useState<string | null>(focus?.id ?? null);
+  const [selected, setSelected] = useState<string | null>(focus?.action === "interview" ? null : focus?.id ?? null);
   const [adding, setAdding] = useState<PanelDestination | "general" | null>(null);
   const [q, setQ] = useState("");
   const origin = useRef<HTMLButtonElement | null>(null);
   const search = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!focus) return;
+    if (!focus || focus.action === "interview") return;
     ++navigation.current;
     setPreview(null);
     setOpenedDetail(null);
     setSavedSourceId(focus.sourceId ?? null);
     setSelected(focus.id);
-  }, [focus?.id, focus?.n]);
+  }, [focus?.id, focus?.n, focus?.action]);
   const [openedDetail, setOpenedDetail] = useState<ApplicationDetail | null>(null);
   const [savedSourceId, setSavedSourceId] = useState<string | null>(focus?.sourceId ?? null);
   const { here, profiles } = useContext(ProfileContext);
@@ -265,12 +287,12 @@ export function Applications({
     [applications, here, workspaceScope?.profile, trackerPreferenceScope]);
   const hub = useTrackerHubApplications(active && !practicing, hubRubyConnection, workspaceScope, q, onRetryHubRubyLink, view, localData);
   const [preview, setPreview] = useState<{ id: string; scope: string; issue?: "unavailable" | "workspace" | "server-version" | "rate-limit" } | null>(null);
-  const detailRequests = useRef(new Map<string, ReturnType<typeof resolveRow>>());
+  const detailRequests = useRef(new Map<string, ReturnType<typeof rest.openCareerOs>>());
   const lifetime = useRef(0);
   const navigation = useRef(0);
   useLayoutEffect(() => {
-    stageWrites.current.clear();
-    setPendingStages(previous => previous.size ? new Set() : previous);
+    writes.current.clear();
+    setPendingActions(previous => previous.size ? new Map() : previous);
     setPreview(current => !active || !current ? null : current.issue ? current : { ...current, issue: "unavailable" });
     return () => { ++lifetime.current; ++navigation.current; };
   }, [active, running, workspaceScope?.accountScope, workspaceScope?.profile, hubRubyConnection?.connected, hubRubyConnection?.user?.id]);
@@ -311,7 +333,17 @@ export function Applications({
     if (!row.remote || !workspaceScope || !owner) throw new Error("The linked application's workspace is unavailable.");
     const epoch = lifetime.current;
     let detail: ApplicationDetail & { profile_id: string };
-    try { detail = await rest.openCareerOs(row.remote.id, owner, workspaceScope, includeMaterials, companyHint); }
+    // Share only an identical source read within this account, active profile, and source owner.
+    // Each action separately verifies its authority to fall back to a saved record.
+    const key = JSON.stringify([epoch, workspaceScope.accountScope, workspaceScope.profile, here, owner,
+      row.remote.id, includeMaterials, companyHint]);
+    let request = detailRequests.current.get(key);
+    if (!request) {
+      request = rest.openCareerOs(row.remote.id, owner, workspaceScope, includeMaterials, companyHint);
+      detailRequests.current.set(key, request);
+      void request.finally(() => detailRequests.current.delete(key)).catch(() => {});
+    }
+    try { detail = await request; }
     catch (failure) {
       if (epoch !== lifetime.current || !recoverableSourceDetail(failure) || lostSourceAccess(failure)) throw failure;
       const saved = await readSavedRow(row, workspaceScope, allowHandoff);
@@ -321,25 +353,41 @@ export function Applications({
     const foreign = row.otherProfile || (here != null && detail.profile_id !== here) ? detail.profile_id : null;
     return { application: detail, foreign, detail };
   }
-  function readDetails(row: TrackerItem, allowHandoff: boolean, companyHint?: string) {
-    // Closing and reopening the same card can reuse its authorized read. Separate scopes never share a request.
-    const key = JSON.stringify([lifetime.current, row.id, allowHandoff]);
-    let pending = detailRequests.current.get(key);
-    if (!pending) {
-      const request = resolveRow(row, true, companyHint ?? row.remote?.company, allowHandoff);
-      detailRequests.current.set(key, request);
-      void request.finally(() => detailRequests.current.delete(key)).catch(() => {});
-      pending = request;
-    }
-    return pending;
+  function setPending(id: string, action: TrackerWrite | null) {
+    if (action) writes.current.set(id, action);
+    else writes.current.delete(id);
+    setPendingActions(new Map(writes.current));
   }
-  function setPending(id: string, pending: boolean) {
-    if (pending) stageWrites.current.add(id);
-    else stageWrites.current.delete(id);
-    setPendingStages(new Set(stageWrites.current));
+  async function prepareInterview(id: string, epoch: number, ticket: number) {
+    const prepared = await rest.prepareSessionApplication(id, workspaceScope);
+    if (epoch !== lifetime.current || ticket !== navigation.current) return;
+    if (prepared.id !== id || prepared.session_setup_eligible === false) throw new Error("The selected application was not prepared. Try again.");
+    const item = { ...prepared, session_setup_eligible: true };
+    includeApplication(item);
+    backToLibrary();
+    onStartInterview?.(item);
   }
-  async function activate(row: TrackerItem, action: "detail" | "mock", button?: HTMLButtonElement, companyHint?: string) {
-    if (!active || stageWrites.current.has(row.id) || (action === "mock" && running)) return;
+  const consumedInterview = useRef<string | null>(null);
+  useEffect(() => {
+    if (!active || running || !onStartInterview || !workspaceScope || focus?.action !== "interview") return;
+    const key = JSON.stringify([workspaceScope.accountScope, workspaceScope.profile, focus.id, focus.n]);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || consumedInterview.current === key) return;
+      consumedInterview.current = key;
+      const epoch = lifetime.current, ticket = ++navigation.current;
+      setPending(focus.id, "interview");
+      void prepareInterview(focus.id, epoch, ticket).catch(error => {
+        if (epoch === lifetime.current && ticket === navigation.current) {
+          toast({ tone: "error", text: "Could not set up the interview. " + String(error) });
+        }
+      }).finally(() => { if (epoch === lifetime.current) setPending(focus.id, null); });
+    });
+    return () => { cancelled = true; };
+  }, [active, running, focus?.id, focus?.n, focus?.action, workspaceScope?.accountScope, workspaceScope?.profile, onStartInterview]);
+  async function activate(row: TrackerItem, action: LinkedTrackerSelection["action"], button?: HTMLButtonElement, companyHint?: string) {
+    if (!active || writes.current.has(row.id)) return;
+    if (running && (action === "interview" || action === "mock" || (row.otherProfile && action === "ask"))) return;
     if (button) origin.current = button;
     const ticket = ++navigation.current;
     if (action === "detail") {
@@ -355,24 +403,38 @@ export function Applications({
       if (cannotSwitch) return;
     }
     const epoch = lifetime.current;
-    if (action === "mock") setPending(row.id, true);
+    let preparedId: string | null = null;
+    if (action !== "detail") setPending(row.id, action);
     try {
-      const { application, detail, foreign, savedSourceId } = await readDetails(row, action === "detail", companyHint);
+      const { application, detail, foreign, savedSourceId } = await resolveRow(row, true, companyHint ?? row.remote?.company, row.otherProfile && action === "detail");
       if (epoch !== lifetime.current || ticket !== navigation.current) return;
-      setPreview(null);
       if (foreign) {
         if (running) throw new Error("Finish the current session to switch workspaces.");
         if (!onHubRubyOpen) throw new Error("Switch to the application's workspace to open it.");
+        setPreview(null);
         onHubRubyOpen(foreign, { id: application.id, role: application.role, action, ...(savedSourceId ? { sourceId: savedSourceId } : {}) });
       } else {
-        if (detail) {
+        if (action !== "detail" && row.id !== application.id) {
+          preparedId = application.id;
+          setPending(preparedId, action);
+        }
+        if (detail && action !== "interview") {
           if (!savedSourceId && row.remote && (!row.remote.pulled || row.remote.pulled.changed || row.remote.pulled.application_id !== detail.id)) {
             hub.saved(row.remote, detail, !detail.source_detail_pending);
           }
           includeApplication(detail);
         }
-        if (action === "mock") launchMock(application);
-        else { setOpenedDetail(detail); setSavedSourceId(savedSourceId ?? null); setSelected(application.id); }
+        if (action === "interview") await prepareInterview(application.id, epoch, ticket);
+        else if (action === "ask") {
+          setPreview(null);
+          openAsk({ kind: "application", id: application.id });
+        } else if (action === "mock") {
+          setPreview(null);
+          launchMock(application);
+        } else {
+          setPreview(null);
+          setOpenedDetail(detail); setSavedSourceId(savedSourceId ?? null); setSelected(application.id);
+        }
       }
     } catch (failure) {
       if (epoch === lifetime.current && row.remote && !missingOpenRoute(failure)) hub.accessFailure(failure);
@@ -381,15 +443,23 @@ export function Applications({
         const issue = missingOpenRoute(failure) ? "server-version" : /HTTP 429\b/.test(String(failure)) ? "rate-limit" : "unavailable";
         setPreview({ id: row.id, scope: hub.key, issue });
       } else {
-        setPreview(null);
-        toast({ tone: "error", text: "Could not open " + row.company + ". " + String(failure) });
+        if (action === "detail" || lostSourceAccess(failure)) setPreview(null);
+        else if (preview?.id === row.id && recoverableSourceDetail(failure)) {
+          setPreview({ id: row.id, scope: hub.key, issue: "unavailable" });
+        }
+        toast({ tone: "error", text: (action === "interview" ? "Could not set up the interview for " : "Could not open ") + row.company + ". " + String(failure) });
       }
-    } finally { if (action === "mock" && epoch === lifetime.current) setPending(row.id, false); }
+    } finally {
+      if (action !== "detail" && epoch === lifetime.current) {
+        setPending(row.id, null);
+        if (preparedId) setPending(preparedId, null);
+      }
+    }
   }
   async function moveToPanel(row: TrackerItem, panel: TrackerPanel) {
-    if (!active || row.otherProfile || panelForApplication(row, hub.board) === panel.id || stageWrites.current.has(row.id)) return;
+    if (!active || row.otherProfile || panelForApplication(row, hub.board) === panel.id || writes.current.has(row.id)) return;
     const epoch = lifetime.current;
-    setPending(row.id, true);
+    setPending(row.id, "move");
     try {
       const { application, foreign } = await resolveRow(row, false);
       if (epoch !== lifetime.current) return;
@@ -406,7 +476,7 @@ export function Applications({
     } catch (failure) {
       if (epoch === lifetime.current && row.remote && !missingOpenRoute(failure)) hub.accessFailure(failure);
       if (epoch === lifetime.current) toast({ tone: "error", text: "Could not change the stage for " + row.company + ". " + String(failure) });
-    } finally { if (epoch === lifetime.current) setPending(row.id, false); }
+    } finally { if (epoch === lifetime.current) setPending(row.id, null); }
   }
 
   const backToLibrary = () => {
@@ -436,14 +506,32 @@ export function Applications({
   const listPaging = useTrackerScrollPaging(pagedList ? hub.cursor : null, pagedList ? loadNext : undefined,
     JSON.stringify([hub.key, pagedList]));
 
+  const interviewActions = (row: TrackerItem, compact = false) => {
+    const suffix = " for " + row.role + " at " + row.company;
+    const busy = pending.has(row.id);
+    return <>
+      <InterviewButton kind="interview" running={running} loading={pending.get(row.id) === "interview"} disabled={busy || !(row.otherProfile ? onHubRubyOpen : onStartInterview)}
+        iconLabel={compact ? "Start interview" + suffix : undefined} onStart={() => void activate(row, "interview")} />
+      <InterviewButton kind="mock" running={running} disabled={busy || (row.otherProfile && !onHubRubyOpen)}
+        iconLabel={compact ? "Start mock interview" + suffix : undefined} onStart={() => void activate(row, "mock")} />
+    </>;
+  };
+  const drawerActions = (row: TrackerItem) => (
+    <div className="application-drawer-actions" role="group" aria-label="Application shortcuts">
+      {interviewActions(row)}
+      <Button size="sm" aria-label="Ask about this role" title="Ask about this role" icon={<ChatMark size={15} />}
+        disabled={pending.has(row.id) || (row.otherProfile && (running || !onHubRubyOpen))}
+        onClick={() => void activate(row, "ask")}>Ask</Button>
+    </div>
+  );
   const renderBoard = (list: TrackerItem[]) => (
-    <TrackerBoard applications={list} board={hub.board} pending={pendingStages} query={q.trim()}
+    <TrackerBoard applications={list} board={hub.board} pending={pending} query={q.trim()}
       initializing={checkingLink || (!applications && !error) || (linkedBoard && hub.loading && !Object.keys(hub.panels).length)}
       feeds={linkedBoard ? hub.panels : undefined} unavailable={!!hub.error || !!hubRubyLinkError || (!!error && !applications && !linkedBoard)}
       onRetry={hub.retry} onApproachEnd={hub.more}
       preferenceScope={trackerPreferenceScope} onAdd={panel => setAdding({ panel, boardId: hub.board?.id ?? null })}
       onMove={moveToPanel} onOpen={(row, button) => void activate(row, "detail", button)}
-      mockAction={app => <MockInterviewButton running={running} iconLabel={`Start mock interview for ${app.role} at ${app.company}`} onStart={() => void activate(app, "mock")} />} />
+      actions={app => interviewActions(app, true)} />
   );
 
   return (
@@ -461,7 +549,7 @@ export function Applications({
           <div className="prep-library-heading">
             <h1>Interview Tracker {!q && (linkedBoard ? boardTotal !== null : !!shown) && <span aria-hidden="true">{linkedBoard ? boardTotal?.toLocaleString() : visible.length.toLocaleString() + (hub.cursor ? "+" : "")}</span>}</h1>
             <div className="ui-row-inline">
-              <MockInterviewButton running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />
+              <InterviewButton kind="mock" running={running} iconLabel="Start general mock interview" onStart={() => launchMock()} />
               <Button variant="primary" icon={<Icon name="plus" size={16} />} onClick={() => setAdding("general")}>Add application</Button>
             </div>
           </div>
@@ -483,7 +571,7 @@ export function Applications({
             {(list) => <div className="prep-index">
               <div className="prep-index-labels" aria-hidden="true"><span>Company &amp; role</span><span>Resume</span><span>Stage</span></div>
               <ul aria-label="All applications">{list.map(a => <li key={a.remote ? JSON.stringify([a.remote.user?.id, a.remote.id]) : a.id}>
-                <button type="button" className="prep-index-row" disabled={pendingStages.has(a.id)} onClick={event => void activate(a, "detail", event.currentTarget)}>
+                <button type="button" className="prep-index-row" disabled={pending.has(a.id)} onClick={event => void activate(a, "detail", event.currentTarget)}>
                   <span className="prep-index-identity">
                     <span className="prep-company-initials" aria-hidden="true">{a.company.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase()}</span>
                     <span><strong>{a.company}</strong><small>{a.role}</small>{a.ownerName && <small>{a.ownerName}</small>}</span>
@@ -491,7 +579,7 @@ export function Applications({
                   <span className="prep-index-resume"><Icon name="document" size={15} /><span>{a.resumeLabel}</span></span>
                   <span className="prep-index-stage" data-stage={a.stage}>{hub.board?.lists.find(panel => panel.id === panelForApplication(a, hub.board))?.title ?? stageLabel(a.stage)}</span>
                 </button>
-                <MockInterviewButton running={running} iconLabel={`Start mock interview for ${a.role} at ${a.company}`} onStart={() => void activate(a, "mock")} />
+                <div className="prep-index-actions">{interviewActions(a, true)}</div>
               </li>)}</ul>
             </div>}
           </ListState>}
@@ -507,6 +595,7 @@ export function Applications({
             panel={panels.find(p => p.id === panelForApplication(previewRow, hub.board))?.title}
             source={previewRow.remote?.source_site} url={previewRow.remote?.url} owner={previewRow.ownerName}
             updated={previewRow.remote?.updated_at} created={previewRow.remote?.created_at} />
+          {drawerActions(previewRow)}
           {previewRow.remote && previewRow.remote.resume !== "none" && <p className="ui-field-hint">
             {previewRow.remote.resume === "tailored" ? "Tailored résumé on file in HubRuby" : "Base résumé on file in HubRuby"}
           </p>}
@@ -529,7 +618,7 @@ export function Applications({
           sourceOwner={verifiedOwner} here={here} resumeScope={workspaceScope} workspaceScope={hubRubyConnection?.connected ? workspaceScope : undefined}
           onAccessLost={error => { hub.accessFailure(error); backToLibrary(); void reload(); }}
           stamp={listStamp(applications?.find(a => a.id === selected))}
-          running={running} onMockInterview={launchMock}
+          drawerActions={app => drawerActions(localTrackerItem(app))}
           onChanged={() => { hub.refreshBoard(); void reload(); }}
           onDeleted={() => { hub.refreshBoard(); backToLibrary(); void reload(); }} />}
       </ApplicationDrawer></DataActivity.Provider>
@@ -573,9 +662,9 @@ function useChecks(fields: ApplicationFields) {
   return { errors, touch, shown, all, reset: () => setTouched(new Set()), ok: Object.keys(errors).length === 0 };
 }
 
-export function AddApplication({ open, inline = false, destination, workspaceScope, onOpenChange, onAdded, onBusyChange }: {
+export function AddApplication({ open, inline = false, forSessionSetup = false, destination, workspaceScope, onOpenChange, onAdded, onBusyChange }: {
   destination?: PanelDestination; workspaceScope?: WorkspaceRequestScope;
-  open: boolean; inline?: boolean; onOpenChange: (open: boolean) => void;
+  open: boolean; inline?: boolean; forSessionSetup?: boolean; onOpenChange: (open: boolean) => void;
   onAdded: (app: ApplicationDetail) => void; onBusyChange?: (busy: boolean) => void;
 }) {
   const formRef = useRef<HTMLFormElement>(null);
@@ -618,6 +707,7 @@ export function AddApplication({ open, inline = false, destination, workspaceSco
         note: fields.note || null,
         resume_text: null,
         resume_label: null,
+        ...(forSessionSetup ? { prepare_for_session: true } : {}),
         ...(destination?.boardId ? { tracker_placement: { board_id: destination.boardId, list_id: destination.panel.id } } : {}),
       }, workspaceScope);
       toast({ tone: "success", text: `Added ${app.company}.` });
@@ -699,12 +789,12 @@ export function AddApplication({ open, inline = false, destination, workspaceSco
 /** Reload the open record when its visible content or resume pairing changes. */
 export function listStamp(a: ApplicationItem | undefined): string {
   if (!a) return "";
-  return JSON.stringify([a.updated_at, a.resume?.version_id, a.resume?.label, a.resume?.kind, a.resume?.manual, a.career_os?.pulled_at]);
+  return JSON.stringify([a.updated_at, a.created_at, a.resume?.version_id, a.resume?.label, a.resume?.kind, a.resume?.manual, a.career_os?.pulled_at]);
 }
 
 const trackerDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
-function LastActivity({ updated, created }: { updated?: string; created?: string }) {
+function LastActivity({ updated, created }: { updated?: string | null; created?: string | null }) {
   for (const [label, value] of [["Updated", updated], ["Added", created]]) {
     if (!value) continue;
     const date = new Date(value);
@@ -715,7 +805,7 @@ function LastActivity({ updated, created }: { updated?: string; created?: string
 
 function RecordHeading({ company, role, stage, panel, owner, source, url, updated, created }: {
   company: string; role: string; stage: Stage; panel?: string; owner?: string;
-  source?: string | null; url?: string | null; updated?: string; created?: string;
+  source?: string | null; url?: string | null; updated?: string | null; created?: string | null;
 }) {
   return <div className="app-view-title">
     <p className="prep-record-company">{company}</p><h2>{role}</h2>
@@ -730,12 +820,11 @@ function RecordHeading({ company, role, stage, panel, owner, source, url, update
 }
 
 function ApplicationView({ id, initial, summary, panel, expectedSourceId, sourceOwner, here, workspaceScope, resumeScope, onAccessLost,
-  stamp, running, onMockInterview, onChanged, onDeleted }: {
+  stamp, drawerActions, onChanged, onDeleted }: {
   id: string; initial: ApplicationDetail | null; summary?: ApplicationItem; panel?: string;
   expectedSourceId?: string; sourceOwner?: string; here: string | null; workspaceScope?: WorkspaceRequestScope; resumeScope?: WorkspaceRequestScope; onAccessLost: (error: unknown) => void;
   stamp: string;
-  running: boolean;
-  onMockInterview: (app: ApplicationDetail) => void;
+  drawerActions: (app: ApplicationDetail) => ReactNode;
   onChanged: () => void;
   onDeleted: () => void;
 }) {
@@ -804,10 +893,7 @@ function ApplicationView({ id, initial, summary, panel, expectedSourceId, source
             ]} />
           </div>
         </div>
-        <div className="prep-document-actions">
-          <MockInterviewButton running={running} onStart={() => onMockInterview(app)} />
-          <Button size="sm" icon={<Icon name="compass" size={15} />} onClick={() => openAsk({ kind: "application", id: app.id })}>Ask about this role</Button>
-        </div>
+        {drawerActions(app)}
       </header>
       {expectedSourceId && !app.source_detail_pending && workspaceScope && <div className="drawer-recovery">
         <p role="status">Showing the saved CoRuby application.</p>
@@ -902,7 +988,7 @@ function JobDescription({ app, onSaved }: { app: ApplicationDetail; onSaved: (a:
     } catch (e) { setError(`${f.name}: ${e}`); } finally { setBusy(false); }
   };
   return <section className="prep-section" aria-labelledby={`jd-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`jd-${app.id}`}><Icon name="briefcase" size={16} />Job description</h3><Button size="sm" onClick={() => { setText(app.jd_text); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`jd-editor-${app.id}`} aria-expanded={editing}>Edit job description</Button></div>
+    <div className="prep-section-head"><h3 id={`jd-${app.id}`}>Job description</h3><Button size="sm" onClick={() => { setText(app.jd_text); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`jd-editor-${app.id}`} aria-expanded={editing}>Edit job description</Button></div>
     <MotionDisclosure open={editing} id={`jd-editor-${app.id}`}><div className="prep-editor">
       <Field label="Job description" error={error}><Textarea autoFocus rows={7} value={text} onChange={e => setText(e.target.value)} /></Field>
       <div className="prep-inline-actions prep-editor-actions">
@@ -930,7 +1016,7 @@ function ApplicationNotes({ app, onSaved }: { app: ApplicationDetail; onSaved: (
     catch (e) { setError(String(e)); } finally { setBusy(false); }
   };
   return <section className="prep-section" aria-labelledby={`notes-${app.id}`}>
-    <div className="prep-section-head"><h3 id={`notes-${app.id}`}><Icon name="notebook" size={16} />Session notes</h3><Button size="sm" onClick={() => { setText(app.note ?? ""); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`notes-editor-${app.id}`} aria-expanded={editing}>{app.note ? "Edit notes" : "Add notes"}</Button></div>
+    <div className="prep-section-head"><h3 id={`notes-${app.id}`}>Session notes</h3><Button size="sm" onClick={() => { setText(app.note ?? ""); setError(null); setEditing(!editing); }} disabled={busy} aria-controls={`notes-editor-${app.id}`} aria-expanded={editing}>{app.note ? "Edit notes" : "Add notes"}</Button></div>
     <MotionDisclosure open={editing} id={`notes-editor-${app.id}`}><div className="prep-editor">
       <Field label="Session notes" error={error}><Textarea rows={3} autoFocus value={text} onChange={e => setText(e.target.value)} /></Field>
       <div className="prep-inline-actions prep-editor-actions"><Button variant="ghost" onClick={() => setEditing(false)} disabled={busy}>Cancel</Button><Button variant="primary" onClick={save} disabled={text === (app.note ?? "")} loading={busy}>Save notes</Button></div>

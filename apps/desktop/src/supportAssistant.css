@@ -1,0 +1,99 @@
+.xruby-support {
+  --xruby-motion: var(--rd-motion-duration, 180ms) var(--rd-motion-easing, ease-out);
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  color: var(--text);
+  font: 400 var(--text-sm)/1.5 var(--font);
+  text-align: start;
+}
+.xruby-support p, .xruby-welcome h3 { margin: 0; }
+.xruby-support button { font: inherit; cursor: pointer; }
+.xruby-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  scrollbar-width: thin;
+}
+.xruby-welcome { padding: 20px 18px 14px; }
+.xruby-welcome h3 {
+  color: var(--text);
+  font: var(--weight-heading) var(--text-xl)/1.25 var(--font-display);
+  letter-spacing: var(--tracking-display);
+}
+.xruby-welcome p { margin-top: 5px; color: var(--text-2); }
+.xruby-starters {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  background: var(--surface);
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius-lg);
+}
+.xruby-starters li + li { border-top: 1px solid var(--border); }
+.xruby-starters button {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) 13px;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--control-h-lg);
+  padding: 7px 12px;
+  text-align: start;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  transition: background var(--dur-fast) var(--ease);
+}
+.xruby-starters li:first-child button { border-radius: 7px 7px 0 0; }
+.xruby-starters li:last-child button { border-radius: 0 0 7px 7px; }
+.xruby-starters button:is(:hover, :focus-visible) { background: var(--surface-hover); }
+.xruby-starters svg { color: var(--text-2); }
+.xruby-starters svg:last-child { color: var(--text-3); }
+.xruby-starters button:is(:hover, :focus-visible) svg { color: var(--text); }
+.xruby-log:empty { display: none; }
+.xruby-log { display: grid; gap: 13px; padding: 13px 16px 16px; overflow-wrap: anywhere; }
+.xruby-exchange {
+  --xruby-content-height: auto;
+  height: var(--xruby-content-height);
+  min-width: 0;
+  overflow: clip;
+  transition: height var(--xruby-motion);
+}
+@starting-style { .xruby-exchange { height: 0; } }
+.xruby-error p { color: var(--text); white-space: pre-wrap; line-height: 1.6; }
+.xruby-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+.xruby-sources svg { flex: none; margin-top: 2px; }
+.xruby-pending { display: flex; align-items: center; gap: 7px; color: var(--text-3); }
+.xruby-pending span { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: xruby-pulse 1.2s ease-in-out infinite alternate; }
+@keyframes xruby-pulse { to { opacity: .3; } }
+.xruby-error button { margin-top: 5px; padding: 2px 0; border: 0; background: transparent; color: var(--accent); text-decoration: underline; }
+.xruby-composer { flex: none; padding: 6px 14px 9px; }
+.xruby-sr { position: absolute; overflow: hidden; width: 1px; height: 1px; padding: 0; clip-path: inset(50%); white-space: nowrap; }
+@media (max-height: 360px) {
+  .xruby-composer { padding-block: 6px; }
+  .xruby-welcome { padding-block: 10px; }
+  .xruby-starters { margin-top: 8px; }
+  .xruby-starters button { min-height: var(--control-h-md); padding-block: 4px; }
+}
+@media (max-height: 315px) {
+  .xruby-welcome h3, .xruby-welcome p { display: none; }
+  .xruby-starters { margin-top: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .xruby-support { --xruby-motion: 0s linear; }
+  .xruby-pending span { animation: none; }
+}

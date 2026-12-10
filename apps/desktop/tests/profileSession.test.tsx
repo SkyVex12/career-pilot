@@ -113,7 +113,7 @@ describe("profile session boundaries", () => {
     expect(screen.queryByText("Dana calendar")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: accountName })).not.toBeInTheDocument();
     await act(async () => finishRead());
-    expect(await screen.findByRole("button", { name: "Add calendar account" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Add calendar" })).toBeVisible();
   });
 
   it("opens notification setup under its owner and normalizes Me when starting from a later notification", async () => {

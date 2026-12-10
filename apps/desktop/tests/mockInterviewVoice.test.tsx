@@ -33,7 +33,10 @@ it("waits for interviewer playback, then submits the candidate transcript once w
   await act(async () => player.onPlaybackEnd());
   expect(hook.result.current.phase).toBe("listening");
   act(() => { player.onAnswerEnd(); player.onAnswerEnd(); });
-  await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("Transcription failed")));
+  await waitFor(() => {
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Transcription failed"));
+    expect(hook.result.current).toMatchObject({ phase: "idle", canRetry: true });
+  });
   expect(answer).not.toHaveBeenCalled();
   act(() => hook.result.current.retry());
   await waitFor(() => expect(answer).toHaveBeenCalledExactlyOnceWith(turn.questionId, "I built the reporting service."));

@@ -13,7 +13,7 @@ const prefs = (enabled: boolean, excluded = 0) => ({ sync_invitation_materials: 
 function settings(accountScope: string, section?: "calendar", profile: string | null = null) {
   const view = settingsView({ account_scope: accountScope });
   return <SettingsScreen view={{ ...view, settings: { ...view.settings, profile } }} section={section} running={false}
-    onSaved={() => {}} update={{ state: "none" }} check={{ busy: false, error: null, start: () => {} }} />;
+    onSaved={() => {}} />;
 }
 
 it("saves invitation sync for the signed-in account and keeps the same preference across profiles", async () => {

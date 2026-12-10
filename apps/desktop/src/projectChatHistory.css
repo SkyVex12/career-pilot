@@ -1,4 +1,4 @@
-.saved-project-chat, .saved-chat-library {
+.saved-project-chat {
   display: grid;
   align-content: start;
   gap: var(--space-3);

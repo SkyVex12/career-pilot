@@ -77,9 +77,9 @@ describe("pollSession", () => {
 });
 
 describe("post-call formatting", () => {
-  it("orders outputs by mode", () => {
+  it("orders supported outputs by mode and ignores legacy email drafts", () => {
     const outputs = { follow_up_email: "Hi", feedback: "Good", summary: "S" };
-    expect(outputsInOrder(session({ outputs })).map(([k]) => k)).toEqual(["summary", "feedback", "follow_up_email"]);
+    expect(outputsInOrder(session({ outputs })).map(([k]) => k)).toEqual(["summary", "feedback"]);
     const standup = session({ mode: "standup", outputs: { summary: "S", standup_report: "R" } });
     expect(outputsInOrder(standup).map(([k]) => k)).toEqual(["standup_report", "summary"]);
   });

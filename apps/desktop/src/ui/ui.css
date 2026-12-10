@@ -9,7 +9,25 @@ body {
   font-family: var(--font);
   font-size: var(--text-md);
   line-height: var(--lh-md);
+  font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
+}
+
+:where(a[href]) {
+  color: var(--accent);
+}
+::selection {
+  background-color: var(--action);
+  color: var(--on-action);
+}
+
+:where(h1, h2, h3) {
+  font-family: var(--font-display);
+}
+:where(h1) { font-weight: var(--weight-display); }
+:where(h2, h3) { font-weight: var(--weight-heading); }
+:where(strong, b) {
+  font-weight: var(--weight-emphasis);
 }
 
 *,
@@ -91,11 +109,11 @@ body {
   font-size: var(--text-md);
 }
 .ui-btn-primary {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--action);
+  color: var(--on-action);
 }
 .ui-btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--action-hover);
 }
 .ui-btn-secondary {
   background: var(--surface);
@@ -197,7 +215,7 @@ body {
 .ui-field-label {
   font-size: var(--text-sm);
   line-height: var(--lh-sm);
-  font-weight: 600;
+  font-weight: var(--weight-label);
   color: var(--text);
 }
 .ui-field-heading {
@@ -671,7 +689,7 @@ body {
   margin: 0;
   font-size: var(--text-lg);
   line-height: var(--lh-lg);
-  font-weight: 600;
+  font-weight: var(--weight-heading);
 }
 .ui-empty-text {
   margin: 0;
@@ -816,7 +834,8 @@ body {
   margin: 0;
   font-size: var(--text-xl);
   line-height: var(--lh-xl);
-  font-weight: 600;
+  font-weight: var(--weight-display);
+  letter-spacing: var(--tracking-display);
 }
 .ui-dialog-desc {
   margin: 0;
@@ -900,7 +919,8 @@ body {
   margin: 0;
   font-size: var(--text-xl);
   line-height: var(--lh-xl);
-  font-weight: 600;
+  font-weight: var(--weight-display);
+  letter-spacing: var(--tracking-display);
   overflow-wrap: anywhere;
 }
 .ui-page-actions {
@@ -945,7 +965,7 @@ body {
   margin: 0;
   font-size: var(--text-lg);
   line-height: var(--lh-lg);
-  font-weight: 600;
+  font-weight: var(--weight-heading);
 }
 .ui-card-actions {
   display: flex;
@@ -965,7 +985,7 @@ body {
   margin: 0 0 var(--space-3);
   font-size: var(--text-sm);
   line-height: var(--lh-sm);
-  font-weight: 600;
+  font-weight: var(--weight-heading);
   color: var(--text-2);
 }
 

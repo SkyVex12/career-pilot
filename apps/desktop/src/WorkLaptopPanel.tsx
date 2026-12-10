@@ -60,7 +60,6 @@ export function WorkLaptopPanel({ questions, overlay = false, open, onClose, req
       }
     }}>
     <header className="project-chat-panel-header">
-      <span className="project-chat-panel-mark"><Icon name="layers" size={17} /></span>
       <h2>Project AI</h2>
       <IconButton label="Close Project AI" size="sm" onClick={onClose} icon={<Icon name="close" size={16} />} />
     </header>

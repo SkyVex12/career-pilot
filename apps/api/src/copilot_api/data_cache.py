@@ -188,7 +188,8 @@ class DataCacheRoute(APIRoute):
                         else None
                     )
                     etag = validator(
-                        "data-v1",
+                        # Session details issued under v1 could include a retired email draft.
+                        "data-v2" if path == "/sessions/{session_id}" else "data-v1",
                         __version__,
                         account.user_id,
                         user.user_id,

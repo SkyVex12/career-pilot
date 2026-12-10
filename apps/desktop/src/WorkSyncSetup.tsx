@@ -39,7 +39,7 @@ export function WorkSyncSetup({ companyName, companyId, setup, state, retry }: {
     <textarea ref={requestField} readOnly aria-label="Company sync request" rows={4} value={request} onFocus={e => e.target.select()} />
     <div><Button variant="primary" icon={<Icon name={copied ? "check" : "copy"} size={16} />} onClick={() => void copy()}>{copied ? "Copied" : "Copy sync request"}</Button>
       <span role="status" className={manualCopy ? "ui-field-hint" : "ui-visually-hidden"}>{manualCopy ? "Copy the selected request." : copied ? "Sync request copied." : ""}</span></div>
-    <details><summary><Icon name="shield" size={15} />Work permissions</summary>
+    <details><summary>Work permissions</summary>
       <p><code>work:read</code> reads company context. <code>work:write</code> adds and updates facts. <code>work:documents</code> uploads Markdown and plain text. Approve these permissions in your AI client to enable work sync.</p>
     </details>
   </div>;

@@ -1,5 +1,6 @@
 import sheet from "./brand-assets/agent-icons.svg?no-inline";
 import { Icon } from "./ui/Icon";
+import { agentMarkId } from "./agentProviders";
 
 // The symbol IDs follow the ACP registry snapshot used by the installer.
 const marks = new Set([
@@ -12,14 +13,8 @@ const marks = new Set([
   "stakpak", "vtcode",
 ]);
 
-const aliases = new Map([
-  ["codex", "codex-acp"],
-  ["claude", "claude-acp"],
-  ["opencode-v2", "opencode"],
-]);
-
 export function AgentIcon({ id, size = 20 }: { id?: string | null; size?: number }) {
-  const mark = id && (aliases.get(id) ?? id);
+  const mark = id && agentMarkId(id);
   if (!mark || !marks.has(mark)) return <Icon name="bot" size={size} />;
   return (
     <svg width={size} height={size} fill="currentColor" aria-hidden="true" focusable="false">

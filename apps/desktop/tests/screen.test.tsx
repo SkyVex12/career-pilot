@@ -123,6 +123,58 @@ async function permitGuest(g: GuestScreen, room: ReturnType<typeof fakeRoom>) {
 
 
 describe("the host's screen", () => {
+  const invited = (t: ReturnType<typeof host>, person = PAVLO) => {
+    t.room.emit("dataReceived", data({ requestId: `invited-${person.identity.slice(5)}` }), person, 0, TOPIC.invited);
+  };
+  it("checks the exact invited seat, enables its display once, and ends expired input", async () => {
+    const checkInvitedControl = vi.fn(async () => ({ valid_for_ms: 1000 }));
+    const t = host({ checkInvitedControl });
+    Object.assign(t.room, { remoteParticipants: new Map([[PAVLO.identity, PAVLO], [BLAIR.identity, BLAIR]]) });
+    t.h.setAllowed([PAVLO, BLAIR], [PAVLO, BLAIR], "s1");
+    await t.h.share("s1");
+    invited(t); invited(t);
+    await vi.waitFor(() => expect(t.h.status.controller).toEqual(PAVLO));
+    expect(t.h.status.asking).toEqual([]);
+    expect(checkInvitedControl.mock.calls).toEqual([["s1", "p"]]);
+    invited(t, BLAIR);
+    expect(t.deps.begin).toHaveBeenCalledTimes(1);
+    expect(t.h.status.controller).toEqual(PAVLO);
+    t.tick(1001);
+    t.room.emit("dataReceived", data({ events: [{ t: "move", x: 0.5, y: 0.5 }] }), PAVLO, 0, TOPIC.input);
+    expect(t.h.status.controller).toBeNull(); expect(t.deps.input).not.toHaveBeenCalled();
+    await t.h.stop(null);
+  });
+  it("drops delayed invitation verification after release, revocation, or an emergency stop", async () => {
+    let approve!: (v: { valid_for_ms: number }) => void;
+    for (const cancel of ["release", "revoke", "stop"]) {
+      const checkInvitedControl = vi.fn(() => new Promise<{ valid_for_ms: number }>(r => { approve = r; }));
+      const t = host({ checkInvitedControl });
+      Object.assign(t.room, { remoteParticipants: new Map([[PAVLO.identity, PAVLO]]) });
+      t.h.setAllowed([PAVLO], [PAVLO], "s1");
+      await t.h.share("s1"); invited(t);
+      expect(checkInvitedControl).toHaveBeenCalledOnce();
+      if (cancel === "release") t.room.emit("dataReceived", data({}), PAVLO, 0, TOPIC.release);
+      else if (cancel === "revoke") t.h.setAllowed([], [PAVLO], "s1");
+      else await t.h.endControl(null, "host");
+      approve({ valid_for_ms: 10_000 });
+      await Promise.resolve(); await Promise.resolve();
+      expect(t.deps.begin).not.toHaveBeenCalled(); expect(t.h.status.asking).toEqual([]);
+      await t.h.stop(null);
+    }
+  });
+  it("refuses a forged invitation and never enables control on a single-window share", async () => {
+    const checkInvitedControl = vi.fn(async () => { throw new Error("No grant"); });
+    for (const surface of ["window", "monitor"]) {
+      const t = host({ checkInvitedControl }, fakeScreenTrack(surface));
+      Object.assign(t.room, { remoteParticipants: new Map([[PAVLO.identity, PAVLO]]) });
+      t.h.setAllowed([PAVLO], [PAVLO], "s1");
+      await t.h.share("s1"); invited(t);
+      await vi.waitFor(() => expect(t.room.sent.some(x => x.topic === TOPIC.control)).toBe(true));
+      expect(t.deps.begin).not.toHaveBeenCalled(); expect(t.h.status.asking).toEqual([]);
+      await t.h.stop(null);
+    }
+    expect(checkInvitedControl).toHaveBeenCalledOnce();
+  });
   it("opens the picker first, then joins and shares that track, with no audio", async () => {
     const t = host();
     await t.h.share("s1");
@@ -138,6 +190,48 @@ describe("the host's screen", () => {
     await t.h.share("s1");
     expect(t.h.status).toMatchObject({ host: "off", surface: null, error: null });
     expect(t.deps.token).not.toHaveBeenCalled();
+  });
+
+  it("refuses to publish an unidentifiable source for a display-control share", async () => {
+    const t = host({}, fakeScreenTrack("window"));
+    await t.h.share("s1", true);
+    expect(t.h.status).toMatchObject({ host: "off", error: expect.stringContaining("selected display") });
+    expect(t.deps.token).not.toHaveBeenCalled();
+    expect(t.track.stop).toHaveBeenCalled();
+    expect(t.deps.begin).not.toHaveBeenCalled();
+  });
+
+  it("keeps the view-only window live when switching displays is cancelled", async () => {
+    const t = host({ chooseDisplay: async () => { throw new DOMException("Cancelled", "AbortError"); } }, fakeScreenTrack("window"));
+    await t.h.share("s1");
+    await t.h.switchDisplay("s1");
+    expect(t.h.status).toMatchObject({ host: "on", surface: "window", error: null });
+    expect(t.track.stop).not.toHaveBeenCalled();
+  });
+
+  it("publishes the chosen replacement display and ignores a selection from a stopped share", async () => {
+    const choice = { id: 21, kind: "monitor", title: "Main display", monitor_id: MAIN.id } as const;
+    const display = fakeScreenTrack("monitor");
+    const old = fakeScreenTrack("window");
+    const capture = vi.fn(async (_signal?: AbortSignal, only?: boolean) => [(only ? display : old) as never]);
+    const t = host({ capture, chooseDisplay: async () => choice });
+    t.h.setAllowed([PAVLO], [PAVLO], "s1");
+    await t.h.share("s1");
+    await t.h.switchDisplay("s1");
+    expect(old.stop).toHaveBeenCalled();
+    expect(capture).toHaveBeenLastCalledWith(expect.any(AbortSignal), true, choice);
+    expect(t.h.status).toMatchObject({ host: "on", surface: "monitor" });
+
+    let finish!: (value: typeof choice) => void;
+    const other = host({ chooseDisplay: () => new Promise(resolve => { finish = resolve; }) }, fakeScreenTrack("window"));
+    other.h.setAllowed([PAVLO], [PAVLO], "s1");
+    await other.h.share("s1");
+    const picking = other.h.switchDisplay("s1");
+    await other.h.stop(null);
+    finish(choice);
+    await picking;
+    expect(other.h.status.host).toBe("off");
+    expect(other.deps.capture).toHaveBeenCalledTimes(1);
   });
 
   it("a refused token stops the capture and says why", async () => {
@@ -604,6 +698,28 @@ function guest(over: Partial<GuestDeps> = {}) {
 }
 
 describe("the guest's view", () => {
+  it("activates its invitation only for the host's track and keeps manual release until Take control", async () => {
+    const t = guest({ token: async () => ({ url: "wss://lk", token: "token", control: true, control_on_share: true }) });
+    await t.g.open();
+    const room = t.rooms[0];
+    const screen = { kind: "video" };
+    room.emit("trackSubscribed", screen, {}, { identity: "other" });
+    expect(room.sent).toEqual([]);
+    room.emit("trackSubscribed", screen, {}, { identity: "host" });
+    room.emit("dataReceived", data({ display: false }), { identity: "host" }, 0, TOPIC.ready);
+    expect(room.sent.some(row => row.topic === TOPIC.invited)).toBe(false);
+    room.emit("dataReceived", data({ display: true }), { identity: "host" }, 0, TOPIC.ready);
+    const message = room.sent.find(row => row.topic === TOPIC.invited)!;
+    expect(message?.to).toEqual(["host"]); expect(t.g.state.controlling).toBe(false);
+    room.emit("dataReceived", data({ ...message.body as object, on: true }), { identity: "host" }, 0, TOPIC.control);
+    expect(t.g.state.controlling).toBe(true);
+    await t.g.release();
+    room.emit("dataReceived", data({ display: true }), { identity: "host" }, 0, TOPIC.ready);
+    expect(room.sent.filter(row => row.topic === TOPIC.invited)).toHaveLength(1);
+    await t.g.ask();
+    expect(room.sent.filter(row => row.topic === TOPIC.invited)).toHaveLength(2);
+    await t.g.close();
+  });
   it("waits for the host, then shows only the host's video", async () => {
     const t = guest();
     await t.g.open();

@@ -62,7 +62,6 @@
 .prep-add-resume { padding-top:16px;margin-top:8px;border-top:1px solid var(--border); }
 .prep-add-resume .ui-field:first-child { margin-top:0; }
 .prep-interviews { border:0;background:transparent; }
-.prep-mock-action { display:inline-flex;align-items:center;gap:4px; }
 .prep-interviews .ui-row { border:0; }
 .prep-interviews .ui-row-hit,#root .desktop-workspace .prep-interviews .ui-row-hit { padding:8px 0;min-height:48px; }
 .prep-interviews .ui-row-title { font-size:12px; }

@@ -174,8 +174,11 @@ describe("a guest's overlay", () => {
     start([live(), ready(["view"]), snapshot()]);
     await screen.findByText(/You are assisting Alex with their session/);
     expect(screen.queryByRole("textbox", { name: "Note to Alex" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Stop assisting" }));
-    expect(ipc.calls.some((c) => c.cmd === "seat_leave")).toBe(true);
+    const leave = screen.getByRole("button", { name: "Leave assistance" });
+    expect(leave.textContent).toBe("");
+    await userEvent.click(leave);
+    expect(ipc.calls.find((c) => c.cmd === "seat_leave")?.args).toEqual({ seatId: SEAT });
+    expect(ipc.calls.some(c => c.cmd === "end_session")).toBe(false);
   });
 });
 
@@ -260,15 +263,15 @@ describe("the host's overlay", () => {
     await waitFor(() => expect(access).toHaveTextContent("No screen access"));
     // One permission level grants viewing and control together.
     await userEvent.click(access);
-    await userEvent.click(screen.getByRole("option", { name: "Control by request" }));
-    expect(access).toHaveTextContent("Control by request");
+    await userEvent.click(screen.getByRole("option", { name: "Remote control" }));
+    expect(access).toHaveTextContent("Remote control");
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Assistant email" }), "dana@example.com");
     await userEvent.click(within(dialog).getByRole("button", { name: "Send invite" }));
     expect(ipc.apiCalls("POST")).toEqual([
-      { method: "POST", path: "/sessions/s1/seats", body: { email: "dana@example.com", capabilities: ["view", "note", "voice", "device.view", "device.control"] } },
+      { method: "POST", path: "/sessions/s1/seats", body: { email: "dana@example.com", capabilities: ["view", "note", "voice", "device.view", "device.control"], control_on_share: true } },
     ]);
     expect(await screen.findByText("Invitation sent.")).toBeInTheDocument();
-    expect(JSON.parse(window.localStorage.getItem("seats.invite-caps") ?? "[]")).toEqual(["note", "voice", "device.view", "device.control"]);
+    expect(JSON.parse(window.localStorage.getItem("seats.invite-caps") ?? "[]")).toEqual(["note", "voice", "device.view"]);
     // Escape closes it.
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Assistants" })).toBeNull();
@@ -480,14 +483,14 @@ describe("the guest panel", () => {
     await userEvent.click(chip);
     await userEvent.click(screen.getByRole("menuitem", { name: "No screen access" }));
     expect(ipc.apiCalls("PATCH")).toEqual([
-      { method: "PATCH", path: `/sessions/s1/seats/${SEAT}`, body: { capabilities: ["view", "note"] } },
+      { method: "PATCH", path: `/sessions/s1/seats/${SEAT}`, body: { capabilities: ["view", "note"], expected_capabilities: ["view", "note", "device.view"], control_on_share: false } },
     ]);
     await userEvent.click(chip);
-    await userEvent.click(screen.getByRole("menuitem", { name: "Control by request" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Remote control" }));
     expect(ipc.apiCalls("PATCH")[1]).toEqual({
       method: "PATCH",
       path: `/sessions/s1/seats/${SEAT}`,
-      body: { capabilities: ["view", "note", "device.view", "device.control"] },
+      body: { capabilities: ["view", "note", "device.view", "device.control"], expected_capabilities: ["view", "note", "device.view"], control_on_share: true },
     });
     const yours = screen.getByRole("region", { name: "Your screen" });
     expect(within(yours).getByText(/Can share with Blue Angel/)).toBeInTheDocument();

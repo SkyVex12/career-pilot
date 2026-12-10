@@ -266,7 +266,9 @@ impl AppState {
     /// the user last touched the app or ended a session.
     #[cfg_attr(not(feature = "release"), allow(dead_code))]
     fn activity(&self) -> Activity {
-        let session = self.engine.lock().unwrap().is_some() || self.gate.starting();
+        let session = self.engine.lock().unwrap().is_some()
+            || self.seat.lock().unwrap().is_some()
+            || self.gate.starting();
         Activity { session, ..*self.activity.lock().unwrap() }
     }
 
@@ -276,8 +278,11 @@ impl AppState {
         if shutdown::pending(&self.handle) {
             return false;
         }
-        let running = self.engine.lock().unwrap().is_some();
-        self.gate.claim_install(running)
+        // Keep both session slots locked until the gate is claimed. A start cannot publish
+        // its handle between observing idle state and beginning the install.
+        let engine = self.engine.lock().unwrap();
+        let seat = self.seat.lock().unwrap();
+        self.gate.claim_install(engine.is_some() || seat.is_some())
     }
 
     /// For start_session: refuse while an update installs, else mark a session as starting
@@ -1045,6 +1050,17 @@ fn check_request_scope(
     Ok(())
 }
 
+/// Support conversations have their own refresh cycle and do not change workspace data.
+fn is_workspace_mutation(method: &str, path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or(path);
+    !method.eq_ignore_ascii_case("GET")
+        && !(method.eq_ignore_ascii_case("POST")
+            && matches!(
+                route,
+                "/support/ask" | "/support/messages" | "/support/conversations" | "/support/typing"
+            ))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn api_call(
@@ -1058,6 +1074,7 @@ async fn api_call(
     wake: Option<bool>,
     account_scope: Option<String>,
     workspace_scope: Option<WorkspaceRequestScope>,
+    support_progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Res<Value> {
     // The Session screen polls the live calls every ten seconds, and the invites to someone
     // else's call (guest seats); that alone does not keep or start the VM (copilotctl idle
@@ -1070,6 +1087,12 @@ async fn api_call(
         api_error(&app, error)
     };
     let is_read = method.eq_ignore_ascii_case("GET");
+    if support_progress.is_some()
+        && (workspace_scope.is_none() || path != "/support/messages" || method != "POST" || body.is_none())
+    {
+        return Err("Chat progress requires an authenticated support message.".into());
+    }
+    let mutates = is_workspace_mutation(&method, &path);
     let wake = wake.unwrap_or(!(is_read && (path == "/sessions/live" || path == "/seats")));
     // Screen grants always use the current call and bypass cached responses.
     if copilot_client::screen_return::is_grant_request(&path) {
@@ -1106,11 +1129,21 @@ async fn api_call(
         check()?;
         let client = state.api(&app, wake).await?.with_profile(profile.flatten().map(str::to_owned));
         check()?;
-        let profile_write = workspace_scope.is_some() && !is_read;
+        let profile_write = workspace_scope.is_some() && mutates;
         if profile_write {
             state.data_cache.invalidate(&path);
         }
-        let result = client.call(&method, &path, body.as_ref()).await;
+        let result = if let (Some(progress), Some(turn)) = (support_progress, body.as_ref()) {
+            let progress = progress.channel_on::<_, Value>(window.as_ref().clone());
+            client
+                .support_message(turn, |event| {
+                    check().map_err(ApiError::Invalid)?;
+                    progress.send(event).map_err(|_| ApiError::Invalid("Chat closed.".into()))
+                })
+                .await
+        } else {
+            client.call(&method, &path, body.as_ref()).await
+        };
         if profile_write {
             state.data_cache.invalidate(&path);
         }
@@ -1128,10 +1161,14 @@ async fn api_call(
         return result.map_err(failure);
     }
     if !is_read {
-        state.data_cache.invalidate(&path);
+        if mutates {
+            state.data_cache.invalidate(&path);
+        }
         let result = state.api(&app, wake).await?.call(&method, &path, body.as_ref()).await;
-        state.data_cache.invalidate(&path);
-        let _ = app.emit("copilot://data-changed", &path);
+        if mutates {
+            state.data_cache.invalidate(&path);
+            let _ = app.emit("copilot://data-changed", &path);
+        }
         return result.map_err(failure);
     }
     let context = state.data_cache.context();
@@ -2257,6 +2294,7 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
     if state.engine.lock().unwrap().is_some() {
         return Err("End your session before joining someone else's.".into());
     }
+    let _starting = state.begin_start()?;
     let notification_lease = session_notifications::SessionLease::begin(&app).await;
     if let Some(old) = state.seat.lock().unwrap().take() {
         old.leave();
@@ -2290,7 +2328,8 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
         let state = app2.state::<AppState>();
         {
             let mut slot = state.seat.lock().unwrap();
-            if slot.as_ref().is_some_and(|s| s.seat_id == handle.seat_id) {
+            if slot.as_ref().is_some_and(|s| s.same_connection(&handle)) {
+                state.activity.lock().unwrap().last_session_end = Some(state.clock());
                 *slot = None;
             }
         }
@@ -2306,13 +2345,15 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
 /// Stop watching: the seat stays this account's until the host removes it or the call ends.
 /// The overlay goes away with the call it showed.
 #[tauri::command]
-fn seat_leave(app: AppHandle, state: State<'_, AppState>) {
-    if let Some(seat) = state.seat.lock().unwrap().take() {
-        seat.leave();
-    }
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.hide();
-    }
+async fn seat_leave(app: AppHandle, state: State<'_, AppState>, seat_id: Uuid) -> Res<()> {
+    let Some(seat) = state.seat.lock().unwrap().take_if(|seat| seat.seat_id == seat_id) else {
+        return Ok(());
+    };
+    state.activity.lock().unwrap().last_session_end = Some(state.clock());
+    seat.leave();
+    // Mute the assistant's private LiveKit room even if a hidden webview hasn't repainted yet.
+    let _ = app.emit("voice:cmd", serde_json::json!({ "cmd": "guest_off" }));
+    open_main_call(app).await
 }
 
 /// A note for the host of the call this app watches; returns its id (its result names it).
@@ -2387,7 +2428,7 @@ fn note_activity(app: AppHandle, state: State<'_, AppState>) {
 fn check_updates(app: AppHandle) -> Res<()> {
     #[cfg(feature = "release")]
     {
-        app.state::<release::updater::Updates>().ask();
+        app.state::<release::updater::Updates>().ask(&app);
         Ok(())
     }
     #[cfg(not(feature = "release"))]
@@ -2930,6 +2971,10 @@ pub fn run() {
                 return;
             }
             compact_window::on_window_event(window, event);
+            #[cfg(feature = "release")]
+            if matches!(window.label(), "main" | "overlay") && matches!(event, WindowEvent::Focused(true)) {
+                release::updater::foreground(window.app_handle());
+            }
             if window.label() == "main" && matches!(event, WindowEvent::Focused(true)) {
                 work_connector::resumed(window.app_handle());
             }
@@ -3076,6 +3121,8 @@ pub fn run() {
             #[cfg(not(feature = "release"))]
             let _ = (updated, journal);
             app.manage(shutdown::QuitState::default());
+            #[cfg(feature = "release")]
+            release::updater::start(app.handle());
             app.manage(session_notifications::QuietState::default());
             work_connector::restore(app.handle().clone());
             background::setup(app.handle())?;
@@ -3181,15 +3228,15 @@ pub fn run() {
             if let Err(e) = program_name::install(&name) {
                 tracing::warn!("task manager name: {e}");
             }
-            #[cfg(feature = "release")]
-            release::updater::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             support_reports::record_ui_diagnostic,
             support_reports::send_support_report,
             work_connector::work_connector_status,
+            work_connector::work_connector_statuses,
             work_connector::work_connector_local,
+            work_connector::work_connector_locals,
             work_connector::direct::work_connector_local_ask,
             work_connector::direct::work_connector_local_get,
             agent_hub::agent_hub_state,
@@ -3204,8 +3251,10 @@ pub fn run() {
             agent_mcp::agent_mcp_list,
             agent_mcp::agent_mcp_save,
             work_connector::work_connector_choose_project,
+            work_connector::work_connector_open_project_folder,
             work_connector::work_connector_enable,
             work_connector::work_connector_update_settings,
+            work_connector::work_connector_allow_agent_switching,
             work_connector::work_connector_disable,
             open_xruby_website,
             open_calendar_authorization,
@@ -3435,6 +3484,21 @@ mod tests {
         assert!(requested.unwrap().microphone_only());
         #[cfg(not(target_os = "macos"))]
         assert!(requested.is_err());
+    }
+
+    #[test]
+    fn support_questions_leave_workspace_data_untouched() {
+        use super::is_workspace_mutation;
+
+        assert!(!is_workspace_mutation("POST", "/support/ask"));
+        assert!(!is_workspace_mutation("post", "/support/ask?lang=en"));
+        for route in ["/support/messages", "/support/conversations", "/support/typing"] {
+            assert!(!is_workspace_mutation("POST", route));
+        }
+        assert!(!is_workspace_mutation("GET", "/applications"));
+        assert!(is_workspace_mutation("POST", "/applications"));
+        assert!(is_workspace_mutation("PATCH", "/applications/example"));
+        assert!(is_workspace_mutation("DELETE", "/applications/example"));
     }
 
     #[test]

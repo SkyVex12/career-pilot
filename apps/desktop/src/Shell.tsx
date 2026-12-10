@@ -13,6 +13,7 @@ import { AccountUsageProvider } from "./Usage";
 import { WalletBadge, WalletProvider } from "./Wallet";
 import { Icon, type IconName } from "./ui/Icon";
 
+import { SoftwareUpdates, type SoftwareUpdateControls } from "./SoftwareUpdates";
 import { WorkspaceQuickSettings } from "./WorkspaceQuickSettings";
 import { useHoverMenu, WORKSPACE_MENU_OPEN } from "./ui/useHoverMenu";
 import { PageHeadingHost } from "./ui/Layout";
@@ -166,10 +167,11 @@ export function Shell({
   signedInAs,
   onSignOut,
   version,
+  softwareUpdates,
+  support,
   showDebug,
   pending,
   onWindowActionsChanged,
-  support,
   children,
 }: {
   tab: Tab;
@@ -184,12 +186,13 @@ export function Shell({
   signedInAs?: string | null;
   onSignOut?: () => Promise<void>;
   version: string | null;
+  softwareUpdates?: SoftwareUpdateControls;
+  support?: ReactNode;
   showDebug: boolean;
   /** Facts waiting for review across companies (Work's count). */
   pending?: number;
   /** Native page navigation restores compact bounds through the mounted call screen. */
   onWindowActionsChanged?: (actions: WorkspaceWindowActions | null) => void;
-  support?: ReactNode;
   children: ReactNode;
 }) {
   useCardWindow();
@@ -213,6 +216,8 @@ export function Shell({
   };
   const [callBusy, setCallBusy] = useState(false);
   const [quickSettingsOpen, setQuickSettingsOpen] = useState(false);
+  const [updateAnchor, setUpdateAnchor] = useState<HTMLButtonElement | null>(null);
+  const closeUpdatePreferences = useCallback(() => setUpdateAnchor(null), []);
   const openQuickSettings = useCallback(() => setQuickSettingsOpen(true), []);
   const [windowError, setWindowError] = useState<string | null>(null);
   const [windowActions, setWindowActions] = useState<WorkspaceWindowActions | null>(null);
@@ -292,8 +297,11 @@ export function Shell({
               {!showSidebar && <WorkspaceMenu key={onSignOut ? "authenticated" : "other"} currentPage={currentPage}>{account}</WorkspaceMenu>}
               {usageAccount && <WalletBadge onOpen={() => onTab("credits")} current={tab === "credits"} />}
               <div className="desktop-title-actions">
+                {softwareUpdates && <SoftwareUpdates {...softwareUpdates} running={live || callBusy} manualAnchor={updateAnchor} onManualClose={closeUpdatePreferences} />}
                 <div className="desktop-command-tools">
-                  <WorkspaceQuickSettings running={live} sessionId={session.sessionId} guest={Boolean(session.seat)} open={quickSettingsOpen} onOpenChange={setQuickSettingsOpen} />
+                  <WorkspaceQuickSettings running={live} sessionId={session.sessionId} guest={Boolean(session.seat)}
+                    open={quickSettingsOpen} onOpenChange={setQuickSettingsOpen}
+                    onSoftwareUpdates={softwareUpdates?.view?.updates.enabled ? setUpdateAnchor : undefined} />
                 </div>
                 <div className="rd-window-options">
                   <Menu label="Window controls" trigger={<Icon name="menu" size={18} />} items={windowControls.map(control => ({
@@ -338,7 +346,7 @@ export function Shell({
                 void invoke<void>("open_xruby_website").catch(error => setWindowError(String(error)));
               }}>xruby</a>
             </span>
-            {support}
+            {!live && !callBusy && !signOutPending && support}
           </footer>
         </div>
       </main>

@@ -1,28 +1,39 @@
-/* CoRuby coral palette, with accessible text variants and a derived dark theme.
+/* CoRuby surfaces and default coral accent, with accessible light and dark variants.
    See docs/design/desktop-proportions.md. */
 
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f4f4f5;
-  --surface: #ffffff;
+  --canvas-rgb: 255 255 255;
+  --bg: rgb(var(--canvas-rgb));
+  --titlebar: #e4e4e9;
+  --sidebar: #efeff1;
+  --sidebar-border: #e2e2e5;
+  --nav-selected: #e1e1e3;
+  --panel: #f5f5f6;
+  --panel-header: #f9f9fa;
+  --panel-border: #e2e2e5;
+  --panel-divider: #e8e8eb;
+  --divider: #efeff1;
   --surface-rgb: 255 255 255;
-  --surface-2: #f6f6f7;
-  --surface-2-rgb: 246 246 247;
-  --surface-sunken: #eeeef0;
-  --border: #dedee2;
-  --border-strong: #85858e;
-  --text: #202127;
-  --text-2: #4b4c55;
-  --text-3: #666771;
+  --surface: rgb(var(--surface-rgb));
+  --surface-2-rgb: 244 244 245;
+  --surface-2: rgb(var(--surface-2-rgb));
+  --surface-sunken: #f3f3f4;
+  --surface-hover: #e9e9eb;
+  --border: #e5e5e7;
+  --border-strong: #7c7c81;
+  --text: #28282b;
+  --text-2: #48484c;
+  --text-3: #616166;
   --brand: #f05a3c;
   --wordmark: var(--accent);
-  --action: #be503a;
-  --action-hover: #a74431;
-  --on-action: #fafafa;
-  --accent: #b53d29;
-  --accent-hover: #96301f;
-  --accent-soft: #f9e4dc;
+  --action: #ad452e;
+  --action-hover: #933922;
+  --on-action: #fffaf6;
+  --accent: #a53e2a;
+  --accent-hover: #87311f;
+  --accent-soft: #f7e5dc;
   --on-accent: #fafafa;
   --success: #14753a;
   --success-soft: #e8f5ec;
@@ -32,33 +43,44 @@
   --danger-hover: #93190f;
   --danger-soft: #fdecea;
   --on-danger: #fafafa;
-  --focus: #b53d29;
-  --scrim: rgb(34 35 36 / 0.45);
-  --shadow-1: 0 1px 2px rgb(16 24 40 / 0.06), 0 1px 3px rgb(16 24 40 / 0.08);
-  --shadow-2: 0 8px 24px rgb(16 24 40 / 0.16);
+  --focus: #a6402d;
+  --scrim: rgb(20 20 24 / 0.45);
+  --shadow-1: 0 1px 2px rgb(20 20 24 / 0.06), 0 1px 3px rgb(20 20 24 / 0.08);
+  --shadow-2: 0 8px 24px rgb(20 20 24 / 0.16);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #191a1e;
-  --surface: #222328;
-  --surface-rgb: 34 35 40;
-  --surface-2: #292a30;
-  --surface-2-rgb: 41 42 48;
-  --surface-sunken: #1c1d22;
-  --border: #3c3d45;
-  --border-strong: #777983;
-  --text: #fafafa;
-  --text-2: #d4d5d6;
-  --text-3: #adafb1;
+  --canvas-rgb: 24 24 24;
+  --bg: rgb(var(--canvas-rgb));
+  --titlebar: #2e2e33;
+  --sidebar: #252525;
+  --sidebar-border: #353535;
+  --nav-selected: #363636;
+  --panel: #1e1e1e;
+  --panel-header: #1a1a1a;
+  --panel-border: #2e2e2e;
+  --panel-divider: #272727;
+  --divider: #2c2c2c;
+  --surface-rgb: 37 37 37;
+  --surface: rgb(var(--surface-rgb));
+  --surface-2-rgb: 42 42 42;
+  --surface-2: rgb(var(--surface-2-rgb));
+  --surface-sunken: #2a2a2a;
+  --surface-hover: #333333;
+  --border: #313131;
+  --border-strong: #808080;
+  --text: #eeeeee;
+  --text-2: #cecece;
+  --text-3: #a4a4a4;
   --brand: #f05a3c;
   --wordmark: #ff9b82;
-  --action: #e9826c;
-  --action-hover: #f19480;
-  --on-action: #191a1b;
-  --accent: #ff9b82;
-  --accent-hover: #ffb5a2;
-  --accent-soft: rgb(240 90 60 / 0.14);
+  --action: #ee9b80;
+  --action-hover: #f6ad94;
+  --on-action: #291810;
+  --accent: #f4a68e;
+  --accent-hover: #ffbca8;
+  --accent-soft: #392b2a;
   --on-accent: #27130e;
   --success: #5bd08a;
   --success-soft: rgb(91 208 138 / 0.12);
@@ -68,14 +90,21 @@
   --danger-hover: #ffaaa2;
   --danger-soft: rgb(255 138 128 / 0.12);
   --on-danger: #1a0705;
-  --focus: #ff9b82;
+  --focus: #ffb49b;
   --scrim: rgb(0 0 0 / 0.6);
   --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
   --shadow-2: 0 12px 32px rgb(0 0 0 / 0.5);
 }
 
 :root {
-  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  accent-color: var(--accent);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --weight-display: 500;
+  --weight-heading: 550;
+  --weight-label: 500;
+  --weight-emphasis: 600;
+  --tracking-display: -.025em;
   --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
 
   --text-xs: calc(12px * var(--app-text-scale, 1));
@@ -83,7 +112,7 @@
   --text-md: calc(14px * var(--app-text-scale, 1));
   --text-lg: calc(16px * var(--app-text-scale, 1));
   --text-xl: calc(20px * var(--app-text-scale, 1));
-  --text-2xl: calc(24px * var(--app-text-scale, 1));
+  --text-2xl: calc(25px * var(--app-text-scale, 1));
   --lh-xs: calc(16px * var(--app-text-scale, 1));
   --lh-sm: calc(20px * var(--app-text-scale, 1));
   --lh-md: calc(20px * var(--app-text-scale, 1));
@@ -128,22 +157,21 @@
   :root { --control-h-sm:48px; --control-h-md:48px; --control-h-lg:48px; --option-h:48px; }
 }
 
-/* The overlay is always dark: it floats over whatever is on screen. */
+/* Native overlay and its portaled menus share the selected desktop palette. */
 :root[data-window="overlay"],
-.ov {
-  color-scheme: dark;
-  --ov-panel: 34 35 36;
-  --ov-text: #fafafa;
-  --ov-text-2: #d4d5d6;
-  --ov-text-3: #adafb1;
-  --ov-line: rgb(255 255 255 / 0.1);
-  --ov-raise: rgb(255 255 255 / 0.05);
-  --ov-fast: #ff9b82;
-  --ov-deep: #d4d5d6;
-  --ov-live: #5bd08a;
-  --ov-warn: #f2b84b;
-  --ov-bad: #ff8a80;
-  --focus: #ff9b82;
+.ov,
+.ov-menu {
+  --ov-panel: var(--surface-rgb);
+  --ov-text: var(--text);
+  --ov-text-2: var(--text-2);
+  --ov-text-3: var(--text-3);
+  --ov-line: var(--border);
+  --ov-raise: var(--surface-2);
+  --ov-fast: var(--accent);
+  --ov-deep: var(--text);
+  --ov-live: var(--success);
+  --ov-warn: var(--warning);
+  --ov-bad: var(--danger);
 }
 
 @media (prefers-reduced-motion: reduce) {

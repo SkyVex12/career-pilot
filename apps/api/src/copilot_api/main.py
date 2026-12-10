@@ -51,6 +51,7 @@ from copilot_api.routes import (
     session_audit,
     session_feedback,
     sessions,
+    support,
     support_reports,
     sync,
     usage_history,
@@ -279,6 +280,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         calendar_materials,
         companion,
         client_capabilities,
+        support,
         support_reports,
     ):
         app.include_router(module.router, prefix="/v1")

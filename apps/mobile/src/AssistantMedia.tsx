@@ -189,7 +189,10 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
   const room = useRef<Room | null>(null),
     consent = useRef<ScreenConsent>({ requestId: null, controlling: false });
   const [control, setControl] = useState(consent.current),
-    [canRequest, setCanRequest] = useState(false);
+    [canRequest, setCanRequest] = useState(false),
+    [invitedControl, setInvitedControl] = useState(false),
+    [display, setDisplay] = useState<boolean | undefined>();
+  const paused = useRef(false);
   const [track, setTrack] = useState<TrackReference>(),
     [status, setStatus] = useState("Connecting shared screen…"),
     [error, setError] = useState("");
@@ -220,12 +223,28 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
       { topic, reliable, destinationIdentities: ["host"] },
     );
   }
-  async function release() {
+  async function release(explicit = true) {
+    if (explicit) paused.current = true;
     updateConsent({ requestId: null, controlling: false });
     down.current = null;
     await publish("release", {}).catch(() => {});
   }
+  async function requestControl(invited: boolean) {
+    if (consent.current.requestId || consent.current.controlling) return;
+    const requestId = randomUUID();
+    updateConsent({ controlling: false, requestId });
+    requestTimer.current = setTimeout(() => {
+      void release();
+      setError("The control connection expired. You can try again.");
+    }, 60000);
+    try { await publish(invited ? "invited_control" : "ask", { requestId }); }
+    catch (e) {
+      if (consent.current.requestId === requestId) updateConsent({ controlling: false, requestId: null });
+      throw e;
+    }
+  }
   useEffect(() => {
+    paused.current = false;
     let active = true,
       retry: ReturnType<typeof setTimeout> | null = null,
       tries = 0;
@@ -233,6 +252,7 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
     async function connect() {
       if (!active) return;
       setStatus("Connecting shared screen…");
+      setDisplay(undefined);
       setTrack(undefined);
       updateConsent({ requestId: null, controlling: false });
       let next: Room | null = null;
@@ -243,6 +263,7 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
               url: string;
               token: string;
               control?: boolean;
+              control_on_share?: boolean;
               can_request_control?: boolean;
             }>(`/seats/${seatId}/screen`, {}, "POST", true, signal),
           15000,
@@ -258,9 +279,16 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
         setCanRequest(
           grant.can_request_control === true || grant.control === true,
         );
+        setInvitedControl(grant.control_on_share === true);
         next = new Room({ adaptiveStream: false, dynacast: false });
         room.current = next;
         const owns = () => active && room.current === next;
+        let connected = false, watching = false, attempted = false, controllableDisplay = false;
+        const tryInvitation = () => {
+          if (!connected || !watching || !controllableDisplay || attempted || paused.current || !grant.control_on_share) return;
+          attempted = true;
+          void requestControl(true).catch(e => { if (owns()) setError(String(e)); });
+        };
         next.on(
           RoomEvent.TrackSubscribed,
           (
@@ -282,6 +310,9 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
             if (publication.dimensions?.width && publication.dimensions.height)
               setSize(publication.dimensions);
             setStatus("Screen shared by host");
+            watching = true;
+            if (connected) void publish("screen_control_ready", {}).catch(() => {});
+            tryInvitation();
             void publish("screen_quality", {
               quality: qualityRef.current,
             }).catch(() => {});
@@ -289,9 +320,12 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
         );
         next.on(RoomEvent.TrackUnsubscribed, () => {
           if (owns()) {
+            watching = false;
+            controllableDisplay = false;
+            setDisplay(undefined);
             setTrack(undefined);
             setStatus("Waiting for the host to share their screen.");
-            void release();
+            void release(false);
           }
         });
         next.on(RoomEvent.Reconnecting, () => {
@@ -327,6 +361,11 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
               return;
             try {
               const data = JSON.parse(decoder.decode(payload));
+              if (topic === "screen_control_ready" && typeof data.display === "boolean") {
+                controllableDisplay = data.display;
+                setDisplay(data.display);
+                tryInvitation();
+              }
               if (topic === "control") {
                 updateConsent(
                   controlReply(consent.current, sender.identity, data),
@@ -358,6 +397,7 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
         );
         next.on(RoomEvent.Disconnected, () => {
           if (!owns()) return;
+          if (consent.current.controlling || consent.current.requestId) paused.current = true;
           room.current = null;
           setTrack(undefined);
           updateConsent({ requestId: null, controlling: false });
@@ -378,7 +418,10 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
           await next.disconnect();
           return;
         }
-        setStatus("Connected. The host chooses when to share their screen.");
+        connected = true;
+        if (watching) void publish("screen_control_ready", {}).catch(() => {});
+        if (!watching) setStatus("Connected. The host chooses when to share their screen.");
+        tryInvitation();
       } catch (e) {
         if (active) {
           room.current = null;
@@ -565,42 +608,28 @@ export function AssistantScreen({ api, seatId }: { api: Api; seatId: string }) {
         Higher resolution improves text clarity and uses more data. Zoom and pan
         to read small text.
       </Txt>
-      {canRequest ? (
+      {canRequest && display !== false ? (
         <Button
           label={
             control.controlling
               ? "Stop remote control"
               : control.requestId
                 ? "Cancel control request"
-                : "Request remote control"
+                : invitedControl && display ? "Take control" : "Request remote control"
           }
           secondary={!control.controlling}
           disabled={!track}
           onPress={() =>
             void guarded(async () => {
               if (control.controlling || control.requestId) return release();
-              const requestId = randomUUID();
-              updateConsent({ controlling: false, requestId });
-              requestTimer.current = setTimeout(() => {
-                void release();
-                setError(
-                  "The control request expired. Ask again when the host is ready.",
-                );
-              }, 60000);
-              try {
-                await publish("ask", { requestId });
-              } catch (e) {
-                updateConsent({ controlling: false, requestId: null });
-                throw e;
-              }
+              await requestControl(invitedControl && display === true);
             })
           }
         />
       ) : null}
       {control.requestId ? (
         <Notice>
-          The host must approve your request before any touch or key can control
-          their computer.
+          {invitedControl ? "Connecting to the shared display using your invitation." : "Waiting for the host to approve remote control."}
         </Notice>
       ) : null}
       {control.controlling ? (

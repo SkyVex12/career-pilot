@@ -3,6 +3,7 @@ import { api, inTauri } from "./api";
 import { recordUiFailure } from "./diagnosticEvents";
 import { SupportPanel } from "./SupportPanel";
 import { Button } from "./ui/Button";
+import "./windowRecovery.css";
 
 export function WindowRecovery({ workspace }: { workspace: boolean }) {
   const [scope, setScope] = useState<string | null>(null);

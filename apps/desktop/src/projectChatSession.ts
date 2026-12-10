@@ -27,6 +27,7 @@ export interface ChatTurn extends Version {
 
 interface Preferences extends Version {
   project: string;
+  agents?: Record<string, string>;
   projectLocal?: boolean;
   automatic: boolean;
   automaticOwner: string;
@@ -180,7 +181,7 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       listeners.add(notify);
       return () => { listeners.delete(notify); };
     },
-    setPreferences(changes: Partial<Pick<Preferences, "project" | "projectLocal" | "options" | "automatic">>) {
+    setPreferences(changes: Partial<Pick<Preferences, "project" | "projectLocal" | "agents" | "options" | "automatic">>) {
       const previous = snapshot.preferences;
       const automaticOwner = changes.automatic === undefined ? previous.automaticOwner : changes.automatic ? peer : "";
       publish({ preferences: { ...previous, ...changes, automaticOwner, ...stamp() } });

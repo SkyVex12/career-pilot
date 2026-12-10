@@ -207,7 +207,8 @@ async fn documents_to_interview_to_post_call_through_the_api() {
         (s["status"] == "ready").then_some(s)
     })
     .await;
-    for kind in ["summary", "feedback", "follow_up_email"] {
+    assert!(session["outputs"].get("follow_up_email").is_none());
+    for kind in ["summary", "feedback"] {
         assert!(!session["outputs"][kind].as_str().unwrap_or("").is_empty(), "{kind}: {session}");
     }
     assert_eq!(uuid(&session["interview_id"]), interview_id);

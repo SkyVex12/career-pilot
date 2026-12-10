@@ -1,0 +1,4 @@
+{
+  "billingCycle": "monthly",
+  "exampleInvoice": {"number": "DEMO-1042", "currency": "USD", "total": 125}
+}

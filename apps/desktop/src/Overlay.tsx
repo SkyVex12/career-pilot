@@ -327,7 +327,7 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
         <div className="ov-window-actions">
           {windowControls}
           {guest
-            ? <><IconButton label="Hide overlay" icon={<Icon name="minus" size={16} />} size="sm" onClick={() => inTauri && getCurrentWindow().hide()} /><GuestLeaveButton s={s} /></>
+            ? <><IconButton label="Hide overlay" icon={<Icon name="minus" size={16} />} size="sm" onClick={() => inTauri && getCurrentWindow().hide()} /><GuestLeaveButton s={s} compact /></>
             : <>{minimize}<OverlayPower running={s.running} sessionId={s.sessionId} /></>}
         </div>
       </header>
