@@ -82,6 +82,7 @@ SECRETS = (
     "hubruby-account-registry-token",
     "coruby-usage-token",
     "hubruby-billing-read",
+    "coruby-support-chat",
 )
 GENERATED_DB = ("db-postgres", "db-app-api", "db-app-gateway", "db-app-worker", "db-app-system")
 IMAGES = ("gateway", "api", "worker", "proxy")
@@ -566,6 +567,10 @@ def secrets_set(name: str) -> None:
         sys.exit("empty; nothing stored")
     if name == "session-audit-token" and (len(value) < 32 or any(c.isspace() for c in value)):
         sys.exit("session-audit-token requires at least 32 characters without whitespace")
+    if name == "coruby-support-chat" and (
+        not 32 <= len(value) <= 512 or not all("!" <= c <= "~" for c in value)
+    ):
+        sys.exit("coruby-support-chat requires 32 to 512 printable ASCII characters without spaces")
     put_secret(name, value)
     print(f"{secret_id(name)}: new version stored; `stage.py status` / restart picks it up")
 

@@ -122,7 +122,9 @@ class CareerOsClient:
         # Connections can be shared across links; credentials belong to each request.
         # This bearer-only API must never retain a user's response cookies in the pool.
         self._http = httpx2.AsyncClient(
-            base_url=self.base_url, timeout=timeout_s, transport=transport,
+            base_url=self.base_url,
+            timeout=timeout_s,
+            transport=transport,
             cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
         )
 
