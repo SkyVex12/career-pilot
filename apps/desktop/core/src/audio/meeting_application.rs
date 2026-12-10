@@ -20,6 +20,9 @@ use windows_core::{BOOL, Error, GUID, Interface, PCWSTR, PWSTR, Ref, Result, imp
 
 use super::OwnedHandle;
 
+#[path = "windows_launch_ancestry.rs"]
+pub(super) mod ancestry;
+
 const AMBIGUOUS: &str = "A playback app is using more than one output. CoRuby can't isolate this audio.";
 const SHARED: &str = "Windows can't identify every app in a shared audio session.";
 const UNKNOWN: &str = "Windows can't separate an app playing on this output from CoRuby audio.";
@@ -693,7 +696,10 @@ fn select_processes(owners: &Owners) -> Result<BTreeMap<u32, SelectedProcess>> {
         if !pinned.contains_key(&pid) {
             continue;
         }
-        let relation = (tree.contains(own, pid), tree.contains(pid, own));
+        let ancestor = tree
+            .contains(pid, own)
+            .or_else(|| ancestry::current().contains_ancestor(pid, pinned[&pid].birth));
+        let relation = (tree.contains(own, pid), ancestor);
         match relation {
             (Some(true), _) => {
                 pinned.remove(&pid);

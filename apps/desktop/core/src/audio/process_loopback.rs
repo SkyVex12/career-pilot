@@ -18,6 +18,7 @@ use crate::audio::{SAMPLE_RATE, clock::Fifo, isolation::Isolation, source::Packe
 
 #[path = "meeting_application.rs"]
 mod application;
+pub use application::ancestry::{remember_windows_launch_ancestry, windows_launch_predates_or_includes};
 #[path = "playback_endpoint_watch.rs"]
 mod endpoint;
 #[path = "endpoint_process_mix.rs"]

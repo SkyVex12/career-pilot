@@ -22,6 +22,8 @@ use super::source::{AudioSource, CaptureError, Packet};
 #[cfg(windows)]
 #[path = "process_loopback.rs"]
 mod process_loopback;
+#[cfg(windows)]
+pub use process_loopback::{remember_windows_launch_ancestry, windows_launch_predates_or_includes};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DeviceInfo {
