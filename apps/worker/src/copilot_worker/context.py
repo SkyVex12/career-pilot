@@ -199,6 +199,8 @@ async def build_ctx(settings: WorkerSettings) -> Ctx:
 
 
 async def close_ctx(ctx: Ctx) -> None:
+    if ctx.career_os is not None:
+        await ctx.career_os.aclose()
     await ctx.pool.close()
     await ctx.system_pool.close()
     await ctx.valkey.aclose()

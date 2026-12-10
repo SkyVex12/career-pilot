@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import type { TrackerLayout, TrackerPanel } from "./api";
 import { defaultTrackerPanels, panelForApplication, type TrackerItem } from "./pairing";
 import { Icon } from "./ui/Icon";
@@ -23,6 +23,7 @@ interface BoardProps {
   onOpen: (app: TrackerItem, button: HTMLButtonElement) => void;
   onMove: (app: TrackerItem, panel: TrackerPanel) => void | Promise<void>;
   actions: (app: TrackerItem) => ReactNode;
+  onActionClick?: (app: TrackerItem, event: MouseEvent<HTMLDivElement>) => void;
 }
 
 // A linked row receives its local UUID on first use. Keep keyboard focus on the same application.
@@ -46,7 +47,7 @@ export function TrackerBoard(props: BoardProps) {
   return <BoardContent key={id} {...props} storageKey={storageKey} />;
 }
 
-function BoardContent({ applications, board, feeds, initializing = false, query = "", unavailable = false, onRetry, onApproachEnd, pending, onOpen, onMove, onAdd, actions, storageKey }: BoardProps & { storageKey: string | null }) {
+function BoardContent({ applications, board, feeds, initializing = false, query = "", unavailable = false, onRetry, onApproachEnd, pending, onOpen, onMove, onAdd, actions, onActionClick, storageKey }: BoardProps & { storageKey: string | null }) {
   const panels = board?.lists.length ? board.lists : defaultTrackerPanels;
   const [moving, setMoving] = useState<ReadonlyMap<string, string>>(new Map());
   const columns = new Map(panels.map(panel => [panel.id, [] as TrackerItem[]]));
@@ -299,7 +300,7 @@ function BoardContent({ applications, board, feeds, initializing = false, query 
                 {app.ownerName && <small className="tracker-owner">{app.ownerName}</small>}
               </span>
             </button>
-            <div className="tracker-card-tools">
+            <div className="tracker-card-tools" onClick={event => onActionClick?.(app, event)}>
               {actions(app)}
             </div>
           </li>)}</ul>

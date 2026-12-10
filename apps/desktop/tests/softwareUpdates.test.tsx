@@ -9,7 +9,7 @@ const ready = { state: "ready", version: "1.2.3", auto: false, notes: "Improved 
 const options = () => ({ view: settingsView(), check: { busy: false, error: null, start: vi.fn() }, onSettingsSaved: vi.fn(), running: false,
   manualAnchor: null, onManualClose: vi.fn() });
 
-it("offers an upgrade only for a newer release and carries known progress into the same open panel", async () => {
+it("opens download progress from the header and offers installation once the package is verified", async () => {
   const props = options();
   const show = (update: UpdateState, running = false) => <SoftwareUpdates {...props} running={running} update={update} />;
   const { rerender } = render(show({ state: "none" }));
@@ -24,9 +24,12 @@ it("offers an upgrade only for a newer release and carries known progress into t
   rerender(show({ state: "downloading", version: "1.2.3", percent: null }));
   const trigger = screen.getByRole("button", { name: "Upgrade CoRuby" });
   fireEvent.click(trigger);
+  expect(screen.getByRole("status")).toHaveTextContent("Downloading version 1.2.3");
   expect(screen.getByRole("progressbar")).not.toHaveAttribute("aria-valuenow");
   rerender(show({ state: "downloading", version: "1.2.3", percent: 68 }));
   expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "68");
+  expect(screen.queryByRole("button", { name: "Update and restart" })).not.toBeInTheDocument();
+  expect(ipc.calls.some(c => c.cmd === "install_update")).toBe(false);
   rerender(show(ready, true));
   const install = screen.getByRole("button", { name: "Update and restart" });
   expect(install).toBeDisabled();
@@ -48,12 +51,25 @@ it("offers an upgrade only for a newer release and carries known progress into t
   expect(trigger).toHaveFocus();
 });
 
+it("keeps the footer check open as a new release appears in the header and becomes ready", () => {
+  const props = options();
+  const footer = document.createElement("button");
+  const show = (update: UpdateState) => <SoftwareUpdates {...props} update={update} manualAnchor={footer} />;
+  const { rerender } = render(show({ state: "downloading", version: "1.2.3", percent: null }));
+  expect(screen.getByRole("progressbar")).not.toHaveAttribute("aria-valuenow");
+  rerender(show({ state: "downloading", version: "1.2.3", percent: 68 }));
+  expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "68");
+  expect(screen.getByRole("button", { name: "Upgrade CoRuby" })).toBeVisible();
+  rerender(show(ready));
+  expect(screen.getByRole("button", { name: "Update and restart" })).toBeEnabled();
+});
+
 it("keeps explicit checks and the automatic installation choice available without a pending upgrade", async () => {
   const props = options();
-  const gear = document.createElement("button");
-  document.body.appendChild(gear);
+  const footer = document.createElement("button");
+  document.body.appendChild(footer);
   try {
-    render(<SoftwareUpdates {...props} update={{ state: "up_to_date", version: "1.2.2", checked_at: Date.now() }} manualAnchor={gear} />);
+    render(<SoftwareUpdates {...props} update={{ state: "up_to_date", version: "1.2.2", checked_at: Date.now() }} manualAnchor={footer} />);
     expect(screen.queryByRole("button", { name: "Upgrade CoRuby" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
     expect(props.check.start).toHaveBeenCalledOnce();
@@ -63,7 +79,7 @@ it("keeps explicit checks and the automatic installation choice available withou
     await waitFor(() => expect(props.onSettingsSaved).toHaveBeenCalledOnce());
     expect(ipc.calls.find(c => c.cmd === "save_settings")?.args).toMatchObject({ settings: { update_mode: "ask", display_name: "Newest device name" } });
     fireEvent.click(screen.getByRole("button", { name: "Close software updates" }));
-    expect(gear).toHaveFocus();
+    expect(footer).toHaveFocus();
     expect(props.onManualClose).toHaveBeenCalledOnce();
-  } finally { gear.remove(); }
+  } finally { footer.remove(); }
 });

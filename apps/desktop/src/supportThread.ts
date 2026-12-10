@@ -14,6 +14,7 @@ export function supportFailure(error: unknown, fallback: string) {
   const message = String(error);
   if (/401|not signed in/i.test(message)) return "Sign in again to continue chatting.";
   if (/429|rate limit/i.test(message)) return "Please wait a moment before trying again.";
+  if (/\b50[234]\b|Ask XRuby is temporarily unavailable/i.test(message)) return "Ask XRuby is temporarily unavailable.";
   return fallback;
 }
 
@@ -93,7 +94,7 @@ export class SupportThread {
       if (recovered) void this.deliver();
       return true;
     } catch (error) {
-      this.change(this.state.ready ? { reconnecting: true } : { problem: supportFailure(error, "Couldn’t open your conversation. Try again.") });
+      this.change(this.state.ready ? { reconnecting: true } : { problem: supportFailure(error, "Couldn’t open your conversation.") });
       return false;
     } finally { this.reading = false; }
   }

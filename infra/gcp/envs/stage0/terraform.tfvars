@@ -88,6 +88,8 @@ github_repo        = "SkyVex12/career-pilot"
 career_os_url      = "https://career-os-backend-27mjonenmq-ue.a.run.app"
 career_os_site_url = "https://hub.xruby.tech"
 
+xruby_support_chat_origin = "https://xruby.tech"
+
 # Claude Web and Desktop use the same remote MCP callback.
 personal_ai_oauth = {
   issuer  = "https://coruby.xruby.tech"

@@ -24,7 +24,7 @@ function routes() {
 
 async function open() {
   await userEvent.click(screen.getByRole("button", { name: "Quick settings" }));
-  await screen.findByRole("slider", { name: "Floating window transparency" });
+  await screen.findByRole("slider", { name: "Window transparency" });
   await screen.findByRole("switch", { name: "Stealth mode" });
 }
 
@@ -34,13 +34,13 @@ it("edits shared window controls and refreshes after each change", async () => {
   await open();
   const dialog = screen.getByRole("dialog", { name: "Quick settings" });
   expect(within(dialog).getByRole("region", { name: "Both windows" })).toBeInTheDocument();
-  expect(screen.getByRole("slider", { name: "Floating window transparency" })).toHaveValue("80");
+  expect(screen.getByRole("slider", { name: "Window transparency" })).toHaveValue("80");
   expect(screen.getByRole("switch", { name: "Click-through" })).toHaveAccessibleDescription("Turn off click-through Ctrl+Shift+G");
   await userEvent.click(screen.getByRole("switch", { name: "Keep on top" }));
   await waitFor(() => expect(screen.getByRole("switch", { name: "Keep on top" })).toHaveAttribute("aria-checked", "false"));
   await userEvent.click(screen.getByRole("switch", { name: "Click-through" }));
   await waitFor(() => expect(screen.getByRole("switch", { name: "Click-through" })).toHaveAttribute("aria-checked", "true"));
-  const slider = screen.getByRole("slider", { name: "Floating window transparency" });
+  const slider = screen.getByRole("slider", { name: "Window transparency" });
   fireEvent.change(slider, { target: { value: "40" } });
   fireEvent.pointerUp(slider);
   await waitFor(() => expect(ipc.calls.find(call => call.cmd === "set_window_opacity")?.args).toEqual({ value: 0.4 }));
@@ -71,14 +71,14 @@ it("retries load failures, refreshes every open, and returns keyboard focus", as
   const retryPrefs: OverlayPrefs = { opacity: 1, compact: false, on_top: false, click_through: false, hotkeys: { toggle_overlay: "", click_through: "", click_through_off: "Control+Shift+G", opacity_up: "", opacity_down: "" } };
   ipc.handle("window_prefs", () => retryPrefs);
   await userEvent.click(screen.getByRole("button", { name: "Retry settings" }));
-  await screen.findByRole("slider", { name: "Floating window transparency" });
+  await screen.findByRole("slider", { name: "Window transparency" });
   await userEvent.keyboard("{Escape}");
   expect(screen.queryByRole("dialog", { name: "Quick settings" })).toBeNull();
   expect(screen.getByRole("button", { name: "Quick settings" })).toHaveFocus();
   state.setSettings({ ...state.settings(), stealth: true });
   await open();
   expect(screen.getByRole("switch", { name: "Stealth mode" })).toHaveAttribute("aria-checked", "true");
-  const slider = screen.getByRole("slider", { name: "Floating window transparency" });
+  const slider = screen.getByRole("slider", { name: "Window transparency" });
   slider.focus();
   await userEvent.tab({ shift: true });
   expect(screen.getByRole("button", { name: "Quick settings" })).toHaveFocus();
@@ -121,7 +121,7 @@ it("reflects native window preference changes while the menu remains open", asyn
     opacity: 0.5, compact: false, on_top: false, click_through: true,
     hotkeys: { click_through_off: "Control+Shift+G" },
   }));
-  expect(screen.getByRole("slider", { name: "Floating window transparency" })).toHaveValue("50");
+  expect(screen.getByRole("slider", { name: "Window transparency" })).toHaveValue("50");
   expect(screen.getByRole("switch", { name: "Keep on top" })).toHaveAttribute("aria-checked", "false");
   expect(screen.getByRole("switch", { name: "Click-through" })).toHaveAttribute("aria-checked", "true");
 });

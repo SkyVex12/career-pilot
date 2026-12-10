@@ -20,7 +20,15 @@ from copilot_api.routes.career_os import (
     require_same_link,
     summary_out,
 )
-from copilot_api.tracker_pages import Position, changed, digest, invalid, local_catalog, matches
+from copilot_api.tracker_pages import (
+    CatalogInputs,
+    Position,
+    changed,
+    digest,
+    invalid,
+    local_catalog,
+    matches,
+)
 from copilot_core.auth import Principal
 
 
@@ -92,10 +100,11 @@ async def legacy_panels(
     state: Position,
     scope: Callable[[str | None], str],
     first: dict[str, Any] | None,
+    inputs: CatalogInputs | None = None,
 ) -> dict[str, Any]:
     if (first is not None and first.get("board") is not None) or (lane and lane not in STAGES):
         raise flat_only()
-    own, saved = await local_catalog(svc, homes, selected, token, owner)
+    own, saved = await local_catalog(svc, homes, selected, token, owner, inputs)
     local = Counter(row["stage"] for row in own if matches(row["company"], row["role"], q))
     client = client_of(svc)
     concurrent = asyncio.Semaphore(3)

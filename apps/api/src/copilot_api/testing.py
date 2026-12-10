@@ -277,6 +277,9 @@ class FakeCareerOs:
                 request.url.params.get("include_board") == "true" and account in self.boards
             )
             mode = request.url.params.get("board_view") if self.supports_board_pages else None
+            card_view = (
+                mode in ("panels", "lookup") and request.url.params.get("card_view") == "true"
+            )
             board = self.boards.get(account)
             q = (request.url.params.get("q") or "").lower()
             items: list[dict[str, Any]] = []
@@ -293,8 +296,9 @@ class FakeCareerOs:
                     "user": d["user"],
                     "resume": "tailored" if d["resume_version"] else (
                         "base" if d["base_resume"] else "none"),
-                    "content_hash": self.hash_of(d),
                 })  # fmt: skip
+                if not card_view:
+                    items[-1]["content_hash"] = self.hash_of(d)
                 if mode:
                     list_id = self.board_lists.get((account, a["id"])) if board else a["stage"]
                     if list_id is None:
@@ -328,7 +332,13 @@ class FakeCareerOs:
                 selected = request.url.params.get("list_id")
                 if selected is not None and selected not in lanes:
                     return httpx2.Response(409, json={"detail": "Board changed"})
-                end = start + int(request.url.params.get("limit") or 12)
+                request_complete = (
+                    card_view
+                    and request.url.params.get("complete_if_small") == "true"
+                    and not (q or selected or request.url.params.get("cursor"))
+                )
+                complete = request_complete and len(items) <= 250
+                end = len(items) if complete else start + int(request.url.params.get("limit") or 12)
                 for lane in [selected] if selected else lanes:
                     entries = [i for i in items if i["board_list_id"] == lane]
                     group[lane] = {
@@ -336,7 +346,12 @@ class FakeCareerOs:
                         "total": len(entries),
                         "next_cursor": str(end) if end < len(entries) else None,
                     }
-                return httpx2.Response(200, json={"board": board, "panels": group})
+                page: dict[str, Any] = {"board": board, "panels": group}
+                if complete:
+                    page["complete_board"] = True
+                elif request_complete:
+                    page["next_page_limit"] = 50
+                return httpx2.Response(200, json=page)
 
             end = start + int(request.url.params.get("limit") or 25)
             return httpx2.Response(

@@ -12,6 +12,7 @@ import { ASSIST_INVITATION_CHANNEL, type AssistInvitationMessage } from "../src/
 import { answerLines } from "../src/AnswerText";
 import Overlay, { ConversationView, passState } from "../src/Overlay";
 import { fromReplay } from "../src/session";
+import { installWindowDragging } from "../src/windowDrag";
 import { ipc } from "./ipc";
 
 let n = 0;
@@ -61,8 +62,14 @@ describe("the overlay's answers", () => {
     await user.click(opener);
     await screen.findByRole("group", { name: "Office" });
     await user.selectOptions(screen.getByRole("combobox", { name: /work laptop and project/i }), laptop.id);
-    await user.click(screen.getByRole("checkbox", { name: /send new meeting questions/i }));
+    expect(screen.queryByRole("checkbox", { name: /send new meeting questions/i })).toBeNull();
     await user.click(opener);
+    await user.click(screen.getByRole("button", { name: "Quick settings" }));
+    const autoSend = screen.getByRole("switch", { name: "Auto-send meeting questions" });
+    expect(autoSend).not.toBeChecked();
+    await user.click(autoSend);
+    expect(autoSend).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Close quick settings" }));
     const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/laptop/questions?interactive_approvals=true&answer_mode=meeting");
     await act(() => emit("copilot://event", srv({
       type: "question.detected", question_id: "new", text: "Possible question",
@@ -76,7 +83,50 @@ describe("the overlay's answers", () => {
     await act(() => emit("copilot://event", delta("new", "fast", "Ordinary live suggestion")));
     await user.click(opener);
     expect(await screen.findByText("See release.md.")).toBeVisible();
+    await user.click(opener);
+    await user.click(screen.getByRole("button", { name: "Quick settings" }));
+    const enabled = screen.getByRole("switch", { name: "Auto-send meeting questions" });
+    expect(enabled).toBeChecked();
+    await user.click(enabled);
+    expect(enabled).not.toBeChecked();
+    await act(() => emit("copilot://event", detected("after", "What happens next?", "other")));
     expect(projectPosts()).toHaveLength(1);
+  });
+
+  it("loads the meeting target from Quick settings and clears auto-send on account and session changes", async () => {
+    const user = userEvent.setup();
+    let scope: string | null = null;
+    ipc.handle("get_settings", () => ({ ready: !!scope, account_scope: scope }));
+    ipc.handle("work_connector_locals", () => [{ id: "local", label: "This computer", project_label: "Rollout", agent: "codex", online: true, local: true }]);
+    ipc.handle("work_connector_local_ask", ({ questionId }) => ({ id: questionId, status: "completed", answer: "Done.", error: null }));
+    ipc.api("GET", /^\/work-connectors$/, () => ({ connectors: [] }));
+    start([live(), detected("earlier", "Should this old question be sent?")]);
+    await user.click(await screen.findByRole("button", { name: "Quick settings" }));
+    const switchForMeeting = () => screen.getByRole("switch", { name: "Auto-send meeting questions" });
+    expect(switchForMeeting()).toBeDisabled();
+    expect(switchForMeeting()).not.toBeChecked();
+    scope = "41";
+    await act(() => emit("copilot://settings", scope));
+    await waitFor(() => expect(switchForMeeting()).toBeEnabled());
+    await user.click(switchForMeeting());
+    expect(switchForMeeting()).toBeChecked();
+    await act(() => emit("copilot://event", detected("local-new", "What changed in the project?")));
+    const sent = () => ipc.calls.filter(c => c.cmd === "work_connector_local_ask");
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0].args).toMatchObject({ accountScope: "41", questionId: "local-new" });
+    scope = "42";
+    await act(() => emit("copilot://settings", scope));
+    await waitFor(() => {
+      expect(switchForMeeting()).toBeEnabled();
+      expect(switchForMeeting()).not.toBeChecked();
+    });
+    await user.click(switchForMeeting());
+    await act(() => emit("copilot://event", ev({ kind: "connection", state: { state: "live", session_id: "s2", resumed: false } })));
+    await waitFor(() => {
+      expect(switchForMeeting()).toBeEnabled();
+      expect(switchForMeeting()).not.toBeChecked();
+    });
+    expect(sent()).toHaveLength(1);
   });
 
   it("asks from a specific question card and shows its streamed project answer before completion", async () => {
@@ -248,6 +298,60 @@ describe("the overlay's answers", () => {
 });
 
 describe("the overlay's frame", () => {
+  it("opens the end prompt immediately, fits the off-screen overlay above the taskbar and lets Escape cancel", async () => {
+    mockWindows("overlay");
+    const position = { x: 425, y: 514 };
+    const size = { width: 952, height: 620 };
+    const workArea = { position: { x: 0, y: 0 }, size: { width: 1600, height: 800 } };
+    let allowMonitorRead!: () => void;
+    const monitorReady = new Promise<void>(resolve => { allowMonitorRead = resolve; });
+    ipc.handle("plugin:window|current_monitor", async () => {
+      await monitorReady;
+      return { name: "Display", position: workArea.position, size: { width: 1600, height: 844 }, scaleFactor: 1.25, workArea };
+    });
+    ipc.handle("plugin:window|outer_position", () => position);
+    ipc.handle("plugin:window|outer_size", () => size);
+    start(twoQuestions());
+    await userEvent.click(await screen.findByRole("button", { name: "End session" }));
+    expect(screen.getByRole("alertdialog", { name: "End this session?" })).toBeVisible();
+    expect(ipc.calls.some(c => c.cmd === "plugin:window|set_position")).toBe(false);
+    allowMonitorRead();
+    await waitFor(() => {
+      const move = ipc.calls.find(c => c.cmd === "plugin:window|set_position");
+      expect(move).toBeDefined();
+      expect(JSON.parse(JSON.stringify(move!.args.value))).toEqual({ Physical: { x: position.x, y: 180 } });
+    });
+    expect(ipc.calls.some(c => c.cmd === "plugin:window|set_size")).toBe(false);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "End session" })).toBeEnabled();
+    expect(ipc.calls.some(c => c.cmd === "end_session")).toBe(false);
+  });
+
+  it("can drag the dimmed overlay and confirm when the monitor cannot be read", async () => {
+    mockWindows("overlay");
+    ipc.handle("plugin:window|current_monitor", () => { throw new Error("Display unavailable"); });
+    const stopDragging = installWindowDragging();
+    try {
+      const user = userEvent.setup();
+      start(twoQuestions());
+      await user.click(await screen.findByRole("button", { name: "End session" }));
+      const dialog = screen.getByRole("alertdialog", { name: "End this session?" });
+      const backdrop = document.querySelector<HTMLElement>(".ui-scrim")!;
+      for (const target of [backdrop, within(dialog).getByRole("heading", { name: "End this session?" })]) {
+        await user.pointer({ target, keys: "[MouseLeft]" });
+      }
+      expect(ipc.calls.filter(c => c.cmd === "start_window_drag")).toHaveLength(2);
+      expect(dialog).toBeVisible();
+      expect(ipc.calls.some(c => c.cmd === "end_session")).toBe(false);
+      await user.click(within(dialog).getByRole("button", { name: "End session" }));
+      expect(ipc.calls.filter(c => c.cmd === "end_session")).toEqual([{ cmd: "end_session", args: { summarize: true } }]);
+      expect(ipc.calls.filter(c => c.cmd === "start_window_drag")).toHaveLength(2);
+    } finally {
+      stopDragging();
+    }
+  });
+
   it("asks before ending a host call and keeps the call intact when cancelled", async () => {
     start(twoQuestions());
     await screen.findAllByRole("article");
@@ -362,7 +466,7 @@ describe("the overlay's frame", () => {
     const gear = screen.getByRole("button", { name: "Quick settings" });
     await userEvent.click(gear);
     const menu = screen.getByRole("dialog", { name: "Quick settings" });
-    expect(within(menu).getByRole("slider", { name: "Floating window transparency" })).toHaveFocus();
+    expect(within(menu).getByRole("slider", { name: "Window transparency" })).toHaveFocus();
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Quick settings" })).not.toBeInTheDocument();
     expect(gear).toHaveFocus();

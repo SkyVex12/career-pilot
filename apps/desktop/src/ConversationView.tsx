@@ -116,11 +116,12 @@ export function ConversationView({
         <ScrollPane className="ov-pane-flow" size={contentSize(shown)} live={live} label="Conversation">
           {shown.length === 0 && !now ? <p className="ov-empty">{emptyAnswers}</p> : <Flow items={shown} card={card} meLabel={meLabel} />}
         </ScrollPane>
-        {now && (
+        {now && (<>
+          <PaneDivider pane="pinned" label="Resize current suggestion" />
           <section className={cx("ov-now-pinned", isAdaptiveQuestion(now) && "is-adaptive")} aria-label="Current suggestion">
             {card(now)}
           </section>
-        )}
+        </>)}
       </div>
     );
   }

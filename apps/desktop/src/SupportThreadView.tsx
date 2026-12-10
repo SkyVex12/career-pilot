@@ -22,7 +22,7 @@ function measureChatContent(content: HTMLDivElement | null) {
   return () => observer.disconnect();
 }
 
-export function SupportThreadView({ thread, switching }: { thread: SupportThread; switching: boolean }) {
+export function SupportThreadView({ thread, switching, showLoadError }: { thread: SupportThread; switching: boolean; showLoadError: boolean }) {
   const state = useSyncExternalStore(thread.subscribe, thread.getSnapshot);
   const { history, ready, queue, partial, activity, problem, draft, older, preparing, image, composingError } = state;
   const handoff = history.handoff ?? "bot";
@@ -64,7 +64,7 @@ export function SupportThreadView({ thread, switching }: { thread: SupportThread
       const el = event.currentTarget;
       follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 32;
     }}>
-      {!ready && !problem && <p className="xruby-loading" role="status">Opening your chat…</p>}
+      {!ready && !problem && showLoadError && <p className="xruby-loading" role="status">Opening your chat…</p>}
       {ready && !history.messages.length && !queue.length && !image && !preparing && <div className="xruby-welcome">
         <h3>How can I help?</h3>
         <p>Ask about session setup, recordings, or credits.</p>
@@ -103,7 +103,7 @@ export function SupportThreadView({ thread, switching }: { thread: SupportThread
           </Fragment>;
         })}
       </div>
-      {problem && <div className="xruby-error xruby-load-error" role="alert"><p>{problem}</p>
+      {problem && showLoadError && <div className="xruby-error xruby-load-error" role="alert"><p>{problem}</p>
         <button type="button" onClick={() => void (ready && history.nextCursor ? thread.loadOlder() : thread.refresh())}>Try again</button></div>}
     </div>
     <form className="xruby-composer" onSubmit={event => { event.preventDefault(); send(draft); }}>

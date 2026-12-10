@@ -25,6 +25,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 import httpx2
@@ -118,16 +119,24 @@ class CareerOsClient:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
         self.transport = transport
+        # Connections can be shared across links; credentials belong to each request.
+        # This bearer-only API must never retain a user's response cookies in the pool.
+        self._http = httpx2.AsyncClient(
+            base_url=self.base_url,
+            timeout=timeout_s,
+            transport=transport,
+            cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+        )
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
 
     async def _request(
         self, method: str, path: str, token: str | None = None, **kwargs: Any
     ) -> httpx2.Response:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
-            async with httpx2.AsyncClient(
-                base_url=self.base_url, timeout=self.timeout_s, transport=self.transport
-            ) as client:
-                response = await client.request(method, PREFIX + path, headers=headers, **kwargs)
+            response = await self._http.request(method, PREFIX + path, headers=headers, **kwargs)
         except httpx2.HTTPError as e:
             raise CareerOsError(502, f"HubRuby could not be reached ({type(e).__name__})") from e
         if response.status_code >= 400:
@@ -204,9 +213,17 @@ class CareerOsClient:
         return await self.search(token, {**params, "board_view": "panels", "include_board": "true"})
 
     async def board_lookup(
-        self, token: str, ids: list[str], owner: str | None, q: str | None
+        self,
+        token: str,
+        ids: list[str],
+        owner: str | None,
+        q: str | None,
+        *,
+        card_view: bool = False,
     ) -> dict[str, Any]:
         params: list[tuple[str, str]] = [("board_view", "lookup"), *(("source_id", i) for i in ids)]
+        if card_view:
+            params.append(("card_view", "true"))
         if owner:
             params.append(("user_id", owner))
         if q:

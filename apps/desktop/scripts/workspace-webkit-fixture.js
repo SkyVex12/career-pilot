@@ -208,7 +208,10 @@
         await waitFor(".ui-menu [role=menuitem]");
       }
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      check(alpha(visible(".desktop-workspace")) === 1, "The full workspace is translucent at Clear");
+      check(alpha(visible(".desktop-workspace")) === 0, "A solid workspace backing obscures the desktop at Clear");
+      for (const selector of [".workspace-card-header", ".workspace-card-body", ".workspace-version"]) {
+        check(Math.abs(alpha(visible(selector)) - floatingOpacity) <= 0.01, selector + " does not follow the workspace transparency setting");
+      }
       const header = get("header", ".workspace-card-header");
       const body = get("body", ".workspace-card-body");
       const version = get("version", ".workspace-version");

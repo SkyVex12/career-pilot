@@ -50,7 +50,7 @@ export function ProjectChatStorageSetting({ workspaceScope }: { workspaceScope?:
   return <section className="agents-chat-storage" aria-label="Project AI chat storage">
     <h2>Project AI chat storage</h2>
     {workspaceScope ? <>
-      <fieldset disabled={pref.writing}>
+      <fieldset className="chat-storage-choices" disabled={pref.writing}>
         <legend>Save new local-agent questions and answers</legend>
         <label><input type="radio" name="project-ai-storage" checked={pref.destination === "local"}
           onChange={() => void pref.change("local")} /> On this device</label>

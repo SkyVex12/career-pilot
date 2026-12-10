@@ -4,8 +4,11 @@ import { PaneDivider } from "../src/PaneDivider";
 
 type Layout = { width?: number; height?: number; defaultPercent?: number; sharedHeight?: number };
 
-function split(pane: "notes" | "transcript", { width = 640, height = 420, defaultPercent = 30, sharedHeight = height }: Layout = {}) {
+function split(pane: "notes" | "transcript" | "messages" | "composer", { width = 640, height = 420, defaultPercent = 30, sharedHeight = height }: Layout = {}) {
   let resize = () => {};
+  let frame: FrameRequestCallback | undefined;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frame = callback; return 1; });
+  vi.stubGlobal("cancelAnimationFrame", () => { frame = undefined; });
   vi.stubGlobal("ResizeObserver", class {
     constructor(callback: () => void) { resize = callback; }
     observe() {}
@@ -18,14 +21,16 @@ function split(pane: "notes" | "transcript", { width = 640, height = 420, defaul
     const paneHeight = this.dataset.part === "remainder" ? Math.max(0, sharedHeight - height * ratio) : height * ratio;
     return { width: container ? width : width * ratio, height: container ? height : paneHeight } as DOMRect;
   });
-  const view = render(<div data-part="container" style={{ display: "flex", flexDirection: pane === "notes" ? "column" : "row" }}>
-    <section /><PaneDivider pane={pane} label="Resize pane" /><section className="ov-conversation-workarea" data-part="remainder" />
+  const after = pane === "messages" || pane === "composer";
+  const remainder = <section className="ov-conversation-workarea" data-part="remainder" />;
+  const view = render(<div data-part="container" style={{ display: "flex", flexDirection: pane === "transcript" ? "row" : "column" }}>
+    {after ? remainder : <section />}<PaneDivider pane={pane} label="Resize pane" />{after ? <section /> : remainder}
   </div>);
   const handle = screen.getByRole("separator", { name: "Resize pane" });
   const parent = handle.parentElement!;
   function setDirection(direction: "column" | "row") {
     parent.style.flexDirection = direction;
-    act(() => resize());
+    act(() => { resize(); frame?.(0); });
   }
   function pointer(type: string, pointerId: number, x: number, y = 0, button = 0) {
     const event = new MouseEvent(type, { clientX: x, clientY: y, button, bubbles: true, cancelable: true });
@@ -117,4 +122,20 @@ it("keeps an out-of-range default and a canceled drag inside the accessible boun
   pointer("pointercancel", 1, 1000);
   expect(size()).toBe(85);
   expect(localStorage.getItem("copilot.overlay.transcript.vertical")).toBe("85");
+});
+
+it.each(["messages", "composer"] as const)("grows the %s below its divider when dragged or keyed up", pane => {
+  const { handle, pointer, size, unmount } = split(pane, { height: 500 });
+  pointer("pointerdown", 1, 20, 200);
+  expect(handle).toHaveAttribute("data-pane-resizing");
+  pointer("pointermove", 1, 20, 150);
+  pointer("pointerup", 1, 20, 150);
+  expect(handle).not.toHaveAttribute("data-pane-resizing");
+  expect(size()).toBe(40);
+  fireEvent.keyDown(handle, { key: "ArrowUp" });
+  expect(size()).toBe(45);
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  expect(size()).toBe(40);
+  unmount();
+  expect(split(pane, { height: 500 }).size()).toBe(40);
 });

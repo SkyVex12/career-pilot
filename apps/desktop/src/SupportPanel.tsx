@@ -107,7 +107,7 @@ function AccountSupport({ accountScope, accountId, chatScope, onSignIn, onGuide 
         <SupportResource icon="notebook" label="Help center" href={supportResources.help} onError={setLinkError} />
         {onGuide && <SupportResource icon="compass" label="Workspace tour" onOpen={() => dismissThen(onGuide)} />}
         <SupportResource icon="support" label="Contact support" detail="support@xruby.tech" href={supportResources.contact} onError={setLinkError} />
-        <SupportResource icon="supportChat" label="Share feedback" detail="Public GitHub issue" href={supportResources.feedback} onError={setLinkError} />
+        <SupportResource icon="supportChat" label="Share feedback" href={supportResources.feedback} onError={setLinkError} />
       </nav>
       {linkError && <p className="support-error" role="alert">{linkError}</p>}
       <section className="support-report" aria-label="Error report">

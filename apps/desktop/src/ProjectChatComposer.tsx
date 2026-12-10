@@ -10,6 +10,7 @@ export const entryQuestion = "Where is the main entry point for this project?";
 
 interface ComposerProps {
   connector?: WorkConnector;
+  disabledHint: string;
   options: ProjectAIOptions | null;
   onOptionsChange: (options: ProjectAIOptions | null) => void;
   editor: RefObject<HTMLTextAreaElement | null>;
@@ -30,7 +31,7 @@ const commands: Command[] = [
   { name: "entry", label: "Find the project entry point", icon: "compass", question: entryQuestion },
 ];
 
-export function ProjectChatComposer({ connector, options, onOptionsChange, editor, text, onTextChange, replyTo, onNewQuestion, onSend, notice, usage, recovery }: ComposerProps) {
+export function ProjectChatComposer({ connector, disabledHint, options, onOptionsChange, editor, text, onTextChange, replyTo, onNewQuestion, onSend, notice, usage, recovery }: ComposerProps) {
   const menuId = useId();
   const hintId = useId();
   const [showCommands, setShowCommands] = useState(false);
@@ -92,10 +93,10 @@ export function ProjectChatComposer({ connector, options, onOptionsChange, edito
           <IconButton size="sm" label="Start a new question" icon={<Icon name="close" size={12} />}
             onClick={() => { onNewQuestion(); editor.current?.focus(); }} />
         </div>}
-        <textarea ref={editor} aria-label="Project question" value={text} disabled={!connector} maxLength={4000} rows={1}
+        <textarea ref={editor} aria-label="Project question" value={connector ? text : ""} disabled={!connector} maxLength={4000} rows={1}
           aria-describedby={hintId} aria-autocomplete="list" aria-controls={expanded ? menuId : undefined}
           aria-activedescendant={expanded ? menuId + "-" + current : undefined}
-          placeholder={connector ? replyTo ? "Ask a follow-up…" : "Ask about this project…" : "Choose a project to ask a question"}
+          placeholder={connector ? replyTo ? "Ask a follow-up…" : "Ask about this project…" : disabledHint}
           onChange={event => {
             const next = event.target.value;
             onTextChange(next); setShowCommands(/^\/[a-z]*$/i.test(next)); setHighlight(0);
@@ -115,7 +116,7 @@ export function ProjectChatComposer({ connector, options, onOptionsChange, edito
             }
             if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); send(); }
           }} />
-        <span className="project-chat-sr" id={hintId}>Enter sends. Shift+Enter adds a line. Type / for project commands.</span>
+        <span className="project-chat-sr" id={hintId}>{connector ? "Enter sends. Shift+Enter adds a line. Type / for project commands." : disabledHint}</span>
         <div className="project-chat-compose-bar">
           <button className="project-chat-command-toggle" type="button" aria-label="Project commands" title="Project commands (/)"
             aria-haspopup="listbox" aria-controls={expanded ? menuId : undefined} aria-expanded={expanded} disabled={!connector}

@@ -182,7 +182,7 @@
     border: 0;
     border-top: 1px solid var(--border);
     border-radius: 0;
-    background: var(--surface);
+    background: var(--bg);
   }
   & .calendar-account-heading { margin: 0; padding: 0; font-weight: 560; color: var(--text-2); }
   & .calendar-account-grid {

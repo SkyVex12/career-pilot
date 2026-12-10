@@ -48,6 +48,7 @@ it("offers reconnect when a retained calendar connection needs new consent", asy
   render(<MeetingPreparation />); openPreparation();
   const tile = await screen.findByRole("button", { name: "Manage Google Calendar" });
   expect(tile).toHaveAccessibleDescription("Reconnect needed");
+  expect(within(tile).getByText("Reconnect needed")).toBeVisible();
   const account = openAccount("Google");
   const reconnect = account.getByRole("button", { name: "Reconnect calendar" });
   expectActionIcon(reconnect);
@@ -288,7 +289,10 @@ it.each([
   try {
     await act(async () => { fireEvent.click(add); });
     await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Outlook Calendar" })); });
-    expect(screen.getByText("Waiting for sign-in")).toBeVisible();
+    const tile = screen.getByRole("button", { name: "Manage Outlook Calendar · Second account" });
+    expect(tile).toHaveAccessibleDescription("Waiting for sign-in");
+    expect(tile).toHaveAttribute("data-indicator", "attention");
+    expect(within(tile).getByText("Waiting for sign-in")).not.toBeVisible();
     failed = true;
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
     expect(screen.queryByText("Waiting for sign-in")).toBeNull();
@@ -613,25 +617,40 @@ it("shows an accessible plus in the empty account group and starts only the chos
   await waitFor(() => expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/outlook/connect?event_details=true"]));
 });
 
-it("only shows account status text when a calendar needs attention", async () => {
+it("keeps footer account labels on one line and exposes connection details on demand", async () => {
   calendarData(() => [googleAccount,
     { ...googleAccount, connection_id: "empty", account_label: "Choose", selected_calendars: [] },
     { ...googleAccount, connection_id: "reauth", account_label: "Work", status: "reauth_required" },
     { ...googleAccount, connection_id: "offline", account_label: "Offline", status: "disconnected", connected: false },
+    { ...googleAccount, connection_id: "setup", account_label: "Setup", status: "disconnected", connected: false, available: false },
     { ...googleAccount, connection_id: "error", account_label: "Team", last_error: "Sync failed" },
   ]);
+  ipc.api("POST", /^\/calendars\/google\/connect$/, () => ({ connection_id: "reauth", authorization_url: "https://accounts.google.com/consent" }));
   render(<MeetingPreparation standalone />);
   const accounts = within(await screen.findByRole("group", { name: "Calendar accounts" }));
   const healthy = accounts.getByRole("button", { name: "Manage Google Calendar · Personal" });
   expect(within(healthy).getByText("Personal")).toBeVisible();
   expect(within(healthy).getByText("Connected")).not.toBeVisible();
   expect(healthy).toHaveAccessibleDescription("Connected");
-  for (const [label, status] of [["Choose", "Choose calendars"], ["Work", "Reconnect needed"],
-    ["Offline", "Not connected"], ["Team", "Sync needs attention"]]) {
+  expect(healthy).not.toHaveAttribute("data-indicator");
+  for (const [label, status, indicator] of [
+    ["Work", "Reconnect needed", "disconnected"], ["Offline", "Not connected", "disconnected"],
+    ["Setup", "Setup needed", "disconnected"], ["Choose", "Choose calendars", "attention"],
+    ["Team", "Sync needs attention", "attention"],
+  ]) {
     const tile = accounts.getByRole("button", { name: "Manage Google Calendar · " + label });
-    expect(within(tile).getByText(status)).toBeVisible();
+    expect(within(tile).getByText(label)).toBeVisible();
+    expect(within(tile).getByText(status)).not.toBeVisible();
+    expect(tile).toHaveAttribute("title", expect.stringContaining(status));
+    expect(tile).toHaveAttribute("data-indicator", indicator);
     expect(tile).toHaveAccessibleDescription(status);
   }
+  const work = openAccount("Google", "Work");
+  expect(work.getByText("Reconnect needed")).toBeVisible();
+  const reconnect = work.getByRole("button", { name: "Reconnect calendar" });
+  await waitFor(() => expect(reconnect).toBeEnabled());
+  await act(async () => { fireEvent.click(reconnect); });
+  expect(ipc.apiCalls("POST").map(call => call.path)).toEqual(["/calendars/google/connect?connection_id=reauth"]);
 });
 
 it("returns to the Add tile after removing the last account and can reopen its provider menu by keyboard", async () => {

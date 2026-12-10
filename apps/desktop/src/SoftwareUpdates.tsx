@@ -23,8 +23,8 @@ export function SoftwareUpdates({ update, view, check, onSettingsSaved, running,
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  const gear = useMemo(() => ({ current: manualAnchor }), [manualAnchor]);
-  const anchor = manualAnchor ? gear : trigger;
+  const footerTrigger = useMemo(() => ({ current: manualAnchor }), [manualAnchor]);
+  const anchor = manualAnchor ? footerTrigger : trigger;
   const [expanded, setExpanded] = useState(false);
   const known = update.state === "downloading" || update.state === "ready" || update.state === "installing";
   const open = Boolean(manualAnchor) || (expanded && known);
@@ -80,10 +80,8 @@ export function SoftwareUpdates({ update, view, check, onSettingsSaved, running,
   return <>
     {known && <button ref={trigger} type="button" className="desktop-upgrade" aria-label="Upgrade CoRuby" aria-description={text}
       aria-haspopup="dialog" aria-expanded={expanded && !manualAnchor} aria-controls={open ? id : undefined}
-      title={`Upgrade CoRuby · ${text}`} onClick={() => { onManualClose(); setExpanded(!open); }}>
-      <Icon name="download" size={14} /><span>Upgrade</span>
-      {update.state === "downloading" && update.percent !== null && <span aria-hidden="true" className="desktop-upgrade-meter"
-        style={{ width: `${update.percent}%` }} />}
+      title={`Upgrade CoRuby · ${text}`} onClick={() => { onManualClose(); setExpanded(Boolean(manualAnchor) || !expanded); }}>
+      <Icon name="upgrade" size={15} /><span>Upgrade</span>
     </button>}
     {open && createPortal(<div ref={panel} id={id} role="dialog" aria-labelledby={id + "-title"} tabIndex={-1}
       className="desktop-upgrade-panel" style={position}>
@@ -91,7 +89,7 @@ export function SoftwareUpdates({ update, view, check, onSettingsSaved, running,
         <h2 id={id + "-title"}>Software updates</h2>
         <IconButton label="Close software updates" size="sm" icon={<Icon name="close" size={14} />} onClick={closeAndFocus} />
       </div>
-      <p role="status">{check.busy && !known ? "Checking for updates…" : text}</p>
+      <p role="status">{check.busy && !known ? "Checking for updates…" : check.error && !known ? "The update check failed." : text}</p>
       {status.kind === "bar" && status.progress !== undefined && <div className={`update-track${status.progress === null ? " moving" : ""}`}
         role="progressbar" aria-label="App update progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={status.progress ?? undefined}>
         <span className="update-fill" style={status.progress === null ? undefined : { width: `${status.progress}%` }} /></div>}

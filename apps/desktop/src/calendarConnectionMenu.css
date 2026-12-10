@@ -46,6 +46,42 @@
 .calendar-account-tile:hover {
   border-color: var(--border-strong);
 }
+.calendar-account-mark {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.calendar-account-tile[data-indicator="disconnected"] {
+  color: var(--text-2);
+}
+.calendar-account-tile[data-indicator="disconnected"] .calendar-account-label {
+  text-decoration-line: line-through;
+  text-decoration-thickness: 0.1em;
+}
+.calendar-account-tile[data-indicator="disconnected"] .calendar-account-mark img {
+  filter: grayscale(1);
+}
+.calendar-account-tile[data-indicator="disconnected"] .calendar-account-mark::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 22px;
+  border-top: 2px solid currentColor;
+  box-shadow: 0 1px var(--surface-2), 0 -1px var(--surface-2);
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+.calendar-account-tile[data-indicator="attention"] .calendar-account-mark::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 0 1px var(--surface-2);
+}
 .calendar-account-text {
   display: grid;
   min-width: 0;

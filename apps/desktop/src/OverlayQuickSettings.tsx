@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { api, onSettingsChanged, type OverlayPrefs } from "./api";
 import { prettyKey } from "./hotkeys";
 import type { ViewPrefs } from "./Overlay";
+import type { MeetingAutoSendControl } from "./WorkConnectorAsk";
 import { useOverlayPopover } from "./overlayPopover";
 import { Banner, Button, ConfirmDialog, IconButton, Switch } from "./ui";
 import { Icon } from "./ui/Icon";
@@ -13,11 +14,13 @@ import { ReadingSettings, TransparencyControl } from "./WindowSettingControls";
 import { useHoverMenu } from "./ui/useHoverMenu";
 
 /** Shared preferences, edited from the live overlay. */
-export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop, clickThrough, hotkeys, running, guest, sessionId }: {
+export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop, clickThrough, hotkeys, running, guest, sessionId, meetingAutoSend, onProjectSettingsOpen }: {
   opacity: number; onOpacity: (value: number) => void | Promise<void>;
   onTop: boolean; onToggleOnTop: (on: boolean) => void | Promise<void>;
   clickThrough: boolean; hotkeys: OverlayPrefs["hotkeys"]; running: boolean; guest: boolean; sessionId: string | null;
   view: ViewPrefs; compact: boolean; onCompact: (on: boolean) => void;
+  meetingAutoSend?: MeetingAutoSendControl | null;
+  onProjectSettingsOpen?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(false), [quitting, setQuitting] = useState(false);
   const present = useMotionPresence(open);
@@ -31,6 +34,11 @@ export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop,
   const hover = useHoverMenu({ onOpen: () => { if (!open) { hoverOpened.current = true; setOpen(true); } }, onClose: () => { if (hoverOpened.current) close(); }, keepOpen: () => Boolean(panel.current?.contains(document.activeElement)) });
   cancelHover.current = hover.cancel;
   const position = useOverlayPopover(open, close, gear, panel);
+  useEffect(() => {
+    if (!open || !onProjectSettingsOpen) return;
+    onProjectSettingsOpen(true);
+    return () => onProjectSettingsOpen(false);
+  }, [open, onProjectSettingsOpen]);
   useEffect(() => {
     if (!open) return;
     if (!hoverOpened.current) panel.current?.querySelector<HTMLInputElement>('input[type="range"]')?.focus();
@@ -55,6 +63,11 @@ export function OverlayQuickSettings({ opacity, onOpacity, onTop, onToggleOnTop,
       <Switch label="Click-through" shortcut={hotkeys.click_through_off ? prettyKey(hotkeys.click_through_off) : undefined}
         shortcutAction="Turn off click-through" checked={clickThrough} onChange={on => void run(() => api.setClickThrough(on))} />
       <div className="ov-menu-sep" />
+      {onProjectSettingsOpen && <Switch label="Auto-send meeting questions" checked={meetingAutoSend?.checked ?? false}
+        disabled={!meetingAutoSend?.canChange} hint={meetingAutoSend?.projectLabel
+          ? `Send new questions to ${meetingAutoSend.projectLabel}.`
+          : meetingAutoSend?.checked ? "The selected project is unavailable." : "Choose a project and agent in Project AI."}
+        onChange={on => meetingAutoSend?.setEnabled(on)} />}
       <Switch label="Stealth mode" shortcut={stealthKey ? prettyKey(stealthKey) : undefined} checked={stealth ?? false} disabled={stealth === null || busy} onChange={on => void run(async () => {
         const current = await api.getSettings();
         await api.saveSettings({ ...current.settings, stealth: on }, null); setStealth(on);

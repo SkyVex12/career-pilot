@@ -740,7 +740,8 @@ export interface CareerOsItem {
   user: CareerOsUser | null;
   profile_id: string | null;
   resume: "tailored" | "base" | "none";
-  pulled: { application_id: string; pulled_at: string | null; changed: boolean; tracker?: { company: string; role: string; stage: Stage; tracker_placement?: TrackerPlacement | null } } | null;
+  /** Board cards defer the source content comparison until opened. */
+  pulled: { application_id: string; pulled_at: string | null; changed: boolean | null; tracker?: { company: string; role: string; stage: Stage; tracker_placement?: TrackerPlacement | null } } | null;
 }
 
 export interface CareerOsPage {
@@ -753,12 +754,14 @@ export interface TrackerSourcePanel {
   items: CareerOsItem[];
   total: number;
   next_cursor: string | null;
+  next_page_limit?: 25 | 50;
 }
 
 export interface TrackerBoardPage {
   board: TrackerLayout | null;
   panels: Record<string, TrackerSourcePanel>;
   linked_local_ids?: string[];
+  complete_board?: boolean;
 }
 
 export interface CareerOsQuery {
@@ -1341,8 +1344,8 @@ export const rest = {
   disconnectCareerOs: () => call<null>("DELETE", "/career-os/connection"),
   careerOsUsers: () => call<{ items: CareerOsUser[] }>("GET", "/career-os/users"),
   profiles: () => call<{ items: Profile[]; career_os: "user" | "admin" | "super_admin" | null }>("GET", "/profiles"),
-  trackerBoard: (query: { q?: string; list_id?: string; cursor?: string | null; limit: number }, scope: WorkspaceRequestScope, refresh = false) =>
-    call<TrackerBoardPage | CareerOsPage>("GET", `/career-os/applications${queryString({ ...query, view: "board", include_board: true })}`, undefined, { workspaceScope: scope, refresh }),
+  trackerBoard: (query: { q?: string; list_id?: string; cursor?: string | null; limit: number; progressive?: true; complete_if_small?: true }, scope: WorkspaceRequestScope, refresh = false) =>
+    call<TrackerBoardPage | CareerOsPage>("GET", `/career-os/applications${queryString({ ...query, view: "board", include_board: true, card_view: true })}`, undefined, { workspaceScope: scope, refresh }),
   searchCareerOs: (query: CareerOsQuery, workspaceScope: WorkspaceRequestScope, refresh = false) =>
     call<CareerOsPage>("GET", `/career-os/applications${queryString(query)}`, undefined, { workspaceScope, refresh }),
   openCareerOs: async (id: string, userId: string, workspaceScope: WorkspaceRequestScope, includeMaterials = true, companyHint?: string) => {

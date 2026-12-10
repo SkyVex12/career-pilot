@@ -7,7 +7,7 @@
     "identifier": "opener:allow-open-url",
     "allow": [
       { "url": "https://xruby.tech/resources/help/" },
-      { "url": "https://github.com/SkyVex12/career-pilot/issues/new" },
+      { "url": "https://feedback.xruby.com/" },
       { "url": "https://xruby.tech/contact/" }
     ]
   }]

@@ -32,6 +32,66 @@ afterEach(() => {
 });
 
 describe("work laptop connection", () => {
+  it("keeps the overlay heading and project picker on one row while resizing the editor and preserving the draft", async () => {
+    ipc.handle("get_settings", () => settingsView({ account_scope: "19", ready: true }));
+    vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "Done", error: null }));
+    const props = { questions: [], open: true, onClose: vi.fn() };
+    const page = render(<WorkLaptopPanel {...props} />);
+    const selector = await screen.findByLabelText("Work laptop and project");
+    expect(screen.queryByRole("separator")).toBeNull();
+    fireEvent.change(selector, { target: { value: connector.id } });
+    const field = screen.getByRole("textbox", { name: "Project question" });
+    fireEvent.change(field, { target: { value: "Keep this draft" } });
+
+    page.rerender(<WorkLaptopPanel {...props} overlay />);
+    const chat = screen.getByRole("region", { name: "Project AI conversation" });
+    const history = screen.getByRole("region", { name: "Project conversation" });
+    const heading = screen.getByRole("heading", { name: "Project AI" });
+    const header = heading.parentElement!;
+    const overlayPicker = within(header).getByRole("combobox", { name: "Work laptop and project" });
+    expect(heading).toHaveClass("ov-pane-head");
+    expect(header).toContainElement(screen.getByRole("button", { name: "Close Project AI" }));
+    expect(header.nextElementSibling).toBe(history);
+    expect(screen.queryByRole("separator", { name: "Resize Project AI options" })).toBeNull();
+    expect(screen.queryByText(/New questions ·|Questions go to/)).toBeNull();
+    const input = screen.getByRole("separator", { name: "Resize Project AI message input" });
+    expect(input.previousElementSibling).toBe(history);
+    expect(input.nextElementSibling).toContainElement(field);
+
+    chat.style.flexDirection = "column";
+    const heights = [[chat, 500], [history, 290], [input.nextElementSibling!, 100]] as const;
+    for (const [element, height] of heights) vi.spyOn(element, "getBoundingClientRect").mockReturnValue({ height } as DOMRect);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(chat.style.getPropertyValue("--ov-project-input-size")).toBe("25%");
+    expect(overlayPicker).toHaveValue(connector.id);
+    expect(field).toHaveValue("Keep this draft");
+    fireEvent.keyDown(field, { key: "Enter" });
+    await screen.findByText("Done");
+  });
+
+  it("switches agents and refreshes the selected project from its overlay header", async () => {
+    const agents = [{ id: "codex", name: "Codex", provider: "codex" as const },
+      { id: "reviewer", name: "Reviewer", provider: "acp" as const }];
+    const list = vi.mocked(transport.listWorkConnectors).mockResolvedValue([{ ...connector, agents }]);
+    const send = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "Done", error: null }));
+    render(<WorkConnectorAsk overlay accountScope="19" accountLabel="owner@example.com" />);
+    const picker = await screen.findByLabelText("Work laptop and project");
+    fireEvent.change(picker, { target: { value: connector.id } });
+    const options = within(picker.parentElement!).getByRole("combobox", { name: "Project options" });
+    expect(options).toHaveValue("codex");
+    fireEvent.change(options, { target: { value: "reviewer" } });
+    const editor = screen.getByRole("textbox", { name: "Project question" });
+    fireEvent.change(editor, { target: { value: "Review this project" } });
+    const beforeRefresh = list.mock.calls.length;
+    fireEvent.change(options, { target: { value: within(options).getByRole("option", { name: "Refresh projects" }).getAttribute("value") } });
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(beforeRefresh));
+    expect(options).toHaveValue("reviewer");
+    expect(editor).toHaveValue("Review this project");
+    expect(screen.queryByText(/owner@example.com|Questions go to|New questions ·/)).toBeNull();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await waitFor(() => expect(send).toHaveBeenCalledWith(connector.id, expect.any(String), "Review this project", "19", { answer_mode: "standalone", agent_id: "reviewer" }));
+  });
+
   it("does not automatically send a clicked card to the relay when local access could not be checked", async () => {
     vi.mocked(transport.getLocalWorkProjects).mockRejectedValue(Error("Credential store unavailable"));
     const send = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "Shared", error: null }));
@@ -224,8 +284,8 @@ describe("work laptop connection", () => {
     page.rerender(<WorkLaptopPanel {...props} requestedQuestion={oldAction} />);
     current = settingsView({ account_scope: "20", ready: true, signed_in_as: "second@example.com" });
     await act(async () => { await emit("copilot://settings", "20"); });
-    await screen.findByText("Projects for second@example.com");
-    await screen.findByLabelText("Work laptop and project");
+    const nextSelector = await screen.findByLabelText("Work laptop and project");
+    expect(within(nextSelector).getByRole("option", { name: /^Orders/ })).toHaveAttribute("value", "b");
     expect(transport.createWorkQuestion).not.toHaveBeenCalled();
     page.rerender(<WorkLaptopPanel {...props} requestedQuestion={{ requestKey: "new-action", id: "new-question", question: "Second account question" }} />);
     await waitFor(() => expect(transport.createWorkQuestion).toHaveBeenCalledWith("b", "new-question", "Second account question", "20", { answer_mode: "standalone" }));

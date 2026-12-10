@@ -461,7 +461,7 @@ export function MeetingPreparation({ onChoose, onStart, onEdit, onCreate, worksp
       </div>}
     </>;
   };
-  const accountCards = loaded && <CalendarConnectionCards connections={connections} active={active && open} busy={busy || loading}
+  const accountCards = loaded && <CalendarConnectionCards connections={connections} compact={standalone} active={active && open} busy={busy || loading}
     confirming={disconnect !== null} isWaiting={isWaiting} hasSyncIssue={c => selectionFeedback[accountKey(c)]?.needsConsent === false}
     onAdd={(c, additional) => void connect(c, additional ? "add" : "connect")} controls={connectionControls} />;
   const content = <>{standalone && <PageHeader title="Calendar" hideTitle />}

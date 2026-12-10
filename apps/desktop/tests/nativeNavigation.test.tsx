@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { getTourSteps } from "../src/tourSteps";
 import App from "../src/App";
-import type { CreditHistoryItem, Profile, UsageTotals } from "../src/api";
+import type { CreditHistoryItem, Profile, UpdateState, UsageTotals } from "../src/api";
 import { app, detail, resume, settingsView } from "./fixtures";
 import { ipc } from "./ipc";
 
@@ -14,11 +14,11 @@ beforeAll(async () => {
   await Promise.all([import("../src/SettingsScreen"), import("../src/Debug"), import("../src/Credits")]);
 });
 
-async function setup(applications: ReturnType<typeof app>[] = [], getSettings = () => settingsView(), getPrimaryId = () => "account", managed: Profile[] = []) {
+async function setup(applications: ReturnType<typeof app>[] = [], getSettings = () => settingsView(), getPrimaryId = () => "account", managed: Profile[] = [], initialUpdate: UpdateState = { state: "none" }) {
   mockWindows("main");
   ipc.handle("get_settings", getSettings);
   ipc.handle("snapshot", () => [[], false, 0]);
-  ipc.handle("update_status", () => ({ state: "none" }));
+  ipc.handle("update_status", () => initialUpdate);
   ipc.handle("list_devices", () => ({ inputs: [], outputs: [] }));
   ipc.handle("plugin:window|inner_size", () => ({ width: 648, height: 520 }));
   ipc.handle("plugin:window|inner_position", () => ({ x: 0, y: 0 }));
@@ -43,28 +43,65 @@ async function setup(applications: ReturnType<typeof app>[] = [], getSettings = 
   await act(async () => { render(<App />); });
 }
 
-it("keeps a newer release event over an older foreground snapshot and checks through Quick settings", async () => {
+it("checks from the version footer and keeps a newer release event over an older foreground snapshot", async () => {
   await setup();
   await waitFor(() => expect(ipc.calls.some(call => call.cmd === "update_status")).toBe(true));
   expect(screen.queryByRole("button", { name: "Upgrade CoRuby" })).not.toBeInTheDocument();
   const gear = screen.getByRole("button", { name: "Quick settings" });
   fireEvent.click(gear);
-  fireEvent.click(await screen.findByRole("button", { name: "Software updates…" }));
-  const panel = within(await screen.findByRole("dialog", { name: "Software updates" }));
+  const quickSettings = await screen.findByRole("dialog", { name: "Quick settings" });
+  expect(within(quickSettings).queryByRole("button", { name: /Software updates/ })).not.toBeInTheDocument();
+  const refresh = screen.getByRole("button", { name: "Check for updates" });
+  expect(refresh.closest("footer")).toHaveClass("workspace-version");
+  expect(refresh.nextElementSibling).toBe(screen.getByLabelText(/^App version /));
   ipc.handle("check_updates", () => null);
-  fireEvent.click(panel.getByRole("button", { name: "Check for updates" }));
+  fireEvent.click(refresh);
+  const panel = within(await screen.findByRole("dialog", { name: "Software updates" }));
+  expect(ipc.calls.filter(call => call.cmd === "check_updates")).toHaveLength(1);
   expect(panel.getByRole("status")).toHaveTextContent("Checking for updates");
+  fireEvent.click(refresh);
+  expect(ipc.calls.filter(call => call.cmd === "check_updates")).toHaveLength(1);
   let older!: (value: unknown) => void;
   ipc.handle("update_status", () => new Promise(resolve => { older = resolve; }));
   fireEvent.focus(window);
   await waitFor(() => expect(older).toBeDefined());
   await act(async () => { await emit("copilot://update", { state: "ready", version: "1.2.3", auto: false, notes: null, install_in_s: null }); });
   await act(async () => older({ state: "up_to_date", version: "1.2.2", checked_at: 1 }));
-  expect(screen.getByRole("button", { name: "Upgrade CoRuby" }).closest(".desktop-titlebar")).toBeVisible();
+  const upgrade = screen.getByRole("button", { name: "Upgrade CoRuby" });
+  expect(upgrade.nextElementSibling).toBe(gear);
   expect(panel.getByRole("status")).toHaveTextContent("Version 1.2.3 is ready");
   expect(panel.getByRole("button", { name: "Update and restart" })).toBeEnabled();
   fireEvent.click(panel.getByRole("button", { name: "Close software updates" }));
-  expect(gear).toHaveFocus();
+  expect(refresh).toHaveFocus();
+  fireEvent.click(upgrade);
+  expect(screen.getByRole("dialog", { name: "Software updates" })).toBeVisible();
+  expect(ipc.calls.some(call => call.cmd === "install_update")).toBe(false);
+});
+
+it("shows a downloading release from the launch snapshot and hides update controls on unsupported builds", async () => {
+  let enabled = true;
+  await setup([], () => settingsView({ updates: { enabled, checked_at: null } }), undefined, [],
+    { state: "downloading", version: "1.2.3", percent: 18 });
+  expect(await screen.findByRole("button", { name: "Upgrade CoRuby" })).toBeVisible();
+  expect(ipc.calls.some(call => call.cmd === "check_updates" || call.cmd === "install_update")).toBe(false);
+  enabled = false;
+  await act(() => emit("copilot://settings"));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Upgrade CoRuby" })).not.toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Check for updates" })).not.toBeInTheDocument();
+  expect(screen.getByLabelText(/^App version /)).toBeVisible();
+});
+
+it("shows check failures and successful retries in the footer's update dialog", async () => {
+  await setup();
+  ipc.handle("check_updates", () => { throw "Network unavailable"; });
+  fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+  const panel = within(await screen.findByRole("dialog", { name: "Software updates" }));
+  expect(await panel.findByRole("alert")).toHaveTextContent("Network unavailable");
+  ipc.handle("check_updates", () => null);
+  fireEvent.click(panel.getByRole("button", { name: "Check for updates" }));
+  await act(() => emit("copilot://update", { state: "up_to_date", version: "1.2.2", checked_at: Date.now() }));
+  expect(panel.getByRole("status")).toHaveTextContent("Version 1.2.2 is the newest");
+  expect(panel.queryByRole("alert")).not.toBeInTheDocument();
 });
 
 function measureTourControls() {

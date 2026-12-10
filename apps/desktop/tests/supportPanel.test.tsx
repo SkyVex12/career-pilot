@@ -34,7 +34,10 @@ it("shows the real resources and copies the personal account ID without sending 
   expect(await navigator.clipboard.readText()).toBe(accountId);
   const help = screen.getByRole("link", { name: "Help center" });
   expect(help).toHaveAttribute("href", supportResources.help);
-  expect(screen.getByRole("link", { name: /Share feedback.*Public GitHub issue/ })).toHaveAttribute("href", supportResources.feedback);
+  const feedback = screen.getByRole("link", { name: "Share feedback" });
+  expect(feedback).toHaveAttribute("href", "https://feedback.xruby.com/");
+  await user.click(feedback);
+  expect(ipc.calls).toContainEqual({ cmd: "plugin:opener|open_url", args: { url: "https://feedback.xruby.com/" } });
   expect(screen.getByRole("link", { name: /Contact support.*support@xruby.tech/ })).toHaveAttribute("href", supportResources.contact);
   expect(supportLinks.windows).toEqual(["main"]);
   expect(supportLinks.permissions[0].allow.map(entry => entry.url).sort()).toEqual(Object.values(supportResources).sort());

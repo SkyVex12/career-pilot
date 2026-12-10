@@ -3,6 +3,7 @@ import { rest, type WorkspaceRequestScope } from "./api";
 import { SupportThread, supportFailure } from "./supportThread";
 
 type ConversationPage = Awaited<ReturnType<typeof rest.supportConversations>>;
+type WorkspaceError = { message: string; action: "create" } | { message: string; action: "list"; cursor?: string };
 
 export function useSupportWorkspace(scope: WorkspaceRequestScope | null | undefined, visible: boolean) {
   // AccountSupport is keyed by account and delegated profile. The map lives across panel dismissal.
@@ -12,7 +13,7 @@ export function useSupportWorkspace(scope: WorkspaceRequestScope | null | undefi
   const [page, setPage] = useState<ConversationPage>({ conversations: [], nextCursor: null });
   const [busy, setBusy] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<WorkspaceError | null>(null);
   const listRequest = useRef(0);
   const creating = useRef(false);
   const createId = useRef("");
@@ -35,14 +36,14 @@ export function useSupportWorkspace(scope: WorkspaceRequestScope | null | undefi
     if (!currentScope) return;
     const request = ++listRequest.current;
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       const result = await rest.supportConversations(currentScope, cursor);
       if (!mounted.current || request !== listRequest.current) return;
       setPage(previous => cursor ? { ...result, conversations: [...new Map(
         [...previous.conversations, ...result.conversations].map(item => [item.id, item])).values()] } : result);
     } catch (e) {
-      if (mounted.current && request === listRequest.current) setError(supportFailure(e, "Couldn’t load your chats. Try again."));
+      if (mounted.current && request === listRequest.current) setError({ action: "list", cursor, message: supportFailure(e, "Couldn’t load your chats.") });
     } finally { if (mounted.current && request === listRequest.current) setBusy(false); }
   }, [currentScope]);
   useEffect(() => {
@@ -60,7 +61,7 @@ export function useSupportWorkspace(scope: WorkspaceRequestScope | null | undefi
     setSelected(key);
     setBusy(false);
     setList(false);
-    setError("");
+    setError(null);
   }
 
   async function newChat() {
@@ -69,7 +70,7 @@ export function useSupportWorkspace(scope: WorkspaceRequestScope | null | undefi
     setStarting(true);
     listRequest.current++;
     setBusy(true);
-    setError("");
+    setError(null);
     createId.current ||= crypto.randomUUID();
     try {
       const result = await rest.createSupportConversation(currentScope, createId.current);
@@ -80,7 +81,7 @@ export function useSupportWorkspace(scope: WorkspaceRequestScope | null | undefi
       setSelected(result.conversationId);
       setList(false);
     } catch (e) {
-      if (mounted.current) setError(supportFailure(e, "Couldn’t start a new chat. Try again."));
+      if (mounted.current) setError({ action: "create", message: supportFailure(e, "Couldn’t start a new chat.") });
     } finally {
       creating.current = false;
       if (mounted.current) { setBusy(false); setStarting(false); }
@@ -88,9 +89,9 @@ export function useSupportWorkspace(scope: WorkspaceRequestScope | null | undefi
   }
   function showList(value: boolean) {
     if (creating.current) return;
-    setError("");
+    setError(null);
     setBusy(false);
     setList(value);
   }
-  return { thread, selected, list, setList: showList, page, busy, starting, error, select, newChat, loadList, retryCreate: !!createId.current };
+  return { thread, selected, list, setList: showList, page, busy, starting, error, select, newChat, loadList };
 }

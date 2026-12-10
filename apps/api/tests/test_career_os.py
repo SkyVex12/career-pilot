@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from copilot_api import tracker_pages
 from copilot_api.routes import practice
 from copilot_api.testing import Api, FakeCareerOs
 from copilot_api.tracker_pages import lookup_batches
@@ -1125,6 +1126,7 @@ async def test_panel_pages_load_independently_and_report_exact_totals(
         "rejected": 0,
     }
     assert [len(p["items"]) for p in panels.values()] == [2, 1, 2, 0]
+    assert await board_page(api, h, view="board", limit=2, progressive=True) == page
     cursor = panels["applied"]["next_cursor"]
     wrong_lane = await api.client.get(
         "/v1/career-os/applications",
@@ -1148,6 +1150,180 @@ async def test_panel_pages_load_independently_and_report_exact_totals(
         k: v["total"] for k, v in panels.items()
     }
     assert "items" in await board_page(api, h)
+
+
+async def test_card_board_loads_every_row_through_250_then_negotiates_larger_continuations(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    entries = fake.apps["u1"]
+    original = entries["app_acme_1"]
+    for index in range(249):
+        entry = copy.deepcopy(original)
+        ext = f"role_{index:03}"
+        entry["application"].update(id=ext, stage="applied")
+        entries[ext] = entry
+    params = {"view": "board", "limit": 25, "card_view": True, "complete_if_small": True}
+    fake.calls.clear()
+    small = await board_page(api, headers, **params)
+    assert small["complete_board"] is True
+    assert all(
+        p["next_cursor"] is None and p["total"] == len(p["items"]) for p in small["panels"].values()
+    )
+    assert {row["id"] for p in small["panels"].values() for row in p["items"]} == set(entries)
+    assert fake.calls == ["GET /applications"]
+
+    for override in (
+        {"q": original["application"]["company"]},
+        {"list_id": "applied"},
+        {"card_view": False},
+    ):
+        page = await board_page(api, headers, **(params | override))
+        assert "complete_board" not in page
+        assert len(page["panels"]["applied"]["items"]) == 25
+        assert "next_page_limit" not in page["panels"]["applied"]
+
+    extra = copy.deepcopy(original)
+    extra["application"].update(id="another", stage="applied")
+    entries["another"] = extra
+    large = await board_page(api, headers, **params)
+    assert "complete_board" not in large
+    lane = large["panels"]["applied"]
+    assert lane["total"] == 250
+    assert len(lane["items"]) == 25
+    assert lane["next_page_limit"] == 50
+    seen = [row["id"] for row in lane["items"]]
+    while cursor := lane["next_cursor"]:
+        following = await board_page(
+            api, headers, **(params | {"list_id": "applied", "limit": 50, "cursor": cursor})
+        )
+        lane = following["panels"]["applied"]
+        assert len(lane["items"]) == min(50, 250 - len(seen))
+        seen.extend(row["id"] for row in lane["items"])
+    assert seen == sorted(set(entries) - {"app_acme_1"}, reverse=True)
+
+    # Moving a saved role into Applied fills one slot on its first page. Its cursor must
+    # replay the original 25-row provider page to deliver the displaced last card.
+    saved = await pull(api, headers)
+    move = await api.client.patch(
+        "/v1/applications/" + saved["id"], headers=headers, json={"stage": "applied"}
+    )
+    assert move.status_code == 200
+    moved = (await board_page(api, headers, **params))["panels"]["applied"]
+    assert moved["total"] == 251
+    assert moved["items"][0]["id"] == "app_acme_1"
+    assert "next_page_limit" not in moved
+    resumed = await board_page(
+        api, headers, **(params | {"list_id": "applied", "cursor": moved["next_cursor"]})
+    )
+    assert [row["id"] for row in resumed["panels"]["applied"]["items"]] == seen[24:49]
+
+
+@pytest.mark.parametrize("malformed", ["total", "cursor", "duplicate", "oversized"])
+async def test_incomplete_or_oversized_snapshot_is_rejected(
+    api: Api,
+    fake: FakeCareerOs,
+    monkeypatch: pytest.MonkeyPatch,
+    malformed: str,
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    client = api.svc.career_os
+    assert client is not None
+    board = client.board
+
+    async def corrupt(token: str, params: dict[str, str]) -> dict[str, Any]:
+        page = await board(token, params)
+        lane = page["panels"]["interview"]
+        if malformed == "total":
+            lane["total"] += 1
+        elif malformed == "cursor":
+            lane["next_cursor"] = "next"
+        elif malformed == "duplicate":
+            lane["items"] *= 2
+            lane["total"] = 2
+        else:
+            sample = lane["items"][0]
+            for stage in ("offer", "applied"):
+                items = [dict(sample, id=f"{stage}_{i}", board_list_id=stage) for i in range(125)]
+                page["panels"][stage] = {"total": 125, "items": items, "next_cursor": None}
+        return page
+
+    monkeypatch.setattr(client, "board", corrupt)
+    response = await api.client.get(
+        "/v1/career-os/applications",
+        headers=headers,
+        params={"view": "board", "card_view": "true", "complete_if_small": "true"},
+    )
+    assert response.status_code == 502
+
+
+async def test_flat_seed_cancels_its_speculative_catalog_read(
+    api: Api, fake: FakeCareerOs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    fake.supports_board_pages = False
+    client = api.svc.career_os
+    assert client is not None
+    board = client.board
+    catalog_inputs = tracker_pages.catalog_inputs
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def delayed_catalog(*_args: Any) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def after_catalog_started(token: str, params: dict[str, str]) -> dict[str, Any]:
+        await started.wait()
+        return await board(token, params)
+
+    monkeypatch.setattr(tracker_pages, "catalog_inputs", delayed_catalog)
+    monkeypatch.setattr(client, "board", after_catalog_started)
+    async with asyncio.timeout(3):
+        seed = await board_page(api, headers, view="board", card_view=True, progressive=True)
+    assert seed["items"][0]["id"] == "app_acme_1"
+    assert stopped.is_set()
+
+    # Older clients that need exact counts can use the concurrent catalog read.
+    counted_catalog = AsyncMock(wraps=catalog_inputs)
+    monkeypatch.setattr(tracker_pages, "catalog_inputs", counted_catalog)
+    panels = await board_page(api, headers, view="board", card_view=True)
+    assert panels["panels"]["interview"]["total"] == 1
+    counted_catalog.assert_awaited_once()
+
+
+async def test_board_uses_returned_sources_and_verifies_content_when_opened(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, headers = api.user()
+    await connect(api, fake, headers)
+    app = await pull(api, headers)
+    source = "app_acme_1"
+    fake.calls.clear()
+    page = await board_page(api, headers, view="board", card_view=True)
+    [row] = [
+        row for lane in page["panels"].values() for row in lane["items"] if row["id"] == source
+    ]
+    assert page["linked_local_ids"] == [app["id"]]
+    assert row["pulled"]["changed"] is None
+    assert row["resume"] == "tailored"
+    assert fake.calls == ["GET /applications"]
+
+    # The traditional board and explicit material status still compare full hashes.
+    full = await board_page(api, headers, view="board")
+    [saved] = [
+        row for lane in full["panels"].values() for row in lane["items"] if row["id"] == source
+    ]
+    assert saved["pulled"]["changed"] is False
+    fake.apps["u1"][source]["job_description"]["text"] = "Updated role responsibilities"
+    status = await api.client.get(f"/v1/career-os/applications/{source}/status", headers=headers)
+    assert status.status_code == 200
+    assert status.json()["changed"] is True
 
 
 async def test_board_reconciles_old_managed_moves_native_roles_and_search(
@@ -1193,6 +1369,14 @@ async def test_board_reconciles_old_managed_moves_native_roles_and_search(
     assert delegated["linked_local_ids"] == [app["id"]]
     assert delegated["panels"]["list_applied"]["total"] == 1
     assert delegated["panels"]["list_interview"]["total"] == 5
+    complete = await board_page(
+        api, selected, view="board", card_view=True, complete_if_small=True, limit=1
+    )
+    assert complete["complete_board"]
+    assert complete["linked_local_ids"] == [app["id"]]
+    assert complete["panels"]["list_screen"]["items"][0]["id"] == "app_other_1"
+    assert complete["panels"]["list_applied"] == {"items": [], "total": 1, "next_cursor": None}
+    assert len(complete["panels"]["list_interview"]["items"]) == 5
     renamed = await board_page(api, selected, view="board", q="Renamed")
     assert renamed["panels"]["list_screen"]["total"] == 1
     assert sum(p["total"] for p in renamed["panels"].values()) == 1
@@ -1203,7 +1387,16 @@ async def test_board_reconciles_old_managed_moves_native_roles_and_search(
     orphan = await board_page(api, selected, view="board")
     assert orphan["linked_local_ids"] == []
     assert orphan["panels"]["list_screen"] == {"total": 1, "items": [], "next_cursor": None}
-    assert (await board_page(api, admin, view="board"))["panels"]["list_screen"]["total"] == 0
+    fake.calls.clear()
+    complete_orphan = await board_page(
+        api, selected, view="board", card_view=True, complete_if_small=True
+    )
+    assert complete_orphan["linked_local_ids"] == []
+    assert complete_orphan["panels"]["list_screen"] == orphan["panels"]["list_screen"]
+    assert fake.calls == ["GET /applications"]
+    assert (await board_page(api, admin, view="board", card_view=True))["panels"]["list_screen"][
+        "total"
+    ] == 0
     fake.admin_users["a1"] = ["u1"]
     denied = await api.client.get(
         "/v1/career-os/applications", headers=selected, params={"view": "board"}
@@ -1495,6 +1688,12 @@ async def test_original_numeric_provider_finds_exact_counts_without_scanning_row
         json={"company": "Local", "role": "Staff", "stage": "applied", "jd_text": "Example"},
     )
     assert new_role.status_code == 201, new_role.text
+    seed = await board_page(api, h, view="board", limit=12, progressive=True)
+    assert [item["id"] for item in seed["items"]] == [f"applied_{i}" for i in range(12)]
+    assert seed["next_cursor"] == "12"
+    assert seed["board"] is None
+    assert received == [12]
+    received.clear()
     first = await board_page(api, h, view="board", limit=12)
     assert {key: lane["total"] for key, lane in first["panels"].items()} == {
         **totals,
@@ -1526,6 +1725,36 @@ async def test_original_numeric_provider_finds_exact_counts_without_scanning_row
         == "HubRuby count budget reached. Retry background counts in 60 seconds."
     )
     assert len(received) - before <= 36
+
+
+async def test_progressive_flat_board_preserves_workspace_edits_and_live_grants(
+    api: Api, fake: FakeCareerOs
+) -> None:
+    _, admin = api.user()
+    await connect(api, fake, admin, "a1")
+    board = board_for(fake, "a1")
+    fake.board_lists["a1", "app_other_1"] = "list_screen"
+    local = await pull(api, admin, "app_other_1")
+    selected = {**admin, "x-copilot-profile": local["profile_id"]}
+    updated = await api.client.patch(
+        "/v1/applications/" + local["id"], headers=selected, json={"company": "Local edit"}
+    )
+    assert updated.status_code == 200, updated.text
+    fake.supports_board_pages = False
+    fake.calls.clear()
+    params = {"view": "board", "progressive": "true"}
+    seed = await board_page(api, selected, **params)
+    assert fake.calls == ["GET /applications"]
+    assert seed["board"] == board
+    assert [item["id"] for item in seed["items"]] == ["app_other_1"]
+    row = seed["items"][0]
+    assert row["user"]["id"] == "u2"
+    assert row["board_list_id"] == "list_screen"
+    assert row["pulled"]["application_id"] == local["id"]
+    assert row["pulled"]["tracker"]["company"] == "Local edit"
+    fake.admin_users["a1"] = ["u1"]
+    denied = await api.client.get("/v1/career-os/applications", headers=selected, params=params)
+    assert denied.status_code == 404
 
 
 async def test_legacy_offsets_decline_ambiguous_or_custom_source_counts(
@@ -1657,7 +1886,7 @@ async def test_lookup_batches_share_latency_and_remain_within_encoded_url_limit(
     batches: list[list[str]] = []
 
     async def lookup(
-        _token: str, ids: list[str], owner: str | None, q: str | None
+        _token: str, ids: list[str], owner: str | None, q: str | None, *, card_view: bool = False
     ) -> dict[str, Any]:
         nonlocal active, peak
         assert (owner, q) == ("owner", "role")

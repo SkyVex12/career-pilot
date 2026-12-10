@@ -102,17 +102,24 @@ def client_of(svc: Services) -> CareerOsClient:
     return svc.career_os
 
 
-async def token_of(svc: Services, conn: Conn, uid: UUID) -> str:
-    row = await conn.fetchrow(
-        "select token_enc, key_version, status, hub_link_id "
+async def integration_row(conn: Conn) -> Any:
+    return await conn.fetchrow(
+        "select token_enc, key_version, status, hub_link_id, external_id, external_kind "
         "from app.integrations where provider = $1",
         PROVIDER,
     )
+
+
+async def active_token(svc: Services, conn: Conn, uid: UUID, row: Any) -> str:
     if row is None:
         raise HTTPException(409, "HubRuby is not connected")
     if row["status"] != "active":
         raise HTTPException(409, "HubRuby no longer accepts this link; connect again")
     return await links.open_active_link(svc.crypto, conn, uid, row)
+
+
+async def token_of(svc: Services, conn: Conn, uid: UUID) -> str:
+    return await active_token(svc, conn, uid, await integration_row(conn))
 
 
 async def require_same_link(svc: Services, account: Principal, token: str) -> None:
@@ -328,30 +335,43 @@ class Homes:
         self.self_id = linked_id if kind == "user" else None
         self.by_cos: dict[str, Principal] = {}
         self.cos_of: dict[UUID, str] = {}
+        self.checked_owners: set[str] = set()
+        self.mapped_owners: set[str] | None = None
 
     @classmethod
     async def load(
-        cls, svc: Services, account: Principal, selected: Principal | None, owner: str | None = None
+        cls,
+        svc: Services,
+        account: Principal,
+        selected: Principal | None,
+        owner: str | None = None,
+        *,
+        link_row: Any = None,
     ) -> "Homes":
-        async with svc.tx(account) as conn:
-            row = await conn.fetchrow(
-                "select status, external_id, external_kind from app.integrations"
-                " where provider = $1",
-                PROVIDER,
-            )
+        row = link_row
+        if row is None:
+            async with svc.tx(account) as conn:
+                row = await integration_row(conn)
         linked_id = None if row is None else cast(str | None, row["external_id"])
         homes = cls(svc, account, linked_id, await kind_of(svc, account, row))
-        if homes.self_id:
+        selected_id = selected.user_id if selected and selected.user_id != account.user_id else None
+        owners: set[str] = {owner} if owner else set()
+        if homes.self_id and row is not None and row["external_kind"] == "user":
+            owners.add(homes.self_id)
+        # A normal read can use an active membership directly. Only first-use or older
+        # links need to take the provisioning lock and resolve the newly created workspace.
+        await homes.include(owners, selected_id)
+        if homes.self_id and homes.self_id not in homes.by_cos:
             await profiles.claim_me(svc.pool, account, homes.self_id)
             me = await profiles.me_of(svc.pool, account)
             homes.by_cos[homes.self_id] = me
             homes.cos_of[me.user_id] = homes.self_id
-        selected_id = selected.user_id if selected and selected.user_id != account.user_id else None
-        await homes.include({owner} if owner else set(), selected_id)
         return homes
 
     async def include(self, owners: set[str], workspace: UUID | None = None) -> None:
-        owners = owners.difference(self.by_cos)
+        owners = owners.difference(self.checked_owners, self.by_cos)
+        if self.mapped_owners is not None:
+            owners.intersection_update(self.mapped_owners)
         if not owners and (workspace is None or workspace in self.cos_of):
             return
         async with self.svc.tx(self.account) as conn:
@@ -361,6 +381,7 @@ class Homes:
                 list(owners),
                 workspace,
             )
+        self.checked_owners.update(owners)
         for row in rows:
             owner = row["career_os_user_id"]
             if owner:
@@ -411,6 +432,9 @@ async def search(
     include_board: bool = False,
     view: Literal["board"] | None = None,
     list_id: str | None = Query(default=None, pattern=COS_ID),
+    progressive: bool = False,
+    card_view: bool = False,
+    complete_if_small: bool = False,
 ) -> dict[str, Any]:
     """The Career-OS applications the link reads (company, role, stage, whose), each marked
     with whether it was pulled here and whether it changed in Career-OS since. Switched to a
@@ -418,15 +442,29 @@ async def search(
     narrows to one Career-OS user."""
     client = client_of(svc)
     async with svc.tx(account) as conn:
-        token = await token_of(svc, conn, account.user_id)
-    homes = await Homes.load(svc, account, user)
+        row = await integration_row(conn)
+        token = await active_token(svc, conn, account.user_id, row)
+    homes = await Homes.load(svc, account, user, link_row=row)
     user_id = homes.scoped_owner(user, user_id)
     if view == "board":
         from copilot_api.tracker_pages import grouped
 
-        if stage or (limit is not None and limit > 25):
-            raise HTTPException(422, "Board pages accept a list and a limit of at most 25")
-        return await grouped(svc, homes, user, token, user_id, q, list_id, cursor, limit or 12)
+        if stage or (limit is not None and limit > 25 and not (card_view and list_id and cursor)):
+            raise HTTPException(422, "Board pages above 25 cards require a card continuation")
+        return await grouped(
+            svc,
+            homes,
+            user,
+            token,
+            user_id,
+            q,
+            list_id,
+            cursor,
+            limit or 12,
+            progressive=progressive,
+            card_view=card_view,
+            complete_if_small=complete_if_small,
+        )
     if list_id:
         raise HTTPException(422, "A list requires the board view")
     limit = limit or 25
@@ -439,15 +477,26 @@ async def search(
         found = await client.search(token, params)
     except CareerOsError as e:
         raise await remote_failed(svc, account, e, token) from e
+    return await flat_summary_page(svc, homes, token, user_id, found, include_board)
+
+
+async def flat_summary_page(
+    svc: Services,
+    homes: Homes,
+    token: str,
+    owner: str | None,
+    found: dict[str, Any],
+    include_board: bool,
+) -> dict[str, Any]:
+    """Enrich this authorized provider page with the matching saved rows from each workspace."""
     board = TrackerBoard.from_provider(found.get("board")) if include_board else None
     list_ids: set[str] = {entry.id for entry in board.lists} if board else set()
     raws = [obj(e) for e in cast(list[object], found.get("items") or [])]
     if any(
-        not obj(r.get("user")).get("id") or (user_id and obj(r.get("user")).get("id") != user_id)
+        not obj(r.get("user")).get("id") or (owner and obj(r.get("user")).get("id") != owner)
         for r in raws
     ):
         raise HTTPException(502, "HubRuby returned an application outside the requested owner")
-    await require_same_link(svc, account, token)
     # Inspect only linked records on this page, in their owning workspaces.
     await homes.include({str(obj(r.get("user"))["id"]) for r in raws})
     page_ids = [str(raw.get("id")) for raw in raws]
@@ -474,6 +523,7 @@ async def search(
     result = {"items": items, "next_cursor": found.get("next_cursor")}
     if include_board:
         result["board"] = board.model_dump() if board else None
+    await require_same_link(svc, homes.account, token)
     return result
 
 
@@ -484,6 +534,8 @@ def summary_out(
     board: TrackerBoard | None,
     list_ids: set[str],
     include_board: bool = True,
+    *,
+    card_view: bool = False,
 ) -> dict[str, Any]:
     item: dict[str, Any] = {k: raw.get(k) for k in (
         "id", "company", "role", "stage", "source_site", "url", "created_at", "updated_at",
@@ -512,11 +564,15 @@ def summary_out(
                 and placement["list_id"] in list_ids
             )
             tracker["tracker_placement"] = placement if valid else None
+        changed = (
+            None
+            if card_view and "content_hash" not in raw
+            else here["career_os_hash"] != raw.get("content_hash")
+        )
         item["pulled"] = {
             "application_id": str(here["id"]),
             "pulled_at": here["pulled_at"].isoformat() if here["pulled_at"] else None,
-            "changed": here["career_os_hash"] != raw.get("content_hash")
-            or bool(obj(here["baseline"]).get("resume_pending")),
+            "changed": True if obj(here["baseline"]).get("resume_pending") else changed,
             "tracker": tracker,
         }
     return item
