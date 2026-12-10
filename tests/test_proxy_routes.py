@@ -57,3 +57,16 @@ def test_work_connector_collection_and_descendants_keep_unbuffered_forwarding():
         "proxy_pass http://api;",
     ):
         assert directive in location[2]
+
+
+def test_only_project_question_submission_accepts_a_full_meeting_discussion():
+    proxy = Path(__file__).resolve().parents[1] / "docker/proxy"
+    assert "client_max_body_size 1m;" in (proxy / "nginx.conf").read_text()
+    snippet = (proxy / "coruby-project-delivery.conf").read_text()
+    routes = re.findall(r"location\s+~\s+(\S+)\s*\{([^{}]+)\}", snippet)
+    larger = [path for path, block in routes if "client_max_body_size 8m;" in block]
+    assert len(larger) == 1
+    path = "/v1/work-connectors/eb61ac49-8cf8-4c47-9c4a-cfeebe761234/questions"
+    assert re.fullmatch(larger[0], path)
+    for other in (path + "/poll", "/v1/work-connectors/device/poll", "/v1/work-connectors"):
+        assert not re.fullmatch(larger[0], other)

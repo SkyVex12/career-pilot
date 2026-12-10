@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
@@ -13,7 +14,14 @@ from uuid import UUID, uuid4
 
 import asyncpg
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from copilot_api import work_connector_wake as wake
 from copilot_api.deps import AccountDep, Services, SvcDep, require_link
@@ -114,9 +122,26 @@ class Question(Settings):
     delivery: Literal["memory"] | None = None
     history: list[PriorExchange] = Field(default_factory=list[PriorExchange], max_length=3)
     context_summary: str | None = Field(default=None, min_length=1, max_length=2400)
+    meeting_context: (
+        Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=512_000)]
+        | None
+    ) = None
     id: UUID
     question: str = Field(min_length=1, max_length=4000)
     parent_id: UUID | None = None
+
+    @field_validator("meeting_context", mode="before")
+    @classmethod
+    def private_meeting_context(cls, value: object) -> object:
+        # Ordinary validation errors include the offending input in the response.
+        if value is not None and (
+            not isinstance(value, str)
+            or len(value) > 512_000
+            or not value.strip()
+            or re.search(r"[\ud800-\udfff]", value) is not None
+        ):
+            raise HTTPException(422, "Meeting context must contain 1 to 512,000 characters.")
+        return value
 
 
 TokenCount = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
@@ -587,6 +612,10 @@ async def enqueue(
         )
         record_key = f"{connector_id}:{body.id}:question"
         memory = body.delivery == "memory"
+        if body.meeting_context is not None and (not memory or answer_mode == "standalone"):
+            raise HTTPException(
+                422, "Meeting context requires private delivery of a live question."
+            )
         if (body.history or body.context_summary is not None) and (
             not memory or body.parent_id is None
         ):
@@ -606,6 +635,8 @@ async def enqueue(
             # Meeting is the historical default. An old client's retry has identical bytes.
             if answer_mode != "meeting":
                 envelope["answer_mode"] = answer_mode
+            if body.meeting_context is not None:
+                envelope["meeting_context"] = body.meeting_context
             payload = json.dumps(envelope, ensure_ascii=False)
         if existing:
             if (existing["question_key_version"] == MEMORY_VERSION) != memory or (
@@ -826,19 +857,24 @@ async def poll(
     authorization: Bearer = None,
     body: Capabilities | None = None,
     wait: bool = False,
+    accepts_meeting_context: bool = False,
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     caps = body or Capabilities()
     channel = wake.key(connector_id)
-    job, since = await claim(svc, connector_id, authorization, caps, channel if wait else None)
+    job, since, changed = await claim(
+        svc, connector_id, authorization, caps, channel if wait else None, accepts_meeting_context
+    )
     waited = False
     if job is None and since is not None:
         # Release the row lock and database connection while the laptop is idle.
         waited = await wake.wait(svc.valkey, channel, since)
         # Recheck after timeouts for legacy writers, revoked devices and expired leases.
-        job, _ = await claim(svc, connector_id, authorization, caps, None)
-    if job is not None:
-        await wake.notify(svc.valkey, wake.key(connector_id, job["id"]))
+        job, _, changed = await claim(
+            svc, connector_id, authorization, caps, None, accepts_meeting_context
+        )
+    if changed is not None:
+        await wake.notify(svc.valkey, wake.key(connector_id, changed))
     protocol = {"accepts_usage": True} if caps.supports_streaming else {}
     return {"job": job, **protocol, **({"wait_supported": waited} if wait else {})}
 
@@ -849,7 +885,8 @@ async def claim(
     authorization: str | None,
     caps: Capabilities,
     channel: str | None,
-) -> tuple[dict[str, Any] | None, str | None]:
+    accepts_meeting_context: bool,
+) -> tuple[dict[str, Any] | None, str | None, UUID | None]:
     async with device_tx(svc, connector_id, authorization) as (conn, uid, agent):
         if caps.agents is not None:
             inventory = caps.inventory()
@@ -894,7 +931,7 @@ async def claim(
             caps.supports_streaming,
         )
         if agent == "acp" and not caps.supports_streaming and caps.agents is None:
-            return None, None
+            return None, None, None
         # Only an authenticated device may block on this channel. Read the cursor before
         # looking for work under the same lock used by enqueue, closing the missed-wake race.
         since = await wake.cursor(svc.valkey, channel) if channel is not None else None
@@ -924,7 +961,7 @@ async def claim(
             caps.agents is not None,
         )
         if row is None:
-            return None, since
+            return None, since, None
         record_key = f"{connector_id}:{row['id']}:question"
         try:
             text = await unseal(
@@ -937,9 +974,29 @@ async def claim(
                 connector_id,
                 row["id"],
             )
-            return None, None
+            return None, None, row["id"]
         memory = row["question_key_version"] == MEMORY_VERSION
         envelope = json.loads(text) if memory or row["question_envelope"] else None
+        if envelope and "meeting_context" in envelope and not accepts_meeting_context:
+            # An old host would ignore the discussion and answer the bare question.
+            encrypted, version = await seal(
+                svc,
+                conn,
+                uid,
+                f"{connector_id}:{row['id']}:result",
+                "Update CoRuby on the project computer to use the meeting discussion, then retry.",
+                memory=True,
+            )
+            await conn.execute(
+                """update app.work_connector_questions
+                   set status='failed',result_enc=$3,result_key_version=$4
+                   where connector_id=$1 and id=$2""",
+                connector_id,
+                row["id"],
+                encrypted,
+                version,
+            )
+            return None, None, row["id"]
         job = {
             "id": row["id"],
             "question": envelope["question"] if envelope else text,
@@ -950,6 +1007,8 @@ async def claim(
             job["accepts_approvals"] = True
         if envelope and "answer_mode" in envelope:
             job["answer_mode"] = envelope["answer_mode"]
+        if envelope and "meeting_context" in envelope:
+            job["meeting_context"] = envelope["meeting_context"]
         if supports_history:
             job.update(
                 model=row["model"],
@@ -960,7 +1019,7 @@ async def claim(
             )
             if envelope and "context_summary" in envelope:
                 job["context_summary"] = envelope["context_summary"]
-        return job, None
+        return job, None, row["id"]
 
 
 async def approval_labels(svc: Services, conn: Conn, uid: UUID, row: asyncpg.Record) -> list[str]:

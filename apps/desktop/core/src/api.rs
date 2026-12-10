@@ -229,6 +229,16 @@ impl ApiClient {
     pub async fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
         let response = self.response(method, path, body, "*/*").await?;
         let status = response.status();
+        // An older relay reflects unknown fields, including the full transcript, in its
+        // FastAPI validation errors. Drop that response before it can reach IPC or diagnostics.
+        if status == StatusCode::UNPROCESSABLE_ENTITY
+            && body.is_some_and(|b| b.get("meeting_context").is_some())
+        {
+            return Err(ApiError::Status {
+                status: status.as_u16(),
+                detail: "The project relay could not accept the meeting discussion.".into(),
+            });
+        }
         let text = response.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         parse_response(status, &text)
     }
@@ -587,6 +597,38 @@ mod tests {
         assert_eq!(parse_response(StatusCode::UNAUTHORIZED, "{}").unwrap_err(), ApiError::Unauthorized);
         let e = parse_response(StatusCode::BAD_GATEWAY, "upstream down").unwrap_err();
         assert_eq!(e.detail(), "upstream down");
+    }
+
+    #[tokio::test]
+    async fn an_older_relay_cannot_echo_a_live_transcript_into_diagnostics() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let api = ApiClient::new(&url, Arc::new(crate::auth::StaticTokens::one("fixture"))).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 2048];
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            let validation =
+                r#"{"detail":[{"loc":["body","meeting_context"],"input":"Private meeting fixture"}]}"#;
+            let response = format!(
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{validation}",
+                validation.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let error = api
+            .request(
+                Method::POST,
+                "/work-connectors/id/questions",
+                Some(&serde_json::json!({"meeting_context":"Private meeting fixture"})),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), Some(422));
+        assert!(!error.to_string().contains("Private meeting fixture"));
+        server.await.unwrap();
     }
 
     #[test]

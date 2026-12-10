@@ -520,6 +520,8 @@ class Session:
         if cls is models.QuestionDetected:
             if q is not None:
                 q.exposed = True
+                if not q.forced:
+                    fields.setdefault("requires_project_context", q.requires_project_context)
             fields.setdefault(
                 "answer_strategy",
                 (
@@ -1320,6 +1322,7 @@ class Session:
             depth=detection.depth,
         )
         self._remember_automatic(q.qid, original, t0=t0)
+        self._project_source(q, detection)
         self.emit(
             models.QuestionDetected,
             question_id=q.qid,
@@ -1328,6 +1331,7 @@ class Session:
             confidence=q.confidence,
             speculative=speculative,
             answer_strategy=self.answers.strategy(q),
+            requires_project_context=q.requires_project_context,
         )
         self.answers.add(q)
         return q.qid
@@ -1349,6 +1353,9 @@ class Session:
     ) -> None:
         self._remember_automatic(qid, text)
         text = self._continued(text)
+        current = self.answers.questions.get(qid)
+        if current is not None and normalize_question(current.text) != normalize_question(text):
+            current.requires_project_context = None
         self.answers.confirm(qid, text, turn_end_ms, final_ms)
         # Paired with what the user says after the question's own words, which may already
         # have started by the time the turn is confirmed.
@@ -1458,6 +1465,7 @@ class Session:
         q.depth = detection.depth
         q.speculative = speculative and not q.confirmed
         q.detected_at = datetime.now(UTC)
+        self._project_source(q, detection)
         q = self.answers.reconcile_strategy(q)
         self.emit(
             models.QuestionDetected,
@@ -1484,6 +1492,7 @@ class Session:
         q = self.answers.questions.get(qid)
         if q is not None:
             q.qtype = detection.qtype
+            self._project_source(q, detection)
             if detection.latency_ms:
                 q.detector_ms = detection.latency_ms
             if detection.decided_ms is not None:
@@ -1492,6 +1501,46 @@ class Session:
                 q.depth = detection.depth
             q.first_shown = True
             self.answers.reconcile_strategy(q)
+
+    def _project_source(self, q: Question, detection: Detection) -> None:
+        if q.forced:
+            return
+        q.requires_project_context = detection.requires_project_context
+        if detection.pending_source is None:
+            return
+        # The speaker addressed the participant by name. Its quick reply can start before
+        # classification. Deliver late routing metadata only for this unchanged, live card.
+        qid, words = q.qid, normalize_question(q.text)
+
+        def settled(future: asyncio.Future[Detection]) -> None:
+            if future.cancelled() or future.exception() is not None or self.ending:
+                return
+            result = future.result()
+            current = self.answers.questions.get(qid)
+            if (
+                current is None
+                or current.forced
+                or current.cancelled
+                or current.discarded
+                or current.superseded
+                or current.requires_project_context is not None
+                or normalize_question(current.text) != words
+                or not result.fires()
+                or result.requires_project_context is None
+            ):
+                return
+            current.requires_project_context = result.requires_project_context
+            if current.confirmed and current.requires_project_context:
+                self.emit(
+                    models.QuestionDetected,
+                    question_id=qid,
+                    text=current.text,
+                    question_type=current.qtype,
+                    confidence=current.confidence,
+                    speculative=False,
+                )
+
+        detection.pending_source.add_done_callback(settled)
 
     # STT callbacks.
 

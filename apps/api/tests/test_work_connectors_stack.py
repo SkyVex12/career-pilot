@@ -1,6 +1,7 @@
 """The two laptops communicate through the product API and a disposable migrated database."""
 
 import asyncio
+import json
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -615,6 +616,94 @@ async def test_compact_context_requires_memory_delivery_and_an_owned_completed_p
         "select exists(select 1 from app.work_connector_questions where id=$1)",
         UUID(followup["id"]),
     )
+
+
+async def test_live_discussion_is_private_question_input_and_does_not_enter_history(api: Api):
+    _, owner = api.user("live-project-context")
+    path, device = await enroll(api, owner, "Project", **CAPABILITIES)
+    ident = uuid4()
+    queue = path + "/questions"
+    url = f"{queue}/{ident}"
+    opening = "  You: Quill is our migration.\nTeammate: Contingency 是 "
+    context = opening + "🟢" * (512_000 - len(opening) - 1) + "\n"
+    body = {
+        "id": str(ident),
+        "question": "Is it ready?",
+        "meeting_context": context,
+        "delivery": "memory",
+    }
+    for mode, invalid in [
+        ("standalone", body),
+        ("meeting", {k: v for k, v in body.items() if k != "delivery"}),
+        ("meeting", body | {"meeting_context": "  "}),
+        ("meeting", body | {"meeting_context": "Private detail " * 40_000}),
+    ]:
+        rejected = await api.client.post(
+            queue, headers=owner, params={"answer_mode": mode}, json=invalid
+        )
+        assert rejected.status_code == 422
+        assert "Quill" not in rejected.text
+        assert "Private detail" not in rejected.text
+    invalid_unicode = await api.client.post(
+        queue,
+        headers=owner | {"Content-Type": "application/json"},
+        content=json.dumps(body | {"meeting_context": "Private detail \ud800"}),
+    )
+    assert invalid_unicode.status_code == 422
+    assert "Private detail" not in invalid_unicode.text
+    posted = await api.client.post(queue, headers=owner, json=body)
+    assert posted.status_code == 202
+    assert "Quill" not in posted.text
+    assert (await api.client.post(queue, headers=owner, json=body)).json() == posted.json()
+    changed = await api.client.post(queue, headers=owner, json=body | {"meeting_context": "Other"})
+    assert changed.status_code == 409
+    stored = await api.admin.fetchrow(
+        "select question_enc,question_key_version from app.work_connector_questions where id=$1",
+        ident,
+    )
+    assert stored is not None
+    assert stored["question_key_version"] == 0
+    assert len(stored["question_enc"]) == 24
+    job = (
+        await api.client.post(
+            path + "/poll?accepts_meeting_context=true", headers=device, json=CAPABILITIES
+        )
+    ).json()["job"]
+    assert job["question"] == "Is it ready?"
+    assert job["meeting_context"] == context
+    assert job["history"] == []
+    done = await api.client.post(
+        url + "/complete", headers=device, json={"lease_token": job["lease_token"], "answer": "Yes"}
+    )
+    assert done.status_code == 204
+    assert "Quill" not in (await api.client.get(url, headers=owner)).text
+    # Even a legacy client that requests server-built ancestry gets only the visible exchange.
+    follow = {"id": str(uuid4()), "parent_id": str(ident), "question": "What next?"}
+    assert (await api.client.post(queue, headers=owner, json=follow)).status_code == 202
+    job = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()["job"]
+    assert "meeting_context" not in job
+    assert job["history"] == [{"question": "Is it ready?", "answer": "Yes"}]
+
+
+async def test_legacy_host_reports_its_context_limitation_and_can_claim_the_next_question(api: Api):
+    _, owner = api.user("legacy-project-context")
+    path, device = await enroll(api, owner, "Old computer", **CAPABILITIES)
+    ident = str(uuid4())
+    queue = path + "/questions"
+    question = {"id": ident, "question": "Is it ready?", "meeting_context": "Private discussion."}
+    assert (
+        await api.client.post(queue, headers=owner, json=question | {"delivery": "memory"})
+    ).status_code == 202
+    refused = await api.client.post(path + "/poll?wait=true", headers=device, json=CAPABILITIES)
+    assert refused.json()["job"] is None
+    assert "Private discussion" not in refused.text
+    view = (await api.client.get(f"{queue}/{ident}", headers=owner)).json()
+    assert view["status"] == "failed"
+    assert "Update CoRuby on the project computer" in view["error"]
+    next_question = {"question": "Describe this project.", "id": str(uuid4())}
+    assert (await api.client.post(queue, headers=owner, json=next_question)).status_code == 202
+    job = (await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)).json()["job"]
+    assert job["question"] == next_question["question"]
 
 
 async def test_private_delivery_refuses_a_persistent_store(api: Api, monkeypatch):

@@ -32,10 +32,28 @@ afterEach(() => {
 });
 
 describe("work laptop connection", () => {
+  it("hides a rejected meeting payload from the error card and preserves the original error for a plain question", async () => {
+    const { createWorkQuestion } = await vi.importActual<typeof transport>("../src/workConnector");
+    const discussion = "Participant: Unannounced customer rollout.";
+    const plainError = "Invalid question ID (HTTP 422)";
+    ipc.api("POST", /^\/work-connectors\/laptop\/questions$/, (_path, body) => {
+      if ((body as transport.WorkQuestionOptions).meeting_context) {
+        throw "Unexpected meeting_context field: " + discussion + " (HTTP 422)";
+      }
+      throw plainError;
+    });
+    const attempt = createWorkQuestion(connector.id, "question", "When is the rollout?", "owner",
+      { answer_mode: "meeting", meeting_context: discussion });
+    await expect(attempt).rejects.toThrow(/could not accept the meeting discussion/i);
+    await expect(attempt).rejects.not.toThrow(discussion);
+    expect(ipc.apiCalls("POST")).toHaveLength(1);
+    await expect(createWorkQuestion(connector.id, "plain", "What is pending?", "owner")).rejects.toBe(plainError);
+  });
+
   it("keeps the overlay heading and project picker on one row while resizing the editor and preserving the draft", async () => {
     ipc.handle("get_settings", () => settingsView({ account_scope: "19", ready: true }));
     vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "Done", error: null }));
-    const props = { questions: [], open: true, onClose: vi.fn() };
+    const props = { open: true, onClose: vi.fn() };
     const page = render(<WorkLaptopPanel {...props} />);
     const selector = await screen.findByLabelText("Work laptop and project");
     expect(screen.queryByRole("separator")).toBeNull();
@@ -277,7 +295,7 @@ describe("work laptop connection", () => {
     ipc.handle("get_settings", () => current);
     vi.mocked(transport.listWorkConnectors).mockImplementation(async owner => [{ ...connector, id: owner === "19" ? "a" : "b" }]);
     vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "completed", answer: "Okay", error: null }));
-    const props = { questions: [], overlay: true, open: true, onClose: vi.fn() };
+    const props = { overlay: true, open: true, onClose: vi.fn() };
     const page = render(<WorkLaptopPanel {...props} />);
     const selector = await screen.findByRole("combobox", { name: "Work laptop and project" });
     fireEvent.click(selector);
@@ -356,14 +374,16 @@ describe("work laptop connection", () => {
     vi.mocked(transport.createWorkQuestion).mockImplementation(async (_connectorId, id) => ({ id, status: "queued", answer: null, error: null }));
     vi.mocked(transport.getWorkQuestion).mockImplementation(async (_connectorId, id) => ({ id, status: "completed", answer: "The migration finished.", error: null }));
     const old = { id: "old", question: "What did we discuss before pairing?" };
-    const current = { id: "next", question: "Did the migration finish?" };
-    const queued = { id: "second", question: "When will it ship?" };
+    const current = { id: "next", question: "Did the migration finish?", requiresProjectContext: true };
+    const queued = { id: "second", question: "When will it ship?", requiresProjectContext: true };
     const page = render(<WorkConnectorAsk candidates={[old]} accountScope="local/account" />);
     fireEvent.change(await screen.findByLabelText("Work laptop and project"), { target: { value: "laptop" } });
     fireEvent.click(screen.getByRole("checkbox"));
     expect(transport.createWorkQuestion).not.toHaveBeenCalled();
     vi.useFakeTimers();
-    await act(async () => { page.rerender(<WorkConnectorAsk candidates={[old, current, queued]} accountScope="local/account" />); });
+    page.rerender(<WorkConnectorAsk candidates={[old, { ...current, requiresProjectContext: undefined }]} accountScope="local/account" />);
+    expect(transport.createWorkQuestion).not.toHaveBeenCalled();
+    await act(async () => { page.rerender(<WorkConnectorAsk candidates={[{ ...old, requiresProjectContext: true }, current, queued]} accountScope="local/account" />); });
     expect(transport.createWorkQuestion).toHaveBeenCalledTimes(2);
     expect(vi.mocked(transport.createWorkQuestion).mock.calls.map(args => args[2]).sort()).toEqual([current.question, queued.question].sort());
     expect(vi.mocked(transport.createWorkQuestion).mock.calls.every(args => args[3] === "local/account")).toBe(true);

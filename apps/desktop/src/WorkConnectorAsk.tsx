@@ -13,6 +13,7 @@ import { ProjectChatDelivery, ProjectChatTurn } from "./ProjectChatTurn";
 import { ProjectChatApproval } from "./ProjectChatApproval";
 import { createProjectChat, pendingTurn, projectChatRoute, type ChatTurn } from "./projectChatSession";
 import { followupContext } from "./projectChatContext";
+import { meetingDiscussion, type ProjectMeeting } from "./projectMeetingContext";
 import { Button, ConfirmDialog, IconButton, Select } from "./ui";
 import { Icon } from "./ui/Icon";
 import {
@@ -45,6 +46,7 @@ function chatRoute(project?: WorkConnector, preferred?: string) {
 export interface WorkQuestionCandidate {
   id: string;
   question: string;
+  requiresProjectContext?: boolean;
 }
 export interface WorkQuestionRequest extends WorkQuestionCandidate {
   requestKey: string;
@@ -67,6 +69,7 @@ interface WorkConnectorAskProps {
   profile?: string | null;
   manageConnections?: boolean;
   sessionId?: string;
+  meeting?: ProjectMeeting;
   standaloneId?: string;
   requestedQuestion?: WorkQuestionRequest | null;
   onApprovalPending?: () => void;
@@ -108,7 +111,7 @@ function completedParent(turns: ChatTurn[], focus: ChatTurn | undefined, destina
     && (destination !== "server" || parent.destination === "server") ? parent : null;
 }
 
-function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, accountScope, accountLabel, onScopeMismatch, pairedConnectorId, profile = null, manageConnections = false, sessionId, standaloneId, requestedQuestion, onApprovalPending, onMeetingAutoSendChange }: WorkConnectorAskProps) {
+function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, accountScope, accountLabel, onScopeMismatch, pairedConnectorId, profile = null, manageConnections = false, sessionId, meeting, standaloneId, requestedQuestion, onApprovalPending, onMeetingAutoSendChange }: WorkConnectorAskProps) {
   const storage = useProjectChatStorage(accountScope ? { accountScope, profile } : undefined);
   const [saveFailed, setSaveFailed] = useState<ChatDestination | null>(null);
   const [history] = useState(() => inTauri && accountScope
@@ -146,6 +149,8 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
   const seenCandidates = useRef(new Set<string>());
   const currentCandidates = useRef(candidates);
   useLayoutEffect(() => { currentCandidates.current = candidates; }, [candidates]);
+  const currentMeeting = useRef(meeting);
+  useLayoutEffect(() => { currentMeeting.current = meeting; }, [meeting]);
   const handledRequest = useRef<string | undefined>(undefined);
   const composer = useRef<HTMLTextAreaElement>(null);
   const feed = useRef<HTMLDivElement>(null);
@@ -337,6 +342,16 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
     let options: WorkQuestionOptions = {
       answer_mode: sessionId ? (source === "user" ? "meeting_typed" : "meeting") : "standalone",
     };
+    const live = currentMeeting.current;
+    if (sessionId && live?.sessionId === sessionId) {
+      try {
+        const context = meetingDiscussion(live, questionId);
+        if (context) options.meeting_context = context;
+      } catch (cause) {
+        setNotice(cause instanceof Error ? cause.message : String(cause));
+        return;
+      }
+    }
     if (route.agentId) options.agent_id = route.agentId;
     if (route.agentId && !pref.agents?.[project.id]) {
       store.setPreferences({ agents: { ...pref.agents, [project.id]: route.agentId } });
@@ -353,13 +368,18 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
   }, [store, storage.destination, sessionId]);
 
   useEffect(() => {
-    if (automatic && selectedId && !selected && readingLocal) return;
     for (const item of candidates ?? []) {
       if (seenCandidates.current.has(item.id)) continue;
-      seenCandidates.current.add(item.id);
-      if (automatic && preferences.automaticOwner === store.peer && selected) submit(selected, item.question, "meeting", item.id);
+      if (!automatic) {
+        seenCandidates.current.add(item.id);
+        continue;
+      }
+      // Routing, ownership and the project list may arrive in any order.
+      // Keep the question eligible until this window can enqueue its stable ID.
+      if (item.requiresProjectContext === true && preferences.automaticOwner === store.peer && selected
+        && submit(selected, item.question, "meeting", item.id)) seenCandidates.current.add(item.id);
     }
-  }, [automatic, preferences.automaticOwner, store, candidates, selectedId, selected, readingLocal, submit]);
+  }, [automatic, preferences.automaticOwner, store, candidates, selected, submit]);
 
   useEffect(() => {
     if (!requestedQuestion || handledRequest.current === requestedQuestion.requestKey || loading || (!selected && (selectedId || localReadFailed))) return;
@@ -525,8 +545,8 @@ function WorkConnectorQuestions({ overlay = false, onOverlayClose, candidates, a
         {connectionFeedback}
         {manageConnections && selected && !selected.local && <Button size="sm" variant="danger-ghost" onClick={() => setRemoveTarget(selected)}>Remove from account…</Button>}
         {candidates !== undefined && selected && <label className="project-chat-auto">
-          <input type="checkbox" checked={automatic} aria-label="Send new meeting questions to this project automatically" onChange={e => setAutomaticQuestions(e.target.checked)} />
-          Auto-send meeting questions
+          <input type="checkbox" checked={automatic} title="Send questions that need project sources, with the discussion so far." onChange={e => setAutomaticQuestions(e.target.checked)} />
+          Auto-send project questions
         </label>}
       </div>}
       <div className="project-chat-feed" ref={feed} aria-label="Project conversation" role="region"

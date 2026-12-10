@@ -17,6 +17,7 @@ export interface ChatTurn extends Version {
   source: "meeting" | "user";
   destination?: ChatDestination;
   options?: WorkQuestionOptions;
+  hasMeetingContext?: true;
   owner: string;
   started: number;
   attempt: number;
@@ -41,7 +42,7 @@ interface Snapshot {
   meetingReads: string[];
 }
 
-type Update = Partial<Snapshot>;
+type Update = Partial<Snapshot> & { meetingContexts?: Record<string, string> };
 type Message =
   | { kind: "hello" | "present" | "leaving"; sender: string }
   | { kind: "update"; sender: string; value: Update; recipient?: string };
@@ -71,6 +72,9 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
   };
   const listeners = new Set<() => void>();
   const peers = new Map<string, number>();
+  // Retain each frozen request for retry or window handoff. Streaming updates and the
+  // History writer only receive the small turn, never another copy of the discussion.
+  const meetingContexts = new Map<string, string>();
   const stamp = () => ({ revision: ++clock, writer: peer });
   const send = (message: Message) => channel?.postMessage(message);
 
@@ -89,7 +93,12 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       let changed = false;
       for (const turn of value.turns) {
         const old = merged.get(turn.key);
+        const context = value.meetingContexts?.[turn.key];
+        if (context && turn.hasMeetingContext && !meetingContexts.has(turn.key) && old?.response?.status !== "completed") {
+          meetingContexts.set(turn.key, context);
+        }
         if (old && !newer(turn, old)) continue;
+        if (turn.response?.status === "completed") meetingContexts.delete(turn.key);
         clock = Math.max(clock, turn.revision);
         merged.set(turn.key, turn);
         if (turn.owner !== peer && !peers.has(turn.owner)) peers.set(turn.owner, Date.now());
@@ -135,7 +144,9 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
       if (!data || data.sender === peer) return;
       peers.set(data.sender, Date.now());
       if (data.kind === "hello") {
-        send({ kind: "update", sender: peer, recipient: data.sender, value: snapshot });
+        send({ kind: "update", sender: peer, recipient: data.sender, value: {
+          ...snapshot, meetingContexts: Object.fromEntries(meetingContexts),
+        } });
       } else if (data.kind === "leaving") {
         peers.delete(data.sender);
         takeOver(data.sender);
@@ -175,12 +186,26 @@ export function createProjectChat(accountScope?: string, sessionId?: string, pro
     const id = snapshot.turns.some(t => t.key === original) ? crypto.randomUUID() : input.jobId;
     const key = prefix + id;
     const route = projectChatRoute(input.connector.id, !!input.connector.local);
-    publish({ turns: [{ ...input, key, threadId: snapshot.threads[route]?.id, jobId: id, sourceQuestionId: input.jobId, started: Date.now(), owner: peer, attempt: 0, ...stamp() }] });
+    const { meeting_context, ...options } = input.options ?? {};
+    publish({
+      turns: [{
+        ...input, options: input.options && options, hasMeetingContext: meeting_context ? true : undefined,
+        key, threadId: snapshot.threads[route]?.id, jobId: id, sourceQuestionId: input.jobId,
+        started: Date.now(), owner: peer, attempt: 0, ...stamp(),
+      }],
+      ...(meeting_context && { meetingContexts: { [key]: meeting_context } }),
+    });
     return key;
   }
 
   return {
     peer, connect, add,
+    deliveryOptions(turn: ChatTurn): WorkQuestionOptions | undefined {
+      if (!turn.hasMeetingContext) return turn.options;
+      const context = meetingContexts.get(turn.key);
+      if (!context) throw new Error("This window lost the meeting discussion for this question. Send it again from the live meeting.");
+      return { ...turn.options, meeting_context: context };
+    },
     rememberMeetingRead(connector: WorkConnector, read: WorkApproval, agentId?: string) {
       if (sessionId) publish({ meetingReads: [workToolKey(connector, read, agentId)] });
     },

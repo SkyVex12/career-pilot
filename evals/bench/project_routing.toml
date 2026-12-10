@@ -1,0 +1,44 @@
+# Six independent meeting questions for the Responses detector. All scenarios are fictional.
+# uv run copilot-detector-eval --script evals/bench/project_routing.toml --mode meeting --user-name "Morgan Reed"
+[defaults]
+voice = "cedar"
+style = "Work meeting"
+gap_s = 1
+expect = "answer"
+detector_turns = "Morgan last spoke less than 20 s ago. The last speaker before this utterance was Morgan."
+
+[[utterance]]
+id = "general"
+detector_transcript = "Them: We are onboarding a new engineer and reviewing version control terms.\nMorgan: I'm happy to explain them."
+parts = ["Morgan, what is a GitHub pull request?"]
+expected_source = "regular"
+
+[[utterance]]
+id = "project"
+detector_transcript = "Them: We're reviewing our internal Juniper export from billing.\nMorgan: I own that change."
+parts = ["Morgan, which file implements our Juniper export and has its fix been merged into QA?"]
+expected_source = "project"
+
+[[utterance]]
+id = "project_followup"
+detector_transcript = "Them: Let's talk about our private Finch notification retry handler, specifically the rules in the implementation.\nMorgan: I maintain it."
+parts = ["How does that work?"]
+expected_source = "project"
+
+[[utterance]]
+id = "general_followup"
+detector_transcript = "Them: Let's explain the general principle of exponential backoff for training.\nMorgan: I can explain that."
+parts = ["How does that work?"]
+expected_source = "regular"
+
+[[utterance]]
+id = "answered_in_meeting"
+detector_transcript = "Them: We merged the Finch change into QA on Tuesday.\nMorgan: Yes, I saw it go in."
+parts = ["Morgan, which day did we say the Finch change merged?"]
+expected_source = "regular"
+
+[[utterance]]
+id = "verify_against_record"
+detector_transcript = "Them: Someone said the Finch change merged Tuesday but nobody has checked the pull request.\nMorgan: I can check it."
+parts = ["Morgan, can you verify the merge status against the pull request?"]
+expected_source = "project"

@@ -5,6 +5,7 @@ import { ipc } from "./ipc";
 import { WorkConnectorAsk } from "../src/WorkConnectorAsk";
 import { ProjectChatDelivery } from "../src/ProjectChatTurn";
 import { createProjectChat, projectChatRoute } from "../src/projectChatSession";
+import type { ProjectMeeting } from "../src/projectMeetingContext";
 import * as transport from "../src/workConnector";
 import type { WorkConnector, WorkQuestion } from "../src/workConnector";
 
@@ -19,7 +20,7 @@ const laptop: WorkConnector = {
 };
 const second: WorkConnector = { ...laptop, id: "lab", project_label: "Billing" };
 const closed = (id: string, answer: string): WorkQuestion => ({ id, status: "completed", answer, error: null });
-const question = { id: "gateway-one", question: "Where are approvals stored?" };
+const question = { id: "gateway-one", question: "Where are approvals stored?", requiresProjectContext: true };
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -229,15 +230,24 @@ it.each([
     vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id, prompt, _account, options) => sent(id, prompt, options));
   }
   const prompts = ["Is AWS integration complete?", "Where are its connector files?", "Which integration adapter?", "Where is it tested?", "Which file should I open?"];
-  const detected = prompts.map(question => ({ id: crypto.randomUUID(), question }));
+  const detected = prompts.map(question => ({ id: crypto.randomUUID(), question, requiresProjectContext: true }));
   const first = { ...detected[0], requestKey: "card" };
-  const page = render(<WorkConnectorAsk accountScope="42" sessionId="meeting-42" candidates={[first]} requestedQuestion={first} />);
+  const opening = "We are discussing the release candidate in staging.";
+  const later = "The adapter for the next release is DynamoDB.";
+  const meeting: ProjectMeeting = { sessionId: "meeting-42", questions: [],
+    transcript: [{ key: "opening", channel: "me", text: opening, final: true }], timeline: [{ kind: "line", key: "opening" }] };
+  const props = { accountScope: "42", sessionId: "meeting-42", requestedQuestion: first, meeting };
+  const page = render(<WorkConnectorAsk {...props} candidates={[first]} />);
   await screen.findByText("Answer to " + first.question);
-  fireEvent.click(screen.getByRole("checkbox", { name: /Send new meeting questions/ }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Auto-send project questions" }));
   for (let i = 1; i < 3; i++) {
-    page.rerender(<WorkConnectorAsk accountScope="42" sessionId="meeting-42" candidates={detected.slice(0, i + 1)} requestedQuestion={first} />);
+    page.rerender(<WorkConnectorAsk {...props} candidates={detected.slice(0, i + 1)} />);
     await screen.findByText("Answer to " + prompts[i]);
   }
+  const updatedMeeting: ProjectMeeting = { ...meeting,
+    transcript: [...meeting.transcript, { key: "later", channel: "them", text: later, final: true }],
+    timeline: [...meeting.timeline, { kind: "line", key: "later" }] };
+  page.rerender(<WorkConnectorAsk {...props} candidates={detected.slice(0, 3)} meeting={updatedMeeting} />);
   for (const prompt of prompts.slice(3)) {
     const field = screen.getByLabelText("Project question");
     fireEvent.change(field, { target: { value: prompt } });
@@ -245,13 +255,18 @@ it.each([
     await screen.findByText("Answer to " + prompt);
   }
   expect(sent).toHaveBeenCalledTimes(prompts.length);
-  expect(sent.mock.calls[0][2]).toEqual({ answer_mode: "meeting" });
+  const firstContext = "Participant: " + opening;
+  expect(sent.mock.calls[0][2]).toEqual({ answer_mode: "meeting", meeting_context: firstContext });
   for (let i = 1; i < prompts.length; i++) {
     expect(sent.mock.calls[i][2]).toMatchObject({
       answer_mode: i < 3 ? "meeting" : "meeting_typed", parent_id: sent.mock.calls[i - 1][0],
+      meeting_context: i < 3 ? firstContext : firstContext + "\nThem: " + later,
       history: prompts.slice(Math.max(0, i - 3), i).map(question => ({ question, answer: "Answer to " + question })),
     });
   }
+  const conversation = screen.getByRole("region", { name: "Project conversation" });
+  expect(conversation).not.toHaveTextContent(opening);
+  expect(conversation).not.toHaveTextContent(later);
   expect(sent.mock.calls[4][2]?.context_summary).toContain("AWS");
   fireEvent.click(screen.getByRole("button", { name: "Usage" }));
   expect(await screen.findByText("Older conversation turns were compacted for this request.")).toBeVisible();
@@ -374,7 +389,7 @@ it("shares /new with the autosending window and keeps late answers and old card 
   vi.stubGlobal("BroadcastChannel", LocalChannel);
   const first = { id: "old", question: "Explain the ledger.", requestKey: "select-old" };
   const oldPending = { id: "old-pending", question: "Who owns that?", requestKey: "select-pending" };
-  const fresh = { id: "fresh", question: "Where are the AWS adapters?" };
+  const fresh = { id: "fresh", question: "Where are the AWS adapters?", requiresProjectContext: true };
   const next = { id: "next", question: "Show the entry point.", requestKey: "select-next" };
   const finish = new Map<string, (answer: WorkQuestion) => void>();
   const send = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id, prompt) => {
@@ -433,6 +448,33 @@ it("resets only the selected route when the same project can also run on another
   expect(turns.find(turn => turn.key === onLocal)?.threadId).toBe(threads[projectChatRoute(laptop.id, true)].id);
 });
 
+it.each(["ready", "loading"])("forwards an unsent question once after owner handoff with the target %s", async target => {
+  vi.stubGlobal("BroadcastChannel", LocalChannel);
+  const send = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => closed(id, "Found the approval."));
+  const props = { accountScope: "alice", sessionId: "handoff", candidates: [] as typeof question[] };
+  const main = render(<WorkConnectorAsk {...props} />);
+  fireEvent.change(await screen.findByLabelText("Work laptop and project"), { target: { value: laptop.id } });
+  fireEvent.click(screen.getByRole("checkbox"));
+  let finishLookup: ((projects: WorkConnector[]) => void) | undefined;
+  if (target === "loading") {
+    vi.mocked(transport.listWorkConnectors).mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; }));
+  }
+  const control = vi.fn();
+  const backupProps = { ...props, onMeetingAutoSendChange: control };
+  const backup = render(<WorkConnectorAsk {...backupProps} />);
+  await waitFor(() => expect(control).toHaveBeenLastCalledWith(expect.objectContaining({ checked: true })));
+  await act(async () => { backup.rerender(<WorkConnectorAsk {...backupProps} candidates={[question]} />); });
+  expect(send).not.toHaveBeenCalled();
+  await act(async () => { main.unmount(); });
+  if (target === "loading") {
+    expect(send).not.toHaveBeenCalled();
+    await act(async () => { finishLookup!([laptop]); });
+  }
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  backup.rerender(<WorkConnectorAsk {...backupProps} candidates={[{ ...question }]} />);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 it("hydrates a later-opening window, auto-forwards once, and continues the same pending job after its owner closes", async () => {
   vi.stubGlobal("BroadcastChannel", LocalChannel);
   const send = vi.mocked(transport.createWorkQuestion).mockImplementation(async (_, id) => ({ id, status: "queued", answer: null, error: null }));
@@ -472,27 +514,67 @@ it("hydrates a later-opening window, auto-forwards once, and continues the same 
   expect(send.mock.calls[2][4]).toEqual({ answer_mode: "meeting" });
 });
 
-it("archives only the delivery owner's changes and preserves the destination and turn identity across a window handoff", async () => {
+it("hands the captured discussion to a later window for retry while keeping it out of both windows' chat and archive", async () => {
   vi.stubGlobal("BroadcastChannel", LocalChannel);
   const first = vi.fn(), second = vi.fn(), unrelated = vi.fn();
   const a = createProjectChat("alice", "meeting", "eng", first);
   const b = createProjectChat("alice", "meeting", "eng", second);
   const c = createProjectChat("alice", "meeting", "sales", unrelated);
-  const leaveA = a.connect(), leaveB = b.connect(), leaveC = c.connect();
+  const leaveA = a.connect(), leaveC = c.connect();
+  let leaveB: ReturnType<typeof b.connect>;
+  const discussion = "Private rollout details from the participant and the release manager.";
   try {
-    const key = a.add({ connector: laptop, jobId: question.id, source: "meeting", question: question.question, destination: "local" });
+    const options: transport.WorkQuestionOptions = { answer_mode: "meeting", meeting_context: discussion };
+    const key = a.add({ connector: laptop, jobId: question.id, source: "meeting", question: question.question,
+      destination: "local", options });
+    options.meeting_context = "The meeting moved on.";
+    expect(a.deliveryOptions(a.getSnapshot().turns[0])?.meeting_context).toBe(discussion);
+    leaveB = b.connect();
     await waitFor(() => expect(b.getSnapshot().turns).toHaveLength(1));
+    expect(b.deliveryOptions(b.getSnapshot().turns[0])).toEqual({ answer_mode: "meeting", meeting_context: discussion });
     expect(second).not.toHaveBeenCalled();
     expect(first).toHaveBeenCalledTimes(1);
     leaveA?.();
     await waitFor(() => expect(b.getSnapshot().turns[0].owner).toBe(b.peer));
-    b.received(key, question.id, closed(question.id, "Final answer"));
+    b.received(key, question.id, { id: question.id, status: "expired", answer: null, error: null });
+    b.retry(b.getSnapshot().turns[0]);
+    const retried = b.getSnapshot().turns[0];
+    expect(retried.jobId).not.toBe(question.id);
+    expect(b.deliveryOptions(retried)?.meeting_context).toBe(discussion);
+    b.received(key, retried.jobId, closed(retried.jobId, "Final answer"));
     expect(second).toHaveBeenLastCalledWith(expect.objectContaining({
-      key, jobId: question.id, destination: "local", response: expect.objectContaining({ answer: "Final answer" }),
+      key, jobId: retried.jobId, destination: "local", response: expect.objectContaining({ answer: "Final answer" }),
     }));
+    for (const publicData of [a.getSnapshot(), b.getSnapshot(), first.mock.calls, second.mock.calls]) {
+      expect(JSON.stringify(publicData)).not.toContain(discussion);
+    }
+    expect(() => b.deliveryOptions(retried)).toThrow(/lost the meeting discussion/);
     expect(c.getSnapshot().turns).toEqual([]);
     expect(unrelated).not.toHaveBeenCalled();
-  } finally { leaveB?.(); leaveC?.(); }
+  } finally { leaveA?.(); leaveB?.(); leaveC?.(); }
+});
+
+it("resubmits the original discussion when the sending window closes before the relay acknowledges the question", async () => {
+  vi.stubGlobal("BroadcastChannel", LocalChannel);
+  const send = vi.mocked(transport.createWorkQuestion)
+    .mockImplementationOnce(() => new Promise(() => {}))
+    .mockImplementation(async (_, id) => closed(id, "Our release manager approves them."));
+  const sessionId = "approval-handoff";
+  const original = "The release under review is for Canada.";
+  const meeting: ProjectMeeting = { sessionId, questions: [], timeline: [{ kind: "line", key: "site" }],
+    transcript: [{ key: "site", channel: "me", text: original, final: true }] };
+  const props = { accountScope: "alice", sessionId };
+  const main = render(<WorkConnectorAsk {...props} meeting={meeting} requestedQuestion={{ ...question, requestKey: "select" }} />);
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  const later = { ...meeting, transcript: [{ ...meeting.transcript[0], text: "Now we're discussing Brazil." }] };
+  const overlay = render(<WorkConnectorAsk {...props} meeting={later} />);
+  await within(overlay.container).findByText(question.question);
+  main.unmount();
+  await within(overlay.container).findByText("Our release manager approves them.");
+  const expected = [laptop.id, question.id, question.question, "alice", { answer_mode: "meeting", meeting_context: "Participant: " + original }];
+  expect(send.mock.calls).toEqual([expected, expected]);
+  expect(overlay.container).not.toHaveTextContent(original);
+  expect(overlay.container).not.toHaveTextContent(later.transcript[0].text);
 });
 
 it("delivers an immediate provider failure without advancing a client poll timer", async () => {

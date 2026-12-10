@@ -305,6 +305,11 @@ async def test_actual_nginx_connector_collection_and_streaming(tmp_path, host_co
                 "enroll",
                 collection,
             )
+            discussion = json.dumps({"meeting_context": "🟢" * 512_000}).encode()
+            sent = await http.post(connector + "/questions", content=discussion)
+            assert sent.status_code == 200
+            assert sent.content == discussion
+            assert (await http.post(collection, content=discussion)).status_code == 413
             received.clear()
 
             async def upload():

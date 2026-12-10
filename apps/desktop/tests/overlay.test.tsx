@@ -19,7 +19,7 @@ let n = 0;
 const ev = (event: UiEvent): Numbered => ({ n: n++, event });
 const srv = (m: Record<string, unknown>) => ev({ kind: "server", message: { seq: n, ...m } as never });
 const live = () => ev({ kind: "connection", state: { state: "live", session_id: "s1", resumed: false } });
-const detected = (id: string, text: string, type = "behavioral") => srv({ type: "question.detected", question_id: id, text, question_type: type, confidence: 0.9, speculative: false });
+const detected = (id: string, text: string, type = "behavioral", requiresProject?: boolean) => srv({ type: "question.detected", question_id: id, text, question_type: type, confidence: 0.9, speculative: false, requires_project_context: requiresProject });
 const delta = (id: string, pass: "fast" | "deep", text: string) => srv({ type: "answer.delta", question_id: id, pass, text });
 const done = (id: string, pass: "fast" | "deep") => srv({ type: "answer.done", question_id: id, pass, memory_refs: [], usage: { input_tokens: 0, cached_tokens: 0, output_tokens: 0 } });
 
@@ -46,7 +46,7 @@ const twoQuestions = () => {
 };
 
 describe("the overlay's answers", () => {
-  it("sends newly confirmed questions to the selected work laptop while its panel is collapsed", async () => {
+  it("sends only confirmed project questions with the two-sided discussion while the panel is collapsed", async () => {
     n = 0;
     const user = userEvent.setup();
     const laptop = { id: "laptop", label: "Office", project_label: "Rollout", agent: "codex", online: true };
@@ -56,40 +56,50 @@ describe("the overlay's answers", () => {
     ipc.api("POST", /^\/work-connectors\/laptop\/questions$/, (_path, body) => ({
       id: (body as { id: string }).id, status: "completed", answer: "See release.md.", error: null,
     }));
-    start([live(), detected("old", "An earlier question")]);
+    start([live(), detected("old", "An earlier project question", "other", true),
+      srv({ type: "transcript.final", channel: "them", speaker_id: 2, seg_id: 1, text: "We are reviewing the Atlas rollout.", start_ms: 100, end_ms: 1000 }),
+      srv({ type: "transcript.final", channel: "me", seg_id: 2, text: "My concern is the retry queue.", start_ms: 1010, end_ms: 1900 }),
+    ]);
     const opener = await screen.findByRole("button", { name: "Project AI" });
     expect(ipc.apiCalls().filter(call => call.path.startsWith("/work-connectors"))).toEqual([]);
     await user.click(opener);
     await user.click(await screen.findByRole("combobox", { name: /work laptop and project/i }));
     await user.click(screen.getByRole("option", { name: "Rollout · Codex" }));
-    expect(screen.queryByRole("checkbox", { name: /send new meeting questions/i })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "Auto-send project questions" })).toBeNull();
     await user.click(opener);
     await user.click(screen.getByRole("button", { name: "Quick settings" }));
-    const autoSend = screen.getByRole("switch", { name: "Auto-send meeting questions" });
+    const autoSend = screen.getByRole("switch", { name: "Auto-send project questions" });
     expect(autoSend).not.toBeChecked();
     await user.click(autoSend);
     expect(autoSend).toBeChecked();
     await user.click(screen.getByRole("button", { name: "Close quick settings" }));
     const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/laptop/questions?interactive_approvals=true&answer_mode=meeting");
+    await act(async () => emit("copilot://event", detected("generic", "What is a retry queue?", "other", false)));
+    await act(async () => emit("copilot://event", detected("unknown", "Could you repeat that?")));
     await act(() => emit("copilot://event", srv({
       type: "question.detected", question_id: "new", text: "Possible question",
-      question_type: "other", confidence: 0.8, speculative: true,
+      question_type: "other", confidence: 0.8, speculative: true, requires_project_context: true,
     })));
     expect(projectPosts()).toEqual([]);
     expect(screen.queryByRole("article", { name: /Possible question/ })?.querySelector(".project-card-action")).toBeFalsy();
-    await act(() => emit("copilot://event", detected("new", "What blocks the rollout?", "other")));
+    await act(() => emit("copilot://event", detected("new", "What blocks it?", "other", true)));
     await waitFor(() => expect(projectPosts()).toHaveLength(1));
-    expect(projectPosts()[0].body).toMatchObject({ id: "new", question: "What blocks the rollout?" });
+    expect(projectPosts()[0].body).toMatchObject({ id: "new", question: "What blocks it?",
+      meeting_context: expect.stringContaining("Speaker 2: We are reviewing the Atlas rollout.\nParticipant: My concern is the retry queue."),
+    });
     await act(() => emit("copilot://event", delta("new", "fast", "Ordinary live suggestion")));
     await user.click(opener);
     expect(await screen.findByText("See release.md.")).toBeVisible();
+    const chat = screen.getByRole("region", { name: "Project conversation" });
+    expect(within(chat).getByText("What blocks it?")).toBeVisible();
+    expect(chat).not.toHaveTextContent("My concern is the retry queue.");
     await user.click(opener);
     await user.click(screen.getByRole("button", { name: "Quick settings" }));
-    const enabled = screen.getByRole("switch", { name: "Auto-send meeting questions" });
+    const enabled = screen.getByRole("switch", { name: "Auto-send project questions" });
     expect(enabled).toBeChecked();
     await user.click(enabled);
     expect(enabled).not.toBeChecked();
-    await act(() => emit("copilot://event", detected("after", "What happens next?", "other")));
+    await act(() => emit("copilot://event", detected("after", "What happens next?", "other", true)));
     expect(projectPosts()).toHaveLength(1);
   });
 
@@ -102,7 +112,7 @@ describe("the overlay's answers", () => {
     ipc.api("GET", /^\/work-connectors$/, () => ({ connectors: [] }));
     start([live(), detected("earlier", "Should this old question be sent?")]);
     await user.click(await screen.findByRole("button", { name: "Quick settings" }));
-    const switchForMeeting = () => screen.getByRole("switch", { name: "Auto-send meeting questions" });
+    const switchForMeeting = () => screen.getByRole("switch", { name: "Auto-send project questions" });
     expect(switchForMeeting()).toBeDisabled();
     expect(switchForMeeting()).not.toBeChecked();
     scope = "41";
@@ -110,23 +120,43 @@ describe("the overlay's answers", () => {
     await waitFor(() => expect(switchForMeeting()).toBeEnabled());
     await user.click(switchForMeeting());
     expect(switchForMeeting()).toBeChecked();
-    await act(() => emit("copilot://event", detected("local-new", "What changed in the project?")));
+    await act(() => emit("copilot://event", srv({ type: "transcript.final", channel: "me", seg_id: 0, text: "We use the copper branch.", start_ms: 0, end_ms: 820 })));
+    await act(() => emit("copilot://event", detected("local-new", "What changed in the project?", "other", true)));
     const sent = () => ipc.calls.filter(c => c.cmd === "work_connector_local_ask");
     await waitFor(() => expect(sent()).toHaveLength(1));
-    expect(sent()[0].args).toMatchObject({ accountScope: "41", questionId: "local-new" });
+    expect(sent()[0].args).toMatchObject({ accountScope: "41", questionId: "local-new", options: {
+      meeting_context: expect.stringContaining("Participant: We use the copper branch."),
+    } });
     scope = "42";
     await act(() => emit("copilot://settings", scope));
     await waitFor(() => {
-      expect(switchForMeeting()).toBeEnabled();
+      expect(switchForMeeting()).toBeDisabled();
       expect(switchForMeeting()).not.toBeChecked();
     });
-    await user.click(switchForMeeting());
+    await act(() => emit("copilot://event", detected("wrong-workspace", "Which branch?", "other", true)));
     await act(() => emit("copilot://event", ev({ kind: "connection", state: { state: "live", session_id: "s2", resumed: false } })));
     await waitFor(() => {
       expect(switchForMeeting()).toBeEnabled();
       expect(switchForMeeting()).not.toBeChecked();
     });
     expect(sent()).toHaveLength(1);
+  });
+
+  it.each([
+    ["another account", "42", "engineering"],
+    ["another profile", "41", "finance"],
+  ])("blocks a late-opening Project AI panel in %s using the meeting's original workspace", async (_case, scope, profile) => {
+    const user = userEvent.setup();
+    ipc.handle("get_settings", () => ({ ready: true, account_scope: scope, settings: { profile } }));
+    start([ev({ kind: "connection", state: { state: "live", session_id: "prior", resumed: true },
+      workspace: { accountScope: "41", profile: "engineering" } }), detected("older", "Who owns our rollout?", "other", true),
+      delta("older", "fast", "Check the rollout notes."), done("older", "fast")]);
+    await user.click(await screen.findByRole("button", { name: "Project AI" }));
+    expect(await screen.findByText("Start a meeting in this workspace to use Project AI.")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Quick settings" }));
+    expect(screen.getByRole("switch", { name: "Auto-send project questions" })).toBeDisabled();
+    expect(ipc.calls.some(call => call.cmd === "work_connector_local_ask")).toBe(false);
+    expect(ipc.apiCalls().filter(call => call.path.startsWith("/work-connectors"))).toEqual([]);
   });
 
   it("asks from a specific question card and shows its streamed project answer before completion", async () => {

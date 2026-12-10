@@ -178,6 +178,39 @@ async def test_default_flag_retains_flush_only_revision_behavior() -> None:
     assert not turns.committed_final_recheck
 
 
+@pytest.mark.parametrize("initial", ["regular", "project", "pending"])
+async def test_final_qualifier_can_change_where_a_meeting_question_is_answered(
+    initial: str,
+) -> None:
+    env = Harness(committed_final_recheck=False, strict_extensions=False, keep_added_words=2)
+    partial = "How does that work"
+    project_final = initial != "project"
+    full = partial + (" in production?" if project_final else " in general?")
+    try:
+        env.start(partial)
+        first = await env.request(partial)
+        first.set_result(
+            Detection(
+                "answer",
+                "respond",
+                requires_project_context=None if initial == "pending" else initial == "project",
+                pending_source=asyncio.get_running_loop().create_future()
+                if initial == "pending"
+                else None,
+            )
+        )
+        interim = await env.shown(partial)
+        env.result(full, final=True, flushed=True)
+        revised = await env.request(full)
+        revised.set_result(Detection("answer", "respond", requires_project_context=project_final))
+        final = await env.shown(full)
+        await env.finish()
+        assert interim in env.host.cancelled
+        assert [qid for qid, _, _ in env.host.confirmed] == [final]
+    finally:
+        await env.close()
+
+
 async def test_final_before_turn_task_starts_needs_no_redundant_call() -> None:
     env = Harness()
     try:

@@ -152,7 +152,7 @@ pub(super) async fn work_with<F, Fut, R>(
             agents.advertise(&mut capabilities, true);
         }
         let poll_request = |payload: &serde_json::Value| {
-            http.post(format!("{endpoint}/poll?wait=true"))
+            http.post(format!("{endpoint}/poll?wait=true&accepts_meeting_context=true"))
                 .bearer_auth(&grant.device_token)
                 .json(payload)
                 .send()

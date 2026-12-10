@@ -439,9 +439,13 @@ async fn check_work_laptop(accepts_usage: bool, switching: bool) {
             let usage = json!({"input_tokens":4,"context_tokens":5});
             let (status, reply) = match stage {
                 0 => {
-                    assert_eq!(line, format!("POST {endpoint}/poll?wait=true HTTP/1.1"));
+                    assert_eq!(
+                        line,
+                        format!("POST {endpoint}/poll?wait=true&accepts_meeting_context=true HTTP/1.1")
+                    );
                     let mut expected = json!({"supports_model_settings":true,"supports_streaming":true});
                     let mut job = json!({"id":question_id,"lease_token":"lease-1","question":"What blocks rollout?","model":"gpt-6.2-sol","effort":"low","context_summary":"The canary was chosen earlier.","history":[{"question":"Earlier?","answer":"An earlier reply."}]});
+                    job["meeting_context"] = json!("Alex: Let's discuss the canary rollout.");
                     if switching {
                         expected["agents"] = json!([{"id":"claude","name":"Claude Code","provider":"claude"},{"id":"codex","name":"Codex","provider":"codex"}]);
                         expected["default_agent_id"] = json!("claude");
@@ -515,6 +519,7 @@ async fn check_work_laptop(accepts_usage: bool, switching: bool) {
                 assert_eq!(task.settings.effort.as_deref(), Some("low"));
                 assert_eq!(task.history[0].answer, "An earlier reply.");
                 assert_eq!(task.context_summary.as_deref(), Some("The canary was chosen earlier."));
+                assert_eq!(task.meeting_context.as_deref(), Some("Alex: Let's discuss the canary rollout."));
                 let question = task.question;
                 assert_eq!(question, "What blocks rollout?");
                 super::usage::codex_event(
@@ -527,9 +532,14 @@ async fn check_work_laptop(accepts_usage: bool, switching: bool) {
                 }
                 publish.send_modify(|snapshot| snapshot.text = "A canary".into());
                 partial_received.notified().await;
-                let excerpts =
-                    context::retrieve(&folder, &question, &task.history, task.context_summary.as_deref())
-                        .map_err(|e| e.report(&Default::default()))?;
+                let excerpts = context::retrieve(
+                    &folder,
+                    &question,
+                    &task.history,
+                    task.context_summary.as_deref(),
+                    task.meeting_context.as_deref(),
+                )
+                .map_err(|e| e.report(&Default::default()))?;
                 let found = serde_json::to_value(excerpts).unwrap();
                 Ok(format!(
                     "{} ({}:{})",
@@ -809,7 +819,7 @@ async fn claude_cli_streams_project_answer() {
     let allowed = work.as_deref() == Some("allow");
     let mut question = String::from("Which module runs it? The notes mention @../outside-fixture.md too.");
     if work.is_some() {
-        question.push_str(" Which unfinished Jira issues are assigned to me?");
+        question.push_str(" Which unfinished issues are assigned to me?");
     }
     fs::write(project.join("rollout.md"), "The canary runs in the synthetic rollout module.").unwrap();
     let (publisher, mut progress) = tokio::sync::watch::channel(super::usage::Progress::default());
@@ -821,6 +831,11 @@ async fn claude_cli_streams_project_answer() {
             answer: "A canary checks the rollout.".into(),
         }],
         context_summary: Some("The earlier release discussion concerned staged deployments.".into()),
+        meeting_context: Some(format!(
+            "Alex: Synthetic meeting opening.\n{}Jo: The earlier milestone was agreed for Juniper-83.\n{}Alex: We're using Jira to track everyone's issues. Back to rollout.",
+            "Participant: We reviewed the proposed sequence.\n".repeat(150),
+            "Participant: We continued with other topics.\n".repeat(1150)
+        )),
         settings: AgentSettings { model: Some("sonnet".into()), effort: Some("low".into()) },
     };
     let query = answer(

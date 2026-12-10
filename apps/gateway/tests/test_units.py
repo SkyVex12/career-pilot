@@ -331,6 +331,16 @@ def test_embedder_auto_and_startup_log(caplog: pytest.LogCaptureFixture) -> None
 def test_parse_detection() -> None:
     d = parse_detection('{"answer": "behavioral"}')
     assert (d.decision, d.qtype, d.fires()) == ("answer", "behavioral", True)
+    assert d.requires_project_context is None
+    assert (
+        parse_detection('{"answer":"technical","source":"project"}').requires_project_context
+        is True
+    )
+    assert (
+        parse_detection('{"answer":"technical","source":"regular"}').requires_project_context
+        is False
+    )
+    assert parse_detection('{"answer":"wait","source":"project"}').requires_project_context is None
     wait = parse_detection('{"answer": "wait"}')
     assert (wait.decision, wait.fires()) == ("wait", False)
     assert not parse_detection('{"answer": "none"}').fires()

@@ -38,7 +38,7 @@ def answers(
     return out
 
 
-def test_the_decisions_request_carries_the_detector_rules_and_two_questions() -> None:
+def test_the_decisions_request_carries_routing_in_the_existing_detector_call() -> None:
     req = prompts.detector_decision(
         "Alex Rivera", "[00:10] Them: Thanks.", "Where are you based?", "interview"
     )
@@ -51,9 +51,12 @@ def test_the_decisions_request_carries_the_detector_rules_and_two_questions() ->
     assert "Return JSON" not in rules
     assert "An open question about Alex Rivera's own situation" in rules
     assert "<utterance>\nWhere are you based?\n</utterance>" in user
-    turn, kind, depth = req.questions
+    turn, kind, depth, source = req.questions
     assert (turn["name"], kind["name"], depth["name"]) == ("turn", "type", "depth")
     assert [c["value"] for c in depth["choices"]] == ["deep", "light"]
+    assert source["name"] == "source"
+    assert [c["value"] for c in source["choices"]] == ["regular", "project"]
+    assert prompts.PROJECT_EVIDENCE_RULE in rules
     assert [c["value"] for c in turn["choices"]] == ["answer", "wait", "none"]
     interview = {c["value"] for c in kind["choices"]}
     assert interview == {
@@ -82,6 +85,31 @@ def test_a_decisions_answer_becomes_the_detectors_decision() -> None:
     assert detection_from(answers("answer", "decision"), "standup")[0].qtype == "decision"
 
 
+async def test_same_followup_uses_current_context_for_project_routing() -> None:
+    class SourceDecider(FakeDecider):
+        async def decide(self, model, input, questions):  # type: ignore[no-untyped-def]
+            self.calls += 1
+            source = "project" if "checkout" in input[1]["content"][0]["text"] else "regular"
+            choices = answers("answer", "technical")
+            choices.append({"type": "choice", "name": "source", "choice": source})
+            return Decided(choices, LLMUsage(), "openai", model)
+
+    route = SourceDecider([])
+    det, _ = detector_on(route)
+    question = "How does that work?"
+    for transcript, expected in [
+        ("Them: Let's explain the definition of a cache.", False),
+        ("Them: We're looking at our cache invalidation code in the checkout.", True),
+        ("Them: We're looking at our cache invalidation code in the checkout.", True),
+    ]:
+        result = await det.detect(question, transcript, mode="meeting")
+        assert result.requires_project_context is expected
+    assert route.calls == 2
+
+    refused = [*answers("answer", "technical"), {"type": "refusal", "name": "source"}]
+    assert detection_from(refused, "meeting")[0].requires_project_context is None
+
+
 async def test_the_openai_provider_decides_through_the_decisions_endpoint() -> None:
     sent: list[httpx2.Request] = []
 
@@ -97,7 +125,7 @@ async def test_the_openai_provider_decides_through_the_decisions_endpoint() -> N
     assert request.url.path == "/v1/decisions"
     body = json.loads(request.content)
     assert body["model"] == "gpt-6-luna"
-    assert [q["name"] for q in body["questions"]] == ["turn", "type", "depth"]
+    assert [q["name"] for q in body["questions"]] == ["turn", "type", "depth", "source"]
     assert got.answers[0]["choice"] == "answer"
     # Only input is billed: the recorded call read 1,327 tokens and wrote none.
     assert got.usage == LLMUsage(
@@ -278,8 +306,11 @@ async def test_a_session_routes_the_detailed_answer_by_its_depth(env) -> None:
         async def decide(self, model, input, questions):  # type: ignore[no-untyped-def]
             text = str(input[1]["content"][0]["text"])
             depth = "deep" if "design" in text.split("<utterance>")[-1] else "light"
+            choices = answers("answer", "technical", depth=depth)
+            source = "project" if "repository" in text.split("<utterance>")[-1] else "regular"
+            choices.append({"type": "choice", "name": "source", "choice": source})
             return Decided(
-                answers("answer", "technical", depth=depth),
+                choices,
                 LLMUsage(1300, cache_write_tokens=0),
                 "openai",
                 model,
@@ -290,9 +321,13 @@ async def test_a_session_routes_the_detailed_answer_by_its_depth(env) -> None:
     async with GatewayServer(env.services(env.settings(**OPENAI_SETTINGS))) as gw:
         c = ProtocolClient(gw.url)
         await c.start()
-        for text in ("How would you design a rate limiter?", "How did your day go so far?"):
+        for text, needs_project in [
+            ("How did we design the lock in our repository?", True),
+            ("How did your day go so far?", False),
+        ]:
             await c.say(text)
             q = await c.wait_type("question.detected", speculative=False, text=text)
+            assert q["requires_project_context"] is needs_project
             await c.wait_type("answer.done", question_id=q["question_id"], pass_="deep")
         await c.send({"type": "session.end"})
         await c.closed()
@@ -316,12 +351,15 @@ async def test_a_session_warms_the_light_detailed_answers_cache_too(env) -> None
 
 
 @pytest.mark.parametrize("depth", ["deep", "light", None])
-async def test_detector_reports_depth_on_fresh_and_cached_decisions_without_text(depth):
+async def test_fresh_and_cached_detector_reports_include_depth_and_evidence_without_text(depth):
     class DepthDecider(FakeDecider):
         async def decide(self, model, input, questions) -> Decided:
             result = await super().decide(model, input, questions)
             return Decided(
-                answers("answer", "technical", depth=depth),
+                [
+                    *answers("answer", "technical", depth=depth),
+                    {"type": "choice", "name": "source", "choice": "project"},
+                ],
                 result.usage,
                 result.provider,
                 result.model,
@@ -336,5 +374,6 @@ async def test_detector_reports_depth_on_fresh_and_cached_decisions_without_text
     assert provider.calls == 1
     assert [entry["cached"] for entry in entries] == [False, True]
     assert [entry["depth"] for entry in entries] == [depth, depth]
+    assert [entry["requires_project_context"] for entry in entries] == [True, True]
     assert all(entry["type"] == "technical" for entry in entries)
     assert private_question not in json.dumps(entries)

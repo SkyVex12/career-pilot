@@ -559,6 +559,10 @@
         "question_id": { "$ref": "#/$defs/Uuid" },
         "text": { "type": "string" },
         "question_type": { "$ref": "#/$defs/QuestionType" },
+        "requires_project_context": {
+          "description": "Whether answering this detected question needs evidence from a private project or connected work service. Only an explicit true is eligible for automatic Project AI dispatch.",
+          "type": "boolean"
+        },
         "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
         "speculative": { "type": "boolean" },
         "screen": {

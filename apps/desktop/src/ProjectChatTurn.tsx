@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CodeAnswer } from "./CodeAnswer";
+import { meetingAnswerParts, ProjectMeetingAnswer } from "./ProjectMeetingAnswer";
+import { evidenceQuestion } from "./ProjectChatComposer";
 import { limitTime } from "./ProjectChatUsage";
 import { AgentIcon } from "./AgentIcon";
 import { chatFailure, RecoveryAction, useFailureReset } from "./ProjectChatFailure";
@@ -27,7 +29,7 @@ export function ProjectChatDelivery({ store, turn, accountScope }: {
       try {
         const result = last
           ? await readQuestion(initial.connector.id, initial.jobId, accountScope, watch ? { after: last.revision } : undefined)
-          : await createQuestion(initial.connector.id, initial.jobId, initial.question, accountScope, initial.options);
+          : await createQuestion(initial.connector.id, initial.jobId, initial.question, accountScope, store.deliveryOptions(initial));
         if (!active) return;
         // The first GET starts immediately. A watch-capable relay waits on changes;
         // older relays and those without notifications keep the ordinary polling cadence.
@@ -64,9 +66,13 @@ export function ProjectChatTurn({ turn, onReply, onRetry, onEdit, onRefresh, has
   const failure = chatFailure(turn);
   const reset = useFailureReset(turn, hasRecovery ? undefined : failure, limits);
   const answer = complete ? response?.answer : response?.partial_answer;
+  const meeting = turn.options?.answer_mode ? turn.options.answer_mode !== "standalone" : turn.source === "meeting";
+  const streaming = !complete && !failure;
+  const spoken = meeting && answer ? meetingAnswerParts(answer, streaming) : undefined;
+  const copyAnswer = spoken?.reply ?? answer;
   const source = turn.source === "meeting" ? "Meeting question" : "You";
   const label = projectAIAgentLabel(turn.connector);
-  const references = complete && answer ? fileReferences(answer) : [];
+  const references = complete && answer && !spoken?.evidence ? fileReferences(answer) : [];
   const meta = [response?.model ?? turn.options?.model, response?.effort ?? turn.options?.effort].filter(Boolean).join(" · ");
   const waiting = turn.connector.local ? "Waiting for the local agent…" : "Waiting for the work laptop…";
   const phase = response?.pending_approval ? "Waiting for permission…" : status === "queued" ? waiting : status === "running"
@@ -82,11 +88,13 @@ export function ProjectChatTurn({ turn, onReply, onRetry, onEdit, onRefresh, has
           <span className="project-chat-ai-mark"><AgentIcon id={turn.connector.agent} size={15} /></span>
           <strong>{label}</strong>
           {meta && <small>{meta}</small>}
-          {complete && answer && <IconButton label={copyState === "copied" ? "Copied answer" : "Copy answer"}
+          {complete && copyAnswer && <IconButton label={copyState === "copied" ? "Copied answer" : "Copy answer"}
             size="sm" icon={<Icon name={copyState === "copied" ? "check" : "copy"} size={14} />}
-            onClick={() => { void copyText(answer).then(ok => setCopyState(ok ? "copied" : "failed")); }} />}
+            onClick={() => { void copyText(copyAnswer).then(ok => setCopyState(ok ? "copied" : "failed")); }} />}
         </div>
-        {answer && <div className="project-chat-body" aria-live="off"><CodeAnswer text={answer} streaming={!complete && !failure} /></div>}
+        {answer && <div className="project-chat-body" aria-live="off">{spoken
+          ? <ProjectMeetingAnswer parts={spoken} streaming={streaming} showEvidence={turn.question === evidenceQuestion} />
+          : <CodeAnswer text={answer} streaming={streaming} />}</div>}
         {!failure && <div className={complete ? "project-chat-sr" : "project-chat-phase"} role="status">{phase}</div>}
         {copyState === "failed" && <small role="status">Couldn’t copy. Select the answer to copy it.</small>}
         {references.length > 0 && <details className="project-chat-sources">

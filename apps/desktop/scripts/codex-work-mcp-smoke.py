@@ -74,7 +74,12 @@ def smoke(args):
                         "arguments": json.dumps(arguments),
                     }
 
-                items = [call("mcp__coruby_project", "read_file", {"path": "fixture.txt"})]
+                items = [
+                    call("mcp__coruby_project", "read_file", {"path": "fixture.txt"}),
+                    call(
+                        "mcp__coruby_project", "read_meeting_context", {"query": "Earlier decision"}
+                    ),
+                ]
                 if has_work_tools:
                     # A forged write must also fail at execution.
                     items.extend(
@@ -241,8 +246,10 @@ def smoke(args):
                 assert "send_message" not in advertised, "A write tool reached the model"
                 assert ("mcp__work" in advertised) == has_work_tools
                 assert "INJECTED_PROJECT_POLICY_FIXTURE" not in json.dumps(calls[0])
+                assert "Cerulean-49" not in json.dumps(calls[0])
                 outputs = json.dumps(calls[1]["input"])
                 assert "Project checkout fixture evidence." in outputs
+                assert "Earlier decision: Cerulean-49." in outputs
                 permitted = has_work_tools and mode not in denied_modes
                 assert ("Work MCP fixture evidence." in outputs) == permitted
                 assert (directory / "calls").read_text(encoding="utf-8").splitlines() == (

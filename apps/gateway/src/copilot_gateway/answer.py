@@ -323,6 +323,7 @@ class Question:
     reading: dict[str, Any] | None = None
     code_unneeded: bool = False  # its code pass was stopped: the screen needs no code
     user_typed: bool = False  # original text from the host's Ask box
+    requires_project_context: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -897,6 +898,7 @@ class AnswerEngine:
             match=q.match,
             decided_ms=q.decided_ms,
             depth=q.depth,
+            requires_project_context=q.requires_project_context,
             detected_at=q.detected_at,
             turn_end_ms=q.turn_end_ms,
             final_ms=q.final_ms,

@@ -86,6 +86,11 @@ class Detection:
     # How much reasoning the detailed answer needs, "deep" or "light" (the Decisions API's
     # third question); None when the detector did not say, and the type decides.
     depth: str | None = None
+    requires_project_context: bool | None = None
+    # A named-address shortcut can display a card while this same detector call is pending.
+    pending_source: asyncio.Future["Detection"] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def fires(self) -> bool:
         return self.decision == "answer"
@@ -1194,6 +1199,16 @@ class TurnDetector:
             return False
         return bool(before) and after[: len(before)] == before and len(added) <= n
 
+    def _keep_final_decision(self, cand: _Candidate, final: str, detection: Detection) -> bool:
+        # Even a two-word qualifier ("in general", "in production") can switch the
+        # evidence source. The ordinary held-answer policy may accept short extensions.
+        has_source = (
+            detection.requires_project_context is not None or detection.pending_source is not None
+        )
+        return self._extends(cand.text, final) and (
+            not has_source or _words(cand.text) == _words(final)
+        )
+
     def _redetect(self, turn: _Turn, text: str, match: "asyncio.Task[object] | None") -> _Candidate:
         """The detector on the longer text; the held pass and its prepared match stay."""
         self.held_kept += 1
@@ -1402,7 +1417,7 @@ class TurnDetector:
                     or turn.late_recovery_used
                     or self.early_final_release
                     or cand.route_selected
-                    or not self._extends(cand.text, self._text(turn))
+                    or not self._keep_final_decision(cand, self._text(turn), detection)
                 ):
                     self._withdraw_shown(turn)
                     continue
@@ -1419,7 +1434,7 @@ class TurnDetector:
                     self.committed_final_recheck
                     or turn.late_recovery_used
                     or cand.route_selected
-                    or not self._extends(cand.text, self._text(turn))
+                    or not self._keep_final_decision(cand, self._text(turn), detection)
                 ):
                     self._withdraw_shown(turn)
                     continue

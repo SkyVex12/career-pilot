@@ -145,7 +145,7 @@ pub(super) fn visible(entry: &ignore::DirEntry) -> bool {
             .any(|s| name.contains(s))
 }
 
-fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
+fn terms(text: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| s.chars().count() >= 3)
         .map(str::to_lowercase)
@@ -213,7 +213,7 @@ struct Rank {
 }
 
 impl Search {
-    fn new(question: &str, history: &[HistoryEntry], summary: Option<&str>) -> Self {
+    fn new(question: &str, history: &[HistoryEntry], summary: Option<&str>, meeting: Option<&str>) -> Self {
         let mut current: Vec<_> = terms(question).take(u64::BITS as usize).collect();
         current.sort_unstable();
         current.dedup();
@@ -225,6 +225,10 @@ impl Search {
         }
         if let Some(summary) = summary {
             prior.extend(terms(summary).take(64));
+        }
+        if let Some(discussion) = meeting {
+            // The latest subject helps rank files for short questions such as "is it ready?".
+            prior.extend(terms(discussion).rev().filter(|word| word.len() <= 96).take(48));
         }
         let mut cited = std::collections::HashSet::new();
         for text in history.iter().rev().take(3).map(|e| e.answer.as_str()).chain(summary) {
@@ -259,12 +263,13 @@ pub(super) fn retrieve(
     question: &str,
     history: &[HistoryEntry],
     summary: Option<&str>,
+    meeting: Option<&str>,
 ) -> Result<Vec<Excerpt>, ReadError> {
     check_granted_folder(root)?;
     // Relative opens through this directory capability also confine files if a
     // path component changes between enumeration and open.
     let directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
-    let search = Search::new(question, history, summary);
+    let search = Search::new(question, history, summary, meeting);
     const MAX_BYTES: usize = 32 * 1024 * 1024;
     const MAX_FILE_BYTES: usize = 128 * 1024;
     // A meeting question gets the best evidence found within this foreground budget.
@@ -430,7 +435,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         assert!(check_granted_folder(&root).is_ok());
-        assert_eq!(retrieve(&root, "overview", &[], None).err(), Some(ReadError::NoReadableText));
+        assert_eq!(retrieve(&root, "overview", &[], None, None).err(), Some(ReadError::NoReadableText));
         assert_eq!(check_granted_folder(&root.join("missing")), Err(ReadError::Unavailable));
         assert_eq!(
             ReadError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
@@ -445,12 +450,12 @@ mod tests {
         fs::write(root.join("credentials.json"), "SENSITIVE_MARKER").unwrap();
         fs::write(root.join(".gitignore"), "internal.md\n").unwrap();
         fs::write(root.join("internal.md"), "IGNORED_MARKER").unwrap();
-        let results = retrieve(&root, "What blocks the rollout?", &[], None).unwrap();
+        let results = retrieve(&root, "What blocks the rollout?", &[], None, None).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "rollout.md");
         assert_eq!(results[0].line, 1);
         fs::write(root.join("rollout.md"), "Canary ready").unwrap();
-        assert!(retrieve(&root, "rollout", &[], None).unwrap()[0].text.contains("Canary ready"));
+        assert!(retrieve(&root, "rollout", &[], None, None).unwrap()[0].text.contains("Canary ready"));
     }
 
     #[test]
@@ -463,7 +468,7 @@ mod tests {
         fs::create_dir(root.join("module")).unwrap();
         fs::write(root.join("module/worker.rs"), "A prelude\n".repeat(18) + "A chargeback threshold")
             .unwrap();
-        let top = &retrieve(&root, "chargeback threshold", &[], None).unwrap()[0];
+        let top = &retrieve(&root, "chargeback threshold", &[], None, None).unwrap()[0];
         assert_eq!(top.path, "module/worker.rs");
         assert_eq!(top.line, 19);
         assert!(top.text.contains("chargeback threshold"));
@@ -487,10 +492,19 @@ mod tests {
         };
         let question = "I mean the connectors on integration";
         let history = [previous, immediate];
-        assert_eq!(retrieve(&root, question, &history, None).unwrap()[0].path, "aws-connector.ts");
+        assert_eq!(retrieve(&root, question, &history, None, None).unwrap()[0].path, "aws-connector.ts");
         let summary = Some("AWS integration was the subject of an earlier turn.");
-        assert_eq!(retrieve(&root, question, &history[1..], summary).unwrap()[0].path, "aws-connector.ts");
-        let new_topic = retrieve(&root, "Show me the Jira connector", &history, summary).unwrap();
+        assert_eq!(
+            retrieve(&root, question, &history[1..], summary, None).unwrap()[0].path,
+            "aws-connector.ts"
+        );
+        assert_eq!(
+            retrieve(&root, question, &[], None, Some("Colleague: Let's look at our AWS connectors"))
+                .unwrap()[0]
+                .path,
+            "aws-connector.ts"
+        );
+        let new_topic = retrieve(&root, "Show me the Jira connector", &history, summary, None).unwrap();
         assert_eq!(new_topic[0].path, "worker.ts");
     }
 
@@ -502,7 +516,7 @@ mod tests {
         fs::write(root.join("z.ts"), "current code").unwrap();
         fs::write(root.join("credentials.json"), "excluded").unwrap();
         let summary = Some("See `z.ts:42`, `../outside.rs:1`, and `credentials.json:1`.");
-        let results = retrieve(&root, "Show me that file", &[], summary).unwrap();
+        let results = retrieve(&root, "Show me that file", &[], summary, None).unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].path, "z.ts");
         assert_eq!(results[0].text.trim(), "current code");
@@ -528,7 +542,7 @@ mod tests {
             .unwrap();
         assert!(create.status.success(), "could not create the NTFS fixture");
         assert!(project.join("neighbor/outside.md").is_file());
-        let results = retrieve(&project.canonicalize().unwrap(), "outside private", &[], None).unwrap();
+        let results = retrieve(&project.canonicalize().unwrap(), "outside private", &[], None, None).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "visible.md");
     }
@@ -543,6 +557,6 @@ mod tests {
         fs::write(owner.path().join("outside.md"), "private").unwrap();
         std::os::unix::fs::symlink(owner.path().join("outside.md"), root.join("linked.md")).unwrap();
         std::os::unix::fs::symlink(owner.path(), root.join("other")).unwrap();
-        assert_eq!(retrieve(&root, "private", &[], None).unwrap().len(), 1);
+        assert_eq!(retrieve(&root, "private", &[], None, None).unwrap().len(), 1);
     }
 }

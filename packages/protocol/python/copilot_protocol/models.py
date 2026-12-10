@@ -595,6 +595,10 @@ class QuestionDetected(BaseModel):
     """
     Question type from the detector. respond: not a question, but said to the user and needing a reply (a request, a reminder, "makes sense?"); also what the Respond button forces. Clients before desktop 0.1.5 get other instead.
     """
+    requires_project_context: bool | None = None
+    """
+    Whether answering this detected question needs evidence from a private project or connected work service. Only an explicit true is eligible for automatic Project AI dispatch.
+    """
     confidence: Annotated[float, Field(ge=0.0, le=1.0)]
     speculative: bool
     screen: ScreenReading | None = None

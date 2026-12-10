@@ -1,5 +1,5 @@
 //! Stdio MCP served by a short-lived copy of the installed app, before UI or account startup.
-use super::{ProjectAccess, context, project_files, project_history, repository};
+use super::{ProjectAccess, context, meeting_context, project_files, project_history, repository};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -67,8 +67,9 @@ impl WorkspaceServer {
     pub(super) fn bind_access(
         &mut self,
         sources: &ProjectAccess,
+        meeting: Option<&Path>,
     ) -> Result<Option<tempfile::NamedTempFile>, String> {
-        if sources == &ProjectAccess::default() {
+        if sources == &ProjectAccess::default() && meeting.is_none() {
             return Ok(None);
         }
         let lease =
@@ -83,6 +84,11 @@ impl WorkspaceServer {
                     .map_err(|_| "The work agent configuration path is unavailable.")?,
             );
         }
+        if let Some(reader_path) = meeting {
+            self.args.push(
+                reader_path.to_str().ok_or("The meeting context reader path is not valid Unicode.")?.into(),
+            );
+        }
         Ok(Some(lease))
     }
 }
@@ -91,6 +97,7 @@ struct HostedAccess {
     sources: ProjectAccess,
     lease: PathBuf,
     homes: project_history::HistoryHomes,
+    meeting: Option<meeting_context::Endpoint>,
 }
 
 impl HostedAccess {
@@ -170,7 +177,14 @@ pub(crate) fn run_if_requested() -> bool {
             } else {
                 Default::default()
             };
-            Some(HostedAccess { sources, lease: lease.into(), homes })
+            let meeting = match args.next() {
+                Some(arg) => match meeting_context::Endpoint::load(Path::new(&arg)) {
+                    Some(reader) => Some(reader),
+                    None => return true,
+                },
+                None => None,
+            };
+            Some(HostedAccess { sources, lease: lease.into(), homes, meeting })
         }
         (None, None) => None,
         _ => return true,
@@ -249,7 +263,7 @@ async fn reply(
         }
         Some("ping") => json!({}),
         _ if !*initialized => return Some(error(id, -32002, "Initialize the project tools first.")),
-        Some("tools/list") => json!({"tools":definitions(repo.filter(|a| a.active()).map(|a| &a.sources))}),
+        Some("tools/list") => json!({"tools":definitions(repo.filter(|a| a.active()))}),
         Some("tools/call") => {
             let Some(name) = params["name"].as_str() else {
                 return Some(error(id, -32602, "Missing tool name."));
@@ -266,7 +280,8 @@ async fn reply(
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-fn definitions(access: Option<&ProjectAccess>) -> Vec<Value> {
+fn definitions(host: Option<&HostedAccess>) -> Vec<Value> {
+    let access = host.map(|h| &h.sources);
     let path = json!({"type":"string","description":"Path relative to the selected project."});
     let limit = |max| json!({"type":"integer","minimum":1,"maximum":max});
     let tool = |name: &str, desc: &str, props: Value, required: &[&str]| {
@@ -324,6 +339,18 @@ fn definitions(access: Option<&ProjectAccess>) -> Vec<Value> {
         tools.push(tool("read_project_chat", "Read user and assistant messages from a matching saved project conversation. Use a session handle returned by search_project_chats.",
             json!({"session":{"type":"string"},"limit":limit(50),"before":{"type":"string","description":"Pass the next_before cursor from the previous page to read earlier messages."}}),&["session"]));
     }
+    if host.is_some_and(|h| h.meeting.is_some()) {
+        tools.push(tool(
+            "read_meeting_context",
+            "Read the full discussion captured up to this question. Page forward with next_start, or find a case-sensitive literal phrase.",
+            json!({
+                "start":{"type":"integer","minimum":0,"description":"Unicode character offset; defaults to zero."},
+                "query":{"type":"string","minLength":1,"maxLength":256},
+                "limit":limit(6000)
+            }),
+            &[],
+        ));
+    }
     tools
 }
 
@@ -344,6 +371,11 @@ enum Tool {
         limit: Option<usize>,
     },
     GitInfo {},
+    ReadMeetingContext {
+        start: Option<usize>,
+        query: Option<String>,
+        limit: Option<usize>,
+    },
     SearchProjectChats {
         query: Option<String>,
         limit: Option<usize>,
@@ -389,6 +421,13 @@ async fn call(
             );
         }
         Tool::GitInfo {} => repository::info(root).await?,
+        Tool::ReadMeetingContext { start, query, limit } => {
+            let (host, reader) = repo
+                .and_then(|a| a.meeting.as_ref().map(|r| (a, r)))
+                .ok_or("The full meeting context reader is unavailable for this question.")?;
+            host.while_active(reader.read(start.unwrap_or(0), query.as_deref(), limit.unwrap_or(4000)))
+                .await?
+        }
         Tool::SearchProjectChats { query, limit } => {
             let access = repo
                 .filter(|a| a.sources.work_context)
@@ -498,11 +537,12 @@ mod tests {
             work_context: true,
             ..Default::default()
         };
-        let guard = server.bind_access(&sources).unwrap().unwrap();
+        let guard = server.bind_access(&sources, None).unwrap().unwrap();
         let hosted = HostedAccess {
             sources: serde_json::from_str(&server.args[2]).unwrap(),
             lease: server.args[3].clone().into(),
             homes: serde_json::from_str(&server.args[4]).unwrap(),
+            meeting: None,
         };
         assert!(hosted.active());
         assert_eq!(hosted.while_active(async { Ok(42) }).await.unwrap(), 42);
@@ -578,8 +618,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut server = server(root.path()).unwrap();
         let sources = ProjectAccess { work_context: true, ..Default::default() };
-        let lease = server.bind_access(&sources).unwrap().unwrap();
-        let access = HostedAccess { sources, lease: lease.path().into(), homes: Default::default() };
+        let lease = server.bind_access(&sources, None).unwrap().unwrap();
+        let access =
+            HostedAccess { sources, lease: lease.path().into(), homes: Default::default(), meeting: None };
         let list = json!({"id":1,"method":"tools/list","params":{}});
         let advertised = |response: Value| {
             response["result"]["tools"]
@@ -599,5 +640,59 @@ mod tests {
                 .unwrap_err()
                 .contains("has ended")
         );
+    }
+
+    #[tokio::test]
+    async fn long_meeting_discussion_is_searchable_only_for_its_own_live_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut server = server(root.path()).unwrap();
+        let transcript = format!(
+            "Alex: Opening {}秘密の合意 🟢{}Jay: Last question",
+            "𝄞".repeat(8000),
+            "à".repeat(48_000)
+        );
+        let inline = meeting_context::preview(&transcript);
+        assert!(inline.starts_with("Alex: Opening") && inline.ends_with("Jay: Last question"));
+        assert!(!inline.contains("秘密の合意"));
+        let reader = meeting_context::LiveReader::for_overflow(Some(&transcript)).await.unwrap().unwrap();
+        // Even a plain selected-folder grant can read this turn's discussion.
+        let sources = ProjectAccess::default();
+        let descriptor = reader.path().to_owned();
+        let lease = server.bind_access(&sources, Some(&descriptor)).unwrap().unwrap();
+        assert_eq!(Path::new(server.args.last().unwrap()), descriptor);
+        let secrets: Value = serde_json::from_slice(&std::fs::read(&descriptor).unwrap()).unwrap();
+        assert!(secrets.get("meeting_context").is_none());
+        let args = serde_json::to_string(&server).unwrap();
+        for secret in [
+            secrets["request_key"].as_str().unwrap(),
+            secrets["response_key"].as_str().unwrap(),
+            "秘密の合意",
+            "Alex: Opening",
+        ] {
+            assert!(!args.contains(secret));
+        }
+        let access = HostedAccess {
+            sources,
+            lease: lease.path().into(),
+            homes: Default::default(),
+            meeting: meeting_context::Endpoint::load(&descriptor),
+        };
+        assert!(definitions(Some(&access)).iter().any(|t| t["name"] == "read_meeting_context"));
+        assert!(!definitions(None).iter().any(|t| t["name"] == "read_meeting_context"));
+        let query = json!({"query":"秘密の合意","limit":60});
+        let found = call(root.path(), Some(&access), "read_meeting_context", query.clone()).await.unwrap();
+        let found: Value = serde_json::from_str(&found).unwrap();
+        assert!(found["text"].as_str().unwrap().contains("秘密の合意 🟢"));
+        let next = found["next_start"].as_u64().unwrap();
+        let page =
+            call(root.path(), Some(&access), "read_meeting_context", json!({"start":next, "limit":20}))
+                .await
+                .unwrap();
+        let page: Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page["text"], transcript.chars().skip(next as usize).take(20).collect::<String>());
+        assert!(call(root.path(), None, "read_meeting_context", query.clone()).await.is_err());
+        drop(reader);
+        assert!(!descriptor.exists());
+        assert!(call(root.path(), Some(&access), "read_meeting_context", query).await.is_err());
     }
 }
