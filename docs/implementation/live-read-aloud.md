@@ -6,7 +6,7 @@ The speed slider changes playback from 0.5× to 2×. **Stop** holds your place, 
 
 ## Audio capture and voices
 
-Windows initially transcribes the selected output. When that output is the only enabled playback device, WASAPI can exclude CoRuby's process tree while preserving that capture scope. On a machine with several outputs, choose the meeting application in **Live audio → Interviewer source** to capture that application's process tree. The app picker explains that its audio can span devices. When isolation is unavailable, ordinary transcription can continue on the selected output.
+On Windows, CoRuby follows apps playing on the selected meeting output automatically. Other playback devices can stay enabled. To change earbuds, open **Live audio → Session audio from**. If the same app plays on two outputs and Windows cannot separate its streams, CoRuby stops playback, keeps transcribing the selected output and checks when isolation becomes available again.
 
 macOS enables ScreenCaptureKit current-process audio exclusion when the call starts. On both platforms, CoRuby renders its narrator and the helper's received audio inside the native process on the selected output. The helper's WebView audio graph outputs silence. The interviewer and microphone remain separate inputs throughout the call. Wear earbuds to keep playback from reaching your microphone, and turn off computer sound sharing in the meeting app when sharing your screen.
 
@@ -21,7 +21,7 @@ On December 9, 2026, a Windows desktop fixture ran two overlapping speech cases 
 | CoRuby was reading an answer | “How would you shard the ledger table?” appeared once. |
 | The helper was speaking with read-aloud off | “How would you plan the next release?” appeared once. |
 
-The only answer cards were the typed seed and the two interviewer questions. A second run kept all three Windows outputs enabled, selected the interviewer application and reproduced both results. Separate native tests detected the selected application's tone, excluded CoRuby's simultaneous tone and revoked capture when the application exited.
+The only answer cards were the typed seed and the two interviewer questions. With automatic routing, Windows native tests kept the Logitech, Realtek and NVIDIA outputs enabled. Both overlapping-speech cases transcribed just the interviewer. A separate test played a distinct tone on Realtek while two successive interviewer processes played on the Logitech headset. The filtered stream retained each interviewer and excluded both CoRuby and the Realtek tone. When the interviewer process itself began playing on Realtek too, its Realtek tone stayed out of the filtered stream.
 
 Stop, Continue, speed changes and Replay were exercised through the live controls and by delivering shortcut messages to the Windows handler. The headset meter reached its noise floor during Stop and rose again during Continue. Ending a call during Replay also silenced the output. The configured Deepgram service returned 104 voices across 15 locales and synthesized a test phrase. Azure catalog and synthesis requests were checked with a test transport.
 

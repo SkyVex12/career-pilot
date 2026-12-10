@@ -14,6 +14,7 @@ struct Route {
 struct State {
     route: Result<String, String>,
     capture_failed: bool,
+    retry_output: Option<String>,
     revision: u64,
 }
 
@@ -23,6 +24,7 @@ impl Default for Isolation {
             state: Mutex::new(State {
                 route: Err("Playback isolation is unavailable for this call.".into()),
                 capture_failed: false,
+                retry_output: None,
                 revision: 0,
             }),
             changed: Condvar::new(),
@@ -32,32 +34,46 @@ impl Default for Isolation {
 
 impl Isolation {
     pub fn ready(&self, output_id: String) {
-        self.update_route(Ok(output_id));
+        self.update_route(Ok(output_id), None);
     }
 
     pub fn unavailable(&self, reason: impl Into<String>) {
-        self.update_route(Err(reason.into()));
+        self.unavailable_with_retry(reason, None);
     }
 
-    fn update_route(&self, route: Result<String, String>) {
+    pub fn unavailable_with_retry(&self, reason: impl Into<String>, retry_output: Option<String>) {
+        self.update_route(Err(reason.into()), retry_output);
+    }
+
+    fn update_route(&self, route: Result<String, String>, retry_output: Option<String>) {
         let mut state = self.0.state.lock().unwrap();
         // A late device notification cannot revive a failed capture source. Recovery
         // installs a new Isolation handle after its native stream opens.
-        if !state.capture_failed && state.route != route {
+        if !state.capture_failed && (state.route != route || state.retry_output != retry_output) {
             state.route = route;
+            state.retry_output = retry_output;
             self.notify(&mut state);
         }
     }
 
     pub fn capture_failed(&self, reason: impl Into<String>) {
+        self.capture_failed_with_retry(reason, None);
+    }
+
+    pub fn capture_failed_with_retry(&self, reason: impl Into<String>, retry_output: Option<String>) {
         let mut state = self.0.state.lock().unwrap();
         state.route = Err(reason.into());
+        state.retry_output = retry_output;
         state.capture_failed = true;
         self.notify(&mut state);
     }
 
     pub fn needs_fallback(&self) -> bool {
         self.0.state.lock().unwrap().capture_failed
+    }
+
+    pub fn retry_output(&self) -> Option<String> {
+        self.0.state.lock().unwrap().retry_output.clone()
     }
 
     pub fn status(&self) -> Result<String, String> {
@@ -86,6 +102,19 @@ impl Isolation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_temporary_route_conflicts_can_rearm_the_original_output() {
+        let route = Isolation::default();
+        route.unavailable_with_retry("Another app is changing its output.", Some("earbuds".to_owned()));
+        assert_eq!(route.retry_output().as_deref(), Some("earbuds"));
+        route.unavailable("The earbuds disconnected.");
+        assert!(route.retry_output().is_none());
+        route.capture_failed_with_retry("One app is using two outputs.", Some("earbuds".to_owned()));
+        route.ready("speakers".to_owned());
+        assert!(route.status().is_err());
+        assert_eq!(route.retry_output().as_deref(), Some("earbuds"));
+    }
 
     #[test]
     fn device_loss_between_status_check_and_wait_is_observed_immediately() {

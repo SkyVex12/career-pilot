@@ -35,7 +35,7 @@ impl AudioPreference {
         }
         let mut selected = current.clone();
         self.apply(&mut selected);
-        audio.switch(engine, &selected, Some(matches!(self, Self::OutputDevice(_))))
+        audio.switch(engine, &selected, Some(matches!(self, Self::OutputDevice(_))), None)
     }
 }
 

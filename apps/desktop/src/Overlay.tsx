@@ -319,7 +319,7 @@ function OverlayContent({ s, dispatch }: { s: SessionView; dispatch: ReturnType<
               <Icon name="split" size={15} /><span>Project AI</span>
             </button>}
             <LiveCallLanguage session={s} compact />
-            <OverlayAudio sessionId={s.sessionId} />
+            <OverlayAudio />
             <LiveAnswerReading session={s} hotkeys={hotkeys} />
           </Fragment>}
           <GuestsButton s={s} />

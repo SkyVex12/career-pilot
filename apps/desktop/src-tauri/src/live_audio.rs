@@ -16,24 +16,11 @@ use uuid::Uuid;
 pub const CHANGED: &str = "copilot://live-audio-changed";
 
 #[derive(Clone, Serialize, PartialEq)]
-pub(crate) struct MeetingApp {
-    id: String,
-    name: String,
-}
-
-enum SourceEdit {
-    Keep,
-    Select(Uuid, Option<MeetingApp>),
-}
-
-#[derive(Clone, Serialize, PartialEq)]
 pub(crate) struct Status {
     isolated: bool,
     reason: Option<String>,
     output_id: Option<String>,
     captures_audio: bool,
-    meeting_app: Option<MeetingApp>,
-    can_select_meeting_app: bool,
 }
 
 struct Reading {
@@ -65,7 +52,6 @@ struct Call {
     ended: bool,
     captures_system_audio: bool,
     isolation: Isolation,
-    meeting_app: Option<MeetingApp>,
     reading: Option<Reading>,
     // A Stop can overtake a pending speak command on the IPC executor.
     cancelled: VecDeque<String>,
@@ -97,8 +83,6 @@ impl Call {
             reason: route.as_ref().err().cloned(),
             output_id: route.ok(),
             captures_audio: self.captures_system_audio,
-            meeting_app: self.meeting_app.clone(),
-            can_select_meeting_app: cfg!(windows) && self.captures_system_audio && !self.ended,
         }
     }
 
@@ -149,7 +133,6 @@ impl LiveAudio {
             ended: false,
             captures_system_audio,
             isolation,
-            meeting_app: None,
             reading: None,
             cancelled: VecDeque::new(),
             pending: VecDeque::new(),
@@ -192,16 +175,12 @@ impl LiveAudio {
 
     /// Device edits and engine installation share audio_preferences. A failed switch
     /// keeps the old capture and capability. A successful one installs both together.
-    pub fn switch(&self, engine: &Engine, settings: &Settings, changed_output: Option<bool>) -> Res<()> {
-        self.switch_source(engine, settings, changed_output, SourceEdit::Keep)
-    }
-
-    fn switch_source(
+    pub fn switch(
         &self,
         engine: &Engine,
         settings: &Settings,
         changed_output: Option<bool>,
-        edit: SourceEdit,
+        _expected_output: Option<&str>,
     ) -> Res<()> {
         let mut call = self.0.lock().unwrap();
         if call.ended || !engine.captures_audio() {
@@ -219,34 +198,14 @@ impl LiveAudio {
                 .then_some(())
                 .ok_or_else(|| "The selected playback output is unavailable.".into());
         }
-        let selected = match edit {
-            SourceEdit::Keep => call.meeting_app.clone(),
-            SourceEdit::Select(session, app) => {
-                call.check(session)?;
-                app
-            }
-        };
-        let endpoint = || {
-            DeviceSource::live(
-                settings.mic_device.clone(),
-                settings.output_device.clone(),
-                changed_output,
-                isolation.clone(),
-            )
-        };
+        let source = DeviceSource::live(
+            settings.mic_device.clone(),
+            settings.output_device.clone(),
+            changed_output,
+            isolation.clone(),
+        );
         #[cfg(windows)]
-        let source = match selected.as_ref() {
-            Some(app) => DeviceSource::live_for_application(
-                settings.mic_device.clone(),
-                settings.output_device.clone(),
-                changed_output,
-                isolation.clone(),
-                app.id.clone(),
-            ),
-            None => endpoint(),
-        };
-        #[cfg(not(windows))]
-        let source = endpoint();
+        let source = source.require_output(_expected_output);
         let previous_helper = call
             .helper
             .as_ref()
@@ -259,7 +218,6 @@ impl LiveAudio {
             // Wake a monitor still waiting on the previous capture source.
             call.isolation.unavailable("Audio capture changed.");
             call.isolation = isolation;
-            call.meeting_app = selected;
         }
         // A microphone edit (or a failed device switch) can leave the same protected
         // speaker in place. Reopen that endpoint for the already connected helper room.
@@ -276,6 +234,8 @@ impl LiveAudio {
         tauri::async_runtime::spawn_blocking(move || {
             let mut last = None;
             let mut retry = Instant::now();
+            #[cfg(windows)]
+            let mut next_probe = Instant::now();
             loop {
                 let (route, revision, status, fallback) = {
                     let mut call = self.0.lock().unwrap();
@@ -289,7 +249,7 @@ impl LiveAudio {
                         call.quiesce();
                         call.reading_hotkeys = false;
                     }
-                    let fallback = call.meeting_app.is_none() && route.needs_fallback();
+                    let fallback = route.needs_fallback();
                     (route, revision, status, fallback)
                 };
                 if last.as_ref() != Some(&status) {
@@ -308,7 +268,7 @@ impl LiveAudio {
                     let _audio = state.audio_preferences.lock().unwrap();
                     let settings = state.settings.lock().unwrap().clone();
                     let mut call = self.0.lock().unwrap();
-                    if !call.ended && call.meeting_app.is_none() && call.isolation.needs_fallback() {
+                    if !call.ended && call.isolation.needs_fallback() {
                         call.quiesce();
                         let reason = call
                             .isolation
@@ -323,14 +283,41 @@ impl LiveAudio {
                         let source = DeviceSource::new(settings.mic_device, settings.output_device);
                         match engine.reconfigure_audio(Some(Box::new(source)), None) {
                             Ok(()) => {
+                                let retry_output = call.isolation.retry_output();
                                 call.isolation = Isolation::default();
-                                call.isolation
-                                    .unavailable(format!("{reason} Using ordinary meeting transcription."));
+                                call.isolation.unavailable_with_retry(
+                                    format!("{reason} Using ordinary meeting transcription."),
+                                    retry_output,
+                                );
                             }
                             Err(e) => tracing::warn!("Could not restore meeting audio: {e}"),
                         }
                     }
                     retry = Instant::now() + Duration::from_secs(2);
+                }
+                #[cfg(windows)]
+                if !fallback
+                    && next_probe <= Instant::now()
+                    && let Some(output) = route.retry_output()
+                {
+                    next_probe = Instant::now() + Duration::from_secs(2);
+                    let Some(engine) = engine.upgrade() else { break };
+                    let state = app.state::<AppState>();
+                    let _audio = state.audio_preferences.lock().unwrap();
+                    let settings = state.settings.lock().unwrap().clone();
+                    // A temporary cross-device session can end without a user action.
+                    // Keep the working endpoint recording until the metadata check passes.
+                    let same_output =
+                        self.0.lock().unwrap().isolation.retry_output().as_ref() == Some(&output);
+                    if same_output
+                        && copilot_client::audio::capture::can_restore_playback(
+                            settings.output_device.as_deref(),
+                            &output,
+                        )
+                        && let Err(e) = self.switch(&engine, &settings, None, Some(&output))
+                    {
+                        tracing::warn!("Could not restore isolated meeting audio: {e}");
+                    }
                 }
                 // Device callbacks wake us as soon as this route changes. The timeout
                 // also notices replacement handles, ended calls and scheduled retries.
@@ -384,58 +371,6 @@ pub(crate) async fn set_reading_hotkeys(
     })
     .map_err(|e| e.to_string())?;
     result.await.map_err(|_| "Shortcut registration stopped.".to_string())?
-}
-
-fn meeting_apps(settings: &Settings) -> Res<Vec<MeetingApp>> {
-    #[cfg(windows)]
-    {
-        let apps = copilot_client::audio::capture::meeting_applications(settings.output_device.as_deref())?;
-        Ok(apps.into_iter().map(|app| MeetingApp { id: app.id, name: app.name }).collect())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = settings;
-        Ok(Vec::new())
-    }
-}
-
-#[tauri::command]
-pub(crate) async fn live_meeting_apps(state: State<'_, AppState>, session_id: Uuid) -> Res<Vec<MeetingApp>> {
-    current(&state)?.0.lock().unwrap().check(session_id)?;
-    let settings = state.settings.lock().unwrap().clone();
-    tauri::async_runtime::spawn_blocking(move || meeting_apps(&settings)).await.map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn set_live_meeting_app(
-    app: AppHandle,
-    session_id: Uuid,
-    app_id: Option<String>,
-) -> Res<Status> {
-    if !cfg!(windows) {
-        return Err("Meeting application capture requires Windows.".into());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let _change = state.audio_preferences.lock().unwrap();
-        let audio = current(&state)?;
-        audio.0.lock().unwrap().check(session_id)?;
-        let settings = state.settings.lock().unwrap().clone();
-        let selected = match app_id {
-            Some(id) => Some(
-                meeting_apps(&settings)?
-                    .into_iter()
-                    .find(|app| app.id == id)
-                    .ok_or("The meeting app is no longer playing on the selected output.")?,
-            ),
-            None => None,
-        };
-        audio.switch_source(&*state.engine()?, &settings, None, SourceEdit::Select(session_id, selected))?;
-        let _ = app.emit(CHANGED, ());
-        Ok(audio.0.lock().unwrap().status())
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

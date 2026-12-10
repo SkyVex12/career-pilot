@@ -1,6 +1,6 @@
 //! Capture devices through cpal: the microphone ("me") and the system output ("them"). On
-//! Windows, cpal captures the selected output. WASAPI process exclusion is available when
-//! Windows can restrict that stream to the selected endpoint. macOS uses the separate
+//! Windows, live calls use the selected output's WASAPI render sessions to isolate CoRuby.
+//! Ordinary transcription and the pre-call check use endpoint loopback. macOS uses the separate
 //! AudioQueue/ScreenCaptureKit backend in capture_macos.rs.
 //!
 //! Each callback averages the device's channels and resamples to 16 kHz before handing the
@@ -22,8 +22,6 @@ use super::source::{AudioSource, CaptureError, Packet};
 #[cfg(windows)]
 #[path = "process_loopback.rs"]
 mod process_loopback;
-#[cfg(windows)]
-pub use process_loopback::application::{MeetingApplication, meeting_applications};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -37,6 +35,16 @@ fn info(device: &Device, default_id: Option<&str>) -> Option<DeviceInfo> {
     let id = device.id().ok()?.to_string();
     let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| id.clone());
     Some(DeviceInfo { is_default: default_id == Some(id.as_str()), id, name })
+}
+
+/// Check the original endpoint before replacing ordinary transcription after a temporary
+/// routing conflict. A change of the default device must never rearm playback on speakers.
+#[cfg(windows)]
+pub fn can_restore_playback(selected: Option<&str>, expected: &str) -> bool {
+    find(selected, true, true)
+        .ok()
+        .and_then(|device| device.id().ok())
+        .is_some_and(|id| id.to_string() == expected && process_loopback::can_isolate(expected))
 }
 
 /// Microphones.
@@ -154,18 +162,12 @@ fn open(
 pub struct DeviceSource {
     mic_id: Option<String>,
     output_id: Option<String>,
+    expected_output: Option<String>,
     changed_output: Option<bool>,
-    live: Option<LiveCapture>,
+    live: Option<Isolation>,
     ordinary_live: bool,
     handle: Option<(JoinHandle<()>, SyncSender<()>)>,
     pub errors: Arc<Mutex<Option<String>>>,
-}
-
-#[derive(Clone)]
-struct LiveCapture {
-    isolation: Isolation,
-    #[cfg(windows)]
-    application: Option<String>,
 }
 
 impl DeviceSource {
@@ -173,6 +175,7 @@ impl DeviceSource {
         Self {
             mic_id,
             output_id,
+            expected_output: None,
             changed_output: None,
             live: None,
             ordinary_live: false,
@@ -187,30 +190,15 @@ impl DeviceSource {
         changed_output: Option<bool>,
         isolation: Isolation,
     ) -> Self {
-        Self {
-            changed_output,
-            live: Some(LiveCapture {
-                isolation,
-                #[cfg(windows)]
-                application: None,
-            }),
-            ..Self::new(mic_id, output_id)
-        }
+        Self { changed_output, live: Some(isolation), ..Self::new(mic_id, output_id) }
     }
 
+    /// During automatic recovery, resolve the configured default again but require
+    /// it still names the original earbuds. The native watcher then guards future changes.
     #[cfg(windows)]
-    pub fn live_for_application(
-        mic_id: Option<String>,
-        output_id: Option<String>,
-        changed_output: Option<bool>,
-        isolation: Isolation,
-        application_id: String,
-    ) -> Self {
-        Self {
-            changed_output,
-            live: Some(LiveCapture { isolation, application: Some(application_id) }),
-            ..Self::new(mic_id, output_id)
-        }
+    pub fn require_output(mut self, expected: Option<&str>) -> Self {
+        self.expected_output = expected.map(str::to_owned);
+        self
     }
 
     /// Recovery after the owner has closed every player. Remain on the selected endpoint.
@@ -238,8 +226,9 @@ enum CallOutput {
 
 fn open_call_output(
     selected: Option<&str>,
+    expected: Option<&str>,
     changed: Option<bool>,
-    live: Option<LiveCapture>,
+    live: Option<Isolation>,
     ordinary_live: bool,
     tx: SyncSender<Packet>,
     errors: Arc<Mutex<Option<String>>>,
@@ -248,41 +237,34 @@ fn open_call_output(
     let selected = selected.filter(|id| !id.is_empty());
     let hosted = live.is_some() || ordinary_live;
     let device = find(selected, true, hosted || changed == Some(true));
+    if let Some(expected) = expected
+        && !device.as_ref().is_ok_and(|d| d.id().is_ok_and(|id| id.to_string() == expected))
+    {
+        return Err(CaptureError::Device("The original playback output changed.".into()));
+    }
     let device = match device {
         Err(reason) if changed == Some(true) => return Err(reason),
         other => other,
     };
-    if let Some(route) = live.as_ref() {
-        let isolation = &route.isolation;
+    if let Some(isolation) = live.as_ref() {
         #[cfg(windows)]
         {
             let endpoint = device.as_ref().ok().and_then(|d| d.id().ok()).map(|id| id.to_string());
-            // Application capture can never silently fall back to a whole endpoint. A
-            // rejected selection leaves the existing source in place during a live switch.
-            if let Some(application) = route.application.as_ref() {
-                let endpoint = endpoint.ok_or_else(|| {
-                    CaptureError::Device("The selected playback output disconnected.".into())
-                })?;
-                let stream = process_loopback::ProcessCapture::start_for_scope(
-                    endpoint,
-                    selected.is_none(),
-                    tx,
-                    isolation.clone(),
-                    Some(application.clone()),
-                )
-                .map_err(CaptureError::Device)?;
-                return Ok(CallOutput::Process { _stream: stream });
-            }
             if let Some(endpoint) = endpoint {
                 match process_loopback::ProcessCapture::start(
-                    endpoint,
+                    endpoint.clone(),
                     selected.is_none(),
                     tx.clone(),
                     isolation.clone(),
                 ) {
                     Ok(stream) => return Ok(CallOutput::Process { _stream: stream }),
-                    Err(reason) => isolation
-                        .unavailable(format!("Meeting transcription uses the selected output. {reason}")),
+                    // Leave the current ordinary source running if the route changed
+                    // after the recovery probe, including inside the endpoint watcher.
+                    Err(error) if expected.is_some() => return Err(CaptureError::Device(error.message())),
+                    Err(error) => isolation.unavailable_with_retry(
+                        format!("Meeting transcription uses the selected output. {}", error.message()),
+                        process_loopback::can_retry(&error).then_some(endpoint),
+                    ),
                 }
             }
         }
@@ -292,8 +274,8 @@ fn open_call_output(
     let device = match device {
         Ok(device) => device,
         Err(reason) if hosted && selected.is_some() => {
-            if let Some(route) = live {
-                route.isolation.unavailable(
+            if let Some(isolation) = live {
+                isolation.unavailable(
                     "The selected call output is disconnected. Choose an available output in Live audio.",
                 );
             }
@@ -308,6 +290,7 @@ fn open_call_output(
 impl AudioSource for DeviceSource {
     fn start(&mut self, tx: SyncSender<Packet>) -> Result<(), CaptureError> {
         let (mic_id, output_id, errors) = (self.mic_id.clone(), self.output_id.clone(), self.errors.clone());
+        let expected_output = self.expected_output.clone();
         let changed_output = self.changed_output;
         let live = self.live.clone();
         let ordinary_live = self.ordinary_live;
@@ -321,6 +304,7 @@ impl AudioSource for DeviceSource {
                     let me = open(&mic, false, tx.clone(), errors.clone())?;
                     let them = open_call_output(
                         output_id.as_deref(),
+                        expected_output.as_deref(),
                         changed_output,
                         live,
                         ordinary_live,

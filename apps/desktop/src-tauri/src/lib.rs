@@ -3303,8 +3303,6 @@ pub fn run() {
             save_settings,
             audio_preferences::set_audio_preference,
             live_audio::live_audio_status,
-            live_audio::live_meeting_apps,
-            live_audio::set_live_meeting_app,
             live_audio::control_live_answer,
             live_audio::set_reading_hotkeys,
             live_audio::live_narration_voices,
