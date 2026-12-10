@@ -329,8 +329,10 @@ impl AgentQuestion {
                 "means the participant. Interpret typed questions and follow-ups such as 'check again' ",
                 "in the same voice. Lead with a short answer they can say aloud. For an authorship ",
                 "question, say 'I opened it' when the participant's confirmed identity matches the ",
-                "PR author or reliable evidence attributes the action to them. If that link is unknown, ",
-                "give the verified status and author directly. A previous assistant calling a login ",
+                "PR author or reliable evidence attributes the action to them. If only the connected ",
+                "account matches, say 'My connected GitHub account opened it' and give the PR. A shared ",
+                "account alone cannot identify who operated it. Otherwise give the verified author and ",
+                "status directly. A previous assistant calling a login ",
                 "'your account' does not establish identity. For 'who contacted you', use recent ",
                 "incoming messages or mentions with a sender and time. Channel membership alone ",
                 "cannot identify who contacted them. Discuss the AI's own actions or permissions only when ",
@@ -352,7 +354,7 @@ impl AgentQuestion {
             AnswerMode::Standalone => "The user typed this project chat message.",
         };
         let github = if access.github_repository.is_some() {
-            "Use the project's list_pull_requests tool for live PR questions. For a feature, search the ticket or feature title across branches. An empty exact head search only covers that branch."
+            "Use the project's list_pull_requests tool for live PR questions. Set check_authorship to true when asked whether the participant or their account opened a PR. Use authored_by_connected_account from the verified result. For a feature, search the ticket or feature title across branches. An empty exact head search only covers that branch."
         } else {
             "CoRuby has no verified GitHub origin for this checkout. Use another available authorized source to verify PRs, or explain that the selected folder's github.com origin could not be verified on the project computer."
         };
@@ -824,6 +826,11 @@ mod tests {
             assert!(instructions.contains(speaker));
             assert_eq!(instructions.contains("meeting participant's answer"), mode != AnswerMode::Standalone);
             assert_eq!(instructions.contains("Use the project's list_pull_requests tool"), github);
+            assert_eq!(instructions.contains("Set check_authorship to true"), github);
+            assert_eq!(
+                instructions.contains("My connected GitHub account opened it"),
+                mode != AnswerMode::Standalone
+            );
             assert_eq!(instructions.contains("no verified GitHub origin"), !github);
             assert!(!instructions.contains(previous));
             assert_eq!(

@@ -356,42 +356,69 @@ fn pre_tool(request: &Value) -> bool {
         && request["input"]["hook_event_name"] == "PreToolUse"
 }
 
+fn wire_server_name(raw: &str) -> String {
+    raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
+}
+
+fn project_ready(servers: &[Value], expected: &WorkspaceServer) -> Result<bool, String> {
+    const CONFLICT: &str = "Claude Code resolved a different transport for CoRuby's project tools. Check for a conflicting MCP server named coruby_project.";
+    let mut project = None;
+    for server in servers {
+        let Some(raw) = server["name"].as_str() else { continue };
+        if wire_server_name(raw) == "coruby_project" {
+            if raw != "coruby_project" || project.is_some() {
+                return Err(CONFLICT.into());
+            }
+            project = Some(server);
+        }
+    }
+    let Some(project) = project else { return Ok(false) };
+    let connected = project["status"] == "connected";
+    // A pending entry can precede its configuration details. A connected transport
+    // must match all three fields before a single project tool is authorized.
+    for (observed, required) in [
+        (&project["scope"], json!("dynamic")),
+        (&project["config"]["command"], json!(expected.command)),
+        (&project["config"]["args"], json!(expected.args)),
+    ] {
+        if (connected || !observed.is_null()) && observed != &required {
+            return Err(CONFLICT.into());
+        }
+    }
+    match project["status"].as_str() {
+        Some("connected") => Ok(true),
+        Some("pending") => Ok(false),
+        _ => Err("Claude Code couldn't start CoRuby's project tools. Check that the project folder is available, then retry.".into()),
+    }
+}
+
 fn inventory(status: &Value, project_server: &WorkspaceServer) -> Result<Inventory, String> {
+    let entries = status["mcpServers"].as_array().ok_or(TOOLS_ERROR)?;
+    if !project_ready(entries, project_server)? {
+        return Err(
+            "CoRuby's project tools didn't connect to Claude Code in time. Retry the question.".into()
+        );
+    }
     let mut allowed = BTreeSet::new();
     let mut denied = BTreeSet::new();
     let mut settled = BTreeSet::new();
     let mut availability = Map::new();
-    let mut project_ready = false;
     let mut servers = std::collections::BTreeMap::new();
-    for server in status["mcpServers"].as_array().ok_or(TOOLS_ERROR)? {
+    for server in entries {
         let Some(raw) = server["name"].as_str() else { continue };
-        let name: String =
-            raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let name = wire_server_name(raw);
         if server_name(&name) {
             // Distinct cloud, plugin and local names can normalize to the same wire prefix.
-            servers.entry(name).and_modify(|entry| *entry = None).or_insert(Some((raw, server)));
+            servers.entry(name).and_modify(|entry| *entry = None).or_insert(Some(server));
         }
     }
     for (name, server) in servers {
-        let Some((raw, s)) = server else {
-            if name == "coruby_project" {
-                return Err(TOOLS_ERROR.into());
-            }
+        let Some(s) = server else {
             denied.insert(format!("mcp__{name}"));
             settled.insert(name.clone());
             availability.insert(name, json!("conflicting MCP server names in Claude"));
             continue;
         };
-        if name == "coruby_project" {
-            if raw != name
-                || s["scope"] != "dynamic"
-                || s["config"]["command"] != project_server.command
-                || s["config"]["args"] != json!(project_server.args)
-            {
-                return Err("Claude Code resolved a different transport for CoRuby's project tools. Check for a conflicting MCP server named coruby_project.".into());
-            }
-            project_ready = s["status"] == "connected";
-        }
         // On some connections Claude reports the transport before it has any tool list.
         // An eventual callback can obtain a verified list using the same refresh path.
         if s["status"] != "pending"
@@ -436,11 +463,6 @@ fn inventory(status: &Value, project_server: &WorkspaceServer) -> Result<Invento
             availability.insert(name, json!({"status":"connected", "verified_read_tools":verified_reads}));
         }
     }
-    if !project_ready {
-        return Err(
-            "CoRuby's project tools didn't connect to Claude Code in time. Retry the question.".into()
-        );
-    }
     Ok(Inventory { allowed, denied, settled, availability })
 }
 
@@ -457,6 +479,28 @@ fn question_names_server(server: &str, question_words: &BTreeSet<String>) -> boo
             || (matches!(word.as_str(), "atlassian" | "rovo")
                 && ["jira", "confluence", "jql"].iter().any(|product| question_words.contains(*product)))
     })
+}
+
+fn readiness_deadline(
+    servers: &[Value],
+    project_server: &WorkspaceServer,
+    question_words: &BTreeSet<String>,
+    started: tokio::time::Instant,
+    verification_deadline: tokio::time::Instant,
+) -> Result<Option<tokio::time::Instant>, String> {
+    if !project_ready(servers, project_server)? {
+        return Ok(Some(verification_deadline));
+    }
+    let mut wait_until = None;
+    for service in servers.iter().filter(|s| s["status"] == "pending") {
+        // Older Claude versions pick the first model request's schemas when the turn
+        // starts. Give an explicitly named, still-connecting service extra time.
+        if service["name"].as_str().is_some_and(|name| question_names_server(name, question_words)) {
+            return Ok(Some((started + Duration::from_secs(10)).min(verification_deadline)));
+        }
+        wait_until = Some((started + Duration::from_secs(6)).min(verification_deadline));
+    }
+    Ok(wait_until)
 }
 
 pub(super) async fn configure(
@@ -483,23 +527,14 @@ pub(super) async fn configure(
             .map(str::to_lowercase)
             .collect();
         let started = tokio::time::Instant::now();
-        let deadline = started + Duration::from_secs(6);
-        // Older Claude versions pick the first model request's schemas when the turn
-        // starts. Give only an explicitly named, still-connecting service extra time.
-        let requested_deadline =
-            (started + Duration::from_secs(10)).min(startup_deadline - Duration::from_secs(2));
+        // Reserve the last two seconds for applying native permissions after verification.
+        let verification_deadline = startup_deadline - Duration::from_secs(2);
         let status = loop {
             let status = control(input, output, json!({"subtype":"mcp_status"})).await?;
             let servers = status["mcpServers"].as_array().ok_or(TOOLS_ERROR)?;
-            let requested_pending = servers.iter().any(|s| {
-                s["status"] == "pending"
-                    && s["name"].as_str().is_some_and(|name| question_names_server(name, &question_words))
-            });
-            let wait_until = if requested_pending { requested_deadline } else { deadline };
-            if servers.iter().any(|s| s["name"] == "coruby_project")
-                && !servers.iter().any(|s| s["status"] == "pending")
-                || tokio::time::Instant::now() >= wait_until
-            {
+            let wait_until =
+                readiness_deadline(servers, project_server, &question_words, started, verification_deadline)?;
+            if wait_until.is_none_or(|limit| tokio::time::Instant::now() >= limit) {
                 break status;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -563,6 +598,55 @@ mod tests {
             "config":{"command":"fixture","args":[]},"tools":[{"name":"read_file"}]})];
         all.extend(servers);
         json!({"mcpServers":all})
+    }
+
+    #[test]
+    fn required_project_server_uses_the_remaining_budget_until_its_transport_is_ready() {
+        let server = test_policy("").project_server;
+        let start = tokio::time::Instant::now();
+        let last_check = start + Duration::from_secs(13);
+        let words = BTreeSet::from(["jira".into()]);
+        let configured = status(vec![])["mcpServers"][0].clone();
+        let jira = json!({"name":"Atlassian", "status":"pending"});
+        let slack = json!({"name":"Slack", "status":"connected"});
+        let pending = json!({"name":"coruby_project", "status":"pending"});
+        let decide = |entries: &[Value]| readiness_deadline(entries, &server, &words, start, last_check);
+        for entries in
+            [vec![], vec![slack.clone()], vec![pending.clone(), slack.clone()], vec![pending, jira.clone()]]
+        {
+            assert_eq!(decide(&entries).unwrap(), Some(last_check));
+        }
+        assert_eq!(decide(&[configured.clone(), slack]).unwrap(), None);
+        assert_eq!(decide(&[configured.clone(), jira]).unwrap(), Some(start + Duration::from_secs(10)));
+        assert_eq!(
+            decide(&[configured, json!({"name":"Slack", "status":"pending"})]).unwrap(),
+            Some(start + Duration::from_secs(6))
+        );
+    }
+
+    #[test]
+    fn terminal_project_failures_and_conflicting_transports_end_discovery_immediately() {
+        let server = test_policy("").project_server;
+        let start = tokio::time::Instant::now();
+        let configured = status(vec![])["mcpServers"][0].clone();
+        let connecting = json!({"name":"Atlassian", "status":"pending"});
+        let words = BTreeSet::from(["jira".into()]);
+        for invalid in [
+            vec![json!({"name":"coruby_project","status":"disabled"})],
+            vec![json!({"name":"coruby_project","status":"failed"})],
+            vec![json!({"name":"coruby_project","status":"pending","config":{"command":"different"}})],
+            vec![json!({"name":"coruby_project","scope":"user","status":"pending"})],
+            vec![json!({"name":"coruby_project","status":"connected"})],
+            vec![json!({"name":"coruby.project","status":"pending"})],
+            vec![configured.clone(), configured],
+        ] {
+            let mut entries = invalid;
+            entries.push(connecting.clone());
+            assert!(
+                readiness_deadline(&entries, &server, &words, start, start + Duration::from_secs(13))
+                    .is_err()
+            );
+        }
     }
 
     fn hook(id: &str, name: &str) -> Value {

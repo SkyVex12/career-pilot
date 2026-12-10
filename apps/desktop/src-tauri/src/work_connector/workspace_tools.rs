@@ -312,6 +312,7 @@ fn definitions(access: Option<&ProjectAccess>) -> Vec<Value> {
                 "base":{"type":"string","description":"Exact target branch."},
                 "head":{"type":"string","description":"Exact source branch. Omit for a feature search across source branches."},
                 "title":{"type":"string","minLength":1,"maxLength":80,"description":"Feature words or a ticket ID to match in PR titles."},
+                "check_authorship":{"type":"boolean","default":false,"description":"For a question about who opened a PR, compare its author to the connected GitHub account on the project computer."},
                 "limit":limit(100)
             }),
             &[],
@@ -357,6 +358,8 @@ enum Tool {
         head: Option<String>,
         title: Option<String>,
         limit: Option<usize>,
+        #[serde(default)]
+        check_authorship: bool,
     },
 }
 
@@ -413,7 +416,7 @@ async fn call(
                 ))
                 .await?
         }
-        Tool::ListPullRequests { base, head, title, limit } => {
+        Tool::ListPullRequests { base, head, title, limit, check_authorship } => {
             let repo = repo.ok_or("This project connection has no verified github.com origin.")?;
             let origin = repo
                 .sources
@@ -427,6 +430,7 @@ async fn call(
                 head.as_deref(),
                 title.as_deref(),
                 limit.unwrap_or(30).clamp(1, 100),
+                check_authorship,
             ))
             .await?
         }
@@ -470,6 +474,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(hosted["result"]["isError"], true);
+        assert_eq!(
+            call(&root, None, "list_pull_requests", json!({"check_authorship":true})).await.unwrap_err(),
+            "This project connection has no verified github.com origin."
+        );
+        assert_eq!(
+            call(&root, None, "list_pull_requests", json!({"check_authorship":"true"})).await.unwrap_err(),
+            "Unknown project tool or invalid arguments."
+        );
         assert_eq!(
             call(&root, None, "list_pull_requests", json!({"repository":"someone/else"})).await.unwrap_err(),
             "Unknown project tool or invalid arguments."

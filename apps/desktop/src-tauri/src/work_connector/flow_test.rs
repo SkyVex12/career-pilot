@@ -106,8 +106,9 @@ async fn legacy_projects_bind_the_local_github_origin_once_and_keep_answering_wi
     let mut restored: Grant = serde_json::from_value(serde_json::to_value(&grant).unwrap()).unwrap();
     assert!(!restored.bind_existing_repository().await);
     assert_eq!(restored.sources_for("codex").github_repository.as_deref(), Some("example/pioneer"));
-    let refused =
-        super::repository::pull_requests(&path, "example/pioneer", None, None, None, 5).await.unwrap_err();
+    let refused = super::repository::pull_requests(&path, "example/pioneer", None, None, None, 5, true)
+        .await
+        .unwrap_err();
     assert!(refused.contains("origin changed"));
     assert!(restored.sources_for("codex").work_context);
 }
