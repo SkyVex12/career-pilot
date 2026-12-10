@@ -30,6 +30,20 @@ const board = (panels: Record<string, TrackerSourcePanel>, ids: string[] = []) =
 const local = [app("native", "Native", "Designer")];
 const catalog = { local, here: "me" };
 
+it("shares a still-pending opening read even when the server takes longer than the freshness window", async () => {
+  vi.useFakeTimers();
+  let reads = 0, finish!: (value: unknown) => void;
+  ipc.api("GET", path, () => { reads++; return new Promise(resolve => { finish = resolve; }); });
+  const hook = renderHook(() => useTrackerOpening(scope, connection, true));
+  await tick(30_001);
+  hook.result.current?.prepare();
+  const pending = hook.result.current?.take();
+  const response = board({ applied: batch([row("one")]) });
+  await act(async () => finish(response));
+  expect(await pending).toEqual(response);
+  expect(reads).toBe(1);
+});
+
 it("discards unclaimed board reads on writes, relinks, expiry and profile changes", async () => {
   vi.useFakeTimers();
   let reads = 0;

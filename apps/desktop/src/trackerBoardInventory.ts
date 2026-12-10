@@ -98,27 +98,29 @@ function firstBoardPage(scope: WorkspaceRequestScope, query = "", refresh = fals
 // The workspace can start the one opening request while the signed-in Start screen is visible.
 // Tracker claims the same promise, even if the user navigates before the response arrives.
 class TrackerOpening {
-  private entry?: { read: ReturnType<typeof firstBoardPage>; started: number };
+  private entry?: { read: ReturnType<typeof firstBoardPage>; expires: number };
   private claimed = false;
   constructor(private scope: WorkspaceRequestScope, private budget: LegacyReadBudget) {}
   prepare() {
     if (this.claimed) return;
-    if (this.entry && Date.now() - this.entry.started < openingLifetime) return;
+    if (this.entry && Date.now() < this.entry.expires) return;
     if (this.budget.avoidExpensiveBootstrap() || this.budget.delayForThrottle() > 0) return;
     const read = firstBoardPage(this.scope);
-    this.entry = { read, started: Date.now() };
-    void read.catch(error => {
+    const entry = { read, expires: Infinity };
+    this.entry = entry;
+    void read.then(() => { entry.expires = Date.now() + openingLifetime; }, error => {
       if (this.entry?.read !== read) return;
       if (throttled(error)) this.budget.throttled(error);
       // A known legacy response should still lead straight to its supported paging path.
-      if (!unavailable(error)) this.clear();
+      if (unavailable(error)) entry.expires = Date.now() + openingLifetime;
+      else this.clear();
     });
   }
   take() {
     this.claimed = true;
     const entry = this.entry;
     this.clear();
-    if (entry && Date.now() - entry.started < openingLifetime) return entry.read;
+    if (entry && Date.now() < entry.expires) return entry.read;
   }
   clear() { this.entry = undefined; }
 }
