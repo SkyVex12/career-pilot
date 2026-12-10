@@ -43,6 +43,11 @@ impl LaunchAncestry {
             None
         }
     }
+
+    fn covers_launch_of(&self, pid: u32, birth: u64) -> Option<bool> {
+        let &(_, oldest) = self.chain.last()?;
+        Some(self.reached_root || oldest < birth || self.chain.contains(&(pid, birth)))
+    }
 }
 
 pub(super) fn current() -> &'static LaunchAncestry {
@@ -68,8 +73,7 @@ pub fn windows_launch_predates_or_includes(shell_pid: u32) -> Option<bool> {
         return Some(true);
     }
     let shell = super::SelectedProcess::pin(shell_pid).ok()??;
-    chain.chain.last()?;
-    Some(chain.contains_ancestor(shell_pid, shell.birth).is_some())
+    chain.covers_launch_of(shell_pid, shell.birth)
 }
 
 #[cfg(test)]
@@ -117,5 +121,16 @@ mod tests {
         let chain = snapshot(&[(40, 30), (30, 0)], &[(40, Some(8)), (30, Some(3))]);
         assert_eq!(chain.contains_ancestor(15, 1), Some(false));
         assert_eq!(chain.contains_ancestor(30, 3), Some(true));
+        assert_eq!(chain.covers_launch_of(15, 1), Some(true));
+    }
+
+    #[test]
+    fn a_partial_snapshot_must_reach_the_shell_or_predate_it() {
+        let chain = snapshot(&[(40, 30), (30, 15)], &[(40, Some(8)), (30, Some(4)), (15, None)]);
+        assert_eq!(chain.covers_launch_of(30, 4), Some(true));
+        assert_eq!(chain.covers_launch_of(20, 5), Some(true));
+        assert_eq!(chain.covers_launch_of(20, 4), Some(false));
+        assert_eq!(chain.covers_launch_of(20, 3), Some(false));
+        assert_eq!(LaunchAncestry::default().covers_launch_of(20, 5), None);
     }
 }

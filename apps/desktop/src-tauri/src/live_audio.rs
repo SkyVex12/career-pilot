@@ -81,7 +81,9 @@ impl Call {
         Status {
             isolated: route.is_ok() && !self.ended,
             reason: route.as_ref().err().cloned(),
-            output_id: route.ok(),
+            // Keep consent bound to the selected earbuds while Windows retries
+            // isolation. Every playback command still checks the actual route.
+            output_id: route.ok().or_else(|| self.isolation.retry_output()),
             captures_audio: self.captures_system_audio,
         }
     }
@@ -604,6 +606,20 @@ mod tests {
         isolation.ready("late route notification".into());
         assert!(isolation.needs_fallback());
         assert!(isolation.status().is_err());
+    }
+
+    #[test]
+    fn a_retry_identifies_the_waiting_headset_without_allowing_playback() {
+        let isolation = Isolation::default();
+        let audio = LiveAudio::new(true, isolation.clone());
+        let session = Uuid::now_v7();
+        audio.bind(session);
+        isolation.unavailable_with_retry("Waiting for isolation.", Some("earbuds".into()));
+        let call = audio.0.lock().unwrap();
+        let status = call.status();
+        assert_eq!(status.output_id.as_deref(), Some("earbuds"));
+        assert!(!status.isolated);
+        assert!(call.route(session, "earbuds").is_err());
     }
 
     #[test]

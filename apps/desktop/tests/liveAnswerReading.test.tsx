@@ -217,33 +217,97 @@ describe("the live host's read-aloud controls", () => {
     await c.send(c.question("one"), c.chunk("one", "An answer", 0), c.done("one", 1));
     await c.changeRoute({ ...ready, isolated: false, output_id: null, reason: "Selected earbuds disconnected." });
     expect(c.stop()).toHaveLength(1);
-    expect(toggle).toBeDisabled();
-    expect(toggle).not.toBeChecked();
+    expect(toggle).toBeEnabled();
+    expect(toggle).toBeChecked();
     expect(panel.getByText("Selected earbuds disconnected.")).toBeVisible();
     expect(c.registeredKeys().map(change => change.enabled)).toEqual([true, false]);
     expect(Number(c.registeredKeys()[1].revision)).toBeGreaterThan(Number(c.registeredKeys()[0].revision));
     await c.changeRoute(ready);
+    expect(toggle).toBeChecked();
     await c.send(c.question("two"), c.chunk("two", "After reconnection", 0), c.done("two", 1));
     expect(c.speak()).toHaveLength(1);
+    await c.changeRoute({ ...ready, output_id: "other" });
+    expect(c.speak().map(read => read.text)).toEqual(["An answer", "After reconnection"]);
   });
 
-  it("keeps the selected-output transcript working when playback isolation is unavailable", async () => {
-    const reason = "CoRuby cannot isolate playback on this output. Meeting transcription continues.";
-    const c = call({ ...ready, isolated: false, reason });
-    const panel = await openReading();
-    expect(panel.getByRole("switch", { name: "Read answers aloud" })).toBeDisabled();
-    expect(panel.getByText(reason)).toBeVisible();
+  it("arms during ordinary capture, then reads waiting primaries exactly once on the confirmed output", async () => {
+    const pending = { ...ready, isolated: false, reason: "Another playback app is changing routes." };
+    const c = call(pending);
+    const panel = await enable();
+    const toggle = panel.getByRole("switch", { name: "Read answers aloud" });
+    expect(panel.getByText(/Waiting for private playback/)).toBeVisible();
+    expect(c.registeredKeys()).toHaveLength(0);
     expect(panel.getAllByRole("switch")).toHaveLength(1);
     await c.send(c.server({ type: "transcript.final", channel: "them", seg_id: "normal", text: "How is recovery tested?", start_ms: 20, end_ms: 850 }));
     expect(within(screen.getByRole("region", { name: "Transcript" })).getByText("How is recovery tested?")).toBeVisible();
+    await c.send(c.question("one"), c.chunk("one", "Primary one.", 0), c.done("one", 1), c.done("one", 1, "deep"));
     expect(c.speak()).toEqual([]);
+    await c.changeRoute(ready);
+    expect(c.speak().map(item => item.text)).toEqual(["Primary one."]);
+    await c.send(c.question("two"), c.chunk("two", "Primary two.", 0), c.done("two", 1));
+    await c.changeRoute(pending);
+    expect(toggle).toBeChecked();
+    expect(c.stop()).toEqual([{ sessionId: "call", requestId: c.speak()[0].requestId }]);
+    await c.send(c.connection(true), c.done("one", 1), c.done("two", 1, "deep"));
+    await c.changeRoute(ready);
+    expect(c.speak().map(item => item.text)).toEqual(["Primary one.", "Primary two."]);
+    await c.finish(0);
+    await c.changeRoute(pending);
+    await c.send(c.question("three"), c.chunk("three", "Pending.", 0), c.done("three", 1));
+    await userEvent.click(toggle);
+    await c.changeRoute(ready);
+    expect(toggle).not.toBeChecked();
+    expect(c.speak()).toHaveLength(2);
+  });
+
+  it("pins the confirmed device while the first capture status has no endpoint", async () => {
+    const c = call({ isolated: false, output_id: null, reason: "Waiting for the call's output." });
+    ipc.handle("voice_devices", () => [{ id: "earbuds", call: true, private: true }]);
+    const panel = await enable();
+    expect(panel.getByText("Waiting for the call's output.")).toBeVisible();
+    await c.send(c.question("one"), c.chunk("one", "Pending.", 0), c.done("one", 1));
+    expect(c.speak()).toHaveLength(0);
+    await c.changeRoute(ready);
+    expect(c.speak().map(item => item.outputId)).toEqual(["earbuds"]);
+  });
+
+  it.each(["before", "after"])("never sends an unbound confirmation to a speaker appearing %s the click", async when => {
+    const c = call({ isolated: false, output_id: null, reason: "Waiting for the call's output." });
+    let device = { id: "speakers", call: true, private: false };
+    ipc.handle("voice_devices", () => [device]);
+    const panel = await openReading();
+    const toggle = panel.getByRole("switch", { name: "Read answers aloud" });
+    await userEvent.click(toggle);
+    const speakers = { ...ready, output_id: "speakers" };
+    if (when === "before") await c.changeRoute(speakers);
+    await confirm();
+    if (when === "after") await c.changeRoute(speakers);
+    expect(toggle).toBeChecked();
+    await c.send(c.question("one"), c.chunk("one", "Private answer.", 0), c.done("one", 1));
+    expect(c.speak()).toHaveLength(0);
+    expect(panel.getByText(/Waiting for your earbuds/)).toBeVisible();
+    device = { id: "earbuds", call: true, private: true };
+    await c.changeRoute(ready);
+    await waitFor(() => expect(c.speak().map(item => item.outputId)).toEqual(["earbuds"]));
+  });
+
+  it("recovers when the overlay opens before native call binding, without a second click or a route event", async () => {
+    const c = call();
+    let bound = false;
+    ipc.handle("live_audio_status", () => { if (!bound) throw new Error("Start a call first."); return ready; });
+    ipc.handle("voice_devices", () => [{ id: "earbuds", call: true, private: true }]);
+    await enable();
+    await c.send(c.question("one"), c.chunk("one", "After binding.", 0), c.done("one", 1));
+    expect(c.speak()).toHaveLength(0);
+    bound = true;
+    await waitFor(() => expect(c.speak().map(item => item.text)).toEqual(["After binding."]), { timeout: 2500 });
   });
 
   it("requires an explicit cloud choice when no installed voice is available", async () => {
     const c = call(ready, false, []);
-    const panel = await openReading();
-    const toggle = panel.getByRole("switch", { name: "Read answers aloud" });
-    expect(toggle).toBeDisabled();
+    const panel = await enable();
+    await c.send(c.question("one"), c.chunk("one", "Selected cloud voice.", 0), c.done("one", 1));
+    expect(c.speak()).toHaveLength(0);
     const voices = panel.getByRole("button", { name: "Narration voice" });
     await waitFor(() => expect(voices).toBeEnabled());
     await userEvent.click(voices);
@@ -252,9 +316,6 @@ describe("the live host's read-aloud controls", () => {
     await userEvent.type(screen.getByRole("combobox", { name: "Search voices or accents" }), "United Kingdom");
     await userEvent.keyboard("{Enter}");
     expect(voices).toHaveFocus();
-    await userEvent.click(toggle);
-    await confirm();
-    await c.send(c.question("one"), c.chunk("one", "Selected cloud voice.", 0), c.done("one", 1));
     expect(c.speak()[0].voiceId).toBe("azure:b");
   });
 
