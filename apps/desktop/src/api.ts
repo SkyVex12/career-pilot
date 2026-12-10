@@ -502,7 +502,7 @@ export const api = {
     invoke<void>("control_live_answer", { sessionId, requestId, paused, rate, revision }),
   setReadingHotkeys: (sessionId: string, enabled: boolean, revision: number) =>
     invoke<void>("set_reading_hotkeys", { sessionId, enabled, revision }),
-  showOverlay: (show: boolean) => invoke<void>("show_overlay", { show }),
+  showOverlay: (show: boolean, followWorkspace = false) => invoke<void>("show_overlay", { show, followWorkspace }),
   /** Preferences for the main workspace window. The live overlay remains independent. */
   windowPrefs: () => invoke<OverlayPrefs>("window_prefs"),
   setWindowOpacity: (value: number) => invoke<void>("set_window_opacity", { value }),

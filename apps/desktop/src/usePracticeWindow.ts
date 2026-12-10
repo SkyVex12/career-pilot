@@ -9,14 +9,14 @@ export function usePracticeWindow(sessionId: string | null, running: boolean, on
   const owned = useRef(false);
   const live = useRef(running);
   live.current = running;
-  const show = () => {
+  const show = (followWorkspace: boolean) => {
     if (!supported || live.current) return;
     const ticket = ++revision.current;
     queue.current = queue.current.then(async () => {
       if (revision.current !== ticket || live.current) return;
       await api.setClickThrough(false);
       if (revision.current !== ticket || live.current) return;
-      await api.showOverlay(true);
+      await api.showOverlay(true, followWorkspace);
       owned.current = true;
     }).catch(() => {
       if (revision.current === ticket) onError("Could not open the floating overlay. You can continue the interview here.");
@@ -32,8 +32,8 @@ export function usePracticeWindow(sessionId: string | null, running: boolean, on
   };
   useEffect(() => {
     if (!sessionId) return;
-    show();
+    show(true);
     return () => { void close(); };
   }, [sessionId, supported]);
-  return { supported, show, close };
+  return { supported, show: () => show(false), close };
 }

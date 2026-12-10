@@ -24,6 +24,8 @@ mod macos_window_menu;
 #[cfg(windows)]
 mod native_helpers;
 mod native_screen;
+#[cfg(all(test, windows))]
+mod overlay_display_test;
 mod program_name;
 mod project_chat_history;
 mod recording_audio;
@@ -2336,6 +2338,9 @@ async fn seat_join(app: AppHandle, state: State<'_, AppState>, request: SeatJoin
         drop(notification_lease);
     });
     if let Some(overlay) = app.get_webview_window("overlay") {
+        if let Err(error) = place_overlay_for_workspace(&overlay) {
+            tracing::warn!("Assistant overlay placement: {error}");
+        }
         let _ = stealth::show(&overlay);
         stealth::refresh(&app);
     }
@@ -2463,9 +2468,12 @@ fn install_update(app: AppHandle) -> Res<()> {
 }
 
 #[tauri::command]
-fn show_overlay(app: AppHandle, show: bool) -> Res<()> {
+fn show_overlay(app: AppHandle, show: bool, follow_workspace: Option<bool>) -> Res<()> {
     let w = app.get_webview_window("overlay").ok_or("no overlay window")?;
     if show {
+        if follow_workspace == Some(true) {
+            place_overlay_for_workspace(&w)?;
+        }
         bring_back_overlay(&w);
         // The overlay is created hidden. Set exclusion again once it is on screen, in case the
         // call at startup did not stick, and give it the same name as the main window.
@@ -2639,26 +2647,34 @@ fn overlay_frame(w: &WebviewWindow) -> Option<(i32, i32, u32, u32)> {
 
 /// The monitors that exist now, by their work area (so the overlay never hides under a taskbar).
 fn monitor_infos(w: &WebviewWindow) -> Vec<layout::MonitorInfo> {
-    w.available_monitors()
-        .unwrap_or_default()
-        .iter()
-        .map(|m| {
-            let a = m.work_area();
-            layout::MonitorInfo {
-                key: layout::monitor_key(
-                    m.name().map(String::as_str),
-                    a.position.x,
-                    a.position.y,
-                    a.size.width,
-                    a.size.height,
-                ),
-                x: a.position.x,
-                y: a.position.y,
-                w: a.size.width,
-                h: a.size.height,
-            }
-        })
-        .collect()
+    w.available_monitors().unwrap_or_default().iter().map(monitor_info).collect()
+}
+
+fn monitor_info(m: &tauri::Monitor) -> layout::MonitorInfo {
+    let a = m.work_area();
+    layout::MonitorInfo {
+        key: layout::monitor_key(
+            m.name().map(String::as_str),
+            a.position.x,
+            a.position.y,
+            a.size.width,
+            a.size.height,
+        ),
+        x: a.position.x,
+        y: a.position.y,
+        w: a.size.width,
+        h: a.size.height,
+        scale: m.scale_factor(),
+    }
+}
+
+fn overlay_monitor_key(w: &WebviewWindow, frame: (i32, i32, u32, u32)) -> Option<String> {
+    if let Ok(Some(monitor)) = w.current_monitor() {
+        return Some(monitor_info(&monitor).key);
+    }
+    let (x, y, width, height) = frame;
+    let monitors = monitor_infos(w);
+    layout::monitor_for_window(&monitors, x, y, width, height).map(|index| monitors[index].key.clone())
 }
 
 /// The monitor the overlay is on now and the layout remembered for it, deriving a default from
@@ -2666,9 +2682,7 @@ fn monitor_infos(w: &WebviewWindow) -> Vec<layout::MonitorInfo> {
 fn current_layout(app: &AppHandle) -> Option<(String, MonitorLayout)> {
     let w = overlay_window(app)?;
     let (x, y, fw, fh) = overlay_frame(&w)?;
-    let monitors = monitor_infos(&w);
-    let idx = layout::monitor_for_window(&monitors, x, y, fw, fh)?;
-    let key = monitors[idx].key.clone();
+    let key = overlay_monitor_key(&w, (x, y, fw, fh))?;
     let saved = app.state::<AppState>().settings.lock().unwrap().layouts.get(&key).copied();
     let l =
         saved.unwrap_or(MonitorLayout { x, y, w: fw, h: fh, opacity: layout::MAX_OPACITY, compact: false });
@@ -2782,9 +2796,7 @@ fn remember_geometry(app: &AppHandle) {
         return;
     }
     let Some((x, y, fw, fh)) = overlay_frame(&w) else { return };
-    let monitors = monitor_infos(&w);
-    let Some(idx) = layout::monitor_for_window(&monitors, x, y, fw, fh) else { return };
-    let key = monitors[idx].key.clone();
+    let Some(key) = overlay_monitor_key(&w, (x, y, fw, fh)) else { return };
     let (prev_monitor, saved) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().unwrap();
@@ -2812,11 +2824,56 @@ fn place_overlay(app: &AppHandle) {
         let s = state.settings.lock().unwrap();
         (s.layouts.clone(), s.overlay_monitor.clone())
     };
-    if let Some(p) = layout::place(&layouts, &monitors, prefer.as_deref()) {
-        let _ = w.set_size(PhysicalSize::new(p.layout.w, p.layout.h));
-        let _ = w.set_position(PhysicalPosition::new(p.layout.x, p.layout.y));
-        store_layout(app, &p.key, p.layout);
+    if let Some(p) = layout::place(&layouts, &monitors, prefer.as_deref())
+        && let Err(error) = apply_overlay_placement(&w, p)
+    {
+        tracing::warn!("Initial overlay placement: {error}");
     }
+}
+
+/// A new session follows the workspace even if the overlay last lived on another screen.
+fn place_overlay_for_workspace(w: &WebviewWindow) -> Res<()> {
+    let app = w.app_handle();
+    let Some(target) = app.get_webview_window("main").and_then(|main| main.current_monitor().ok().flatten())
+    else {
+        return Ok(());
+    };
+    if w.is_minimized().map_err(|error| error.to_string())? {
+        w.unminimize().map_err(|error| error.to_string())?;
+    }
+    let target = monitor_info(&target);
+    let placement = target.placement(&app.state::<AppState>().settings.lock().unwrap().layouts);
+    apply_overlay_placement(w, placement)
+}
+
+fn apply_overlay_placement(w: &WebviewWindow, placement: layout::Placement<'_>) -> Res<()> {
+    set_overlay_frame(w, &placement)?;
+    store_layout(w.app_handle(), &placement.monitor.key, placement.layout);
+    emit_prefs(w.app_handle(), placement.layout);
+    Ok(())
+}
+
+fn set_overlay_frame(w: &WebviewWindow, placement: &layout::Placement<'_>) -> Res<()> {
+    let mon = placement.monitor;
+    let frame = placement.layout;
+    let pos = PhysicalPosition::new(frame.x, frame.y);
+    let size = PhysicalSize::new(frame.w, frame.h);
+    // AppKit positions its windows in desktop points. Converting using the target's scale
+    // avoids interpreting its coordinates with the old screen's Retina scale during a move.
+    #[cfg(target_os = "macos")]
+    let (pos, size) = (pos.to_logical::<f64>(mon.scale), size.to_logical::<f64>(mon.scale));
+    let minimum = tauri::LogicalSize::new(
+        f64::from(layout::MIN_W).min(f64::from(mon.w) / mon.scale),
+        f64::from(layout::MIN_H).min(f64::from(mon.h) / mon.scale),
+    );
+    w.set_min_size(Some(minimum)).map_err(|e| e.to_string())?;
+    // On Windows the monitor transition may resize for DPI. Move first, then apply the target size.
+    #[cfg(not(target_os = "macos"))]
+    w.set_position(pos).map_err(|e| e.to_string())?;
+    w.set_size(size).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    w.set_position(pos).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The overlay's starting prefs, which the overlay window asks for as it mounts.
