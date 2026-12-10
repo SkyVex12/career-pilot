@@ -122,13 +122,15 @@ fn preview_result(hwnd: HWND, index: usize, failed: bool) {
     }
 }
 
-fn send_preview(hwnd: HWND, bitmap: HBITMAP, index: usize) {
-    let sent = if PREVIEW_MESSAGES[index] == WM_DWMSENDICONICTHUMBNAIL {
+fn send_preview(hwnd: HWND, bitmap: HBITMAP, index: usize) -> bool {
+    let accepted = if PREVIEW_MESSAGES[index] == WM_DWMSENDICONICTHUMBNAIL {
         unsafe { DwmSetIconicThumbnail(hwnd, bitmap, 0) }
     } else {
         unsafe { DwmSetIconicLivePreviewBitmap(hwnd, bitmap, None, 0) }
-    };
-    preview_result(hwnd, index, sent.is_err());
+    }
+    .is_ok();
+    preview_result(hwnd, index, !accepted);
+    accepted
 }
 
 unsafe extern "system" fn observe(
@@ -461,11 +463,29 @@ mod tests {
             assert_eq!(private_snapshot().unwrap().1, original);
             preview_result(hwnd, 0, true);
             preview_result(hwnd, 1, true);
-            assert!(private_snapshot().is_err());
+            // This hidden HWND is not a Shell preview request. DWM may accept or reject
+            // either synthetic submission; acceptance does not imply a bitmap was displayed.
+            let bitmap = preview_bitmap().unwrap();
+            let accepted = [send_preview(hwnd, bitmap, 0), send_preview(hwnd, bitmap, 1)];
+            assert!(DeleteObject(bitmap.into()).as_bool());
+            let pending = || VIEWER.lock().unwrap().reservation.as_ref().unwrap().pending_previews;
+            assert_eq!(pending(), accepted.map(|ok| !ok));
+            assert_eq!(private_snapshot().is_ok(), accepted == [true, true]);
+            preview_result(hwnd, 0, true);
+            preview_result(hwnd, 1, true);
             SendMessageW(hwnd, WM_DWMSENDICONICTHUMBNAIL, None, Some(LPARAM((160 << 16) | 90)));
             assert!(private_snapshot().is_err(), "The outstanding Peek preview still blocks capture");
             SendMessageW(hwnd, WM_TIMER, Some(WPARAM(preview_result as *const () as usize)), None);
-            assert!(private_snapshot().is_ok());
+            assert_eq!(private_snapshot().is_ok(), pending() == [false, false]);
+            // Exercise both recovery orders independently of the desktop compositor.
+            for (first, second) in [(0, 1), (1, 0)] {
+                preview_result(hwnd, 0, true);
+                preview_result(hwnd, 1, true);
+                preview_result(hwnd, first, false);
+                assert!(private_snapshot().is_err(), "A single successful response cannot release capture");
+                preview_result(hwnd, second, false);
+                assert_eq!(private_snapshot().unwrap().1, original);
+            }
             let mut affinity = u32::MAX;
             GetWindowDisplayAffinity(hwnd, &mut affinity).unwrap();
             assert_eq!(affinity, 0, "CoRuby pixel masking must not exclude the window from external capture");
