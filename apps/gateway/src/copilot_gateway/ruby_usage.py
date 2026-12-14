@@ -15,7 +15,14 @@ import asyncpg
 import httpx2
 
 from copilot_core.db import user_tx
-from copilot_core.ruby_billing import PAYER_BINDINGS, billing_origin_valid
+from copilot_core.ruby_billing import (
+    PAYER_BINDINGS,
+    PREFERENCE,
+    SESSION_SOURCE,
+    Funding,
+    billing_origin_valid,
+    binding,
+)
 
 log = logging.getLogger(__name__)
 WINDOW = 60
@@ -68,9 +75,16 @@ class Billing:
                 res = await self.http.get(path, params=params)
             else:
                 res = await self.http.post(path, json=body)
+            if path == "reserve" and body and body.get("workspace_id"):
+                if res.status_code in {403, 404}:
+                    raise UsageDenied("Team billing access ended. Check your source in Credits.")
+                if res.status_code == 402:
+                    raise UsageDenied(
+                        "No team interview time remains. Check your source in Credits."
+                    )
             if res.status_code == 402:
                 raise UsageDenied(
-                    "Interview time has run out. Check your XRuby subscription and Ruby balance."
+                    "No interview time remains. Check your Ruby balance and source in Credits."
                 )
             if res.status_code == 404 and path == "release":
                 # A gateway may crash after journaling its intent, before submitting reserve.
@@ -81,7 +95,16 @@ class Billing:
             data = res.json()
             if not isinstance(data, dict):
                 raise ValueError()
-            return cast(dict[str, Any], data)
+            result = cast(dict[str, Any], data)
+            if body and (
+                result.get("workspaceId") != body.get("workspace_id")
+                or (
+                    body.get("workspace_id")
+                    and result.get("operationId") != body.get("operation_id")
+                )
+            ):
+                raise UsageUnavailable("Interview billing could not confirm the original source.")
+            return result
         except (httpx2.HTTPError, ValueError, TypeError):
             raise UsageUnavailable("Interview billing is temporarily unavailable.") from None
 
@@ -93,30 +116,64 @@ class Billing:
         except (asyncpg.PostgresError, OSError, TimeoutError, ValueError, KeyError, TypeError):
             raise UsageUnavailable("Interview billing is temporarily unavailable.") from None
 
-    async def _hub_payer(self, payer: UUID) -> tuple[str | None, bool]:
-        if self.http is None:
-            return None, False
+    async def _hub_payer(self, payer: UUID, session: UUID) -> Funding:
         async with user_tx(self.pool, payer, actor_account_id=payer) as db:
-            ids = await db.fetch(PAYER_BINDINGS, payer)
+            pinned = await db.fetchrow(SESSION_SOURCE, session, payer)
+            preference = None if pinned else await db.fetchrow(PREFERENCE, payer)
             remembered = await db.fetchval(
                 "select paid_member from app.coruby_ruby_payers where payer=$1", payer
             )
-        if len(ids) > 1 or (remembered and (not ids or ids[0]["member"] != remembered)):
-            raise UsageDenied("Reconnect the HubRuby account used for your interview subscription.")
-        member = ids[0]["member"] if ids else None
+            if self.http is None:
+                if preference or remembered or (pinned and pinned["paid"]):
+                    raise UsageUnavailable("Interview billing is temporarily unavailable.")
+                return Funding.from_row(pinned) if pinned else Funding(None, False)
+            ids = await db.fetch(PAYER_BINDINGS, payer)
+        try:
+            member, kind = binding(ids, remembered)
+        except ValueError:
+            raise UsageDenied(
+                "Reconnect the HubRuby account used for your interview subscription."
+            ) from None
+        if pinned or preference:
+            source = Funding.from_row(pinned or preference)
+            if (source.member, source.actor_kind) != (member, kind):
+                raise UsageDenied(
+                    "Reconnect the HubRuby account that selected this billing source."
+                )
+            return source
         paid = bool(remembered)
-        if member and not paid:
+        if member and kind == "user" and not paid:
             state = await self.call("balance", params={"user_id": member})
             if type(state.get("hasPaidHistory")) is not bool:
                 raise UsageUnavailable("Interview billing is temporarily unavailable.")
             paid = state["hasPaidHistory"]
-        return member, paid
+        return Funding(member, paid, kind)
+
+    async def _pin(self, db: Any, session: UUID, payer: UUID, funding: Funding) -> None:
+        # The payer row is locked. A competing host connection can only reuse this exact source.
+        await db.execute(
+            "insert into app.coruby_session_billing(session_id,payer,member,actor_kind,"
+            "workspace_id,sponsorship_id,paid) values($1,$2,$3,$4,$5,$6,$7) on conflict do nothing",
+            session,
+            payer,
+            funding.member,
+            funding.actor_kind,
+            funding.workspace_id,
+            funding.sponsorship_id,
+            funding.paid,
+        )
+        saved = await db.fetchrow(SESSION_SOURCE, session, payer)
+        if saved is None or Funding.from_row(saved) != funding:
+            raise UsageDenied(
+                "The interview's billing source changed. Reconnect before continuing."
+            )
 
     async def _open(
         self, payer: UUID, session: UUID, generation: int | None, workspace: UUID
     ) -> Window:
         operation = uuid4()
-        member, paid = await self._hub_payer(payer)
+        source = await self._hub_payer(payer, session)
+        member, paid = source.member, source.paid
         async with user_tx(self.pool, workspace, actor_account_id=payer) as db:
             await db.execute(
                 "insert into app.coruby_ruby_payers(payer,opening_seconds)"
@@ -137,11 +194,12 @@ class Billing:
                 raise UsageDenied(
                     "Reconnect the HubRuby account used for your interview subscription."
                 )
-            if paid:
+            await self._pin(db, session, payer, source)
+            if paid and not source.workspace_id:
                 await db.execute(
                     "update app.coruby_ruby_payers set paid_member=$2 where payer=$1", payer, member
                 )
-            else:
+            if not paid:
                 if record["paid_member"]:
                     raise UsageDenied("A paid HubRuby allowance is required.")
                 # Check the same balance as the desktop after locking this payer.
@@ -176,14 +234,16 @@ class Billing:
             # Journal before the network call. Recovery can release even if its reply was lost.
             await db.execute(
                 "insert into app.coruby_ruby_windows(operation,payer,session_id,generation,"
-                "member,seconds)"
-                " values($1,$2,$3,$4,$5,$6)",
+                "member,seconds,hub_workspace_id,actor_kind)"
+                " values($1,$2,$3,$4,$5,$6,$7,$8)",
                 operation,
                 payer,
                 session,
                 generation,
                 member,
                 WINDOW,
+                source.workspace_id,
+                source.actor_kind,
             )
         hold: dict[str, Any] = {}
         for seconds in (WINDOW, 1):
@@ -192,6 +252,7 @@ class Billing:
                     "reserve",
                     body={
                         "user_id": member,
+                        **source.reserve_fields(),
                         "operation_id": str(operation),
                         "action": "interview_time",
                         "seconds": seconds,
@@ -255,13 +316,13 @@ class Billing:
                 seconds,
                 *(service_period or (None, None)),
             )
-            row = await db.fetchrow("select * from app.coruby_claim_window($1)", operation)
+            row = await db.fetchrow("select * from app.coruby_claim_billing_window($1)", operation)
         self.wake.set()
         if row is not None:
             await self._settle(row)
 
     async def drain(self) -> bool:
-        row = await self.pool.fetchrow("select * from app.coruby_claim_window(null)")
+        row = await self.pool.fetchrow("select * from app.coruby_claim_billing_window(null)")
         if row is None:
             return False
         await self._settle(row)
@@ -271,6 +332,8 @@ class Billing:
         op, payer, member, used = row["operation"], row["payer"], row["member"], row["observed"]
         if member is not None:
             payload = {"user_id": member, "operation_id": str(op)}
+            if row["hub_workspace_id"]:
+                payload.update(workspace_id=row["hub_workspace_id"], actor_kind=row["actor_kind"])
             if used:
                 payload["seconds"] = used
             result = await self.call("commit" if used else "release", body=payload)

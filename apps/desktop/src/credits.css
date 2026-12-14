@@ -5,6 +5,12 @@
   color: var(--text);
   container: credits / inline-size;
 }
+.credits-source { min-width: 0; padding-block: 4px; }
+.credits-source-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.credits-source-row label { font-weight: 600; font-size: var(--text-sm); }
+.credits-source-row .ui-select-wrap { width: min(100%, 320px); min-width: 0; }
+.credits-source-row .ui-select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.credits-source p { margin: 6px 0 0; color: var(--text-2); font-size: var(--text-sm); line-height: 1.45; }
 .credits-page .ui-page-head { margin: 0; }
 .interview-time-estimate { color: var(--text-2); font-size: 13px; line-height: 18px; font-variant-numeric: tabular-nums; }
 .credits-page h2 { margin: 0; font-weight: 600; font-size: var(--text-md); }

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { accessRejected, rest, type CreditHistoryItem } from "./api";
+import { accessRejected, rest, type CreditHistoryItem, type WalletSources } from "./api";
 import { useAccountCredits } from "./Usage";
 import { InterviewTimeEstimate, rubyAmount, useWallet } from "./Wallet";
-import { Button, EmptyState, SkeletonList } from "./ui";
+import { Button, EmptyState, Select, SkeletonList } from "./ui";
 import { Icon } from "./ui/Icon";
 import "./credits.css";
 
@@ -45,7 +45,9 @@ function CreditBalance() {
   if (wallet && wallet.data?.mode !== "legacy") {
     const rubies = wallet.data?.available_rubies;
     return <section className="minutes-balance" aria-label="Ruby wallet">
-      <h2 className="minutes-balance-title">Shared wallet</h2>
+      <h2 className="minutes-balance-title">{wallet.data?.workspace_name
+        ? (wallet.data.sponsored ? "Sponsored by " : "Team wallet · ") + wallet.data.workspace_name
+        : wallet.data ? "Personal wallet" : "Ruby wallet"}</h2>
       <div className="minutes-balance-main">
         <div className="minutes-available" data-tour="usage-balance">
           {rubies != null
@@ -80,6 +82,92 @@ function CreditBalance() {
         <div><dt>Time used</dt><dd>{duration(latest.total_seconds)}</dd></div>
       </dl>}
     </div>
+  </section>;
+}
+
+const sourceId = (workspace: string | null, grant?: string | null) =>
+  workspace ? workspace + "/" + (grant || "") : "personal";
+
+function InterviewBilling({ accountScope, onRejected }: { accountScope: string; onRejected: () => void }) {
+  const wallet = useWallet();
+  const [sources, setSources] = useState<WalletSources | null>(null);
+  const [choice, setChoice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const revision = useRef(0);
+  const load = useCallback(async (notice = "") => {
+    const current = ++revision.current;
+    setBusy(true);
+    try {
+      const data = await rest.walletSources(accountScope);
+      if (current !== revision.current) return;
+      setSources(data);
+      setChoice(sourceId(data.workspace_id, data.sponsorship_id));
+      setMessage(notice);
+    } catch (error) {
+      if (current !== revision.current) return;
+      if (accessRejected(error) || /sign-in changed/i.test(String(error))) onRejected();
+      else if (!/HTTP 404\b/.test(String(error))) {
+        setSources(null);
+        setMessage("Couldn’t check interview billing.");
+      }
+    } finally {
+      if (current === revision.current) setBusy(false);
+    }
+  }, [accountScope, onRejected]);
+  useEffect(() => {
+    void load();
+    return () => { revision.current++; };
+  }, [load]);
+
+  if (!sources) return message ? <div className="credits-read-error" role="alert">{message}
+    <Button size="sm" loading={busy} onClick={() => void load()}>Retry</Button></div> : null;
+  if (!sources.items.length && !sources.workspace_id && !message) return null;
+  const saved = sourceId(sources.workspace_id, sources.sponsorship_id);
+  const key = (item: WalletSources["items"][number]) => sourceId(item.workspaceId, item.sponsorshipId);
+  const unavailable = saved !== "personal" && !sources.items.some(item => key(item) === saved);
+  const save = async () => {
+    if (busy || saved === choice) return;
+    const next = sources.items.find(item => key(item) === choice);
+    if (!next && choice !== "personal") return;
+    const current = ++revision.current;
+    setBusy(true);
+    let notice = "Saved for new interviews.";
+    try {
+      await rest.setWalletSource(accountScope, {
+        workspace_id: next?.workspaceId ?? null, sponsorship_id: next?.sponsorshipId ?? null,
+      }, sources);
+    } catch (error) {
+      if (accessRejected(error) || /sign-in changed/i.test(String(error))) {
+        if (current === revision.current) onRejected();
+        return;
+      }
+      notice = "Couldn’t confirm that change. Check the current selection.";
+    }
+    if (current === revision.current) {
+      wallet?.refresh();
+      await load(notice);
+    }
+  };
+  return <section className="credits-source" aria-label="Interview billing">
+    <div className="credits-source-row">
+      <label htmlFor="interview-source">Default for interviews</label>
+      <Select id="interview-source" value={choice} disabled={busy} onChange={event => { setChoice(event.target.value); setMessage(""); }}>
+        {unavailable && <option value={saved} disabled>Saved team unavailable</option>}
+        <option value="personal">Personal</option>
+        {sources.items.map(item => {
+          const duplicate = sources.items.some(other => other.name === item.name && other.workspaceId !== item.workspaceId);
+          return <option key={key(item)} value={key(item)}>
+            {item.name}{duplicate && " · " + item.workspaceId}{item.sponsorshipId ? " · Sponsored" : " · Team"}
+            {item.remainingSeconds != null && " · " + duration(item.remainingSeconds) + " left"}
+          </option>;
+        })}
+      </Select>
+      {saved !== choice && <Button size="sm" loading={busy} onClick={() => void save()}>Save default</Button>}
+    </div>
+    <p>{unavailable ? "Choose a new source before starting another interview. Personal time stays untouched."
+      : "New interviews use this balance. Changing it leaves live interviews and reconnects on their original balance."}</p>
+    {message && <p role="status">{message}</p>}
   </section>;
 }
 
@@ -166,6 +254,7 @@ function AccountCredits({ accountScope }: { accountScope: string }) {
   if (usage?.refused || denied) return <p className="minutes-access" role="status">Sign in again to view your credits.</p>;
   return <>
     <CreditBalance />
+    <InterviewBilling accountScope={accountScope} onRejected={onRejected} />
     <CreditActivity accountScope={accountScope} onRejected={onRejected} />
   </>;
 }

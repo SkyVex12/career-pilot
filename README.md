@@ -4,6 +4,10 @@ Product identity and preserved installation/protocol names: [branding](docs/bran
 
 [Download CoRuby for Mac](https://coruby.xruby.tech/download/mac) for Apple Silicon and Intel on macOS 13 or later. [Installation and permissions](docs/macos.md)
 
+## Interview billing
+
+Open **Credits → Default for interviews** to select Personal, an eligible team or a candidate sponsorship. Save once. The source applies to new interviews and stays with the session through reconnects. An exhausted or unavailable team stops further usage and never draws from a personal balance. [Configuration and rollout](infra/gcp/README.md#shared-ruby-allowance-for-live-interviews)
+
 Desktop career copilot: listens to live interviews and meetings, detects questions aimed at
 the user, and shows answers grounded in their career memory. The design is in
 [ARCHITECTURE.md](ARCHITECTURE.md), which is the source of truth for everything here.

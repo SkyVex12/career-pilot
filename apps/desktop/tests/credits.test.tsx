@@ -107,3 +107,60 @@ describe("the account Credits page", () => {
     expect(ipc.calls.filter(c => c.args.path === "/usage/history?limit=20").map(c => c.args.accountScope)).toEqual(["scope-a", "scope-b"]);
   });
 });
+
+describe("interview billing preferences", () => {
+  const teams = [{ workspaceId: "north", name: "North" }, {
+    workspaceId: "north", name: "North", sponsorshipId: "grant", remainingSeconds: 75,
+  }];
+  const setup = () => {
+    ipc.api("GET", totals, () => balance);
+    ipc.api("GET", history, () => ({ items: [], next_cursor: null }));
+    render(<WalletProvider accountScope="scope-a" refreshKey="credits">{page()}</WalletProvider>);
+  };
+
+  it("only changes the default after Save and refreshes the actual sponsored balance", async () => {
+    let selected = false;
+    ipc.api("GET", /^\/usage\/wallet$/, () => ({
+      mode: "paid", available_rubies: selected ? 0.025 : 10, rubies_per_hour: 1,
+      estimated_minutes: selected ? 1.25 : 600, workspace_name: selected ? "North" : null, sponsored: selected,
+    }));
+    ipc.api("GET", /^\/usage\/wallet\/sources$/, () => ({
+      items: teams, workspace_id: selected ? "north" : null, sponsorship_id: selected ? "grant" : null,
+    }));
+    ipc.api("PUT", /^\/usage\/wallet\/source$/, () => { selected = true; return {}; });
+    setup();
+    const menu = await screen.findByLabelText("Default for interviews");
+    expect(menu).toHaveValue("personal");
+    fireEvent.click(menu);
+    fireEvent.click(screen.getByRole("option", { name: /North · Sponsored · 1 min 15 sec left/ }));
+    expect(ipc.apiCalls("PUT")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Save default" }));
+    expect(await screen.findByText("Sponsored by North")).toBeVisible();
+    expect(await screen.findByText("Saved for new interviews.")).toBeVisible();
+    expect(ipc.apiCalls("PUT")).toEqual([{
+      method: "PUT", path: "/usage/wallet/source",
+      body: { previous_workspace_id: null, previous_sponsorship_id: null, workspace_id: "north", sponsorship_id: "grant" },
+    }]);
+    expect(ipc.calls.filter(c => String(c.args.path).startsWith("/usage/wallet")).every(c => c.args.accountScope === "scope-a")).toBe(true);
+  });
+
+  it("does not quietly switch an unavailable team to personal and recovers from a conflicting update", async () => {
+    ipc.api("GET", /^\/usage\/wallet$/, () => { throw new Error("HTTP 503"); });
+    let changed = false;
+    ipc.api("GET", /^\/usage\/wallet\/sources$/, () => ({
+      items: teams, workspace_id: changed ? "north" : "former", sponsorship_id: null,
+    }));
+    ipc.api("PUT", /^\/usage\/wallet\/source$/, () => { changed = true; throw new Error("HTTP 409"); });
+    setup();
+    const menu = await screen.findByLabelText("Default for interviews");
+    expect(menu).toHaveValue("former/");
+    fireEvent.click(menu);
+    expect(screen.getByRole("option", { name: "Saved team unavailable" })).toHaveAttribute("aria-disabled", "true");
+    expect(ipc.apiCalls("PUT")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("option", { name: "Personal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save default" }));
+    await screen.findByText(/Couldn’t confirm/);
+    expect(menu).toHaveValue("north/");
+    expect(ipc.apiCalls("PUT")[0].body).toMatchObject({ previous_workspace_id: "former", workspace_id: null });
+  });
+});
