@@ -243,7 +243,7 @@ def inventory_digest(token: str, inventory: dict[str, Any]) -> bytes:
 
 @asynccontextmanager
 async def device_tx(
-    svc: Services, connector_id: UUID, authorization: str | None
+    svc: Services, connector_id: UUID, authorization: str | None, *, check_in: bool = True
 ) -> AsyncGenerator[tuple[Conn, UUID, str]]:
     token = bearer_token(authorization) or ""
     parts = token.split(".")
@@ -258,10 +258,16 @@ async def device_tx(
         raise unauthorized from exc
     # The account hint only chooses the RLS scope. The random per-enrollment secret
     # authenticates the device, and locking this row serializes claim, completion and revoke.
-    contact = """update app.work_connectors set last_seen_at=clock_timestamp()
-                 where id=$1 and account_id=$2 and device_token_hash=$3
-                   and exists(select 1 from app.accounts where id=$2 and status='active')
-                 returning agent"""
+    match_device = """where id=$1 and account_id=$2 and device_token_hash=$3
+                      and exists(select 1 from app.accounts where id=$2 and status='active')"""
+    # An internal recheck of a pending poll must still lock and verify the grant.
+    # Only a new request from the device should advance its last-seen timestamp.
+    contact = (
+        "update app.work_connectors set last_seen_at=clock_timestamp() "
+        f"{match_device} returning agent"
+        if check_in
+        else f"select agent from app.work_connectors {match_device} for update"
+    )
     credentials = (connector_id, account_id, token_hash(token))
     agent = None
     try:
@@ -271,7 +277,7 @@ async def device_tx(
                 raise unauthorized
             yield conn, account_id, agent
     except HTTPException:
-        if agent is not None:
+        if check_in and agent is not None:
             # A failed claim/progress/completion rolls back its lease changes. The laptop
             # still reached the relay. Revalidate the secret and account after that rollback
             # so a concurrent revocation cannot restore the pairing or update its timestamp.
@@ -335,8 +341,14 @@ async def read_pairing_ticket(request: Request) -> tuple[int, bytes]:
     return version, envelope[4:]
 
 
+def question_revision(row: asyncpg.Record) -> str:
+    # The per-question token changes on committed row updates, including lease replacement.
+    version = row["id"].bytes + row["row_version"].encode()
+    return hashlib.blake2s(version, digest_size=12).hexdigest()
+
+
 async def question_view(
-    svc: Services, conn: Conn, account_id: UUID, row: asyncpg.Record
+    svc: Services, conn: Conn, account_id: UUID, row: asyncpg.Record, revision: str | None = None
 ) -> dict[str, Any]:
     status = row["status"]
     result = None
@@ -377,6 +389,7 @@ async def question_view(
                 approval["grant_scope"] = scope[0]
     return {
         "id": row["id"],
+        **({"revision": revision} if revision is not None else {}),
         **({"agent_id": row["agent_id"]} if row["agent_id"] is not None else {}),
         "status": status,
         "model": row["model"],
@@ -598,13 +611,14 @@ async def enqueue(
     response: Response,
     interactive_approvals: bool = False,
     answer_mode: Literal["meeting", "meeting_typed", "standalone"] = "meeting",
+    watch: bool = False,
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     uid = account.user_id
     async with svc.tx(account) as conn:
         connector = await locked_connector(conn, connector_id, uid)
         existing = await conn.fetchrow(
-            """select * from app.work_connector_questions
+            """select *, xmin::text as row_version from app.work_connector_questions
                where connector_id=$1 and id=$2 and account_id=$3""",
             connector_id,
             body.id,
@@ -639,6 +653,7 @@ async def enqueue(
                 envelope["meeting_context"] = body.meeting_context
             payload = json.dumps(envelope, ensure_ascii=False)
         if existing:
+            revision = question_revision(existing) if watch else None
             if (existing["question_key_version"] == MEMORY_VERSION) != memory or (
                 existing["question_envelope"] or memory
             ) != use_envelope:
@@ -655,6 +670,7 @@ async def enqueue(
             except DeliveryExpired:
                 return {
                     "id": body.id,
+                    **({"revision": revision} if revision is not None else {}),
                     "status": "expired",
                     "partial_answer": None,
                     "answer": None,
@@ -672,7 +688,7 @@ async def enqueue(
                 or (body.agent_id is not None and body.agent_id != existing["agent_id"])
             ):
                 raise HTTPException(409, "this question ID is already in use")
-            return await question_view(svc, conn, uid, existing)
+            return await question_view(svc, conn, uid, existing, revision)
         await conn.execute(
             """delete from app.work_connector_questions where connector_id=$1
                and created_at < now() - interval '1 day'""",
@@ -735,7 +751,7 @@ async def enqueue(
             """insert into app.work_connector_questions
                (connector_id,account_id,id,question_enc,question_key_version,model,effort,parent_id,
                 question_envelope,agent_id)
-               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning *""",
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning *, xmin::text as row_version""",
             connector_id,
             uid,
             body.id,
@@ -748,7 +764,7 @@ async def enqueue(
             agent_id,
         )
         assert row is not None
-        view = await question_view(svc, conn, uid, row)
+        view = await question_view(svc, conn, uid, row, question_revision(row) if watch else None)
     await wake.notify(svc.valkey, wake.key(connector_id))
     return view
 
@@ -776,23 +792,15 @@ async def get_question(
             )
             if row is None:
                 raise HTTPException(404, "question not found")
-            revision = None
-            if watch:
-                # An opaque per-question token changes on every committed row update,
-                # including lease replacement, without hashing or decrypting partial text.
-                revision = hashlib.blake2s(
-                    question_id.bytes + row["row_version"].encode(), digest_size=12
-                ).hexdigest()
-                if (
-                    revision == skip_revision
-                    and row["status"] in ("queued", "running")
-                    and row["expires_at"] > datetime.now(UTC)
-                ):
-                    return None
-            view = await question_view(svc, conn, account.user_id, row)
-            if revision is not None:
-                view["revision"] = revision
-            return view
+            revision = question_revision(row) if watch else None
+            if (
+                revision is not None
+                and revision == skip_revision
+                and row["status"] in ("queued", "running")
+                and row["expires_at"] > datetime.now(UTC)
+            ):
+                return None
+            return await question_view(svc, conn, account.user_id, row, revision)
 
     snapshot = await read(after)
     if snapshot is not None:
@@ -852,12 +860,14 @@ async def question_history(
 @router.post("/{connector_id}/poll")
 async def poll(
     connector_id: UUID,
+    request: Request,
     svc: SvcDep,
     response: Response,
     authorization: Bearer = None,
     body: Capabilities | None = None,
     wait: bool = False,
     accepts_meeting_context: bool = False,
+    extended_wait: bool = False,
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     caps = body or Capabilities()
@@ -866,12 +876,26 @@ async def poll(
         svc, connector_id, authorization, caps, channel if wait else None, accepts_meeting_context
     )
     waited = False
-    if job is None and since is not None:
-        # Release the row lock and database connection while the laptop is idle.
+    # Older hosts have a 12-second HTTP timeout. Opted-in hosts can keep one
+    # request open across eight 3-second waits without holding a DB connection.
+    waits = 8 if extended_wait else 1
+    for attempt in range(waits):
+        if job is not None or since is None:
+            break
         waited = await wake.wait(svc.valkey, channel, since)
-        # Recheck after timeouts for legacy writers, revoked devices and expired leases.
-        job, _, changed = await claim(
-            svc, connector_id, authorization, caps, None, accepts_meeting_context
+        if await request.is_disconnected():
+            break
+        # The wake may be missing for older writers or an expired lease. Keep
+        # the original recheck interval and capture the next cursor under lock.
+        listen_again = waited and attempt + 1 < waits
+        job, since, changed = await claim(
+            svc,
+            connector_id,
+            authorization,
+            caps,
+            channel if listen_again else None,
+            accepts_meeting_context,
+            check_in=False,
         )
     if changed is not None:
         await wake.notify(svc.valkey, wake.key(connector_id, changed))
@@ -886,9 +910,11 @@ async def claim(
     caps: Capabilities,
     channel: str | None,
     accepts_meeting_context: bool,
+    *,
+    check_in: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None, UUID | None]:
-    async with device_tx(svc, connector_id, authorization) as (conn, uid, agent):
-        if caps.agents is not None:
+    async with device_tx(svc, connector_id, authorization, check_in=check_in) as (conn, uid, agent):
+        if check_in and caps.agents is not None:
             inventory = caps.inventory()
             digest = inventory_digest(bearer_token(authorization) or "", inventory)
             previous = await conn.fetchrow(
@@ -922,14 +948,15 @@ async def claim(
             or supports_settings
             or (agent == "acp" and caps.supports_streaming)
         )
-        await conn.execute(
-            """update app.work_connectors set supports_model_settings=$2,supports_streaming=$3
-               where id=$1 and (supports_model_settings,supports_streaming)
-                 is distinct from ($2,$3)""",
-            connector_id,
-            supports_settings,
-            caps.supports_streaming,
-        )
+        if check_in:
+            await conn.execute(
+                """update app.work_connectors set supports_model_settings=$2,supports_streaming=$3
+                   where id=$1 and (supports_model_settings,supports_streaming)
+                     is distinct from ($2,$3)""",
+                connector_id,
+                supports_settings,
+                caps.supports_streaming,
+            )
         if agent == "acp" and not caps.supports_streaming and caps.agents is None:
             return None, None, None
         # Only an authenticated device may block on this channel. Read the cursor before

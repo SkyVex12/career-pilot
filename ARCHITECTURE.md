@@ -2002,7 +2002,7 @@ The AWS account's organization policy denies EC2, SQS, Cognito and most creates,
 
 | Part | Stage 0 on GCP |
 | --- | --- |
-| Compute | One **e2-small** (2 shared vCPUs, 2 GiB; the services use about 1 GiB) on Container-Optimized OS. A t2a-standard-1 (ARM) costs twice as much, so the images are built for linux/amd64 only. Every workload is a Docker container with host networking under a systemd unit; `copilotctl` (`infra/gcp/host`) does what ECS did: it starts each container with its environment from the VM's metadata and its secrets from Secret Manager, deploys and rolls back image tags, and runs the scheduler tick every 5 minutes (a systemd timer, in place of EventBridge Scheduler) and the nightly backup |
+| Compute | One **e2-medium** (2 shared vCPUs, 4 GiB) on Container-Optimized OS. The VM stays on between sessions (`idle_minutes = 0`). Each workload runs in a Docker container with host networking under a systemd unit. `copilotctl` (`infra/gcp/host`) starts each container with its environment from VM metadata and its secrets from Secret Manager, deploys and rolls back image tags, and runs the scheduler every 5 minutes and the nightly backup. |
 | Edge | nginx on port 80 of the VM's static IP: `/v1/session` to the gateway, everything else to the API, 120 s idle timeout. No TLS (see Security and privacy); a VPC firewall rule admits port 80 from an allow-list that `stage.py allow` changes in one command (open to all at the owner's choice for now). No SSH from the internet: IAP TCP forwarding with OS Login |
 | Data | Postgres, Valkey and ElasticMQ (the `jobs` queue and its dead-letter queue, persisted in an H2 file) on a separate persistent disk that survives restarts, deploys and replacing the VM; each binds to 127.0.0.1. Nightly `pg_dump` to a Cloud Storage bucket that keeps 7 days; `stage.py restore` puts one back |
 | Uploads | Cloud Storage through its S3-compatible XML API with an HMAC key, so the S3 store and its presigned uploads are unchanged (Cloud Storage takes no multi-object delete, so a prefix is deleted object by object). The organization forbids service account keys, HMAC keys included; the one key was made with that policy lifted for the project around the call, and enforcement put back |
@@ -2017,7 +2017,10 @@ The AWS account's organization policy denies EC2, SQS, Cognito and most creates,
 - **Identity on one host.** The VM has one service account. Containers share the host's network, so the host firewall lets only root, the API and the workers reach the metadata server (for Cloud KMS); the gateway, the one-off tasks and the data services cannot. On AWS each task had its own role; here the API and the workers share the VM's, which may use the KMS key, read the stage's secrets and images, write logs and use the backups bucket.
 - **Latency from the VM** (October 2026, medians of 10 fresh connections): OpenAI's API (Cloudflare's edge) 16 ms TCP round trip, 31 ms TLS handshake, 130 ms to the first byte of an error reply; Deepgram's API 57 ms, 53 ms and 162 ms.
 
-| Stage 0 on GCP fixed item (us-central1 list prices, October 2026) | Running all the time | Stopped between tests |
+The following historical estimate covers the earlier e2-small configuration. The current
+e2-medium runs continuously, so use its full monthly runtime for budget planning.
+
+| Former Stage 0 on GCP fixed item (us-central1 list prices, October 2026) | Running all the time | Stopped between tests |
 | --- | --- | --- |
 | e2-small ($0.0168 an hour) | \~$12.20 | \~$0.70 (40 hours) |
 | Two 10 GB balanced persistent disks (boot, data) | \~$2.00 | \~$2.00 |

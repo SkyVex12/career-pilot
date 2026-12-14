@@ -397,10 +397,10 @@ Stage 0 runs on Google Cloud, in project `career-pilot-512115` (us-central1), on
 Compute Engine VM: gateway, API, worker, an nginx proxy, Postgres with pgvector, Valkey and
 ElasticMQ (the SQS-compatible jobs queue) run as containers on Container-Optimized OS, with
 their data on a separate persistent disk, next to Cloud Storage, Cloud KMS, Secret Manager and
-Cloud Logging (ARCHITECTURE.md, "Stage 0 on GCP"; the layout is in `infra/gcp/README.md`). It
-costs about $15 a month running all the time and about $10 stopped between tests, plus OpenAI
-and Deepgram per use. The AWS version (`infra/envs/stage0`) is kept but unused: the AWS
-account's organization policy blocks it (`infra/README.md`).
+Cloud Logging (ARCHITECTURE.md, "Stage 0 on GCP"; the layout is in `infra/gcp/README.md`).
+The e2-medium stays on between sessions to avoid startup delays. Budget for continuous
+compute, storage, networking and per-use model and speech charges. The AWS account's
+organization policy blocks the older deployment in `infra/envs/stage0` (`infra/README.md`).
 
 **No TLS in Stage 0.** The app talks to the VM over plain HTTP and WebSocket on its IP. Your
 sign-in token and call text cross the internet unencrypted on that hop; the settings screen

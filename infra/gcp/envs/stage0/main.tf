@@ -472,10 +472,9 @@ module "host" {
   }
 }
 
-# --- The wake function: the desktop app starts the VM on demand ------------------------------
-# infra/gcp/wake/main.py. The VM stops itself when idle (copilotctl idle); the app calls this
-# function to start it and to learn its current address. Cloud Functions (2nd gen, on Cloud
-# Run), well inside the free tier: one call per app start.
+# --- The wake function -----------------------------------------------------------------------
+# The desktop app can learn the current address and start a stopped VM, even when
+# automatic idle shutdown is disabled. See infra/gcp/wake/main.py.
 
 resource "google_storage_bucket" "functions" {
   name                        = "${local.prefix}-functions-${var.project_id}"

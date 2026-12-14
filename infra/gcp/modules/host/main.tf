@@ -2,7 +2,7 @@
 # worker, nginx proxy, Postgres with pgvector, Valkey, ElasticMQ) under systemd, with the data
 # on its own persistent disk, an ephemeral external IP (new at every start: the desktop app
 # asks the wake function for it), port 80 open only to the allow-list and SSH only through IAP.
-# It runs only while used: the idle check stops it. See infra/gcp/README.md.
+# Set idle_minutes to zero for continuous operation. See infra/gcp/README.md.
 
 variable "name" {
   type = string

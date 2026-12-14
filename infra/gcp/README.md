@@ -166,31 +166,23 @@ The data disk moves to the new VM; the app is down for about five minutes.
 again (a few minutes). The VM bills only while it runs (below), so a bigger machine costs its
 hourly price times the hours used.
 
-## Running on demand
+## VM uptime
 
-The VM runs only while someone uses it, which keeps Stage 0 at a few dollars a month:
+Stage 0 keeps the e2-medium running between sessions so the first project question can be
+delivered without waiting for a VM boot. `idle_minutes = 0` in `envs/stage0/terraform.tfvars`
+disables automatic idle shutdown. The scheduler and nightly backup still run. Budget for
+continuous compute in addition to disk, networking and other services.
 
-- **It stops itself.** `copilotctl idle` (the `copilot-idle.timer`, every five minutes) stops the
-  VM after `idle_minutes` (terraform.tfvars; 0 turns it off) with no live session (a WebSocket
-  on the gateway), no request through nginx and no job on the queue. The Session screen's
-  poll of `GET /v1/sessions/live` does not count, so an app left open does not keep it up. It
-  takes a backup first. `stage.py logs` shows each check's verdict (`idle check: staying up`).
-- **The desktop app starts it.** Opening the app, or any action that needs the server, calls the
-  wake function (`terraform output wake_url`; `infra/gcp/wake/main.py`): GET gives the VM's
-  state and address, POST starts it first. The app shows "Starting the server" and waits until
-  the API answers (one to two minutes). Background polls never start it.
-- **The address changes at every start.** The VM has an ephemeral IP, free while it is stopped
-  (a reserved one is billed double then). Release builds carry `http://{host}/v1` and
-  `ws://{host}/v1/session` (`terraform output desktop`, written to apps/desktop/release.json by
-  `stage.py desktop-config`), and fill in the address the wake function gives. Apps built
-  before this need an update; they update themselves from the releases bucket.
-- Deploys start a stopped VM (`stage.py deploy --start`), and the idle check then stops it
-  again. Scheduled jobs (the scheduler timer, the nightly backup) run only while the VM is up;
-  the backup timer is `Persistent`, so a missed one runs at the next start.
+`copilot-idle.timer` invokes `copilotctl idle` every five minutes. The helper reads the live
+`copilot-idle-minutes` instance metadata and returns immediately when it is zero. Changing
+this value requires no reboot. The application deploy does not apply Terraform settings.
 
-The wake function needs no credentials (the app has none before the VM is up). It can only
-read and start this one VM, which stops again after `idle_minutes`; the budget alert catches
-anyone keeping it awake.
+To restore the previous idle policy, set `idle_minutes` to 30 and apply the reviewed metadata
+change. The helper then checks live gateway sessions, recent proxy requests and queued jobs
+before backing up and stopping the VM. Project connector polls count as requests.
+
+If the VM is stopped manually, the desktop wake function can still start it and report its
+current address. Deploys also start a stopped VM with `stage.py deploy --start`.
 
 ## The KMS key ring after a teardown
 

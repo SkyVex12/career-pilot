@@ -6,6 +6,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import Request
 from httpx2 import Response
 
 from copilot_api import work_connector_wake as wake
@@ -429,6 +430,71 @@ async def test_pairing_ticket_only_recovers_the_original_live_enrollment(api: Ap
     await rejected(path, owner, ticket)
     assert (await api.client.delete(path, headers=owner)).status_code == 204
     await rejected(path, owner, ticket)
+
+
+async def test_submitted_revision_watches_claim_and_catches_up_to_partial_and_final(
+    api: Api, monkeypatch
+):
+    _, owner = api.user("submit-watch")
+    path, device = await enroll(api, owner, "Work laptop")
+    question = {"id": str(uuid4()), "question": "Which file?", "delivery": "memory"}
+    queue = path + "/questions"
+    url = f"{queue}/{question['id']}"
+    watch = {"watch": "true"}
+    submitted = await api.client.post(queue, params=watch, headers=owner, json=question)
+    assert submitted.status_code == 202, submitted.text
+    queued = submitted.json()
+    assert queued["status"] == "queued"
+    replayed = await api.client.post(queue, params=watch, headers=owner, json=question)
+    assert replayed.json() == queued
+
+    entered = asyncio.Event()
+    original = wake.wait
+
+    async def observe(*args):
+        entered.set()
+        return await original(*args)
+
+    monkeypatch.setattr(wake, "wait", observe)
+    # Use the POST's revision directly: this first GET must wait for a change.
+    async with asyncio.TaskGroup() as group:
+        pending = group.create_task(
+            api.client.get(url, params={**watch, "after": queued["revision"]}, headers=owner)
+        )
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        job = (await api.client.post(path + "/poll", headers=device)).json()["job"]
+        running = (await asyncio.wait_for(pending, timeout=2)).json()
+    assert running["status"] == "running"
+    assert running["revision"] != queued["revision"]
+
+    # Updates committed before the next watch opens must be returned immediately.
+    entered.clear()
+    lease = {"lease_token": job["lease_token"]}
+    progressed = await api.client.post(
+        url + "/progress", headers=device, json={**lease, "partial_answer": "src/"}
+    )
+    assert progressed.status_code == 204
+    watched = await api.client.get(
+        url, params={**watch, "after": running["revision"]}, headers=owner
+    )
+    partial = watched.json()
+    assert partial["partial_answer"] == "src/"
+    assert partial["revision"] != running["revision"]
+    retry = await api.client.post(queue, params=watch, headers=owner, json=question)
+    assert retry.status_code == 202
+    assert retry.json() == partial
+    completed = await api.client.post(
+        url + "/complete", headers=device, json={**lease, "answer": "src/app.py"}
+    )
+    assert completed.status_code == 204
+    watched = await api.client.get(
+        url, params={**watch, "after": retry.json()["revision"]}, headers=owner
+    )
+    final = watched.json()
+    assert final["status"] == "completed"
+    assert final["answer"] == "src/app.py"
+    assert final["revision"] != partial["revision"]
+    assert not entered.is_set()
 
 
 async def test_watch_wakes_on_completion_and_recovers_after_broker_failure(api: Api, monkeypatch):
@@ -1403,7 +1469,10 @@ async def test_host_advertised_agents_switch_within_one_project_and_legacy_clien
 
 
 @pytest.mark.parametrize("revoke", [False, True])
-async def test_idle_worker_wakes_on_committed_question_or_revoke(api: Api, monkeypatch, revoke):
+@pytest.mark.parametrize("extended_wait", [False, True])
+async def test_idle_worker_wakes_on_committed_question_or_revoke(
+    api: Api, monkeypatch, revoke, extended_wait
+):
     from copilot_api import work_connector_wake as wake
 
     _, owner = api.user("relay-wait-" + str(revoke))
@@ -1411,8 +1480,15 @@ async def test_idle_worker_wakes_on_committed_question_or_revoke(api: Api, monke
     entered = asyncio.Event()
     release = asyncio.Event()
     original_wait = wake.wait
+    calls = 0
 
     async def wait_after_write(valkey, channel, since):
+        nonlocal calls
+        calls += 1
+        if extended_wait and calls == 1:
+            # The first idle heartbeat expires. The same HTTP request should
+            # still receive a question or revocation arriving on its next wait.
+            return True
         entered.set()
         # A write precisely between checking Postgres and starting XREAD must still wake us.
         await release.wait()
@@ -1421,7 +1497,12 @@ async def test_idle_worker_wakes_on_committed_question_or_revoke(api: Api, monke
     monkeypatch.setattr(wake, "wait", wait_after_write)
     monkeypatch.setattr(api, "process_accepted_work", False)
     poll = asyncio.create_task(
-        api.client.post(path + "/poll?wait=true", headers=device, json=CAPABILITIES)
+        api.client.post(
+            path + "/poll",
+            headers=device,
+            params={"wait": True, "extended_wait": extended_wait},
+            json=CAPABILITIES,
+        )
     )
     try:
         await asyncio.wait_for(entered.wait(), 5)
@@ -1444,3 +1525,68 @@ async def test_idle_worker_wakes_on_committed_question_or_revoke(api: Api, monke
         release.set()
         poll.cancel()
         await asyncio.gather(poll, return_exceptions=True)
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+async def test_interrupted_wait_only_leases_to_a_connected_host(
+    api: Api, monkeypatch, disconnected
+):
+    _, owner = api.user("interrupted-wait")
+    path, device = await enroll(api, owner, "Project computer", **CAPABILITIES)
+    question = {"id": str(uuid4()), "question": "Find the entry point", "delivery": "memory"}
+
+    async def interrupted_wait(*args):
+        posted = await api.client.post(path + "/questions", headers=owner, json=question)
+        assert posted.status_code == 202
+        return False  # The broker connection failed before the signal arrived.
+
+    async def is_disconnected(request):
+        return disconnected
+
+    monkeypatch.setattr(api, "process_accepted_work", False)
+    with monkeypatch.context() as patch:
+        patch.setattr(wake, "wait", interrupted_wait)
+        patch.setattr(Request, "is_disconnected", is_disconnected)
+        poll = await api.client.post(
+            path + "/poll?wait=true&extended_wait=true", headers=device, json=CAPABILITIES
+        )
+    assert poll.status_code == 200
+    assert poll.json()["wait_supported"] is False
+    if disconnected:
+        # A dropped connection must not strand the question until the lease expires.
+        assert poll.json()["job"] is None
+        poll = await api.client.post(path + "/poll", headers=device, json=CAPABILITIES)
+    assert poll.json()["job"]["id"] == question["id"]
+
+
+@pytest.mark.parametrize(("extended_wait", "expected_waits"), [(False, 1), (True, 8)])
+async def test_idle_poll_returns_after_negotiated_waits(
+    api: Api, monkeypatch, extended_wait, expected_waits
+):
+    _, owner = api.user("empty-connector-wait")
+    path, device = await enroll(api, owner, "Idle laptop", **CAPABILITIES)
+    connector_id = UUID(path.split("/")[-1])
+    seen = "select last_seen_at from app.work_connectors where id=$1"
+    first_contact = None
+    waits = 0
+
+    async def idle_heartbeat(valkey, channel, since):
+        nonlocal waits, first_contact
+        if not waits:
+            first_contact = await api.admin.fetchval(seen, connector_id)
+        waits += 1
+        return True
+
+    monkeypatch.setattr(wake, "wait", idle_heartbeat)
+    result = await api.client.post(
+        path + "/poll",
+        headers=device,
+        params={"wait": True, "extended_wait": extended_wait},
+        json=CAPABILITIES,
+    )
+    assert result.status_code == 200
+    assert result.json()["job"] is None
+    assert result.json()["wait_supported"] is True
+    assert waits == expected_waits
+    assert first_contact is not None
+    assert await api.admin.fetchval(seen, connector_id) == first_contact
