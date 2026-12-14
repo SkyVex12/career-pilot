@@ -83,6 +83,8 @@ async def test_published_rate_and_unreserved_units(monkeypatch, count, rate, exp
     [
         {"memberId": "other-user"},
         {"hasPaidHistory": 0},
+        {"personalRubyBilling": "yes"},
+        {"personalRubyBilling": None},
         {"availableUnits": True},
         {"availableUnits": 2**53},
         {"unitsPerRuby": 0},
@@ -111,6 +113,24 @@ async def test_identity_change_requires_reconnection(members, pinned, status):
             service(members, pinned), Principal(uuid4(), "user", None), Response()
         )
     assert exc.value.status_code == status
+
+
+@pytest.mark.parametrize("launched", [False, True])
+async def test_publication_controls_personal_wallet_even_without_history(monkeypatch, launched):
+    hub(
+        monkeypatch,
+        {
+            **QUOTE,
+            "hasPaidHistory": not launched,
+            "personalRubyBilling": launched,
+            "availableUnits": 0,
+        },
+    )
+    person = Principal(uuid4(), "user", None)
+    result = await wallet.get_wallet(service(), person, Response())
+    assert result.mode == ("paid" if launched else "legacy")
+    assert result.estimated_minutes == (0 if launched else 2.7)
+    assert result.available_rubies == (0 if launched else None)
 
 
 async def test_unpaid_falls_back_and_paid_stays_pinned(monkeypatch):
@@ -247,3 +267,96 @@ async def test_local_wallet_deducts_active_interview_seconds_only_once(api: Api)
         start + timedelta(seconds=40),
     )
     assert await available() == pytest.approx(28)
+
+
+@pytest.mark.stack
+@pytest.mark.parametrize("kind", ["admin", "user"])
+async def test_team_and_sponsored_defaults_stay_account_scoped(api: Api, monkeypatch, kind):
+    url = "/v1/usage/wallet"
+    monkeypatch.setattr(api.svc.settings, "hubruby_billing_origin", "https://hub.example")
+    monkeypatch.setattr(api.svc.settings, "xruby_billing_read_token", SecretStr("reader"))
+    user_id, auth = api.user()
+    _, other = api.user()
+    for headers in (auth, other):
+        assert (await api.client.get("/v1/me", headers=headers)).status_code == 200
+    await api.admin.execute(
+        "insert into app.account_identities(account_id,provider,subject) "
+        "values ($1,'career_os',$2)",
+        user_id,
+        kind + ":team-fixture",
+    )
+    grant = str(uuid4()) if kind == "user" else None
+    team = {"workspaceId": "studio", "name": "Studio", "sponsorshipId": grant}
+    sources = {"memberId": "team-fixture", "actorKind": kind, "items": [team]}
+    funds = {
+        **QUOTE,
+        "memberId": "team-fixture",
+        "actorKind": kind,
+        "workspaceId": "studio",
+        "workspaceName": "Studio",
+        "sponsorshipId": grant,
+    }
+
+    def receive(request):
+        assert request.headers["Authorization"] == "Bearer reader"
+        params = {"user_id": "team-fixture", "actor_kind": kind}
+        if request.url.path.endswith("/sources"):
+            assert dict(request.url.params) == params
+            return httpx2.Response(200, json=sources)
+        assert request.url.path == "/v1/xruby/billing/wallet"
+        params["workspace_id"] = "studio"
+        if grant:
+            params["sponsorship_id"] = grant
+        assert dict(request.url.params) == params
+        return httpx2.Response(200, json=funds)
+
+    monkeypatch.setattr(
+        httpx2, "AsyncClient", partial(httpx2.AsyncClient, transport=httpx2.MockTransport(receive))
+    )
+    listing = await api.client.get(url + "/sources", headers=auth)
+    assert listing.status_code == 200, listing.text
+    assert listing.headers["cache-control"] == "private, no-store"
+    assert listing.json()["items"][0]["sponsorshipId"] == grant
+    change = {"workspace_id": "studio", "sponsorship_id": grant, "previous_workspace_id": None}
+
+    async def choose(**changes):
+        return await api.client.put(url + "/source", json={**change, **changes}, headers=auth)
+
+    assert (await choose(workspace_id="other")).status_code == 403
+    assert (await choose(sponsorship_id=str(uuid4()))).status_code == 403
+    assert (await choose(actor_kind="admin")).status_code == 422
+    saved = await choose()
+    assert saved.status_code == 200, saved.text
+    assert (await choose()).status_code == 409
+    isolated = await api.client.get(url + "/sources", headers=other)
+    assert isolated.json() == {"workspace_id": None, "sponsorship_id": None, "items": []}
+    result = await api.client.get(url, headers=auth)
+    assert result.status_code == 200, result.text
+    assert result.json()["workspace_name"] == "Studio"
+    assert result.json()["sponsored"] is bool(grant)
+    funds["workspaceId"] = "someone-else"
+    assert (await api.client.get(url, headers=auth)).status_code == 503
+    await api.admin.execute(
+        "update app.account_identities set subject=$2 where account_id=$1 and provider='career_os'",
+        user_id,
+        kind + ":another-account",
+    )
+    changed = await api.client.get(url + "/sources", headers=auth)
+    assert changed.json() == {"workspace_id": "studio", "sponsorship_id": grant, "items": []}
+    assert (await api.client.get(url, headers=auth)).status_code == 409
+    await api.admin.execute(
+        "update app.account_identities set subject=$2 where account_id=$1 and provider='career_os'",
+        user_id,
+        kind + ":team-fixture",
+    )
+    sources["items"] = []
+    stale = await api.client.get(url + "/sources", headers=auth)
+    assert stale.json() == {"workspace_id": "studio", "sponsorship_id": grant, "items": []}
+    cleared = await choose(
+        workspace_id=None,
+        sponsorship_id=None,
+        previous_workspace_id="studio",
+        previous_sponsorship_id=grant,
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert (await api.client.get(url + "/sources", headers=auth)).json()["workspace_id"] is None

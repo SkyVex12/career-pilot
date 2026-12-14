@@ -87,6 +87,10 @@ github_repo        = "SkyVex12/career-pilot"
 career_os_url      = "https://career-os-backend-27mjonenmq-ue.a.run.app"
 career_os_site_url = "https://hub.xruby.tech"
 
+# The same HubRuby API owns team and personal Ruby usage. The pricing release
+# controls activation. No payment credentials belong in Terraform variables.
+hubruby_billing_origin = "https://career-os-backend-27mjonenmq-ue.a.run.app"
+
 xruby_support_chat_origin = "https://xruby.tech"
 
 # Claude Web and Desktop use the same remote MCP callback.

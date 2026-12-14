@@ -1001,6 +1001,22 @@ export interface AccountWallet {
   available_rubies: number | null;
   rubies_per_hour: number | null;
   estimated_minutes: number | null;
+  workspace_name?: string | null;
+  sponsored?: boolean;
+}
+
+export interface WalletSource {
+  workspace_id: string | null;
+  sponsorship_id: string | null;
+}
+
+export interface WalletSources extends WalletSource {
+  items: {
+    workspaceId: string;
+    name: string;
+    sponsorshipId?: string | null;
+    remainingSeconds?: number | null;
+  }[];
 }
 
 /** Confirmed connected live time for the signed-in account, across all workspaces. */
@@ -1261,6 +1277,12 @@ export const rest = {
     call<{ dataUrl: string }>("GET", "/support/image" + queryString({ id }), undefined, { workspaceScope, refresh: true }),
   supportGreeting: (workspaceScope: WorkspaceRequestScope) =>
     call<{ hasChatted: boolean }>("GET", "/support/greeting", undefined, { workspaceScope, ...POLL_READ }),
+  walletSources: (accountScope: string) =>
+    call<WalletSources>("GET", "/usage/wallet/sources", undefined, { accountScope, refresh: true }),
+  setWalletSource: (accountScope: string, source: WalletSource, previous: WalletSource) =>
+    call<WalletSources>("PUT", "/usage/wallet/source", {
+      ...source, previous_workspace_id: previous.workspace_id, previous_sponsorship_id: previous.sponsorship_id,
+    }, { accountScope }),
   wallet: (accountScope: string, policy?: ReadPolicy) =>
     call<AccountWallet>("GET", "/usage/wallet", undefined, { ...policy, accountScope, refresh: true }),
   me: (accountScope?: string) => call<Me>("GET", "/me", undefined, accountScope ? { accountScope } : undefined),

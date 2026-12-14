@@ -1,4 +1,6 @@
 /* Call setup: a 12-column desktop grid and an 8px spacing rhythm. */
+.session-billing-details { min-width: 0; }
+.interview-funding { display: block; max-width: 44ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-2); font-size: var(--text-sm); }
 .call-design {
   --call-space: 8px;
   --call-gap: 16px;

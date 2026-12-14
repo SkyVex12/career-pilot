@@ -1,10 +1,10 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { rest, type AccountWallet } from "./api";
 import { usePolling } from "./usePolling";
 import { MinutesBadge, RemainingMinutes, useAccountCredits } from "./Usage";
 
 type WalletState = { data: AccountWallet | null; error: boolean };
-const Wallet = createContext<WalletState | null>(null);
+const Wallet = createContext<(WalletState & { refresh: () => void }) | null>(null);
 export const useWallet = () => useContext(Wallet);
 
 export function useInterviewMinutesExhausted() {
@@ -44,8 +44,12 @@ export function WalletProvider({ accountScope, refreshKey, children }: {
       return false;
     }
   }, 30_000, Boolean(accountScope), { immediate: true, timeoutMs: Infinity, scope: owner });
+  const refresh = useCallback(() => {
+    setSnapshot(undefined);
+    setFocus(n => n + 1);
+  }, []);
   const state = accountScope && snapshot?.accountScope === accountScope ? snapshot : { data: null, error: !accountScope };
-  return <Wallet.Provider value={state}>{children}</Wallet.Provider>;
+  return <Wallet.Provider value={{ ...state, refresh }}>{children}</Wallet.Provider>;
 }
 
 const rubyFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2, roundingMode: "trunc" } as Intl.NumberFormatOptions);
@@ -72,6 +76,15 @@ export function useInterviewTimeLabel() {
   if (minutes > 0 && minutes < 1) estimate = "Less than 1 min available";
   if (minutes >= 1) estimate = `About ${Math.floor(minutes).toLocaleString()} min available`;
   return data?.mode === "paid" && data.rubies_per_hour != null ? `${estimate} · ${rubyAmount(data.rubies_per_hour)}/hour` : estimate;
+}
+
+export function InterviewFundingLabel() {
+  const data = useWallet()?.data;
+  if (!data?.workspace_name) return null;
+  const detail = data.sponsored ? "Sponsored by " : "Billed to ";
+  const rate = data.rubies_per_hour != null ? " · " + rubyAmount(data.rubies_per_hour) + "/hour" : "";
+  const label = detail + data.workspace_name + rate;
+  return <span className="interview-funding" title={label}>{label}</span>;
 }
 
 export function InterviewTimeEstimate() {

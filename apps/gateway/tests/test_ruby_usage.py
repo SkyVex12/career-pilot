@@ -23,11 +23,15 @@ MEMBER = "hub-member-of-paying-account"
 class Hub:
     def __init__(self):
         self.paid = True
+        self.policy = {}
         self.available = 3600
         self.offline = False
         self.lose_commit_ack = False
         self.operations = {}
         self.calls = []
+        self.funding = []
+        self.revoked = False
+        self.wrong_workspace = False
 
     def __call__(self, request):
         assert request.headers["Authorization"] == "Bearer fixture"
@@ -37,12 +41,22 @@ class Hub:
         if action == "balance":
             assert request.url.params["user_id"] == MEMBER
             return httpx2.Response(
-                200, json={"active": bool(self.available), "hasPaidHistory": self.paid}
+                200,
+                json={"active": bool(self.available), "hasPaidHistory": self.paid, **self.policy},
             )
         body = json.loads(request.content)
         assert body["user_id"] == MEMBER
         op = body["operation_id"]
+        receipt = {
+            "operationId": op,
+            "workspaceId": "different" if self.wrong_workspace else body.get("workspace_id"),
+        }
         self.calls.append((action, op, body.get("seconds")))
+        self.funding.append(
+            (action, body.get("workspace_id"), body.get("actor_kind"), body.get("sponsorship_id"))
+        )
+        if self.revoked and action == "reserve" and body.get("workspace_id"):
+            return httpx2.Response(403)
         if action == "reserve":
             assert body["action"] == "interview_time"
             if body["seconds"] > self.available:
@@ -50,7 +64,9 @@ class Hub:
             self.available -= body["seconds"]
             self.operations[op] = (body["seconds"], None)
             expiry = datetime.now(UTC) + timedelta(minutes=30)
-            return httpx2.Response(200, json={"state": "reserved", "expiresAt": expiry.isoformat()})
+            return httpx2.Response(
+                200, json={**receipt, "state": "reserved", "expiresAt": expiry.isoformat()}
+            )
         reserved, committed = self.operations[op]
         seconds = body.get("seconds", 0)
         if committed is None:
@@ -61,7 +77,9 @@ class Hub:
         if self.lose_commit_ack:
             self.lose_commit_ack = False
             raise httpx2.ReadError("lost acknowledgement")
-        return httpx2.Response(200, json={"state": "committed" if seconds else "released"})
+        return httpx2.Response(
+            200, json={**receipt, "state": "committed" if seconds else "released"}
+        )
 
 
 @pytest.fixture
@@ -188,6 +206,82 @@ async def test_payer_isolation_and_bounded_restart_claim(env, account):
         )
 
 
+async def test_team_pin_survives_new_default_lost_ack_and_revocation(env, account):
+    db, billing, hub = account
+    payer, session, grant = env.user_a, uuid4(), uuid4()
+    await db.execute("update app.account_minute_allocations set assigned_minutes=40")
+    await db.execute(
+        "insert into app.coruby_billing_preferences(payer,member,actor_kind,workspace_id,"
+        "workspace_name,sponsorship_id) values($1,$2,'user','north','North',$3)",
+        payer,
+        MEMBER,
+        grant,
+    )
+    first = await billing.open(payer, session, None)
+    assert hub.funding == [("reserve", "north", "user", str(grant))]
+    await db.execute("delete from app.coruby_billing_preferences where payer=$1", payer)
+    hub.lose_commit_ack = True
+    with pytest.raises(UsageUnavailable):
+        await billing.finish(payer, first.operation, 13)
+    hub.lose_commit_ack = False
+    await db.execute("update app.coruby_ruby_windows set retry_at=now()")
+    assert await billing.drain()
+    assert hub.funding[-2:] == [("commit", "north", "user", None)] * 2
+    assert hub.available == 3600 - 13
+    again = await billing.open(payer, session, None)
+    assert hub.funding[-1] == ("reserve", "north", "user", str(grant))
+    await billing.finish(payer, again.operation, 0)
+    assert hub.funding[-1] == ("release", "north", "user", None)
+    hub.revoked = True
+    with pytest.raises(UsageDenied, match="access ended"):
+        await billing.open(payer, session, None)
+    assert all(item[1] == "north" for item in hub.funding)
+    assert not await db.fetchval(
+        "select paid_member from app.coruby_ruby_payers where payer=$1", payer
+    )
+    personal = await billing.open(payer, uuid4(), None)
+    assert hub.funding[-1] == ("reserve", None, None, None)
+    await billing.finish(payer, personal.operation, 0)
+
+
+async def test_wrong_team_receipt_rejects_admission_and_recovers_original_hold(env, account):
+    db, billing, hub = account
+    await db.execute(
+        "insert into app.coruby_billing_preferences(payer,member,actor_kind,workspace_id,"
+        "workspace_name) values($1,$2,'user','north','North')",
+        env.user_a,
+        MEMBER,
+    )
+    hub.wrong_workspace = True
+    with pytest.raises(UsageUnavailable, match="original source"):
+        await billing.open(env.user_a, uuid4(), None)
+    hub.wrong_workspace = False
+    await db.execute("update app.coruby_ruby_windows set retry_at=now()")
+    assert await billing.drain()
+    assert hub.available == 3600
+    assert hub.funding == [("reserve", "north", "user", None), ("release", "north", "user", None)]
+
+
+async def test_team_outage_and_zero_balance_do_not_spend_personal_minutes(env, account):
+    db, billing, hub = account
+    await db.execute("update app.account_minute_allocations set assigned_minutes=40")
+    await db.execute(
+        "insert into app.coruby_billing_preferences(payer,member,actor_kind,workspace_id,"
+        "workspace_name) values($1,$2,'user','north','North')",
+        env.user_a,
+        MEMBER,
+    )
+    hub.paid = False
+    hub.available = 0
+    with pytest.raises(UsageDenied, match="team interview time"):
+        await billing.open(env.user_a, uuid4(), None)
+    offline = Billing(billing.pool)
+    with pytest.raises(UsageUnavailable):
+        await offline.open(env.user_a, uuid4(), None)
+    assert all(row[1] == "north" for row in hub.funding)
+    assert not await db.fetchval("select count(*) from app.coruby_ruby_windows")
+
+
 async def test_paid_member_never_falls_back_to_native_minutes(env, account):
     db, billing, hub = account
     await db.execute("update app.account_minute_allocations set assigned_minutes=40")
@@ -206,6 +300,33 @@ async def test_paid_member_never_falls_back_to_native_minutes(env, account):
     await db.execute("delete from app.account_identities")
     with pytest.raises(UsageDenied, match="Reconnect"):
         await billing.open(env.user_a, uuid4(), None)
+
+
+async def test_publication_changes_new_personal_interviews_only(env, account):
+    db, billing, hub = account
+    await db.execute("update app.account_minute_allocations set assigned_minutes=5")
+    hub.policy = {"personalRubyBilling": False}
+    original = uuid4()
+    first = await billing.open(env.user_a, original, None)
+    assert first.local
+    await billing.finish(env.user_a, first.operation, 12)
+    hub.paid = False
+    hub.policy = {"personalRubyBilling": True}
+    resumed = await billing.open(env.user_a, original, None)
+    assert resumed.local
+    await billing.finish(env.user_a, resumed.operation, 4)
+    assert hub.calls == []
+    paid = await billing.open(env.user_a, uuid4(), None)
+    assert not paid.local
+    await billing.finish(env.user_a, paid.operation, 17)
+    await billing.drain()
+    assert hub.available == 3600 - 17
+    assert (
+        await db.fetchval(
+            "select spent_legacy_seconds from app.coruby_ruby_payers where payer=$1", env.user_a
+        )
+        == 16
+    )
 
 
 async def test_explicit_native_minutes_cannot_be_spent_twice(env, account):

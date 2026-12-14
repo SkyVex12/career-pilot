@@ -22,7 +22,7 @@ import { canAskProject, useProjectSidebar } from "./useProjectSidebar";
 import { WorkLaptopPanel } from "./WorkLaptopPanel";
 import { LiveCallLanguage } from "./LiveCallLanguage";
 import { LiveUsage } from "./Usage";
-import { useInterviewMinutesExhausted } from "./Wallet";
+import { InterviewFundingLabel, useInterviewMinutesExhausted } from "./Wallet";
 import { SignIn, signInWays } from "./SignIn";
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AnswerStyle, Mode, ResponseLength } from "@copilot/protocol";
@@ -748,7 +748,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
           </div>
         </div>
         <footer className="ss-footer">
-          {transcript}
+          <div className="session-billing-details">{transcript}{!atWork && <InterviewFundingLabel />}</div>
           <div className="ss-footer-actions">
             <GuestInvites running={running} disabled={busy} open={joinOpen} onOpenChange={setJoinOpen} onCountChange={setInviteCount} onBusyChange={setJoining} />
             {startButton}
