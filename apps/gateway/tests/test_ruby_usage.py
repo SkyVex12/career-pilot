@@ -23,6 +23,7 @@ MEMBER = "hub-member-of-paying-account"
 class Hub:
     def __init__(self):
         self.paid = True
+        self.policy = {}
         self.available = 3600
         self.offline = False
         self.lose_commit_ack = False
@@ -40,7 +41,8 @@ class Hub:
         if action == "balance":
             assert request.url.params["user_id"] == MEMBER
             return httpx2.Response(
-                200, json={"active": bool(self.available), "hasPaidHistory": self.paid}
+                200,
+                json={"active": bool(self.available), "hasPaidHistory": self.paid, **self.policy},
             )
         body = json.loads(request.content)
         assert body["user_id"] == MEMBER
@@ -298,6 +300,33 @@ async def test_paid_member_never_falls_back_to_native_minutes(env, account):
     await db.execute("delete from app.account_identities")
     with pytest.raises(UsageDenied, match="Reconnect"):
         await billing.open(env.user_a, uuid4(), None)
+
+
+async def test_publication_changes_new_personal_interviews_only(env, account):
+    db, billing, hub = account
+    await db.execute("update app.account_minute_allocations set assigned_minutes=5")
+    hub.policy = {"personalRubyBilling": False}
+    original = uuid4()
+    first = await billing.open(env.user_a, original, None)
+    assert first.local
+    await billing.finish(env.user_a, first.operation, 12)
+    hub.paid = False
+    hub.policy = {"personalRubyBilling": True}
+    resumed = await billing.open(env.user_a, original, None)
+    assert resumed.local
+    await billing.finish(env.user_a, resumed.operation, 4)
+    assert hub.calls == []
+    paid = await billing.open(env.user_a, uuid4(), None)
+    assert not paid.local
+    await billing.finish(env.user_a, paid.operation, 17)
+    await billing.drain()
+    assert hub.available == 3600 - 17
+    assert (
+        await db.fetchval(
+            "select spent_legacy_seconds from app.coruby_ruby_payers where payer=$1", env.user_a
+        )
+        == 16
+    )
 
 
 async def test_explicit_native_minutes_cannot_be_spent_twice(env, account):

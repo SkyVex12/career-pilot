@@ -83,6 +83,8 @@ async def test_published_rate_and_unreserved_units(monkeypatch, count, rate, exp
     [
         {"memberId": "other-user"},
         {"hasPaidHistory": 0},
+        {"personalRubyBilling": "yes"},
+        {"personalRubyBilling": None},
         {"availableUnits": True},
         {"availableUnits": 2**53},
         {"unitsPerRuby": 0},
@@ -111,6 +113,24 @@ async def test_identity_change_requires_reconnection(members, pinned, status):
             service(members, pinned), Principal(uuid4(), "user", None), Response()
         )
     assert exc.value.status_code == status
+
+
+@pytest.mark.parametrize("launched", [False, True])
+async def test_publication_controls_personal_wallet_even_without_history(monkeypatch, launched):
+    hub(
+        monkeypatch,
+        {
+            **QUOTE,
+            "hasPaidHistory": not launched,
+            "personalRubyBilling": launched,
+            "availableUnits": 0,
+        },
+    )
+    person = Principal(uuid4(), "user", None)
+    result = await wallet.get_wallet(service(), person, Response())
+    assert result.mode == ("paid" if launched else "legacy")
+    assert result.estimated_minutes == (0 if launched else 2.7)
+    assert result.available_rubies == (0 if launched else None)
 
 
 async def test_unpaid_falls_back_and_paid_stays_pinned(monkeypatch):

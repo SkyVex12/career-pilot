@@ -44,6 +44,7 @@ class HubWallet(BaseModel):
         | Annotated[str, StringConstraints(pattern=r"^[0-9]+$", max_length=100)]
     )
     hasPaidHistory: bool
+    personalRubyBilling: bool = False
     interviewRubiesPerHour: Annotated[int, Field(gt=0, le=2**53 - 1)] | None
 
 
@@ -114,7 +115,14 @@ async def get_wallet(svc: SvcDep, user: AccountDep, response: Response) -> Walle
         wallet = await read_hub_wallet(
             origin, reader.get_secret_value() if reader else "", member, source
         )
-        if source or pinned or wallet.hasPaidHistory:
+        # Older HubRuby deployments only report payment history. An explicit policy also
+        # covers a newly launched customer with no prior purchase or a zero balance.
+        personal = (
+            wallet.personalRubyBilling
+            if "personalRubyBilling" in wallet.model_fields_set
+            else wallet.hasPaidHistory
+        )
+        if source or pinned or personal:
             units = int(wallet.availableUnits)
             rate = wallet.interviewRubiesPerHour
             return Wallet(

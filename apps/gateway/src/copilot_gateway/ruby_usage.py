@@ -144,9 +144,12 @@ class Billing:
         paid = bool(remembered)
         if member and kind == "user" and not paid:
             state = await self.call("balance", params={"user_id": member})
-            if type(state.get("hasPaidHistory")) is not bool:
+            # The server can switch new personal interviews together with resume billing.
+            # A session already admitted above keeps its original decision.
+            policy = state.get("personalRubyBilling", state.get("hasPaidHistory"))
+            if type(policy) is not bool or type(state.get("hasPaidHistory")) is not bool:
                 raise UsageUnavailable("Interview billing is temporarily unavailable.")
-            paid = state["hasPaidHistory"]
+            paid = policy
         return Funding(member, paid, kind)
 
     async def _pin(self, db: Any, session: UUID, payer: UUID, funding: Funding) -> None:

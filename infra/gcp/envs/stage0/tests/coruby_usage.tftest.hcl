@@ -9,6 +9,9 @@ variables {
 
 run "gateway_billing_disabled" {
   command = plan
+  variables {
+    hubruby_billing_origin = ""
+  }
   assert {
     condition = alltrue([
       !contains(keys(local.secrets), "coruby-usage-token"),
