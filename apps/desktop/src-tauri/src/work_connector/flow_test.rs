@@ -441,7 +441,7 @@ async fn check_work_laptop(accepts_usage: bool, switching: bool) {
                 0 => {
                     assert_eq!(
                         line,
-                        format!("POST {endpoint}/poll?wait=true&accepts_meeting_context=true HTTP/1.1")
+                        format!("POST {endpoint}/poll?wait=true&accepts_meeting_context=true&extended_wait=true HTTP/1.1")
                     );
                     let mut expected = json!({"supports_model_settings":true,"supports_streaming":true});
                     let mut job = json!({"id":question_id,"lease_token":"lease-1","question":"What blocks rollout?","model":"gpt-6.2-sol","effort":"low","context_summary":"The canary was chosen earlier.","history":[{"question":"Earlier?","answer":"An earlier reply."}]});

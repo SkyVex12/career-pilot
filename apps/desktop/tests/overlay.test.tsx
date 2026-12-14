@@ -73,7 +73,7 @@ describe("the overlay's answers", () => {
     await user.click(autoSend);
     expect(autoSend).toBeChecked();
     await user.click(screen.getByRole("button", { name: "Close quick settings" }));
-    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/laptop/questions?interactive_approvals=true&answer_mode=meeting");
+    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/laptop/questions?interactive_approvals=true&watch=true&answer_mode=meeting");
     await act(async () => emit("copilot://event", detected("generic", "What is a retry queue?", "other", false)));
     await act(async () => emit("copilot://event", detected("unknown", "Could you repeat that?")));
     await act(() => emit("copilot://event", srv({
@@ -186,7 +186,7 @@ describe("the overlay's answers", () => {
     await waitFor(() => expect(reply).toHaveTextContent(first));
     expect(within(reply).getByRole("status")).toHaveTextContent("Answering");
     expect(older).not.toHaveTextContent(first);
-    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/project/questions?interactive_approvals=true&answer_mode=meeting");
+    const projectPosts = () => ipc.apiCalls("POST").filter(call => call.path === "/work-connectors/project/questions?interactive_approvals=true&watch=true&answer_mode=meeting");
     expect(projectPosts().map(call => call.body))
       .toEqual([expect.objectContaining({ id: "q1", question: "Tell me about an outage." })]);
     finished = true;

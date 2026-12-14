@@ -633,24 +633,24 @@ it("resubmits the original discussion when the sending window closes before the 
   expect(overlay.container).not.toHaveTextContent(later.transcript[0].text);
 });
 
-it("delivers an immediate provider failure without advancing a client poll timer", async () => {
+it.each([true, false])("delivers an immediate provider failure without advancing a poll timer (revision on submit: %s)", async postedRevision => {
   vi.useFakeTimers();
   const store = createProjectChat();
   store.add({ connector: laptop, source: "user", question: question.question, jobId: question.id });
   const turn = store.getSnapshot().turns[0];
   const queued: WorkQuestion = { id: question.id, status: "queued", answer: null, error: null };
-  vi.mocked(transport.createWorkQuestion).mockResolvedValue(queued);
+  vi.mocked(transport.createWorkQuestion).mockResolvedValue(postedRevision ? { ...queued, revision: "a" } : queued);
   let fail!: (result: WorkQuestion) => void;
-  const read = vi.mocked(transport.getWorkQuestion)
-    .mockResolvedValueOnce({ ...queued, revision: "a" })
-    .mockReturnValueOnce(new Promise(resolve => { fail = resolve; }));
+  const read = vi.mocked(transport.getWorkQuestion);
+  if (!postedRevision) read.mockResolvedValueOnce({ ...queued, revision: "a" });
+  read.mockReturnValueOnce(new Promise(resolve => { fail = resolve; }));
   await act(async () => {
     render(<ProjectChatDelivery store={store} turn={turn} accountScope="alice" />);
   });
-  expect(read).toHaveBeenNthCalledWith(2, laptop.id, question.id, "alice", { after: "a" });
+  expect(read).toHaveBeenNthCalledWith(postedRevision ? 1 : 2, laptop.id, question.id, "alice", { after: "a" });
   await act(async () => fail({ ...queued, status: "failed", revision: "b", error: "Provider limit" }));
   expect(store.getSnapshot().turns[0].response?.error).toBe("Provider limit");
-  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenCalledTimes(postedRevision ? 1 : 2);
 });
 
 it("keeps a bounded polling cadence when the relay lacks watch support", async () => {

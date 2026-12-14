@@ -144,7 +144,7 @@ export function removeWorkConnector(connectorId: string, accountScope?: string) 
 export function createWorkQuestion(connectorId: string, id: string, question: string, accountScope?: string, options?: WorkQuestionOptions) {
   // Older relays ignore presentation options in the query and still honor private delivery.
   const { answer_mode, ...body } = options ?? {};
-  const query = new URLSearchParams({ interactive_approvals: "true" });
+  const query = new URLSearchParams({ interactive_approvals: "true", watch: "true" });
   if (answer_mode) query.set("answer_mode", answer_mode);
   return request<WorkQuestion>("POST", `/work-connectors/${encodeURIComponent(connectorId)}/questions?${query}`, { id, question, ...body, delivery: "memory" }, { accountScope }).catch((error: unknown) => {
     if (body.meeting_context && /\bHTTP 422\b/i.test(String(error))) {

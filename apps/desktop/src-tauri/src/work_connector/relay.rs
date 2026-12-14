@@ -152,7 +152,8 @@ pub(super) async fn work_with<F, Fut, R>(
             agents.advertise(&mut capabilities, true);
         }
         let poll_request = |payload: &serde_json::Value| {
-            http.post(format!("{endpoint}/poll?wait=true&accepts_meeting_context=true"))
+            http.post(format!("{endpoint}/poll?wait=true&accepts_meeting_context=true&extended_wait=true"))
+                .timeout(Duration::from_secs(40))
                 .bearer_auth(&grant.device_token)
                 .json(payload)
                 .send()
@@ -343,38 +344,62 @@ async fn send_progress(
     mut changes: watch::Receiver<Progress>,
     accepts_usage: bool,
 ) -> StatusCode {
+    const INTERVAL: Duration = Duration::from_millis(200);
     let url = format!("{path}/progress");
     let mut next = Instant::now();
+    let mut may_send_first_text = true;
     let mut delivered = Progress::default();
     while changes.changed().await.is_ok() {
-        sleep_until(next).await;
+        if !wait_for_progress_slot(&mut changes, next, may_send_first_text).await {
+            break;
+        }
         let snapshot = changes.borrow_and_update().clone();
         let has_text = !snapshot.text.trim().is_empty() && snapshot.text != delivered.text;
         let has_usage = accepts_usage && !snapshot.usage.is_empty() && snapshot.usage != delivered.usage;
-        if has_text || has_usage {
-            let mut payload = json!({"lease_token":lease});
-            if has_text {
-                payload["partial_answer"] = json!(snapshot.text);
+        if !has_text && !has_usage {
+            continue;
+        }
+        let mut payload = json!({"lease_token":lease});
+        if has_text {
+            payload["partial_answer"] = json!(snapshot.text);
+        }
+        if has_usage {
+            payload["usage"] = json!(snapshot.usage);
+        }
+        let started = Instant::now();
+        match deliver(http, &url, token, &payload).await.map(|r| r.status()) {
+            Ok(status) if status.is_success() => {
+                may_send_first_text = snapshot.text.trim().is_empty();
+                delivered = snapshot;
+                next = started + INTERVAL;
             }
-            if has_usage {
-                payload["usage"] = json!(snapshot.usage);
+            Ok(status @ (StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => {
+                return status;
             }
-            let response = deliver(http, &url, token, &payload).await;
-            if let Ok(response) = response {
-                match response.status() {
-                    status if status.is_success() => delivered = snapshot,
-                    StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                        return response.status();
-                    }
-                    // A legacy relay lacks this endpoint but still accepts the final answer.
-                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => break,
-                    _ => {}
-                }
+            // A legacy relay lacks this endpoint but still accepts the final answer.
+            Ok(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) => break,
+            _ => {
+                may_send_first_text = false;
+                next = Instant::now() + INTERVAL;
             }
         }
-        next = Instant::now() + Duration::from_millis(200);
     }
     std::future::pending().await
+}
+
+async fn wait_for_progress_slot(
+    changes: &mut watch::Receiver<Progress>,
+    next: Instant,
+    may_send_first_text: bool,
+) -> bool {
+    if next <= Instant::now() {
+        return true;
+    }
+    // Usage can arrive before text. Let the first visible answer interrupt its cooldown.
+    tokio::select! {
+        _ = sleep_until(next) => true,
+        first = changes.wait_for(|p| !p.text.trim().is_empty()), if may_send_first_text => first.is_ok(),
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +409,71 @@ mod approval_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progress_pacing_lets_first_text_interrupt_a_usage_update_cooldown() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let (publish, mut changes) = watch::channel(Progress::default());
+        let next = Instant::now() + Duration::from_secs(60);
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut wait = std::pin::pin!(wait_for_progress_slot(&mut changes, next, true));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            publish.send_modify(|p| p.text = " ".into());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            publish.send_modify(|p| p.text = "First word".into());
+            assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(true));
+        }
+        {
+            // Subsequent text and retries wait for their slot even when a delta is ready.
+            let mut wait = std::pin::pin!(wait_for_progress_slot(&mut changes, next, false));
+            publish.send_modify(|p| p.text.push_str(" and more"));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+        }
+        // Time already spent in a successful delivery counts toward the interval.
+        assert!(wait_for_progress_slot(&mut changes, Instant::now(), false).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_pacing_slow_response_uses_the_open_slot() {
+        use crate::work_connector::flow_test::request;
+        use tokio::{io::AsyncWriteExt, net::TcpListener, time::advance};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/question", listener.local_addr().unwrap());
+        let http = client("desktop-test").unwrap();
+        let (publish, changes) = watch::channel(Progress::default());
+
+        // A running blocking task keeps Tokio from auto-advancing while the
+        // real socket is idle. Its wall-clock deadline also bounds a regression.
+        let (finished, guard) = std::sync::mpsc::channel::<()>();
+        let watchdog = tokio::task::spawn_blocking(move || guard.recv_timeout(Duration::from_secs(10)));
+        let server = async {
+            publish.send_modify(|p| p.text = "One".into());
+            let (mut first, _) = listener.accept().await.unwrap();
+            assert_eq!(request(&mut first).await.2["partial_answer"], "One");
+            publish.send_modify(|p| p.text = "One two".into());
+            publish.send_modify(|p| p.text = "One two three".into());
+            advance(Duration::from_millis(300)).await;
+            let first_reply_at = Instant::now();
+            first.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert_eq!(request(&mut second).await.2["partial_answer"], "One two three");
+            assert_eq!(Instant::now(), first_reply_at);
+            second.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        };
+        let sending = send_progress(&http, &url, "device", "lease", changes, false);
+        tokio::select! {
+            ((), status) = async { tokio::join!(server, sending) } => assert_eq!(status, StatusCode::CONFLICT),
+            _ = watchdog => panic!("the next progress update did not arrive while the clock was paused"),
+        }
+        drop(finished);
+    }
+
     #[test]
     fn tokens_only_go_to_tls_or_local_loopback() {
         assert_eq!(api_base("https://api.example.test/v1/").unwrap(), "https://api.example.test/v1");

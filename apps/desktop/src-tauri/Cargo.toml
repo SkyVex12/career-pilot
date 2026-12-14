@@ -49,6 +49,9 @@ uuid = { version = "1", features = ["serde", "v4", "v7"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 base64 = "0.22"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 # The main window's microphone permission for guest seats' voice (voice.rs): the versions
 # Tauri's own WebView2 (wry) uses.
 [target.'cfg(windows)'.dependencies]
