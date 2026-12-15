@@ -119,6 +119,8 @@ class Billing:
     async def _hub_payer(self, payer: UUID, session: UUID) -> Funding:
         async with user_tx(self.pool, payer, actor_account_id=payer) as db:
             pinned = await db.fetchrow(SESSION_SOURCE, session, payer)
+            if not pinned and await db.fetchval("select app.new_interview_paused()"):
+                raise UsageDenied("New interviews are paused. Contact support for help.")
             preference = None if pinned else await db.fetchrow(PREFERENCE, payer)
             remembered = await db.fetchval(
                 "select paid_member from app.coruby_ruby_payers where payer=$1", payer

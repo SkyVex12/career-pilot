@@ -21,6 +21,7 @@ from copilot_api.emailauth import EmailSignIn
 from copilot_api.mailer import make_mailer
 from copilot_api.private_delivery import PrivateDelivery
 from copilot_api.routes import (
+    admin_admission,
     admin_minutes,
     admin_model_routes,
     applications,
@@ -264,6 +265,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     app.include_router(admin_minutes.router, prefix="/v1")
     app.include_router(session_audit.router, prefix="/v1")
     app.include_router(admin_model_routes.router, prefix="/v1")
+    app.include_router(admin_admission.router, prefix="/v1")
     app.include_router(session_feedback.router, prefix="/v1")
 
     # Open without a Career-OS link: sign-in, settings, profiles and the link itself.

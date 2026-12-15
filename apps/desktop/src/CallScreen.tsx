@@ -44,7 +44,7 @@ import { CareerOsConnect } from "./CareerOs";
 import { LiveNow, MODE_LABEL } from "./calls";
 import { GuestInvites, GuestPanel, Watching } from "./seats";
 import { useGuestInvitations } from "./GuestInvitations";
-import { STOPPED, stopMessage, postCallFor, type SessionView } from "./session";
+import { STOPPED, stopMessage, stopTitle, postCallFor, type SessionView } from "./session";
 import { clock } from "./postcall";
 import { defaultEmployer, packLabel } from "./workday";
 import { useShowCount } from "./shared";
@@ -594,7 +594,7 @@ function Ready({ session, dispatch, tokenSet, environment, signedInAs, settings,
   const notices = <div className="call-notices" hidden={!full || mini.busy}>
     {mini.error && <Banner tone="danger">{mini.error}</Banner>}
     {!editor && tokenSet && <LiveNow running={running} liveId={null} onOpen={onOpenLive} />}
-    {!editor && stopped && <Banner tone="warning" title={STOPPED[stopped]} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other session</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
+    {!editor && stopped && <Banner tone="warning" title={stopTitle(stopped, session.allowanceMessage)} action={stopped === "session_active" ? <Button size="sm" onClick={endOther}>End the other session</Button> : stopped === "unauthorized" ? <Button size="sm" onClick={onSettings}>Open settings</Button> : undefined}>{(stopped === "no_minutes" && session.allowanceMessage) || stopMessage(stopped)}</Banner>}
     {message && <AudioFailureBanner message={message} onPermissionCleared={() => { setMessage(null); setAudioRetry(null); }}
       onMicrophoneOnly={retry ? () => void start(undefined, retry) : undefined} />}
   </div>;

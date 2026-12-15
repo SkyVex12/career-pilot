@@ -302,6 +302,75 @@ async def test_paid_member_never_falls_back_to_native_minutes(env, account):
         await billing.open(env.user_a, uuid4(), None)
 
 
+async def test_admission_controls_are_versioned_and_do_not_interrupt_active_hosts(env, account):
+    db, billing, hub = account
+    user = env.user_a
+    other = uuid4()
+    await db.execute(
+        "insert into app.users(id,email,display_name) values($1,'other@fixture.invalid','Other')",
+        other,
+    )
+
+    async def save(target, revision, pause, operation):
+        async with db.transaction():
+            await db.execute("set local role app_api")
+            row = await db.fetchval(
+                "select app.set_interview_admission($1,$2,$3,'staff','Test pause',$4)::text",
+                target,
+                revision,
+                pause,
+                operation,
+            )
+            return json.loads(row) if row else None
+
+    live = uuid4()
+    first = await billing.open(user, live, None)
+    await billing.finish(user, first.operation, 5)
+    key = uuid4()
+    state = await save(user, 0, True, key)
+    assert state is not None
+    assert state == await save(user, 0, True, key)
+    assert state["version"] == 1
+    assert state["paused"]
+    assert not state["globalPaused"]
+    assert await save(user, 0, True, uuid4()) is None
+    assert await save(other, 0, True, key) is None
+    calls = len(hub.calls)
+    with pytest.raises(UsageDenied, match="paused"):
+        await billing.open(user, uuid4(), None)
+    assert len(hub.calls) == calls
+    resumed = await billing.open(user, live, None)
+    await billing.finish(user, resumed.operation, 4)
+    async with user_tx(billing.pool, other, actor_account_id=other) as gateway:
+        assert not await gateway.fetchval("select app.new_interview_paused()")
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            async with gateway.transaction():
+                await gateway.fetch("select * from app.interview_admission_changes")
+    await save(None, 0, True, uuid4())
+    state = await save(user, 1, False, uuid4())
+    assert state is not None
+    assert state["globalPaused"]
+    assert not state["paused"]
+    with pytest.raises(UsageDenied, match="paused"):
+        await billing.open(user, uuid4(), None)
+    await save(None, 1, False, uuid4())
+    fresh = await billing.open(user, uuid4(), None)
+    await billing.finish(user, fresh.operation, 3)
+    await billing.drain()
+    assert hub.available == 3600 - 12
+
+
+async def test_service_pause_also_applies_to_assigned_minutes(env, funds_db):
+    db, pool = funds_db
+    await db.execute("update app.account_minute_allocations set assigned_minutes=5")
+    await db.fetchval(
+        "select app.set_interview_admission(null,0,true,'staff','Pause all',gen_random_uuid())"
+    )
+    with pytest.raises(UsageDenied, match="paused"):
+        await Billing(pool).open(env.user_a, uuid4(), None)
+    assert not await db.fetchval("select count(*) from app.coruby_ruby_windows")
+
+
 async def test_publication_changes_new_personal_interviews_only(env, account):
     db, billing, hub = account
     await db.execute("update app.account_minute_allocations set assigned_minutes=5")
