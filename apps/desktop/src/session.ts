@@ -573,6 +573,11 @@ export const STOPPED: Record<StopReason, string> = {
   left: "You left the session",
 };
 
+/** The gateway also uses the allowance stop for policy and account restrictions. */
+export function stopTitle(reason: StopReason, message?: string): string {
+  return reason === "no_minutes" && message?.trim() ? "Interview unavailable" : STOPPED[reason];
+}
+
 /** A stopped call may have saved only part of its history; do not imply data was lost. */
 export function stopMessage(reason: StopReason): string | undefined {
   if (reason === "retention_failed") return "The gateway could not save all session data. Check History for what is available.";
@@ -590,10 +595,10 @@ export function postCallFor(s: SessionView): string | null {
 /// One badge for the overlay: the connection first, then the worst component status.
 export function badge(s: SessionView): { state: BadgeState | "off"; text: string } {
   const c = s.connection;
-  if (!s.running || !c) return { state: "off", text: s.stopped ? STOPPED[s.stopped] : "Not in a session" };
+  if (!s.running || !c) return { state: "off", text: s.stopped ? stopTitle(s.stopped, s.allowanceMessage) : "Not in a session" };
   if (c.state === "connecting") return { state: "reconnecting", text: "Connecting" };
   if (c.state === "reconnecting") return { state: "reconnecting", text: "Reconnecting" };
-  if (c.state === "stopped") return { state: "off", text: STOPPED[c.reason] };
+  if (c.state === "stopped") return { state: "off", text: stopTitle(c.reason, s.allowanceMessage) };
   if (s.seat && !s.seat.hostConnected) return { state: "reconnecting", text: `${s.seat.hostName} is reconnecting` };
   if (s.seat && !s.seat.sharing) return { state: "degraded", text: `${s.seat.hostName} paused sharing` };
   const statuses = Object.entries(s.status).filter(([, v]) => v.state !== "ok");

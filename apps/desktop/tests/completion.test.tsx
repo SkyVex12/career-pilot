@@ -106,3 +106,16 @@ it.each(["retention_failed", "end_unconfirmed"] as const)("renders the %s warnin
   expect(screen.getByRole("button", { name: "Start session" })).toBeVisible();
   expect(ipc.apiCalls("GET").some(call => call.path === "/sessions/" + sid)).toBe(false);
 });
+
+it("explains an operator pause without telling the customer to buy minutes", async () => {
+  routes();
+  const current = live();
+  const ui = render(tree(current));
+  const message = "New interviews are paused. Contact support for help.";
+  const state = terminal(event(current, server({ type: "error", seq: 5, code: "no_minutes", fatal: true, message })), "no_minutes");
+  await act(async () => ui.rerender(tree(state)));
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(screen.queryByText("No minutes left")).not.toBeInTheDocument();
+  expect(badge(state).text).toBe("Interview unavailable");
+  expect(badge(terminal(current, "no_minutes")).text).toBe("No minutes left");
+});

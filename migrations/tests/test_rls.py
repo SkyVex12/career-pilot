@@ -808,6 +808,9 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
                                and p.polroles=array['app_api'::regrole::oid] and p.polcmd='*')
                            or (c.relname='tracker_placements' and p.polname='own_placement'
                                and p.polroles=array['app_api'::regrole::oid] and p.polcmd='*')
+                           or (c.relname='interview_admission_changes'
+                               and p.polname='admission_owner'
+                               and p.polroles=array['app_owner'::regrole::oid])
                            or (c.relname='session_answer_feedback'
                                and p.polname='feedback_operations'
                                and p.polroles=array['app_owner'::regrole::oid])
@@ -830,6 +833,7 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
         "screen_returns",  # host desktop and selected seat, exercised by test_private_screen_return
         "accounts",
         "desktop_support_reports",  # exercised across accounts in test_support_reports
+        "interview_admission_changes",  # scoped admission checks in test_ruby_usage
         "account_keys",
         "work_connectors",  # account and device access covered in test_work_connectors_stack
         "work_connector_questions",
@@ -859,6 +863,17 @@ async def test_every_user_table_has_forced_rls_and_is_tested(db: Db) -> None:
         assert r["relrowsecurity"], f"{r['relname']}: RLS not enabled"
         assert r["relforcerowsecurity"], f"{r['relname']}: RLS not forced"
         assert r["has_policy"], f"{r['relname']}: expected access policy missing"
+
+
+@pytest.mark.parametrize("role", [*APP_ROLES, "app_system"])
+async def test_interview_controls_have_no_direct_grants(db: Db, role: str) -> None:
+    _, _, failure = await as_user(
+        db, role, db.a, "select account_id, reason from app.interview_admission_changes"
+    )
+    assert failure == INSUFFICIENT_PRIVILEGE
+    if role != "app_api":
+        _, _, failure = await as_user(db, role, db.a, "select app.read_interview_admission(null)")
+        assert failure == INSUFFICIENT_PRIVILEGE
 
 
 @pytest.mark.parametrize("role", [*APP_ROLES, "app_system"])
