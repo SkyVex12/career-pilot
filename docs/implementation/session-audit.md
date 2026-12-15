@@ -6,6 +6,8 @@ Search targets session IDs and recorded creator IDs, names and emails. Older ses
 
 ## Desktop support reports
 
+Apply `0081_staff_support_reports.sql` after the interview admission migration. The read-only staff route `GET /v1/admin/session-audit/support-reports` lists up to 40 submitted reports per page, newest first. It accepts `q` (report ID, account ID, version, component or event code), `accountId`, `platform`, `component` and a filter-bound `cursor`. A row contains the report and account IDs, receipt time, platform, version, event count and one representative component and code. Reports with no events remain visible. The existing audit-only database policy and 30-day retention window apply. XRuby Admin rechecks the HubRuby super admin session for every page and detail request.
+
 When a user sends diagnostics from CoRuby, the app returns a report ID. An authenticated staff service can retrieve that report with `GET /v1/admin/session-audit/support-reports/{report_id}` using the audit credentials below. The response includes the originating account ID, app and platform metadata, and the submitted event codes. An unknown or expired ID returns 404. Reports expire after 30 days and the retention worker deletes expired rows. Account deletion also removes that account's reports.
 
 The desktop submits to `POST /v1/support/reports` with its signed-in account token. The API accepts up to 32 structured events in 12 KiB and five new reports per account per rolling hour. Retrying the same submission returns the same receipt. A 429 response includes a Retry-After value in seconds.

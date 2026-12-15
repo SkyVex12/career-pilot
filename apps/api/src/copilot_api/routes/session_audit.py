@@ -6,13 +6,14 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from hmac import compare_digest
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 
 from copilot_api import session_audit_oidc
 from copilot_api.deps import SvcDep
+from copilot_api.routes.support_reports import EVENT_CODES
 from copilot_core import keys
 from copilot_core.auth import bearer_token
 from copilot_core.crypto import DecryptError, open_sealed
@@ -93,6 +94,41 @@ def _summary(row: Any) -> dict[str, Any]:
         "hasErrors": row["has_errors"],
         "historyAvailability": "available" if row["store_transcript"] else "disabled",
     }
+
+
+@router.get("/admin/session-audit/support-reports")
+async def list_desktop_support_reports(
+    svc: SvcDep,
+    account_id: Account = None,
+    q: Annotated[str, Query(max_length=120)] = "",
+    platform: Literal["windows", "macos", "linux"] | None = None,
+    component: Annotated[str | None, Query(max_length=20)] = None,
+    cursor: Cursor = None,
+) -> dict[str, Any]:
+    """Browse only explicit, unexpired submissions using the staff audit reader."""
+    if component is not None and component not in EVENT_CODES:
+        raise HTTPException(400, "Unknown diagnostic component.")
+    term = " ".join(q.lower().replace("_", " ").split())
+    scope = _scope("support-reports", account_id, term, platform, component)
+    stamp, key = _position(cursor, scope, uuid_key=True)
+    async with svc.pool.acquire() as conn, conn.transaction(readonly=True):
+        await _enable(conn)
+        rows = await conn.fetch(
+            "select report_id, account_id, received_at, platform, app_version, event_count, "
+            "component, code from app.staff_desktop_support_reports($1,$2,$3,$4,$5,$6,$7)",
+            account_id,
+            platform,
+            component,
+            term,
+            stamp,
+            key,
+            LIST_LIMIT + 1,
+        )
+    next_cursor = None
+    if len(rows) > LIST_LIMIT:
+        last = rows[LIST_LIMIT - 1]
+        next_cursor = _cursor(scope, last["received_at"], str(last["report_id"]))
+    return {"items": [dict(row) for row in rows[:LIST_LIMIT]], "nextCursor": next_cursor}
 
 
 @router.get("/admin/session-audit/support-reports/{report_id}")

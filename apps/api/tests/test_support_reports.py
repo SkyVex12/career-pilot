@@ -273,3 +273,92 @@ async def test_size_limit_streams_and_discards_private_input(api: Api, caplog) -
     assert not await api.admin.fetchval(
         "select 1 from app.desktop_support_reports where account_id=$1", owner
     )
+
+
+@pytest.mark.stack
+async def test_staff_report_search_is_scoped_paginated_and_retained(api: Api, monkeypatch) -> None:
+    from copilot_api.routes import session_audit
+
+    owner, auth = api.user()
+    _, other_auth = api.user()
+    url = "/v1/admin/session-audit/support-reports"
+    token = "test-diagnostics-search-token-at-least-32-characters"
+    monkeypatch.setattr(api.svc.settings, "session_audit_token", SecretStr(token))
+    staff = {"Authorization": f"Bearer {token}"}
+    for headers in ({}, auth, other_auth):
+        assert (await api.client.get(url, headers=headers)).status_code == 401
+    async with api.svc.tx(Principal(owner, "", None)) as conn:
+        assert not await conn.fetch(
+            "select * from app.staff_desktop_support_reports(null,null,null,'',null,null,41)"
+        )
+
+    async def submit(headers, **kwargs):
+        reply = await api.client.post(PATH, headers=headers, json=report() | kwargs)
+        assert reply.status_code == 201, reply.text
+        return reply.json()["report_id"]
+
+    first = await submit(auth)
+    second = await submit(auth, events=[], app_version="4.5.6-rc.1")
+    third = await submit(other_auth, platform="windows", os_version=None, signing=None, events=[UI])
+    await api.admin.execute(
+        "update app.desktop_support_reports set received_at=now() where account_id=$1", owner
+    )
+
+    async def search(**params):
+        response = await api.client.get(url, params=params, headers=staff)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "private, no-store"
+        return response.json()
+
+    assert {first, second, third} <= {item["report_id"] for item in (await search())["items"]}
+    result = await search(q=first.upper())
+    [row] = result["items"]
+    assert set(row) == {
+        "report_id",
+        "account_id",
+        "received_at",
+        "platform",
+        "app_version",
+        "event_count",
+        "component",
+        "code",
+    }
+    assert (row["account_id"], row["event_count"], row["code"]) == (str(owner), 2, "render_error")
+    assert (await search(q=third, platform="windows"))["items"][0]["report_id"] == third
+    assert not (await search(q=third, platform="macos"))["items"]
+    assert not (await search(q=third, accountId=str(owner)))["items"]
+    for text in ("STREAM_START_FAILED", "stream start", "audio"):
+        page = await search(q=text, accountId=str(owner), component="audio", platform="macos")
+        [match] = page["items"]
+        assert (match["report_id"], match["code"]) == (first, AUDIO["code"])
+    assert not (await search(q="render error", accountId=str(owner), component="audio"))["items"]
+    [empty] = (await search(q="4.5.6-rc", accountId=str(owner)))["items"]
+    assert empty["report_id"] == second
+    assert empty["event_count"] == 0
+    assert empty["code"] is None
+    assert empty["component"] is None
+    for params in ({"component": "other"}, {"platform": "other"}, {"q": "x" * 121}):
+        assert (await api.client.get(url, headers=staff, params=params)).status_code in (400, 422)
+
+    monkeypatch.setattr(session_audit, "LIST_LIMIT", 1)
+    page1 = await search(q=str(owner))
+    cursor = page1["nextCursor"]
+    assert cursor
+    for changed in (
+        {"q": "else"},
+        {"q": str(owner), "platform": "macos"},
+        {"accountId": str(owner)},
+    ):
+        response = await api.client.get(url, headers=staff, params={**changed, "cursor": cursor})
+        assert response.status_code == 400
+    page2 = await search(q=str(owner), cursor=cursor)
+    assert [p["items"][0]["report_id"] for p in (page1, page2)] == sorted(
+        [first, second], reverse=True
+    )
+    assert page2["nextCursor"] is None
+    await api.admin.execute(
+        "update app.desktop_support_reports set received_at=now()-interval '30 days' "
+        "where account_id=$1",
+        owner,
+    )
+    assert (await search(accountId=str(owner))) == {"items": [], "nextCursor": None}
