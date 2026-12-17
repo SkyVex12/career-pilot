@@ -72,7 +72,7 @@ async def send_message(
 ) -> chat.ChatReply | StreamingResponse:
     if chat.NDJSON in request.headers.get("accept", "").split(","):
         return bridge.stream(body)
-    return await bridge.read("messages", chat.ChatReply, body.website_payload())
+    return await bridge.read("messages", chat.ChatReply, body.chat_payload())
 
 
 @router.get("/typing")

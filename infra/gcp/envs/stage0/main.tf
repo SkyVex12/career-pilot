@@ -60,6 +60,7 @@ locals {
     },
     var.xruby_support_origin == "" ? {} : { coruby-support-reply = "CoRuby API credential for the shared XRuby product help engine" },
     var.xruby_support_chat_origin == "" ? {} : { coruby-support-chat = "CoRuby API visitor credential for persistent XRuby support conversations" },
+    var.hubruby_support_chat_origin == "" ? {} : { coruby-hubruby-support-chat = "CoRuby API credential for direct HubRuby desktop support conversations" },
     var.hubruby_account_registry_url == "" ? {} : { hubruby-account-registry-token = "Worker credential for HubRuby account registration" },
   )
   secret = { for k, _ in local.secrets : k => "{{secret:${local.prefix}-${k}}}" }
@@ -179,10 +180,13 @@ locals {
       }, var.xruby_support_origin == "" ? {} : {
       COPILOT_XRUBY_SUPPORT_ORIGIN      = var.xruby_support_origin
       COPILOT_XRUBY_SUPPORT_REPLY_TOKEN = local.secret["coruby-support-reply"]
-      }, var.xruby_support_chat_origin == "" ? {} : {
+      }, var.hubruby_support_chat_origin != "" ? {
+      COPILOT_HUBRUBY_SUPPORT_CHAT_ORIGIN = var.hubruby_support_chat_origin
+      COPILOT_HUBRUBY_SUPPORT_CHAT_TOKEN  = local.secret["coruby-hubruby-support-chat"]
+      } : var.xruby_support_chat_origin != "" ? {
       COPILOT_XRUBY_SUPPORT_CHAT_ORIGIN       = var.xruby_support_chat_origin
       COPILOT_XRUBY_CORUBY_SUPPORT_CHAT_TOKEN = local.secret["coruby-support-chat"]
-      }, var.enable_usage_admin ? {
+      } : {}, var.enable_usage_admin ? {
       COPILOT_USAGE_ADMIN_TOKEN = "{{secret:${local.prefix}-usage-admin-token}}"
       } : {}, var.enable_session_audit ? {
       COPILOT_SESSION_AUDIT_TOKEN               = local.secret["session-audit-token"]
@@ -433,6 +437,13 @@ resource "google_secret_manager_secret" "app" {
     auto {}
   }
   depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_iam_member" "hubruby_support_chat" {
+  count     = var.hubruby_support_chat_origin != "" && var.hubruby_support_chat_service_account != "" ? 1 : 0
+  secret_id = google_secret_manager_secret.app["coruby-hubruby-support-chat"].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.hubruby_support_chat_service_account}"
 }
 
 resource "google_secret_manager_secret_iam_member" "vm" {

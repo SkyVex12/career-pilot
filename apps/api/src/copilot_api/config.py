@@ -20,6 +20,8 @@ class ApiSettings(DataSettings):
     usage_admin_token: SecretStr | None = None
     xruby_support_origin: str = ""
     xruby_support_reply_token: SecretStr | None = None
+    hubruby_support_chat_origin: str = ""
+    hubruby_support_chat_token: SecretStr | None = None
     xruby_support_chat_origin: str = ""
     xruby_coruby_support_chat_token: SecretStr | None = None
     session_audit_token: SecretStr | None = None
@@ -82,7 +84,9 @@ class ApiSettings(DataSettings):
     livekit_api_secret: SecretStr | None = None
     screen_return_enabled: bool = False
 
-    @field_validator("xruby_support_origin", "xruby_support_chat_origin")
+    @field_validator(
+        "xruby_support_origin", "xruby_support_chat_origin", "hubruby_support_chat_origin"
+    )
     @classmethod
     def support_service_origin(cls, value: str) -> str:
         if not value:

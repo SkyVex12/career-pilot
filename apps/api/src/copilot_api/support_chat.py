@@ -1,4 +1,4 @@
-"""Authenticated visitor access to the website's durable support conversations."""
+"""Authenticated access to durable desktop support conversations."""
 
 import base64
 import json
@@ -48,7 +48,7 @@ class SendMessage(Input):
     replyTo: str | None = Field(default=None, max_length=46)
     image: ImageUpload | None = None
 
-    def website_payload(self) -> dict[str, object]:
+    def chat_payload(self) -> dict[str, object]:
         starter = STARTERS.get(self.text.strip().casefold())
         source = next((slug for slug, _, articles in SECTIONS if starter in articles), None)
         return {
@@ -140,15 +140,18 @@ class ImageData(BaseModel):
 
 class ChatBridge:
     def __init__(self, settings: ApiSettings, account: UUID, profile: UUID):
-        self.origin = settings.xruby_support_chat_origin
-        secret = settings.xruby_coruby_support_chat_token
+        if settings.hubruby_support_chat_origin:
+            origin = settings.hubruby_support_chat_origin
+            prefix = "/v1"
+            secret = settings.hubruby_support_chat_token
+        else:
+            origin = settings.xruby_support_chat_origin
+            prefix = "/api"
+            secret = settings.xruby_coruby_support_chat_token
         token = secret.get_secret_value() if secret else ""
-        if (
-            not self.origin
-            or not 32 <= len(token) <= 512
-            or not all("!" <= c <= "~" for c in token)
-        ):
+        if not origin or not 32 <= len(token) <= 512 or not all("!" <= c <= "~" for c in token):
             raise HTTPException(503, UNAVAILABLE, headers=PRIVATE)
+        self.base_url = f"{origin}{prefix}/xruby/coruby/support/"
         self.headers = {
             "Authorization": "Bearer " + token,
             "X-CoRuby-Account-ID": str(account),
@@ -169,7 +172,7 @@ class ChatBridge:
                 AsyncClient(timeout=35, follow_redirects=False, trust_env=False) as client,
                 client.stream(
                     "GET" if body is None else "POST",
-                    self.origin + "/api/xruby/coruby/support/" + endpoint,
+                    self.base_url + endpoint,
                     params=params,
                     json=body,
                     headers={**self.headers, "Accept": NDJSON if stream else "application/json"},
@@ -182,7 +185,8 @@ class ChatBridge:
                     if code in (400, 404, 409, 413, 415, 422, 429):
                         raw = await response.aread()
                         try:
-                            error = json.loads(raw).get("error")
+                            diagnostic = json.loads(raw)
+                            error = diagnostic.get("detail") or diagnostic.get("error")
                         except (ValueError, AttributeError):
                             error = None
                         detail = (
@@ -225,9 +229,7 @@ class ChatBridge:
     def stream(self, body: SendMessage) -> StreamingResponse:
         async def frames() -> AsyncIterator[bytes]:
             try:
-                async with self.upstream(
-                    "messages", body.website_payload(), stream=True
-                ) as upstream:
+                async with self.upstream("messages", body.chat_payload(), stream=True) as upstream:
                     media = upstream.headers.get("content-type", "").split(";")[0]
                     if media == "application/json":
                         yield done(ChatReply.model_validate_json(await upstream.aread()))

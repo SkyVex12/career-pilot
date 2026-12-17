@@ -12,10 +12,10 @@ API's development token from `%LOCALAPPDATA%/CoRuby/preview-support/dev-token` o
 `$XDG_STATE_HOME/CoRuby/preview-support/dev-token` on Unix (default state directory `~/.local/state`).
 To choose another token file outside the project, set `XRUBY_SUPPORT_PREVIEW_TOKEN_FILE`.
 
-For a local handoff test, point the CoRuby API's `COPILOT_XRUBY_SUPPORT_CHAT_ORIGIN` at the
-local marketing service and configure matching server-only credentials
-(`COPILOT_XRUBY_CORUBY_SUPPORT_CHAT_TOKEN` and `XRUBY_CORUBY_SUPPORT_CHAT_TOKEN`).
-Connect the marketing service and the staff inbox to the same isolated HubRuby database.
+For a local handoff test, point the CoRuby API's `COPILOT_HUBRUBY_SUPPORT_CHAT_ORIGIN` at
+the local HubRuby API. Set matching server-only credentials on CoRuby
+(`COPILOT_HUBRUBY_SUPPORT_CHAT_TOKEN`) and HubRuby (`XRUBY_CORUBY_SUPPORT_CHAT_TOKEN`).
+Connect the staff inbox and the marketing site's guest chat to the same test HubRuby service.
 
 `support-handoff.mjs` drives the desktop and staff inbox in two separate browser sessions.
 Set `SUPPORT_DESKTOP_URL` to the harness URL including `?preview=support`, `SUPPORT_ADMIN_URL`

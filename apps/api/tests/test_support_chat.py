@@ -17,16 +17,24 @@ from copilot_api.routes.support import router
 from copilot_api.testing import api_settings
 
 TOKEN = "separate-server-credential-for-the-chat-only"
-ORIGIN = "https://website.example.test"
-PREFIX = "/api/xruby/coruby/support"
+ORIGIN = "https://hubruby.example.test"
+WEBSITE = "https://website.example.test"
+WEBSITE_TOKEN = "separate-legacy-website-chat-credential"
+PREFIX = "/v1/xruby/coruby/support"
 
 
 def configure(
-    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx2.Request], httpx2.Response]
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[[httpx2.Request], httpx2.Response],
+    *,
+    direct: bool = True,
 ):
     account, profile = uuid4(), uuid4()
     settings = api_settings(
-        xruby_support_chat_origin=ORIGIN, xruby_coruby_support_chat_token=SecretStr(TOKEN)
+        hubruby_support_chat_origin=ORIGIN if direct else "",
+        hubruby_support_chat_token=SecretStr(TOKEN),
+        xruby_support_chat_origin=WEBSITE,
+        xruby_coruby_support_chat_token=SecretStr(WEBSITE_TOKEN),
     )
     app = FastAPI()
     app.include_router(router)
@@ -159,7 +167,7 @@ async def test_staff_history_presence_images_and_streamed_reply(monkeypatch, str
         data = b"".join(
             chat.frame(e)
             for e in [
-                {"type": "status", "text": "Sending…"},
+                {"type": "status", "text": "Sendingâ€¦"},
                 {"type": "delta", "text": "Done."},
                 {"type": "done", **state, "private": True},
             ]
@@ -216,13 +224,44 @@ async def test_scope_rejection_service_failure_and_invalid_ids(monkeypatch):
         app.dependency_overrides[current_user] = denied
         assert (await client.get("/support/session")).status_code == 404
         assert len(calls) == 1
+        assert str(calls[0].url) == ORIGIN + PREFIX + "/conversations"
+
+
+@pytest.mark.parametrize("field", ["detail", "error"])
+async def test_retryable_errors_preserve_the_public_explanation(monkeypatch, field):
+    def upstream(req):
+        return httpx2.Response(409, json={field: "A reply is already in progress."})
+
+    client, _, _, _ = configure(monkeypatch, upstream)
+    async with client:
+        response = await client.post(
+            "/support/messages", json={"requestId": str(uuid4()), "text": "Hi"}
+        )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "A reply is already in progress."
+
+
+async def test_existing_website_configuration_keeps_its_protocol(monkeypatch):
+    def website(req):
+        assert str(req.url) == WEBSITE + "/api/xruby/coruby/support/greeting"
+        assert req.headers["authorization"] == "Bearer " + WEBSITE_TOKEN
+        return httpx2.Response(200, json={"hasChatted": False})
+
+    client, _, _, _ = configure(monkeypatch, website, direct=False)
+    async with client:
+        assert (await client.get("/support/greeting")).json() == {"hasChatted": False}
 
 
 def test_chat_origin_requires_tls_except_on_loopback_and_credentials_are_distinct():
     with pytest.raises(ValidationError):
         api_settings(xruby_support_chat_origin="http://website.example.test/path")
+    with pytest.raises(ValidationError):
+        api_settings(hubruby_support_chat_origin="http://hubruby.example.test")
     settings = api_settings(
-        xruby_support_chat_origin=ORIGIN, xruby_support_reply_token=SecretStr(TOKEN)
+        hubruby_support_chat_origin=ORIGIN,
+        xruby_support_reply_token=SecretStr(TOKEN),
+        xruby_support_chat_origin=WEBSITE,
+        xruby_coruby_support_chat_token=SecretStr(WEBSITE_TOKEN),
     )
     with pytest.raises(HTTPException) as failure:
         chat.ChatBridge(settings, uuid4(), uuid4())
