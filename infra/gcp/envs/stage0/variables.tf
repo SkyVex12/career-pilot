@@ -307,10 +307,30 @@ variable "xruby_support_origin" {
   }
 }
 
+variable "hubruby_support_chat_origin" {
+  type        = string
+  default     = ""
+  description = "HubRuby HTTPS API origin for desktop support conversations. Set the coruby-hubruby-support-chat secret to HubRuby's XRUBY_CORUBY_SUPPORT_CHAT_TOKEN."
+  validation {
+    condition     = var.hubruby_support_chat_origin == "" || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$", var.hubruby_support_chat_origin))
+    error_message = "Use an HTTPS HubRuby API origin without a path or credentials."
+  }
+}
+
+variable "hubruby_support_chat_service_account" {
+  type        = string
+  default     = ""
+  description = "Optional HubRuby runtime service account that reads the direct desktop chat credential."
+  validation {
+    condition     = var.hubruby_support_chat_service_account == "" || can(regex("^[a-z0-9-]+@[a-z0-9-]+[.]iam[.]gserviceaccount[.]com$", var.hubruby_support_chat_service_account))
+    error_message = "Use a single IAM service account email."
+  }
+}
+
 variable "xruby_support_chat_origin" {
   type        = string
   default     = ""
-  description = "Website HTTPS origin for desktop support conversations. Set the coruby-support-chat secret to the website's XRUBY_CORUBY_SUPPORT_CHAT_TOKEN."
+  description = "Legacy website HTTPS origin for desktop support conversations when hubruby_support_chat_origin is unset."
   validation {
     condition     = var.xruby_support_chat_origin == "" || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$", var.xruby_support_chat_origin))
     error_message = "Use an HTTPS website origin without a path or credentials."
