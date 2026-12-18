@@ -89,7 +89,8 @@ career_os_site_url = "https://hub.xruby.tech"
 
 # The same HubRuby API owns team and personal Ruby usage. The pricing release
 # controls activation. No payment credentials belong in Terraform variables.
-hubruby_billing_origin = "https://career-os-backend-27mjonenmq-ue.a.run.app"
+hubruby_billing_origin          = "https://career-os-backend-27mjonenmq-ue.a.run.app"
+hubruby_billing_service_account = "hubruby-api-runtime@project-045de1e9-8f62-42ef-b6d.iam.gserviceaccount.com"
 
 hubruby_support_chat_origin          = "https://career-os-backend-27mjonenmq-ue.a.run.app"
 hubruby_support_chat_service_account = "hubruby-api-runtime@project-045de1e9-8f62-42ef-b6d.iam.gserviceaccount.com"

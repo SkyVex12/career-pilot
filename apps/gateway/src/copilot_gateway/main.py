@@ -21,6 +21,7 @@ from copilot_core.llm import ModelRouter
 from copilot_core.model_routes import ModelRoutePolicy
 from copilot_core.pricing import missing_prices
 from copilot_core.providers import make_providers
+from copilot_core.ruby_billing import report_connection
 from copilot_gateway.auth import make_verifier
 from copilot_gateway.companionrelay import CompanionRelay
 from copilot_gateway.config import Settings
@@ -129,6 +130,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         if svc.identities is not None:
             svc.identities.pool = svc.pool
         billing_task = None
+        connection = None
         token = svc.settings.coruby_usage_token
         if svc.pool is None and (svc.settings.hubruby_billing_origin or token):
             raise RuntimeError("Interview billing requires the gateway database.")
@@ -139,6 +141,12 @@ def create_app(services: Services | None = None) -> FastAPI:
                 token.get_secret_value() if token is not None else "",
             )
             billing_task = asyncio.create_task(svc.ruby_billing.worker())
+            if services is None and token and svc.ruby_billing.http is not None:
+                connection = asyncio.create_task(
+                    report_connection(
+                        svc.settings.hubruby_billing_origin, token.get_secret_value(), "usage"
+                    )
+                )
         app.state.manager = SessionManager(svc)
         # Guests' connections (/v1/seat): apart from the hosts' sessions, sharing only the
         # auth checks (seatrelay.py).
@@ -149,6 +157,9 @@ def create_app(services: Services | None = None) -> FastAPI:
             yield
         finally:
             warm.cancel()
+            if connection is not None:
+                connection.cancel()
+                await asyncio.gather(connection, return_exceptions=True)
             await app.state.companions.shutdown()
             await app.state.seats.shutdown()
             await app.state.manager.shutdown()

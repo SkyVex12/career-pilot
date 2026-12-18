@@ -130,6 +130,11 @@ class Billing:
                     raise UsageUnavailable("Interview billing is temporarily unavailable.")
                 return Funding.from_row(pinned) if pinned else Funding(None, False)
             ids = await db.fetch(PAYER_BINDINGS, payer)
+            has_assigned = (
+                not pinned
+                and not preference
+                and await db.fetchval("select available_seconds > 0 from app.coruby_wallet_state()")
+            )
         try:
             member, kind = binding(ids, remembered)
         except ValueError:
@@ -144,21 +149,33 @@ class Billing:
                 )
             return source
         paid = bool(remembered)
-        if member and kind == "user" and not paid:
+        include_assigned = False
+        if member and kind == "user" and (not paid or has_assigned):
             state = await self.call("balance", params={"user_id": member})
             # The server can switch new personal interviews together with resume billing.
             # A session already admitted above keeps its original decision.
             policy = state.get("personalRubyBilling", state.get("hasPaidHistory"))
             if type(policy) is not bool or type(state.get("hasPaidHistory")) is not bool:
                 raise UsageUnavailable("Interview billing is temporarily unavailable.")
-            paid = policy
-        return Funding(member, paid, kind)
+            paid = paid or policy
+            include_assigned = bool(
+                has_assigned and policy and state.get("includeAssignedMinutes") is True
+            )
+            if include_assigned:
+                quote = await self.call(
+                    "interview-rate", body={"user_id": member, "interview_id": str(session)}
+                )
+                rate = quote.get("interviewRubiesPerHour")
+                if type(rate) is not int or rate < 1:
+                    raise UsageUnavailable("Interview pricing could not be confirmed.")
+        return Funding(member, paid, kind, include_assigned=include_assigned)
 
     async def _pin(self, db: Any, session: UUID, payer: UUID, funding: Funding) -> None:
         # The payer row is locked. A competing host connection can only reuse this exact source.
         await db.execute(
             "insert into app.coruby_session_billing(session_id,payer,member,actor_kind,"
-            "workspace_id,sponsorship_id,paid) values($1,$2,$3,$4,$5,$6,$7) on conflict do nothing",
+            "workspace_id,sponsorship_id,paid,include_assigned)"
+            " values($1,$2,$3,$4,$5,$6,$7,$8) on conflict do nothing",
             session,
             payer,
             funding.member,
@@ -166,6 +183,7 @@ class Billing:
             funding.workspace_id,
             funding.sponsorship_id,
             funding.paid,
+            funding.include_assigned,
         )
         saved = await db.fetchrow(SESSION_SOURCE, session, payer)
         if saved is None or Funding.from_row(saved) != funding:
@@ -204,17 +222,29 @@ class Billing:
                 await db.execute(
                     "update app.coruby_ruby_payers set paid_member=$2 where payer=$1", payer, member
                 )
-            if not paid:
-                if record["paid_member"]:
-                    raise UsageDenied("A paid HubRuby allowance is required.")
-                # Check the same balance as the desktop after locking this payer.
+            if not paid or source.include_assigned:
+                # Charge the personal assignment first, never as a fallback for a
+                # declined paid hold. Both the display and admission use this ledger.
                 available = await db.fetchval(
                     "select available_seconds from app.coruby_wallet_state()"
                 )
                 if available is None:
                     raise UsageUnavailable("Interview allowance is temporarily unavailable.")
                 seconds = min(WINDOW, available)
-                if seconds <= 0:
+                if seconds > 0:
+                    await db.execute(
+                        "insert into app.coruby_ruby_windows(operation,payer,session_id,generation,"
+                        "seconds) values($1,$2,$3,$4,$5)",
+                        operation,
+                        payer,
+                        session,
+                        generation,
+                        seconds,
+                    )
+                    return Window(
+                        payer, operation, seconds, time.monotonic() + seconds + 20, local=True
+                    )
+                if not paid:
                     if self.http is None:
                         raise UsageDenied(
                             "No interview time available. Check your assigned minutes."
@@ -224,18 +254,6 @@ class Billing:
                     raise UsageDenied(
                         "No interview time available. Check your subscription or assigned minutes."
                     )
-                await db.execute(
-                    "insert into app.coruby_ruby_windows(operation,payer,session_id,generation,"
-                    "seconds) values($1,$2,$3,$4,$5)",
-                    operation,
-                    payer,
-                    session,
-                    generation,
-                    seconds,
-                )
-                return Window(
-                    payer, operation, seconds, time.monotonic() + seconds + 20, local=True
-                )
             # Journal before the network call. Recovery can release even if its reply was lost.
             await db.execute(
                 "insert into app.coruby_ruby_windows(operation,payer,session_id,generation,"
@@ -250,28 +268,32 @@ class Billing:
                 source.workspace_id,
                 source.actor_kind,
             )
-        hold: dict[str, Any] = {}
-        for seconds in (WINDOW, 1):
-            try:
-                hold = await self.call(
-                    "reserve",
-                    body={
-                        "user_id": member,
-                        **source.reserve_fields(),
-                        "operation_id": str(operation),
-                        "action": "interview_time",
-                        "seconds": seconds,
-                    },
-                )
-                break
-            except UsageUnavailable:
-                raise
-            except UsageDenied:
-                if seconds == 1:
-                    async with user_tx(self.pool, payer, actor_account_id=payer) as db:
-                        await db.execute("select app.coruby_remove_window($1,0)", operation)
-                    raise
-        if hold.get("state") != "reserved":
+        try:
+            hold = await self.call(
+                "reserve",
+                body={
+                    "user_id": member,
+                    **source.reserve_fields(),
+                    "operation_id": str(operation),
+                    "interview_id": str(session),
+                    "action": "interview_time",
+                    "seconds": WINDOW,
+                },
+            )
+        except UsageUnavailable:
+            # A lost acknowledgement may still represent a real reservation.
+            raise
+        except UsageDenied:
+            async with user_tx(self.pool, payer, actor_account_id=payer) as db:
+                await db.execute("select app.coruby_remove_window($1,0)", operation)
+            raise
+        seconds = hold.get("authorizedSeconds")
+        if (
+            hold.get("state") != "reserved"
+            or hold.get("operationId") != str(operation)
+            or type(seconds) is not int
+            or not 1 <= seconds <= WINDOW
+        ):
             raise UsageUnavailable("The interview reservation could not be confirmed.")
         expiry = datetime.fromisoformat(hold["expiresAt"].replace("Z", "+00:00"))
         expires_mono = time.monotonic() + (expiry - datetime.now(UTC)).total_seconds()

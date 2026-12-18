@@ -18,6 +18,7 @@ run "gateway_billing_disabled" {
       !contains(keys(local.secrets), "hubruby-billing-read"),
       !contains(keys(local.env.gateway), "HUBRUBY_BILLING_ORIGIN"),
       !contains(keys(local.env.api), "HUBRUBY_BILLING_ORIGIN"),
+      length(google_secret_manager_secret_iam_member.hubruby_billing) == 0,
     ])
     error_message = "Unconfigured installations must retain their existing interview policy."
   }
@@ -26,7 +27,17 @@ run "gateway_billing_disabled" {
 run "gateway_billing_credential" {
   command = plan
   variables {
-    hubruby_billing_origin = "https://hub.example.invalid"
+    hubruby_billing_origin          = "https://hub.example.invalid"
+    hubruby_billing_service_account = "billing-api@example-test.iam.gserviceaccount.com"
+  }
+  assert {
+    condition = toset(keys(google_secret_manager_secret_iam_member.hubruby_billing)) == toset([
+      "coruby-usage-token", "hubruby-billing-read"
+      ]) && alltrue([
+      for binding in google_secret_manager_secret_iam_member.hubruby_billing :
+      binding.member == "serviceAccount:${var.hubruby_billing_service_account}" && binding.role == "roles/secretmanager.secretAccessor"
+    ])
+    error_message = "Only the two product credentials are shared with HubRuby's API."
   }
   assert {
     condition = local.env.gateway.HUBRUBY_BILLING_ORIGIN == var.hubruby_billing_origin && (

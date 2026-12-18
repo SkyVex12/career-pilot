@@ -15,7 +15,6 @@ from uuid import UUID
 from copilot_core.db import Conn
 
 MICROSECONDS_PER_HOUR = 3_600_000_000
-MICROSECONDS_PER_MINUTE = 60_000_000
 
 
 @dataclass(frozen=True)
@@ -81,11 +80,11 @@ class UsageTotals:
     session_connected_microseconds: int | None
     last_connected_at: datetime | None
     assigned_minutes: int
+    available_seconds: int
 
     @property
     def remaining_minutes(self) -> float:
-        remaining_us = self.assigned_minutes * MICROSECONDS_PER_MINUTE - self.connected_microseconds
-        return max(0, remaining_us) / MICROSECONDS_PER_MINUTE
+        return self.available_seconds / 60
 
 
 @dataclass(frozen=True)
@@ -316,6 +315,8 @@ async def usage_totals(
     than every checkpoint ever written. It never extrapolates a running interval or
     adds legacy wall-clock estimates. A missing or foreign requested session returns
     None, including when its workspace is shared with the authenticated account.
+    Report all connected time, but use the gateway's ledger for the assignment.
+    Ruby and sponsored sessions must never reduce assigned minutes a second time.
     """
     row = await conn.fetchrow(
         "select coalesce(sum(t.duration),0) as duration,"
@@ -324,7 +325,9 @@ async def usage_totals(
         " coalesce(bool_or(s.session_id=$2),false) as session_found,"
         " max(t.last_connected_at) as last_connected_at,"
         " coalesce((select assigned_minutes from app.account_minute_allocations"
-        " where account_id=$1),0) as assigned_minutes"
+        " where account_id=$1),0) as assigned_minutes,"
+        " (select available_seconds from app.coruby_wallet_state()"
+        " where $1=nullif(current_setting('app.account_id',true),'')::uuid) as available_seconds"
         " from app.live_usage_sessions s left join lateral ("
         " select sum((extract(epoch from upper(r)-lower(r))*1000000)::bigint) as duration,"
         " max(upper(r)) as last_connected_at from unnest(s.covered) as r"
@@ -341,6 +344,7 @@ async def usage_totals(
         int(row["session_duration"]) if session_id is not None else None,
         row["last_connected_at"],
         row["assigned_minutes"],
+        row["available_seconds"],
     )
 
 

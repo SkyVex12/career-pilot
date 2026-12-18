@@ -46,6 +46,9 @@ class Hub:
             )
         body = json.loads(request.content)
         assert body["user_id"] == MEMBER
+        if action == "interview-rate":
+            assert body["interview_id"]
+            return httpx2.Response(200, json={"interviewRubiesPerHour": 60, "priceRevision": 9})
         op = body["operation_id"]
         receipt = {
             "operationId": op,
@@ -59,10 +62,13 @@ class Hub:
             return httpx2.Response(403)
         if action == "reserve":
             assert body["action"] == "interview_time"
-            if body["seconds"] > self.available:
+            assert body["interview_id"]
+            seconds = min(body["seconds"], self.available)
+            if seconds <= 0:
                 return httpx2.Response(402)
-            self.available -= body["seconds"]
-            self.operations[op] = (body["seconds"], None)
+            self.available -= seconds
+            self.operations[op] = (seconds, None)
+            receipt["authorizedSeconds"] = seconds
             expiry = datetime.now(UTC) + timedelta(minutes=30)
             return httpx2.Response(
                 200, json={**receipt, "state": "reserved", "expiresAt": expiry.isoformat()}
@@ -396,6 +402,66 @@ async def test_publication_changes_new_personal_interviews_only(env, account):
         )
         == 16
     )
+
+
+async def test_assignment_survives_activation_and_crosses_into_personal_time(env, account):
+    db, billing, hub = account
+    payer, session = env.user_a, uuid4()
+    hub.policy = {"personalRubyBilling": True, "includeAssignedMinutes": True}
+    await db.execute("update app.account_minute_allocations set assigned_minutes=1")
+    first = await billing.open(payer, session, None)
+    assert first.local
+    assert first.seconds == 60
+    assert hub.calls == []
+    await billing.finish(payer, first.operation, 21)
+    await billing.drain()
+    # Recreate the gateway to rule out an in-memory decision.
+    reopened = Billing(billing.pool)
+    reopened.http = billing.http
+    last = await reopened.open(payer, session, None)
+    assert last.local
+    assert last.seconds == 39
+    await reopened.finish(payer, last.operation, 39)
+    await reopened.drain()
+    assert not hub.calls
+    paid = await reopened.open(payer, session, None)
+    assert not paid.local
+    assert paid.seconds == 60
+    await reopened.finish(payer, paid.operation, 30)
+    await reopened.drain()
+    assert hub.available == 3570
+    assert (
+        await db.fetchval(
+            "select spent_legacy_seconds from app.coruby_ruby_payers where payer=$1", payer
+        )
+        == 60
+    )
+
+
+async def test_assignment_without_any_rubies_is_still_usable(env, account):
+    db, billing, hub = account
+    await db.execute("update app.account_minute_allocations set assigned_minutes=25")
+    hub.policy = {"personalRubyBilling": True, "includeAssignedMinutes": True}
+    hub.available = 0
+    hub.paid = False
+    win = await billing.open(env.user_a, uuid4(), None)
+    assert win.local
+    await billing.finish(env.user_a, win.operation, 30)
+    await billing.drain()
+    async with user_tx(billing.pool, env.user_a, actor_account_id=env.user_a) as tx:
+        assert await tx.fetchval("select available_seconds from app.coruby_wallet_state()") == 1470
+    assert not hub.calls
+
+
+async def test_partial_authorization_needs_one_hold_and_one_commit(env, account):
+    _, billing, hub = account
+    hub.available = 39
+    win = await billing.open(env.user_a, uuid4(), None)
+    assert win.seconds == 39
+    await billing.finish(env.user_a, win.operation, 39)
+    await billing.drain()
+    assert hub.available == 0
+    assert [action for action, *_ in hub.calls] == ["reserve", "commit"]
 
 
 async def test_explicit_native_minutes_cannot_be_spent_twice(env, account):

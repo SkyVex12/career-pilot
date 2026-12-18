@@ -164,7 +164,9 @@ async def set_default_minutes(body: MinuteUpdate, conn: DefaultMinutesConn) -> M
 @router.get("/admin/accounts/{account_id}/minutes")
 async def get_minutes(account_id: UUID, svc: SvcDep) -> MinuteBalance:
     """Read an active account's current assignment and remaining live minutes."""
-    async with user_tx(svc.pool, account_id, isolation="repeatable_read") as conn:
+    async with user_tx(
+        svc.pool, account_id, actor_account_id=account_id, isolation="repeatable_read"
+    ) as conn:
         if not await conn.fetchval(
             "select 1 from app.accounts where id=$1 and status='active'", account_id
         ):

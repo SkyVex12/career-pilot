@@ -54,6 +54,9 @@ function CreditBalance() {
             ? <><p className="minutes-amount ui-num"><span className="minutes-number">{rubyAmount(rubies)}</span></p><InterviewTimeEstimate /></>
             : <p className="credits-pending" role="status">{wallet.error || wallet.data ? "Wallet unavailable" : "Loading wallet…"}</p>}
         </div>
+        {wallet.data?.assigned_minutes != null && wallet.data.assigned_minutes > 0 && (
+          <p className="credits-balance-note">Includes {duration(Math.round(wallet.data.assigned_minutes * 60))} of assigned time. Your interviews use that time first, then personal Rubies.</p>
+        )}
         {latest && <dl className="minutes-totals"><div><dt>Session time used</dt><dd>{duration(latest.total_seconds)}</dd></div></dl>}
       </div>
     </section>;

@@ -133,6 +133,25 @@ async def test_publication_controls_personal_wallet_even_without_history(monkeyp
     assert result.available_rubies == (0 if launched else None)
 
 
+@pytest.mark.parametrize(("units", "total"), [(0, 2.7), (3600, 5.7)])
+async def test_personal_carry_adds_minutes_without_inflating_rubies(monkeypatch, units, total):
+    hub(
+        monkeypatch,
+        {
+            **QUOTE,
+            "personalRubyBilling": True,
+            "includeAssignedMinutes": True,
+            "availableUnits": units,
+        },
+    )
+    person = Principal(uuid4(), "user", None)
+    result = await wallet.get_wallet(service(), person, Response())
+    assert result.mode == "paid"
+    assert result.assigned_minutes == 2.7
+    assert result.estimated_minutes == total
+    assert result.available_rubies == units / 3600
+
+
 async def test_unpaid_falls_back_and_paid_stays_pinned(monkeypatch):
     hub(monkeypatch, {**QUOTE, "hasPaidHistory": False, "availableUnits": 0})
     person = Principal(uuid4(), "user", None)
@@ -212,7 +231,7 @@ async def test_wallet_is_scoped_to_the_signed_in_payer(api: Api, monkeypatch):
 
 
 @pytest.mark.stack
-async def test_local_wallet_deducts_active_interview_seconds_only_once(api: Api):
+async def test_local_wallet_deducts_active_interview_seconds_only_once(api: Api, monkeypatch):
     payer, auth = api.user()
     assert (await api.client.get("/v1/me", headers=auth)).status_code == 200
     start = datetime(2026, 1, 1, tzinfo=UTC)
@@ -267,6 +286,28 @@ async def test_local_wallet_deducts_active_interview_seconds_only_once(api: Api)
         start + timedelta(seconds=40),
     )
     assert await available() == pytest.approx(28)
+
+    # Keep a Team session in time history without using the personal assignment.
+    team_call = uuid4()
+    await api.admin.execute(
+        "insert into app.coruby_session_billing"
+        " (session_id,payer,member,actor_kind,workspace_id,paid)"
+        " values($1,$2,'host','user','studio',true)",
+        team_call,
+        payer,
+    )
+    await api.admin.execute(add_usage, team_call, payer, start, start + timedelta(seconds=120))
+    assert await available() == pytest.approx(28)
+    totals = await api.client.get("/v1/usage/totals", headers=auth)
+    assert totals.status_code == 200
+    assert totals.json()["total_seconds"] == 212
+    assert totals.json()["remaining_minutes"] * 60 == pytest.approx(28)
+    monkeypatch.setattr(api.svc.settings, "usage_admin_token", SecretStr("test-admin-only"))
+    staff = await api.client.get(
+        f"/v1/admin/accounts/{payer}/minutes", headers={"Authorization": "Bearer test-admin-only"}
+    )
+    assert staff.status_code == 200
+    assert staff.json()["remaining_minutes"] == totals.json()["remaining_minutes"]
 
 
 @pytest.mark.stack

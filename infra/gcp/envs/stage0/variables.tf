@@ -317,6 +317,16 @@ variable "hubruby_support_chat_origin" {
   }
 }
 
+variable "hubruby_billing_service_account" {
+  type        = string
+  default     = ""
+  description = "HubRuby API service identity which validates CoRuby wallet and usage requests."
+  validation {
+    condition     = var.hubruby_billing_service_account == "" || can(regex("^[a-z0-9-]+@[a-z0-9-]+[.]iam[.]gserviceaccount[.]com$", var.hubruby_billing_service_account))
+    error_message = "Use a single IAM service account email."
+  }
+}
+
 variable "hubruby_support_chat_service_account" {
   type        = string
   default     = ""

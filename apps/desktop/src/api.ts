@@ -997,6 +997,7 @@ export interface Usage {
 }
 
 export interface AccountWallet {
+  assigned_minutes?: number | null;
   mode: "legacy" | "paid";
   available_rubies: number | null;
   rubies_per_hour: number | null;

@@ -446,6 +446,13 @@ resource "google_secret_manager_secret_iam_member" "hubruby_support_chat" {
   member    = "serviceAccount:${var.hubruby_support_chat_service_account}"
 }
 
+resource "google_secret_manager_secret_iam_member" "hubruby_billing" {
+  for_each  = var.hubruby_billing_origin != "" && var.hubruby_billing_service_account != "" ? toset(["coruby-usage-token", "hubruby-billing-read"]) : toset([])
+  secret_id = google_secret_manager_secret.app[each.key].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.hubruby_billing_service_account}"
+}
+
 resource "google_secret_manager_secret_iam_member" "vm" {
   for_each  = google_secret_manager_secret.app
   secret_id = each.value.id

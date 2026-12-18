@@ -73,6 +73,7 @@ from copilot_core.dotenv import load_dotenv
 from copilot_core.identities import Identities
 from copilot_core.jobs import SqsJobQueue
 from copilot_core.model_routes import ModelRoutePolicy
+from copilot_core.ruby_billing import report_connection
 from copilot_core.storage import S3Store
 from copilot_core.valkey_client import make_valkey
 from copilot_protocol.models import ClientOutdated
@@ -210,7 +211,17 @@ def create_app(services: Services | None = None) -> FastAPI:
         runner_task = None
         prepare_task = None
         screen_cleanup = None
+        connection = None
         try:
+            config = app.state.services.settings
+            if owned and config.hubruby_billing_origin and config.xruby_billing_read_token:
+                connection = asyncio.create_task(
+                    report_connection(
+                        config.hubruby_billing_origin,
+                        config.xruby_billing_read_token.get_secret_value(),
+                        "wallet",
+                    )
+                )
             if app.state.services.settings.livekit():
                 screen_cleanup = asyncio.create_task(screen_returns.maintain(app.state.services))
             if app.state.services.settings.xruby_preparation_enabled:
@@ -220,6 +231,9 @@ def create_app(services: Services | None = None) -> FastAPI:
                 runner_task = asyncio.create_task(runner.run())
             yield
         finally:
+            if connection is not None:
+                connection.cancel()
+                await asyncio.gather(connection, return_exceptions=True)
             if screen_cleanup is not None:
                 screen_cleanup.cancel()
                 await asyncio.gather(screen_cleanup, return_exceptions=True)

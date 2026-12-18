@@ -25,6 +25,7 @@ class Wallet(BaseModel):
     available_rubies: float | None = None
     rubies_per_hour: int | None = None
     estimated_minutes: float | None = None
+    assigned_minutes: float | None = None
     workspace_name: str | None = None
     sponsored: bool = False
 
@@ -45,6 +46,7 @@ class HubWallet(BaseModel):
     )
     hasPaidHistory: bool
     personalRubyBilling: bool = False
+    includeAssignedMinutes: bool = False
     interviewRubiesPerHour: Annotated[int, Field(gt=0, le=2**53 - 1)] | None
 
 
@@ -125,13 +127,19 @@ async def get_wallet(svc: SvcDep, user: AccountDep, response: Response) -> Walle
         if source or pinned or personal:
             units = int(wallet.availableUnits)
             rate = wallet.interviewRubiesPerHour
+            carry = (
+                state["available_seconds"]
+                if source is None and personal and wallet.includeAssignedMinutes
+                else 0
+            )
             return Wallet(
                 mode="paid",
                 workspace_name=wallet.workspaceName or state.get("workspace_name"),
                 sponsored=bool(source and source.sponsorship_id),
                 available_rubies=units / wallet.unitsPerRuby,
                 rubies_per_hour=rate,
-                estimated_minutes=(units // rate) / 60 if rate else None,
+                estimated_minutes=(carry + units // rate) / 60 if rate else None,
+                assigned_minutes=carry / 60 if carry else None,
             )
     return local_wallet
 
