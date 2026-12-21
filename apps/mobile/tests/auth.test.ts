@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { parseAuthConfig, loadAuthConfig } from "../src/authConfig.ts";
+import { parseAuthConfig, loadAuthConfig, passwordRecoveryUrl } from "../src/authConfig.ts";
 import {
   CareerOsBrowser,
   type PendingCareerOs,
@@ -41,6 +41,17 @@ function callback(authorizeUrl: string) {
   const url = new URL(authorizeUrl);
   return `${url.searchParams.get("redirect_uri")}?code=one-time&state=${url.searchParams.get("state")}`;
 }
+test("password recovery uses XRuby's fixed browser page only for shared sign-in", () => {
+  const stage = { provider: "google", account_authority: "hubruby", career_os: option };
+  assert.equal(passwordRecoveryUrl(parseAuthConfig(stage)), "https://xruby.tech/forgot-password/");
+  assert.equal(passwordRecoveryUrl(null), null);
+  assert.equal(passwordRecoveryUrl(parseAuthConfig({ ...stage, career_os: null })), null);
+  assert.equal(passwordRecoveryUrl(parseAuthConfig({ provider: "google" })), null);
+  assert.equal(passwordRecoveryUrl(parseAuthConfig({
+    provider: "google", email: { code_length: 6, code_ttl_s: 600, resend_after_s: 60 },
+  })), null);
+});
+
 test("current stage configuration offers HubRuby and does not invent email availability", async () => {
   const config = parseAuthConfig({
     provider: "google",

@@ -10,6 +10,12 @@ export type AuthConfig = {
   } | null;
   career_os: CareerOsOption | null;
 };
+export function passwordRecoveryUrl(config: AuthConfig | null): string | null {
+  return config?.account_authority === "hubruby" && config.career_os
+    ? "https://xruby.tech/forgot-password/"
+    : null;
+}
+
 export function parseAuthConfig(raw: unknown): AuthConfig {
   if (!raw || typeof raw !== "object")
     throw new Error("Invalid server sign-in configuration.");

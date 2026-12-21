@@ -46,6 +46,19 @@ it("shows a funded account's identity and restores workspace choices after disco
 });
 
 describe("HubRuby sign-in intent", () => {
+  it("opens XRuby password recovery in the browser without signing in", async () => {
+    const signedIn = vi.fn();
+    ipc.handle("plugin:opener|open_url", () => undefined);
+    render(<ToastProvider><SignIn browserName="Google" emailOffered careerOsOffered hubrubyAccounts onSignedIn={signedIn} /></ToastProvider>);
+    const link = screen.getByRole("link", { name: "Forgot your XRuby password?" });
+    expect(link).toHaveAttribute("href", "https://xruby.tech/forgot-password/");
+    await userEvent.click(link);
+    expect(ipc.calls).toEqual([{ cmd: "plugin:opener|open_url", args: { url: "https://xruby.tech/forgot-password/" } }]);
+    expect(signedIn).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Recover an existing CoRuby account" }));
+    expect(screen.queryByRole("link", { name: /XRuby password/ })).not.toBeInTheDocument();
+  });
+
   it("opens shared HubRuby accounts and keeps existing account recovery separate", async () => {
     const signedIn = vi.fn();
     ipc.handle("career_os_sign_in", () => ({ status: "signed_in", name: "Signed-in user", account: "existing" }));
