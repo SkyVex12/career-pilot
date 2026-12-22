@@ -12,7 +12,7 @@ export type AuthConfig = {
 };
 export function passwordRecoveryUrl(config: AuthConfig | null): string | null {
   return config?.account_authority === "hubruby" && config.career_os
-    ? "https://xruby.tech/forgot-password/"
+    ? "https://hub.xruby.tech/forgot-password"
     : null;
 }
 

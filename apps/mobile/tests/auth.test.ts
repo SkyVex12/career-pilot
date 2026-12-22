@@ -43,7 +43,7 @@ function callback(authorizeUrl: string) {
 }
 test("password recovery uses XRuby's fixed browser page only for shared sign-in", () => {
   const stage = { provider: "google", account_authority: "hubruby", career_os: option };
-  assert.equal(passwordRecoveryUrl(parseAuthConfig(stage)), "https://xruby.tech/forgot-password/");
+  assert.equal(passwordRecoveryUrl(parseAuthConfig(stage)), "https://hub.xruby.tech/forgot-password");
   assert.equal(passwordRecoveryUrl(null), null);
   assert.equal(passwordRecoveryUrl(parseAuthConfig({ ...stage, career_os: null })), null);
   assert.equal(passwordRecoveryUrl(parseAuthConfig({ provider: "google" })), null);

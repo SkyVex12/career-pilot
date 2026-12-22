@@ -565,7 +565,7 @@ export default function App() {
                                 setError("");
                                 void Linking.openURL(recoveryUrl).catch(() => {
                                   if (ticket === authScope.current) {
-                                    setError("Could not open password recovery. Visit xruby.tech/forgot-password/ in your browser.");
+                                    setError("Could not open password recovery. Visit https://hub.xruby.tech/forgot-password in your browser.");
                                   }
                                 });
                               }}

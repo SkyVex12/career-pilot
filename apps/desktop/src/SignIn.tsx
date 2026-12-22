@@ -8,7 +8,7 @@ import { api, inTauri, type CareerOsAccount, type CareerOsOutcome } from "./api"
 import { cleanCode, clock, failureOf, failureText, needsNewCode, type CodeSent } from "./emailCode";
 import { Button, Field, Input } from "./ui";
 
-const passwordRecoveryUrl = "https://xruby.tech/forgot-password/";
+const passwordRecoveryUrl = "https://hub.xruby.tech/forgot-password";
 
 type Step = "choose" | "address" | "code" | "accounts" | "match" | "prove";
 
@@ -385,7 +385,7 @@ export function SignIn({
                 event.preventDefault();
                 setError(null);
                 void invoke("plugin:opener|open_url", { url: passwordRecoveryUrl }).catch(() =>
-                  setError("Could not open password recovery. Visit xruby.tech/forgot-password/ in your browser."),
+                  setError("Could not open password recovery. Visit https://hub.xruby.tech/forgot-password in your browser."),
                 );
               }}>Forgot your XRuby password?</a>
             )}
