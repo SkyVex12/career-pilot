@@ -15,7 +15,7 @@ import { Api, type Tokens } from "./api";
 import { HTTP_TEST_BUILD } from "./transport";
 import { checkClientCapabilities } from "./clientCapabilities";
 import { gatewayOverride, resolveConnection } from "./connectionConfig";
-import { loadAuthConfig, type AuthConfig } from "./authConfig";
+import { loadAuthConfig, passwordRecoveryUrl, type AuthConfig } from "./authConfig";
 import {
   isCareerOsCallback,
   type CareerOsOutcome,
@@ -82,6 +82,7 @@ export default function App() {
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [recoveringAccount, setRecoveringAccount] = useState(false);
   const hubrubyAccounts = authConfig?.account_authority === "hubruby";
+  const recoveryUrl = passwordRecoveryUrl(authConfig);
   const [browserPending, setBrowserPending] = useState(false);
   const [returnUrl, setReturnUrl] = useState<string | null>(null);
   const [accountChoice, setAccountChoice] = useState<CareerOsOutcome | null>(
@@ -555,6 +556,26 @@ export default function App() {
                             loading={busy}
                             onPress={() => void openCareerOs()}
                           />
+                          {recoveryUrl && !browserPending && !accountChoice ? (
+                            <Pressable
+                              accessibilityRole="link"
+                              disabled={busy}
+                              onPress={() => {
+                                const ticket = authScope.current;
+                                setError("");
+                                void Linking.openURL(recoveryUrl).catch(() => {
+                                  if (ticket === authScope.current) {
+                                    setError("Could not open password recovery. Visit https://hub.xruby.tech/forgot-password in your browser.");
+                                  }
+                                });
+                              }}
+                              style={{ minHeight: 44, alignItems: "center", justifyContent: "center" }}
+                            >
+                              <Txt style={{ color: c.ruby, textDecorationLine: "underline" }}>
+                                Forgot your XRuby password?
+                              </Txt>
+                            </Pressable>
+                          ) : null}
                           {browserPending ? (
                             <>
                               <Notice>

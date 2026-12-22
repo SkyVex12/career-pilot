@@ -3,9 +3,12 @@
 // and by Settings, Account. Both ways start the stage's server first if it sleeps; the app's
 // server note shows that while it happens.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { api, type CareerOsAccount, type CareerOsOutcome } from "./api";
+import { invoke } from "@tauri-apps/api/core";
+import { api, inTauri, type CareerOsAccount, type CareerOsOutcome } from "./api";
 import { cleanCode, clock, failureOf, failureText, needsNewCode, type CodeSent } from "./emailCode";
 import { Button, Field, Input } from "./ui";
+
+const passwordRecoveryUrl = "https://hub.xruby.tech/forgot-password";
 
 type Step = "choose" | "address" | "code" | "accounts" | "match" | "prove";
 
@@ -376,6 +379,16 @@ export function SignIn({
             <Button variant="primary" loading={busy === "career"} disabled={disabled || busy !== null || careerOsOffered === false} onClick={withCareerOs}>
               {busy === "career" ? "Waiting for HubRuby…" : "Continue with HubRuby"}
             </Button>
+            {careerOsOffered && !disabled && busy === null && (
+              <a className="ui-btn ui-btn-link" href={passwordRecoveryUrl} target="_blank" rel="noopener noreferrer" onClick={event => {
+                if (!inTauri) return;
+                event.preventDefault();
+                setError(null);
+                void invoke("plugin:opener|open_url", { url: passwordRecoveryUrl }).catch(() =>
+                  setError("Could not open password recovery. Visit https://hub.xruby.tech/forgot-password in your browser."),
+                );
+              }}>Forgot your XRuby password?</a>
+            )}
             <Button variant="link" disabled={disabled || busy !== null} onClick={() => { setRecovering(true); setError(null); }}>Recover an existing CoRuby account</Button>
           </>
         )}
