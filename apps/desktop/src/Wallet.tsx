@@ -11,7 +11,7 @@ export function useInterviewMinutesExhausted() {
   const wallet = useWallet()?.data;
   const usage = useAccountCredits();
   const remaining = wallet?.estimated_minutes ?? (wallet?.mode === "legacy" && !usage?.error ? usage?.data?.remaining_minutes : null);
-  return remaining != null && remaining <= 0;
+  return Boolean(wallet?.seats?.renewalRequired) || (remaining != null && remaining <= 0);
 }
 
 /** All wallet displays share one read, pinned to the current native sign-in. */
@@ -70,6 +70,9 @@ export function useInterviewTimeLabel() {
   if (!wallet) return undefined;
   const data = wallet.data;
   if (data?.mode === "legacy" && data.estimated_minutes == null) return undefined;
+  if (data?.seats?.renewalRequired) return "Team renewal required";
+  if (data?.workspace_id && !data.sponsored && data.member_limited && data.estimated_minutes === 0)
+    return "Team spending limit reached";
   const minutes = data?.estimated_minutes;
   if (minutes == null) return data || wallet.error ? "Time estimate unavailable" : "Checking interview time…";
   let estimate = "0 min available";
@@ -83,7 +86,7 @@ export function InterviewFundingLabel() {
   if (!data?.workspace_name) return null;
   const detail = data.sponsored ? "Sponsored by " : "Billed to ";
   const rate = data.rubies_per_hour != null ? " · " + rubyAmount(data.rubies_per_hour) + "/hour" : "";
-  const label = detail + data.workspace_name + rate;
+  const label = data.seats?.renewalRequired ? data.workspace_name + " · Renewal required" : detail + data.workspace_name + rate;
   return <span className="interview-funding" title={label}>{label}</span>;
 }
 
