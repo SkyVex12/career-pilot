@@ -53,6 +53,9 @@ function CreditBalance() {
           {rubies != null
             ? <><p className="minutes-amount ui-num"><span className="minutes-number">{rubyAmount(rubies)}</span></p><InterviewTimeEstimate /></>
             : <p className="credits-pending" role="status">{wallet.error || wallet.data ? "Wallet unavailable" : "Loading wallet…"}</p>}
+          {wallet.data?.workspace_id && !wallet.data.sponsored && wallet.data.member_limited && !wallet.data.seats?.renewalRequired && (
+            <span className="credits-balance-note">This balance reflects your team spending limit for this billing period.</span>
+          )}
         </div>
         {wallet.data?.assigned_minutes != null && wallet.data.assigned_minutes > 0 && (
           <p className="credits-balance-note">Includes {duration(Math.round(wallet.data.assigned_minutes * 60))} of assigned time. Your interviews use that time first, then personal Rubies.</p>
@@ -123,14 +126,37 @@ function InterviewBilling({ accountScope, onRejected }: { accountScope: string; 
     return () => { revision.current++; };
   }, [load]);
 
-  if (!sources) return message ? <div className="credits-read-error" role="alert">{message}
+  // The wallet is polled and can switch payers in another window while Credits is open.
+  // Compare stable IDs, since separate workspaces can have the same name.
+  const saved = sources ? sourceId(sources.workspace_id, sources.sponsorship_id) : null;
+  const currentWallet = wallet?.data;
+  const payer = currentWallet?.workspace_id === undefined ? null
+    : sourceId(currentWallet.workspace_id, currentWallet.sponsorship_id);
+  const changed = saved !== null && payer !== null && saved !== payer;
+  const checked = useRef<typeof currentWallet>(undefined);
+  useEffect(() => {
+    if (busy || !sources || checked.current === currentWallet) return;
+    const lost = checked.current && wallet?.error;
+    checked.current = currentWallet;
+    const stored = sources.items.find(item => sourceId(item.workspaceId, item.sponsorshipId) === saved);
+    if (changed || lost || (payer && currentWallet?.seats &&
+        !!currentWallet.seats.renewalRequired !== !!stored?.seats?.renewalRequired))
+      void load();
+  }, [busy, sources, saved, currentWallet, payer, changed, wallet?.error, load]);
+
+  if (!sources || saved === null) return message ? <div className="credits-read-error" role="alert">{message}
     <Button size="sm" loading={busy} onClick={() => void load()}>Retry</Button></div> : null;
   if (!sources.items.length && !sources.workspace_id && !message) return null;
-  const saved = sourceId(sources.workspace_id, sources.sponsorship_id);
+  if (changed) return <div className="credits-read-error" role="status">The billing source changed.
+    <Button size="sm" loading={busy} onClick={() => { wallet?.refresh(); void load(); }}>Refresh billing</Button></div>;
   const key = (item: WalletSources["items"][number]) => sourceId(item.workspaceId, item.sponsorshipId);
+  const selected = sources.items.find(item => key(item) === choice);
+  const seats = selected && !selected.sponsorshipId
+    ? (choice === payer ? currentWallet?.seats ?? selected.seats : selected.seats)
+    : null;
   const unavailable = saved !== "personal" && !sources.items.some(item => key(item) === saved);
   const save = async () => {
-    if (busy || saved === choice) return;
+    if (busy || saved === choice || seats?.renewalRequired) return;
     const next = sources.items.find(item => key(item) === choice);
     if (!next && choice !== "personal") return;
     const current = ++revision.current;
@@ -141,11 +167,16 @@ function InterviewBilling({ accountScope, onRejected }: { accountScope: string; 
         workspace_id: next?.workspaceId ?? null, sponsorship_id: next?.sponsorshipId ?? null,
       }, sources);
     } catch (error) {
-      if (accessRejected(error) || /sign-in changed/i.test(String(error))) {
+      // This PUT returns 403 for a withdrawn team grant. Refresh the account-scoped
+      // source list below to distinguish that from a rejected sign-in.
+      if (next && /\bHTTP 403\b/i.test(String(error))) {
+        notice = "The team billing source is no longer available. Review your saved default.";
+      } else if (accessRejected(error) || /sign-in changed/i.test(String(error))) {
         if (current === revision.current) onRejected();
         return;
+      } else {
+        notice = "Couldn’t confirm that change. Check the current selection.";
       }
-      notice = "Couldn’t confirm that change. Check the current selection.";
     }
     if (current === revision.current) {
       wallet?.refresh();
@@ -160,15 +191,23 @@ function InterviewBilling({ accountScope, onRejected }: { accountScope: string; 
         <option value="personal">Personal</option>
         {sources.items.map(item => {
           const duplicate = sources.items.some(other => other.name === item.name && other.workspaceId !== item.workspaceId);
-          return <option key={key(item)} value={key(item)}>
+          const renewal = !item.sponsorshipId && item.seats?.renewalRequired;
+          return <option key={key(item)} value={key(item)} disabled={renewal}>
             {item.name}{duplicate && " · " + item.workspaceId}{item.sponsorshipId ? " · Sponsored" : " · Team"}
-            {item.remainingSeconds != null && " · " + duration(item.remainingSeconds) + " left"}
+            {renewal ? " · Renewal required" : item.remainingSeconds != null && " · " + duration(item.remainingSeconds) + " left"}
           </option>;
         })}
       </Select>
-      {saved !== choice && <Button size="sm" loading={busy} onClick={() => void save()}>Save default</Button>}
+      {saved !== choice && !seats?.renewalRequired && <Button size="sm" loading={busy} onClick={() => void save()}>Save default</Button>}
     </div>
-    <p>{unavailable ? "Choose a new source before starting another interview. Personal time stays untouched."
+    {seats && <p className="ui-num">
+      <strong>{seats.planName || "Team plan"}</strong> · {seats.used}{seats.seatLimit != null && " of " + seats.seatLimit} seats used
+      {" · "}{seats.reserved} reserved for invitations{seats.available != null && " · " + seats.available + " available"}
+    </p>}
+    {seats?.overLimit && <p role="status">This team is over its seat limit. Ask an owner or admin to review membership in HubRuby.</p>}
+    <p>{saved !== choice ? "Save this choice to use it for new interviews. Your current default is unchanged."
+      : unavailable ? "Choose a new source before starting another interview. Personal time stays untouched."
+      : seats?.renewalRequired ? "Ask an owner or admin to renew this team before your next interview. Personal time stays untouched."
       : "New interviews use this balance. Changing it leaves live interviews and reconnects on their original balance."}</p>
     {message && <p role="status">{message}</p>}
   </section>;

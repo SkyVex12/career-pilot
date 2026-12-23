@@ -118,6 +118,82 @@ describe("interview billing preferences", () => {
     render(<WalletProvider accountScope="scope-a" refreshKey="credits">{page()}</WalletProvider>);
   };
 
+  const seats = {
+    planName: "Studio", seatLimit: 10, used: 6, reserved: 1, available: 3, overLimit: false, renewalRequired: false,
+  };
+
+  it("shows team seats together with the selected wallet and keeps sponsorships separate", async () => {
+    ipc.api("GET", /^\/usage\/wallet$/, () => ({
+      mode: "paid", available_rubies: 8, rubies_per_hour: 2, estimated_minutes: 240, workspace_name: "North", seats,
+    }));
+    ipc.api("GET", /^\/usage\/wallet\/sources$/, () => ({
+      items: teams.map(item => ({ ...item, seats })), workspace_id: "north", sponsorship_id: null,
+    }));
+    setup();
+    expect(await screen.findByText("8 Rubies")).toBeVisible();
+    expect(await screen.findByText(/6 of 10 seats used · 1 reserved for invitations · 3 available/)).toBeVisible();
+    fireEvent.click(screen.getByLabelText("Default for interviews"));
+    fireEvent.click(screen.getByRole("option", { name: /Sponsored/ }));
+    expect(screen.queryByText(/reserved for invitations/)).toBeNull();
+    expect(screen.getByText(/Your current default is unchanged/)).toBeVisible();
+    expect(ipc.apiCalls("PUT")).toHaveLength(0);
+  });
+
+  it("reflects the member budget without quoting it as the whole team's balance", async () => {
+    ipc.api("GET", /^\/usage\/wallet$/, () => ({
+      mode: "paid", available_rubies: 0, rubies_per_hour: 2, estimated_minutes: 0,
+      workspace_name: "North", workspace_id: "north", member_limited: true, seats,
+    }));
+    ipc.api("GET", /^\/usage\/wallet\/sources$/, () => ({
+      items: [{ ...teams[0], seats }], workspace_id: "north", sponsorship_id: null,
+    }));
+    setup();
+    expect(await screen.findByText("Team spending limit reached")).toBeVisible();
+    expect(screen.getByText(/reflects your team spending limit/)).toBeVisible();
+    expect(ipc.apiCalls("PUT")).toHaveLength(0);
+  });
+
+  it("refreshes the saved payer after another window switches between identically named teams", async () => {
+    const options = [
+      { workspaceId: "a", name: "Studio", seats },
+      { workspaceId: "b", name: "Studio", seats: { ...seats, used: 3, available: 6 } },
+    ];
+    let index = 0;
+    ipc.api("GET", /^\/usage\/wallet$/, () => ({
+      mode: "paid", available_rubies: 8, rubies_per_hour: 2, estimated_minutes: 240, workspace_name: "Studio",
+      workspace_id: options[index].workspaceId, sponsorship_id: null, seats: options[index].seats,
+    }));
+    ipc.api("GET", /^\/usage\/wallet\/sources$/, () => ({
+      items: options, workspace_id: options[index].workspaceId, sponsorship_id: null,
+    }));
+    setup();
+    expect(await screen.findByText(/6 of 10 seats used/)).toBeVisible();
+    expect(screen.getByLabelText("Default for interviews")).toHaveValue("a/");
+    index = 1;
+    fireEvent.focus(window);
+    expect(await screen.findByText(/3 of 10 seats used/)).toBeVisible();
+    expect(screen.getByLabelText("Default for interviews")).toHaveValue("b/");
+    expect(ipc.apiCalls("PUT")).toHaveLength(0);
+  });
+
+  it("retains an expired team as the saved source and shows why it cannot fund a call", async () => {
+    const expired = { ...seats, renewalRequired: true };
+    ipc.api("GET", /^\/usage\/wallet$/, () => ({
+      mode: "paid", available_rubies: 0, rubies_per_hour: 2, estimated_minutes: 0, workspace_name: "North", seats: expired,
+    }));
+    ipc.api("GET", /^\/usage\/wallet\/sources$/, () => ({
+      items: [{ ...teams[0], seats: expired }], workspace_id: "north", sponsorship_id: null,
+    }));
+    setup();
+    expect(await screen.findByText("Team renewal required")).toBeVisible();
+    expect(await screen.findByText(/renew this team before your next interview/)).toBeVisible();
+    const menu = screen.getByLabelText("Default for interviews");
+    expect(menu).toHaveValue("north/");
+    fireEvent.click(menu);
+    expect(screen.getByRole("option", { name: /Renewal required/ })).toHaveAttribute("aria-disabled", "true");
+    expect(ipc.apiCalls("PUT")).toHaveLength(0);
+  });
+
   it("only changes the default after Save and refreshes the actual sponsored balance", async () => {
     let selected = false;
     ipc.api("GET", /^\/usage\/wallet$/, () => ({
@@ -142,6 +218,29 @@ describe("interview billing preferences", () => {
       body: { previous_workspace_id: null, previous_sponsorship_id: null, workspace_id: "north", sponsorship_id: "grant" },
     }]);
     expect(ipc.calls.filter(c => String(c.args.path).startsWith("/usage/wallet")).every(c => c.args.accountScope === "scope-a")).toBe(true);
+  });
+
+  it.each([401, 403])("scopes a team source rejection to its operation (HTTP %s)", async status => {
+    let rejected = false;
+    ipc.api("GET", /^\/usage\/wallet$/, () => ({
+      mode: "paid", available_rubies: 8, rubies_per_hour: 2, estimated_minutes: 240,
+    }));
+    ipc.api("GET", /^\/usage\/wallet\/sources$/, () => ({
+      items: rejected ? [] : teams, workspace_id: null, sponsorship_id: null,
+    }));
+    ipc.api("PUT", /^\/usage\/wallet\/source$/, () => { rejected = true; throw new Error("HTTP " + status); });
+    setup();
+    fireEvent.click(await screen.findByLabelText("Default for interviews"));
+    fireEvent.click(screen.getByRole("option", { name: "North · Team" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save default" }));
+    if (status === 403) {
+      expect(await screen.findByText(/team billing source is no longer available/)).toBeVisible();
+      expect(screen.getByLabelText("Default for interviews")).toHaveValue("personal");
+      expect(screen.queryByText(/Sign in again/)).toBeNull();
+    } else {
+      expect(await screen.findByText("Sign in again to view your credits.")).toBeVisible();
+    }
+    expect(ipc.apiCalls("PUT")).toHaveLength(1);
   });
 
   it("does not quietly switch an unavailable team to personal and recovers from a conflicting update", async () => {

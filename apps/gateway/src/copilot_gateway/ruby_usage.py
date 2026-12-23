@@ -26,6 +26,8 @@ from copilot_core.ruby_billing import (
 
 log = logging.getLogger(__name__)
 WINDOW = 60
+MEMBER_LIMIT = "Your team member spending limit has been reached for this billing period."
+RENEWAL_REQUIRED = "Renew the Team subscription to use team Rubies."
 
 
 class UsageDenied(Exception):
@@ -79,6 +81,25 @@ class Billing:
                 if res.status_code in {403, 404}:
                     raise UsageDenied("Team billing access ended. Check your source in Credits.")
                 if res.status_code == 402:
+                    # Only identify the reason on a direct team reservation. Never relay
+                    # arbitrary upstream details or change the interview's funding source.
+                    if not body.get("sponsorship_id"):
+                        with suppress(ValueError):
+                            payload = res.json()
+                            detail = (
+                                cast(dict[str, object], payload).get("detail")
+                                if isinstance(payload, dict)
+                                else None
+                            )
+                            if detail == RENEWAL_REQUIRED:
+                                raise UsageDenied(
+                                    "Team renewal required. Ask a team admin to renew the plan."
+                                )
+                            if detail == MEMBER_LIMIT:
+                                raise UsageDenied(
+                                    "You reached your team spending limit for this billing period. "
+                                    "Ask a team admin to review your limit."
+                                )
                     raise UsageDenied(
                         "No team interview time remains. Check your source in Credits."
                     )

@@ -20,14 +20,32 @@ router = APIRouter()
 PRIVATE = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
 
 
+class TeamSeats(BaseModel):
+    """Counts from HubRuby for members of a team wallet, never for sponsored candidates."""
+
+    model_config = ConfigDict(strict=True)
+
+    planName: str | None = None
+    seatLimit: Annotated[int, Field(ge=0)] | None = None
+    used: Annotated[int, Field(ge=0)]
+    reserved: Annotated[int, Field(ge=0)]
+    available: Annotated[int, Field(ge=0)] | None = None
+    overLimit: bool
+    renewalRequired: bool = False
+
+
 class Wallet(BaseModel):
     mode: Literal["paid", "legacy"]
     available_rubies: float | None = None
     rubies_per_hour: int | None = None
     estimated_minutes: float | None = None
     assigned_minutes: float | None = None
+    workspace_id: str | None = None
+    sponsorship_id: UUID | None = None
     workspace_name: str | None = None
     sponsored: bool = False
+    member_limited: bool = False
+    seats: TeamSeats | None = None
 
 
 class HubWallet(BaseModel):
@@ -38,6 +56,8 @@ class HubWallet(BaseModel):
     workspaceId: str | None = None
     sponsorshipId: str | None = None
     workspaceName: str | None = None
+    memberLimited: bool = False
+    seats: TeamSeats | None = None
     unitsPerRuby: Literal[3600]
     # HubRuby serializes unit counts above JavaScript's safe integer range as digits.
     availableUnits: (
@@ -132,13 +152,22 @@ async def get_wallet(svc: SvcDep, user: AccountDep, response: Response) -> Walle
                 if source is None and personal and wallet.includeAssignedMinutes
                 else 0
             )
+            direct_team = bool(source and not source.sponsorship_id)
+            seats = wallet.seats if direct_team else None
+            minutes = (carry + units // rate) / 60 if rate else None
             return Wallet(
                 mode="paid",
-                workspace_name=wallet.workspaceName or state.get("workspace_name"),
+                seats=seats,
+                workspace_id=source.workspace_id if source else None,
+                sponsorship_id=source.sponsorship_id if source else None,
+                member_limited=direct_team and wallet.memberLimited,
+                workspace_name=(wallet.workspaceName or state.get("workspace_name"))
+                if source
+                else None,
                 sponsored=bool(source and source.sponsorship_id),
                 available_rubies=units / wallet.unitsPerRuby,
                 rubies_per_hour=rate,
-                estimated_minutes=(carry + units // rate) / 60 if rate else None,
+                estimated_minutes=0 if seats and seats.renewalRequired else minutes,
                 assigned_minutes=carry / 60 if carry else None,
             )
     return local_wallet
@@ -154,6 +183,7 @@ class HubSource(BaseModel):
     name: Annotated[str, StringConstraints(min_length=1, max_length=255)]
     sponsorshipId: UUID | None = None
     remainingSeconds: Annotated[int, Field(ge=0)] | None = None
+    seats: TeamSeats | None = None
 
 
 class HubSources(BaseModel):
@@ -193,6 +223,9 @@ async def available_sources(svc: SvcDep, member: str, kind: str) -> list[HubSour
         sources = HubSources.model_validate_json(result.content)
         if (sources.memberId, sources.actorKind) != (member, kind):
             raise ValueError("Source owner mismatch")
+        for source in sources.items:
+            if source.sponsorshipId:
+                source.seats = None
         return sources.items
     except (httpx2.HTTPError, httpx2.InvalidURL, ValueError):
         raise HTTPException(
@@ -249,6 +282,10 @@ async def choose_source(
         ),
         None,
     )
+    if selected and selected.seats and selected.seats.renewalRequired:
+        raise HTTPException(
+            409, "This team needs to renew before it can be selected.", headers=PRIVATE
+        )
     if (data.workspace_id or data.sponsorship_id) and not selected:
         raise HTTPException(403, "This source is unavailable for interviews.", headers=PRIVATE)
     async with svc.tx(user) as conn:

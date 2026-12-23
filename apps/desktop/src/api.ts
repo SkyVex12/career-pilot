@@ -996,7 +996,21 @@ export interface Usage {
   days?: { day: string; live_seconds: number; measured_seconds: number; legacy_estimated_seconds: number }[];
 }
 
+export interface TeamSeats {
+  planName: string | null;
+  seatLimit: number | null;
+  used: number;
+  reserved: number;
+  available: number | null;
+  overLimit: boolean;
+  renewalRequired: boolean;
+}
+
 export interface AccountWallet {
+  workspace_id?: string | null;
+  sponsorship_id?: string | null;
+  member_limited?: boolean;
+  seats?: TeamSeats | null;
   assigned_minutes?: number | null;
   mode: "legacy" | "paid";
   available_rubies: number | null;
@@ -1017,6 +1031,7 @@ export interface WalletSources extends WalletSource {
     name: string;
     sponsorshipId?: string | null;
     remainingSeconds?: number | null;
+    seats?: TeamSeats | null;
   }[];
 }
 

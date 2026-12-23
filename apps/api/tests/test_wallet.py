@@ -24,10 +24,12 @@ QUOTE = {
 }
 
 
-def service(members=("paid-user",), pinned=None) -> Services:
+def service(members=("paid-user",), pinned=None, preference=None) -> Services:
     db = SimpleNamespace(
         fetch=AsyncMock(return_value=[{"member": member} for member in members]),
-        fetchrow=AsyncMock(return_value={"paid_member": pinned, "available_seconds": 162}),
+        fetchrow=AsyncMock(
+            return_value={"paid_member": pinned, "available_seconds": 162, **(preference or {})}
+        ),
     )
 
     @asynccontextmanager
@@ -42,6 +44,76 @@ def service(members=("paid-user",), pinned=None) -> Services:
             xruby_billing_read_token=SecretStr("reader"),
         ),
     )
+
+
+@pytest.mark.parametrize("sponsored", [True, False])
+@pytest.mark.parametrize("renew", [True, False])
+async def test_team_seats_only_for_member_wallets(monkeypatch, sponsored, renew):
+    grant = uuid4() if sponsored else None
+    seats = {
+        "planName": "Studio",
+        "seatLimit": 10,
+        "used": 6,
+        "reserved": 1,
+        "available": 3,
+        "overLimit": False,
+        "renewalRequired": renew,
+    }
+    preference = {
+        "member": "paid-user",
+        "workspace_id": "studio",
+        "actor_kind": "user",
+        "sponsorship_id": grant,
+    }
+    svc = service(preference=preference)
+    source = {
+        "workspaceId": "studio",
+        "name": "Studio",
+        "sponsorshipId": str(grant) if grant else None,
+        "seats": {**seats, "internal": "private"},
+    }
+
+    def receive(request):
+        if request.url.path.endswith("/sources"):
+            return httpx2.Response(
+                200, json={"memberId": "paid-user", "actorKind": "user", "items": [source]}
+            )
+        return httpx2.Response(
+            200, json={**QUOTE, **source, "workspaceName": "Studio", "memberLimited": True}
+        )
+
+    monkeypatch.setattr(
+        httpx2, "AsyncClient", partial(httpx2.AsyncClient, transport=httpx2.MockTransport(receive))
+    )
+    [option] = await wallet.available_sources(svc, "paid-user", "user")
+    result = await wallet.get_wallet(svc, Principal(uuid4(), "user", None), Response())
+    assert result.mode == "paid"
+    assert result.workspace_name == "Studio"
+    assert (result.workspace_id, result.sponsorship_id) == ("studio", grant)
+    assert result.member_limited is (not sponsored)
+    assert result.estimated_minutes == (0 if renew and not sponsored else 90)
+    assert result.seats == option.seats
+    if sponsored:
+        assert result.seats is None
+    else:
+        assert result.seats is not None
+        assert result.seats.model_dump() == seats
+
+
+async def test_expired_selection_is_rejected_before_a_default_can_change(monkeypatch):
+    expired = wallet.HubSource(
+        workspaceId="studio",
+        name="Studio",
+        seats=wallet.TeamSeats(used=1, reserved=0, overLimit=False, renewalRequired=True),
+    )
+    monkeypatch.setattr(wallet, "wallet_identity", AsyncMock(return_value=("user", "user", None)))
+    monkeypatch.setattr(wallet, "available_sources", AsyncMock(return_value=[expired]))
+    svc = Mock(spec=Services)
+    choice = wallet.ChangeSource(workspace_id="studio", previous_workspace_id="original")
+    with pytest.raises(HTTPException) as exc:
+        await wallet.choose_source(choice, svc, Principal(uuid4(), "user", None), Response())
+    assert exc.value.status_code == 409
+    svc.tx.assert_not_called()
 
 
 def hub(monkeypatch, payload, status=200):
@@ -68,10 +140,15 @@ def hub(monkeypatch, payload, status=200):
     ],
 )
 async def test_published_rate_and_unreserved_units(monkeypatch, count, rate, expected):
-    hub(monkeypatch, {**QUOTE, "availableUnits": count, "interviewRubiesPerHour": rate})
+    hub(
+        monkeypatch,
+        {**QUOTE, "availableUnits": count, "interviewRubiesPerHour": rate, "memberLimited": True},
+    )
     response = Response()
     result = await wallet.get_wallet(service(), Principal(uuid4(), "user", None), response)
     assert result.mode == "paid"
+    assert result.workspace_id is result.sponsorship_id is None
+    assert not result.member_limited
     assert result.available_rubies == int(count) / 3600
     assert result.rubies_per_hour == rate
     assert result.estimated_minutes == expected
