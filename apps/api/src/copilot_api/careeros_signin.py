@@ -198,7 +198,7 @@ class CareerOsSignIn:
         self.assertions = assertions or AssertionVerifier(client)
         self.authorize_url = f"{site}/career-pilot/authorize"
         self.limit = CLIENT_LIMIT
-        # A refresh asks Career-OS whether the account was disabled since.
+        # Only sign-ins issued through HubRuby depend on its ongoing approval.
         tokens.checks[CAREER_OS] = self.still_enabled
 
     def option(self) -> dict[str, str]:
@@ -274,17 +274,25 @@ class CareerOsSignIn:
             log.warning("career-os sign-in: could not revoke an unused link token")
 
     async def still_enabled(self, user_id: UUID) -> bool:
-        """False once Career-OS says the linked account is disabled. Anything else, Career-OS
-        being down included, leaves the sign-in alone."""
+        """An unlinked or disabled account ends a HubRuby sign-in on refresh.
+
+        A data request may already have marked the link revoked. A temporary
+        outage or a rate limit does not revoke an otherwise active sign-in.
+        """
         async with user_tx(self.pool, user_id) as conn:
             token = await links.token_of(self.crypto, conn, user_id)
         if token is None:
-            return True
+            return False
         try:
             await self.client.me(token)
         except CareerOsError as e:
-            if e.status == 401 and e.message == "Account disabled":
-                log.info("career-os sign-in: ended for user %s, the account is disabled", user_id)
+            if e.unauthorized:
+                # A new approval can replace the link during the network call.
+                async with user_tx(self.pool, user_id) as conn:
+                    current = await links.token_of(self.crypto, conn, user_id)
+                if current is not None and current != token:
+                    return True
+                log.info("career-os sign-in: link no longer valid for user %s", user_id)
                 return False
         return True
 

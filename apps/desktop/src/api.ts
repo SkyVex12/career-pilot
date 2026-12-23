@@ -383,6 +383,11 @@ export function onUpdate(handler: (u: UpdateState) => void): Promise<UnlistenFn>
 }
 
 export const api = {
+  openXRubyAccount: async (support = false) => {
+    if (inTauri) return invoke<void>("open_xruby_account", { support });
+    window.open(support ? "https://xruby.tech/account/support/?product=CoRuby" : "https://xruby.tech/account/",
+      "_blank", "noopener,noreferrer");
+  },
   openRecordingsFolder: () => invoke<void>("recording_open_folder"),
   getSettings: () => invoke<SettingsView>("get_settings"),
   wakeServer: () => invoke<void>("wake_server"),

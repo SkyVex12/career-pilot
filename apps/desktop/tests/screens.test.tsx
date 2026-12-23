@@ -427,6 +427,19 @@ describe("Work", () => {
 // --- Settings ---------------------------------------------------------------------------------
 
 describe("Settings", () => {
+  it("opens the shared account without starting CoRuby data deletion", async () => {
+    const view = settingsView({ signed_in_as: "dana@example.org", ready: true });
+    wrap(<SettingsScreen view={view} running={false} section="account" onSaved={() => {}} />);
+    expect(screen.getByText("dana@example.org")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Delete CoRuby account" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Manage XRuby account" }));
+    expect(ipc.calls.filter(call => call.cmd === "open_xruby_account")).toEqual([
+      { cmd: "open_xruby_account", args: { support: false } },
+    ]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(ipc.calls.some(call => call.cmd === "delete_account")).toBe(false);
+  });
+
   it("keeps recording folder controls out of General settings", () => {
     wrap(<SettingsScreen view={settingsView({ ready: true })} running={false} onSaved={() => {}} />);
     expect(screen.queryByText("Local recordings")).not.toBeInTheDocument();

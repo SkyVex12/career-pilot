@@ -1032,6 +1032,27 @@ async def test_refresh_rotates_and_reuse_revokes_the_chain(api: Api, fake: FakeC
     assert code_of(await refresh(again["refresh_token"])) == (401, "invalid_refresh_token")
 
 
+@pytest.mark.parametrize("already_revoked", [False, True])
+async def test_hubruby_disconnect_ends_linked_sign_in_on_refresh(
+    api: Api, fake: FakeCareerOs, already_revoked: bool
+) -> None:
+    out = await signed_in(api, fake, "u1")
+    fake.revoked.update(fake.tokens)
+    if already_revoked:
+        uid = uuid.UUID((await me(api, bearer(out)))["id"])
+        await api.admin.execute(
+            "update app.integrations set status = 'revoked' where user_id = $1", uid
+        )
+    body = {"refresh_token": out["refresh_token"]}
+    response = await api.client.post("/v1/auth/token/refresh", json=body)
+    assert code_of(response) == (401, "invalid_refresh_token")
+    # A later approval must not bring the ended session back.
+    fake.revoked.clear()
+    await signed_in(api, fake, "u1")
+    response = await api.client.post("/v1/auth/token/refresh", json=body)
+    assert code_of(response) == (401, "invalid_refresh_token")
+
+
 async def test_a_sign_in_ends_when_career_os_disables_the_account(
     api: Api, fake: FakeCareerOs
 ) -> None:

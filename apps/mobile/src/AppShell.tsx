@@ -2,6 +2,7 @@ import React, { useContext, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Keyboard,
+  Linking,
   Modal,
   Pressable,
   ScrollView,
@@ -621,6 +622,18 @@ export function AppShell({
                     </>
                   ) : null}
                   {serverNotice ? <Notice>{serverNotice}</Notice> : null}
+                  <Button
+                    label="My account"
+                    secondary
+                    onPress={() => void Linking.openURL("https://xruby.tech/account/").catch(() =>
+                      Alert.alert("Couldn’t open XRuby", "Open xruby.tech/account in your browser."))}
+                  />
+                  <Button
+                    label="Support requests"
+                    secondary
+                    onPress={() => void Linking.openURL("https://xruby.tech/account/support/?product=CoRuby").catch(() =>
+                      Alert.alert("Couldn’t open support", "Open xruby.tech/account/support in your browser."))}
+                  />
                   <Button
                     label="Sign out of this phone"
                     secondary
