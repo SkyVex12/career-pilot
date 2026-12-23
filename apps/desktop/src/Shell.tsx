@@ -1,7 +1,7 @@
 // The workspace keeps the active profile with its navigation. Only an explicit
 // Small or Medium action changes native bounds.
 import { useCardWindow } from "./cardWindow";
-import { inTauri, type SettingsView } from "./api";
+import { api, inTauri, type SettingsView } from "./api";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CoRubyWordmark, RubyMark } from "./ui/RubyMark";
@@ -290,7 +290,11 @@ export function Shell({
   </nav>;
   const account = <AccountMenu state={profiles} signedInAs={signedInAs} running={live || callBusy}
     onSwitch={onSwitchProfile} onSignOut={onSignOut ? signOut : undefined} pending={signOutPending}
-    describedBy={profileError ? profileAlertId : undefined} />;
+    onOpenAccount={support => {
+      setWindowError(null);
+      void api.openXRubyAccount(support)
+        .catch(() => setWindowError("Couldn’t open XRuby. Go to xruby.tech/account in your browser."));
+    }} describedBy={profileError ? profileAlertId : undefined} />;
   return (
     <AccountUsageProvider account={usageAccount} lastKnown={lastKnownCredits} running={live && !session.seat}>
     <WalletProvider accountScope={walletScope} refreshKey={`${tab === "start" || tab === "credits" ? tab : "workspace"}/${live}`}>
@@ -376,7 +380,8 @@ function profileLabel(profile: ProfileState["profiles"][number], owner?: string 
   return name ? `Me (${name})` : "Me";
 }
 
-function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, pending, describedBy }: {
+function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, onOpenAccount, pending, describedBy }: {
+  onOpenAccount: (support: boolean) => void;
   state: ProfileState;
   signedInAs?: string | null;
   running: boolean;
@@ -409,6 +414,14 @@ function AccountMenu({ state, signedInAs, running, onSwitch, onSignOut, pending,
   if (state.retry) items.push({ label: "Retry loading profiles", disabled: pending || !!state.switching, onSelect: state.retry });
   if (onSignOut) {
     if (items.length) items.push("separator");
+    for (const [text, support] of [["My account", false], ["Support requests", true]] as const) {
+      items.push({
+        label: <span className="rd-account-item"><span>{text}</span><span aria-hidden="true">↗</span></span>,
+        disabled: pending || !!state.switching || !!state.loading,
+        onSelect: () => { trigger.current?.focus(); onOpenAccount(support); },
+      });
+    }
+    items.push("separator");
     items.push({
       label: <span className="rd-account-signout">
         <Icon name="signOut" size={16} />Sign out</span>,

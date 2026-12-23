@@ -1016,6 +1016,17 @@ fn open_audio_privacy_settings(app: AppHandle, kind: AudioPrivacyPane) -> Res<()
 }
 
 #[tauri::command]
+fn open_xruby_account(app: AppHandle, support: bool) -> Res<()> {
+    // The browser establishes its own website session. Never pass a profile ID or desktop credential.
+    let url = if support {
+        "https://xruby.tech/account/support/?product=CoRuby"
+    } else {
+        "https://xruby.tech/account/"
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn open_xruby_website(app: AppHandle) -> Res<()> {
     app.opener().open_url("https://xruby.tech/", None::<&str>).map_err(|error| error.to_string())
 }
@@ -3352,6 +3363,7 @@ pub fn run() {
             work_connector::work_connector_allow_agent_switching,
             work_connector::work_connector_disable,
             open_xruby_website,
+            open_xruby_account,
             open_calendar_authorization,
             calendar_meeting::open_calendar_meeting_url,
             calendar_meeting::open_calendar_invitation_url,

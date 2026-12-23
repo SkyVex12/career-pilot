@@ -53,6 +53,22 @@ describe("sidebar account menu", () => {
     expect(screen.getByRole("menuitem", { name: "Me (Dana Wells) Current profile" })).toBeVisible();
     expect(screen.getByRole("menuitem", { name: "Alex Doe" })).toBeVisible();
   });
+  it("opens XRuby account pages independently of the active applicant", async () => {
+    const change = vi.fn();
+    const logout = vi.fn(async () => {});
+    render(view(change, { ...profiles, current: "p1", here: "p1" }, false, null, "dana@example.org", logout));
+    const menu = screen.getByRole("button", { name: "Account: Alex Doe" });
+    for (const name of ["My account", "Support requests"]) {
+      await userEvent.click(menu);
+      await userEvent.click(screen.getByRole("menuitem", { name }));
+    }
+    expect(ipc.calls.filter(call => call.cmd === "open_xruby_account")).toEqual([
+      { cmd: "open_xruby_account", args: { support: false } },
+      { cmd: "open_xruby_account", args: { support: true } },
+    ]);
+    expect(change).not.toHaveBeenCalled();
+    expect(logout).not.toHaveBeenCalled();
+  });
   it("keeps sign-out accessible while cached profiles are refreshing", async () => {
     const change = vi.fn();
     const signOut = vi.fn(async () => {});

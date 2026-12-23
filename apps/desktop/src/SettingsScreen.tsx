@@ -241,6 +241,12 @@ function Account({ view, onSaved }: { view: SettingsView; onSaved: () => void })
                 <span className="prefs-identity-mark"><Icon name="user" size={21} /></span>
                 <strong>{view.signed_in_as || "Current account"}</strong>
               </div>
+              <div className="ui-row-inline">
+                <Button size="sm" onClick={() => void api.openXRubyAccount().catch(() =>
+                  toast({ tone: "error", text: "Open xruby.tech/account in your browser." }))}>
+                  Manage XRuby account
+                </Button>
+              </div>
               {view.session_only_login && <p className="ui-field-hint">This Mac could not save your sign-in. You’ll need to sign in again after quitting CoRuby.</p>}
               {separateSignInMethods && <SignInMethods offered={settings.career_os_sign_in} onChanged={onSaved} />}
             </div>
@@ -484,8 +490,8 @@ function DeleteAccount() {
     <div className="ui-card account-danger">
       <div className="ui-card-body ui-row-inline account-danger-row">
         <div className="ui-stack-tight">
-          <h3 className="ui-card-title">Delete account</h3>
-          <p className="ui-field-hint">Deletes your sessions, transcripts, documents, memory and encryption keys. It also removes recordings for all your profiles on this device.</p>
+          <h3 className="ui-card-title">Delete CoRuby account</h3>
+          <p className="ui-field-hint">Deletes CoRuby sessions, transcripts, documents, memory, encryption keys and recordings for all profiles on this device. Your shared XRuby sign-in and subscriptions stay active.</p>
         </div>
         <Button variant="danger-ghost" onClick={() => setConfirming(true)}>
           Delete my account…
@@ -499,7 +505,7 @@ function DeleteAccount() {
       <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
-        title="Delete your account?"
+        title="Delete your CoRuby account?"
         typed="delete"
         confirmLabel="Delete everything"
         onConfirm={async () => {
